@@ -1,0 +1,1022 @@
+//! Centralized keyboard shortcut registry, workspace-scoped conflict rules, and sparse JSON
+//! persistence.
+//!
+//! The non-UI keymap core (canonical chord normalization, AltGr handling, sparse persistence,
+//! conflict checking, and binding mutations) is ported from SolidCraft's
+//! `crates/ui-egui/src/keymap.rs` (see `ATTRIBUTION.md`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde_json::{Value, json};
+
+/// Separate eframe storage key for sparse shortcut overrides, leaving `pcbcraft.preferences`
+/// (`Preferences: Copy`) untouched and backward-compatible.
+pub const STORAGE_KEY: &str = "pcbcraft.shortcuts";
+
+/// Maximum number of bindings kept for one action; extra entries in a saved file are dropped.
+pub const MAX_KEYS: usize = 8;
+
+/// Maximum number of persisted override entries read from storage.
+const MAX_PERSISTED_ENTRIES: usize = 2000;
+
+/// Maximum byte length of a single chord string accepted by parsing or persistence.
+const MAX_KEY_BYTES: usize = 256;
+
+// --- Action IDs ---
+
+// File
+pub const FILE_NEW: &str = "file.new";
+pub const FILE_OPEN: &str = "file.open";
+pub const FILE_SAVE: &str = "file.save";
+pub const FILE_SAVE_AS: &str = "file.save_as";
+pub const FILE_PREFERENCES: &str = "file.preferences";
+pub const FILE_COMMAND_SEARCH: &str = "file.command_search";
+pub const FILE_QUIT: &str = "file.quit";
+
+// Edit
+pub const EDIT_UNDO: &str = "edit.undo";
+pub const EDIT_REDO: &str = "edit.redo";
+pub const EDIT_COPY: &str = "edit.copy";
+pub const EDIT_CUT: &str = "edit.cut";
+pub const EDIT_PASTE: &str = "edit.paste";
+pub const EDIT_PASTE_OPTIONS: &str = "edit.paste_options";
+pub const EDIT_DUPLICATE: &str = "edit.duplicate";
+pub const EDIT_SELECT_ALL: &str = "edit.select_all";
+pub const EDIT_DELETE: &str = "edit.delete";
+
+// View
+pub const VIEW_SWITCH_UNITS: &str = "view.switch_units";
+pub const VIEW_GRID_FINER: &str = "view.grid_finer";
+pub const VIEW_GRID_COARSER: &str = "view.grid_coarser";
+pub const VIEW_HIGHLIGHT_NET: &str = "view.highlight_net";
+
+// Schematic
+pub const SCHEMATIC_ADD_SYMBOL: &str = "schematic.add_symbol";
+pub const SCHEMATIC_ADD_POWER: &str = "schematic.add_power";
+pub const SCHEMATIC_DRAW_WIRE: &str = "schematic.draw_wire";
+pub const SCHEMATIC_ADD_TEXT: &str = "schematic.add_text";
+pub const SCHEMATIC_ADD_LOCAL_LABEL: &str = "schematic.add_local_label";
+pub const SCHEMATIC_ADD_GLOBAL_LABEL: &str = "schematic.add_global_label";
+pub const SCHEMATIC_ADD_HIERARCHICAL_LABEL: &str = "schematic.add_hierarchical_label";
+pub const SCHEMATIC_ADD_SHEET: &str = "schematic.add_sheet";
+pub const SCHEMATIC_MOVE: &str = "schematic.move";
+pub const SCHEMATIC_GRAB: &str = "schematic.grab";
+pub const SCHEMATIC_ROTATE: &str = "schematic.rotate";
+pub const SCHEMATIC_MIRROR_X: &str = "schematic.mirror_x";
+pub const SCHEMATIC_MIRROR_Y: &str = "schematic.mirror_y";
+pub const SCHEMATIC_EDIT: &str = "schematic.edit";
+pub const SCHEMATIC_DATASHEET: &str = "schematic.datasheet";
+pub const SCHEMATIC_NO_CONNECT: &str = "schematic.no_connect";
+pub const SCHEMATIC_LEAVE_SHEET: &str = "schematic.leave_sheet";
+
+// Board
+pub const BOARD_ROUTE: &str = "board.route";
+pub const BOARD_VIA: &str = "board.via";
+pub const BOARD_MEASURE: &str = "board.measure";
+pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
+pub const BOARD_REMOVE_POURS: &str = "board.remove_pours";
+pub const BOARD_FRONT_LAYER: &str = "board.front_layer";
+pub const BOARD_BACK_LAYER: &str = "board.back_layer";
+pub const BOARD_NEXT_LAYER: &str = "board.next_layer";
+pub const BOARD_PREV_LAYER: &str = "board.prev_layer";
+pub const BOARD_MOVE: &str = "board.move";
+pub const BOARD_ROTATE_CCW: &str = "board.rotate_ccw";
+pub const BOARD_ROTATE_CW: &str = "board.rotate_cw";
+pub const BOARD_FLIP: &str = "board.flip";
+pub const BOARD_SELECT_CONNECTED: &str = "board.select_connected";
+pub const BOARD_DRAG_TRACK: &str = "board.drag_track";
+
+// Library Editors
+pub const LIBRARY_PLACE_PIN_PAD: &str = "library.place_pin_pad";
+pub const LIBRARY_PLACE_LINE: &str = "library.place_line";
+pub const LIBRARY_PLACE_TEXT: &str = "library.place_text";
+pub const LIBRARY_PLACE_COURTYARD: &str = "library.place_courtyard";
+pub const LIBRARY_MOVE: &str = "library.move";
+pub const LIBRARY_ROTATE_CCW: &str = "library.rotate_ccw";
+pub const LIBRARY_ROTATE_CW: &str = "library.rotate_cw";
+pub const LIBRARY_PROPERTIES: &str = "library.properties";
+
+// Assistant
+pub const ASSISTANT_TOGGLE: &str = "assistant.toggle";
+pub const ASSISTANT_NEW_CHAT: &str = "assistant.new_chat";
+
+/// Keys handled directly by modals, text editing, arrow nudging, or desktop `egui-winit`
+/// clipboard translation (`Event::Copy`/`Cut`/`Paste`) that cannot be arbitrarily rebound.
+pub const RESERVED: &[&str] = &[
+    "Escape",
+    "Enter",
+    "Tab",
+    "Shift+Tab",
+    "Backspace",
+    "Delete",
+    "Left",
+    "Right",
+    "Up",
+    "Down",
+    "Shift+Left",
+    "Shift+Right",
+    "Shift+Up",
+    "Shift+Down",
+    "Ctrl+Left",
+    "Ctrl+Right",
+    "Ctrl+Up",
+    "Ctrl+Down",
+    "Ctrl+Shift+Left",
+    "Ctrl+Shift+Right",
+    "Ctrl+Shift+Up",
+    "Ctrl+Shift+Down",
+    "Alt+Left",
+    "Alt+Right",
+    "Alt+Up",
+    "Alt+Down",
+    "Ctrl+C",
+    "Ctrl+X",
+    "Ctrl+V",
+];
+
+/// Workspace scope governing whether two actions can share a chord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Everywhere,
+    Schematic,
+    Board,
+    LibraryEditor,
+}
+
+/// Static catalog descriptor for one shortcut action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortcutSpec {
+    pub id: &'static str,
+    pub section: &'static str,
+    pub label: &'static str,
+    pub defaults: &'static [&'static str],
+    pub scope: Scope,
+    pub desktop_only: bool,
+    pub editable: bool,
+}
+
+/// Ordered section names shown in Preferences → Shortcuts.
+pub const SECTIONS: &[&str] = &["File", "Edit", "View", "Schematic", "Board", "Library Editors", "Assistant"];
+
+/// Static catalog of every shortcut registered in PCBCraft.
+pub const SHORTCUTS: &[ShortcutSpec] = &[
+    // File
+    ShortcutSpec { id: FILE_NEW, section: "File", label: "New project", defaults: &["Ctrl+N"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+    ShortcutSpec { id: FILE_OPEN, section: "File", label: "Open project", defaults: &["Ctrl+O"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+    ShortcutSpec { id: FILE_SAVE, section: "File", label: "Save / Publish", defaults: &["Ctrl+S"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+    ShortcutSpec { id: FILE_SAVE_AS, section: "File", label: "Save project as", defaults: &["Ctrl+Shift+S"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+    ShortcutSpec { id: FILE_PREFERENCES, section: "File", label: "Preferences", defaults: &["Ctrl+Comma"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    ShortcutSpec { id: FILE_COMMAND_SEARCH, section: "File", label: "Search commands", defaults: &["Ctrl+K"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+    ShortcutSpec { id: FILE_QUIT, section: "File", label: "Quit", defaults: &["Ctrl+Q"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+    // Edit
+    ShortcutSpec { id: EDIT_UNDO, section: "Edit", label: "Undo", defaults: &["Ctrl+Z"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    ShortcutSpec { id: EDIT_REDO, section: "Edit", label: "Redo", defaults: &["Ctrl+Y", "Ctrl+Shift+Z"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    ShortcutSpec { id: EDIT_COPY, section: "Edit", label: "Copy", defaults: &["Ctrl+C"], scope: Scope::Everywhere, desktop_only: false, editable: false },
+    ShortcutSpec { id: EDIT_CUT, section: "Edit", label: "Cut", defaults: &["Ctrl+X"], scope: Scope::Everywhere, desktop_only: false, editable: false },
+    ShortcutSpec { id: EDIT_PASTE, section: "Edit", label: "Paste", defaults: &["Ctrl+V"], scope: Scope::Everywhere, desktop_only: false, editable: false },
+    ShortcutSpec { id: EDIT_PASTE_OPTIONS, section: "Edit", label: "Paste options", defaults: &["Ctrl+Shift+V"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    ShortcutSpec { id: EDIT_DUPLICATE, section: "Edit", label: "Duplicate", defaults: &["Ctrl+D"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    ShortcutSpec { id: EDIT_SELECT_ALL, section: "Edit", label: "Select all", defaults: &["Ctrl+A"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    ShortcutSpec { id: EDIT_DELETE, section: "Edit", label: "Delete", defaults: &["Delete"], scope: Scope::Everywhere, desktop_only: false, editable: false },
+    // View
+    ShortcutSpec { id: VIEW_SWITCH_UNITS, section: "View", label: "Switch units", defaults: &["Ctrl+U"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    ShortcutSpec { id: VIEW_GRID_FINER, section: "View", label: "Finer grid", defaults: &["N"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    ShortcutSpec { id: VIEW_GRID_COARSER, section: "View", label: "Coarser grid", defaults: &["Shift+N"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    ShortcutSpec { id: VIEW_HIGHLIGHT_NET, section: "View", label: "Highlight net", defaults: &["Backtick"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    // Schematic
+    ShortcutSpec { id: SCHEMATIC_ADD_SYMBOL, section: "Schematic", label: "Add symbol", defaults: &["A"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_ADD_POWER, section: "Schematic", label: "Place power/ground", defaults: &["P"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_DRAW_WIRE, section: "Schematic", label: "Draw wire", defaults: &["W"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_ADD_TEXT, section: "Schematic", label: "Place text", defaults: &["T"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_ADD_LOCAL_LABEL, section: "Schematic", label: "Place local label", defaults: &["L"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_ADD_GLOBAL_LABEL, section: "Schematic", label: "Place global label", defaults: &["Ctrl+L"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_ADD_HIERARCHICAL_LABEL, section: "Schematic", label: "Place hierarchical label", defaults: &["H"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_ADD_SHEET, section: "Schematic", label: "Place hierarchical sheet", defaults: &["S"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_MOVE, section: "Schematic", label: "Move", defaults: &["M"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_GRAB, section: "Schematic", label: "Grab", defaults: &["G"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_ROTATE, section: "Schematic", label: "Rotate", defaults: &["R"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_MIRROR_X, section: "Schematic", label: "Mirror X", defaults: &["X"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_MIRROR_Y, section: "Schematic", label: "Mirror Y", defaults: &["Y"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_EDIT, section: "Schematic", label: "Edit fields", defaults: &["E"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_DATASHEET, section: "Schematic", label: "Open component datasheet", defaults: &["D"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_NO_CONNECT, section: "Schematic", label: "Mark no connect", defaults: &["Q"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    ShortcutSpec { id: SCHEMATIC_LEAVE_SHEET, section: "Schematic", label: "Leave sheet", defaults: &["Alt+Backspace"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    // Board
+    ShortcutSpec { id: BOARD_ROUTE, section: "Board", label: "Route track", defaults: &["X"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_VIA, section: "Board", label: "Place via", defaults: &["Ctrl+Shift+X"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_MEASURE, section: "Board", label: "Measure distance", defaults: &["Ctrl+Shift+M"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_POUR_COPPER, section: "Board", label: "Pour copper", defaults: &["B"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_REMOVE_POURS, section: "Board", label: "Remove pours", defaults: &["Ctrl+B"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_FRONT_LAYER, section: "Board", label: "Front copper layer", defaults: &["PageUp"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_BACK_LAYER, section: "Board", label: "Back copper layer", defaults: &["PageDown"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_NEXT_LAYER, section: "Board", label: "Next layer", defaults: &["Plus"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_PREV_LAYER, section: "Board", label: "Previous layer", defaults: &["Minus"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_MOVE, section: "Board", label: "Move", defaults: &["M"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_ROTATE_CCW, section: "Board", label: "Rotate counterclockwise", defaults: &["R"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_ROTATE_CW, section: "Board", label: "Rotate clockwise", defaults: &["Shift+R"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_FLIP, section: "Board", label: "Flip", defaults: &["F"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_SELECT_CONNECTED, section: "Board", label: "Select connected copper", defaults: &["U"], scope: Scope::Board, desktop_only: false, editable: true },
+    ShortcutSpec { id: BOARD_DRAG_TRACK, section: "Board", label: "Drag track segment", defaults: &["D"], scope: Scope::Board, desktop_only: false, editable: true },
+    // Library Editors
+    ShortcutSpec { id: LIBRARY_PLACE_PIN_PAD, section: "Library Editors", label: "Place pin / pad", defaults: &["P"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
+    ShortcutSpec { id: LIBRARY_PLACE_LINE, section: "Library Editors", label: "Draw line", defaults: &["L"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
+    ShortcutSpec { id: LIBRARY_PLACE_TEXT, section: "Library Editors", label: "Place text", defaults: &["T"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
+    ShortcutSpec { id: LIBRARY_PLACE_COURTYARD, section: "Library Editors", label: "Draw courtyard", defaults: &["C"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
+    ShortcutSpec { id: LIBRARY_MOVE, section: "Library Editors", label: "Move", defaults: &["M"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
+    ShortcutSpec { id: LIBRARY_ROTATE_CCW, section: "Library Editors", label: "Rotate counterclockwise", defaults: &["R"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
+    ShortcutSpec { id: LIBRARY_ROTATE_CW, section: "Library Editors", label: "Rotate clockwise", defaults: &["Shift+R"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
+    ShortcutSpec { id: LIBRARY_PROPERTIES, section: "Library Editors", label: "Properties", defaults: &["E"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
+    // Assistant
+    ShortcutSpec { id: ASSISTANT_TOGGLE, section: "Assistant", label: "Toggle Assistant", defaults: &["Ctrl+Shift+A"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+    ShortcutSpec { id: ASSISTANT_NEW_CHAT, section: "Assistant", label: "New Assistant chat", defaults: &["Ctrl+Shift+L"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+];
+
+/// Look up a shortcut specification by action id.
+pub fn find_spec(id: &str) -> Option<&'static ShortcutSpec> {
+    SHORTCUTS.iter().find(|spec| spec.id == id)
+}
+
+/// Iterator over catalog entries visible on the current target in `section`.
+pub fn entries_in_section(section: &str) -> impl Iterator<Item = &'static ShortcutSpec> {
+    entries_in_section_for_browser(section, cfg!(target_arch = "wasm32"))
+}
+
+/// Iterator over catalog entries in `section`, omitting desktop-only entries when `in_browser`.
+pub fn entries_in_section_for_browser(section: &str, in_browser: bool) -> impl Iterator<Item = &'static ShortcutSpec> {
+    SHORTCUTS.iter().filter(move |spec| spec.section == section && (!in_browser || !spec.desktop_only))
+}
+
+/// Workspace scope of `id`, defaulting to `Scope::Everywhere` for unknown ids.
+pub fn scope(id: &str) -> Scope {
+    find_spec(id).map_or(Scope::Everywhere, |spec| spec.scope)
+}
+
+/// Whether two workspace scopes conflict if assigned the same chord.
+pub fn scopes_clash(a: Scope, b: Scope) -> bool {
+    a == b || a == Scope::Everywhere || b == Scope::Everywhere
+}
+
+/// Whether two action ids cannot share a chord.
+pub fn clash(a: &str, b: &str) -> bool {
+    scopes_clash(scope(a), scope(b))
+}
+
+/// Error returned when a shortcut binding mutation is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BindError {
+    UnknownAction(String),
+    ReadOnly(&'static str),
+    InvalidKey(String),
+    Reserved(String),
+    TooManyKeys { id: &'static str, max: usize },
+    Conflict { key: String, holders: Vec<&'static str> },
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownAction(id) => write!(f, "unknown shortcut action `{id}`"),
+            Self::ReadOnly(id) => write!(f, "shortcut `{id}` cannot be rebound"),
+            Self::InvalidKey(key) => write!(f, "unknown shortcut key `{key}`"),
+            Self::Reserved(key) => write!(f, "{key} is reserved by PCBCraft"),
+            Self::TooManyKeys { id, max } => write!(f, "`{id}` already has the maximum of {max} shortcuts"),
+            Self::Conflict { key, holders } => {
+                let names: Vec<&str> = holders.iter().map(|id| find_spec(id).map_or(*id, |spec| spec.label)).collect();
+                write!(f, "{key} is already used by {}", names.join(", "))
+            }
+        }
+    }
+}
+
+impl std::error::Error for BindError {}
+
+/// Sparse shortcut override table. Only actions whose bindings differ from their defaults are
+/// stored; an empty `Vec` represents an explicitly unassigned action.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keymap {
+    pub custom: BTreeMap<String, Vec<String>>,
+}
+
+impl Keymap {
+    /// Parse sparse JSON overrides (`{ "<action_id>": "Ctrl+Shift+J" | ["K1","K2"] | "" }`).
+    /// Unknown actions, read-only actions, invalid/reserved keys, and entries beyond the bounds
+    /// (`MAX_PERSISTED_ENTRIES`, `MAX_KEY_BYTES`, `MAX_KEYS`) are safely dropped.
+    pub fn parse(text: &str) -> Self {
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            if !text.trim().is_empty() {
+                log::warn!("keymap: ignoring unreadable saved shortcuts");
+            }
+            return Self::default();
+        };
+        Self::load(&value)
+    }
+
+    /// Load sparse overrides from a parsed JSON value.
+    pub fn load(value: &Value) -> Self {
+        let mut keymap = Self::default();
+        let Some(object) = value.as_object() else {
+            return keymap;
+        };
+        for (id, entry) in object.iter().take(MAX_PERSISTED_ENTRIES) {
+            let Some(spec) = find_spec(id) else {
+                continue;
+            };
+            if !spec.editable {
+                continue;
+            }
+            let Some(keys) = saved_keys(entry) else {
+                continue;
+            };
+            keymap.set_keys(spec, keys);
+        }
+        keymap
+    }
+
+    /// Serialize only overrides differing from defaults as compact JSON.
+    pub fn prefs(&self) -> Value {
+        Value::Object(
+            self.custom
+                .iter()
+                .filter(|(id, keys)| find_spec(id).is_some_and(|spec| spec.editable && !keys_match_defaults(keys, spec.defaults)))
+                .map(|(id, keys)| (id.clone(), keys_value(keys)))
+                .collect(),
+        )
+    }
+
+    /// Serialize sparse overrides to JSON text for `eframe::Storage`.
+    pub fn to_text(&self) -> String {
+        serde_json::to_string(&self.prefs()).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Primary effective chord for `id` (the first binding shown in menus, tooltips, and ribbons).
+    pub fn effective(&self, id: &str) -> Option<String> {
+        self.keys(id).into_iter().next()
+    }
+
+    /// All effective canonical chords for `id` (user overrides if present, else static defaults).
+    pub fn keys(&self, id: &str) -> Vec<String> {
+        if let Some(custom) = self.custom.get(id) {
+            return custom.clone();
+        }
+        find_spec(id).map_or_else(Vec::new, |spec| spec.defaults.iter().map(|k| (*k).to_owned()).collect())
+    }
+
+    /// Primary platform-formatted chord label for menus, buttons, and ribbon hints.
+    pub fn display_for(&self, id: &str) -> Option<String> {
+        self.effective(id).map(|key| pcbcraft_chrome::chord_label(&key))
+    }
+
+    /// Primary platform-formatted chord label, or `""` when unassigned.
+    pub fn display_or_empty(&self, id: &str) -> String {
+        self.display_for(id).unwrap_or_default()
+    }
+
+    /// Primary platform-formatted chord label for an explicit platform (`mac = true` for macOS).
+    pub fn display_for_platform(&self, id: &str, mac: bool) -> Option<String> {
+        self.effective(id).map(|key| pcbcraft_chrome::chord_label_for_platform(&key, mac))
+    }
+
+    /// All platform-formatted chord labels for `id` (e.g. for Preferences → Shortcuts).
+    pub fn display_all_for(&self, id: &str) -> Vec<String> {
+        self.keys(id).into_iter().map(|key| pcbcraft_chrome::chord_label(&key)).collect()
+    }
+
+    /// All platform-formatted chord labels for `id` on an explicit platform.
+    pub fn display_all_for_platform(&self, id: &str, mac: bool) -> Vec<String> {
+        self.keys(id).into_iter().map(|key| pcbcraft_chrome::chord_label_for_platform(&key, mac)).collect()
+    }
+
+    /// Action IDs currently bound to canonical chord `key`.
+    pub fn commands_for(&self, key: &str) -> Vec<&'static str> {
+        SHORTCUTS
+            .iter()
+            .filter(|spec| {
+                let effective = self.keys_slice(spec);
+                effective.iter().any(|k| k == key)
+            })
+            .map(|spec| spec.id)
+            .collect()
+    }
+
+    fn keys_slice<'a>(&'a self, spec: &'static ShortcutSpec) -> Vec<&'a str> {
+        match self.custom.get(spec.id) {
+            Some(custom) => custom.iter().map(String::as_str).collect(),
+            None => spec.defaults.to_vec(),
+        }
+    }
+
+    /// Whether a canonical chord string matches any effective binding of `id`.
+    pub fn matches_chord(&self, id: &str, chord: &str) -> bool {
+        match self.custom.get(id) {
+            Some(custom) => custom.iter().any(|k| k == chord),
+            None => find_spec(id).is_some_and(|spec| spec.defaults.contains(&chord)),
+        }
+    }
+
+    /// Whether a single pressed `(key, modifiers)` event matches `id`.
+    /// Also honors `Shift+Plus` and `Shift+Equals` for actions bound to `"Plus"` (standard US
+    /// keyboard `+`) whenever no action is explicitly bound to those shifted chords.
+    pub fn matches_key_event(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers) -> bool {
+        let name = key_name(key, modifiers);
+        if self.matches_chord(id, &name) {
+            return true;
+        }
+        if matches!(name.as_str(), "Shift+Plus" | "Shift+Equals")
+            && self.matches_chord(id, "Plus")
+            && self.commands_for(&name).is_empty()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Whether `input` contains a pressed key event matching `id` (without consuming it).
+    pub fn matches(&self, id: &str, input: &egui::InputState) -> bool {
+        chord_keys(input).into_iter().any(|event| event.pressed && self.matches_key_event(id, event.key, event.modifiers))
+    }
+
+    /// Consume the first pressed key event matching `id` in `ctx`.
+    pub fn consume(&self, ctx: &egui::Context, id: &str) -> bool {
+        ctx.input_mut(|input| self.consume_in_input(input, id))
+    }
+
+    /// Consume the first pressed key event matching `id` in `input`.
+    pub fn consume_in_input(&self, input: &mut egui::InputState, id: &str) -> bool {
+        self.consume_in_input_on(input, id, cfg!(target_os = "windows"), false)
+    }
+
+    /// Like [`Self::consume_in_input`], optionally permitting physical `Ctrl` to be held to bypass
+    /// the routing grid when the action's chord does not itself use `Ctrl`.
+    pub fn consume_in_input_allowing_ctrl_bypass(&self, input: &mut egui::InputState, id: &str, allow_ctrl_bypass: bool) -> bool {
+        self.consume_in_input_on(input, id, cfg!(target_os = "windows"), allow_ctrl_bypass)
+    }
+
+    fn consume_in_input_on(&self, input: &mut egui::InputState, id: &str, windows: bool, allow_ctrl_bypass: bool) -> bool {
+        let mut altgr = altgr_at_start(input);
+        let mut matched_index = None;
+        for (index, event) in input.events.iter().enumerate() {
+            let egui::Event::Key { key, pressed, modifiers, .. } = event else {
+                continue;
+            };
+            if *key == egui::Key::AltRight {
+                altgr = *pressed;
+            }
+            if !*pressed {
+                continue;
+            }
+            let normalized = if Modifier::of(*key).is_some() { *modifiers } else { with_altgr(*modifiers, altgr, windows) };
+            if self.matches_key_event(id, *key, normalized) {
+                matched_index = Some(index);
+                break;
+            }
+            if allow_ctrl_bypass && normalized.ctrl && !normalized.mac_cmd {
+                let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
+                if self.matches_key_event(id, *key, stripped) {
+                    matched_index = Some(index);
+                    break;
+                }
+            }
+        }
+        if let Some(index) = matched_index {
+            input.events.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replace all keys of `id` with `key` (or clear `id` when `key` is `""`).
+    pub fn bind(&mut self, id: &str, key: &str, replace: bool) -> Result<(), BindError> {
+        self.bind_at(id, None, key, replace)
+    }
+
+    /// Assign `key` to `id`: as its only key (`slot: None`), or replacing/adding at `slot`
+    /// (`""` at a slot removes that key). Refused for unknown, read-only, invalid, or reserved
+    /// keys, when exceeding `MAX_KEYS`, or when another clashing action holds `key` unless
+    /// `replace` is `true` (which removes `key` from those clashing actions).
+    pub fn bind_at(&mut self, id: &str, slot: Option<usize>, key: &str, replace: bool) -> Result<(), BindError> {
+        let spec = find_spec(id).ok_or_else(|| BindError::UnknownAction(id.to_owned()))?;
+        if !spec.editable {
+            return Err(BindError::ReadOnly(spec.id));
+        }
+        let canonical = if key.is_empty() {
+            String::new()
+        } else {
+            canonical_key(key).ok_or_else(|| BindError::InvalidKey(key.to_owned()))?
+        };
+        let key = canonical.as_str();
+        if !key.is_empty() && is_reserved(key) {
+            return Err(BindError::Reserved(canonical));
+        }
+        let mut list = self.keys(spec.id);
+        if slot.is_some_and(|n| n >= list.len()) && list.len() >= MAX_KEYS {
+            return Err(BindError::TooManyKeys { id: spec.id, max: MAX_KEYS });
+        }
+        if !key.is_empty() {
+            let holders: Vec<&'static str> = self.commands_for(key).into_iter().filter(|other| *other != spec.id && clash(other, spec.id)).collect();
+            if !holders.is_empty() {
+                if !replace || holders.iter().any(|holder| find_spec(holder).is_some_and(|s| !s.editable)) {
+                    return Err(BindError::Conflict { key: canonical, holders });
+                }
+                for other in holders {
+                    if let Some(other_spec) = find_spec(other) {
+                        let mut theirs = self.keys(other);
+                        theirs.retain(|existing| existing != key);
+                        self.set_keys(other_spec, theirs);
+                    }
+                }
+            }
+        }
+        match slot {
+            None => list = if key.is_empty() { Vec::new() } else { vec![key.to_owned()] },
+            Some(n) if n < list.len() && key.is_empty() => {
+                list.remove(n);
+            }
+            Some(n) => match list.get_mut(n) {
+                Some(existing) => *existing = key.to_owned(),
+                None if !key.is_empty() => list.push(key.to_owned()),
+                None => {}
+            },
+        }
+        let mut unique = Vec::new();
+        for item in list {
+            if !item.is_empty() && !unique.contains(&item) {
+                unique.push(item);
+            }
+        }
+        self.set_keys(spec, unique);
+        Ok(())
+    }
+
+    /// Clear all bindings for `id` (explicitly unassigned).
+    pub fn clear(&mut self, id: &str) -> Result<(), BindError> {
+        self.bind(id, "", false)
+    }
+
+    /// Restore `id` to its default bindings.
+    pub fn reset(&mut self, id: &str) {
+        self.custom.remove(id);
+    }
+
+    /// Restore every action to its default bindings.
+    pub fn reset_all(&mut self) {
+        self.custom.clear();
+    }
+
+    fn set_keys(&mut self, spec: &'static ShortcutSpec, keys: Vec<String>) {
+        if keys_match_defaults(&keys, spec.defaults) {
+            self.custom.remove(spec.id);
+        } else {
+            self.custom.insert(spec.id.to_owned(), keys);
+        }
+    }
+}
+
+/// Whether `key` (in canonical form) is reserved and cannot be bound.
+pub fn is_reserved(key: &str) -> bool {
+    RESERVED.contains(&key)
+}
+
+fn keys_match_defaults(keys: &[String], defaults: &[&str]) -> bool {
+    keys.len() == defaults.len() && keys.iter().map(String::as_str).eq(defaults.iter().copied())
+}
+
+/// A command's keys as persisted in sparse JSON: `""` (unassigned), one string, or an array.
+fn keys_value(keys: &[String]) -> Value {
+    match keys {
+        [] => json!(""),
+        [key] => json!(key),
+        _ => json!(keys),
+    }
+}
+
+/// Decode one persisted override value (`""`, a single chord string, or an array of chords).
+fn saved_keys(v: &Value) -> Option<Vec<String>> {
+    let raw: Vec<&str> = match v {
+        Value::String(key) => vec![key.as_str()],
+        Value::Array(keys) => keys.iter().filter_map(Value::as_str).filter(|k| !k.is_empty()).take(MAX_KEYS).collect(),
+        _ => return None,
+    };
+    if raw.iter().any(|key| key.len() > MAX_KEY_BYTES) {
+        log::warn!("keymap: saved shortcut exceeds {MAX_KEY_BYTES} bytes; binding ignored");
+        return None;
+    }
+    if matches!(v, Value::String(s) if s.is_empty()) || matches!(v, Value::Array(a) if a.is_empty()) {
+        return Some(Vec::new());
+    }
+    let mut keys = Vec::new();
+    for key in raw.into_iter().filter(|key| !key.is_empty()) {
+        let Some(canonical) = canonical_key(key).filter(|k| !is_reserved(k)) else {
+            log::warn!("keymap: invalid or reserved saved shortcut ignored");
+            continue;
+        };
+        if !keys.contains(&canonical) {
+            keys.push(canonical);
+        }
+    }
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
+/// Canonicalize a chord string independent of case and modifier order.
+/// Keeps the primary Ctrl/Cmd alias (`Ctrl+`), explicit `Ctrl+Cmd+` when both are held on macOS,
+/// `Alt+`, `Shift+`, and normalized modifier-key names.
+pub fn canonical_key(text: &str) -> Option<String> {
+    chord(text).map(|shortcut| key_name(shortcut.logical_key, shortcut.modifiers))
+}
+
+/// Parse a chord string into an `egui::KeyboardShortcut`.
+pub fn chord(text: &str) -> Option<egui::KeyboardShortcut> {
+    if text.len() > MAX_KEY_BYTES {
+        return None;
+    }
+    let text = text.trim();
+    if text.is_empty() || (text.starts_with('+') && text != "+") {
+        return None;
+    }
+    let (prefix, name) = if text == "+" {
+        ("", "+")
+    } else if let Some(prefix) = text.strip_suffix("++") {
+        (prefix, "+")
+    } else {
+        text.rsplit_once('+').unwrap_or(("", text))
+    };
+    let mut mods = egui::Modifiers::NONE;
+    if !prefix.is_empty() {
+        for part in prefix.split('+') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => mods.ctrl = true,
+                "cmd" | "command" => mods.mac_cmd = true,
+                "alt" | "option" => mods.alt = true,
+                "shift" => mods.shift = true,
+                _ => return None,
+            }
+        }
+    }
+    mods.command = mods.ctrl || mods.mac_cmd;
+    let name = name.trim();
+    let key = match name.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" if !mods.ctrl && !mods.mac_cmd => egui::Key::ControlLeft,
+        "cmd" | "command" if !mods.ctrl && !mods.mac_cmd => egui::Key::SuperLeft,
+        "alt" | "option" if !mods.alt => egui::Key::AltLeft,
+        "shift" if !mods.shift => egui::Key::ShiftLeft,
+        "esc" => egui::Key::Escape,
+        "return" => egui::Key::Enter,
+        _ => egui::Key::ALL.iter().copied().find(|key| key.name().eq_ignore_ascii_case(name)).or_else(|| egui::Key::from_name(name))?,
+    };
+    Some(egui::KeyboardShortcut::new(mods, key))
+}
+
+/// Format a key press as its canonical chord name: `E`, `Shift+E`, `Ctrl+Alt+K`, `F5`, `Delete`.
+pub fn key_name(key: egui::Key, mods: egui::Modifiers) -> String {
+    let modifier = Modifier::of(key);
+    let mut s = modifier_prefix(mods, modifier);
+    s.push_str(modifier.map_or_else(|| key.name(), |m| m.name()));
+    s
+}
+
+/// Format modifier prefixes before a key name, omitting the key's own modifier when the key
+/// itself is a modifier.
+pub fn modifier_prefix(mods: egui::Modifiers, modifier: Option<Modifier>) -> String {
+    let mut s = String::new();
+    if (mods.command || mods.ctrl) && modifier != Some(Modifier::Ctrl) {
+        s.push_str("Ctrl+");
+    }
+    // Keep the Ctrl/Cmd alias for primary chords, while preserving physical Ctrl+Cmd on macOS.
+    if mods.mac_cmd && mods.ctrl && modifier != Some(Modifier::Ctrl) {
+        s.push_str("Cmd+");
+    }
+    if mods.alt && modifier != Some(Modifier::Alt) {
+        s.push_str("Alt+");
+    }
+    if mods.shift && modifier != Some(Modifier::Shift) {
+        s.push_str("Shift+");
+    }
+    s
+}
+
+/// A key event as shortcut dispatch sees it ([`chord_keys`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ChordKey {
+    pub key: egui::Key,
+    pub pressed: bool,
+    pub repeat: bool,
+    /// Raw modifiers egui reported with the key.
+    pub raw: egui::Modifiers,
+    /// Normalized modifiers with Windows AltGr mapped to Ctrl+Alt ([`with_altgr`]).
+    pub modifiers: egui::Modifiers,
+}
+
+/// Normalize Windows AltGr (`AltRight` held without explicit `alt`/`ctrl`/`mac_cmd` flags) to
+/// `Ctrl+Alt` for shortcut matching while leaving text input and non-Windows platforms unchanged.
+pub fn with_altgr(mods: egui::Modifiers, altgr: bool, windows: bool) -> egui::Modifiers {
+    if windows && altgr && !mods.alt && !mods.ctrl && !mods.mac_cmd {
+        egui::Modifiers { alt: true, ctrl: true, command: true, ..mods }
+    } else {
+        mods
+    }
+}
+
+/// Whether `AltRight` was already down before the frame's first event.
+fn altgr_at_start(input: &egui::InputState) -> bool {
+    input
+        .events
+        .iter()
+        .find_map(|e| match e {
+            egui::Event::Key { key: egui::Key::AltRight, pressed, .. } => Some(!pressed),
+            _ => None,
+        })
+        .unwrap_or_else(|| input.keys_down.contains(&egui::Key::AltRight))
+}
+
+/// The frame's key events in order with Windows AltGr normalized to `Ctrl+Alt`.
+pub fn chord_keys(input: &egui::InputState) -> Vec<ChordKey> {
+    chord_keys_on(input, cfg!(target_os = "windows"))
+}
+
+/// Platform-parameterized variant of [`chord_keys`] for deterministic testing.
+pub fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
+    let mut altgr = altgr_at_start(input);
+    input
+        .events
+        .iter()
+        .filter_map(|e| {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = e else {
+                return None;
+            };
+            if *key == egui::Key::AltRight {
+                altgr = *pressed;
+            }
+            let raw = *modifiers;
+            let modifiers = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
+            Some(ChordKey { key: *key, pressed: *pressed, repeat: *repeat, raw, modifiers })
+        })
+        .collect()
+}
+
+/// Collapsed modifier category for a physical modifier key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Modifier {
+    Ctrl,
+    Alt,
+    Shift,
+}
+
+impl Modifier {
+    pub fn of(key: egui::Key) -> Option<Self> {
+        match key {
+            egui::Key::ShiftLeft | egui::Key::ShiftRight => Some(Self::Shift),
+            egui::Key::ControlLeft | egui::Key::ControlRight => Some(Self::Ctrl),
+            egui::Key::AltLeft | egui::Key::AltRight => Some(Self::Alt),
+            egui::Key::SuperLeft | egui::Key::SuperRight => Some(Self::Ctrl),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ctrl => "Ctrl",
+            Self::Alt => "Alt",
+            Self::Shift => "Shift",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_chord_parsing_and_platform_formatting() {
+        assert_eq!(canonical_key("shift+ctrl+z").as_deref(), Some("Ctrl+Shift+Z"));
+        assert_eq!(canonical_key("cmd+s").as_deref(), Some("Ctrl+S"));
+        assert_eq!(canonical_key("option+alt+k").as_deref(), Some("Alt+K"));
+        assert_eq!(canonical_key("ctrl+cmd+k").as_deref(), Some("Ctrl+Cmd+K"));
+        assert_eq!(canonical_key("ctrl++").as_deref(), Some("Ctrl+Plus"));
+        assert_eq!(canonical_key("+").as_deref(), Some("Plus"));
+        assert_eq!(canonical_key("`").as_deref(), Some("Backtick"));
+        assert_eq!(canonical_key("esc").as_deref(), Some("Escape"));
+        assert_eq!(canonical_key("return").as_deref(), Some("Enter"));
+        assert_eq!(canonical_key("ArrowLeft").as_deref(), Some("Left"));
+
+        // Invalid strings are rejected.
+        assert_eq!(canonical_key(""), None);
+        assert_eq!(canonical_key("   "), None);
+        assert_eq!(canonical_key("+A"), None);
+        assert_eq!(canonical_key("Hyper+A"), None);
+        assert_eq!(canonical_key("Ctrl+NotAKey"), None);
+        assert_eq!(canonical_key(&"A".repeat(MAX_KEY_BYTES + 1)), None);
+
+        // Platform chord formatting via solidcraft_ui_kit::chord_label_for_platform.
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", true), "Cmd+Shift+S");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", true), "Option+Backspace");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Cmd+K", true), "Ctrl+Cmd+K");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", false), "Ctrl+Shift+S");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", false), "Alt+Backspace");
+    }
+
+    #[test]
+    fn windows_altgr_normalizes_to_ctrl_alt_only_on_windows() {
+        let none = egui::Modifiers::NONE;
+        let win = with_altgr(none, true, true);
+        assert!(win.ctrl && win.alt && win.command);
+        assert_eq!(key_name(egui::Key::Q, win), "Ctrl+Alt+Q");
+        // Non-Windows platforms and non-AltGr events stay untouched.
+        assert_eq!(with_altgr(none, true, false), none);
+        assert_eq!(with_altgr(none, false, true), none);
+        let alt_only = egui::Modifiers::ALT;
+        assert_eq!(with_altgr(alt_only, true, true), alt_only);
+
+        let mut input = egui::InputState::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::AltRight,
+            physical_key: Some(egui::Key::AltRight),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: Some(egui::Key::Q),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let win_keys = chord_keys_on(&input, true);
+        assert_eq!(win_keys.len(), 2);
+        // Modifier key itself keeps its raw modifiers; ordinary key gets Ctrl+Alt.
+        assert_eq!(key_name(win_keys[0].key, win_keys[0].modifiers), "Alt");
+        assert_eq!(key_name(win_keys[1].key, win_keys[1].modifiers), "Ctrl+Alt+Q");
+
+        let linux_keys = chord_keys_on(&input, false);
+        assert_eq!(key_name(linux_keys[1].key, linux_keys[1].modifiers), "Q");
+    }
+
+    #[test]
+    fn scope_clash_matrix_and_replace_transfer() {
+        // Distinct workspace scopes may share keys.
+        assert!(!clash(SCHEMATIC_MIRROR_X, BOARD_ROUTE));
+        assert!(!clash(SCHEMATIC_ADD_POWER, LIBRARY_PLACE_PIN_PAD));
+        assert!(!clash(BOARD_MOVE, LIBRARY_MOVE));
+        assert!(!clash(SCHEMATIC_MOVE, BOARD_MOVE));
+
+        // Same workspace or Everywhere clashes.
+        assert!(clash(SCHEMATIC_MOVE, SCHEMATIC_ROTATE));
+        assert!(clash(BOARD_MOVE, BOARD_FLIP));
+        assert!(clash(LIBRARY_MOVE, LIBRARY_PROPERTIES));
+        assert!(clash(EDIT_UNDO, SCHEMATIC_MOVE));
+        assert!(clash(EDIT_UNDO, BOARD_MOVE));
+        assert!(clash(EDIT_UNDO, LIBRARY_MOVE));
+        assert!(clash(FILE_SAVE, EDIT_UNDO));
+
+        let mut km = Keymap::default();
+        // Binding a Schematic action onto a key only held by Board succeeds without replace.
+        assert_eq!(km.bind(SCHEMATIC_ADD_SYMBOL, "F", false), Ok(()));
+        assert_eq!(km.effective(SCHEMATIC_ADD_SYMBOL).as_deref(), Some("F"));
+        assert_eq!(km.effective(BOARD_FLIP).as_deref(), Some("F"));
+
+        // Binding onto a same-workspace key fails without replace, then transfers with replace.
+        assert_eq!(
+            km.bind(SCHEMATIC_DRAW_WIRE, "R", false),
+            Err(BindError::Conflict { key: "R".to_owned(), holders: vec![SCHEMATIC_ROTATE] })
+        );
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "R", true), Ok(()));
+        assert_eq!(km.effective(SCHEMATIC_DRAW_WIRE).as_deref(), Some("R"));
+        assert_eq!(km.effective(SCHEMATIC_ROTATE), None);
+
+        // Binding an Everywhere action onto a key held in multiple workspaces conflicts with all.
+        assert_eq!(km.bind(VIEW_GRID_FINER, "M", false), Err(BindError::Conflict {
+            key: "M".to_owned(),
+            holders: vec![SCHEMATIC_MOVE, BOARD_MOVE, LIBRARY_MOVE],
+        }));
+        assert_eq!(km.bind(VIEW_GRID_FINER, "M", true), Ok(()));
+        assert_eq!(km.effective(SCHEMATIC_MOVE), None);
+        assert_eq!(km.effective(BOARD_MOVE), None);
+        assert_eq!(km.effective(LIBRARY_MOVE), None);
+    }
+
+    #[test]
+    fn reserved_and_read_only_bindings_are_rejected() {
+        let mut km = Keymap::default();
+        for key in RESERVED {
+            assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, key, true), Err(BindError::Reserved((*key).to_owned())), "expected reserved: {key}");
+        }
+        assert_eq!(km.bind(EDIT_COPY, "Ctrl+Shift+C", true), Err(BindError::ReadOnly(EDIT_COPY)));
+        assert_eq!(km.bind("nonexistent.action", "J", false), Err(BindError::UnknownAction("nonexistent.action".to_owned())));
+    }
+
+    #[test]
+    fn multi_key_limit_clear_and_reset() {
+        let mut km = Keymap::default();
+        assert_eq!(km.bind_at(SCHEMATIC_DRAW_WIRE, Some(1), "F1", false), Ok(()));
+        assert_eq!(km.keys(SCHEMATIC_DRAW_WIRE), vec!["W", "F1"]);
+        for (slot, key) in [(2, "F2"), (3, "F3"), (4, "F4"), (5, "F5"), (6, "F6"), (7, "F7")] {
+            assert_eq!(km.bind_at(SCHEMATIC_DRAW_WIRE, Some(slot), key, false), Ok(()));
+        }
+        assert_eq!(km.keys(SCHEMATIC_DRAW_WIRE).len(), MAX_KEYS);
+        assert_eq!(
+            km.bind_at(SCHEMATIC_DRAW_WIRE, Some(MAX_KEYS), "F8", false),
+            Err(BindError::TooManyKeys { id: SCHEMATIC_DRAW_WIRE, max: MAX_KEYS })
+        );
+        // Removing one slot keeps the rest.
+        assert_eq!(km.bind_at(SCHEMATIC_DRAW_WIRE, Some(1), "", false), Ok(()));
+        assert_eq!(km.keys(SCHEMATIC_DRAW_WIRE).len(), MAX_KEYS - 1);
+        // Clear makes it unassigned; reset restores default and removes override.
+        assert_eq!(km.clear(SCHEMATIC_DRAW_WIRE), Ok(()));
+        assert_eq!(km.keys(SCHEMATIC_DRAW_WIRE), Vec::<String>::new());
+        assert!(km.custom.contains_key(SCHEMATIC_DRAW_WIRE));
+        km.reset(SCHEMATIC_DRAW_WIRE);
+        assert_eq!(km.keys(SCHEMATIC_DRAW_WIRE), vec!["W"]);
+        assert!(!km.custom.contains_key(SCHEMATIC_DRAW_WIRE));
+
+        assert_eq!(km.bind(BOARD_ROUTE, "J", false), Ok(()));
+        km.reset_all();
+        assert!(km.custom.is_empty());
+    }
+
+    #[test]
+    fn sparse_json_round_trip_and_sanitization() {
+        let mut km = Keymap::default();
+        // Default keymap serializes as empty object.
+        assert_eq!(km.to_text(), "{}");
+        assert_eq!(Keymap::parse(&km.to_text()), Keymap::default());
+
+        // Single binding, multi-key array, and cleared ("") binding round-trip sparsely.
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+        assert_eq!(km.bind_at(EDIT_REDO, Some(2), "Ctrl+Shift+Y", false), Ok(()));
+        assert_eq!(km.clear(BOARD_FLIP), Ok(()));
+        // Binding back to default omits from serialized map.
+        assert_eq!(km.bind(SCHEMATIC_ADD_SYMBOL, "A", false), Ok(()));
+        assert!(!km.custom.contains_key(SCHEMATIC_ADD_SYMBOL));
+
+        let saved = km.to_text();
+        let parsed_val: Value = match serde_json::from_str(&saved) {
+            Ok(v) => v,
+            Err(err) => {
+                assert!(err.to_string().is_empty(), "valid json expected");
+                return;
+            }
+        };
+        assert_eq!(parsed_val[SCHEMATIC_DRAW_WIRE], json!("J"));
+        assert_eq!(parsed_val[EDIT_REDO], json!(["Ctrl+Y", "Ctrl+Shift+Z", "Ctrl+Shift+Y"]));
+        assert_eq!(parsed_val[BOARD_FLIP], json!(""));
+        assert!(parsed_val.get(SCHEMATIC_ADD_SYMBOL).is_none());
+        assert_eq!(Keymap::parse(&saved), km);
+
+        // Corrupt JSON, unknown actions, reserved keys, read-only overrides, oversized keys,
+        // and > MAX_PERSISTED_ENTRIES are safely ignored.
+        assert_eq!(Keymap::parse("not json"), Keymap::default());
+        assert_eq!(Keymap::parse("[]"), Keymap::default());
+        let dirty = json!({
+            "unknown.id": "J",
+            EDIT_COPY: "Ctrl+Shift+C",
+            SCHEMATIC_DRAW_WIRE: "Escape",
+            BOARD_ROUTE: "ctrl+shift+j",
+            BOARD_MOVE: ["InvalidKey", "Ctrl+C", "F9", "f9"],
+            SCHEMATIC_MOVE: "A".repeat(MAX_KEY_BYTES + 1),
+        });
+        let loaded = Keymap::load(&dirty);
+        assert!(!loaded.custom.contains_key("unknown.id"));
+        assert!(!loaded.custom.contains_key(EDIT_COPY));
+        assert!(!loaded.custom.contains_key(SCHEMATIC_DRAW_WIRE));
+        assert!(!loaded.custom.contains_key(SCHEMATIC_MOVE));
+        assert_eq!(loaded.effective(BOARD_ROUTE).as_deref(), Some("Ctrl+Shift+J"));
+        assert_eq!(loaded.keys(BOARD_MOVE), vec!["F9"]);
+
+        // Entry count cap: 2005 unknown entries before a valid one are capped at 2000.
+        let mut huge = serde_json::Map::new();
+        for i in 0..=MAX_PERSISTED_ENTRIES {
+            huge.insert(format!("z_unknown_{i:04}"), json!("J"));
+        }
+        assert!(Keymap::load(&Value::Object(huge)).custom.is_empty());
+    }
+
+    #[test]
+    fn catalog_has_no_default_clashes_and_every_default_is_canonical() {
+        let mut ids = std::collections::BTreeSet::new();
+        for spec in SHORTCUTS {
+            assert!(ids.insert(spec.id), "duplicate shortcut id: {}", spec.id);
+            assert!(SECTIONS.contains(&spec.section), "unknown section {} for {}", spec.section, spec.id);
+            for key in spec.defaults {
+                assert_eq!(canonical_key(key).as_deref(), Some(*key), "default key not canonical for {}: {key}", spec.id);
+                if spec.editable {
+                    assert!(!is_reserved(key), "editable default {} is reserved: {key}", spec.id);
+                }
+            }
+        }
+        for (i, a) in SHORTCUTS.iter().enumerate() {
+            for b in &SHORTCUTS[i + 1..] {
+                if !scopes_clash(a.scope, b.scope) {
+                    continue;
+                }
+                for key in a.defaults {
+                    assert!(!b.defaults.contains(key), "default clash on `{key}` between `{}` ({:?}) and `{}` ({:?})", a.id, a.scope, b.id, b.scope);
+                }
+            }
+        }
+        // wasm32 omits desktop-only entries cleanly.
+        assert!(entries_in_section_for_browser("File", true).all(|s| !s.desktop_only));
+        assert!(entries_in_section_for_browser("Assistant", true).next().is_none());
+        assert!(entries_in_section_for_browser("Assistant", false).next().is_some());
+    }
+}

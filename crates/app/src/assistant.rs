@@ -33,8 +33,6 @@ use serde::{Deserialize, Serialize};
 use chat::{Chat, Item, State};
 use settings::Settings;
 
-pub(super) const TOGGLE: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::A);
-const NEW_CHAT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::L);
 /// Longest tool input or output shown on its card.
 const MAX_TOOL_DETAIL: usize = 2000;
 
@@ -148,13 +146,13 @@ impl Assistant {
     }
 
     /// Handle chat shortcuts and return whether the conversation owns the editing keys.
-    pub(super) fn shortcuts(&mut self, ctx: &Context) -> bool {
+    pub(super) fn shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap) -> bool {
         if ctx.input(|input| input.pointer.any_pressed()) {
             self.keyboard_active = self.panel_rect.zip(ctx.pointer_interact_pos()).is_some_and(|(rect, point)| rect.contains(point));
         }
         let owns_keys = self.keyboard_active || ctx.memory(|memory| memory.has_focus(egui::Id::unique("assistant_draft_input")));
         if owns_keys {
-            self.chat_shortcuts(ctx);
+            self.chat_shortcuts(ctx, keymap);
         }
         owns_keys
     }
@@ -223,7 +221,15 @@ impl Assistant {
     /// view. Held tool calls the person answers are handed to the editor through
     /// [`Self::take_answers`]; the conversation itself never edits the session.
     /// `has_document` also admits independent library workspaces without a project.
-    pub(super) fn show(&mut self, ctx: &Context, workspace: Option<Rect>, session: &Session, can_edit: bool, has_document: bool) {
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        workspace: Option<Rect>,
+        session: &Session,
+        can_edit: bool,
+        has_document: bool,
+        keymap: &crate::keymap::Keymap,
+    ) {
         self.sync_project(session);
         if !self.settings.show_features {
             return;
@@ -252,7 +258,7 @@ impl Assistant {
                 }
                 None
             }
-            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document),
+            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document, keymap),
             Visibility::Open => {
                 let mut dock = self.dock;
                 let ready = matches!(self.chat.state, State::Ready | State::Running);
@@ -271,7 +277,14 @@ impl Assistant {
     }
 
     /// Move the conversation into a native viewport and remember where it was on this run.
-    fn show_window(&mut self, ctx: &Context, session: &Session, can_edit: bool, has_document: bool) -> Option<chrome::Action> {
+    fn show_window(
+        &mut self,
+        ctx: &Context,
+        session: &Session,
+        can_edit: bool,
+        has_document: bool,
+        keymap: &crate::keymap::Keymap,
+    ) -> Option<chrome::Action> {
         let title = session.project().map_or_else(|| "Assistant".to_owned(), |p| format!("{} — Assistant", p.name));
         let mut builder = egui::ViewportBuilder::default().with_title(title).with_min_inner_size([320.0, 320.0]);
         if !self.window_placed {
@@ -293,10 +306,10 @@ impl Assistant {
                 {
                     self.window_place = Some((outer.min, inner.size()));
                 }
-                if close || ui.ctx().input_mut(|input| input.consume_shortcut(&TOGGLE)) {
+                if close || keymap.consume(ui.ctx(), crate::keymap::ASSISTANT_TOGGLE) {
                     return Some(chrome::Action::Close);
                 }
-                self.chat_shortcuts(ui.ctx());
+                self.chat_shortcuts(ui.ctx(), keymap);
             } else {
                 self.panel_rect = Some(ui.max_rect());
             }
@@ -307,8 +320,8 @@ impl Assistant {
     }
 
     /// Keep new-chat and stop shortcuts inside the conversation when it owns the keyboard.
-    fn chat_shortcuts(&mut self, ctx: &Context) {
-        if ctx.input_mut(|input| input.consume_shortcut(&NEW_CHAT)) {
+    fn chat_shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap) {
+        if keymap.consume(ctx, crate::keymap::ASSISTANT_NEW_CHAT) {
             self.request_new_chat();
         }
         if self.chat.state == State::Running && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -1061,7 +1074,7 @@ mod tests {
         click(&mut harness, "Minimize Assistant");
         click(&mut harness, "Expand Assistant");
         click(&mut harness, "Close Assistant");
-        harness.key_press_modifiers(TOGGLE.modifiers, TOGGLE.logical_key);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::A);
         harness.run();
         assert_eq!(harness.state().assistant.draft, "Explain this schematic");
         assert!(!harness.state().assistant.chat.connected());

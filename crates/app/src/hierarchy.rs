@@ -433,6 +433,7 @@ pub(super) fn input(
     enabled: bool,
     selected: Option<(Kind, u64)>,
     filters: crate::selection_filters::Filters,
+    keymap: &crate::keymap::Keymap,
 ) -> Option<Option<Click>> {
     if let Some(Tool::SheetGesture { drag, .. }) = tool {
         let lost = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
@@ -512,15 +513,21 @@ pub(super) fn input(
         && kind.allowed(filters)
         && let Some(menu) =
             pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:hierarchy:{}", view.0, kind.object_id(id)), |ui| {
+                let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
+                let move_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE);
                 let rows = if kind == Kind::Sheet {
                     vec![
                         ("Enter Sheet", "", Action::Enter),
-                        ("Rename Sheet…", "E", Action::Edit),
-                        ("Move", "M", Action::Move),
+                        ("Rename Sheet…", edit_key.as_str(), Action::Edit),
+                        ("Move", move_key.as_str(), Action::Move),
                         ("Remove Sheet Symbol", "Del", Action::Delete),
                     ]
                 } else {
-                    vec![("Properties…", "E", Action::Edit), ("Move", "M", Action::Move), ("Delete Hierarchical Label", "Del", Action::Delete)]
+                    vec![
+                        ("Properties…", edit_key.as_str(), Action::Edit),
+                        ("Move", move_key.as_str(), Action::Move),
+                        ("Delete Hierarchical Label", "Del", Action::Delete),
+                    ]
                 };
                 if let Some(action) = rows
                     .into_iter()
@@ -529,10 +536,13 @@ pub(super) fn input(
                     return Some(action);
                 }
                 pcbcraft_chrome::menu::separator(ui);
+                let copy_key = keymap.display_or_empty(crate::keymap::EDIT_COPY);
+                let cut_key = keymap.display_or_empty(crate::keymap::EDIT_CUT);
+                let dup_key = keymap.display_or_empty(crate::keymap::EDIT_DUPLICATE);
                 [
-                    ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy),
-                    ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut),
-                    ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate),
+                    ("Copy", copy_key.as_str(), crate::schematic_canvas::ToolAction::Copy),
+                    ("Cut", cut_key.as_str(), crate::schematic_canvas::ToolAction::Cut),
+                    ("Duplicate", dup_key.as_str(), crate::schematic_canvas::ToolAction::Duplicate),
                 ]
                 .into_iter()
                 .find_map(|(label, key, action)| {
@@ -561,9 +571,9 @@ pub(super) fn input(
         hovered.map(|(kind, id, _)| (kind, id)).or_else(|| selected.filter(|(kind, id)| kind.allowed(filters) && kind.exists(project, *id)))?;
     let action = if hovered.is_some() && kind == Kind::Sheet && response.double_clicked() {
         Some(Action::Enter)
-    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::E)) {
+    } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_EDIT) {
         Some(Action::Edit)
-    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::M)) {
+    } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MOVE) {
         Some(Action::Move)
     } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete) || i.consume_key(egui::Modifiers::NONE, Key::Backspace)) {
         Some(Action::Delete)

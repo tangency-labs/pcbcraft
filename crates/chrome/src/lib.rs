@@ -47,6 +47,7 @@ pub mod units;
 pub mod workspace;
 
 pub use menu::MenuItem;
+pub use solidcraft_ui_kit::{chord_label, chord_label_for_platform};
 pub use theme::Tokens;
 
 pub mod board_setup;

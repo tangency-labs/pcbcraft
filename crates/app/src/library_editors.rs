@@ -768,6 +768,7 @@ impl Document {
         active: bool,
         properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
+        keymap: &crate::keymap::Keymap,
     ) -> bool {
         let mut expanded = false;
         self.collapsed = authoring::workspace(ui, self.collapsed, panel, |ui, region| match region {
@@ -780,7 +781,7 @@ impl Document {
                 };
                 expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
-            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active),
+            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active, keymap),
         });
         expanded || std::mem::take(&mut self.details_requested)
     }
@@ -884,6 +885,8 @@ impl PcbApp {
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
         let update = self.update_version_owned();
+        let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
+        let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
         shell::app_bar(
             ui,
             title.as_ref().map(|(name, dirty)| (name.as_str(), *dirty)),
@@ -969,31 +972,30 @@ impl PcbApp {
                     pcbcraft_chrome::automation::publish(ui, &response.response, "definition_file:documents");
                 }
             },
-            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref()),
+            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
-        if enabled && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
+        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume(&ctx, crate::keymap::FILE_PREFERENCES) {
             self.open_preferences();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if enabled && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_SEARCH)) {
+        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume(&ctx, crate::keymap::FILE_COMMAND_SEARCH) {
             self.open_command_search(&ctx);
         }
         if enabled && !assistant_keys && !ctx.egui_wants_keyboard_input() {
-            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_S)) {
+            if self.keymap.consume(&ctx, crate::keymap::FILE_SAVE) {
                 intents.borrow_mut().push(if IN_BROWSER { Intent::Save(false) } else { Intent::Publish });
             }
-            // Ctrl+Shift+Z also redoes. Read it before Undo: an unshifted pattern also matches a shifted key.
-            let redo = ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_SHIFT_Z));
-            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_Z)) {
+            // Check Redo before Undo so a shifted Redo chord (Ctrl+Shift+Z) wins over Undo.
+            let redo = self.keymap.consume(&ctx, crate::keymap::EDIT_REDO);
+            if self.keymap.consume(&ctx, crate::keymap::EDIT_UNDO) {
                 intents.borrow_mut().push(Intent::Undo);
             }
-            let redo_with_y = ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_Y));
-            if redo || redo_with_y {
+            if redo || self.keymap.consume(&ctx, crate::keymap::EDIT_REDO) {
                 intents.borrow_mut().push(Intent::Redo);
             }
-            if !IN_BROWSER && ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_Q)) {
+            if !IN_BROWSER && self.keymap.consume(&ctx, crate::keymap::FILE_QUIT) {
                 self.begin_project_close(&ctx);
             }
         }
@@ -1115,6 +1117,7 @@ impl PcbApp {
             menu_check: (label == "Split").then_some(CheckKind::Toggle),
         });
         let mut layout_action = None;
+        let search = self.command_search_shortcut();
         let id = self.library_editors.active?;
         let doc = self.library_editors.documents.get_mut(&id)?;
         let kind = doc.session.snapshot().kind;
@@ -1128,7 +1131,7 @@ impl PcbApp {
             title,
             &["Draw", "Library", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
             &[],
             |ui, shown| match shown {
                 0 => doc.tools(ui),

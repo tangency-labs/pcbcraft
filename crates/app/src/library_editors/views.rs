@@ -397,8 +397,10 @@ impl PcbApp {
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
         let grid = self.preferences.definition_grid();
         let revision = doc.session.revision();
-        let expanded =
-            ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel)).inner;
+        let keymap = &self.keymap;
+        let expanded = ui
+            .push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel, keymap))
+            .inner;
         // The bar the canvas measured this frame moves this pane's presentation of the drawing.
         let bar = doc.navigation_bar.take();
         if let Some(bar) = &bar

@@ -215,13 +215,14 @@ impl PcbApp {
             tool(ToolIcon::EditorWindow, if docked { "Detach" } else { "Dock" }, "Detach or dock Manufacturing pane", !crate::IN_BROWSER),
             tool(ToolIcon::EditorWindow, "New window", "Open Manufacturing in a new window", !crate::IN_BROWSER),
         ];
+        let search = self.command_search_shortcut();
         let (mut package_action, mut view_action, mut layout_action) = (None, None, None);
         let response = workspace::ribbon(
             ui,
             "Manufacturing",
             &["Review", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 if shown == 0 {

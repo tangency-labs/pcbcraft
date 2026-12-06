@@ -762,7 +762,16 @@ impl Document {
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
     /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
-    pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
+    pub(super) fn canvas(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        covered: [Rect; 2],
+        navigation: Navigation,
+        grid: (u8, grid::Style),
+        active: bool,
+        keymap: &crate::keymap::Keymap,
+    ) {
         let item = self.session.snapshot();
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let revision = self.session.revision();
@@ -1182,11 +1191,18 @@ impl Document {
             self.tool = Tool::Select;
         }
         if keyboard_active && over {
+            let matches_command_chord = |action: &str, key: egui::Key, modifiers: egui::Modifiers| {
+                let chord = crate::keymap::key_name(key, modifiers);
+                keymap.matches_chord(action, &chord)
+                    || (modifiers.alt
+                        && !keymap.commands_for(&chord).iter().any(|&other| other != action)
+                        && keymap.matches_chord(action, &crate::keymap::key_name(key, egui::Modifiers { alt: false, ..modifiers })))
+            };
             if ui.input(|i| {
                 i.focused
-                    && i.events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if modifiers.command))
+                    && crate::keymap::chord_keys(i)
+                        .into_iter()
+                        .any(|ev| ev.pressed && matches_command_chord(crate::keymap::EDIT_SELECT_ALL, ev.key, ev.modifiers))
             }) {
                 let _ = self.select_many(item.objects.iter().filter(|(_, p)| visible(p)).map(|(id, _)| *id).collect());
             }
@@ -1217,14 +1233,26 @@ impl Document {
                 self.cut(ui.ctx());
             }
             let keys = ui.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                        egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some((egui::Key::V, egui::Modifiers::COMMAND)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
+                if !i.focused {
+                    return Vec::new();
+                }
+                let mut out = Vec::new();
+                let normalized = crate::keymap::chord_keys(i);
+                let mut norm_iter = normalized.into_iter();
+                for event in &i.events {
+                    match event {
+                        egui::Event::Key { .. } => {
+                            if let Some(ev) = norm_iter.next()
+                                && ev.pressed
+                            {
+                                out.push((ev.key, ev.modifiers, false));
+                            }
+                        }
+                        egui::Event::Paste(_) | egui::Event::PasteImage(_) => out.push((egui::Key::V, egui::Modifiers::COMMAND, true)),
+                        _ => {}
+                    }
+                }
+                out
             });
             if let Some(tool) = tool_before_escape {
                 self.tool = tool;
@@ -1232,42 +1260,48 @@ impl Document {
             // A pointer action can finish a tool and leave its selection in place. Backspace
             // can act on that selection after a keyboard cancellation or transition to Select.
             let mut backspace_blocked = !selecting_at_start && matches!(self.tool, Tool::Select);
-            for (key, modifiers) in keys {
+            for (key, modifiers, from_paste_event) in keys {
                 let selecting = matches!(self.tool, Tool::Select);
-                match key {
-                    egui::Key::Escape => {
-                        self.tool = Tool::Select;
-                        backspace_blocked = false;
+                if from_paste_event || (key == egui::Key::V && modifiers.command) {
+                    self.paste(ui.ctx());
+                } else if key == egui::Key::Escape {
+                    self.tool = Tool::Select;
+                    backspace_blocked = false;
+                } else if key == egui::Key::Delete && selecting {
+                    self.delete();
+                } else if key == egui::Key::Backspace
+                    && modifiers.is_none()
+                    && let Tool::Polyline { kind: Place::PolygonPad, points, .. } = &mut self.tool
+                {
+                    points.pop();
+                    self.error = None;
+                } else if key == egui::Key::Backspace && selecting && !backspace_blocked && modifiers.is_none() {
+                    self.backspace_in_select();
+                } else if matches_command_chord(crate::keymap::EDIT_DUPLICATE, key, modifiers) {
+                    self.duplicate();
+                } else if keymap.matches_key_event(crate::keymap::LIBRARY_ROTATE_CW, key, modifiers) {
+                    self.rotate_by(1);
+                } else if keymap.matches_key_event(crate::keymap::LIBRARY_ROTATE_CCW, key, modifiers) {
+                    self.rotate_by(-1);
+                } else if keymap.matches_key_event(crate::keymap::LIBRARY_PLACE_PIN_PAD, key, modifiers) {
+                    self.start_tool(if item.kind == Kind::Symbol { Place::Pin } else { Place::Pad });
+                } else if keymap.matches_key_event(crate::keymap::LIBRARY_PLACE_LINE, key, modifiers) {
+                    self.start_tool(Place::Line);
+                } else if keymap.matches_key_event(crate::keymap::LIBRARY_PLACE_TEXT, key, modifiers) {
+                    self.start_tool(Place::Text);
+                } else if item.kind == Kind::Footprint && keymap.matches_key_event(crate::keymap::LIBRARY_PLACE_COURTYARD, key, modifiers) {
+                    self.start_tool(Place::Courtyard);
+                    if matches!(self.tool, Tool::Draw { kind: Place::Courtyard, .. }) {
+                        self.set_show_courtyard(true);
                     }
-                    egui::Key::P if !modifiers.command => self.start_tool(if item.kind == Kind::Symbol { Place::Pin } else { Place::Pad }),
-                    egui::Key::L if !modifiers.command => self.start_tool(Place::Line),
-                    egui::Key::T if !modifiers.command => self.start_tool(Place::Text),
-                    egui::Key::C if item.kind == Kind::Footprint && modifiers.is_none() => {
-                        self.start_tool(Place::Courtyard);
-                        if matches!(self.tool, Tool::Draw { kind: Place::Courtyard, .. }) {
-                            self.set_show_courtyard(true);
-                        }
-                    }
-                    egui::Key::M => self.begin_move(),
-                    egui::Key::R => self.rotate_by(if modifiers.shift { 1 } else { -1 }),
-                    egui::Key::V if modifiers.command => self.paste(ui.ctx()),
-                    egui::Key::D if modifiers.command => self.duplicate(),
-                    egui::Key::Delete if selecting => self.delete(),
-                    egui::Key::Backspace
-                        if modifiers.is_none()
-                            && let Tool::Polyline { kind: Place::PolygonPad, points, .. } = &mut self.tool =>
-                    {
-                        points.pop();
-                        self.error = None;
-                    }
-                    egui::Key::Backspace if selecting && !backspace_blocked && modifiers.is_none() => self.backspace_in_select(),
-                    _ => {}
+                } else if keymap.matches_key_event(crate::keymap::LIBRARY_MOVE, key, modifiers) {
+                    self.begin_move();
                 }
                 if !selecting && matches!(self.tool, Tool::Select) {
                     backspace_blocked = false;
                 }
             }
-            if ui.input(|i| i.key_pressed(egui::Key::E)) && self.selection.len() == 1 {
+            if self.selection.len() == 1 && ui.input(|i| i.focused && keymap.matches(crate::keymap::LIBRARY_PROPERTIES, i)) {
                 self.details_requested = true;
             }
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
