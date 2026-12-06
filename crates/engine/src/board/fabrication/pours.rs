@@ -32,7 +32,8 @@
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
 use crate::{
     board::{
-        fill::{ProblemKind, fabrication_copper},
+        clearance::BoardGeometry,
+        fill::{ProblemKind, fabrication_copper, trim_disconnects},
         origin::Frame,
         view::BoardView,
     },
@@ -159,7 +160,7 @@ pub(crate) struct PourRefusal {
 impl PourRefusal {
     /// The location for messages: board coordinates in millimetres to 0.1 µm.
     pub(crate) fn location(&self) -> String {
-        format!("({}, {}) mm", super::mm(self.at.x_nm, 4), super::mm(self.at.y_nm, 4))
+        super::board_location(self.at)
     }
 }
 
@@ -243,6 +244,9 @@ impl Pours {
     /// [`fabrication_copper`], the same trim the design check's export preflight applies, so
     /// necks and slivers narrower than the width are not written, and an island with no part
     /// that wide is left out and listed in [`Pours::trimmed`]. The stored fill is unchanged.
+    /// A trim that separates a pad, via or track from the island's other contacts, so the
+    /// files would leave it unconnected, is refused naming the contact and its location: the
+    /// same contacts DRC reports as `fabrication_trim_disconnects`.
     pub(super) fn new(view: BoardView<'_>, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
         if view.zones().is_empty() {
             return Ok(Self::default());
@@ -268,6 +272,8 @@ impl Pours {
             return Err(format!("A copper zone has no fill: {} No fabrication files were generated.", problem.message));
         }
         let cut_outs = cut_outs(view)?;
+        // The contacts' physical roots, built only when a trim needs checking.
+        let geometry = std::cell::OnceCell::new();
         let mut pours = Self::default();
         for zone in &fill.zones {
             let width_nm = view.zones().iter().find(|authored| authored.id == zone.id).map_or(0, |authored| authored.options.min_width_nm);
@@ -295,6 +301,26 @@ impl Pours {
                         super::mm(width_nm, 4)
                     );
                     pours.trimmed.push(TrimmedIsland { zone: zone.id, net: zone.net, layer: zone.layer, at, area_nm2: area.round() as u64, message });
+                }
+                if width_nm > 0 && island.contacts.len() > 1 {
+                    let geometry = geometry.get_or_init(|| BoardGeometry::try_with_arcs(view)).as_ref().map_err(Clone::clone)?;
+                    let lost =
+                        trim_disconnects(island, &written, geometry).map_err(|reason| refuse(PourRefusal { reason, at: at(&island.region) }))?;
+                    if let Some(first) = lost.first() {
+                        let more = match lost.len() {
+                            1 => String::new(),
+                            n => format!(" ({} more contacts are cut off too)", n - 1),
+                        };
+                        return Err(refuse(PourRefusal {
+                            reason: format!(
+                                "Trimming it to its minimum width of {} mm cuts the copper joining {} {} to the rest of the zone{more}, so the files would leave it unconnected. Lower the zone's minimum width or widen the copper there.",
+                                super::mm(width_nm, 4),
+                                first.kind,
+                                first.name
+                            ),
+                            at: first.at,
+                        }));
+                    }
                 }
                 for piece in written.iter() {
                     if !cut_outs.is_empty() {

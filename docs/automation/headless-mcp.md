@@ -88,12 +88,15 @@ it. Findings about a filled zone use the zone's first outline point, or the othe
 object's reference point for a zone-to-object clearance. A `zone_fabrication`
 finding reports a Gerber conversion refusal in the placement origin's frame.
 The location is the offending feature when available or the centre of the
-island's bounds. Saved board defaults apply unless a request supplies a
+island's bounds. A `fabrication_trim_disconnects` finding reports a pad, via or
+track that a zone's minimum-width trim cuts off from the rest of its island in
+the fabricated copper; its items are the zone and the contact, and its location
+is the contact's. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
-`zone_fabrication` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
+`zone_fabrication`, `fabrication_trim_disconnects` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
 not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,

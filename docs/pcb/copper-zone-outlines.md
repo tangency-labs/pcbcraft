@@ -114,8 +114,15 @@ left out of the copper files, and the `pcb.export_fabrication` report lists it
 under `trimmed_islands` with its zone, net, layer, location and area, because
 the editor still shows it. The key is omitted when nothing is left out.
 DRC's export preflight (`zone_fabrication`, below) checks the same trimmed
-copper. Pieces a cut neck separates are not checked for connection, and the
-editor's connectivity still counts the untrimmed island.
+copper. When a cut neck separates a pad, via or track from the other copper the
+island joined, DRC reports it as `fabrication_trim_disconnects` at that contact,
+naming the zone, layer and contact, and export refuses the zone with the same
+contact and location rather than write an open circuit. Contacts that tracks
+already join count as connected; a connection through another zone or island
+is not considered, so a contact another pour still reaches is reported too. The
+editor's connectivity and airwires still count the untrimmed island. DRC runs
+this check one island at a time, so stopping a check during the trim takes
+effect after the current island.
 Thermal spokes narrower than the minimum width are not written either, so keep
 the spoke width at least as large. A thermal zone whose minimum width exceeds
 its spoke width is still accepted, but Properties shows a warning beside the
@@ -210,7 +217,7 @@ location in millimetres (board coordinates, Y down): the offending feature when
 the check finds one, otherwise the middle of the island's bounds, which need not
 lie on the problem.
 DRC checks Gerber conversion for every retained island, trimmed to its zone's
-minimum width as export trims it, in the placement origin's frame and reports refusals as `zone_fabrication` findings. An export
+minimum width as export trims it, in the placement origin's frame and reports refusals as `zone_fabrication` findings, and a trim that cuts a contact off as `fabrication_trim_disconnects`. An export
 setup that specifies a different origin can shift rounding at half-nanometre
 ties. Changing the zone, setting a minimum width or moving nearby copper can
 remove the strip, notch or corner that caused the refusal. Processing may move

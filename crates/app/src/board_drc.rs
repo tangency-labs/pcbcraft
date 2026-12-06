@@ -69,6 +69,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::ZoneDisconnected => "Disconnected zone island",
         Kind::ZoneFillUnavailable => "Zone fill unavailable",
         Kind::ZoneFabrication => "Zone fill not writable to Gerber",
+        Kind::FabricationTrimDisconnects => "Zone minimum width disconnects copper",
         Kind::NetClassConflict => "Conflicting net-class rules",
         Kind::ViaNetUnresolved => "Unresolved via net",
         Kind::UnsupportedNetClasses => "Unsupported net-class rules",

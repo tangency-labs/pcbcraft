@@ -647,12 +647,18 @@ fn xy(frame: Frame, point: Point) -> String {
     format!("X{}Y{}", point.x_nm, point.y_nm)
 }
 
+/// A board location for messages: board coordinates in millimetres to 0.1 µm, such as
+/// `(4.0000, -2.5000) mm`.
+pub(super) fn board_location(at: Point) -> String {
+    format!("({}, {}) mm", mm(at.x_nm, 4), mm(at.y_nm, 4))
+}
+
 /// Millimeters with a fixed number of decimals, from nanometers.
 ///
 /// Rounds in integers, with halves going up, so the rounding does not depend on where the
 /// origin is: shifting every point by a whole number of output units shifts every written
 /// value by exactly that amount. Zero is written without a sign.
-fn mm(nm: i64, decimals: usize) -> String {
+pub(super) fn mm(nm: i64, decimals: usize) -> String {
     let decimals = decimals.min(6) as u32;
     let unit = 10_i64.pow(6 - decimals);
     let scale = 10_u64.pow(decimals);
