@@ -375,6 +375,15 @@ impl Project {
             return Ok(());
         };
         if !self.saves_object_ids() {
+            // Reference-only board relation edits do not touch the schematic or physical
+            // board, so a legacy project keeps its project.json and watermark untouched.
+            if !Arc::ptr_eq(&previous.board, &self.board)
+                && previous.board.same_physical(&self.board)
+                && Arc::ptr_eq(&previous.sheets, &self.sheets)
+                && Arc::ptr_eq(&previous.components, &self.components)
+            {
+                return Ok(());
+            }
             return self.initialize_object_ids();
         }
         let mut delta = KeyDelta::default();

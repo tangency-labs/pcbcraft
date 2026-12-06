@@ -863,18 +863,21 @@ impl CopperShape {
     }
 }
 
-/// Build linear revision-comparison islands, including direct pad contact, using
-/// the same exact contact predicate as routed islands. The count measures unordered
-/// bounds overlaps before the contact test; dense envelopes can still be expensive.
-pub(super) fn comparison_islands(lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Vec<Vec<usize>>, usize) {
+/// Build linear revision-comparison islands, including direct pad contact except
+/// intentional edges of verified placed net ties, using the same exact contact
+/// predicate as routed islands. The count measures unordered bounds overlaps
+/// before the contact test; dense envelopes can still be expensive.
+pub(super) fn comparison_islands(lands: &[Land], tracks: &[Track], vias: &[Via], ties: &DirectPadTies) -> (Vec<Vec<usize>>, usize) {
     // This traversal supplies its own candidates; skip building the pair index.
-    let mut builder = IslandBuilder::linear(lands, tracks, vias, |_| true);
+    let mut builder = IslandBuilder::linear(lands, tracks, vias, |_| true).with_direct_pad_ties(lands, ties);
     let index = BoundsIndex::new(builder.bounds.clone());
     let mut candidates = 0;
     for (i, envelope) in builder.bounds.iter().copied().enumerate() {
         for j in index.candidates(envelope, 0.).into_iter().take_while(|&j| j < i) {
             candidates += 1;
-            if builder.routed_contact(i, j) {
+            if builder.routed_contact(i, j)
+                && (i >= builder.direct_pad_ties.len() || !allows_direct_pad_tie(builder.direct_pad_ties[i], builder.direct_pad_ties[j]))
+            {
                 join(&mut builder.parent, i, j);
             }
         }
@@ -1161,8 +1164,8 @@ impl IslandBuilder {
         self.node >= end
     }
 
-    /// Test one pair in node order (`i > j`). Through vias span all copper layers. The
-    /// caller selects whether to enumerate pad-only pairs apart from the routed walk.
+    /// Test one copper pair in node order (`i > j`). Through vias span every copper layer.
+    /// The caller selects whether to enumerate pad-only pairs apart from the routed walk.
     fn routed_contact(&self, i: usize, j: usize) -> bool {
         let (Some(a), Some(b), Some(first), Some(second)) = (self.bounds.get(i), self.bounds.get(j), self.shapes.get(i), self.shapes.get(j)) else {
             return false;

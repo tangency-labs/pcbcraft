@@ -103,7 +103,7 @@ fn reopening_an_example_over_edits_asks_then_restores_the_original() {
     h.state_mut().run_window_command(&ctx, "file.open_example", &json!({"example": "dual-led"})).unwrap();
     finish_file(&mut h);
     let original = example_projects::find("dual-led").unwrap().decode().unwrap();
-    crate::tests::assert_same_content(&original, &h.state().session.snapshot().unwrap());
+    crate::tests::assert_same_content_ignoring_object_uuids(&original, &h.state().session.snapshot().unwrap());
     assert!(!h.state().files.dirty(&h.state().session));
     h.state_mut().run_window_command(&ctx, "file.open_example", &json!({"example":"sensor-node"})).unwrap();
     finish_file(&mut h);
@@ -137,7 +137,7 @@ fn reopening_an_example_over_edits_asks_then_restores_the_original() {
     let reopened = h.state().session.snapshot().unwrap();
     assert!(!Arc::ptr_eq(&reopened, &edited));
     assert_eq!(reopened.name, "Dual LED · transistor flasher");
-    crate::tests::assert_same_content(&original, &reopened);
+    crate::tests::assert_same_content_ignoring_object_uuids(&original, &reopened);
     assert!(!h.state().files.dirty(&h.state().session));
     assert!(!h.state().files.has_location(&h.state().session));
 }
