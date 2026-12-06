@@ -292,9 +292,13 @@ Mask is usually thinner over a trace than over the laminate beside it. One nomin
 value per side is stored; a calculation that reads it, such as a coated microstrip
 estimate, states which coating height it assumes.
 
-The Physical stackup page shows **Front solder mask** and **Back solder mask** fields
-below the selected layer's details. Leave every field blank to keep a side unknown;
-a side with any value needs both a thickness and a Dk before Apply. The form edits
+The Physical stackup page shows **Front solder mask** and **Back solder mask** cards
+below the selected layer's details, each with **Thickness**, **Dk**, **Loss tangent**,
+**Material** and **Source** fields. The thickness field shows the current display unit
+beside it, and a bare number is read in that unit. Empty fields show a dimmed example,
+such as `e.g. 0.020` or `e.g. 3.8`; the example is never stored. Leave every field blank
+to keep a side unknown; a side with any value needs both a thickness and a Dk from the
+fabricator before Apply. The form edits
 the source document text. It keeps a source revision or locator set through the
 command while that text is unchanged, and drops both when the document text changes.
 Each field publishes a live target

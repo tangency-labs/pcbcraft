@@ -15,6 +15,21 @@ pub(super) struct Fields {
     source: String,
 }
 
+/// Seed a thickness as a bare number in `unit`, since the field shows the unit beside it. The
+/// unedited text still returns the exact stored value through [`Length::value`].
+fn bare_length(value: Option<i64>, unit: units::Unit) -> Length {
+    let text = value.map(|nm| units::label(nm, unit).trim_end_matches(unit.symbol()).trim_end().to_owned()).unwrap_or_default();
+    Length { original: value, initial: text.clone(), text }
+}
+
+/// A typical 20 µm mask in the display unit, shown only as an empty-field example.
+pub(super) fn thickness_example(unit: units::Unit) -> &'static str {
+    match unit {
+        units::Unit::Mm => "e.g. 0.020",
+        units::Unit::Mil => "e.g. 0.8",
+    }
+}
+
 /// Show exact millionths as a short decimal: 3,800,000 is "3.8".
 fn millionths(value: u32) -> String {
     let text = format!("{}.{:06}", value / 1_000_000, value % 1_000_000);
@@ -34,7 +49,7 @@ impl Fields {
     pub(super) fn new(mask: Option<&SolderMask>, unit: units::Unit) -> Self {
         Self {
             original: mask.cloned(),
-            thickness: Length::new(mask.map(|mask| mask.thickness_nm), unit),
+            thickness: bare_length(mask.map(|mask| mask.thickness_nm), unit),
             dk: mask.map(|mask| millionths(mask.dk_millionths)).unwrap_or_default(),
             df: mask.and_then(|mask| mask.df_millionths).map(millionths).unwrap_or_default(),
             material: mask.and_then(|mask| mask.material.clone()).unwrap_or_default(),
@@ -70,17 +85,26 @@ impl Fields {
         }))
     }
 
-    /// Draw one side's named fields; handles use `board_setup:stackup:solder_mask:<side>:<field>`.
+    /// Draw one side under its Front or Back card heading. Labels stay short because the heading
+    /// names the side; accessible names keep it. Thickness shows the display unit beside its
+    /// input. Examples appear only in empty fields and are never stored, so unknown stays unset.
+    /// Handles use `board_setup:stackup:solder_mask:<side>:<field>`.
     fn show(&mut self, ui: &mut Ui, side: &str, unit: units::Unit) {
         let title = if side == "front" { "Front" } else { "Back" };
         let handle = format!("board_setup:stackup:solder_mask:{side}");
+        let name = |field: &str| format!("{title} solder mask {field}");
         properties::section(ui, &format!("{title} solder mask"));
         form::card(ui, |ui| {
-            form::named_text(ui, &format!("{title} mask thickness ({})", unit.symbol()), &mut self.thickness.text, format!("{handle}:thickness"));
-            form::named_text(ui, &format!("{title} mask Dk"), &mut self.dk, format!("{handle}:dk"));
-            form::named_text(ui, &format!("{title} mask loss tangent (Df)"), &mut self.df, format!("{handle}:df"));
-            form::named_text(ui, &format!("{title} mask material"), &mut self.material, format!("{handle}:material"));
-            form::named_text(ui, &format!("{title} mask source"), &mut self.source, format!("{handle}:source"));
+            let fields = [
+                ("Thickness", "thickness", Some(unit.symbol()), thickness_example(unit), &mut self.thickness.text),
+                ("Dk", "Dk", None, "e.g. 3.8", &mut self.dk),
+                ("Loss tangent", "loss tangent", None, "Optional, e.g. 0.02", &mut self.df),
+                ("Material", "material", None, "Optional", &mut self.material),
+                ("Source", "source", None, "Optional", &mut self.source),
+            ];
+            for ((label, field, suffix, example, value), id) in fields.into_iter().zip(["thickness", "dk", "df", "material", "source"]) {
+                form::named_value(ui, label, &name(field), value, suffix, example, format!("{handle}:{id}"));
+            }
         });
     }
 }
@@ -88,12 +112,16 @@ impl Fields {
 impl Edit {
     /// Stage both surfaces' mask entries with the rest of the draft; Apply validates them.
     pub(super) fn solder_masks(ui: &mut Ui, candidate: &mut Candidate, unit: units::Unit) {
+        ui.label(pcbcraft_chrome::shell::dim(MASK_HINT));
         for (fields, side) in candidate.masks.iter_mut().zip(["front", "back"]) {
             fields.show(ui, side, unit);
         }
-        ui.label("Leave every field blank when the mask is unknown. These entries describe the coating for calculations; mask openings and fabrication files are unchanged.");
     }
 }
+
+/// The one note above both mask cards: what blank means and what an entry needs.
+const MASK_HINT: &str = "Leave a side blank when its mask is unknown. To enter a mask, give its thickness and Dk from the \
+                         fabricator. These values feed calculations only; mask openings and fabrication files are unchanged.";
 
 #[cfg(test)]
 mod tests {
