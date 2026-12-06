@@ -216,3 +216,33 @@ fn shortcuts_persist_in_separate_storage_key_without_touching_preferences() -> R
     assert_eq!(pcbcraft_app::Preferences::parse(&prefs_text), *app.preferences());
     Ok(())
 }
+
+#[test]
+fn board_context_menu_displays_remapped_shortcuts() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = PcbApp::default();
+    app.keymap_mut().bind(keymap::EDIT_PASTE_OPTIONS, "Ctrl+Alt+V", false)?;
+    app.keymap_mut().bind(keymap::EDIT_DUPLICATE, "Ctrl+Shift+D", false)?;
+    app.keymap_mut().bind(keymap::EDIT_SELECT_ALL, "Ctrl+Shift+A", true)?;
+    let mut h = new_harness(app);
+    enter_new_board(&mut h);
+
+    let center = h.get_by_label("PCB canvas").rect().center();
+    h.hover_at(center);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: center, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+
+    let has_text =
+        |needle: &str| h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == needle));
+    assert!(has_text(&pcbcraft_chrome::chord_label("Ctrl+C")));
+    assert!(has_text(&pcbcraft_chrome::chord_label("Ctrl+X")));
+    assert!(has_text(&pcbcraft_chrome::chord_label("Ctrl+V")));
+    assert!(has_text(&pcbcraft_chrome::chord_label("Ctrl+Alt+V")));
+    assert!(has_text(&pcbcraft_chrome::chord_label("Ctrl+Shift+D")));
+    assert!(has_text(&pcbcraft_chrome::chord_label("Ctrl+Shift+A")));
+    assert!(!has_text(&pcbcraft_chrome::chord_label("Ctrl+D")));
+    assert!(!has_text(&pcbcraft_chrome::chord_label("Ctrl+A")));
+    Ok(())
+}

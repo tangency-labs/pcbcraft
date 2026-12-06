@@ -973,8 +973,11 @@ pub(crate) fn show(
         };
         let picked = menu::named_context(&response, scope.clone(), |ui| {
             if let Some((_, _, target, marked)) = &pin {
+                let no_connect_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_NO_CONNECT);
                 if (!marked || !group)
-                    && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" }).shortcut(if *marked { "Del" } else { "Q" }).show(ui)
+                    && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" })
+                        .shortcut(if *marked { "Del" } else { no_connect_key.as_str() })
+                        .show(ui)
                 {
                     return Some(Click::NoConnect(target.clone(), !marked));
                 }
@@ -1028,7 +1031,7 @@ pub(crate) fn show(
                 return MenuItem::new("Delete selected items").shortcut("Del").show(ui).then_some(Click::DeleteItems);
             }
             if let Some(leg) = leg.clone() {
-                return wire_menu(ui, &painter, rect, camera, leg, grab);
+                return wire_menu(ui, &painter, rect, camera, leg, grab, keymap);
             }
             let Some(id) = target.clone() else {
                 return tool_menu::idle(ui, camera.snap_nm(), unit, keymap).map(|action| Click::ToolAction(action, ui.ctx().clone()));
@@ -1278,8 +1281,17 @@ pub(crate) fn show(
 /// has a grid point to split at), Break (when the leg has any attachment), Delete Segment
 /// and Delete Wire, plus Select Wire for whole-route selection. The hovered row previews
 /// its effect on the canvas.
-fn wire_menu(ui: &mut Ui, painter: &Painter, rect: Rect, camera: &Camera, leg: wires::LegTarget, grab: Option<wires::ReshapeDrag>) -> Option<Click> {
-    if MenuItem::new("Grab").shortcut("G").enabled(grab.is_some()).show(ui) {
+fn wire_menu(
+    ui: &mut Ui,
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    leg: wires::LegTarget,
+    grab: Option<wires::ReshapeDrag>,
+    keymap: &crate::keymap::Keymap,
+) -> Option<Click> {
+    let grab_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_GRAB);
+    if MenuItem::new("Grab").shortcut(&grab_key).enabled(grab.is_some()).show(ui) {
         return grab.map(Click::GrabReshape);
     }
     let rows = [

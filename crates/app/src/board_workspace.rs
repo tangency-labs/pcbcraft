@@ -817,6 +817,7 @@ impl PcbApp {
                         &view.inspection,
                         &markers,
                         self.preferences.units,
+                        &self.keymap,
                     )
                 })
             })

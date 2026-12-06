@@ -862,3 +862,144 @@ fn pad_stack_flip_preview_matches_committed_mounting_side() {
     assert!(previewed.copper_land_on(layer).is_some());
     assert_eq!(previewed.copper_land_on(layer), placed.pads[0].copper_land_on(layer));
 }
+
+/// Inspection-only selections route edit-key suppression through `Keymap`: remapped edit keys
+/// stay blocked, while remapped drawing tools moved onto old edit defaults stay available.
+#[test]
+fn inspection_edit_guard_respects_remapped_shortcuts() {
+    // Schematic: remap Move -> J and Draw Wire -> M.
+    {
+        let mut h = harness();
+        resistor_at_origin(&mut h);
+        h.set_size(egui::vec2(1400., 900.));
+        h.run();
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_MOVE, "J", false).unwrap();
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_DRAW_WIRE, "M", false).unwrap();
+        let id = h.state().views.active.id();
+        h.state_mut().set_selection_filters(id, &json!({"pins":true})).unwrap();
+        h.run();
+        let (target, at) = pin(&h, 0);
+        click_at(&mut h, at, Modifiers::NONE);
+        assert_eq!(h.state().views.active.inspection, vec![target]);
+        let before = document(&h);
+        // Hover over the symbol body so unguarded Move would grab it.
+        h.hover_at(canvas_center(&h));
+        h.run();
+        h.key_press(Key::J);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none());
+        assert_eq!(document(&h), before);
+        // M is now Draw Wire (an explicit drawing tool) and must not be swallowed.
+        h.key_press(Key::M);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { .. })));
+    }
+
+    // Board: remap Move -> J, Rotate CW -> K, and Route -> M.
+    {
+        let mut h = super::board_tracks::routable();
+        h.state_mut().keymap.bind(crate::keymap::BOARD_MOVE, "J", false).unwrap();
+        h.state_mut().keymap.bind(crate::keymap::BOARD_ROTATE_CW, "K", false).unwrap();
+        h.state_mut().keymap.bind(crate::keymap::BOARD_ROUTE, "M", false).unwrap();
+        let id = h.state().views.active.id();
+        h.state_mut().set_selection_filters(id, &json!({"pads":true})).unwrap();
+        h.run();
+        let (target, at) = first_pad(&h);
+        click_at(&mut h, at, Modifiers::NONE);
+        assert_eq!(h.state().views.active.inspection, vec![target]);
+        let before = document(&h);
+        let footprint_pos = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().position;
+        let body = h.state().views.active.camera.screen(footprint_pos, h.get_by_label("PCB canvas").rect());
+        h.hover_at(body);
+        h.run();
+        for key in [Key::J, Key::K] {
+            h.key_press(key);
+            h.run();
+        }
+        assert!(h.state().views.active.board.draft.is_none());
+        assert_eq!(document(&h), before);
+        // M is now Board Route (an explicit drawing tool) and must not be swallowed.
+        h.key_press(Key::M);
+        h.run();
+        assert!(h.state().views.active.board.tracks.tool);
+    }
+}
+
+/// Schematic pin and wire context menus display dynamic shortcut labels from `Keymap`.
+#[test]
+fn schematic_context_menus_display_remapped_no_connect_and_grab_shortcuts() {
+    let has_text = |h: &Harness<'_, PcbApp>, needle: &str| {
+        h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == needle))
+    };
+
+    // Pin context menu: Mark no connect reflects remapped SCHEMATIC_NO_CONNECT.
+    {
+        let mut h = harness();
+        resistor_at_origin(&mut h);
+        h.set_size(egui::vec2(1400., 900.));
+        h.run();
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_NO_CONNECT, "J", false).unwrap();
+        let (_, at) = pin(&h, 0);
+        h.hover_at(at);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run();
+        }
+        assert!(has_text(&h, "Mark no connect"));
+        assert!(has_text(&h, "J"));
+        assert!(!has_text(&h, "Q"));
+    }
+
+    // Wire context menu: Grab reflects remapped SCHEMATIC_GRAB.
+    {
+        let mut h = harness();
+        new_project(&mut h);
+        h.set_size(egui::vec2(1400., 900.));
+        let p = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::DRAW_WIRE, &json!({"from":p(-4, 0),"to":p(4, 0),"bends":[],"auto_heal":false,"expected_revision":revision}));
+        h.run();
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_GRAB, "K", false).unwrap();
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let project = h.state().session.snapshot().unwrap();
+        let path = project.wire_path(&project.wires()[0]);
+        let start = h.state().views.active.camera.screen(path[0], canvas);
+        let end = h.state().views.active.camera.screen(path[1], canvas);
+        let mid = start + (end - start) / 2.0;
+        h.hover_at(mid);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: mid, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run();
+        }
+        assert!(has_text(&h, "Grab"));
+        assert!(has_text(&h, "K"));
+        assert!(!has_text(&h, "G"));
+    }
+}
+
+/// During live board routing, Ctrl grid-bypass on layer-via keys never steals bound `Ctrl+<key>` commands.
+#[test]
+fn routing_ctrl_bypass_does_not_steal_bound_ctrl_shortcuts() {
+    use pcbcraft_engine::schematic::Point;
+
+    let mut h = super::board_tracks::routable();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_BACK_LAYER, "J", false).unwrap();
+    h.state_mut().keymap.bind(crate::keymap::VIEW_SWITCH_UNITS, "Ctrl+J", false).unwrap();
+    h.key_press(Key::X);
+    h.run();
+    let start = super::board_tracks::at(&h, Point { x_nm: 1_270_000, y_nm: -5_080_000 });
+    click_canvas_at(&mut h, start);
+    h.run_steps(20);
+    assert!(h.state().views.active.board.tracks.routing());
+
+    let units_before = h.state().preferences.units;
+    let layer_before = h.state().views.active.board.active_layer.clone();
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    h.key_press_modifiers(ctrl, Key::J);
+    h.run();
+    assert_ne!(h.state().preferences.units, units_before, "Ctrl+J must trigger bound VIEW_SWITCH_UNITS instead of BOARD_BACK_LAYER");
+    assert_eq!(h.state().views.active.board.active_layer, layer_before);
+}

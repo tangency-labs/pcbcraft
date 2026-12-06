@@ -191,13 +191,25 @@ impl PcbApp {
                 }
             };
         if only {
+            let actions: &[&str] = match view.workspace {
+                Workspace::Board => {
+                    &[crate::keymap::BOARD_MOVE, crate::keymap::BOARD_ROTATE_CCW, crate::keymap::BOARD_ROTATE_CW, crate::keymap::BOARD_FLIP]
+                }
+                Workspace::Schematic => &[
+                    crate::keymap::SCHEMATIC_MOVE,
+                    crate::keymap::SCHEMATIC_GRAB,
+                    crate::keymap::SCHEMATIC_ROTATE,
+                    crate::keymap::SCHEMATIC_EDIT,
+                    crate::keymap::SCHEMATIC_MIRROR_X,
+                    crate::keymap::SCHEMATIC_MIRROR_Y,
+                ],
+            };
             ctx.input_mut(|input| {
-                for key in [egui::Key::M, egui::Key::G, egui::Key::R, egui::Key::E, egui::Key::Delete, egui::Key::Backspace] {
+                for key in [egui::Key::Delete, egui::Key::Backspace] {
                     input.consume_key(Modifiers::NONE, key);
                 }
-                let keys = if view.workspace == Workspace::Board { &[egui::Key::F][..] } else { &[egui::Key::X, egui::Key::Y][..] };
-                for key in keys {
-                    input.consume_key(Modifiers::NONE, *key);
+                for action in actions {
+                    while self.keymap.consume_in_input(input, action) {}
                 }
             });
         }

@@ -480,10 +480,13 @@ impl Keymap {
                 break;
             }
             if allow_ctrl_bypass && normalized.ctrl && !normalized.mac_cmd {
-                let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
-                if self.matches_key_event(id, *key, stripped) {
-                    matched_index = Some(index);
-                    break;
+                let full_chord = key_name(*key, normalized);
+                if !is_reserved(&full_chord) && self.commands_for(&full_chord).is_empty() {
+                    let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
+                    if self.matches_key_event(id, *key, stripped) {
+                        matched_index = Some(index);
+                        break;
+                    }
                 }
             }
         }
@@ -981,12 +984,60 @@ mod tests {
         assert_eq!(loaded.effective(BOARD_ROUTE).as_deref(), Some("Ctrl+Shift+J"));
         assert_eq!(loaded.keys(BOARD_MOVE), vec!["F9"]);
 
-        // Entry count cap: 2005 unknown entries before a valid one are capped at 2000.
-        let mut huge = serde_json::Map::new();
-        for i in 0..=MAX_PERSISTED_ENTRIES {
-            huge.insert(format!("z_unknown_{i:04}"), json!("J"));
+        // Entry count cap: 2000th entry is accepted, 2001st entry is dropped.
+        let mut at_cap = serde_json::Map::new();
+        for i in 0..(MAX_PERSISTED_ENTRIES - 1) {
+            at_cap.insert(format!("0_unknown_{i:04}"), json!("J"));
         }
-        assert!(Keymap::load(&Value::Object(huge)).custom.is_empty());
+        at_cap.insert(BOARD_ROUTE.to_owned(), json!("J"));
+        assert_eq!(Keymap::load(&Value::Object(at_cap)).effective(BOARD_ROUTE).as_deref(), Some("J"));
+
+        let mut over_cap = serde_json::Map::new();
+        for i in 0..MAX_PERSISTED_ENTRIES {
+            over_cap.insert(format!("0_unknown_{i:04}"), json!("J"));
+        }
+        over_cap.insert(BOARD_ROUTE.to_owned(), json!("J"));
+        let capped = Keymap::load(&Value::Object(over_cap));
+        assert!(capped.custom.is_empty());
+        assert_eq!(capped.effective(BOARD_ROUTE).as_deref(), Some("X"));
+    }
+
+    #[test]
+    fn ctrl_bypass_never_steals_bound_or_reserved_ctrl_chords() {
+        let press = |key: egui::Key, modifiers: egui::Modifiers| {
+            let mut input = egui::InputState::default();
+            input.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+            input
+        };
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+
+        // Default PageUp with unbound Ctrl+PageUp still allows Ctrl grid-bypass.
+        let km = Keymap::default();
+        let mut input = press(egui::Key::PageUp, ctrl);
+        assert!(km.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true));
+        assert!(input.events.is_empty());
+
+        // Remapping BOARD_FRONT_LAYER to S must not let Ctrl+S steal FILE_SAVE.
+        let mut remapped = Keymap::default();
+        assert_eq!(remapped.bind(BOARD_FRONT_LAYER, "S", false), Ok(()));
+        let mut input = press(egui::Key::S, ctrl);
+        assert!(!remapped.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true));
+        assert_eq!(input.events.len(), 1);
+        assert!(remapped.consume_in_input_on(&mut input, FILE_SAVE, false, false));
+
+        // Binding another action to Ctrl+PageUp prevents default BOARD_FRONT_LAYER from stealing it.
+        let mut bound_ctrl_pgup = Keymap::default();
+        assert_eq!(bound_ctrl_pgup.bind(BOARD_VIA, "Ctrl+PageUp", false), Ok(()));
+        let mut input = press(egui::Key::PageUp, ctrl);
+        assert!(!bound_ctrl_pgup.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true));
+        assert!(bound_ctrl_pgup.consume_in_input_on(&mut input, BOARD_VIA, false, false));
+
+        // Remapping BOARD_FRONT_LAYER to C must not let Ctrl+C steal reserved native Copy.
+        let mut remapped_c = Keymap::default();
+        assert_eq!(remapped_c.bind(BOARD_FRONT_LAYER, "C", false), Ok(()));
+        let mut input = press(egui::Key::C, ctrl);
+        assert!(!remapped_c.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true));
+        assert_eq!(input.events.len(), 1);
     }
 
     #[test]
