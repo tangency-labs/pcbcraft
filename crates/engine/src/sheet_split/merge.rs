@@ -17,9 +17,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    CommandError, Project, Session,
+    CommandError, Project, Session, SheetTarget,
     clipboard::allocate,
     hierarchy::Direction,
+    nets::{Anchor, AnchorKind},
     no_connect::Attachment,
     schematic::{Connectivity, GRID_NM, MAX_CENTER_NM, Point, Wire, WireEndpoint},
 };
@@ -231,7 +232,8 @@ fn local_label_conflicts(project: &Project, parent_index: usize, child_index: us
 }
 
 /// Detect distinct part instances on parent and child that share a non-placeholder designator.
-/// Units of the same part instance (`a.component == b.component`) are allowed across sheets.
+/// References are matched case-sensitively to match `SET_SYMBOL_FIELDS`. Units of the same part
+/// instance (`a.component == b.component`) are allowed across sheets.
 fn designator_clashes(project: &Project, parent_index: usize, child_index: usize) -> Vec<DesignatorClash> {
     let (Some(parent), Some(child)) = (project.sheets.get(parent_index), project.sheets.get(child_index)) else {
         return Vec::new();
@@ -243,8 +245,7 @@ fn designator_clashes(project: &Project, parent_index: usize, child_index: usize
         if trimmed.is_empty() || trimmed.ends_with('?') {
             continue;
         }
-        let key = trimmed.to_ascii_uppercase();
-        let entry = parent_refs.entry(key).or_default();
+        let entry = parent_refs.entry(trimmed.to_owned()).or_default();
         if !entry.iter().any(|(comp, _)| *comp == symbol.component) {
             entry.push((symbol.component, reference));
         }
@@ -257,8 +258,7 @@ fn designator_clashes(project: &Project, parent_index: usize, child_index: usize
         if trimmed.is_empty() || trimmed.ends_with('?') {
             continue;
         }
-        let key = trimmed.to_ascii_uppercase();
-        let Some(matches) = parent_refs.get(&key) else {
+        let Some(matches) = parent_refs.get(trimmed) else {
             continue;
         };
         for (parent_comp, parent_ref) in matches {
@@ -413,19 +413,24 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
     })
 }
 
-/// Keep the partition of terminals and surviving name markers, including label-only nets.
-/// Only the removed child ports may lose their names; disposable wire geometry is not a net
-/// identity. The reverse map test rejects two old groups collapsing into one new group.
+/// Keep the partition of terminals, surviving name markers, and surviving junctions on
+/// retained wires, including label-only and free-wire groups. Only removed child ports may
+/// lose their names, and junctions on pruned disposable port stubs are ignored. The reverse
+/// map test rejects two old groups collapsing into one new group.
 fn same_merged_netlist(
     before: &Connectivity,
     after: &Connectivity,
     removed_ports_by_net: &BTreeMap<usize, BTreeSet<String>>,
     removed_label_ids: &BTreeSet<u64>,
+    surviving_junctions: &BTreeSet<u64>,
 ) -> bool {
     let populated = |graph: &Connectivity| graph.nets.iter().filter(|net| !net.is_empty()).count();
-    let after_labels: BTreeMap<_, _> = (0..after.nets.len())
+    let after_endpoints: BTreeMap<_, _> = (0..after.nets.len())
         .flat_map(|index| {
-            after.endpoints(index).filter(|end| matches!(end, WireEndpoint::Label(_) | WireEndpoint::NetLabel(_))).map(move |end| (end, index))
+            after
+                .endpoints(index)
+                .filter(|end| matches!(end, WireEndpoint::Label(_) | WireEndpoint::NetLabel(_) | WireEndpoint::Junction(_)))
+                .map(move |end| (end, index))
         })
         .collect();
     let mut seen_after = BTreeSet::new();
@@ -441,9 +446,10 @@ fn same_merged_netlist(
             for end in before.endpoints(index).filter(|end| match end {
                 WireEndpoint::NetLabel(_) => true,
                 WireEndpoint::Label(id) => !removed_label_ids.contains(id),
+                WireEndpoint::Junction(id) => surviving_junctions.contains(id),
                 _ => false,
             }) {
-                let Some(&other) = after_labels.get(&end) else {
+                let Some(&other) = after_endpoints.get(&end) else {
                     return false;
                 };
                 if *mapped.get_or_insert(other) != other {
@@ -463,6 +469,39 @@ fn same_merged_netlist(
                     .filter(|name| !allowed_dropped.is_some_and(|dropped| dropped.contains(name.as_str())))
                     .all(|name| after.net_names(other).binary_search(name).is_ok())
         })
+}
+
+/// Map each surviving contact net label on the child sheet from its pre-merge child sheet
+/// occurrence anchor to its post-merge parent sheet occurrence anchor so net reconciliation
+/// carries authored net properties (including wire appearance) forward.
+fn relocated_label_anchors(project: &Project, plan: &MergePreview) -> BTreeMap<Anchor, Anchor> {
+    let (Some(parent), Some(child)) = (project.sheets.get(plan.parent_index), project.sheets.get(plan.child_index)) else {
+        return BTreeMap::new();
+    };
+    let (Some(parent_occ), Some(child_occ)) = (
+        project.sheet_occurrence(SheetTarget { project: project.id, sheet: parent.sheet_id }),
+        project.sheet_occurrence(SheetTarget { project: project.id, sheet: child.sheet_id }),
+    ) else {
+        return BTreeMap::new();
+    };
+    let scope = project.net_scope();
+    child
+        .net_labels
+        .iter()
+        .filter(|label| label.style.contact())
+        .map(|label| {
+            let old = Anchor {
+                kind: AnchorKind::Label,
+                project: project.id,
+                scope,
+                occurrence: child_occ.id,
+                object: label.id,
+                terminal: String::new(),
+            };
+            let new = Anchor { occurrence: parent_occ.id, ..old.clone() };
+            (old, new)
+        })
+        .collect()
 }
 
 /// Pick a valid in-bounds coordinate for a synthetic unmarked hub junction that avoids
@@ -772,7 +811,16 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     next.sheet_index = 0;
     forget_connectivity(&mut next);
 
-    if !same_merged_netlist(before_graph, next.borrowed_electrical_connectivity(), &removed_ports_by_net, &child_label_ids) {
+    let surviving_junctions: BTreeSet<u64> = next
+        .sheets
+        .iter()
+        .flat_map(|sheet| sheet.wires.iter().flat_map(|wire| wire.endpoints))
+        .filter_map(|end| match end {
+            WireEndpoint::Junction(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    if !same_merged_netlist(before_graph, next.borrowed_electrical_connectivity(), &removed_ports_by_net, &child_label_ids, &surviving_junctions) {
         return Err(CommandError::InvalidParams("Merging this sheet would change the netlist.".into()));
     }
     next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
@@ -821,8 +869,9 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
         let plan = merge_plan(project, target.id())?;
+        let relocated = relocated_label_anchors(project, &plan);
         let mut cursor = self.next_object_id()?;
         let next = merge(project, &plan, &mut cursor)?;
-        self.change(next)
+        self.change_with_reconcile(next, |candidate, before| candidate.reconcile_nets_with_anchors(before, &relocated))
     }
 }

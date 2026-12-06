@@ -596,11 +596,9 @@ fn merge_offsets_overlapping_manual_child_and_preserves_unwired_port_label() {
     let moved_child_r = project.symbols().iter().find(|sym| sym.id() == child_r).unwrap();
     assert_eq!(moved_child_r.position, Point { x_nm: offset_x, y_nm: 0 });
     let graph = project.electrical_connectivity();
-    assert_eq!(
-        graph.net_index_for_endpoint(terminal(&parent_r, "2")),
-        graph.net_index_for_endpoint(terminal(&child_r, "1")),
-        "ENABLE net must stay connected after removing the port"
-    );
+    let net_a = graph.net_index_for_endpoint(terminal(&parent_r, "2")).expect("parent terminal must belong to a net");
+    let net_b = graph.net_index_for_endpoint(terminal(&child_r, "1")).expect("child terminal must belong to a net");
+    assert_eq!(net_a, net_b, "ENABLE net must stay connected after removing the port");
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
 }
@@ -871,7 +869,9 @@ fn merge_keeps_marked_dangling_stub_as_leaf_instead_of_multi_branch_hub() {
     apply(&mut s, MERGE, json!({"sheet":child.id()}));
     let merged = s.project().unwrap();
     let graph = merged.electrical_connectivity();
-    assert_eq!(graph.net_index_for_endpoint(terminal(&parent_r, "2")), graph.net_index_for_endpoint(terminal(&child_r, "1")));
+    let net_a = graph.net_index_for_endpoint(terminal(&parent_r, "2")).expect("parent terminal must belong to a net");
+    let net_b = graph.net_index_for_endpoint(terminal(&child_r, "1")).expect("child terminal must belong to a net");
+    assert_eq!(net_a, net_b);
     assert!(merged.no_connect_ends.contains(&stub_junction));
     assert_eq!(merged.wire_end_degree(stub_junction), 1);
 
@@ -1086,11 +1086,9 @@ fn measure_multi_sheet_label_merge(sheet_count: usize, labels_per_sheet: usize) 
     let merged = s.project().unwrap();
     assert_eq!(merged.sheets().len(), sheet_count - 1);
     let graph = merged.electrical_connectivity();
-    assert_eq!(
-        graph.net_index_for_endpoint(terminal(&parent_r, "2")),
-        graph.net_index_for_endpoint(terminal(&child_r, "1")),
-        "SIG_PORT terminals must stay connected across multi-sheet merge"
-    );
+    let net_a = graph.net_index_for_endpoint(terminal(&parent_r, "2")).expect("parent terminal must belong to a net");
+    let net_b = graph.net_index_for_endpoint(terminal(&child_r, "1")).expect("child terminal must belong to a net");
+    assert_eq!(net_a, net_b, "SIG_PORT terminals must stay connected across multi-sheet merge");
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(s.project().unwrap().sheets().len(), sheet_count);
     (preview_elapsed, merge_elapsed)
@@ -1105,4 +1103,140 @@ fn merge_scales_across_many_sheets_and_labels() {
     println!(
         "multi-sheet label scale: 8x64 (384 sibling labels, 192 nets) preview={p_small:?} merge={m_small:?}; 64x128 (7936 sibling labels, 3968 nets) preview={p_large:?} merge={m_large:?}"
     );
+}
+
+/// Designator clash detection is case-sensitive to match `SET_SYMBOL_FIELDS`, so `R1` on
+/// parent and `r1` on child merge cleanly instead of being treated as a duplicate.
+#[test]
+fn merge_matches_designators_case_sensitively() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let parent_r = resistor(&mut s, main, 0, 0);
+    let child = add_child(&mut s, main, "Child");
+    let child_r = resistor(&mut s, child, 40 * GRID_NM, 0);
+
+    apply(&mut s, SET_SYMBOL_FIELDS, json!({"sheet":main.id(),"symbol":parent_r,"reference":"R1"}));
+    apply(&mut s, SET_SYMBOL_FIELDS, json!({"sheet":child.id(),"symbol":child_r,"reference":"r1"}));
+
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(true));
+    assert_eq!(preview["designator_clashes"], json!([]));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    assert_eq!(merged.sheets().len(), 1);
+    let refs: BTreeSet<String> = merged.symbols().iter().map(|sym| merged.reference(sym)).collect();
+    assert_eq!(refs, BTreeSet::from(["R1".to_owned(), "r1".to_owned()]));
+}
+
+/// A floating child label landing on the middle of an unrelated parent wire between two free
+/// junctions is refused by both preview and apply even though neither group has terminals.
+#[test]
+fn merge_refuses_child_label_landing_on_unanchored_parent_wire() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    apply(&mut s, DRAW_WIRE, json!({"sheet":main.id(),"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":20 * GRID_NM,"y_nm":0},"bends":[]}));
+    let child = add_child(&mut s, main, "Child");
+    let label_end = text_label(&mut s, child, "FLOATING", "local", Point { x_nm: 10 * GRID_NM, y_nm: 0 });
+    let WireEndpoint::NetLabel(label_id) = label_end else { panic!("expected net label") };
+
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["offset"], json!({"x_nm":0,"y_nm":0}));
+    assert_eq!(preview["can_merge"], json!(false));
+    assert!(preview["refusal"].as_str().is_some_and(|msg| msg.contains("netlist")), "{preview}");
+
+    let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":rev})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // Moving the floating label clear of the parent wire allows the merge and keeps both groups separate.
+    apply(
+        &mut s,
+        net_labels::SET,
+        json!({"sheet":child.id(),"id":format!("net-label-{label_id}"),"name":"FLOATING","style":"local","x_nm":10 * GRID_NM,"y_nm":4 * GRID_NM}),
+    );
+    let clean = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(clean["can_merge"], json!(true));
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    let graph = merged.electrical_connectivity();
+    let wire_junction = merged.wires()[0].endpoints()[0];
+    let wire_net = graph.net_index_for_endpoint(wire_junction).expect("parent wire must belong to a net");
+    let label_net = graph.net_index_for_endpoint(label_end).expect("label must belong to a net");
+    assert_ne!(wire_net, label_net);
+}
+
+/// Authored net properties (wire appearance and net class bindings) on a child-local net with
+/// a retained label and no component terminals survive merge when the label moves onto the
+/// parent sheet occurrence.
+#[test]
+fn merge_carries_authored_net_properties_across_relocated_label_without_terminals() {
+    use crate::{
+        net_classes,
+        nets::{Anchor, AnchorKind, Appearance, ClassTarget, SET_APPEARANCE, SET_CLASSES, State},
+    };
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Child");
+
+    let label_end = text_label(&mut s, child, "LOCAL_ONLY", "local", Point { x_nm: 0, y_nm: 0 });
+    let WireEndpoint::NetLabel(label_id) = label_end else { panic!("expected net label") };
+    apply(
+        &mut s,
+        DRAW_WIRE,
+        json!({"sheet":child.id(),"from":label_end.inspect(),"to":{"x_nm":10 * GRID_NM,"y_nm":0},"bends":[]}),
+    );
+    let wire_id = s.project().unwrap().for_sheet(child).unwrap().wires()[0].id();
+
+    apply(&mut s, net_classes::CREATE, json!({"name":"Signal","rules":{}}));
+    let class_id = s.project().unwrap().net_classes.definitions[0].id;
+
+    let before_proj = s.project().unwrap();
+    let child_occ = before_proj.sheet_occurrence(child).unwrap().id;
+    let parent_occ = before_proj.sheet_occurrence(main).unwrap().id;
+    let derived_target = serde_json::to_value(ClassTarget::Derived {
+        anchor: Anchor {
+            kind: AnchorKind::Label,
+            project: before_proj.id(),
+            scope: before_proj.net_scope(),
+            occurrence: child_occ,
+            object: label_id,
+            terminal: String::new(),
+        },
+    })
+    .unwrap();
+    let expected = Appearance { color: Some([12, 34, 56]), width_cp: Some(180) };
+    apply(&mut s, SET_APPEARANCE, json!({"target":derived_target,"appearance":serde_json::to_value(expected).unwrap()}));
+    let net_id = s.project().unwrap().net_registry.records[0].id;
+    let persistent_target =
+        serde_json::to_value(ClassTarget::Persistent { project: s.project().unwrap().id(), scope: s.project().unwrap().net_scope(), net: net_id })
+            .unwrap();
+    apply(&mut s, SET_CLASSES, json!({"target":persistent_target,"classes":[class_id]}));
+
+    let before_merge = s.snapshot().unwrap();
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+
+    let merged = s.project().unwrap();
+    assert_eq!(merged.sheets().len(), 1);
+    let record = merged.net_registry.record(net_id).expect("relocated label net must remain in registry");
+    assert_eq!(record.state, State::Active {});
+    assert_eq!(record.primary.occurrence, parent_occ);
+    assert_eq!(record.primary.object, label_id);
+    assert_eq!(record.appearance, Some(expected));
+    assert_eq!(record.class_bindings.len(), 1);
+    assert_eq!(record.class_bindings[0].class, class_id);
+    assert_eq!(merged.wire_appearances().unwrap().get(&wire_id), Some(&expected));
+
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), encode_documents(before_merge).unwrap());
 }
