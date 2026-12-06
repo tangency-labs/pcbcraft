@@ -160,6 +160,8 @@ false; the typed board snapshot exposes the same flag. Geometry, size and deleti
 commands refuse the whole edit when they would modify existing locked copper,
 including indirect footprint/segment transforms. No-op operations remain no-ops.
 Copy/paste preserve locks on new identities; Cut of protected copper is refused.
+On a board with relations, locking or unlocking tracks or vias is a metadata-only
+edit and is never refused as `affected_short`.
 
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs) and merges the listed unlocked segments that share a layer and width and lie on
@@ -176,6 +178,12 @@ The result is `revision` plus `merge_tracks`: `before` and `after` track records
 unchanged; otherwise the merge is one undo step. A report that would encode to more
 than 15 MiB is refused with `cap_exceeded` before anything changes, dry run or not, so
 the reply always fits the live editor's limit; merge fewer tracks at a time.
+On a board with relations, an applied merge checks relation references the same way
+as other board edits. Deleted duplicates count as removed copper: if a changed island
+that holds a relation's footprint is shorted, the merge is refused with
+`affected_short` and nothing changes. A merge has no relation review, so a remap or
+lost reference would be refused with `remap_required` or `would_lose` and
+`details.rows`.
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
@@ -252,6 +260,10 @@ headless session is separate from the app window. Send `inspect: false` with
 Commands that return their own data, such as exports, clipboard queries, library
 search and source lists, template and parameter queries and
 [schematic annotation preview](../schematic/annotation.md), retain that data.
+Board relation commands also retain their own replies, including query data,
+the preview token and disclosure, and the clipboard from a checked Cut only
+after successful `pcb.apply_relation_preview`. Suppressing inspection does not
+change command permissions or approval requirements.
 `schematic.set_symbol_fields` with `dry_run: true` still returns the full
 preview, including the changed native documents. Use `annotate.preview` as the
 read-only dry run, then `annotate.apply` with its separate session-local token
@@ -261,6 +273,31 @@ read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
 unavailable states at a captured revision; see [pin/pad correspondence](../formats/pin-pad-correspondence.md)
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
+
+### Save a headless copy
+
+An editable headless session started by `pcbcraft-cli mcp` can keep its result
+with `file.save_as`, using the live command's `path` and `format` parameters:
+
+```json
+{"command":"file.save_as","params":{"path":"/absolute/path/board-copy","format":"archive"}}
+```
+
+`path` must be absolute. `format` is `folder` for a new project folder or
+`archive` for a `.pc` file; an archive name without `.pc` gains it. The session's
+current snapshot is written through the same storage path as
+`pcbcraft-cli import-kicad`, so opening the copy and saving it unchanged rewrites
+nothing. The reply gives the written `path`, its `format` and the session
+`revision` that was written; the session, its revision and Undo history are
+unchanged. An existing file or folder, a destination inside the project folder
+the session opened (including one under folders that don't exist yet), or a
+missing or relative path returns `invalid_params` and writes nothing. Other write
+failures, such as a missing parent folder elsewhere, return `unavailable`. The opened project is never written.
+
+The session keeps no saved location: `file.save` and every other `file.`
+command still return `needs_live_editor`. `list_commands` and `describe_command`
+list `file.save_as` with the session's scope; a `--read-only` session refuses it
+with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -281,8 +318,8 @@ session can run. The mark comes from the same check `execute` applies, and
 the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available; project edits,
-Undo/Redo, Cut and library-source changes return `out_of_scope` without changing
-the snapshot or the file. Startup does not recover an interrupted folder save;
+Undo/Redo, Cut, library-source changes and `file.save_as` return `out_of_scope`
+without changing the snapshot or writing a file. Startup does not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
 session can run it.
