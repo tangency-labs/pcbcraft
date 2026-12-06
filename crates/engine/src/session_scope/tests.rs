@@ -282,6 +282,12 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
+            sources::PREPARE_MODEL_IMPORT => {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                let step = include_bytes!("../../../geometry/tests/fixtures/step/box.step");
+                json!({"documents":{"library.json":item_publication["documents"]["library.json"]},"step_base64":STANDARD.encode(step),
+                    "metadata":{"name":"Box","license":"CC0-1.0","redistribution":"unknown","source":{"kind":"original","reference":"pcbcraft","locator":"tests"}}})
+            }
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
             sources::lifecycle::LOOKUP => json!({"library":"parts-demo","assertion":"resistor-assessment","assertion_revision":1}),
             _ => {

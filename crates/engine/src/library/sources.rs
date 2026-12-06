@@ -65,6 +65,8 @@ pub const PARSE_QUANTITY: &str = "library.parse_quantity";
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
 /// Prepare drawing documents through the same durable host boundary.
 pub const PREPARE_PUBLICATION: &str = "library.prepare_publication";
+/// Validate inline STEP bytes and metadata into a model record and its asset; only a host writes them.
+pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 /// Validate an explicit draft pin remap and inspect current placed nets without changing a project.
 pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 /// Parse and validate a CSV/TSV pin table without creating pins or changing any document.
@@ -101,7 +103,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 17] = [
+pub(crate) const COMMANDS: [Command; 18] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -297,6 +299,33 @@ pub(crate) const COMMANDS: [Command; 17] = [
             },
             Param { name: "allow_older", summary: "Confirm publication without merging a newer revision", required: false, kind: ParamKind::Flag },
             Param { name: "copy", summary: "Publish a derivative under a fresh item identity", required: false, kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: PREPARE_MODEL_IMPORT,
+        title: "Prepare 3D model import",
+        summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
+        params: &[
+            Param {
+                name: "documents",
+                summary: "Destination native documents including library.json",
+                required: true,
+                kind: ParamKind::LibraryDocuments,
+            },
+            Param { name: "metadata", summary: "Model record metadata", required: true, kind: ParamKind::ModelMetadata },
+            Param {
+                name: "step_base64",
+                summary: "The STEP file as standard padded base64, at most 8 MiB decoded; use app.library_import_model for larger files",
+                required: true,
+                kind: ParamKind::StepBase64,
+            },
+            Param {
+                name: "base_revision",
+                summary: "Published revision of this model ID on which this import is based",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -1391,6 +1420,7 @@ impl Session {
                 .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
                 .map_err(fail)
             }
+            PREPARE_MODEL_IMPORT => super::model_import::execute(params, &self.libraries).map_err(CommandError::InvalidParams),
             PREPARE_PUBLICATION => {
                 let fail = CommandError::InvalidParams;
                 let item = crate::authoring::Item::decode(&serde_json::to_vec(&params["item"]).map_err(|e| fail(e.to_string()))?).map_err(fail)?;
