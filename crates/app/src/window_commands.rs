@@ -720,6 +720,26 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_delete_footprint",
+            title: "Delete Library Footprint",
+            summary: "Prepare deletion of all revisions of a selected footprint in a writable folder. Parts in loaded libraries whose packages use it block deletion; libraries that are not loaded cannot be checked. Inspect the token, then explicitly confirm; project pins, parts, symbols and library-relative assets are retained.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "phase",
+                    summary: "Prepare, confirm the reviewed token, or cancel without deleting",
+                    required: false,
+                    kind: Kind::Choice(&["prepare", "confirm", "cancel"]),
+                },
+                Param {
+                    name: "token",
+                    summary: "Exact confirmation token from inspect_editor.library_item_deletion",
+                    required: false,
+                    kind: Kind::Query,
+                },
+            ],
+        },
+        WindowCommand {
             id: "app.library_browse",
             title: "Browse Library",
             summary: "Browse registered sources or exact project pins without changing project revision/history. Inspect its selection through inspect_editor.",
@@ -2049,7 +2069,12 @@ mod live {
             }
             if matches!(
                 id,
-                "app.library_source" | "app.library_browse" | "app.library_catalog_edit" | "app.library_delete_part" | "app.library_delete_symbol"
+                "app.library_source"
+                    | "app.library_browse"
+                    | "app.library_catalog_edit"
+                    | "app.library_delete_part"
+                    | "app.library_delete_symbol"
+                    | "app.library_delete_footprint"
             ) {
                 return self.library_workspace_command(ctx, id, params);
             }
