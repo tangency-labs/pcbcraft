@@ -3426,7 +3426,10 @@ fn apply_local_action_is_disabled_in_read_only_session() {
                     "expected_revision": app.session.revision(),
                 }),
             );
-            app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+            app.run(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            );
             let view = app.views.active.id();
             app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
             let view = app.views.active.id();
