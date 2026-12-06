@@ -793,4 +793,40 @@ mod tests {
         assert!(matches!(adopted.action, Action::Via(layer) if layer == next));
         assert!(p.current_path().is_none());
     }
+
+    /// NextSection on a multi-section preview retargets to only the first leg, discards
+    /// full-path validation until the single-section path validates, and keeps routing open.
+    #[test]
+    fn place_next_section_retargets_and_revalidates_only_the_first_section() {
+        let (s, view, draft) = fixture();
+        let mut p = Planning::default();
+        let sizes = (250_000, 600_000, 300_000);
+        let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
+        p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        let full = p.current_path().unwrap();
+        assert_eq!(full.len(), 3, "elbow should produce two sections: {full:?}");
+        let first_end = full[1];
+        p.mark_preparation_requested();
+        assert!(p.request_next_section_on_current(&draft, sizes, false, true));
+        // Even with full-path validation Ok, retargeting must require fresh validation of the single leg.
+        assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).is_none());
+        assert!(!p.validation_current(), "full-path validation cannot authorize the single-section target");
+        for _ in 0..100 {
+            assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert_eq!(p.current_path(), Some(vec![draft.points[0], first_end]));
+        p.mark_preparation_requested();
+        let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
+        assert_eq!(adopted.points, vec![draft.points[0], first_end]);
+        assert!(matches!(adopted.action, Action::Vertex { finish: false }));
+    }
 }

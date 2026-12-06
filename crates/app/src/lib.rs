@@ -2023,8 +2023,9 @@ impl PcbApp {
                         ui.add(egui::Label::new(shell::error(notice)).truncate()).on_hover_text(notice);
                     });
                 }
-                // Right to left: units, then grid, then the pointer's coordinates. With no
-                // schematic showing there is nothing to measure, so none of them appear.
+                // Right to left: units, then grid, then stable routing actions, then the pointer's
+                // coordinates. Putting Place next section before the pointer readout keeps it from
+                // shifting sideways when the pointer leaves the canvas to click it.
                 if grid_view.is_some() {
                     units::toggle(ui, &mut unit, &units_shortcut);
                     grid_changed = grid::spacing_menu(
@@ -2038,15 +2039,6 @@ impl PcbApp {
                         grid_style,
                     );
                 }
-                if let Some(point) = pointer {
-                    let text = format!("X {}  Y {}", units::readout(point.x_nm, unit), units::readout(point.y_nm, unit));
-                    ui.label(dim(text)).on_hover_text("Pointer position on the grid");
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.live_control.is_some() {
-                    ui.label(dim("Local MCP enabled"));
-                }
-                // Laid out with the right end, so a long name or hint truncates before it rather than hide it.
                 if let Some((view_id, can_place)) = route_action_view {
                     let response = ui
                         .add_enabled_ui(can_place, |ui| {
@@ -2062,6 +2054,15 @@ impl PcbApp {
                     );
                     place_next_section = response.clicked();
                 }
+                if let Some(point) = pointer {
+                    let text = format!("X {}  Y {}", units::readout(point.x_nm, unit), units::readout(point.y_nm, unit));
+                    ui.label(dim(text)).on_hover_text("Pointer position on the grid");
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.live_control.is_some() {
+                    ui.label(dim("Local MCP enabled"));
+                }
+                // Laid out with the right end, so a long name or hint truncates before it rather than hide it.
                 if filter_hint.is_some() {
                     reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
                 }

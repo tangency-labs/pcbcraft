@@ -5965,12 +5965,13 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
     click_route(&mut h, a);
-    click_route(&mut h, Point { x_nm: a.x_nm, y_nm: -2_540_000 });
-    click_route(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
+    click_route_with_modifiers(&mut h, Point { x_nm: a.x_nm, y_nm: -2_540_000 }, Modifiers::CTRL);
+    click_route_with_modifiers(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 }, Modifiers::CTRL);
+    let fixed_before_finish = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
     h.hover_at(at(&h, b));
     h.run_steps(100);
     let tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
-    assert_eq!(tail_preview.len(), 4, "last leg to pad b is one straight section: {tail_preview:?}");
+    assert_eq!(tail_preview.len(), fixed_before_finish + 1, "last leg to pad b is one straight section: {tail_preview:?}");
     h.key_press(Key::Space);
     h.run_steps(200);
     assert_eq!(h.state().message, None);
