@@ -30,6 +30,9 @@ original formats and addresses.
 | Current footprint definition, with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
 | Footprint definition with an opposite-face copper land | `pcbcraft-footprint/8` | [Format 8 schema](../schemas/footprint-v8.schema.json) |
 | Footprint definition with per-layer pad stacks | `pcbcraft-footprint/9` | [Format 9 schema](../schemas/footprint-v9.schema.json) |
+| Footprint definition with polygon pads | `pcbcraft-footprint/10` | [Format 10 schema](../schemas/footprint-v10.schema.json) |
+| Footprint definition with user-layer artwork | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
+| Format 14 definition with windowed paste openings | `pcbcraft-footprint/15` | [Format 15 schema](../schemas/footprint-v15.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -59,6 +62,9 @@ pattern check also uses Node.js when available.
 ```sh
 python3 -B -m unittest discover -s scripts -p 'test_footprint_schemas.py'
 ```
+
+The [format 14 contract](footprint-schema-v14.md) adds named user layers and their
+artwork. It also describes proposed pad, manufacturing and asset records.
 
 ## Ownership and identity
 
@@ -104,7 +110,7 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6 and 7, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
-| `silkscreen` | Optional 1…64 centerline paths | Physical paths clipped against pad clearance |
+| `silkscreen` | Optional 1…64 centerline paths | Physical paths checked against solder-mask openings on the board |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
 | `orientation` | Optional in format 7 and forbidden in the earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
@@ -137,10 +143,10 @@ never stored in the footprint. Nominal mask openings derive from the copper on
 each outer face, and the pad has no paste opening.
 
 A version 8 footprint pins and reopens offline like a version 7 footprint.
-Layer-specific pads require a configured board stackup. The Footprint Editor,
-package replacement review, Unroute Connection and route replacement refuse
-these pads until they can handle both contours. Simple pads keep their existing
-formats and bytes.
+Layer-specific pads require a configured board stackup. Unroute Connection
+and route replacement use the resolved contour on each copper layer. Package
+replacement review still refuses layer-specific pads. Simple pads keep their
+existing formats and bytes.
 
 Parameterized artwork uses the existing shared drawing geometry, with physical
 stroke width and `fill` equal to `none`.
@@ -193,8 +199,9 @@ Format 1 estimates the upper pad extent as the minimum of
 minimum silkscreen point Y minus half the stroke width. The lower edge of the
 lettering ink sits one requested clearance above the smaller of those extents.
 The renderer then adds the library displacement and the placement displacement.
-It clips the resulting strokes against pad clearance before transforming them
-into board coordinates. Font fallback, physical text height, stroke width and
+It transforms the full strokes into board coordinates for display and plotting.
+Board DRC checks their clearance to the solder-mask openings. Font fallback,
+physical text height, stroke width and
 clearance use the existing
 [silkscreen contract](footprint-library.md#silkscreen-settings).
 
@@ -224,8 +231,8 @@ when it currently matches that default. Reset removes the override.
 Height and stroke form one size override so an inherited stroke cannot become
 invalid when a local height or global style changes. Pad clearance continues to
 come from the board's silkscreen settings. Alignment and local rotation apply to
-the lettering at its bottom-ink anchor, before the library and placement offsets,
-pad clipping and footprint transform.
+the lettering at its bottom-ink anchor, before the library and placement offsets
+and footprint transform.
 
 A local text literal is used for rendered and exported ink. The schematic,
 component reference, BOM identity and terminal mappings continue to use the
@@ -374,6 +381,24 @@ common way to break the symmetry.
 that shows no mark and states no `zero`; see
 [assembly orientation check](../automation/board-commands.md#assembly-orientation-check).
 
+## Polygon pads
+
+A polygon land stores 3–32 distinct, strictly convex vertices in nanometres
+relative to the pad anchor before rotation. Its optional visual expansion is
+the authored `stroke_nm` diameter, with zero for a sharp boundary. The filled
+land and the round boundary stroke together define the Gerber aperture, flashed
+at the pad anchor. The default surface-mount land must contain that anchor.
+The same contour is used for clearance, routing contact, and zone refill.
+Gerber export can omit a narrow core outline when the stroke covers the core.
+If the outline is too narrow for Gerber and the stroke cannot cover it, export
+reports the pad location.
+
+In the Footprint Editor, choose **Polygon pad**, click the vertices, and press
+Enter or click the first vertex to close. The editor assigns the next free pad
+number. If the outline is invalid, press Backspace to remove the last vertex
+and continue drawing. Open **More properties** to enter precise vertex
+coordinates and a boundary stroke.
+
 ## Per-layer pad stacks
 
 Format 9 accepts a `pad_stack` record on a pad. Copper entries select mounting,
@@ -387,7 +412,9 @@ Mask and paste each accept independent mounting-face and opposite-face
 openings. An omitted opening closes the derived aperture, and an unspecified
 opening uses the usual pad-derived geometry. PCB Layout uses board-local Pad
 Properties overrides keyed by the placed footprint and pad number. Footprint
-Editor changes define reusable defaults.
+Editor changes define reusable defaults. Several paste openings on one face,
+for a windowed thermal-pad stencil, need format 15; see
+[windowed paste openings](footprint-schema-v14.md#windowed-paste-openings).
 
 ## Semantic validation
 

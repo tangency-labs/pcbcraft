@@ -1174,7 +1174,7 @@ fn package_distinct_pad_limit_is_enforced_without_blocking_repeated_pads() {
 fn non_plated_holes_are_not_pad_occurrences() {
     let mut fixture = fixture();
     let editor = &mut fixture.footprint_editor;
-    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000 };
+    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let manifest = fixture.documents["library.json"].clone();

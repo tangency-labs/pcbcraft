@@ -230,5 +230,244 @@ with patch('importlib.metadata.version', return_value='4.17.3'):
         self.assertNotIn("Traceback", result.stderr)
 
 
+class Footprint14CandidateTests(unittest.TestCase):
+    """Exercise the format-14 interchange contract independently of native loading."""
+
+    @staticmethod
+    def example():
+        """An original mixed footprint uses every new feature family."""
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        p = {"x_nm": 0, "y_nm": 0}
+        q = {"x_nm": 500000, "y_nm": 500000}
+        line = {"geometry": {"type": "line", "from": p, "to": q}, "fill": "none", "stroke_nm": 100000}
+        fill = {"geometry": {"type": "circle", "center": p, "radius_nm": 300000}, "fill": "solid", "stroke_nm": 0}
+        style = {"height_nm": 500000, "width_nm": 420000, "stroke_nm": 80000}
+        drawing = {"kind": "user", "id": "drawings"}
+        note = {"kind": "user", "id": "editor-reference"}
+        copper = {"kind": "copper", "layer": {"side": "mounting"}}
+        for pad in document["pads"]:
+            pad.pop("corner_radius_nm", None)
+        document["pads"][0].update(
+            shape={"compound": {"anchor": "circle", "primitives": [fill, line]}},
+            process={"mask_margin_nm": 25000, "thermal_gap_nm": 120000},
+            fabrication_property="test_point",
+        )
+        document["pads"][1].update(
+            shape={"chamfered": {"corners": ["top_left"], "cut_nm": 50000}},
+            copper="all_copper", drill_nm=180000,
+            machining=[{"kind": "counterbore", "side": "mounting", "diameter_nm": 250000, "depth_nm": 120000}],
+        )
+        document["pads"].append(dict(document["pads"][0], id="pad-one-shield"))
+        document.update(
+            format="pcbcraft-footprint/14",
+            user_layers=[
+                {"id": "drawings", "name": "Mechanical", "visibility": "board"},
+                {"id": "editor-reference", "name": "Construction notes", "visibility": "footprint_only"},
+            ],
+            fields=[{"id": "edge-note", "name": "Edge note", "value": "Align edge", "role": "custom",
+                     "visible": True, "layer": drawing, "at": q, "style": style}],
+            layer_artwork=[
+                {"kind": "shape", "layer": drawing, "shape": line},
+                {"kind": "text", "layer": note, "text": {"at": p, "style": style, "content": {"kind": "field", "id": "edge-note"}}},
+                {"kind": "dimension", "layer": drawing, "dimension": {"kind": "aligned", "from": p, "to": q, "offset_nm": 400000}},
+                {"kind": "shape", "layer": copper, "shape": fill, "net_tie": "bond"},
+            ],
+            mechanical_slots=[{"center": p, "length_nm": 600000, "width_nm": 300000, "rotation_mdeg": 90000}],
+            process={"clearance_nm": 130000, "paste_ratio_ppm": -100000, "zone_connection": "thermal"},
+            net_ties=[{"id": "bond", "pads": ["1", "2"]}],
+            jumper_duplicate_numbers=True,
+            rule_areas=[{"id": "no-copper", "boundary": [p, q, {"x_nm": 0, "y_nm": 500000}],
+                         "layers": [{"side": "mounting"}], "disallow": ["tracks", "pours"]}],
+            assets=[
+                {"id": "body", "sha256": "a" * 64, "media_type": "model/step", "storage": "packaged", "path": "models/body.step"},
+                {"id": "guide", "sha256": "b" * 64, "media_type": "image/png", "storage": "library_relative", "path": "guides/edge.png"},
+            ],
+            imported_body_models=[{"asset": "body", "offset": {"x_nm": 0, "y_nm": 0, "z_nm": 750000}}],
+            reference_images=[{"asset": "guide", "center": p, "width_nm": 1000000, "height_nm": 500000}],
+        )
+        return document
+
+    def check(self, document, enable=True):
+        """Run the same public checker with a disposable definition."""
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "candidate.json"
+            path.write_text(json.dumps(document))
+            return subprocess.run([sys.executable, str(CHECKER), *(["--candidate"] if enable else []), str(path)],
+                                  text=True, capture_output=True, check=False)
+
+    def test_candidate_validates_and_the_released_checker_rejects_it(self):
+        """Require explicit candidate validation until the native codec implements the contract."""
+        document = self.example()
+        result = self.check(document)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+
+    def test_native_user_artwork_schema_accepts_the_implemented_subset(self):
+        """Native validation accepts multiple layers with shape and literal text records."""
+        full = self.example()
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        layers = full["user_layers"]
+        shapes = full["layer_artwork"][:2]
+        for kind in ["reference", "value"]:
+            shapes.append(dict(shapes[1], text=dict(shapes[1]["text"], content={"kind": kind})))
+        shapes[1]["text"]["content"] = {"kind": "literal", "value": "PCB Edge"}
+        document.update(format="pcbcraft-footprint/14", user_layers=layers, layer_artwork=shapes)
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        shape = shapes[0]["shape"]
+        line = shape["geometry"]
+        shape.update(fill="solid", stroke_nm=0)
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+        shape["geometry"] = {"type": "circle", "center": line["from"], "radius_nm": 500000}
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        shape["fill"] = "none"
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+
+    def test_native_footprint_cutout_can_be_the_only_placement_geometry(self):
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        ring = [{"x_nm": x, "y_nm": y} for x, y in [(0, 0), (1000000, 0), (1000000, 1000000), (0, 1000000)]]
+        document.update(format="pcbcraft-footprint/14", pads=[], graphics=[], outline_cutouts=[ring])
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ring.append(ring[0])
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+
+    def test_native_footprint_and_pad_thermal_process_fields(self):
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        document.update(format="pcbcraft-footprint/14", process={"zone_connection": "thermal_through_hole", "thermal_gap_nm": 400000})
+        document["pads"][0]["process"] = {"thermal_spoke_width_nm": 300000}
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document["pads"][0]["process"] = {"thermal_spoke_width_nm": 0}
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+
+    def test_native_reference_dimension_uses_documentation_layer(self):
+        full = self.example()
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        dimension = dict(full["layer_artwork"][2], label_at={"x_nm": 10000, "y_nm": 20000})
+        document.update(format="pcbcraft-footprint/14", user_layers=full["user_layers"], layer_artwork=[dimension])
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dimension["layer"] = {"kind": "technical", "purpose": "mask", "side": "mounting"}
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+
+    def test_native_footprint_fields_keep_user_layer_and_text_link(self):
+        full = self.example()
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        document.update(
+            format="pcbcraft-footprint/14",
+            fields=full["fields"],
+            user_layers=full["user_layers"],
+            layer_artwork=full["layer_artwork"][:2],
+        )
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document.pop("fields")
+        self.assertIn("unknown footprint field", self.check(document, enable=False).stderr)
+
+    def test_native_footprint_slot_can_be_the_only_placement_geometry(self):
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        slot = dict(self.example()["mechanical_slots"][0], mounting_mask=True)
+        document.update(format="pcbcraft-footprint/14", pads=[], graphics=[], mechanical_slots=[slot])
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        slot["mounting_mask"] = "open"
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+
+    def test_native_footprint_windowed_paste_openings(self):
+        """Accept 2 to 64 simple paste openings per face in format 15 only, never beside a single opening."""
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
+                  "offset": {"x_nm": -130000, "y_nm": 0}}
+        document["format"] = "pcbcraft-footprint/15"
+        stack = document["pads"][0]["pad_stack"] = {
+            "mounting_paste_openings": [window, dict(window, offset={"x_nm": 130000, "y_nm": 0})],
+        }
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The closed format 14 vocabulary rejects the list as an unknown field.
+        self.assertNotEqual(self.check(dict(document, format="pcbcraft-footprint/14"), enable=False).returncode, 0)
+        for invalid in (
+            {"mounting_paste_openings": [window]},
+            {"mounting_paste_openings": [window] * 65},
+            dict(stack, mounting_paste={"kind": "omitted"}),
+            {"opposite_paste_openings": [dict(window, geometry=dict(window["geometry"], shape={"trapezoid": {"kind": "x", "delta_nm": 1000}})), window]},
+            # Format 15 needs at least one pad with a paste opening list.
+            {"mounting_paste": {"kind": "omitted"}},
+        ):
+            document["pads"][0]["pad_stack"] = invalid
+            self.assertNotEqual(self.check(document, enable=False).returncode, 0, invalid)
+
+    def test_native_footprint_windowed_paste_needs_same_face_copper(self):
+        """Mirror the engine: windows need copper on their own face, so no omitted same-face override and no opposite list on a component-side pad."""
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
+                  "offset": {"x_nm": -130000, "y_nm": 0}}
+        windows = [window, dict(window, offset={"x_nm": 130000, "y_nm": 0})]
+        land = {"geometry": {"width_nm": 600000, "height_nm": 600000, "rotation": 0, "shape": "rectangle"},
+                "offset": {"x_nm": 0, "y_nm": 0}}
+        omitted, shape = {"kind": "omitted"}, {"kind": "shape", "land": land}
+        document["format"] = "pcbcraft-footprint/15"
+        pad = document["pads"][0]
+        through = dict(pad, copper="all_copper", drill_nm=200000)
+        through.pop("corner_radius_nm", None)
+        through["shape"] = "rectangle"
+        valid = [
+            (pad, {"mounting_paste_openings": windows, "copper": [{"layer": {"side": "mounting"}, "feature": shape}]}),
+            (through, {"opposite_paste_openings": windows}),
+            (through, {"opposite_paste_openings": windows, "copper": [{"layer": {"side": "mounting"}, "feature": omitted}]}),
+            (through, {"mounting_paste_openings": windows, "copper": [{"layer": {"side": "opposite"}, "feature": omitted}]}),
+        ]
+        invalid = [
+            (pad, {"opposite_paste_openings": windows}),
+            (pad, {"mounting_paste_openings": windows, "copper": [{"layer": {"side": "mounting"}, "feature": omitted}]}),
+            (through, {"opposite_paste_openings": windows, "copper": [{"layer": {"side": "opposite"}, "feature": omitted}]}),
+        ]
+        for expected, cases in ((0, valid), (1, invalid)):
+            for base, stack in cases:
+                document["pads"][0] = dict(base, pad_stack=stack)
+                result = self.check(document, enable=False)
+                self.assertEqual(result.returncode != 0, bool(expected), (stack, result.stderr))
+
+    def test_candidate_supports_extended_land_shapes_in_the_pad_stack(self):
+        """Use extended lands on an inner layer and an independently derived mask opening."""
+        document = self.example()
+        pad = document["pads"][1]
+        pad["pad_stack"] = {
+            "copper": [{"layer": {"side": "inner", "index": 1}, "feature": {
+                "kind": "shape", "land": {"geometry": {
+                    "width_nm": 600000, "height_nm": 600000, "rotation": 0,
+                    "shape": {"trapezoid": {"kind": "x", "delta_nm": 80000}},
+                }, "offset": {"x_nm": 0, "y_nm": 0}},
+            }}],
+            "opposite_mask": {"kind": "omitted"},
+        }
+        pad["machining"].append({"kind": "backdrill", "side": "opposite", "diameter_nm": 270000,
+                                 "stop_layer": {"side": "inner", "index": 1}})
+        document["jumper_groups"] = [{"id": "paired", "pads": ["1", "2"]}]
+        result = self.check(document)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_candidate_rejects_invalid_bindings_and_manufacturing_intent(self):
+        """Catch malformed layer, pad, asset and hole records before native adoption."""
+        for edit, message in [
+            (lambda doc: doc["user_layers"].pop(0), "unknown footprint user layer"),
+            (lambda doc: doc["pads"][2].pop("id"), "physical pad IDs"),
+            (lambda doc: doc["net_ties"][0]["pads"].append("Z99"), "net ties must reference existing pads"),
+            (lambda doc: doc["mechanical_slots"][0].update(length_nm=200000), "slot length"),
+            (lambda doc: doc["reference_images"][0].update(asset="body"), "matching media type"),
+            (lambda doc: doc["assets"][0].update(path="../body.step"), "does not match"),
+            (lambda doc: doc["layer_artwork"][-1].pop("net_tie"), "not valid"),
+        ]:
+            with self.subTest(message=message):
+                document = self.example()
+                edit(document)
+                self.assertIn(message, self.check(document).stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

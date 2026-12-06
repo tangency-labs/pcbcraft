@@ -326,7 +326,11 @@ Examples include `1 fF`, `1 aF`, `1 PHz` and `1 EHz`; larger values keep exa
 and are rejected without rounding. Zero has no prefix and ratios show the plain decimal.
 Every significant digit is kept and nothing is rounded, so the shown text parses
 back to the same stored value: submitting it unchanged is a no-op. Display never
-changes saved data, MCP output or the component's stored Value text.
+changes saved data or the component's stored Value text, and MCP `value` fields
+keep the canonical form (`0.000001 F`). The schematic symbols and components in
+project inspection, and board footprints, also report `display_value`: the text
+drawn on the sheet, board and fabrication layers (`1 µF`). Free-text values are
+reported unchanged.
 
 `library.parse_quantity` accepts a declared quantity and up to 128 input bytes.
 It recognizes decimal/scientific input, compatible base units and case-sensitive
@@ -346,6 +350,13 @@ Canonical record readers reject noncanonical decimal/unit spellings such as
 `"0.10"`, `"1e-1"` or unit `"mOhm"`. Input normalization is a separate shared
 operation. This prevents two saved records from expressing 0.1 Ω as different
 quantities merely because they were entered or displayed at different scales.
+
+A refused value names its parameter and quotes the canonical spelling to store,
+for example `Fixed parameter vendor:voltage (unit "V"): Quantity value "1.0" is
+not a canonical decimal; write "1"`. `library.check` refuses the part document
+with that reason, `library.load_source` lists it under the source's `problems`,
+and `library.resolve_part` for the part's revision reports it after
+`Unavailable Part <library>/<id> r<revision>:`.
 
 ## Validation and original example
 

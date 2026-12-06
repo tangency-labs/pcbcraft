@@ -13,10 +13,8 @@ pub fn frame() -> Frame {
     Menu::frame()
 }
 
-/// Anchor a popup under its label and restore the caller's style after drawing it.
-fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    let t = Tokens::get();
-    let previous = ui.style().clone();
+/// Apply the shared popup frame to egui menu hosts that take their surface from style.
+fn popup_style(ui: &mut Ui) {
     let surface = frame();
     let style = ui.style_mut();
     style.spacing.menu_margin = surface.inner_margin;
@@ -24,6 +22,14 @@ fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::Inn
     style.visuals.popup_shadow = surface.shadow;
     style.visuals.window_fill = surface.fill;
     style.visuals.window_stroke = surface.stroke;
+}
+
+/// Anchor a popup under its label and restore the caller's style after drawing it.
+fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let t = Tokens::get();
+    let previous = ui.style().clone();
+    popup_style(ui);
+    let style = ui.style_mut();
     // Fills the bar's height, so an open menu starts below the bar rather than over it.
     style.spacing.button_padding = vec2(t.space_8, t.space_4);
     style.spacing.interact_size.y = t.control_height;
@@ -35,6 +41,34 @@ fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::Inn
     ui.set_style(previous);
     crate::automation::publish(ui, &response.response, format!("menu:{label}"));
     response
+}
+
+/// Draw a named dropdown with the shared menu surface and radio rows.
+pub fn named_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str, &str)], handle: &str) -> bool {
+    let before = *value;
+    let current = options.iter().find(|(option, _, _)| *option == before).map_or("", |(_, _, name)| *name);
+    solidcraft_ui_kit::named_control(ui, label, |ui| {
+        let previous = ui.style().clone();
+        popup_style(ui);
+        let mut picked = false;
+        let response = solidcraft_ui_kit::dropdown_menu(ui, label, solidcraft_ui_text::tr_label(current), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (option, key, name) in options {
+                if MenuItem::new(solidcraft_ui_text::tr_label(name)).named(&format!("{handle}:{key}")).choice(before == *option).show(ui) {
+                    *value = *option;
+                    picked = true;
+                }
+            }
+        });
+        ui.set_style(previous);
+        if picked {
+            response.request_focus();
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        }
+        crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
+    });
+    *value != before
 }
 
 /// Draw a quick action whose label is available to assistive technology.
@@ -166,13 +200,7 @@ impl<'a> MenuItem<'a> {
         }
         let scope = automation_scope(ui).map(|scope| format!("{scope}:{}", self.label));
         ui.scope(|ui| {
-            let surface = frame();
-            let style = ui.style_mut();
-            style.spacing.menu_margin = surface.inner_margin;
-            style.visuals.menu_corner_radius = surface.corner_radius;
-            style.visuals.popup_shadow = surface.shadow;
-            style.visuals.window_fill = surface.fill;
-            style.visuals.window_stroke = surface.stroke;
+            popup_style(ui);
             egui::containers::menu::SubMenu::default()
                 .show(ui, &response, |ui| if let Some(scope) = scope { with_automation_scope(ui, scope, add) } else { add(ui) })
         })

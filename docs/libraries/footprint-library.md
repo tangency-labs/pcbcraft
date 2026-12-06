@@ -34,7 +34,10 @@ its assignment before it can place; a stale form closes without changing data.
 `library`, `definition`, `definition_revision`, explicit `mapping`, optional
 `unconnected_pads` and `expected_revision`. Mapping values are a pad ID or a
 nonempty pad-ID list. Native part instances open their package/requirements
-form so the selected package retains its definition-owned map. `pcb.place_assigned_footprint` takes the board/component,
+form so the selected package retains its definition-owned map; `pcb.assign_footprint`
+refuses another footprint or map for them, naming the selected package, and
+`part.set_selection` chooses another package variant. A refused map names the
+missing or unknown terminals and pads. `pcb.place_assigned_footprint` takes the board/component,
 `x_nm`, `y_nm` and revision, resolving solely from the project. Both use the same
 engine command catalog in GUI, live and headless MCP. `inspect_project` reports
 `project.footprint_assignments` with `placed` status and a null `board` for
@@ -75,6 +78,10 @@ has a nominal 1.0 × 0.5 mm body, while 0603 is approximately 1.6 × 0.8 mm.
 Copper dimensions describe land bounds, not a 3D model. SMD revision 2 uses
 original rounded corners with radius 25% of the shorter land dimension; saved
 revision 1 definitions retain their rectangular copper and graphics.
+
+SOT-23 revision 5 breaks the body outline around the solder-mask openings, so
+the complete printed outline clears the flasher board's mask-clearance rule.
+The flasher pins revision 5, and older projects retain their pinned revision.
 
 | Definition | Pad width × height | Pad centers | Dimensional reference |
 |---|---|---|---|
@@ -162,8 +169,11 @@ reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
 New editor exports use `pcbcraft-footprint/7` for ordinary footprints,
-`pcbcraft-footprint/8` for legacy opposite-face lands, and
-`pcbcraft-footprint/9` for per-layer copper or process openings. Use the
+`pcbcraft-footprint/8` for legacy opposite-face lands,
+`pcbcraft-footprint/9` for per-layer copper or process openings, and
+`pcbcraft-footprint/10` for convex polygon pads. Extended geometry and records
+such as concave pads, non-plated slots, and user-layer artwork use
+[`pcbcraft-footprint/14`](footprint-schema-v14.md). Use the
 document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.
@@ -185,9 +195,13 @@ hole must fit inside the land; the design check reports the smallest copper
 margin around the opening. A [format 8 footprint](footprint-schema.md) can override the opposite-face
 copper of a circular plated pad. In format 9, **Pad Properties** can override
 copper on individual layers and define separate mask and paste openings.
+A format 15 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
+of several paste openings on one face.
 The connector's barrel still spans the board when an inner land is omitted.
-Non-plated slots and custom pad contours remain unsupported. Fabrication export refuses a board with a plated slot rather than
-omitting the machining operation. Footprints allow up to 1,024 distinct pads,
+Fabrication export writes straight plated and non-plated slots in their
+respective drill files, using the finished slot width. See the
+[format 14 contract](footprint-schema-v14.md#pads-and-finished-openings) for
+non-plated slots. Footprints allow up to 1,024 distinct pads,
 and formats 4, 6 and 7 also support footprints made only of mechanical holes.
 Each format allows up to 64 graphics. Graphics use the
 same rectangular geometry and a `purpose` of
@@ -209,8 +223,8 @@ Optional `artwork` adds up to 256 parameterized drawing objects. Each carries a
 `purpose` (`fabrication`, `silkscreen`, `courtyard`) and `graphic` with editable
 `geometry`, physical `stroke_nm` and `fill: "none"`. The shared geometry supports
 lines, rectangles, circles, arcs, polylines and stroke text as described in the
-[symbol format](symbol-library.md). Silkscreen paths are clipped against pad
-clearance by the board renderer. Absent artwork is omitted on save, preserving
+[symbol format](symbol-library.md). Board DRC checks the complete silkscreen paths
+against solder-mask openings. Absent artwork is omitted on save, preserving
 legacy definitions. These fields were introduced in `pcbcraft-footprint/1`. Old readers
 will reject unknown fields/shapes rather than silently dropping them. Later
 authored fields take a new format instead: `pcbcraft-footprint/7` adds the optional
@@ -283,7 +297,7 @@ project and apply across its PCB views, independently of application theme and
 zoom. An edit prepared against an older revision is refused.
 
 The initial style is 1.0 mm text height, 0.15 mm stroke width and 0.25 mm clearance
-from copper. These are chosen defaults informed by
+from solder-mask openings. These are chosen defaults informed by
 [JLCPCB's ordering instructions](https://jlcpcb.com/help/article/instructions-for-ordering)
 (1 mm text and 0.15 mm lines) and its
 [character design guidance](https://jlcpcb.com/blog/character-design-specifications)
@@ -298,8 +312,7 @@ OFL-1.1 [Relief SingleLine font](https://github.com/isdat-type/Relief-SingleLine
 Its [data, notices and conversion recipe](../../crates/engine/assets/fonts/pcbcraft-technical/README.md)
 ship with the engine. It includes real lowercase forms and uses a question mark
 for unsupported characters. Reference text is derived from the component
-reference and placed using its complete ink bounds, including Q's descender,
-so pad-clearance clipping does not erase meaningful letter strokes. Text height
+reference and placed using its complete ink bounds, including Q's descender. Text height
 specifies nominal capital height; curves retain the font's optical overshoot.
 Stroke width and minimum ink spacing remain physical quantities. The earlier
 `pcbcraft-stroke-1` geometry and legacy rectangle graphics remain available for
@@ -309,12 +322,10 @@ The optional `reference_offset` adds a local X/Y displacement to the automatic
 anchor. In the Footprint Editor, select **Definition**, enable **Generate
 silkscreen reference**, and set the offsets in Properties. The canvas previews
 the template as `REF`, unclipped and in the normal silkscreen colour, so it is
-easy to position. When the default pad clearance would trim part of a stroke,
-**Default pad clearance clips part of this reference** appears below the offset
-fields once the applied offsets place it there, and disappears when the
-reference moves out of the clearance. The check measures the `REF` template, so
-a longer placed reference can still be clipped. Generated output still clips
-the strokes. A board placement can add its own offset, and its
+easy to position. **This reference may violate the default pad clearance**
+appears below the offset fields when the template approaches a pad. Board DRC
+checks the placed reference and actual mask openings. A board placement can
+add its own offset, and its
 component still supplies the printed reference text.
 
 Selecting reference lettering opens **Silkscreen text** in PCB Properties. The
@@ -339,11 +350,10 @@ editing of those objects.
 Passive footprints use two short silk lines outside the pads, LEDs a cathode
 bar, and SOT-23 a clipped body outline and an external triangular pad-1 marker.
 The earlier 0.08 mm hollow polarity boxes are absent from these revisions.
-Before projection, the engine clips centerlines against copper exclusion bounds
-expanded by clearance plus half the ink width. Curved and rotated lands use
-conservative enclosing bounds. This maintains the requested copper clearance;
-solder-mask apertures and manufacturing export remain separate work. Pad numbers
-and net labels are editor annotations, independent of the printed silk settings.
+Layout, 3D preview, and Gerber export preserve the complete silkscreen strokes.
+Run Board DRC to review spacing between the ink and solder-mask openings on
+each face before exporting. Pad numbers and net labels are editor annotations,
+independent of the printed silk settings.
 
 The command `pcb.set_silkscreen` takes an optional board UUID, `expected_revision`
 and a `settings` object with integer `text_height_nm`, `stroke_width_nm` and
