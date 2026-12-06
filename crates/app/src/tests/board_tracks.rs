@@ -2501,7 +2501,7 @@ fn routed_secondary_click_cancels_text_placement() {
             at: Point { x_nm: 0, y_nm: 0 },
             rotation: 0,
             height_nm: pcbcraft_engine::sheet_text::DEFAULT_HEIGHT_NM,
-            align: pcbcraft_engine::sheet_text::TextAlign::Start,
+            align: pcbcraft_engine::schematic::TextAlign::Start,
         },
         revision: 0,
     };
