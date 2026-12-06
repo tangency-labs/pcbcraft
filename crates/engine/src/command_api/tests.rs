@@ -1085,3 +1085,67 @@ fn if_then_for_newly_added_enum_variant_is_compatible() {
     let changes = compare("app.library_edit", &contract_of(&command(untyped_old)), &contract_of(&command(new_variant)));
     assert!(changes.iter().any(|c| c.breaking), "{changes:?}");
 }
+
+/// Moving `ids` from `required` into a disjoint `oneOf` with newly added `query` accepts every
+/// valid `ids`-only call of the prior closed `pcb.set_property` contract at API version 1.
+#[test]
+fn set_property_query_one_of_is_compatible_with_ids_only_contract() {
+    let current = contract_of(&crate::command(crate::SET_PROPERTY).unwrap().to_json());
+    let params = &current["params"];
+    assert_eq!(params["oneOf"], json!([{"required": ["ids"]}, {"required": ["query"]}]));
+    assert!(!params["required"].as_array().unwrap().iter().any(|name| name.as_str() == Some("ids")));
+
+    let mut old = current.clone();
+    let old_params = old["params"].as_object_mut().unwrap();
+    old_params.remove("oneOf");
+    old_params.get_mut("properties").unwrap().as_object_mut().unwrap().remove("query");
+    old_params.get_mut("required").unwrap().as_array_mut().unwrap().push(json!("ids"));
+
+    let changes = compare(crate::SET_PROPERTY, &old, &current);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+    assert!(changes.iter().any(|change| change.what.contains("params.oneOf")), "{changes:?}");
+
+    let head: Value = serde_json::from_str(SNAPSHOT).unwrap();
+    let mut base = head.clone();
+    base["commands"][crate::SET_PROPERTY] = old.clone();
+    let snapshot_changes = compare_snapshots(&base, &head).unwrap();
+    assert!(snapshot_changes.iter().any(|change| change.contains("`pcb.set_property` params.oneOf")), "{snapshot_changes:?}");
+
+    // Open schemas or patternProperties already allowed `query`, so adding `oneOf` is breaking.
+    let mut open = old.clone();
+    open["params"]["additionalProperties"] = json!(true);
+    let mut patterned = old.clone();
+    patterned["params"]["patternProperties"] = json!({"^query$": true});
+    // Without `type: "object"`, non-object values could fail the new `oneOf`.
+    let mut untyped = old.clone();
+    untyped["params"].as_object_mut().unwrap().remove("type");
+    for incompatible_old in [open, patterned, untyped] {
+        let changes = compare(crate::SET_PROPERTY, &incompatible_old, &current);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+    }
+
+    // Alternatives referencing pre-existing optional keys, extra keywords, multiple old matches,
+    // no old match, malformed required entries, or empty oneOf all remain breaking.
+    for bad_one_of in [
+        json!([{"required": ["ids"]}, {"required": ["board"]}]),
+        json!([{"required": ["ids"]}, {"required": ["query"], "additionalProperties": false}]),
+        json!([{"required": ["ids"], "type": "object"}, {"required": ["query"]}]),
+        json!([{"required": ["ids"]}, {"required": ["expected_revision"]}]),
+        json!([{"required": []}, {"required": ["ids"]}]),
+        json!([{"required": ["board"]}, {"required": ["query"]}]),
+        json!([{"required": ["ids"]}, {"required": [1]}]),
+        json!([]),
+    ] {
+        let mut candidate = current.clone();
+        candidate["params"]["oneOf"] = bad_one_of;
+        let changes = compare(crate::SET_PROPERTY, &old, &candidate);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+    }
+
+    // Modifying an already-present `oneOf` stays breaking.
+    let mut extended = current.clone();
+    extended["params"]["oneOf"].as_array_mut().unwrap().push(json!({"required": ["selector"]}));
+    extended["params"]["properties"]["selector"] = json!({"type": "string"});
+    let changes = compare(crate::SET_PROPERTY, &current, &extended);
+    assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+}

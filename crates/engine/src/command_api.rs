@@ -250,8 +250,13 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `items`, `additionalProperties`, `propertyNames`: a schema or `true`/`false`; loosened (from `false`, or to
 ///   accept anything) is compatible, tightened breaking, schemas compared in turn.
 /// - `anyOf`: alternatives appended is compatible, removed breaking; common ones are compared.
-/// - `oneOf`: any change is breaking, because a value that matched one alternative may then
-///   match two, and `oneOf` refuses it; common alternatives are still compared for the path.
+/// - `oneOf`: adding `oneOf` to a closed object schema (`type: "object"`,
+///   `additionalProperties: false` and no `patternProperties`) is compatible when every
+///   alternative is a `{"required": [...]}` object of string names, exactly one alternative
+///   requires only names already in `old.required`, and every other alternative requires at least
+///   one name absent from `old.properties`. Any other `oneOf` change is breaking, because a value
+///   that matched one alternative may then match two, and `oneOf` refuses it; common alternatives
+///   are still compared for the path.
 /// - `prefixItems`: compared item by item; a changed length is breaking.
 /// - `examples`: an annotation, so compatible.
 /// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
@@ -344,16 +349,68 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
     };
     let closed = old_object.get("additionalProperties") == Some(&Value::Bool(false)) && !old_object.contains_key("patternProperties");
     let compatible_if_then = is_disjoint_if_then(old_object, new_object, closed);
+    let compatible_one_of = is_disjoint_required_one_of(old_object, new_object, closed);
     for key in old_object.keys().chain(new_object.keys()).collect::<BTreeSet<_>>() {
         let (before, after) = (old_object.get(key), new_object.get(key));
         if before != after {
-            if compatible_if_then && matches!(key.as_str(), "if" | "then") {
+            if (compatible_if_then && matches!(key.as_str(), "if" | "then")) || (compatible_one_of && key == "oneOf") {
                 walk.push(false, &format!("{path}.{key}"), format!("changed from {} to {}", shown(before), shown(after)));
             } else {
                 keyword(walk, &format!("{path}.{key}"), key, before, after, closed);
             }
         }
     }
+}
+
+/// Whether adding `oneOf` to a closed object schema is guaranteed compatible because every
+/// alternative is a pure `{"required": [...]}` object, exactly one alternative requires only
+/// names already required by `old`, and every other alternative requires at least one name
+/// absent from `old.properties` (so no old valid object can match it).
+fn is_disjoint_required_one_of(old: &Map<String, Value>, new: &Map<String, Value>, closed: bool) -> bool {
+    if !closed || old.contains_key("oneOf") || old.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    let Some(old_props) = old.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(old_required) = old.get("required").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(old_required): Option<BTreeSet<&str>> = old_required.iter().map(Value::as_str).collect() else {
+        return false;
+    };
+    let Some(branches) = new.get("oneOf").and_then(Value::as_array).filter(|branches| !branches.is_empty()) else {
+        return false;
+    };
+    let mut old_matches = 0usize;
+    for branch in branches {
+        let Some(obj) = branch.as_object() else {
+            return false;
+        };
+        if obj.len() != 1 {
+            return false;
+        }
+        let Some(req) = obj.get("required").and_then(Value::as_array) else {
+            return false;
+        };
+        let Some(names): Option<Vec<&str>> = req.iter().map(Value::as_str).collect() else {
+            return false;
+        };
+        let excludes_old = names.iter().any(|name| !old_props.contains_key(*name));
+        let implied_by_old = names.iter().all(|name| old_required.contains(name));
+        if excludes_old {
+            continue;
+        }
+        if implied_by_old {
+            old_matches += 1;
+            if old_matches > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    old_matches == 1
 }
 
 /// Whether two JSON values are equal under JSON Schema equality (where `1` and `1.0` are equal).

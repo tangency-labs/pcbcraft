@@ -65,7 +65,11 @@ Without references or unevaluated keywords, the rules are:
   included), a bound loosened, a `pattern`, `format`, `const`, `multipleOf`
   or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
   loosened, `anyOf` alternatives appended, a `$defs` or `definitions` entry
-  added, `examples` changed, or an equal-length `prefixItems` child loosened;
+  added, `examples` changed, an equal-length `prefixItems` child loosened, a
+  disjoint `if`/`then` (no `else`) added to an object schema whose guard
+  cannot match any old input, or a `oneOf` of `{"required": [...]}` branches
+  added to a closed object schema where one branch requires only old required
+  names and every other branch requires a name absent from old `properties`;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a
@@ -74,8 +78,8 @@ Without references or unevaluated keywords, the rules are:
   entry removed or changed in any way (a definition may be used under `not`,
   where loosening it refuses calls), a property added to an object that
   accepted unknown names (a call may already pass that name with another
-  value), a changed `prefixItems` length or a tightened child, any `oneOf`
-  change (a value may then match two alternatives), any
+  value), a changed `prefixItems` length or a tightened child, any other
+  `oneOf` change (a value may then match two alternatives), any other
   change under a keyword compared as a whole (`not`, `allOf`, `$ref`, `if`,
   `then`, `else`, `patternProperties`, `dependentRequired`,
   `dependentSchemas`, `dependencies`), and any change under a keyword without
