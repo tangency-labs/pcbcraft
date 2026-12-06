@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
 pub mod edits;
+pub mod erc;
 pub mod error_codes;
 pub mod hierarchy;
 pub mod id_entropy;
@@ -126,6 +127,7 @@ pub const UNTITLED: &str = "Untitled";
 
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
+    Relation(board::relations::commands::Parameter),
     PartTerminal,
     LogicalPartTerminal,
     PinFunction,
@@ -330,6 +332,7 @@ impl ParamKind {
     /// Publish the parameter's JSON type and bounds to command clients.
     fn schema(self) -> Value {
         match self {
+            Self::Relation(kind) => kind.schema(),
             Self::Flag => json!({"type":"boolean"}),
             Self::LogicalPartTerminal => {
                 json!({"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false})
@@ -627,6 +630,7 @@ impl ParamKind {
     /// Check the raw JSON value before a command reads it, without coercing strings or fractions.
     fn validate(self, value: &Value) -> Result<(), &'static str> {
         match self {
+            Self::Relation(kind) => kind.validate(value),
             Self::Flag => {
                 if value.is_boolean() {
                     Ok(())
@@ -1185,9 +1189,14 @@ impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
     pub fn to_json(&self) -> Value {
-        let mut params: Map<String, Value> = self
-            .params
-            .iter()
+        json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
+    }
+
+    /// Build a closed parameter schema directly from typed entries. Nested review
+    /// intents omit the outer revision, but use the same native parameter declarations.
+    fn parameter_schema(&self, omit: Option<&str>) -> Value {
+        let included = || self.params.iter().filter(|p| Some(p.name) != omit);
+        let mut params: Map<String, Value> = included()
             .map(|p| {
                 let mut schema = p.kind.schema();
                 schema["description"] = json!(p.summary);
@@ -1202,7 +1211,7 @@ impl Command {
             };
             params.insert("sheet".to_owned(), json!({"type":"string", "format":"uuid", "description":description}));
         }
-        let required: Vec<&str> = self.params.iter().filter(|p| p.required).map(|p| p.name).collect();
+        let required: Vec<&str> = included().filter(|p| p.required).map(|p| p.name).collect();
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
@@ -1215,12 +1224,7 @@ impl Command {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
-        json!({
-            "id": self.id,
-            "title": self.title,
-            "summary": self.summary,
-            "params": schema,
-        })
+        schema
     }
 }
 
@@ -1421,6 +1425,18 @@ const CATALOG: &[Command] = &[
         id: no_connect::CHECK,
         title: "Check No Connects",
         summary: "Read-only focused check for unmarked unconnected pins, dangling wire ends and connected, missing or incompatible no-connect intent. Full power/type ERC remains separate.",
+        params: &[],
+    },
+    Command {
+        id: erc::RUN,
+        title: "Run ERC",
+        summary: "Run every registered electrical rule on the current revision and keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
+        params: &[],
+    },
+    Command {
+        id: erc::REPORT,
+        title: "ERC Report",
+        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings until schematic.run_erc runs again.",
         params: &[],
     },
     Command {
@@ -2294,17 +2310,25 @@ const CATALOG: &[Command] = &[
         summary: "Adopt current assigned packages and connectivity as an accepted board baseline. Later schematic removals and exclusions retain their physical footprints until a reviewed update is applied.",
         params: &[BOARD, EXPECTED_REVISION],
     },
+    board::relations::commands::ADD_COMMAND,
+    board::relations::commands::EDIT_COMMAND,
+    board::relations::commands::DELETE_COMMAND,
+    board::relations::commands::PREVIEW_COMMAND,
+    board::relations::commands::APPLY_COMMAND,
+    board::relations::commands::CANCEL_COMMAND,
+    board::relations::commands::LIST_COMMAND,
+    board::relations::commands::FEATURES_COMMAND,
     Command {
         id: PREVIEW_UPDATE,
         title: "Preview Board Update",
         summary: "Freeze a complete schematic-to-board change list and issue a session-local Apply token without changing the design or history.",
-        params: &[BOARD, EXPECTED_REVISION],
+        params: &[BOARD, EXPECTED_REVISION, board::relations::commands::REMAP_CHOICES],
     },
     Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
         summary: "Accept one current preview atomically, preserving unchanged footprint placement. Stale, replaced or foreign-session tokens are refused.",
-        params: &[BOARD, EXPECTED_REVISION, UPDATE_PLAN_TOKEN],
+        params: &[BOARD, EXPECTED_REVISION, UPDATE_PLAN_TOKEN, board::relations::commands::ACCEPT_LOSS, board::relations::commands::CONFIRM_REMAPS],
     },
     library::sources::FOOTPRINT_REVISION_COMMAND,
     Command {
@@ -3589,6 +3613,12 @@ pub fn headless_only(id: &str) -> bool {
     matches!(id, kicad_import::IMPORT | library::check::CHECK)
 }
 
+/// Whether a board relation command uses the typed relation reply, independent of session scope.
+/// Hosts that suppress project inspection should preserve this reply via [`Session::execute`].
+pub fn is_relation_command(id: &str) -> bool {
+    board::relations::commands::handles(id)
+}
+
 /// Every command there is.
 pub fn catalog() -> &'static [Command] {
     CATALOG
@@ -3624,6 +3654,12 @@ pub enum CommandError {
     NotFound(String),
     /// The edit would exceed a fixed limit.
     CapExceeded(String),
+    /// A checked relation edit could not be approved or requires explicit review.
+    RelationRefused {
+        reason: &'static str,
+        message: String,
+        rows: Value,
+    },
     /// The call states a command API version other than this build's.
     VersionMismatch {
         command: String,
@@ -3643,7 +3679,7 @@ impl CommandError {
         match self {
             Self::Unknown(_) => ErrorCode::UnknownCommand,
             Self::InvalidParams(_) | Self::CopperCollision { .. } => ErrorCode::InvalidParams,
-            Self::Unavailable(_) => ErrorCode::Unavailable,
+            Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
             Self::CapExceeded(_) => ErrorCode::CapExceeded,
@@ -3657,6 +3693,7 @@ impl CommandError {
     pub fn details(&self) -> Value {
         match self {
             Self::StaleRevision { current } => json!({"current_revision": current}),
+            Self::RelationRefused { reason, rows, .. } => json!({"reason":reason,"rows":rows}),
             Self::VersionMismatch { command, stated, current } => json!({"command": command, "stated_version": stated, "current_version": current}),
             Self::OutOfScope { command } => json!({"command": command, "scope": SessionScope::ReadOnly.as_str()}),
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
@@ -3674,6 +3711,7 @@ impl std::fmt::Display for CommandError {
             Self::InvalidParams(m) | Self::Unavailable(m) | Self::NotFound(m) | Self::CapExceeded(m) => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
+            Self::RelationRefused { message, .. } => f.write_str(message),
             Self::VersionMismatch { command, stated, current } => write!(
                 f,
                 "`{command}` was requested with command API version {stated}, but this session runs version {current}; refresh the command catalog"
@@ -4095,11 +4133,17 @@ pub struct Session {
     /// same persistent project from an edit or undo within the current history.
     history_root_revision: u64,
     /// One runtime-only review capability; never serialized or counted as an authored edit.
-    update_plan: Option<board::update::CachedPlan>,
+    update_plan: Option<board::relations::ReviewSlot>,
+    relation_stage: board::relations::RelationStage,
+    /// Only the closed generic preview dispatcher constructs this one-use private capture.
+    relation_capture: Option<(board::relations::RelationInput, Option<board::relations::Prepared>)>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
+    /// The latest on-demand ERC run of this opening. Edits keep it so it can be reported
+    /// stale; never part of a document or history snapshot.
+    erc: Option<Arc<erc::Report>>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
@@ -4122,8 +4166,11 @@ impl Default for Session {
             revision: 0,
             history_root_revision: 0,
             update_plan: None,
+            relation_stage: board::relations::RelationStage::Outer,
+            relation_capture: None,
             setup_preview: None,
             annotation_preview: None,
+            erc: None,
             defer_net_reconciliation: false,
             observer: None,
         }
@@ -4163,6 +4210,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.erc = None;
         let project = self.retain_allocation_watermark(project);
         let highest = project.highest_id();
         self.revision = self.revision.max(highest) + 1;
@@ -4195,6 +4243,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.erc = None;
     }
 
     /// Adopt the name, storage layout and occurrence IDs of a completed save without an electrical
@@ -4293,6 +4342,9 @@ impl Session {
         if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE | sheets::page::LIST_TEMPLATES) {
             return true;
         }
+        if board::relations::commands::handles(id) {
+            return self.relation_available(id);
+        }
         if id == board::identity::CREATE_BOARD {
             return self.project.as_ref().is_some_and(|project| project.board_target().is_none());
         }
@@ -4352,6 +4404,8 @@ impl Session {
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK
+            | erc::RUN
+            | erc::REPORT
             | schematic::overlaps::CHECK
             | net_classes::CREATE
             | net_classes::UPDATE
@@ -4589,6 +4643,9 @@ impl Session {
     /// returns a stale query outcome, as `pcb.plan_route` does.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(id)?;
+        if board::relations::commands::handles(id) {
+            return self.relation_command(id, params, usize::MAX);
+        }
         self.refuse_stale(id, params)?;
         if matches!(id, board::arc::SET_ARCS | board::teardrop::EDIT_TEARDROPS) {
             let before = self.revision;
@@ -4642,8 +4699,12 @@ impl Session {
             return Ok(json!({"clipboard":text,"revision":self.revision}));
         }
         if matches!(id, board::clipboard::COPY | board::clipboard::CUT) {
-            let text = if id == board::clipboard::CUT { self.cut_board(params)? } else { self.copy_board(params)? };
-            return Ok(json!({"clipboard":text,"revision":self.revision}));
+            let clipboard = if id == board::clipboard::CUT { self.cut_board(params)? } else { self.copy_board(params)? };
+            let mut result = json!({"clipboard":clipboard.text,"revision":self.revision});
+            if let Some(notice) = clipboard.notice {
+                result["clipboard_notice"] = json!(notice);
+            }
+            return Ok(result);
         }
         if matches!(id, clipboard::COPY | clipboard::CUT) {
             let text = self.copy_schematic(params, id == clipboard::CUT)?;
@@ -4803,6 +4864,9 @@ impl Session {
         if id == no_connect::CHECK {
             return self.no_connect_report();
         }
+        if matches!(id, erc::RUN | erc::REPORT) {
+            return self.erc_reply();
+        }
         if id == schematic::overlaps::CHECK {
             return self.symbol_overlap_report();
         }
@@ -4883,9 +4947,8 @@ impl Session {
             check(self, &dragged)?;
             return Ok(dragged);
         };
-        let (next, highest) = self.prepare_change(next)?;
-        let next = self.retain_allocation_watermark(Arc::new(next));
-        self.publish_change_checked(next, highest, |session| check(session, &dragged))?;
+        let prepared = self.prepare_change(next)?;
+        self.publish_checked(prepared, |session| check(session, &dragged))?;
         self.report_committed(id, params);
         Ok(dragged)
     }
@@ -4893,6 +4956,8 @@ impl Session {
     /// Run the shared command without building an inspection snapshot. Returns the current
     /// revision, which remains unchanged on a no-op. Failed commands leave the project intact.
     /// Preview commands may replace runtime-only cached authority without an authored edit.
+    /// `pcb.preview_relation` requires [`Self::execute`] to return its token; `apply` refuses
+    /// it without replacing the current preview.
     /// Property and package dry runs validate a candidate without notifying the edit observer.
     /// Setup handlers retain their revision checks and specific state diagnostics even when
     /// availability disables the command on an open project.
@@ -4914,6 +4979,16 @@ impl Session {
         }
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
+        if board::relations::commands::handles(id) {
+            if id == board::relations::commands::PREVIEW {
+                return Err(CommandError::Unavailable("Use Session::execute to preview a relation edit and receive its token.".into()));
+            }
+            if id == board::relations::commands::APPLY && self.checked_relation_apply_has_clipboard(params) {
+                return Err(CommandError::Unavailable("Use the result-bearing execute entry point to apply a checked Cut.".into()));
+            }
+            self.relation_command(id, params, usize::MAX)?;
+            return Ok(self.revision);
+        }
         if id == board::clipboard::CUT {
             self.cut_board(params)?;
             return Ok(self.revision);
@@ -4950,6 +5025,7 @@ impl Session {
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
         let imported = kicad_import::import(text, &name)?;
         self.change(Project::clone(&imported.project))?;
+        self.erc = None;
         Ok(imported.report)
     }
 
@@ -5038,7 +5114,11 @@ impl Session {
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
-            return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
+            return Err(if project.board.relations.is_some() {
+                board::relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null)
+            } else {
+                CommandError::Unavailable(board::arc::UNSUPPORTED.into())
+            });
         }
         if check_copper_geometry
             && id != board::teardrop::EDIT_TEARDROPS
@@ -5142,6 +5222,8 @@ impl Session {
                 | pin_functions::SET
                 | no_connect::SET
                 | no_connect::CHECK
+                | erc::RUN
+                | erc::REPORT
                 | schematic::overlaps::CHECK
                 | net_classes::CREATE
                 | net_classes::UPDATE
@@ -5274,6 +5356,7 @@ impl Session {
                     prefer_compact_part_groups: false,
                 })?;
                 self.annotation_preview = None;
+                self.erc = None;
             }
             "project.rename" => {
                 let name = name_param(params)?;
@@ -5288,9 +5371,10 @@ impl Session {
             pin_functions::SET => {
                 self.set_pin_function(params)?;
             }
-            no_connect::CHECK | schematic::overlaps::CHECK => {
+            no_connect::CHECK | erc::REPORT | schematic::overlaps::CHECK => {
                 self.open_project()?;
             }
+            erc::RUN => self.run_erc()?,
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;
@@ -6021,35 +6105,143 @@ impl Session {
     /// Prepare an ordinary edit without allowing it to regenerate teardrops.
     /// Adopt required no-connect metadata; lock-introducing edits prepare their own metadata.
     /// Drop memberships of removed part instances; skip that scan when the part map is unchanged.
-    fn prepare_change(&self, project: Project) -> Result<(Project, u64), CommandError> {
-        self.prepare_change_with_nets(project, Project::reconcile_nets)
+    fn prepare_change(&self, project: Project) -> Result<board::relations::Prepared, CommandError> {
+        let prepared = self.prepare_with(project, &board::relations::RelationInput::default())?;
+        prepared.disclosure.require_no_decisions()?;
+        Ok(prepared)
     }
 
-    /// Run the shared preparation with the command's electrical continuation rule. Scoped edits
-    /// defer reconciliation until they rejoin the canonical project; whole-project edits do not.
-    fn prepare_change_with_nets(
-        &self,
+    /// The one preparation for a detached candidate that a deferred job publishes directly
+    /// (footprint revision, package completion, track merge). It validates and reconciles the
+    /// candidate against a captured immutable snapshot, so it can run off the editor thread
+    /// without mutating session state, then runs the Outer relation finalization of
+    /// `prepare_with` and the size check. A deferred job carries no review token, so `refuse`
+    /// must reject any staged loss or remap before the candidate is encoded or published.
+    pub(crate) fn prepare_change_from_snapshot(
+        source: Option<&Arc<Project>>,
+        revision: u64,
+        defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
         project: Project,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+        refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_from_snapshot(self.project.as_ref(), self.defer_net_reconciliation, project, reconcile)
+        Self::prepare_change_from_snapshot_with_contacts(source, revision, defer_net_reconciliation, relation_stage, project, reconcile, refuse, None)
     }
 
-    /// Run the same transaction preparation on an immutable source, including on a worker.
-    fn prepare_snapshot_change(
+    /// Variant of [`Self::prepare_change_from_snapshot`] that passes precomputed final copper
+    /// contacts from a budgeted `CopperEditJob` into relation island checking.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_change_from_snapshot_with_contacts(
         source: Option<&Arc<Project>>,
+        revision: u64,
         defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
         project: Project,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+        refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
+        contacts: Option<board::relations::islands::Contacts<'_>>,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_from_snapshot(source, defer_net_reconciliation, project, Project::reconcile_nets)
+        use board::relations::{RelationInput, RelationStage};
+        let (mut project, highest) = Self::prepare_core_from_snapshot(source, defer_net_reconciliation, relation_stage, project, reconcile)?;
+        let outer = relation_stage == RelationStage::Outer;
+        if outer {
+            let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
+            refuse(&Self::finalize_relations_with_contacts(
+                previous,
+                &mut project,
+                (revision + 1).max(highest),
+                &RelationInput::default(),
+                contacts,
+                false,
+            )?)?;
+        }
+        Self::check_snapshot_size(source.map(Arc::as_ref), &project, outer)?;
+        Ok((project, highest))
     }
 
-    /// Validate and reconcile a detached candidate against a captured immutable snapshot, so
-    /// preparation can run off the editor thread without mutating session state. The candidate
-    /// may not regenerate teardrops; it is finalized with the ordinary size and invariant checks.
-    pub(crate) fn prepare_change_from_snapshot(
+    /// Whether the final candidate board requires a native board document size check.
+    /// Copper, package maps, test-point marks and board relations can exhaust the native document byte limit.
+    pub(crate) fn needs_board_size_check(source: Option<&Project>, project: &Project) -> bool {
+        Self::needs_board_size_check_for(source, project, true)
+    }
+
+    fn needs_board_size_check_for(source: Option<&Project>, project: &Project, relations: bool) -> bool {
+        source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
+            && (!project.board.tracks.is_empty()
+                || !project.board.vias.is_empty()
+                || !project.board.assignments.is_empty()
+                || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
+                || project.board.has_test_points()
+                || relations && project.board.relations.is_some())
+    }
+
+    /// Copper, package maps, test-point marks and (when finalized) relations can exhaust the
+    /// native board document even before the record-count limits. Check the changed board
+    /// before publishing snapshot or history.
+    fn check_snapshot_size(source: Option<&Project>, project: &Project, relations: bool) -> Result<(), CommandError> {
+        if Self::needs_board_size_check_for(source, project, relations) {
+            persistence::check_board_document_size(project).map_err(CommandError::InvalidParams)
+        } else {
+            board::zones::validate(project).map_err(CommandError::InvalidParams)?;
+            board::teardrop::validate(project).map_err(CommandError::InvalidParams)
+        }
+    }
+
+    /// Outer relation finalization shared by `prepare_with` and deferred jobs: verify relation
+    /// references on the reconciled candidate against its base, then recheck the native guards
+    /// that relation edits report with their own reasons.
+    fn finalize_relations(
+        previous: Option<&Project>,
+        project: &mut Project,
+        revision: u64,
+        input: &board::relations::RelationInput,
+    ) -> Result<board::relations::Disclosure, CommandError> {
+        Self::finalize_relations_with_contacts(previous, project, revision, input, None, false)
+    }
+
+    /// Finalize relation verification, locked-track checks, and arc/teardrop guards on a
+    /// prepared snapshot, optionally reusing precomputed copper-contact islands from a
+    /// budgeted edit job instead of rebuilding them on the commit thread.
+    pub(crate) fn finalize_relations_with_contacts(
+        previous: Option<&Project>,
+        project: &mut Project,
+        revision: u64,
+        input: &board::relations::RelationInput,
+        contacts: Option<board::relations::islands::Contacts<'_>>,
+        allow_regeneration: bool,
+    ) -> Result<board::relations::Disclosure, CommandError> {
+        use board::relations;
+        let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
+        let disclosure = if had_relations || project.board.relations.is_some() || !input.choices.is_empty() || input.review {
+            relations::verify_final_with_contacts(previous, project, revision, input, contacts)?
+        } else {
+            relations::Disclosure::default()
+        };
+        if (had_relations || project.board.relations.is_some())
+            && let Some(previous) = previous
+        {
+            board::track::protect_locked(previous, project)?;
+            if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
+                return Err(relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null));
+            }
+            if !allow_regeneration
+                && !previous.board.teardrops.is_empty()
+                && previous.board.teardrops == project.board.teardrops
+                && previous.board != project.board
+            {
+                return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
+            }
+        }
+        Ok(disclosure)
+    }
+
+    /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot.
+    /// The candidate may not regenerate teardrops.
+    fn prepare_core_from_snapshot(
         previous: Option<&Arc<Project>>,
         defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
         project: Project,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
@@ -6057,33 +6249,33 @@ impl Session {
         annotation::tests::count_work(|work| work.preparations += 1);
         #[cfg(test)]
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
-        let source = previous.map(Arc::as_ref);
-        let (project, highest) = Self::prepare_change_with_reconcile(source, defer_net_reconciliation, project, false, reconcile)?;
-        Self::finalize_prepared_change(source, project, highest)
+        Self::prepare_change_with_reconcile(previous.map(Arc::as_ref), defer_net_reconciliation, relation_stage, project, false, reconcile)
     }
 
     /// Validate a private candidate against its source up through net reconciliation, without
-    /// the final size and invariant checks. The copper worker that regenerates teardrops does not
-    /// call [`Self::finalize_prepared_change`]: after its bounded regeneration pass it selects the
-    /// resumable board size check or the batched zone validation itself
+    /// the final size and invariant checks. The copper worker that regenerates teardrops selects
+    /// the resumable board size check or the batched zone validation itself
     /// (`board::track::preparation`), using [`Self::needs_board_size_check`].
     pub(crate) fn prepare_change_before_regeneration(
         source: Option<&Project>,
         defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
         project: Project,
         allow_regeneration: bool,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_with_reconcile(source, defer_net_reconciliation, project, allow_regeneration, Project::reconcile_nets)
+        Self::prepare_change_with_reconcile(source, defer_net_reconciliation, relation_stage, project, allow_regeneration, Project::reconcile_nets)
     }
 
     /// Shared preparation up through the command's net reconciliation rule.
     fn prepare_change_with_reconcile(
         source: Option<&Project>,
         defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
         mut project: Project,
         allow_regeneration: bool,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
+        use board::relations::{self, RelationStage};
         if !source.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
             for (index, sheet) in project.sheets.iter().enumerate() {
                 if source.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
@@ -6106,7 +6298,11 @@ impl Session {
             }
             board::track::protect_locked(previous, &project)?;
             if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
-                return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
+                return Err(if relation_stage == RelationStage::Outer && (previous.board.relations.is_some() || project.board.relations.is_some()) {
+                    relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null)
+                } else {
+                    CommandError::Unavailable(board::arc::UNSUPPORTED.into())
+                });
             }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()
@@ -6119,8 +6315,10 @@ impl Session {
         }
         // Materialize the legacy board address on the first physical edit, preserving
         // untouched files and keeping the prior representation available to Undo.
-        let physical_changed = source
-            .is_some_and(|previous| previous.id == project.id && !Arc::ptr_eq(&previous.board, &project.board) && previous.board != project.board);
+        // Reference-only relations do not change physical board state.
+        let physical_changed = source.is_some_and(|previous| {
+            previous.id == project.id && !Arc::ptr_eq(&previous.board, &project.board) && !previous.board.same_physical(&project.board)
+        });
         if physical_changed
             && matches!(project.board.ownership, board::identity::Ownership::Legacy)
             && let Some(target) = project.board_target()
@@ -6185,34 +6383,65 @@ impl Session {
         Ok((project, highest))
     }
 
-    /// Whether the final candidate board requires a native board document size check.
-    /// Copper, package maps and test-point marks can exhaust the native document byte limit.
-    pub(crate) fn needs_board_size_check(source: Option<&Project>, project: &Project) -> bool {
-        source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
-            && (!project.board.tracks.is_empty()
-                || !project.board.vias.is_empty()
-                || !project.board.assignments.is_empty()
-                || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
-                || project.board.has_test_points())
-    }
-
-    /// Check a prepared candidate's document size and invariants before changing history or
-    /// notifying observers. Only [`Self::prepare_change_from_snapshot`] calls this; the copper
-    /// worker that regenerates teardrops runs the equivalent resumable checks itself.
-    pub(crate) fn finalize_prepared_change(source: Option<&Project>, project: Project, highest: u64) -> Result<(Project, u64), CommandError> {
-        if Self::needs_board_size_check(source, &project) {
-            persistence::check_board_document_size(&project).map_err(CommandError::InvalidParams)?;
+    /// Stage 1 has no placement outputs. Reconcile native state, finalize reference rows, and
+    /// check the exact candidate before any edit or approval can publish it.
+    fn prepare_with(&self, project: Project, input: &board::relations::RelationInput) -> Result<board::relations::Prepared, CommandError> {
+        use board::relations::{self, RelationStage};
+        #[cfg(test)]
+        relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
+        let (mut project, highest) = Self::prepare_core_from_snapshot(
+            self.project.as_ref(),
+            self.defer_net_reconciliation,
+            self.relation_stage,
+            project,
+            Project::reconcile_nets,
+        )?;
+        let previous = self.project.as_deref().filter(|p| p.same_document(&project));
+        let outer = self.relation_stage == RelationStage::Outer;
+        let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
+        let disclosure = if outer {
+            Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input)?
         } else {
-            board::zones::validate(&project).map_err(CommandError::InvalidParams)?;
-            board::teardrop::validate(&project).map_err(CommandError::InvalidParams)?;
+            relations::Disclosure::default()
+        };
+        let certify = input.review || disclosure.affected;
+        let native = !outer || (!had_relations && project.board.relations.is_none());
+        if native && !certify {
+            // Preserve the native pre-watermark guard order for ordinary never-opted-in edits.
+            Self::check_snapshot_size(self.project.as_deref(), &project, outer)?;
         }
-        Ok((project, highest))
+        let project = self.retain_allocation_watermark(Arc::new(project));
+        let digest = if certify {
+            Some(relations::certify(project.clone())?)
+        } else {
+            if !native {
+                Self::check_snapshot_size(self.project.as_deref(), &project, outer)?;
+            }
+            None
+        };
+        Ok(relations::Prepared { snapshot: project, highest, digest, disclosure })
     }
 
-    /// Prepare and publish an ordinary edit, returning without publication on error.
+    /// A preview's private session captures one prepared candidate; ordinary callers publish
+    /// without acquiring or accepting approval.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
-        let (project, highest) = self.prepare_change(project)?;
-        self.publish_prepared_change(project, highest);
+        self.change_with_native_poses(project, [])
+    }
+
+    /// Carry validated native pose selections (including unchanged align anchors) to
+    /// review only. Direct and Raw commands retain the ordinary preparation path.
+    fn change_with_native_poses(&mut self, project: Project, poses: impl IntoIterator<Item = u64>) -> Result<(), CommandError> {
+        if let Some((mut input, prior)) = self.relation_capture.take() {
+            if prior.is_some() {
+                return Err(CommandError::InvalidParams("preview intent attempted more than one publication".into()));
+            }
+            input.explicit_poses.extend(poses);
+            let prepared = self.prepare_with(project, &input)?;
+            self.relation_capture = Some((input, Some(prepared)));
+        } else {
+            let prepared = self.prepare_change(project)?;
+            self.publish(prepared);
+        }
         Ok(())
     }
 
@@ -6227,6 +6456,24 @@ impl Session {
     fn adopt_change(&mut self, project: Arc<Project>, highest: u64) {
         let project = self.retain_allocation_watermark(project);
         self.publish_change(project, highest);
+    }
+
+    /// Adopt the exact checked candidate once, without deriving or mutating authored fields again.
+    fn publish(&mut self, prepared: board::relations::Prepared) {
+        let published: Result<(), std::convert::Infallible> = self.publish_checked(prepared, |_| Ok(()));
+        match published {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
+    }
+
+    /// Publish a prepared candidate as [`Self::publish_change_checked`] does: a refusal from
+    /// `check` restores the session exactly.
+    fn publish_checked<E>(&mut self, prepared: board::relations::Prepared, check: impl FnOnce(&Self) -> Result<(), E>) -> Result<(), E> {
+        #[cfg(test)]
+        board::relations::probes::hit(board::relations::probes::Op::Publish(self.relation_stage));
+        let board::relations::Prepared { snapshot: project, highest, .. } = prepared;
+        self.publish_change_checked(project, highest, check)
     }
 
     /// Adopt a validated snapshot whose allocation watermark has already been retained.
