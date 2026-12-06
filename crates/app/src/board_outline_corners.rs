@@ -275,12 +275,7 @@ fn paint_inline_preview(ui: &mut Ui, original: &[Point], closed: bool, preview: 
 }
 
 /// Paint the live chamfer preview directly onto the PCB canvas.
-pub(super) fn paint_canvas_preview(
-    painter: &egui::Painter,
-    rect: Rect,
-    camera: &crate::canvas_camera::Camera,
-    preview: &CanvasPreview<'_>,
-) {
+pub(super) fn paint_canvas_preview(painter: &egui::Painter, rect: Rect, camera: &crate::canvas_camera::Camera, preview: &CanvasPreview<'_>) {
     if preview.after.len() < 2 {
         return;
     }
@@ -426,11 +421,8 @@ impl PcbApp {
                     for (index, &point) in edit.vertex_points.iter().enumerate() {
                         let mut checked = edit.selected_corners.contains(&index);
                         let suffix = if edit.eligible.contains(&index) { "" } else { " (not a straight corner)" };
-                        let text = format!(
-                            "Corner {index} ({}, {}){suffix}",
-                            units::label(point.x_nm, edit.unit),
-                            units::label(point.y_nm, edit.unit)
-                        );
+                        let text =
+                            format!("Corner {index} ({}, {}){suffix}", units::label(point.x_nm, edit.unit), units::label(point.y_nm, edit.unit));
                         let box_response = ui.checkbox(&mut checked, text);
                         automation::publish(ui, &box_response, format!("{scope}:corner:{index}"));
                         if box_response.changed() {

@@ -242,12 +242,8 @@ impl PcbApp {
                     });
                     ui.add_space(6.0);
                     let can_open = settings_enabled && !state.editing_footprint() && input.is_some();
-                    let button = pcbcraft_chrome::controls::named_button(
-                        ui,
-                        can_open,
-                        "Chamfer corners…",
-                        format!("outline_corners:{}:open", view_id.0),
-                    );
+                    let button =
+                        pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
                     if button.clicked()
                         && let Some(source) = input
                     {

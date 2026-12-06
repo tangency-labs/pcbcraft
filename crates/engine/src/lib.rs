@@ -1083,9 +1083,7 @@ impl ParamKind {
                 .filter(|indices| {
                     !indices.is_empty()
                         && indices.len() <= board::drawing::MAX_FILLED_POINTS
-                        && indices.iter().all(|item| {
-                            item.as_u64().is_some_and(|index| index < board::drawing::MAX_FILLED_POINTS as u64)
-                        })
+                        && indices.iter().all(|item| item.as_u64().is_some_and(|index| index < board::drawing::MAX_FILLED_POINTS as u64))
                         && indices.iter().filter_map(Value::as_u64).collect::<std::collections::BTreeSet<_>>().len() == indices.len()
                 })
                 .map(|_| ())

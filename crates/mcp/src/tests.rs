@@ -3776,13 +3776,8 @@ fn edit_outline_corners_mcp_supports_dry_run_commit_inspect_false_and_refusals()
     assert_eq!(described["id"], pcbcraft_engine::EDIT_OUTLINE_CORNERS);
 
     let created = body(&call(&mut s, "execute", json!({"command": "project.new", "params": {"create_board": true}})));
-    let outline_layer = created["project"]["boards"][0]["layers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|layer| layer["purpose"] == "outline")
-        .unwrap()["id"]
-        .clone();
+    let outline_layer =
+        created["project"]["boards"][0]["layers"].as_array().unwrap().iter().find(|layer| layer["purpose"] == "outline").unwrap()["id"].clone();
     let added = body(&call(
         &mut s,
         "execute",

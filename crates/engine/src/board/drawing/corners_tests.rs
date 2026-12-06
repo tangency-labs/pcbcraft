@@ -135,10 +135,7 @@ fn chamfer_all_corners_of_rectangle_and_undo() {
         )
         .unwrap();
     assert_eq!(result["outline_corners"]["corners"], json!([0, 1, 2, 3]));
-    assert_eq!(
-        drawing_points(&s, rect),
-        vec![pt(0, 3), pt(3, 0), pt(27, 0), pt(30, 3), pt(30, 17), pt(27, 20), pt(3, 20), pt(0, 17)]
-    );
+    assert_eq!(drawing_points(&s, rect), vec![pt(0, 3), pt(3, 0), pt(27, 0), pt(30, 3), pt(30, 17), pt(27, 20), pt(3, 20), pt(0, 17)]);
 
     // Whole 4-corner chamfer undoes in a single undo step.
     s.apply("edit.undo", &json!({})).unwrap();
@@ -210,19 +207,13 @@ fn refusals_are_atomic_and_name_offending_corners() {
 
     // 1. Distance longer than adjoining edge (6 mm edge, 7 mm chamfer at corner 1).
     let err = s
-        .execute(
-            EDIT_OUTLINE_CORNERS,
-            &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 7_000_000, "corners": [1]}),
-        )
+        .execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 7_000_000, "corners": [1]}))
         .unwrap_err();
     assert!(err.to_string().contains("corner 1"), "expected corner 1 in error: {err}");
 
     // 2. Distance equal to adjoining edge (6 mm edge, 6 mm chamfer at corner 2).
     let err = s
-        .execute(
-            EDIT_OUTLINE_CORNERS,
-            &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 6_000_000, "corners": [2]}),
-        )
+        .execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 6_000_000, "corners": [2]}))
         .unwrap_err();
     assert!(err.to_string().contains("corner 2"), "expected corner 2 in error: {err}");
 
@@ -257,44 +248,22 @@ fn refusals_are_atomic_and_name_offending_corners() {
     assert!(msg.contains("Corner 1") && msg.contains("not between two straight edges"), "unexpected collinear error: {msg}");
 
     // 6. Open outline (not a closed chain).
-    let err = s
-        .execute(
-            EDIT_OUTLINE_CORNERS,
-            &json!({"expected_revision": rev, "drawing": open, "style": "chamfer", "size_nm": 1_000_000}),
-        )
-        .unwrap_err();
+    let err =
+        s.execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev, "drawing": open, "style": "chamfer", "size_nm": 1_000_000})).unwrap_err();
     assert!(err.to_string().contains("not a closed chain"), "unexpected open error: {err}");
 
     // 7. Stale revision.
     let err = s
-        .execute(
-            EDIT_OUTLINE_CORNERS,
-            &json!({"expected_revision": rev + 99, "drawing": rect, "style": "chamfer", "size_nm": 1_000_000}),
-        )
+        .execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev + 99, "drawing": rect, "style": "chamfer", "size_nm": 1_000_000}))
         .unwrap_err();
     assert!(matches!(err, CommandError::StaleRevision { current } if current == rev));
 
     // 8. Invalid size / unknown style / out-of-range corner / empty corners / duplicate corner.
+    assert!(s.execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 0})).is_err());
+    assert!(s.execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev, "drawing": rect, "style": "fillet", "size_nm": 1_000_000})).is_err());
     assert!(
-        s.execute(
-            EDIT_OUTLINE_CORNERS,
-            &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 0})
-        )
-        .is_err()
-    );
-    assert!(
-        s.execute(
-            EDIT_OUTLINE_CORNERS,
-            &json!({"expected_revision": rev, "drawing": rect, "style": "fillet", "size_nm": 1_000_000})
-        )
-        .is_err()
-    );
-    assert!(
-        s.execute(
-            EDIT_OUTLINE_CORNERS,
-            &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 1_000_000, "corners": []})
-        )
-        .is_err()
+        s.execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 1_000_000, "corners": []}))
+            .is_err()
     );
     assert!(
         s.execute(
@@ -304,10 +273,7 @@ fn refusals_are_atomic_and_name_offending_corners() {
         .is_err()
     );
     let err = s
-        .execute(
-            EDIT_OUTLINE_CORNERS,
-            &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 1_000_000, "corners": [9]}),
-        )
+        .execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev, "drawing": rect, "style": "chamfer", "size_nm": 1_000_000, "corners": [9]}))
         .unwrap_err();
     assert!(err.to_string().contains("Corner 9"), "unexpected bounds error: {err}");
 
@@ -388,13 +354,8 @@ fn chamfer_conflicting_with_inner_cutout_is_refused() {
     let mut s = configured_session();
     let layer = outline_layer(&s);
     let outer = add_drawing(&mut s, layer, &[(0, 0), (20_000_000, 0), (20_000_000, 20_000_000), (0, 20_000_000)], true, None);
-    let _cutout = add_drawing(
-        &mut s,
-        layer,
-        &[(2_000_000, 2_000_000), (6_000_000, 2_000_000), (6_000_000, 6_000_000), (2_000_000, 6_000_000)],
-        true,
-        None,
-    );
+    let _cutout =
+        add_drawing(&mut s, layer, &[(2_000_000, 2_000_000), (6_000_000, 2_000_000), (6_000_000, 6_000_000), (2_000_000, 6_000_000)], true, None);
     let rev = s.revision();
     let err = s
         .execute(

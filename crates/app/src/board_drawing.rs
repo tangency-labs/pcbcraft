@@ -84,11 +84,7 @@ impl VertexMenu {
         use pcbcraft_chrome::menu::MenuItem;
         if let Some(vertex) = self.action.vertex() {
             if MenuItem::new("Chamfer corner…").show(ui) {
-                return Some(crate::board_outline_corners::OpenRequest {
-                    source,
-                    drawing: self.drawing.id,
-                    corners: Some(vec![vertex]),
-                });
+                return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: Some(vec![vertex]) });
             }
             if MenuItem::new("Chamfer all corners…").show(ui) {
                 return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });

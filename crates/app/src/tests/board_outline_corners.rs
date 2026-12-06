@@ -28,18 +28,7 @@ fn board_with_outline<'a>(points: &[(i64, i64)], closed: bool) -> (Harness<'a, P
 }
 
 fn outline_points(h: &Harness<'_, PcbApp>, id: uuid::Uuid) -> Vec<Point> {
-    h.state()
-        .session
-        .project()
-        .unwrap()
-        .boards()
-        .next()
-        .unwrap()
-        .drawings()
-        .into_iter()
-        .find(|d| d.id == id)
-        .unwrap()
-        .points
+    h.state().session.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.id == id).unwrap().points
 }
 
 fn replace_distance(h: &mut Harness<'_, PcbApp>, text: &str) {
@@ -56,8 +45,7 @@ fn replace_distance(h: &mut Harness<'_, PcbApp>, text: &str) {
 /// step, remembers the distance for the next use, and restores exact bytes on Undo.
 #[test]
 fn ribbon_chamfer_previews_commits_remembers_distance_and_undoes() {
-    let (mut h, rect_id) =
-        board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
+    let (mut h, rect_id) = board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
     h.state_mut().preferences.units = Unit::Mm;
     h.run();
     let before = h.state().session.snapshot().unwrap();
@@ -114,8 +102,7 @@ fn ribbon_chamfer_previews_commits_remembers_distance_and_undoes() {
 /// Distance input follows board display units (mil) and converts exactly to nanometres.
 #[test]
 fn chamfer_dialog_uses_board_display_units_in_mil() {
-    let (mut h, rect_id) =
-        board_with_outline(&[(0, 0), (25_400_000, 0), (25_400_000, 25_400_000), (0, 25_400_000)], true);
+    let (mut h, rect_id) = board_with_outline(&[(0, 0), (25_400_000, 0), (25_400_000, 25_400_000), (0, 25_400_000)], true);
     h.state_mut().preferences.units = Unit::Mil;
     h.run();
 
@@ -152,8 +139,7 @@ fn chamfer_dialog_uses_board_display_units_in_mil() {
 /// leaves revision and document bytes unchanged.
 #[test]
 fn chamfer_dialog_shows_refusal_inline_without_mutating_board() {
-    let (mut h, rect_id) =
-        board_with_outline(&[(0, 0), (10_000_000, 0), (10_000_000, 6_000_000), (0, 6_000_000)], true);
+    let (mut h, rect_id) = board_with_outline(&[(0, 0), (10_000_000, 0), (10_000_000, 6_000_000), (0, 6_000_000)], true);
     h.state_mut().preferences.units = Unit::Mm;
     h.run();
     let rev_before = h.state().session.revision();
@@ -178,20 +164,14 @@ fn chamfer_dialog_shows_refusal_inline_without_mutating_board() {
 /// Right-clicking a selected outline corner opens the Chamfer dialog pre-targeted at that corner.
 #[test]
 fn right_click_corner_opens_chamfer_for_that_corner() {
-    let (mut h, rect_id) =
-        board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
+    let (mut h, rect_id) = board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
     h.state_mut().preferences.units = Unit::Mm;
     h.state_mut().views.active.board.drawing.select(Some(rect_id.to_string()));
     h.run();
 
     let corner_screen = h.state().views.active.camera.screen(Point { x_nm: 0, y_nm: 0 }, h.get_by_label("PCB canvas").rect());
     for pressed in [true, false] {
-        h.event(egui::Event::PointerButton {
-            pos: corner_screen,
-            button: egui::PointerButton::Secondary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
+        h.event(egui::Event::PointerButton { pos: corner_screen, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
         h.run();
     }
     click(&mut h, "Chamfer corner…");

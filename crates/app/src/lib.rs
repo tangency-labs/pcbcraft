@@ -3707,12 +3707,11 @@ impl eframe::App for PcbApp {
             // Release the native surface after the frame; surviving host/window IDs stay put.
             frame.retire_root_window();
         }
-        let changed =
-            self.preferences != before
-                || self.library_preferences != previous_libraries
-                || self.board_appearance.dirty
-                || self.routing_presets.dirty
-                || self.outline_corner_memory.dirty;
+        let changed = self.preferences != before
+            || self.library_preferences != previous_libraries
+            || self.board_appearance.dirty
+            || self.routing_presets.dirty
+            || self.outline_corner_memory.dirty;
         #[cfg(not(target_arch = "wasm32"))]
         let changed = self.assistant.take_settings_changed() || changed;
         #[cfg(not(target_arch = "wasm32"))]

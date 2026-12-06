@@ -187,9 +187,7 @@ fn resolve_corners(drawing_id: Uuid, points: &[Point], requested: Option<&[usize
         }
         None => {
             if let Some(index) = kinds.iter().position(|kind| *kind == CornerKind::Reversal) {
-                return Err(CommandError::InvalidParams(format!(
-                    "Corner {index} is not between two straight edges (adjacent edges double back)."
-                )));
+                return Err(CommandError::InvalidParams(format!("Corner {index} is not between two straight edges (adjacent edges double back).")));
             }
             let selected: Vec<usize> = kinds.iter().enumerate().filter_map(|(i, k)| (*k == CornerKind::StraightCorner).then_some(i)).collect();
             if selected.is_empty() {
@@ -328,9 +326,8 @@ pub(crate) fn plan_outline_corners(
     }
 
     // Reject self-intersecting or degenerate resulting contours.
-    outline_contours(&[to_outline_path(&after)]).map_err(|error| {
-        CommandError::InvalidParams(format!("Chamfer at {} would create an invalid outline: {error}", format_corners(&selected)))
-    })?;
+    outline_contours(&[to_outline_path(&after)])
+        .map_err(|error| CommandError::InvalidParams(format!("Chamfer at {} would create an invalid outline: {error}", format_corners(&selected))))?;
 
     // If this drawing is on a Board Outline layer and the board's closed outline contours were
     // mutually valid before this edit, verify the updated contour set remains mutually valid.
@@ -395,8 +392,8 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let drawing_id: Uuid = serde_json::from_value(params["drawing"].clone())
-            .map_err(|error| CommandError::InvalidParams(format!("`drawing` {error}")))?;
+        let drawing_id: Uuid =
+            serde_json::from_value(params["drawing"].clone()).map_err(|error| CommandError::InvalidParams(format!("`drawing` {error}")))?;
         let style_str =
             params["style"].as_str().ok_or_else(|| CommandError::InvalidParams("`style` must be a supported corner style string.".into()))?;
         let style = CornerStyle::parse(style_str)
