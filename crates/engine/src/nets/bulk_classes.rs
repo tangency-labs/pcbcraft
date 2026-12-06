@@ -220,6 +220,9 @@ impl PreparedNetClassBulk {
     }
 }
 
+/// Prepared candidate snapshot (when effectful) and requested preview rows.
+type PreparedAssignments = (Option<Project>, Vec<AssignmentChange>);
+
 /// Validate all targets and detect no-ops against one immutable snapshot, checking cancellation
 /// between rows so live bulk requests can prepare off the editor thread.
 fn prepare_net_class_assignments_on_snapshot(
@@ -227,7 +230,7 @@ fn prepare_net_class_assignments_on_snapshot(
     params: &Value,
     preview: bool,
     mut cancelled: impl FnMut() -> bool,
-) -> Result<Option<(Option<Project>, Vec<AssignmentChange>)>, CommandError> {
+) -> Result<Option<PreparedAssignments>, CommandError> {
     if cancelled() {
         return Ok(None);
     }
