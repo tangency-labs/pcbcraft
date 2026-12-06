@@ -269,6 +269,7 @@ impl PcbApp {
         let source = self.views.active.library.as_ref().and_then(|s| s.source.as_deref());
         let project = self.views.active.library.as_ref().and_then(|s| s.project);
         let idle = !self.library_sources.busy() && !self.library_mutation_busy();
+        let can_import_model = idle && !crate::IN_BROWSER && !self.writable_libraries().is_empty();
         // A source tool that cannot act names why in its tooltip and accessible name.
         let [refresh, relocate, remove, delete] =
             [Action::Refresh, Action::Relocate, Action::Remove, Action::Delete].map(|action| self.source_action_refusal(action, source));
@@ -394,6 +395,7 @@ impl PcbApp {
                                 ("Symbol", ToolIcon::Symbol, "New symbol", true),
                                 ("Footprint", ToolIcon::Footprint, "New footprint", true),
                                 ("Generic part", ToolIcon::Bom, "New generic part", true),
+                                ("3D model", ToolIcon::Shared("box"), "Import 3D model…", can_import_model),
                             ],
                         ),
                         (
@@ -480,6 +482,8 @@ impl PcbApp {
                     pcbcraft_engine::authoring::Kind::Footprint
                 }),
                 (0, 3) => self.message = self.new_part_document(ui.ctx(), None).map(|_| ()).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                (0, 4) => self.message = self.pick_model_import(ui.ctx()).err(),
                 (1, copy @ (0 | 1)) => self.message = self.edit_catalog_selection(ui.ctx(), copy == 1).err(),
                 (1, tool @ (2 | 3)) => {
                     // Each tool deletes only its own kind, even if its enabled state were wrong.
@@ -974,7 +978,12 @@ impl PcbApp {
                     let problems: Vec<_> = data.into_iter().flat_map(|s| s["problems"].as_array()).flatten().filter_map(Value::as_str).collect();
                     let problem = status.or_else(|| problems.first().copied());
                     let count = data
-                        .map(|s| ["symbols", "footprints", "parts", "manufacturer_parts"].iter().map(|k| s[*k].as_u64().unwrap_or(0)).sum::<u64>())
+                        .map(|s| {
+                            ["symbols", "footprints", "parts", "manufacturer_parts", "models"]
+                                .iter()
+                                .map(|k| s[*k].as_u64().unwrap_or(0))
+                                .sum::<u64>()
+                        })
                         .unwrap_or(0)
                         .to_string();
                     let open = state.opened.contains(id);
@@ -1011,6 +1020,7 @@ impl PcbApp {
                             (2, "Footprints", "footprints"),
                             (3, "Generic parts", "parts"),
                             (4, "Orderable parts", "manufacturer_parts"),
+                            (5, "3D models", "models"),
                         ] {
                             let count = data.and_then(|s| s[field].as_u64()).unwrap_or(0);
                             if count == 0 {
@@ -1032,6 +1042,7 @@ impl PcbApp {
                                         1 => ToolIcon::Symbol,
                                         2 => ToolIcon::Footprint,
                                         3 => ToolIcon::Bom,
+                                        5 => ToolIcon::Shared("box"),
                                         _ => ToolIcon::Shared("library"),
                                     },
                                     accessible: &format!("{label} in {name}"),
@@ -1449,7 +1460,8 @@ fn kind_index(kind: Kind) -> usize {
         Kind::Footprint => 2,
         Kind::Part => 3,
         Kind::ManufacturerPart => 4,
-        Kind::Category | Kind::Model => 0,
+        Kind::Model => 5,
+        Kind::Category => 0,
     }
 }
 /// User-facing names follow #315 without renaming persisted records or commands.

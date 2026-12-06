@@ -577,8 +577,8 @@ pub fn revision(ui: &mut Ui, label: &str, selected: bool) -> bool {
 
 /// Type is the existing kind filter; category definitions are only dependency metadata here.
 pub fn type_filter(ui: &mut Ui, current: &mut usize) {
-    const TYPES: [&str; 5] = ["All", "Symbol", "Footprint", "Generic part", "Orderable part"];
-    let mut value = TYPES[(*current).min(4)].to_owned();
+    const TYPES: [&str; 6] = ["All", "Symbol", "Footprint", "Generic part", "Orderable part", "3D model"];
+    let mut value = TYPES[(*current).min(TYPES.len() - 1)].to_owned();
     let options: Vec<_> = TYPES.into_iter().map(|s| (s, s.to_owned())).collect();
     crate::properties::choice(ui, "Type", ui.make_persistent_id("library_type"), &mut value, &options);
     *current = TYPES.iter().position(|s| *s == value).unwrap_or(0);

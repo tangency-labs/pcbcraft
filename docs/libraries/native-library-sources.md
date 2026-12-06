@@ -658,18 +658,20 @@ engine to read a path.
 | --- | --- |
 | `library.load_source` | `source` is a personal portable ID; `documents` maps supported relative paths to file text. Returns source inspection. |
 | `library.list_sources` | No parameters. Returns source identities, trusted `builtin` status, licenses, counts and file/conflict diagnostics. |
-| `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category` or `part`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
+| `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category`, `part`, `manufacturer_part` or `model`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
 | `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
+| `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record and its asset identity without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
 
 Part search also matches authored description and keyword text, but not link
 labels or URLs; see [descriptive metadata](part-schema.md#descriptive-metadata-and-search)
 for the normalization and bounds.
 
-Use `execute` with normal inspection enabled to receive these results;
-`inspect: false` intentionally returns only the unchanged project revision for
-these source commands. The focused headless `library.preview_pin_remap` query is
-an exception: it preserves its candidate/current-evidence report with `inspect:false`.
+With `inspect: false`, `library.load_source` and `library.remove_source` return
+only the unchanged project revision; the read commands (`library.list_sources`,
+`library.search`, `library.read_symbol`, `library.prepare_model_import` and the
+focused headless `library.preview_pin_remap` query with its candidate/current-evidence
+report) keep their results.
 The live `app.library_pin_remap` window command instead follows normal editor
 inspection suppression; use inspection to obtain its captured token/report.
 See [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering).
@@ -737,6 +739,67 @@ in read-only sessions and through live MCP, and keeps its reply with
 placed symbol or unavailable record gives `not_found`; a record with
 conflicting loaded copies gives `unavailable`.
 
+### Importing a 3D model
+
+`library.prepare_model_import` turns one STEP file into a
+[`pcbcraft-model/1`](../design/3d-model-records.md) record for a native library.
+It takes the destination `documents` (including `library.json`, as for
+`library.prepare_publication`), `metadata`, `step_base64`, and optional
+`base_revision` and `allow_older`. It writes nothing and accepts no path.
+
+| `metadata` field | Meaning |
+| --- | --- |
+| `name`, `license` | Required, as for other records |
+| `redistribution` | Required: `allowed`, `not_allowed` or `unknown`; there is no default |
+| `source` | Required provenance: `kind`, `reference`, `locator` |
+| `id` | Optional portable ID. Omitted, it is derived from `name` like a file name stem, and must be new to the library |
+| `up_axis` | Optional `z` (default) or `y` |
+| `origin_offset` | Optional `{x_nm, y_nm, z_nm}`, each within ±100,000,000 |
+
+- **File.** 1 byte to 8 MiB inline (about 10.7 MiB as base64). The whole
+  request, `documents` and the JSON envelope included, must fit the 16 MiB MCP
+  frame, so a large library can still get `request too large`; a model record allows 64 MiB, which the desktop imports from a path.
+  The STEP reader must accept every solid: a file it rejects, one with no
+  solid, or one with any refused solid is refused. Any refused solid is
+  reported first: the error counts them and names the first refused entity
+  and its geometry code. Only a file with no solid and no refused solid
+  reports that it contains no solid.
+- **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
+  for other publications, needs a `base_revision` no older than the latest
+  revision, or `allow_older`. Content identical to the latest revision is refused
+  as already published; older revisions are not compared.
+- **Result.** `address`, the record in `documents` under its generated path
+  (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
+  stem, and a taken name gets a `-N` suffix, so use the returned key rather
+  than building it from `name`),
+  `asset` with its `path` (`models/assets/<sha256>.step`), `sha256` and
+  `size_bytes`, and `saved: false`. The bytes are not echoed; the result is
+  kept with `inspect: false`.
+
+It runs in headless and read-only sessions. An open editor refuses it with
+`unavailable`, because reading STEP would block the editor.
+
+In the desktop app, **Parts Library › New › 3D model** opens a file picker and
+a form for the name, license, redistribution and source
+([how to](library-workspace.md#how-to-import-a-3d-model)). The form derives the
+ID from the name, so it imports new models only. A new revision, an explicit
+ID or an orientation needs the command itself: `id`, `up_axis` and
+`origin_offset` go inside `metadata`, while `base_revision` and `allow_older`
+are top-level parameters beside it. The form runs `app.library_import_model`, which imports a file by path and
+publishes it: `source` (a registered writable library, as for
+`app.library_publish`), `path` (an absolute `.step` or `.stp` file), the same
+`metadata`, and optional `base_revision` and `allow_older`. A worker thread reads
+at most 64 MiB + 1 byte, runs the same preparation, writes the asset and then
+the record, and refreshes the catalog, so `library.search` with `kind: "model"`
+lists the model. The outcome is reported in `library_editors.notice`, and an
+uncertain write in `library_editors.publication.unconfirmed` (document `0`).
+While it is unconfirmed, any import verifies that captured model, whatever file
+and metadata the new request names; once it is confirmed, send the intended
+import again. **Review edits** in the close prompt verifies it too, but only when
+no part or library document is unsaved; otherwise it opens that document first
+and the model stays unconfirmed. Headless
+MCP answers `needs_live_editor`.
+
 ## Part definitions and categories
 
 The [native part example](../../examples/native-parts/README.md) exercises the same
@@ -789,6 +852,8 @@ accepts `definition_revision` with `item` to select an older revision explicitly
 `source`, and optional `allow_older` or `copy`. A different destination library
 creates a new item identity; `copy: true` does the same within one library. These live commands share the GUI handlers.
 `app.library_copy` creates an independent copy of an open draft.
+`app.library_import_model` imports a STEP file by path into a writable source
+(see [importing a 3D model](#importing-a-3d-model)).
 
 Headless or live MCP can call `library.prepare_publication` with the captured
 `item` envelope, transported destination `documents` (including `library.json`),

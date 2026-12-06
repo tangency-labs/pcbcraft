@@ -742,3 +742,325 @@ fn catalog_edit_refuses_a_conflicting_selection_whose_identity_is_open() {
         assert_eq!(app.library_editors.notice(), None, "{noun}");
     }
 }
+
+/// A generated one-solid STEP box from the geometry crate's fixtures.
+const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+
+/// Import metadata for the box, as an agent passes it.
+fn box_metadata() -> Value {
+    json!({"name":"Box body","license":"CC0-1.0","redistribution":"allowed",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"geometry fixtures"}})
+}
+
+/// Run one live window command through the same MCP policy an agent uses.
+fn live_command(app: &mut PcbApp, ctx: &Context, command: &str, params: Value) -> Result<Value, pcbcraft_mcp::Failure> {
+    let request = json!({"method":"engine.execute","params":{"command":command,"params":params}});
+    pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx }, &request)
+}
+
+/// A STEP file imported by path is read and checked on the publication worker, written as its
+/// asset and then its r1 record, and the refreshed catalog lists it as a `model` item.
+#[test]
+fn model_import_by_path_publishes_the_asset_and_record_and_lists_the_model() {
+    use sha2::{Digest, Sha256};
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.STEP");
+    std::fs::write(&step, BOX).unwrap();
+    let params = json!({"source":"workshop-source","path":step,"metadata":box_metadata()});
+    live_command(&mut app, &ctx, "app.library_import_model", params.clone()).unwrap();
+    assert!(app.library_editors.publisher.busy());
+    finish(&mut app, &ctx);
+    let root = temp.path().join("workshop");
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    assert_eq!(std::fs::read(root.join(format!("models/assets/{sha}.step"))).unwrap(), BOX);
+    let record = std::fs::read_to_string(root.join("models/box-body-r1.json")).unwrap();
+    assert!(record.contains(&sha), "{record}");
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+    let found = live_command(&mut app, &ctx, sources::SEARCH, json!({"query":"Box","kind":"model"})).unwrap();
+    assert_eq!(found[0]["source"], "workshop-source", "{found}");
+    assert_eq!(found[0]["key"], json!({"library":"workshop","kind":"model","id":"box-body","revision":1}), "{found}");
+    // The same file and metadata again is refused by the shared engine rule and writes nothing.
+    live_command(&mut app, &ctx, "app.library_import_model", params).unwrap();
+    finish(&mut app, &ctx);
+    assert!(app.library_editors.notice.as_deref().unwrap_or_default().contains("already exists"), "{:?}", app.library_editors.notice);
+    assert_eq!(std::fs::read_dir(root.join("models")).unwrap().count(), 2);
+}
+
+/// Refusals before any worker starts: an unknown or read-only source, a relative path, and a
+/// file that is not `.step`/`.stp`. A missing file and a file over 64 MiB are refused by the
+/// worker without writing anything.
+#[test]
+fn model_import_refuses_bad_sources_paths_and_oversized_files() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let run = |app: &mut PcbApp, source: &str, path: Value| {
+        live_command(app, &ctx, "app.library_import_model", json!({"source":source,"path":path,"metadata":box_metadata()}))
+    };
+    let error = run(&mut app, "missing", json!(step)).unwrap_err();
+    assert!(error.to_string().contains("writable"), "{error}");
+    assert!(run(&mut app, "workshop-source", json!("box.step")).is_err());
+    let text = temp.path().join("box.txt");
+    std::fs::write(&text, BOX).unwrap();
+    assert!(run(&mut app, "workshop-source", json!(text)).unwrap_err().to_string().contains(".step"));
+    assert!(!app.library_editors.publisher.busy());
+
+    run(&mut app, "workshop-source", json!(temp.path().join("absent.step"))).unwrap();
+    finish(&mut app, &ctx);
+    assert!(app.library_editors.notice.as_deref().unwrap_or_default().contains("absent.step"), "{:?}", app.library_editors.notice);
+    let large = temp.path().join("large.stp");
+    std::fs::File::create(&large).unwrap().set_len(pcbcraft_engine::library::parts::MAX_MODEL_BYTES + 1).unwrap();
+    run(&mut app, "workshop-source", json!(large)).unwrap();
+    finish(&mut app, &ctx);
+    assert!(app.library_editors.notice.as_deref().unwrap_or_default().contains("64 MiB"), "{:?}", app.library_editors.notice);
+    assert!(!temp.path().join("workshop/models").exists());
+}
+
+/// An uncertain model import (the worker stopped after capturing it) is verified by importing
+/// again: the captured record is written once, never a second revision. Another document's
+/// uncertain publication refuses a model import until it is verified.
+#[test]
+fn an_uncertain_model_import_is_verified_by_importing_again() {
+    use pcbcraft_engine::library::model_import;
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let root = temp.path().join("workshop");
+    let path = root.to_str().unwrap().to_owned();
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
+    let destination = pcbcraft_storage::library::load(&root).unwrap();
+    let metadata = model_import::Metadata::parse(&box_metadata()).unwrap();
+    let prepared = model_import::prepare(BOX, &metadata, &destination, &manifest, 0, None, false).unwrap();
+    let generation = app.session.libraries().generation();
+    let captured =
+        Request { document: 0, source: "workshop-source".into(), path: path.clone(), generation, prepared: Capture::Model(Arc::new(prepared)) };
+    app.library_editors.publisher.recovery = Some(captured.clone());
+    assert_eq!(app.library_editors.publisher.inspect()["unconfirmed"]["address"]["id"], "box-body");
+    let step = temp.path().join("other.step");
+    std::fs::write(&step, BOX).unwrap();
+    let changed = json!({"source":"workshop-source","path":step,"metadata":{"id":"box-body","name":"Box body","license":"MIT","redistribution":"unknown",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"geometry fixtures"}},"allow_older":true});
+    live_command(&mut app, &ctx, "app.library_import_model", changed).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+    let records: Vec<_> = std::fs::read_dir(root.join("models")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert!(std::fs::read_to_string(root.join("models/box-body-r1.json")).unwrap().contains("CC0-1.0"));
+    assert_eq!(app.session.libraries().highest_revision("workshop", sources::Kind::Model, "box-body"), 1);
+
+    let drawing = engine::prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    app.library_editors.publisher.recovery = Some(Request { document: 7, prepared: Capture::Drawing(drawing), ..captured });
+    let error = live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":box_metadata()}));
+    assert!(error.unwrap_err().to_string().contains("Verify the previous uncertain publication"));
+    assert!(!app.library_editors.publisher.busy());
+}
+
+/// "Review edits" in the close prompt verifies an uncertain 3D model import, which has no
+/// document to show, instead of closing the prompt with the recovery left unresolved.
+#[test]
+fn reviewing_edits_verifies_an_uncertain_model_import() {
+    use pcbcraft_engine::library::model_import;
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let root = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
+    let destination = pcbcraft_storage::library::load(&root).unwrap();
+    let metadata = model_import::Metadata::parse(&box_metadata()).unwrap();
+    let prepared = model_import::prepare(BOX, &metadata, &destination, &manifest, 0, None, false).unwrap();
+    let generation = app.session.libraries().generation();
+    app.library_editors.publisher.recovery = Some(Request {
+        document: 0,
+        source: "workshop-source".into(),
+        path: root.to_str().unwrap().to_owned(),
+        generation,
+        prepared: Capture::Model(Arc::new(prepared)),
+    });
+    app.review_library_edits(&ctx, None);
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+}
+
+/// Deliver a finished publisher result as the worker would, then handle it.
+#[allow(clippy::unwrap_used)]
+fn complete_with(app: &mut PcbApp, ctx: &Context, completion: Completion) {
+    let (send, receive) = mpsc::sync_channel(1);
+    app.library_editors.publisher.pending = Some(receive);
+    send.send(Event::Finished(Ok(completion))).unwrap();
+    app.poll_library_publication(ctx);
+}
+
+/// The Parts Library ribbon offers Import 3D model… while a writable library exists. A picked
+/// STEP file opens a form that names the destination library and the record metadata; Import
+/// stays disabled until the licence and redistribution are stated, then runs the
+/// `app.library_import_model` path, and the library's item list shows the model.
+#[test]
+fn gui_import_3d_model_from_a_picked_file_lists_the_model() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let (mut app, temp) = fixture();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":0})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert!(!h.get_by_label("Import 3D model…").accesskit_node().is_disabled());
+    let ctx = h.ctx.clone();
+    complete_with(h.state_mut(), &ctx, Completion::ModelPicked(step.clone()));
+    h.run();
+    h.get_by_label("Import 3D model");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Name").value().as_deref(), Some("box"));
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Import").accesskit_node().is_disabled());
+    h.get_by_role_and_label(egui::Role::TextInput, "License").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").type_text("CC0-1.0");
+    h.run();
+    crate::tests::click(&mut h, "Redistribution");
+    crate::tests::click(&mut h, "Allowed");
+    assert!(!h.get_by_role_and_label(egui::Role::Button, "Import").accesskit_node().is_disabled());
+    crate::tests::click(&mut h, "Import");
+    finish(h.state_mut(), &ctx);
+    h.run();
+    assert_eq!(h.state().library_editors.notice.as_deref(), Some("Saved box to the library."));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let record = std::fs::read_to_string(temp.path().join("workshop/models/box-r1.json")).unwrap();
+    assert!(record.contains("CC0-1.0") && record.contains("\"allowed\"") && record.contains("box.step"), "{record}");
+    assert!(!record.contains(temp.path().to_str().unwrap()), "the record never stores the host path: {record}");
+    h.get_by_label("3D model workshop/box r1");
+}
+
+/// A refused import keeps the form open with the reason, and Cancel closes it without writing.
+#[test]
+fn gui_import_3d_model_shows_refusals_in_the_form() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (mut app, temp) = fixture();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let ctx = Context::default();
+    complete_with(&mut app, &ctx, Completion::ModelPicked(step));
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").type_text("CC0-1.0");
+    h.run();
+    crate::tests::click(&mut h, "Redistribution");
+    crate::tests::click(&mut h, "Unknown");
+    // A second operation is running, so the shared command refuses before any worker starts.
+    let (_send, receive) = mpsc::sync_channel(1);
+    h.state_mut().library_editors.publisher.pending = Some(receive);
+    crate::tests::click(&mut h, "Import");
+    h.get_by_label("Finish the current library operation first.");
+    h.state_mut().library_editors.publisher.pending = None;
+    crate::tests::click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!temp.path().join("workshop/models").exists());
+}
+
+/// A STEP file picked while another dialog is open waits for it to close instead of replacing it.
+#[test]
+fn a_picked_model_does_not_replace_another_dialog() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    app.dialog = Dialog::LibraryClose(None);
+    complete_with(&mut app, &ctx, Completion::ModelPicked(temp.path().join("box.step")));
+    assert!(matches!(app.dialog, Dialog::LibraryClose(None)));
+    app.dialog = Dialog::None;
+    app.poll_library_publication(&ctx);
+    assert!(matches!(&app.dialog, Dialog::ModelImport(draft) if draft.name == "box"));
+}
+
+/// A picked path that is not valid UTF-8 is refused in the form instead of panicking on Import.
+#[cfg(unix)]
+#[test]
+fn gui_import_3d_model_refuses_a_non_utf8_path() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    use std::os::unix::ffi::OsStrExt;
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join(std::ffi::OsStr::from_bytes(b"box\xff.step"));
+    complete_with(&mut app, &ctx, Completion::ModelPicked(step));
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").type_text("CC0-1.0");
+    h.run();
+    crate::tests::click(&mut h, "Redistribution");
+    crate::tests::click(&mut h, "Unknown");
+    crate::tests::click(&mut h, "Import");
+    h.get_by_label("Rename the file so its path is valid UTF-8, then pick it again.");
+    assert!(matches!(h.state().dialog, Dialog::ModelImport(_)));
+}
+
+/// Opening a FIFO named like a STEP file returns at once instead of waiting for a writer, so a
+/// picked special file cannot hold the publication worker.
+#[cfg(target_os = "linux")]
+#[test]
+fn model_import_fifo_open_returns_without_a_writer() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model.step");
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || send.send(open_model_file(&path)).unwrap());
+    let error = receive.recv_timeout(Duration::from_secs(5)).expect("opening a FIFO must not wait for a writer").unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+/// With no writable library registered there is nowhere to import to, so the tool is disabled.
+#[test]
+fn import_3d_model_needs_a_writable_library() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let (mut app, _temp) = fixture();
+    app.library_sources.registered.clear();
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert!(h.get_by_label("Import 3D model…").accesskit_node().is_disabled());
+}
+
+/// The live editor's MCP command list offers `app.library_import_model` with the shared
+/// metadata schema, and not the headless-only inline preparation.
+#[test]
+fn live_mcp_lists_the_model_import_with_its_metadata_schema() {
+    let (mut app, _temp) = fixture();
+    let ctx = Context::default();
+    let request = json!({"method":"engine.commands"});
+    let list = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap();
+    let commands = list.as_array().unwrap();
+    let import = commands.iter().find(|entry| entry["id"] == "app.library_import_model").expect("listed");
+    assert_eq!(import["params"]["properties"]["metadata"]["required"], json!(["name", "license", "redistribution", "source"]), "{import}");
+    assert!(!commands.iter().any(|entry| entry["id"] == sources::PREPARE_MODEL_IMPORT));
+}
+
+/// Imported models are a browser kind of their own: the library's tree has a 3D models node
+/// that lists only models, and the Type filter offers 3D model.
+#[test]
+fn browser_lists_imported_models_under_their_own_node() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":box_metadata()})).unwrap();
+    finish(&mut app, &ctx);
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":0})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Browser tree actions");
+    crate::tests::click(&mut h, "Expand all branches");
+    crate::tests::click(&mut h, "3D models in Workshop");
+    h.get_by_label("3D model workshop/box-body r1");
+    assert!(h.query_by_label("Symbol workshop/connector r4").is_none());
+}
