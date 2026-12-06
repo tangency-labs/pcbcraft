@@ -236,6 +236,7 @@ impl Files {
     }
 
     /// Whether an off-thread `BlockJob` is currently running for the GUI dialogs.
+    #[cfg(test)]
     pub(crate) fn job_busy(&self) -> bool {
         self.job.is_some()
     }

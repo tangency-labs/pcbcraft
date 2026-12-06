@@ -776,7 +776,8 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     // Right-click directly on the placed sheet symbol to open the real Hierarchy context menu.
     let sym_model_center = {
         let project = h.state().session.project().unwrap();
-        let block = &project.for_sheet(root).unwrap().sheet_symbols()[0];
+        let view = project.for_sheet(root).unwrap();
+        let block = &view.sheet_symbols()[0];
         let size = project.sheet_symbol_size(block);
         Point { x_nm: block.at.x_nm + size.x_nm / 2, y_nm: block.at.y_nm + size.y_nm / 2 }
     };
@@ -867,15 +868,21 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
     switch_session_scope(h.state_mut(), SessionScope::Edit);
     let other_project = colliding_destination_snapshot("Different project same revision");
     let first_snapshot = colliding_destination_snapshot("First project");
-    h.state_mut().session.open_snapshot(first_snapshot);
-    h.state_mut().views.bind_opened_project(&h.state().session);
+    {
+        let app = h.state_mut();
+        app.session.open_snapshot(first_snapshot);
+        app.views.bind_opened_project(&app.session);
+    }
     h.run();
     let rev_before = h.state().session.revision();
 
     h.state_mut().begin_insert_block_active(&ctx, None);
     h.run();
-    h.state_mut().session.open_snapshot(other_project);
-    h.state_mut().views.bind_opened_project(&h.state().session);
+    {
+        let app = h.state_mut();
+        app.session.open_snapshot(other_project);
+        app.views.bind_opened_project(&app.session);
+    }
     assert_eq!(h.state().session.revision(), rev_before, "replacement snapshot must share identical revision number");
 
     h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: "{}".into() })).unwrap();
