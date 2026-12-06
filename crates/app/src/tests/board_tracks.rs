@@ -2179,8 +2179,7 @@ fn drc_pad_finding_frames_only_pad_and_track_tighter_than_whole_footprint() {
         }),
     );
     let revision = h.state().session.revision();
-    h.state_mut()
-        .run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.state_mut().run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":revision}));
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
     assert_eq!(h.state().message, None);
@@ -2366,20 +2365,10 @@ fn drc_hidden_layer_cue_for_bottom_track_and_bottom_smd_pad() {
         let top_track = view.tracks().iter().find(|t| t.layer.to_string() == top).unwrap().id.to_string();
         (bottom_track, top_track)
     };
-    let bottom_track_msg = violations
-        .iter()
-        .find(|v| v["kind"] == "track_width" && v["items"] == json!([bottom_track]))
-        .unwrap()["message"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let top_track_msg = violations
-        .iter()
-        .find(|v| v["kind"] == "track_width" && v["items"] == json!([top_track]))
-        .unwrap()["message"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let msg_for = |id: &str| {
+        violations.iter().find(|v| v["kind"] == "track_width" && v["items"] == json!([id])).unwrap()["message"].as_str().unwrap().to_owned()
+    };
+    let (bottom_track_msg, top_track_msg) = (msg_for(&bottom_track), msg_for(&top_track));
 
     // 1. Focus the hidden Bottom track with the Tracks selection filter disabled.
     h.get_by_label(&format!("Track width · {bottom_track_msg}")).click();
@@ -2472,11 +2461,8 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     h.state_mut().views.active.camera.set_zoom(1.0);
     h.state_mut().views.active.camera.center_on(origin);
     h.run();
-    let pcb_rect = h.state().views.hosts[&h.state().views.host]
-        .rects
-        .iter()
-        .find_map(|&(id, rect)| (id == h.state().views.active.id()).then_some(rect))
-        .unwrap();
+    let active = h.state().views.active.id();
+    let pcb_rect = h.state().views.hosts[&h.state().views.host].rects.iter().find_map(|&(id, rect)| (id == active).then_some(rect)).unwrap();
     let mut canvas = pcb_rect;
     canvas.min.y += pcbcraft_chrome::editor::header_height();
     assert!(
@@ -2522,6 +2508,7 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     assert!(ends.iter().all(|&end| camera_shows(&h.state().views.active.camera, end)), "widening the pane frames the track");
     assert!(h.query_by_label_contains("Narrow view:").is_none(), "narrow-view hint clears after widening");
 }
+
 /// Vias of different sizes show their sizes as "Mixed" and offer no field that would overwrite
 /// the other dimension; vias of one size stay editable.
 #[test]
