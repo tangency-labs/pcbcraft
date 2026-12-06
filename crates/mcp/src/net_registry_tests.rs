@@ -836,6 +836,54 @@ fn track_capacity_shares_live_and_headless_reports() {
     assert!(report["track_capacity"]["findings"].as_array().unwrap().is_empty());
 }
 
+/// Board region inspection is admitted by live editors, answers the same pages through live
+/// and headless dispatch with ordinary inspection suppressed, stays far below the live reply
+/// limit and refuses a stale continuation with the shared typed error.
+#[test]
+fn region_inspection_shares_live_and_headless_pages() {
+    use pcbcraft_engine::{ADD_TRACKS, INITIALIZE_BOARD_SETUP, board::region, board::setup::LayerPurpose};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let board = setup.project().unwrap().board_target().unwrap().board;
+    let layer =
+        setup.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let points: Vec<_> = (0..121).map(|i| json!({"x_nm":50_000_000 + i * 500_000,"y_nm":50_000_000 + (i % 2) * 1_000_000})).collect();
+    apply(&mut setup, ADD_TRACKS, json!({"board":board,"layer":layer,"points":points,"width_nm":200_000}));
+    let project = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+
+    let catalog = call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap();
+    assert!(catalog.as_array().unwrap().iter().any(|command| command["id"] == region::INSPECT_REGION), "live discovery lists the query");
+
+    let bounds = json!({"min":{"x_nm":49_000_000,"y_nm":49_000_000},"max":{"x_nm":120_000_000,"y_nm":52_000_000}});
+    let mut query = json!({"command":region::INSPECT_REGION,"inspect":false,"params":{"board":board,"bounds":bounds,"kinds":["tracks"],"limit":50}});
+    let mut seen = Vec::new();
+    let first_revision = live.session.revision();
+    loop {
+        let page = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+        assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), page);
+        assert!(serde_json::to_vec(&page).unwrap().len() < crate::live::MAX_REPLY_BYTES / 100);
+        seen.extend(page["region"]["objects"].as_array().unwrap().iter().map(|o| o["id"].clone()));
+        let Some(next) = page["region"]["next"].as_object() else { break };
+        query["params"]["offset"] = next["offset"].clone();
+        query["params"]["expected_revision"] = next["expected_revision"].clone();
+    }
+    assert_eq!(seen.len(), 120);
+    assert_eq!(live.session.revision(), first_revision, "the query publishes nothing");
+    assert!((region::MAX_MAX_BYTES as usize) < crate::live::MAX_REPLY_BYTES / 8);
+
+    query["params"]["offset"] = json!(50);
+    query["params"]["expected_revision"] = json!(first_revision + 1);
+    let refusal = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap_err();
+    assert_eq!(refusal.code(), pcbcraft_engine::error_codes::ErrorCode::StaleRevision.as_str());
+    assert_eq!(headless.call("engine.execute", query).unwrap_err(), refusal);
+}
+
 #[test]
 fn voltage_drop_shares_live_and_headless_reports() {
     use pcbcraft_engine::{

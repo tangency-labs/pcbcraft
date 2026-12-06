@@ -225,6 +225,16 @@ enum ParamKind {
     ZonePoints,
     ZoneHoles,
     ZoneIds,
+    /// A board rectangle `{min, max}` of bounded points with min no greater than max.
+    RegionBounds,
+    /// Unique object kinds of a region inspection.
+    RegionKinds,
+    /// Zero-based record offset of a paged reply.
+    PageOffset,
+    /// Records per page of a paged reply.
+    PageLimit,
+    /// Serialized byte budget of one page's records.
+    PageBytes,
     /// A board box `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` that selects fill islands.
     FillRegion,
     /// The most fill boundary vertices one zone fill inspection returns.
@@ -428,6 +438,15 @@ impl ParamKind {
                 schema
             }
             Self::ZoneHoles => json!({"type":"array","maxItems":board::zones::MAX_POINTS / 3,"items":Self::ZonePoints.schema()}),
+            Self::RegionBounds => {
+                json!({"type":"object","properties":{"min":point_schema(),"max":point_schema()},"required":["min","max"],"additionalProperties":false})
+            }
+            Self::RegionKinds => {
+                json!({"type":"array","minItems":1,"maxItems":board::region::KINDS.len(),"uniqueItems":true,"items":{"enum":board::region::KINDS}})
+            }
+            Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
+            Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
+            Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
@@ -869,6 +888,34 @@ impl ParamKind {
                 .filter(|holes| holes.len() <= board::zones::MAX_POINTS / 3)
                 .ok_or("must contain bounded zone hole polygons")
                 .and_then(|holes| holes.iter().try_for_each(|ring| Self::ZonePoints.validate(ring))),
+            Self::RegionBounds => value
+                .as_object()
+                .filter(|object| object.len() == 2 && Self::Point.validate(&value["min"]).is_ok() && Self::Point.validate(&value["max"]).is_ok())
+                .filter(|_| {
+                    value["min"]["x_nm"].as_i64() <= value["max"]["x_nm"].as_i64() && value["min"]["y_nm"].as_i64() <= value["max"]["y_nm"].as_i64()
+                })
+                .map(|_| ())
+                .ok_or("must be {min, max} bounded points with min no greater than max on each axis"),
+            Self::RegionKinds => value
+                .as_array()
+                .filter(|kinds| {
+                    !kinds.is_empty()
+                        && kinds.iter().all(|kind| kind.as_str().is_some_and(|kind| board::region::KINDS.contains(&kind)))
+                        && kinds.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == kinds.len()
+                })
+                .map(|_| ())
+                .ok_or("must list unique kinds from footprints, pads, tracks, arcs, vias and zones"),
+            Self::PageOffset => {
+                value.as_u64().filter(|n| *n <= u64::from(u32::MAX)).map(|_| ()).ok_or("must be a record offset from 0 to 4294967295")
+            }
+            Self::PageLimit => {
+                value.as_u64().filter(|n| (1..=board::region::MAX_LIMIT).contains(n)).map(|_| ()).ok_or("must be a page size from 1 to 1000 records")
+            }
+            Self::PageBytes => value
+                .as_u64()
+                .filter(|n| (board::region::MIN_MAX_BYTES..=board::region::MAX_MAX_BYTES).contains(n))
+                .map(|_| ())
+                .ok_or("must be a page byte budget from 16000 to 1000000"),
             Self::ZoneIds => value
                 .as_array()
                 .filter(|ids| {
@@ -3051,6 +3098,46 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::region::INSPECT_REGION,
+        title: "Inspect Board Region",
+        summary: "List the footprints, pads, tracks, arcs, vias and zones of one board that meet a rectangle, with IDs, nets and geometry, without editing. Replies are paged by records and bytes; a continuation names the revision it belongs to.",
+        params: &[
+            BOARD,
+            Param {
+                name: "bounds",
+                required: true,
+                summary: "Region rectangle {min, max} in integer nanometres, edges included",
+                kind: ParamKind::RegionBounds,
+            },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Copper layer UUID; omit for every layer (vias span every layer)",
+                kind: ParamKind::DrawingId,
+            },
+            Param { name: "kinds", required: false, summary: "Object kinds to list; omit for all", kind: ParamKind::RegionKinds },
+            Param {
+                name: "offset",
+                required: false,
+                summary: "First record of the page, from a previous page's next.offset; default 0",
+                kind: ParamKind::PageOffset,
+            },
+            Param { name: "limit", required: false, summary: "Most records in the page, default 200", kind: ParamKind::PageLimit },
+            Param {
+                name: "max_bytes",
+                required: false,
+                summary: "Most serialized record bytes in the page, default 32000",
+                kind: ParamKind::PageBytes,
+            },
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Revision of the page being continued; required with a nonzero offset",
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
         id: board::power::TRACK_CAPACITY,
         title: "Analyze Track Capacity",
         summary: "Check every routed track of one addressed net against a requested current and allowed temperature rise with the published IPC-2221 relationship, without editing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
@@ -4516,6 +4603,7 @@ impl Session {
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
             | board::class_rules::ROUTE_RULES
+            | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
@@ -4817,6 +4905,10 @@ impl Session {
         if id == board::class_rules::ROUTE_RULES {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
+        }
+        if id == board::region::INSPECT_REGION {
+            self.validate_project_command(id, params)?;
+            return self.region_query(params);
         }
         if id == board::power::TRACK_CAPACITY {
             self.validate_project_command(id, params)?;
@@ -5139,6 +5231,7 @@ impl Session {
                     | board::fill::INSPECT_FILL
                     | board::power::TRACK_CAPACITY
                     | board::power::VOLTAGE_DROP
+                    | board::region::INSPECT_REGION
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -5199,6 +5292,7 @@ impl Session {
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
                 | board::class_rules::ROUTE_RULES
+                | board::region::INSPECT_REGION
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
@@ -5602,6 +5696,9 @@ impl Session {
             }
             board::power::TRACK_CAPACITY => {
                 self.track_capacity_query(params)?;
+            }
+            board::region::INSPECT_REGION => {
+                self.region_query(params)?;
             }
             board::power::VOLTAGE_DROP => {
                 self.voltage_drop_query(params)?;

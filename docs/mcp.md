@@ -443,6 +443,18 @@ statuses with reasons; the read-only, versioned report is identical headless
 and live. See [DC voltage drop](pcb/voltage-drop.md) for the method, sources
 and net resolution.
 
+## Board regions
+
+`pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of
+one board that meet a rectangle, with their IDs, nets and geometry, optionally
+on one copper layer and of chosen kinds. Use it to plan or check a local edit
+without reading the whole project inspection. Pages are bounded by records and
+bytes (by default 200 records and 32,000 bytes), and a continuation carries the
+revision it belongs to, so a page from an older revision is refused with
+`stale_revision`. The command is read-only, works headless and live, and keeps
+its result with `inspect: false`. See
+[region inspection](automation/board-commands.md#region-inspection).
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

@@ -370,9 +370,12 @@ session can run. The mark comes from the same check `execute` applies, and
 `catalog_revision` still covers the unmarked catalog. The result also includes
 the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
-Queries, data exports and transient previews remain available; project edits,
-Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return `out_of_scope`
-without changing the snapshot or writing a file. Startup does not recover an interrupted folder save;
+Queries, data exports and transient previews remain available, including
+`pcb.inspect_region` for one board rectangle
+([region inspection](board-commands.md#region-inspection)). Project edits,
+Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
+`out_of_scope` without changing the snapshot or writing a file. Startup does
+not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
 session can run it.
