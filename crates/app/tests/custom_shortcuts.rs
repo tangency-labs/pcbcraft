@@ -403,8 +403,7 @@ fn custom_shortcuts_exiting_global_search_on_other_page_stops_capture() -> TestR
     // Clicking the search field's Clear button while capturing on Appearance also exits global
     // search and stops capture, leaving Escape free to close Preferences.
     let clear = h.query_by_label("Clear search").or_else(|| h.query_by_label("Clear")).ok_or_else(|| {
-        let buttons: Vec<_> =
-            h.query_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label().map(str::to_owned)).collect();
+        let buttons: Vec<_> = h.query_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
         format!("search clear button not found among buttons: {buttons:?}")
     })?;
     clear.click();
