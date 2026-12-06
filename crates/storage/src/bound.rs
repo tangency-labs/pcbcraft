@@ -145,7 +145,7 @@ impl Directory {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if self.make_dir(name)? {
+                if self.make_dir_component(name)? {
                     self.sync()?;
                 }
                 open()?
@@ -169,6 +169,11 @@ impl Directory {
     /// is opened or synced here, so the caller can record ownership before any later step fails.
     pub(super) fn make_dir(&self, name: &str) -> io::Result<bool> {
         component(name)?;
+        self.make_dir_component(OsStr::new(name))
+    }
+
+    /// `name` must have already been validated as one ordinary native filename.
+    fn make_dir_component(&self, name: &OsStr) -> io::Result<bool> {
         #[cfg(unix)]
         let created = rustix::fs::mkdirat(self.file.as_ref(), name, Mode::from_raw_mode(0o777)).map_err(io::Error::from);
         #[cfg(not(unix))]
