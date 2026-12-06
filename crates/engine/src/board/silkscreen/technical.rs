@@ -95,8 +95,7 @@ pub(crate) fn lettering(text: &str, top: i64, style: Settings) -> Vec<Vec<Point>
     let mut pen = 0.;
     let mut right: Option<f64> = None;
     let mut paths = Vec::new();
-    for c in text.chars() {
-        let glyph = font.glyphs.get(&c.to_string()).unwrap_or_else(|| &font.glyphs["?"]);
+    for glyph in text.chars().filter_map(stroke_glyph) {
         let bounds = glyph.paths.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(left, right), p| (left.min(p[0]), right.max(p[0])));
         if bounds.0.is_finite()
             && let Some(previous) = right

@@ -9,6 +9,9 @@ assigned via anchors the group. An explicitly assigned via on the arm itself is
 kept with the copper beyond it; the cut stops before it. Already isolated
 copper is unchanged.
 
+For pads with different lands by layer, contact follows the resolved copper on
+each layer. A plated barrel still connects layers where the pad has no land.
+
 Use `dry_run` to preview the same removal and its effect on ratsnest edges
 from authored copper without making an edit. After a commit, zone fill can
 reconnect those pads. Locked tracks and vias skipped on the arm or during
@@ -35,7 +38,7 @@ Preview with `dry_run: true`. The result lists removed track and via IDs by
 current net membership. `kept` lists only locked items that would be removed
 if the copper were unlocked. Locks on shared paths are not listed. A nonempty
 deletion on any number of nets is one Undo step; a report without deletions
-leaves the board and Undo history unchanged. Like
-`pcb.unroute_connection`, the command refuses boards with layer-specific plated
-pads or per-instance pad overrides, as well as non-linear copper such as
+leaves the board and Undo history unchanged. The command refuses boards with
+layer-specific plated pads, per-instance pad overrides, or pad-owned copper
+artwork, and like `pcb.unroute_connection` refuses non-linear copper such as
 circular arcs or teardrops, without modifying the board.

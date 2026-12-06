@@ -72,9 +72,10 @@ altering history or consuming an update preview token.
 
 `pcb.preview_update` takes `board` and `expected_revision`. It freezes the
 current authored input and returns `board_update_preview` with an opaque
-`plan_token`, captured source identity, complete component/connectivity changes
-and package blockers. It changes no project bytes, revision, dirty state or undo
-history. This query returns its requested data even when MCP uses `inspect:false`.
+`plan_token`, captured source identity, complete component/connectivity changes,
+and package or pad-override blockers. It changes no project bytes, revision,
+dirty state or undo history. This query returns its requested data even when MCP
+uses `inspect:false`.
 Ordinary project inspection includes a smaller cached-preview summary.
 `can_apply` means the blocker list is empty, including for a no-op; native views
 use `changes.is_noop()` separately when showing whether anything needs acceptance.
@@ -90,6 +91,14 @@ rotations, setup and board graphics survive. Added parts remain unplaced with
 accepted assignments. Missing choices and unsupported mappings prevent Apply
 without partial changes. A no-op consumes the token without changing bytes,
 history, accepted capture identity or revision.
+
+Update PCB keeps a placed-pad override when a newer revision of the same
+footprint leaves the pad definition, its terminal assignment, and footprint
+process defaults unchanged. The preview lists overrides that cannot carry
+forward and disables **Update PCB**. Reset the listed overrides in **Pad Properties**
+and preview again. MCP clients receive the same conflicts in
+`changes.blockers` as `pad_override_conflict` entries with the component and
+footprint IDs and the affected pad numbers.
 
 `pcb.cancel_update` takes `plan_token` and revokes only that runtime preview.
 There is one cached plan per session. A new preview replaces its predecessor;

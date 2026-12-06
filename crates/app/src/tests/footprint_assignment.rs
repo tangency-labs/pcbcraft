@@ -99,7 +99,7 @@ fn footprint_assignment_invalid_cancel_and_stale_dialog_preserve_state() {
     assert!(matches!(h.state().dialog, Dialog::Footprint(_)));
     assert!(
         h.output().shapes.iter().any(|clipped| matches!(&clipped.shape,
-        egui::Shape::Text(text) if (text.galley.job.text.contains("Map every terminal and pad exactly once") || text.galley.job.text.contains("must map terminal IDs to pad IDs"))
+        egui::Shape::Text(text) if text.galley.job.text.contains("Pad 2 is mapped more than once.")
             && clipped.clip_rect.contains_rect(text.visual_bounding_rect()))),
         "mapping error must be visible after validation"
     );

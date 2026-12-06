@@ -348,20 +348,18 @@ impl PcbApp {
                 active: self.views.active.board.tracks.via_tool,
                 menu_check: None,
             },
-        ];
-        let menu = [
             RibbonTool {
                 icon: ToolIcon::Settings,
                 label: "Router Settings",
-                description: "Interactive Router Settings",
+                description: "Choose how to route new tracks and drag existing tracks",
                 shortcut: "",
                 enabled,
                 active: self.views.active.board.router_settings_open,
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             },
-            planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"),
-            planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
         ];
+        let menu =
+            [planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"), planned(ToolIcon::Tune, "Tune", "Tune track length (planned)")];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
             Some(0) => self.start_route(),
             Some(1) => self.start_via(),
@@ -379,7 +377,8 @@ impl PcbApp {
     /// Draw live, view-local controls in the same movable shell as Layers and Properties.
     /// An in-progress edit keeps its captured policy and may continue outside the card.
     pub(super) fn router_settings_panel(&mut self, ui: &Ui, area: egui::Rect, dock: egui::Rect) -> egui::Rect {
-        use pcbcraft_chrome::{controls, settings, workspace::panels::Position};
+        use crate::board_tracks::DragPolicy;
+        use pcbcraft_chrome::{controls, menu, settings, workspace::panels::Position};
         use pcbcraft_engine::board::route::Mode;
 
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
@@ -397,31 +396,59 @@ impl PcbApp {
         let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
         let (original, original_merge) = state.tracks.policy();
         let (mut mode, mut merge) = (original, original_merge);
+        let mut drag_mode = state.tracks.drag_policy;
         let mut close = false;
         let (rect, toggle) = panel.show(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
             ui.add_enabled_ui(available, |ui| {
                 let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
-                ui.label("Policy");
-                if settings::choice(
+                let routing_label = "Routing new tracks";
+                ui.label(routing_label);
+                if menu::named_choice(
                     ui,
-                    "Router policy",
+                    routing_label,
                     &mut policy,
-                    &[(Mode::Walkaround, "Walkaround"), (Mode::Shove, "Shove"), (Mode::Highlight, "Highlight collisions")],
+                    &[
+                        (Mode::Walkaround, "walkaround", "Walkaround"),
+                        (Mode::Shove, "shove", "Shove"),
+                        (Mode::Highlight, "highlight", "Highlight collisions"),
+                    ],
+                    "router:new_track_policy",
                 ) {
                     mode = policy;
                 }
                 if policy == Mode::Shove {
                     let mut vias = mode == Mode::ShoveVias;
-                    if settings::checkbox(ui, "Shove through vias", "Shove through vias", &mut vias).changed() {
+                    let via_toggle = settings::checkbox(ui, "Shove through vias", "Shove through vias", &mut vias);
+                    pcbcraft_chrome::automation::publish(ui, &via_toggle, "router:new_tracks:shove_through_vias");
+                    if via_toggle.changed() {
                         mode = if vias { Mode::ShoveVias } else { Mode::Shove };
                     }
-                    settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
+                    let merge_toggle = settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
+                    pcbcraft_chrome::automation::publish(ui, &merge_toggle, "router:new_tracks:merge_same_net");
                 }
+                ui.separator();
+                let drag_label = "Dragging existing tracks";
+                ui.label(drag_label);
+                menu::named_choice(
+                    ui,
+                    drag_label,
+                    &mut drag_mode,
+                    &[
+                        (DragPolicy::Route(Mode::Highlight), "highlight", "Highlight collisions"),
+                        (DragPolicy::Free, "free", "Free drag"),
+                        (DragPolicy::Stop, "stop_at_clearance", "Stop at clearance"),
+                        (DragPolicy::Route(Mode::Shove), "shove", "Shove"),
+                        (DragPolicy::Route(Mode::ShoveVias), "shove_vias", "Shove through vias"),
+                        (DragPolicy::Route(Mode::Walkaround), "walkaround", "Walkaround"),
+                    ],
+                    "router:track_drag_policy",
+                );
             })
             .response
             .on_disabled_hover_text("Finish or cancel the current edit to change router policy.");
             let dismiss = controls::button(ui, "Close");
             dismiss.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Close Router Settings"));
+            pcbcraft_chrome::automation::publish(ui, &dismiss, "router:close");
             close = dismiss.clicked();
         });
         if available {
@@ -431,6 +458,7 @@ impl PcbApp {
             if merge != original_merge {
                 state.tracks.select_same_net_merge(merge);
             }
+            state.tracks.drag_policy = drag_mode;
         }
         state.router_settings_collapsed ^= toggle;
         if close {
@@ -509,9 +537,10 @@ impl PcbApp {
         }
     }
 
-    /// Analysis keeps physical checks board-gated while shared class authoring needs only a project.
+    /// Analysis keeps physical checks board-gated; voltage drop opens on the addressed PCB view.
     fn board_analyze_tab(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
+        let view = self.views.active.id();
         let checks = [
             RibbonTool {
                 icon: ToolIcon::Drc,
@@ -531,10 +560,20 @@ impl PcbApp {
                 active: false,
                 menu_check: None,
             },
+            RibbonTool {
+                icon: ToolIcon::Power,
+                label: "Voltage Drop",
+                description: "Estimate DC voltage drop from a selected routed net",
+                shortcut: "",
+                enabled: self.straight_track_view_idle(view),
+                active: self.views.active.board.voltage_drop.open,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
+            Some(2) => self.begin_voltage_drop(view),
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -588,7 +627,7 @@ impl PcbApp {
     fn active_layer_field(&mut self, ui: &mut Ui, compact: bool) {
         let Some(board) = self.session.project().and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
         else {
-            workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+            workspace::ribbon_field_with_extra_width(ui, "Active layer", compact, 0.75, |ui| {
                 let mut empty = 0usize;
                 ui.add_enabled_ui(false, |ui| workspace::layer_choice(ui, "Active layer", &mut empty, &[(0, "No board", egui::Color32::TRANSPARENT)]))
                     .inner
@@ -612,10 +651,15 @@ impl PcbApp {
         let mut selected =
             layers.iter().position(|layer| self.views.active.board.active_layer.as_deref() == Some(layer.id.to_string().as_str())).unwrap_or(0);
         let mut edit_color = false;
-        let changed = workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+        // Slightly wider than a plain field: the picker shares the slot with its colour swatch.
+        let changed = workspace::ribbon_field_with_extra_width(ui, "Active layer", compact, 0.75, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                edit_color =
-                    pcbcraft_chrome::controls::enabled_button(ui, !options.is_empty(), "Color…").on_hover_text("Change active layer color").clicked();
+                // A swatch of the active layer's colour instead of a "Color…" text button leaves
+                // the picker room for layer names; the accessible name and handle stay "Color…".
+                let swatch = options.get(selected).map_or(egui::Color32::TRANSPARENT, |(_, _, color)| *color);
+                edit_color = pcbcraft_chrome::controls::swatch_button(ui, !options.is_empty(), "Color…", swatch)
+                    .on_hover_text("Change active layer color")
+                    .clicked();
                 workspace::layer_choice(ui, "Active layer", &mut selected, &options)
             })
             .inner

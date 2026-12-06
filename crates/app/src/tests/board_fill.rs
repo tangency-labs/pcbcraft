@@ -57,26 +57,29 @@ fn automatic_fill_updates_real_canvas_and_ratsnest_without_an_authored_edit() {
     assert!(cached.2.is_some());
 }
 
+/// Refilling through Layout replaces the derived fill without changing the saved design.
 #[test]
 fn board_ribbon_refills_without_dirtying_or_adding_undo() {
     let mut h = board();
     h.set_size(egui::vec2(1400., 780.));
     h.run();
     let revision = h.state().session.revision();
+    let dirty = h.state().files.dirty(&h.state().session);
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let p = h.state().session.project().unwrap();
     let target = p.board_target().unwrap();
     let before = p.board_view(target).unwrap().filled_zones().unwrap().unwrap();
     click(&mut h, "Layout");
-    for label in ["Fill zone outlines with copper", "Remove poured copper and keep zone outlines"] {
-        let button = h.get_by_label(label).rect();
-        assert!(button.right() < h.get_by_label("Active layer").rect().left());
-    }
-    assert!(!h.get_by_label("Fill zone outlines with copper").accesskit_node().is_disabled());
-    click(&mut h, "Fill zone outlines with copper");
+    let pour = "Fill zone outlines with copper";
+    assert!(!h.get_by_label(pour).accesskit_node().is_disabled());
+    // The click helper scrolls the Layout commands into view if they exceed the ribbon viewport.
+    click(&mut h, pour);
     h.run();
     let after = h.state().session.project().unwrap().board_view(target).unwrap().filled_zones().unwrap().unwrap();
     assert!(!std::sync::Arc::ptr_eq(&before, &after));
     assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().files.dirty(&h.state().session), dirty);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
 
 #[test]

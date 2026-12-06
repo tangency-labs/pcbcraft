@@ -270,7 +270,7 @@ fn header(session: &mut Session, index: i64, x_nm: i64, y_nm: i64) -> (String, S
         .apply(
             PLACE_SYMBOL,
             &json!({"library":"basic-components","definition":"header-6","definition_revision":revision,
-        "definition_digest":digest,"x_nm":index * 24 * GRID_NM,"y_nm":0,"expected_revision":session.revision()}),
+        "definition_digest":digest,"x_nm":(index % 8) * 24 * GRID_NM,"y_nm":(index / 8) * 24 * GRID_NM,"expected_revision":session.revision()}),
         )
         .unwrap();
     let symbol = session.project().unwrap().symbols().last().unwrap();
@@ -282,6 +282,12 @@ fn header(session: &mut Session, index: i64, x_nm: i64, y_nm: i64) -> (String, S
         "definition_revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"},"expected_revision":session.revision()}),
         )
         .unwrap();
+    if session.project().unwrap().board.baseline.is_some() {
+        let review = session.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":session.revision()})).unwrap();
+        if let Some(token) = review["board_update_preview"]["plan_token"].as_str() {
+            session.apply(crate::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":session.revision()})).unwrap();
+        }
+    }
     session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x_nm,"y_nm":y_nm,"expected_revision":session.revision()})).unwrap();
     (symbol, view(session).footprint_ids().last().unwrap())
 }
@@ -475,7 +481,7 @@ fn target_for_member(session: &Session, member: usize) -> Value {
     for row in project.inspect_net_registry().unwrap()["nets"].as_array().unwrap() {
         let target = json!({"kind": "derived", "anchor": row["anchor"]});
         if let Ok((promoted, address)) = project.with_via_target(&target)
-            && promoted.board_intent_memberships().ids.get(&address.net) == Some(&member)
+            && promoted.accepted_net_memberships().ids.get(&address.net) == Some(&member)
         {
             return target;
         }
@@ -738,9 +744,9 @@ fn unroute_part_removes_collinear_unlocked_arm_on_locked_track() {
 #[test]
 fn unroute_part_skips_overlapping_pad_island_and_unroutes_other_net() {
     let TwoNets { mut session, mut args, second_net, trunk, second, .. } = two_nets();
-    let trunk_start = view(&session).tracks().iter().find(|t| t.id == trunk).unwrap().start;
-    // Place an unrelated footprint rotated 180 deg so its pin 1 directly overlaps the tee trunk's pad
-    // while pins 2..6 extend away into empty negative Y.
+    let trunk_end = view(&session).tracks().iter().find(|t| t.id == trunk).unwrap().end;
+    // Place an unrelated footprint rotated 180 deg so its pin 1 directly overlaps the tee trunk's
+    // far pad (whose sibling pad is unconnected) while pins 2..6 extend away into empty negative Y.
     let extra = header(&mut session, 10, 80_000_000, 80_000_000);
     session
         .apply(
@@ -750,8 +756,8 @@ fn unroute_part_skips_overlapping_pad_island_and_unroutes_other_net() {
         .unwrap();
     let fp = view(&session).footprint(&extra.1).unwrap();
     let pad1 = fp.pads.iter().find(|p| p.number == "1").unwrap().center;
-    let dx = trunk_start.x_nm - pad1.x_nm;
-    let dy = trunk_start.y_nm - pad1.y_nm;
+    let dx = trunk_end.x_nm - 400_000 - pad1.x_nm;
+    let dy = trunk_end.y_nm - pad1.y_nm;
     session
         .apply(
             SET_FOOTPRINT_TRANSFORM,

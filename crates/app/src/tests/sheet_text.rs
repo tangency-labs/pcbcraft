@@ -161,8 +161,8 @@ fn properties_edit_a_selected_note_and_hover_keys_act_on_it() {
     assert!(h.state().session.project().unwrap().texts().is_empty());
 }
 
-/// The Text row is a working filter: off, clicks and boxes skip notes and an existing note
-/// selection is cleared; on, a box selects the enclosed note. No filter change edits the document.
+/// The Text row is a working filter: off, clicks and boxes skip notes, say Text excluded them, and
+/// an existing note selection is cleared; on, a box selects the enclosed note. No filter change edits the document.
 #[test]
 fn text_selection_filter_governs_click_and_box_selection() {
     let mut h = editor();
@@ -178,6 +178,7 @@ fn text_selection_filter_governs_click_and_box_selection() {
     let ink = at(&h, 3, 0);
     click_canvas_at(&mut h, ink);
     assert!(h.state().views.active.schematic.selection.is_empty());
+    assert_eq!(h.state().views.active.schematic.filter_hint.as_deref(), Some("Selection filters exclude text"));
     let (from, to) = (at(&h, -5, -5), at(&h, 30, 5));
     let boxed = |h: &mut Harness<'_, PcbApp>| {
         h.drag_at(from);
@@ -189,6 +190,7 @@ fn text_selection_filter_governs_click_and_box_selection() {
         h.state().views.active.schematic.selection.texts.len()
     };
     assert_eq!(boxed(&mut h), 0);
+    assert_eq!(h.state().views.active.schematic.filter_hint.as_deref(), Some("Selection filters exclude text"));
     click(&mut h, "Select text");
     assert!(h.state().views.active.filters.text);
     assert_eq!(boxed(&mut h), 1);

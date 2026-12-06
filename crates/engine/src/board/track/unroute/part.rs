@@ -51,6 +51,13 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
     };
     let mut report = json!({"dry_run":dry_run,"footprint":footprint,"removed_by_net":removed_by_net});
     report["kept"] = kept_report(kept).await;
+    if let Some(candidate) = &candidate
+        && super::super::has_placed_net_ties(candidate)
+    {
+        let view = candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+        super::super::validate_tie_contacts(project, target, &geometry, &BTreeSet::new(), &BTreeSet::new())?;
+    }
     Ok((candidate.filter(|_| !dry_run), report))
 }
 
@@ -58,7 +65,7 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
 /// reached from the part's assigned pads. An overlapping land or conflicting intent
 /// makes an island ambiguous; leave that island alone without blocking other nets.
 async fn plan(view: BoardView<'_>, footprint: &str) -> Result<PartRemoval, CommandError> {
-    let lands = project_lands(view, "Unroute part does not yet support layer-specific plated pads.").await?;
+    let lands = project_lands(view, Some("Unroute part does not yet support layer-specific plated pads.")).await?;
     let (tracks, vias) = (view.tracks(), view.vias());
     if tracks.is_empty() && vias.is_empty() {
         return Ok(PartRemoval::default());
@@ -292,7 +299,6 @@ async fn exclusive_arms(
 ) -> BTreeSet<usize> {
     let pads = lands.len();
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
-    let via = |node: usize| node.checked_sub(pads + tracks.len()).and_then(|index| vias.get(index));
     let mut candidates = BTreeSet::new();
     for &node in island {
         yield_unit().await;

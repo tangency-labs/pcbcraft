@@ -33,7 +33,9 @@ checks path shape and requires `library.json` for nonempty document maps. Use
 using its project-pinned definition. Supply `component`, `unit`, `x_nm`, `y_nm`,
 `expected_revision` and `sheet` when the project contains multiple sheets.
 Schematic inspection reports `available_units` and `display_reference`; the
-base `reference` stays shared by the part. The library authoring transaction
+base `reference` stays shared by the part. Symbols, components and board
+footprints report `display_value`, the value text as drawn, such as `1 µF` for
+a stored `0.000001 F` (see [canonical quantities](../libraries/part-schema.md#canonical-quantities)). The library authoring transaction
 accepts `select_unit` and `add_unit` actions. See the
 [multi-unit contract](../libraries/symbol-schema.md#multiple-schematic-units).
 
@@ -59,6 +61,20 @@ deadline no longer ends the reply wait. A client timeout or transport failure ca
 still lose the reply to a committed edit; inspect before retrying. See [package
 completion](../libraries/symbol-schema.md#complete-loose-packages) for the matching and
 electrical restrictions.
+
+On a board with relations, Preview and Apply check relation references the same
+way as other board edits, after the nets are reconciled. Package completion has
+no relation review, so a relation that would need a remap or would lose a
+reference refuses the command with `unavailable` and `details.reason`
+`remap_required` or `would_lose`; `details.rows` lists the relations. Nothing
+is edited. For these two reasons, delete the listed relations, complete the
+packages, then add the relations again.
+
+A short in a changed copper island that holds a relation's footprint refuses
+the command with `details.reason` `affected_short`. Here `details.rows` is
+`{"nets": [a, b]}`, the two nets that would be shorted, not relations, and
+nothing is edited. Resolve the short (for example, reroute or remove the copper
+that joins those nets), then retry package completion.
 
 `part.set_fields` edits several physical components as one revision-checked undo
 step, for a component table or an agent. `edits` holds one row per

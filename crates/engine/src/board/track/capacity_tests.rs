@@ -41,6 +41,7 @@ fn exhaustive(mut builder: IslandBuilder, end: usize) -> IslandBuilder {
 /// Square pads, front-only and through, tracks of mixed widths on both layers and vias, packed
 /// closely enough that many touch. Rows one millimetre apart carry 1 mm tracks, so those rows
 /// meet exactly at their edges.
+/// Generate dense mixed-layer contacts for the island traversal.
 fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
     let layers = [Uuid::from_u128(1), Uuid::from_u128(2)];
     let lands = (0..tracks / 10)
@@ -51,11 +52,13 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
                 corners: [at(x, y), at(x + 800_000, y), at(x + 800_000, y + 800_000), at(x, y + 800_000)],
                 layers: if k % 3 == 0 { layers.to_vec() } else { vec![layers[k % 2]] },
                 net: None,
+                role_membership: None,
                 plated_slot: None,
                 group: 0,
                 asymmetric_drill: None,
                 center: at(x + 400_000, y + 400_000),
                 shape: if k % 4 == 0 { PadShape::Circle } else { PadShape::Rectangle },
+                analytic: None,
                 corner_radius_nm: 0,
                 size_nm: (800_000, 800_000),
             }
@@ -80,6 +83,7 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
             id: Uuid::from_u128(100_000 + k as u128),
             locked: false,
             net_assignment: None,
+            protection: None,
             at: at((k as i64 * 3_300_000) % (20 * MM), (k as i64 * 7 % 20) * MM + 500_000),
             diameter_nm: 600_000,
             drill_nm: 300_000,
@@ -116,6 +120,7 @@ fn indexed_islands_match_exhaustive_pairs() {
 
 /// Exactly `items` pads, tracks and vias from the crowded pattern, with a via on a track end
 /// and two overlapping pads isolated from the other copper, to distinguish the contact phases.
+/// Place isolated overlapping pad pairs to exercise independent contact islands.
 fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
     let (mut lands, mut tracks, mut vias, layers) = crowded(2 * items);
     lands.truncate(items / 10);
@@ -126,11 +131,13 @@ fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
             corners: [at(x, y), at(x + 800_000, y), at(x + 800_000, y + 800_000), at(x, y + 800_000)],
             layers: vec![layers[0]],
             net: None,
+            role_membership: None,
             plated_slot: None,
             group: 0,
             asymmetric_drill: None,
             center: at(x + 400_000, y + 400_000),
             shape: PadShape::Rectangle,
+            analytic: None,
             corner_radius_nm: 0,
             size_nm: (800_000, 800_000),
         });
@@ -142,7 +149,8 @@ fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
 }
 
 /// Both island paths give the exhaustive eligible-pair result below, at and above the switch
-/// size, preserving separate legacy pad roots until the pad-contact phase, at sampled budgets.
+/// size. Native pad sweeping and the reused builder preserve the separate routed-only groups
+/// and match the resumable pad-contact merge at sampled budgets.
 #[test]
 fn pairwise_and_indexed_islands_agree_around_the_switch_size() {
     for items in [PAIRWISE_BELOW - 1, PAIRWISE_BELOW, PAIRWISE_BELOW + 1] {
@@ -151,6 +159,11 @@ fn pairwise_and_indexed_islands_agree_around_the_switch_size() {
         assert_eq!(compares_every_pair(items), items < PAIRWISE_BELOW, "{items} items");
         let expected = exhaustive(IslandBuilder::new(&lands, &tracks, &vias), items).finish(&lands, &tracks, &vias);
         let pads = exhaustive(IslandBuilder::pad_contacts(&lands, &tracks, &vias, &expected.1), lands.len()).finish(&lands, &tracks, &vias);
+        let copper_items = CopperItems { lands: &lands, tracks: &tracks, vias: &vias, arcs: &[] };
+        assert_eq!(build_islands(copper_items, None), Ok(expected.clone()));
+        assert_eq!(build_islands(copper_items, Some(&DirectPadTies::default())), Ok(pads.clone()));
+        assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, None).finish(&lands, &tracks, &vias), expected);
+        assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, Some(&DirectPadTies::default())).finish(&lands, &tracks, &vias), pads);
         for pairwise in [true, false] {
             for budget in [1, 7, usize::MAX] {
                 let mut builder = IslandBuilder::new(&lands, &tracks, &vias).on_path(pairwise);
@@ -194,6 +207,7 @@ fn board_validation_names_the_track_and_via_limits() {
         id: Uuid::from_u128(1 << 64 | k as u128),
         locked: false,
         net_assignment: None,
+        protection: None,
         at: at(0, k as i64 * MM),
         diameter_nm: 600_000,
         drill_nm: 300_000,
@@ -462,6 +476,7 @@ fn classified_capacity_board(track_count: usize) -> (Project, Value, Point, [Uui
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
         drill_nm: DEFAULT_VIA_DRILL_NM,
         net_assignment: None,
+        protection: None,
     }));
     board.vias.sort_by_key(|via| via.id);
     (project, target, source, [front, back])

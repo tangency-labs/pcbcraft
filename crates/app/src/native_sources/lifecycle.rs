@@ -70,13 +70,16 @@ impl PcbApp {
         ctx.data_mut(|data| data.remove::<egui::Pos2>(id));
     }
     /// Folder and bundle choices share availability validation before launching a picker.
+    /// Only a new folder addition (no existing `source`) offers **Create a library here** for an
+    /// empty folder; reopening an existing source keeps the ordinary load error.
     pub(crate) fn acquire_library(&mut self, ctx: &egui::Context, source: Option<String>, folder: bool) -> Result<(), String> {
         if self.library_sources.busy() || self.library_mutation_busy() || (source.is_none() && !self.library_sources.can_add(&self.session)) {
             return Err("Finish the current library operation before adding another library".into());
         }
+        let offer_create = source.is_none();
         let source = source.unwrap_or_else(|| self.library_sources.next_source(&self.session));
         if folder {
-            self.library_sources.pick_folder(source, ctx, self.session.libraries().generation())
+            self.library_sources.pick_folder(source, ctx, self.session.libraries().generation(), offer_create)
         } else {
             self.library_sources.add_bundle(source, ctx, self.session.libraries().clone())
         }
@@ -144,7 +147,7 @@ impl PcbApp {
             ));
             ui.horizontal(|ui| {
                 submit = controls::button(ui, "Delete library").clicked();
-                cancel = controls::button(ui, "Cancel").clicked();
+                cancel = controls::named_button(ui, true, "Cancel", crate::dialog_target!("delete_library", "cancel")).clicked();
             });
         });
         if submit {

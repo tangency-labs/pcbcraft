@@ -25,6 +25,69 @@ fn a_startup_path_opens_the_project_without_a_picker() {
     }
 }
 
+#[test]
+fn startup_live_mcp_serves_the_opened_project_and_the_dialog_revokes_it() {
+    use pcbcraft_mcp::{Backend, live::Remote};
+    use std::time::{Duration, Instant};
+
+    let (copy, project) = dual_led_copy();
+    let connection = copy.path().join("editor.json");
+    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc).with_startup_project(project.clone());
+        app.set_startup_live_mcp(connection.clone());
+        app
+    });
+    h.step();
+    finish_file(&mut h);
+    assert!(h.state().session.project().is_some());
+    assert!(connection.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(connection.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let mut remote = Remote::from_connection_file(&connection).unwrap();
+    let (send, replies) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        threads.spawn(|| send.send(remote.call("project.inspect", json!({}))).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let project = loop {
+            h.step();
+            if let Ok(result) = replies.try_recv() {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "the live editor did not answer");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(project["project"], h.state().session.inspect()["project"]);
+    });
+
+    h.state_mut().dialog = Dialog::LocalMcp { error: None, copied: false };
+    // Lay out the dialog and process the click without waiting for the listener's repaints.
+    h.run_steps(2);
+    h.get_by_label("Disable connection").click();
+    h.step();
+    assert!(h.state().live_control.is_none());
+    assert!(!connection.exists());
+    assert!(remote.call("project.inspect", json!({})).is_err());
+}
+
+#[test]
+fn startup_live_mcp_preserves_an_existing_file_and_keeps_the_connection_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = dir.path().join("editor.json");
+    std::fs::write(&connection, "existing file").unwrap();
+    let mut h = harness();
+    h.state_mut().set_startup_live_mcp(connection.clone());
+    h.run();
+    assert!(h.state().live_control.is_none());
+    assert_eq!(std::fs::read_to_string(connection).unwrap(), "existing file");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Could not start the local MCP connection")));
+    assert_eq!(h.state().startup_reports.len(), 1);
+}
+
 /// A board first shown after the schematic uses its own canvas to fit off-origin geometry.
 #[test]
 fn a_startup_project_fits_pcb_layout_when_first_shown() {
@@ -96,11 +159,18 @@ fn a_startup_project_fits_pcb_layout_when_first_shown() {
 fn a_failed_startup_open_keeps_home_usable() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("gone");
-    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(missing.clone()));
+    let connection = dir.path().join("editor.json");
+    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc).with_startup_project(missing.clone());
+        app.set_startup_live_mcp(connection.clone());
+        app
+    });
     h.step();
     finish_file(&mut h);
     assert!(h.state().home, "a failed startup open keeps Home");
     assert!(h.state().session.project().is_none());
+    assert!(h.state().live_control.is_none());
+    assert!(!connection.exists());
     assert!(!h.state().startup_open_pending, "the failed startup open consumed its terminal-report flag once");
     let message = h.state().message.clone().unwrap();
     assert!(message.contains("Could not open") && message.contains(&missing.display().to_string()), "status error: {message}");
@@ -289,4 +359,62 @@ fn symlinked_folder_and_archive_startup_targets_open() {
         assert!(h.state().startup_reports.is_empty());
         assert_eq!(h.state().files.recent.entries()[0].path, target, "history records the resolved target");
     }
+}
+
+/// The editor can name the location of the open copy, so two folders of the same project are
+/// distinguishable. Untitled projects and another document have no location; unsaved edits keep
+/// the path because the document identity does not change.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_open_project_reports_its_location_for_display() {
+    let (_copy, project_json) = dual_led_copy();
+    let root = project_json.parent().unwrap().to_owned();
+    let expected = pcbcraft_storage::plain_path_if_equivalent(root.canonicalize().unwrap());
+    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(root.clone()));
+    h.run();
+    finish_file(&mut h);
+    assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");
+    {
+        let state = h.state();
+        assert_eq!(state.files.location(&state.session).as_deref(), Some(expected.to_str().unwrap()));
+        assert!(state.files.has_location(&state.session));
+        assert!(state.files.arrangement_location(&state.session).is_some());
+    }
+
+    // An unsaved edit keeps document identity, so the path stays visible for the copy.
+    h.state_mut().session.apply("project.rename", &serde_json::json!({"name":"Renamed copy"})).unwrap();
+    {
+        let state = h.state();
+        assert!(state.files.dirty(&state.session), "the rename is unsaved");
+        assert_eq!(state.files.location(&state.session).as_deref(), Some(expected.to_str().unwrap()));
+    }
+
+    // A new, unsaved project has no file location even though a project is open.
+    h.state_mut().session.apply("project.new", &serde_json::json!({})).unwrap();
+    let state = h.state();
+    assert_eq!(state.files.location(&state.session), None);
+    assert!(!state.files.has_location(&state.session));
+}
+
+/// The status bar escapes non-ASCII path characters into ASCII `\u{...}` escapes so a CJK path
+/// cannot fail to rasterise in the fixed UI font, while the recorded location stays untouched.
+#[test]
+fn a_unicode_path_is_escaped_only_for_status_display() {
+    assert_eq!(super::status_path("/tmp/電路/board.pc"), "/tmp/\\u{96fb}\\u{8def}/board.pc");
+    assert_eq!(super::status_path("/tmp/plain/board.pc"), "/tmp/plain/board.pc");
+}
+
+/// Two different paths must never collapse to the same display text: differently encoded
+/// characters stay distinct, and an ASCII `\u{...}` sequence in a literal path is doubled.
+#[test]
+fn unicode_paths_stay_distinguishable_in_the_status_display() {
+    let tokyo = super::status_path("/projects/東京/board.pc");
+    let osaka = super::status_path("/projects/大阪/board.pc");
+    let literal = super::status_path("/projects/\\u{6771}/board.pc");
+    assert_ne!(tokyo, osaka, "the escape must keep different Unicode folders apart");
+    assert!(tokyo.is_ascii() && osaka.is_ascii(), "the fixed UI font receives ASCII escapes");
+    assert_eq!(tokyo, "/projects/\\u{6771}\\u{4eac}/board.pc");
+    assert_eq!(osaka, "/projects/\\u{5927}\\u{962a}/board.pc");
+    assert_eq!(literal, "/projects/\\\\u{6771}/board.pc");
+    assert_ne!(tokyo, literal, "a literal escape sequence must not collide with an encoded character");
 }

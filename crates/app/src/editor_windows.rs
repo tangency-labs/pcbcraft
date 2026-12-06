@@ -155,6 +155,17 @@ pub(super) fn viewport(host: HostId) -> ViewportId {
 }
 
 impl PcbApp {
+    /// Whether the addressed host's catalog owns modal input, without rebinding the render slot.
+    pub(super) fn host_catalog_is_modal(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            return self.parts.is_modal();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.windows.panels.get(&host).is_some_and(|panels| panels.parts.is_modal());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Read host presentation without exchanging its render slot or cached document objects.
     pub(super) fn saved_editor_panels(&self, host: HostId) -> crate::arrangements::PanelState {
         if host == self.views.host {
@@ -314,7 +325,7 @@ impl PcbApp {
         match action {
             ViewAction::Browse(crate::project_browser::Action::CloseProject) => self.message = self.request_close_document(ctx).err(),
             ViewAction::Browse(action) => {
-                self.apply_browser_action(id, action);
+                self.apply_browser_action(ctx, id, action);
                 if matches!(self.dialog, Dialog::Sheet(_) | Dialog::Hierarchy(_) | Dialog::BoardUpdate(_)) {
                     ctx.send_viewport_cmd_to(viewport(self.views.main), ViewportCommand::Focus);
                 }
@@ -519,6 +530,12 @@ impl PcbApp {
             }
             Dialog::SplitSheet(edit) => {
                 self.views.bind(edit.source.view());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::CommandSearch(search) => {
+                if let Some(view) = search.view {
+                    self.views.bind(view);
+                }
             }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());

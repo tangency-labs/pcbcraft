@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::schematic_canvas::Thumbnail;
+use crate::project_thumbnail::Thumbnail;
 use pcbcraft_chrome::preview::PreviewCache;
 use pcbcraft_storage::plain_path_if_equivalent;
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,35 @@ mod tests {
         assert!(recent.entries().iter().all(|entry| entry.name != "Renamed"));
         recent.clear();
         assert!(recent.entries().is_empty());
+    }
+
+    /// Saved/opened snapshots choose the same 3D preview as demos. A replacement snapshot
+    /// at the same path invalidates that cached choice before its new preview is published.
+    #[test]
+    fn remembered_projects_refresh_the_preferred_thumbnail() {
+        let mut recent = RecentProjects::default();
+        let path = std::env::temp_dir().join("thumbnail-choice.pc");
+        let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
+        let ctx = egui::Context::default();
+        recent.remember_project(project, path.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while recent.preview(&path).is_none() {
+            recent.prepare_previews(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(recent.preview(&path), Some(Some(Thumbnail::ThreeD(_)))));
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({})).unwrap();
+        recent.remember_project(session.snapshot().unwrap(), path.clone());
+        assert!(recent.preview(&path).is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while recent.preview(&path).is_none() {
+            recent.prepare_previews(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(recent.preview(&path), Some(Some(Thumbnail::Schematic(_)))));
     }
 
     /// Invalid settings do not prevent startup, and stored relative paths are never reopened.

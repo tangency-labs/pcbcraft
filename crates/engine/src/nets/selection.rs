@@ -128,15 +128,22 @@ impl Project {
     /// Alias a saved identity to accepted copper only under unique, complete continuation evidence.
     /// Pending splits/merges get distinct transient memberships until reviewed board acceptance.
     pub(crate) fn board_intent_memberships(&self) -> crate::board::via_nets::Memberships {
-        if !self.board.vias.iter().any(|v| v.net_assignment.is_some()) {
+        if !self.board_intent_is_accepted() {
             return crate::board::via_nets::Memberships::default();
         }
         self.accepted_net_memberships()
     }
 
+    /// Whether [`Self::board_intent_memberships`] returns the accepted persistent memberships:
+    /// only boards with board-local nets or explicit via assignments need them. Otherwise
+    /// board intent is empty and copper is named by raw baseline or schematic net indices.
+    pub(crate) fn board_intent_is_accepted(&self) -> bool {
+        !self.board.local_nets.is_empty() || self.board.vias.iter().any(|v| v.net_assignment.is_some())
+    }
+
     /// Resolve active persistent net identities even on boards without authored via assignments.
     pub(crate) fn accepted_net_memberships(&self) -> crate::board::via_nets::Memberships {
-        let mut result = crate::board::via_nets::Memberships::default();
+        let mut result = crate::board::via_nets::Memberships { names: self.board.local_nets.names().collect(), ..Default::default() };
         if self.net_registry.records.is_empty() {
             return result;
         }
@@ -205,6 +212,10 @@ impl Project {
         use crate::board::work::yield_unit;
 
         let mut result = crate::board::via_nets::Memberships::default();
+        for (index, name) in self.board.local_nets.names() {
+            yield_unit().await;
+            result.names.insert(index, name);
+        }
         if self.net_registry.records.is_empty() {
             return result;
         }
@@ -213,7 +224,7 @@ impl Project {
         yield_unit().await;
         let electrical = self.borrowed_electrical_connectivity();
         let mut active = BTreeMap::new();
-        for record in &self.net_registry.records {
+        for record in self.net_registry.records.iter() {
             yield_unit().await;
             if matches!(record.state, super::State::Active {})
                 && let Some(network) = graph.network(&record.primary)
