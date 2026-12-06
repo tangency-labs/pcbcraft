@@ -133,10 +133,13 @@ impl GeneratedRun {
 
 impl Session {
     /// Resolve a saved recipe in the expected live revision, then retain the immutable
-    /// snapshot, UTC time, content revision and completed DRC status. Capture encodes
-    /// logical documents in memory to hash the exact snapshot; it does no file I/O,
-    /// DRC or export encoding. Invalid recipes, stale revisions and unsupported
-    /// clock values are refused. Do not call this on a latency-sensitive input path.
+    /// snapshot, UTC time, content revision and completed DRC status. Capture binds the
+    /// source and encodes logical documents in memory to hash the exact snapshot; it does
+    /// no file I/O, DRC or export encoding. Stale revisions, unsaved recipe IDs,
+    /// unavailable boards and unsupported clock values are refused here; unsupported
+    /// recipe settings (such as non-millimeter units, assembly profile selections or
+    /// unresolved layers) are refused later by [`CapturedRun::generate`]. Do not call
+    /// this on a latency-sensitive input path.
     pub fn capture_fabrication_run(&self, recipe: Uuid, expected_revision: u64, drc: Option<&CompletedCheck>) -> Result<CapturedRun, CommandError> {
         self.capture_fabrication_run_with_clock(recipe, expected_revision, drc, SystemTime::now)
     }
@@ -215,8 +218,10 @@ impl CapturedRun {
     }
 
     /// Generate files and provenance from this capture only. Refuse unresolved layers or
-    /// unsupported settings rather than silently substituting defaults. The synchronous
-    /// call encodes the selected manufacturing files; it does not read, write or lock a destination.
+    /// unsupported settings (including non-millimeter units and assembly profile
+    /// selections) rather than silently substituting defaults. The synchronous call
+    /// encodes the selected manufacturing files; it does not read, write or lock a
+    /// destination.
     pub fn generate(&self) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;

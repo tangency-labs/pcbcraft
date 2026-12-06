@@ -2151,7 +2151,7 @@ fn outputs_export_one_archive_of_fabrication_files() {
 }
 
 /// A routed board with a closed outline and one saved recipe for its top copper, outline and drills.
-fn recipe_harness<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid) {
+fn recipe_harness<'a>() -> Harness<'a, PcbApp> {
     let mut h = routable();
     let outline = layer_named(&h, "Board Outline");
     let top = layer_named(&h, "Top");
@@ -2181,14 +2181,14 @@ fn recipe_harness<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid) {
     );
     h.run();
     assert_eq!(h.state().message, None);
-    (h, recipe, board)
+    h
 }
 
 /// The Manufacture → Fabrication menu lists saved output recipes and exports a recipe ZIP
 /// through the captured fabrication path without editing the project.
 #[test]
 fn manufacture_menu_exports_saved_output_recipe_archive() {
-    let (mut h, recipe, board) = recipe_harness();
+    let mut h = recipe_harness();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     click(&mut h, "Manufacture");
     click(&mut h, "Fabrication menu");
@@ -2201,12 +2201,23 @@ fn manufacture_menu_exports_saved_output_recipe_archive() {
     let package = pcbcraft_engine::board::fabrication::review::Package::read(archive.bytes()).unwrap();
     assert!(package.selected_outputs);
     assert!(package.findings.is_empty(), "{:?}", package.findings);
-    let outputs = h.state().session.export_fabrication(&json!({"board":board,"recipe":recipe})).unwrap();
-    assert!(outputs.iter().any(|o| o.name == "proto-Top.gbr" && o.contents.contains("%TF.CreationDate,") && o.contents.contains("%TF.ProjectId,")));
-    assert!(
-        outputs.iter().any(|o| o.name == "proto-Outline.gbr" && o.contents.contains("%TF.CreationDate,") && o.contents.contains("%TF.ProjectId,"))
-    );
-    assert!(outputs.iter().any(|o| o.name == "proto-PTH.drl"));
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes())).unwrap();
+    let mut members = std::collections::BTreeMap::new();
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).unwrap();
+        let member_name = entry.name().unwrap().into_owned();
+        let mut contents = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut contents).unwrap();
+        members.insert(member_name, contents);
+    }
+    let gerber_names: Vec<&str> = members.keys().filter(|name| name.ends_with(".gbr")).map(String::as_str).collect();
+    assert_eq!(gerber_names, ["proto-Outline.gbr", "proto-Top.gbr"]);
+    for gerber in gerber_names {
+        let contents = &members[gerber];
+        assert!(contents.contains("%TF.CreationDate,"), "{gerber} missing CreationDate header");
+        assert!(contents.contains("%TF.ProjectId,"), "{gerber} missing ProjectId header");
+    }
+    assert!(members.contains_key("proto-PTH.drl"));
     assert!(h.state().fabrication_exports.busy());
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
     h.run();
@@ -2217,7 +2228,7 @@ fn manufacture_menu_exports_saved_output_recipe_archive() {
 /// the Manufacturing pane with its copper, outline and drill layers and no read error.
 #[test]
 fn manufacturing_pane_opens_a_saved_recipe_archive() {
-    let (mut h, _, _) = recipe_harness();
+    let mut h = recipe_harness();
     click(&mut h, "Manufacture");
     click(&mut h, "Fabrication menu");
     click(&mut h, "Prototype");
