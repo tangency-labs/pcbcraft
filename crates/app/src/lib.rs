@@ -1623,6 +1623,9 @@ impl PcbApp {
             _ => {}
         }
         workspace::ribbon_separator(ui);
+        // The same Preferences dialog as File → Preferences…, opened at the view options. The
+        // description stays platform-neutral because it names the button's live MCP target.
+        let preferences_shortcut = ui.ctx().format_shortcut(&COMMAND_COMMA);
         let mut editors = vec![
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -1635,9 +1638,9 @@ impl PcbApp {
             },
             RibbonTool {
                 icon: ToolIcon::Settings,
-                label: "Settings",
-                description: "View settings",
-                shortcut: "",
+                label: "Preferences",
+                description: "Open Preferences at the view options",
+                shortcut: &preferences_shortcut,
                 enabled: true,
                 active: false,
                 menu_check: None,

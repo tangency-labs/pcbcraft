@@ -776,7 +776,7 @@ focused view. Layout and focus changes cancel unfinished gestures.
 
 Selecting symbols or wires highlights their counterparts in every other visible
 view in amber; blue remains each view's own edit selection. Highlights follow the
-latest selection without taking focus. **View → Settings → Follow selection**
+latest selection without taking focus. **View → Preferences → Follow selection**
 offers highlight only (the default), all views, other views following primary,
 or primary following other views. Following reveals out-of-view items once while
 preserving zoom. When you select a PCB footprint, a following schematic pane
