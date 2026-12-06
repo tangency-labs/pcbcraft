@@ -866,7 +866,7 @@ fn class_pattern_preview_keeps_live_and_headless_payload() {
         let pattern_schema = &entry["params"]["properties"]["pattern"];
         assert_eq!(pattern_schema["minLength"], 1);
         assert_eq!(pattern_schema["maxLength"], 200);
-        assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+$");
+        assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])");
     }
     let request = json!({"command":command,"inspect":false,"params":{"pattern":"G*"}});
     editor.blocked = true;
@@ -935,11 +935,11 @@ fn part_group_field_preview_keeps_live_and_headless_payload() {
         let field_schema = &entry["params"]["properties"]["field"];
         assert_eq!(field_schema["minLength"], 1);
         assert_eq!(field_schema["maxLength"], 64);
-        assert!(field_schema["pattern"].is_string());
+        assert!(field_schema["pattern"].as_str().unwrap().ends_with("(?![\\s\\S])"));
         let pattern_schema = &entry["params"]["properties"]["pattern"];
         assert_eq!(pattern_schema["minLength"], 1);
         assert_eq!(pattern_schema["maxLength"], 200);
-        assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+$");
+        assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])");
     }
 
     let request = json!({"command":command,"inspect":false,"params":{"field":"Rating","pattern":"HV*"}});

@@ -162,7 +162,7 @@ fn malformed_patterns_and_missing_projects_are_refused() {
     assert_eq!(pattern_schema["type"], "string");
     assert_eq!(pattern_schema["minLength"], 1);
     assert_eq!(pattern_schema["maxLength"], crate::glob::MAX_PATTERN_CHARS);
-    assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+$");
+    assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])");
 
     let (mut s, _) = circuit(1, false);
     let before = s.snapshot().unwrap();
