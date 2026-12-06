@@ -234,7 +234,7 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
         let action: Action = serde_json::from_value(action).map_err(|error| error.to_string())?;
         editor.execute(editor.revision(), action)
     };
-    assert_eq!(editor.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/22", "a new footprint uses format 22");
+    assert_eq!(editor.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/21", "a new footprint uses format 21");
     edit(&mut editor, Some(json!({"rotation":90}))).unwrap();
     let added = editor.snapshot();
     assert_eq!(added.format, FORMAT);
@@ -268,7 +268,7 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
     edit(&mut editor, Some(Value::Null)).unwrap();
     assert_eq!(editor.snapshot().format, FORMAT);
     let native = editor.snapshot().export_native().unwrap();
-    assert_eq!(native["format"], "pcbcraft-footprint/22");
+    assert_eq!(native["format"], "pcbcraft-footprint/21");
     assert!(native.get("assembly_label").is_none());
     let saved = String::from_utf8(editor.snapshot().encode().unwrap()).unwrap();
     assert!(!saved.contains("assembly_label"), "a reset leaves no field behind");

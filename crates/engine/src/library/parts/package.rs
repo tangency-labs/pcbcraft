@@ -54,17 +54,16 @@ impl Package {
     /// A terminal or pad mismatch names the missing and unknown IDs, so callers can correct the map.
     pub fn validate_definitions(&self, symbol: &SymbolDefinition, footprint: &crate::board::definition::FootprintDefinition) -> Result<(), String> {
         self.validate()?;
-        footprint.check_project_use()?;
         if self.footprint != (Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision }) {
             return Err("Package footprint identity/revision does not match.".into());
         }
-        let terminals: BTreeSet<&str> = symbol.pins.iter().map(|pin| pin.number.as_str()).collect();
-        let mapped: BTreeSet<&str> = self.mapping.keys().map(String::as_str).collect();
+        let terminals: BTreeSet<_> = symbol.pins.iter().map(|pin| &pin.number).collect();
+        let mapped: BTreeSet<_> = self.mapping.keys().collect();
         if terminals != mapped {
             return Err(format!("Package must map every symbol terminal exactly once{}.", mismatch("terminal", &terminals, &mapped)));
         }
-        let assigned: BTreeSet<&str> = self.mapping.values().flatten().chain(&self.unconnected_pads).map(String::as_str).collect();
-        let pads: BTreeSet<&str> = footprint.pad_centers().map(|(number, _)| number).collect();
+        let assigned: BTreeSet<_> = self.mapping.values().flatten().chain(&self.unconnected_pads).collect();
+        let pads: BTreeSet<_> = footprint.pads.iter().map(|pad| &pad.number).collect();
         if assigned != pads {
             return Err(format!(
                 "Package must account for every footprint pad, mapped or explicitly unconnected{}.",
@@ -80,10 +79,10 @@ const MAX_NAMED_IDS: usize = 8;
 
 /// Describe how `given` differs from `expected` as "; missing <kind> …; unknown <kind> …",
 /// naming at most [`MAX_NAMED_IDS`] IDs per list in natural order. Equal sets give "".
-fn mismatch(kind: &str, expected: &BTreeSet<&str>, given: &BTreeSet<&str>) -> String {
+fn mismatch(kind: &str, expected: &BTreeSet<&String>, given: &BTreeSet<&String>) -> String {
     let mut text = String::new();
     for (label, ids) in [("missing", expected.difference(given)), ("unknown", given.difference(expected))] {
-        let mut ids: Vec<&str> = ids.copied().collect();
+        let mut ids: Vec<&str> = ids.map(|id| id.as_str()).collect();
         if ids.is_empty() {
             continue;
         }

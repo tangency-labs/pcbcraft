@@ -178,7 +178,7 @@ impl Package {
         let Some(library) = &self.library else { return Ok(()) };
         let key = (library.clone(), self.definition.clone(), self.revision);
         let definition = board.definitions.get(&key).ok_or("missing pinned board-update package")?;
-        let pads: BTreeSet<_> = definition.pad_centers().map(|(number, _)| number).collect();
+        let pads: BTreeSet<_> = definition.pads.iter().map(|pad| pad.number.as_str()).collect();
         if pads
             != self
                 .mapping

@@ -1709,7 +1709,6 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                     refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
-                definition.check_project_use().map_err(|e| format!("{path}: {e}"))?;
                 if definition.key() != key {
                     return Err(format!("{path}: footprint identity does not match its file name"));
                 }

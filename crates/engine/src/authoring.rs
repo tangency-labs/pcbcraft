@@ -797,11 +797,7 @@ impl Item {
     /// Reconstruct geometry before choosing fork or published metadata. Intermediate copy labels
     /// cannot invalidate an otherwise editable published definition at its source-text limit.
     /// Refuses a definition with an orientation statement, which the editor cannot keep yet.
-    /// Footprints with explicit pad stacks are refused until the editor can keep them.
     fn read_footprint(definition: &footprint::FootprintDefinition) -> Result<Self, String> {
-        if !definition.pad_stacks.is_empty() {
-            return Err("This footprint uses pad stacks and cannot be edited here yet.".into());
-        }
         // The editor cannot carry an orientation statement yet; refuse rather than drop it.
         if definition.orientation.is_some() {
             return Err("This footprint states an assembly orientation, which the editor cannot keep yet.".into());
@@ -1034,7 +1030,6 @@ impl Item {
                 source: footprint::Source { kind: "native-editor".into(), reference: self.source.clone(), locator: self.id.clone() },
                 pads,
                 non_plated_holes,
-                pad_stacks: Vec::new(),
                 mechanical_slots: self.mechanical_slots.clone(),
                 net_ties: self.net_ties.clone(),
                 jumper_groups: self.jumper_groups.clone(),

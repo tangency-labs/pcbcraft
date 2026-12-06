@@ -25,8 +25,8 @@ fn orientation_marked(definition: &FootprintDefinition) -> bool {
 }
 
 /// A test package copied from a bundled footprint under a new library identity, with an
-/// optional orientation statement. Use the current format 22 when adding a statement (formats 7
-/// through 10, 14, 15 and 21 also support it); without one the bundled package's historical format is kept.
+/// optional orientation statement. Use the current format 21 when adding a statement (formats 7
+/// through 10 also support it); without one the bundled package's historical format is kept.
 fn package(base: &str, id: &str, orientation: Option<Value>) -> Value {
     let mut definition = serde_json::to_value(basic_components(base).unwrap().as_ref()).unwrap();
     definition["library"] = json!(LIBRARY);
@@ -544,7 +544,7 @@ fn orientation_reader() {
 }
 
 /// Formats 6 and 7 retain their original bytes when read or pinned. An editor export
-/// writes format 22 even when neither optional assembly record is present.
+/// writes format 21 even when neither optional assembly record is present.
 #[test]
 fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     let mut plain = package("resistor-0402", "plain-current", None);
@@ -579,7 +579,7 @@ fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     assert_eq!(exported["non_plated_holes"], historical["non_plated_holes"]);
 }
 
-/// An oriented format 22 package keeps its circular non-plated hole and label settings
+/// An oriented format 21 package keeps its circular non-plated hole and label settings
 /// through read, write and project pinning. Older formats reject unsupported fields.
 #[test]
 fn oriented_footprint_with_npth_round_trip() {
@@ -588,7 +588,7 @@ fn oriented_footprint_with_npth_round_trip() {
     mounted["assembly_label"] = json!({"rotation": 90});
     let mut old_oriented = mounted.clone();
     old_oriented["format"] = json!(ORIENTATION_FORMAT);
-    refused(read_saved(old_oriented.to_string().as_bytes()), "assembly label settings require pcbcraft-footprint/21 or pcbcraft-footprint/22");
+    refused(read_saved(old_oriented.to_string().as_bytes()), "assembly label settings require footprint format 21");
     let parsed = read_saved(mounted.to_string().as_bytes()).unwrap();
     assert_eq!(parsed.non_plated_holes.len(), 1);
     assert_eq!(parsed.orientation.as_ref().unwrap().pin_1.as_deref(), Some("1"));
@@ -635,7 +635,7 @@ fn oriented_footprint_preserves_plated_slots() {
     assert!(board.footprints().next().unwrap().pads.iter().all(|pad| pad.plated_slot.is_some()));
 }
 
-/// A project pins the format 14 copy and saves it again byte for byte; the editor declines to
+/// A project pins the format 7 copy and saves it again byte for byte; the editor declines to
 /// open it rather than drop the statement.
 #[test]
 fn pinned_copy_round_trip() {

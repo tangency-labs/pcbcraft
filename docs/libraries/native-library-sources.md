@@ -236,25 +236,19 @@ lexical order, with `before` and `after` land geometry and board positions, thei
 change flags, and `center_shift_nm` for a same-number pair. An added or removed
 land has one absent side. Renumbering appears as an addition and removal; the
 query does not pair them or resolve the pad map. `delta.pad_numbers_changed`
-reports whether the complete number sets differ. `mask_openings` and
-`paste_openings` list the pad-derived openings on each physical side using the
-same geometry as Gerber export, before separate technical-layer artwork. Each
-entry gives its side, shape, width, height and corner radius in the pad's axes.
-`mask_sides` and `paste_sides` list only sides with an open aperture, including
-mask and paste overrides from a [per-layer pad stack](footprint-schema.md#per-layer-pad-stacks)
-or an explicit single-land surface pad stack. An explicit `none` opening, or a
-signed expansion that closes the aperture, contributes no entry. An explicit zero
-expansion and the equivalent land-sized default do not flag a material change,
-and neither do `none` and an expansion that closes the same aperture. A change
-to an override alone reports `mask` or `paste` without a copper contact check.
-A revision whose pinned or candidate footprint has layer-specific copper (an
-opposite-face land or a pad stack copper entry), or separate paste openings
+reports whether the complete number sets differ. The mask/paste fields list the
+board faces with a pad opening, including mask and paste overrides from a
+[per-layer pad stack](footprint-schema.md#per-layer-pad-stacks), not process
+expansions or separate technical-layer artwork. A change to an override alone
+reports `mask` or `paste` without a copper contact check. A revision whose pinned
+or candidate footprint has layer-specific copper (an opposite-face land or a pad
+stack copper entry), or separate paste openings
 ([windowed paste](footprint-schema-v14.md#windowed-paste-openings)), is refused
-as `unavailable`. On a board without Board Setup, a revision that adds any pad
-stack is refused as `unavailable` by both the review and
-`pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because a
-placed pad stack needs a copper stackup. A geometry-identical revision has no
-pad rows.
+as `unavailable`. On a board without Board Setup,
+a revision that adds any pad stack is refused as `unavailable` by both the review
+and `pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because a
+placed pad stack needs a copper stackup. A geometry-identical revision
+has no pad rows.
 
 A `loose_ends` row means an existing straight track cap or through via touches
 the old pad on shared copper but would no longer touch its same-number
@@ -295,9 +289,7 @@ candidate package declaration. Changes to the symbol, category or fixed values,
 other package variants, and existing manufacturer selections require separate
 review and are refused by this command.
 
-After a project edit or source reload, preview again. Reopening a saved version
-with different pinned footprint content also invalidates acceptance, even if it
-produces the same displayed geometry. A locked footprint or
+After a project edit or source reload, preview again. A locked footprint or
 one with a different pending package choice cannot be changed here. Apply pins
 the exact new package for this one instance, retains its placement and leaves
 tracks and vias where they are. Clear any pad test-point marks on this footprint
@@ -480,18 +472,13 @@ validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
-stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`),
-assembly label settings (`pcbcraft-footprint/21` and `/22`), and single-land
-surface `pad_stacks` in `pcbcraft-footprint/22` (captured alongside `pads` with
-their resolved paste openings). Unsupported explicit `pad_stacks` (such as
-through-hole, multi-layer, unnumbered or custom-shape opening stacks, whether
-transported or catalog-referenced) are refused with `invalid_params` rather than
-silently dropped. Format `pcbcraft-footprint/7` and later accept any supported
-mix of holes and optional orientation metadata; `pcbcraft-footprint/6` refuses
-orientation metadata, formats 8 and 9 must match their authored pad-stack
-fields, `assembly_label` requires `pcbcraft-footprint/21` or `/22`, and only
-`pcbcraft-footprint/22` accepts explicit `pad_stacks`. An older format must
-match the authored holes. Part documents and
+stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`) and assembly label settings
+(`pcbcraft-footprint/21`). Format `pcbcraft-footprint/7` and later accept
+any supported mix of holes and optional orientation metadata;
+`pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
+match their authored pad-stack fields, and only `pcbcraft-footprint/21`
+accepts `assembly_label` (with optional per-layer pad stacks). An older format
+must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.
 A part that uses a supported format but has invalid values, such as a description
@@ -584,7 +571,7 @@ the `condition` the limit applies to.
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
 | `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
-| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit format-9 aperture on either side of a through-hole pad (IPC-7525 May 2000, 3.2.1.1). |
+| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit paste override or windowed paste opening on either side of a pad (IPC-7525 May 2000, 3.2.1.1). |
 | `footprint.courtyard.missing` | A footprint has no closed, positive-area courtyard outline (IPC-7351 2005, 3.1.5.4). |
 | `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard (IPC-7351 2005, 3.1.5.4). |
 | `pad.silkscreen.overlap` | A nominal solderable land overlaps footprint silkscreen ink on the mounting side (IPC-2221A 2003, 4.6). |
@@ -601,27 +588,31 @@ including rounded corners and the land's rotation; holes whose centre is not
 strictly inside any land have no ring. Rings follow the native copper contour,
 including its integer-projected corners. The minimum comparison uses squared
 distances for half-nanometre contour radii, without rounding near tangency; for
-a rotated rounded rectangle with a fractional contour radius it uses that native
-floating-point contour without a tolerance. Paste area ratio uses the pad's
-resolved paste aperture on a 0.125 mm foil (a thickness inside the IPC-7525
-Table 1 ranges for 0.5 mm pitch QFP, 0402, 0201 and fine-pitch BGA apertures):
-the explicit format-14 single-land opening (shared with fabrication export and
-board previews), a format-9 per-side paste override, or the mounting land on an
-ordinary surface pad. Explicitly closed paste apertures produce no paste
-finding. Lands without the positive size the format requires are not measured;
-strict loading reports them.
+analytic regions, arcs or a rotated rounded rectangle with a fractional contour
+radius it uses that native floating-point contour without a tolerance. Paste
+area ratio uses the pad's resolved paste apertures on a 0.125 mm foil (a
+thickness inside the IPC-7525 Table 1 ranges for 0.5 mm pitch QFP, 0402, 0201
+and fine-pitch BGA apertures): windowed paste openings (`pcbcraft-footprint/15`
+and `/21`), per-side paste overrides (`pcbcraft-footprint/9` and later),
+process paste margins and ratios (`pcbcraft-footprint/14` and later, inherited
+from footprint process defaults), or the mounting land on an ordinary surface
+pad. Explicitly omitted or closed paste apertures produce no paste finding.
+Lands without the positive size the format requires are not measured; strict
+loading reports them.
 
 The courtyard check uses the union of positive-area technical rectangles,
-artwork rectangles, circles and closed polylines. It skips enclosure if the
-courtyard is missing. A negative reported margin indicates a protrusion; a
-zero margin is allowed because the footprint does not specify an IPC-7351
-density level. For compound outlines the measured margin is an estimate.
-Silkscreen uses each artwork's stroke and fill, and a nominal 0.15 mm stroke
-where a legacy path or rectangle has no authored width. Curved and text strokes
-use the drawing paths. The checker does not use a board's manufacturing
-expansions. Pin-1 marks are inferred from a distinct land shape or a local
-silkscreen or fabrication mark nearest to pin 1; this does not recognize a
-symbol, glyph or annotation as pin 1 by its spelling.
+artwork rectangles, circles and closed polylines, and measures all native land
+shapes (rectangles, rounded rectangles, circles, ovals, polygons, compound,
+chamfered and trapezoid lands). It skips enclosure if the courtyard is missing.
+A negative reported margin indicates a protrusion; a zero margin is allowed
+because the footprint does not specify an IPC-7351 density level. For compound
+outlines the measured margin is an estimate. Silkscreen uses each artwork's
+stroke and fill, and a nominal 0.15 mm stroke where a legacy path or rectangle
+has no authored width. Curved and text strokes use the drawing paths. The
+checker does not use a board's manufacturing expansions. Pin-1 marks are
+inferred from a distinct land shape or a local silkscreen or fabrication mark
+nearest to pin 1; this does not recognize a symbol, glyph or annotation as pin
+1 by its spelling.
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
 (`edit`, `publish` and `place`) and whether it is required. The five map and

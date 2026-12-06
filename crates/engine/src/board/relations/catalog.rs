@@ -213,7 +213,7 @@ pub(super) fn features(project: &Project, fp: &Footprint) -> Vec<(Reference, Wit
         super::probes::hit(super::probes::Op::CatalogPad);
         let pad = number.as_str();
         features.push((Reference::PadCenter { fp: id, pad: pad.into(), def: def.clone() }, Witness::Point { at }));
-        let Some(outline) = physical.as_deref().and_then(|p| PadOutline::of(board, fp, p)) else { continue };
+        let Some(outline) = physical.and_then(|p| PadOutline::of(board, fp, p)) else { continue };
         for corner in [Corner::Ll, Corner::Lr, Corner::Ur, Corner::Ul] {
             if let Some(w) = outline.corner(corner) {
                 features.push((Reference::PadCorner { fp: id, pad: pad.into(), def: def.clone(), corner }, w));

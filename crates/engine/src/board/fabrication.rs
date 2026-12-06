@@ -11,8 +11,7 @@
 //! outline contours and the board's overall dimensions. Every coordinate
 //! is written in the board's output frame: measured from its placement origin with Y up, seen
 //! from the top.
-//! Single-land surface stacks may expand mask or paste from their copper edges, or close
-//! either opening with an explicit `none`. Otherwise mask includes pads on the outer
+//! Openings use the pad exporter without process expansion: mask includes pads on the outer
 //! copper layer, while paste excludes through-hole pads. Rounded pad macros use circular
 //! primitives; exceptional snapped contours and obround strokes retain their existing fallbacks.
 //! Vias receive no automatic mask opening unless their stated protection opens that face (open
@@ -28,10 +27,7 @@
 //! still being poured or failed, rather than writing stale or missing copper.
 mod drill_chart;
 mod object_attributes;
-mod opening_area;
-mod opening_report;
 mod outline_view;
-pub(crate) mod pad_openings;
 mod pours;
 mod via_schedule;
 pub(super) use pours::check_island as check_pour_island;
@@ -62,8 +58,6 @@ pub mod review;
 
 /// Generate the board's fabrication files; returns them without editing anything.
 pub const EXPORT_FABRICATION: &str = "pcb.export_fabrication";
-/// Report the resolved mask and paste opening for one placed pad and board side.
-pub const INSPECT_PAD_OPENINGS: &str = "pcb.inspect_pad_openings";
 /// Silkscreen strokes without an authored width use 0.12 mm.
 pub(super) const DEFAULT_SILK_NM: i64 = 120_000;
 /// The outline is drawn with a thin 0.1 mm line, the conventional profile width.
@@ -78,7 +72,7 @@ const OUTLINE_CLEARANCE_NM: i64 = 1_000;
 const SIZE_TOLERANCE_NM: i64 = OUTLINE_CLEARANCE_NM / 2;
 
 /// One generated file: a portable name and its text.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Output {
     pub name: String,
     pub contents: String,
@@ -123,20 +117,6 @@ pub struct Manifest {
     /// The member list was explicitly configured and may describe a partial package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub selected_outputs: bool,
-}
-
-/// Resolve the physical outer copper layer for one board face in stackup order,
-/// returning `None` for `Side::Back` if fewer than two copper strata exist.
-pub(super) fn outer_copper_layer(setup: &super::setup::BoardSetup, side: Side) -> Option<Uuid> {
-    let mut layers = setup.stackup().strata.iter().filter_map(|stratum| match stratum {
-        Stratum::Copper { layer, .. } => Some(*layer),
-        _ => None,
-    });
-    let front = layers.next();
-    match side {
-        Side::Front => front,
-        Side::Back => layers.next_back(),
-    }
 }
 
 /// Omit the selection marker from legacy default manifests.
@@ -298,17 +278,6 @@ struct Gerber {
 }
 
 impl Gerber {
-    /// Emit one pad's mask or paste aperture. Expanded circles flash their exact signed diameter
-    /// so rotated bounds cannot quantize it away.
-    fn material_land(&mut self, land: &PadLand, placed_cardinal: bool, overridden: bool) -> Result<(), String> {
-        if overridden && land.shape == PadShape::Circle {
-            self.flash(land.center, Aperture::Circle(land.size_nm.0), ApertureFunction::Material);
-        } else {
-            self.pad(land, placed_cardinal && land.cardinal, ApertureFunction::Material)?;
-        }
-        Ok(())
-    }
-
     fn new(frame: Frame) -> Self {
         Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame }
     }
@@ -952,20 +921,13 @@ impl BoardView<'_> {
             .flat_map(|footprint| {
                 let placement = self.placement(&footprint.id);
                 let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
-                let stacked_pads: BTreeSet<_> = placement
-                    .into_iter()
-                    .flat_map(|placed| self.project().board.definition_for(placed))
-                    .flat_map(|definition| &definition.pad_stacks)
-                    .filter_map(|entry| entry.number.as_deref())
-                    .collect();
                 let reference = placement.and_then(super::Footprint::schematic_owner).map(|_| footprint.reference);
                 let placed_cardinal = footprint.rotation.is_multiple_of(90);
                 footprint.pads.into_iter().filter_map(move |pad| {
                     pad.copper?;
                     let has_pin = !unconnected.contains(pad.number.as_str());
                     let net = nets.pad_name(&footprint.id, &pad.number);
-                    let from_pad_stacks = stacked_pads.contains(pad.number.as_str());
-                    Some((pad, placed_cardinal, reference.clone(), has_pin, net, from_pad_stacks))
+                    Some((pad, placed_cardinal, reference.clone(), has_pin, net))
                 })
             })
             .collect();
@@ -998,7 +960,7 @@ impl BoardView<'_> {
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
             let mut gerber = Gerber::new(frame);
             let outer = index == 0 || index + 1 == order.len();
-            for (pad, placed_cardinal, reference, has_pin, net, _) in &pads {
+            for (pad, placed_cardinal, reference, has_pin, net) in &pads {
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
@@ -1044,12 +1006,9 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::new(frame);
-            for (pad, placed_cardinal, _, _, _, from_pad_stacks) in &pads {
-                if *from_pad_stacks && layer.and_then(|id| pad.copper_land_on(id)).is_none() {
-                    continue;
-                }
+            for (pad, placed_cardinal, ..) in &pads {
                 if let Some(land) = pad.solder_mask_opening(surface, layer) {
-                    gerber.material_land(&land, *placed_cardinal, pad.aperture_override(surface, false).is_some())?;
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             for via in self.vias() {
@@ -1079,15 +1038,10 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::new(frame);
-            for (pad, placed_cardinal, _, _, _, from_pad_stacks) in &pads {
-                if *from_pad_stacks && layer.and_then(|id| pad.copper_land_on(id)).is_none() {
-                    continue;
-                }
+            for (pad, placed_cardinal, ..) in &pads {
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.aperture_copper_land_on(layer));
-                let overridden = pad.aperture_override(surface, true);
-                let is_overridden = overridden.is_some();
-                if let Some(land) = overridden.unwrap_or_else(inherited) {
-                    gerber.material_land(&land, *placed_cardinal, is_overridden)?;
+                if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
                 // A windowed stencil flashes each separate opening; its single aperture is empty.
                 for land in pad.paste_openings(surface) {

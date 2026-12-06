@@ -333,42 +333,6 @@ impl PadView {
         self.default_copper_land().map(|land| land.contour())
     }
 
-    /// Project a physical land with the same integer transforms for display, export and preview.
-    pub(super) fn land(
-        pad: &super::definition::RectPad,
-        placement: &super::Footprint,
-        center: Point,
-        setup: Option<&super::setup::BoardSetup>,
-        net: Option<String>,
-        single_land_stack: Option<&super::pad_stack::PadStack>,
-    ) -> Self {
-        let layers = CopperLayers::resolve(setup, pad.copper, placement.bottom);
-        let mut view = Self {
-            stack: resolve_pad_stack(placement, pad, &layers).map(Box::new),
-            cardinal: pad.rotation.is_multiple_of(90),
-            net_membership: None,
-            number: pad.number.clone(),
-            center,
-            copper: Some(rectangle_points(placement, pad.center, pad.width_nm, pad.height_nm, pad.rotation)),
-            size_nm: (pad.width_nm, pad.height_nm),
-            copper_layers: Some(layers),
-            shape: if pad.shape.is_polygon() { pad.land().place(pad.center, &|point| placement.point(point)).shape } else { pad.shape.clone() },
-            analytic: pad.land().analytic_at(center, placement.rotation, placement.bottom),
-            corner_radius_nm: pad.corner_radius_nm,
-            drill_nm: pad.drill_nm,
-            plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, placement.rotation, placement.bottom)),
-            through_hole: pad.copper == super::definition::CopperBinding::AllCopper,
-            net,
-        };
-        if view.stack.is_none()
-            && let Some(stack) = single_land_stack
-            && let Some(layers) = view.copper_layers.as_ref()
-        {
-            view.stack = resolve_single_land_apertures(&view, placement, pad, stack, layers).map(Box::new);
-        }
-        view
-    }
-
     /// Test actual copper, including rotated round/oval/rounded corners. Legacy markers
     /// have no physical land and are inspected separately by their displayed center.
     /// Queries outside supported board coordinates return false.
@@ -652,7 +616,7 @@ impl<'a> BoardView<'a> {
                         return false;
                     }
                     let layers = CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom);
-                    resolve_pad_stack(footprint, &pad, &layers)
+                    resolve_pad_stack(footprint, pad, &layers)
                         .is_some_and(|stack| stack.copper.into_iter().filter_map(|(_, land)| land).any(|land| bounds_meet(land.contour().bounds())))
                 })
             })
@@ -685,12 +649,6 @@ impl<'a> BoardView<'a> {
             let definition = self.project.board.definition_for(footprint);
             let value = footprint.display_value(self.project);
             let pins = footprint.terminals_by_pad();
-            let stacks: BTreeMap<_, _> = definition
-                .filter(|definition| !definition.pad_stacks.is_empty())
-                .into_iter()
-                .flat_map(|definition| &definition.pad_stacks)
-                .filter_map(|entry| Some((entry.number.as_deref()?, &entry.stack)))
-                .collect();
             let jumpers =
                 definition.filter(|definition| !definition.jumper_groups.is_empty() && self.has_accepted_connectivity()).and_then(|definition| {
                     let (_, index) = accepted.as_ref()?;
@@ -712,7 +670,6 @@ impl<'a> BoardView<'a> {
                 pads: footprint
                     .projected_pads(definition)
                     .map(|(pad, center, physical)| {
-                        let physical = physical.as_deref();
                         let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
                         let analytic = physical.and_then(|p| p.land().analytic_at(center, footprint.rotation, footprint.bottom));
                         let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
@@ -750,7 +707,7 @@ impl<'a> BoardView<'a> {
                         });
                         let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
                         let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
-                        let mut view = PadView {
+                        PadView {
                             number: pad.as_str().to_owned(),
                             center,
                             copper,
@@ -770,15 +727,7 @@ impl<'a> BoardView<'a> {
                             through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
                             net,
                             net_membership,
-                        };
-                        if view.stack.is_none()
-                            && let Some(authored) = physical
-                            && let Some(&definition_stack) = stacks.get(pad.as_str())
-                            && let Some(layers) = view.copper_layers.as_ref()
-                        {
-                            view.stack = resolve_single_land_apertures(&view, footprint, authored, definition_stack, layers).map(Box::new);
                         }
-                        view
                     })
                     .collect(),
                 non_plated_holes: self.project.board.definition_for(footprint).into_iter().flat_map(|d| footprint.non_plated_holes(d)).collect(),
@@ -1120,7 +1069,7 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             style,
             offset,
             footprint.reference_text.as_ref(),
-            definition.mounting_pads().iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
+            definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
         )
         .into_iter()
         .map(|path| GraphicView {
@@ -1168,41 +1117,6 @@ pub(super) fn resolve_pad_stack(
     }
     let (layer, land) = opposite_land(footprint, pad, membership)?;
     Some(ResolvedPadStack { copper: vec![(layer, Some(land))], ..ResolvedPadStack::default() })
-}
-
-/// Resolve non-zero single-land `pad_stacks` mask/paste expansions and explicit `none`
-/// suppressions into the shared `ResolvedPadStack.apertures` surface so 3D rendering,
-/// Gerber export and previews agree.
-fn resolve_single_land_apertures(
-    pad_view: &PadView,
-    footprint: &super::Footprint,
-    authored: &super::definition::RectPad,
-    stack: &super::pad_stack::PadStack,
-    membership: &CopperLayers,
-) -> Option<ResolvedPadStack> {
-    use super::fabrication::pad_openings::{self, ResolvedOpening};
-    // A configured board without copper on the mounting side (for example a bottom placement on a
-    // single-layer board) has no copper land from which a pad-edge opening can be expanded.
-    if matches!(membership, CopperLayers::Resolved { layers, .. } if layers.is_empty()) {
-        return None;
-    }
-    let side = if footprint.bottom { Side::Back } else { Side::Front };
-    let resolve = |mask: bool| match pad_openings::resolve(pad_view, footprint, Some((authored, stack)), side, mask).ok()? {
-        ResolvedOpening::Default(_) => None,
-        ResolvedOpening::Closed => Some(None),
-        ResolvedOpening::Expanded(expanded) => Some(expanded.default_copper_land()),
-    };
-    let mounting_mask = resolve(true);
-    let mounting_paste = resolve(false);
-    if mounting_mask.is_none() && mounting_paste.is_none() {
-        return None;
-    }
-    let mut apertures = [mounting_mask, None, mounting_paste, None];
-    if footprint.bottom {
-        apertures.swap(0, 1);
-        apertures.swap(2, 3);
-    }
-    Some(ResolvedPadStack { apertures, ..ResolvedPadStack::default() })
 }
 
 /// Derive apertures from inherited clearances while keeping explicit shapes and omissions.
@@ -1564,161 +1478,6 @@ mod tests {
                     .collect();
                 assert_eq!(actual, expected);
                 assert!(session.inspect()["project"]["board"]["footprints"][0]["pins"][0]["copper_layers"]["layers"].is_array());
-            }
-        }
-    }
-
-    /// Single-land `pad_stacks` mask and paste expansions populate `PadView::aperture_override`,
-    /// keep `stack: None` on rule/zero defaults, swap sides on flip, and stay empty when a
-    /// resolved copper membership has no copper on the mounting face.
-    #[test]
-    fn single_land_pad_stack_openings_populate_board_view_apertures_and_follow_flips() {
-        use super::super::{
-            definition::{CopperBinding, PadShape},
-            setup::LayerPurpose,
-        };
-        use crate::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, SET_FOOTPRINT_TRANSFORM};
-
-        let license = "MIT OR Apache-2.0";
-        let rect_land = json!({"shape": "rect", "size_x_nm": 1_000_000, "size_y_nm": 1_000_000});
-        let round_land = json!({"shape": "roundrect", "size_x_nm": 1_000_000, "size_y_nm": 1_000_000, "radius_nm": 100_000});
-        let exp = |margin: i64| json!({"component_side": {"mode": "expansion", "from": "pad", "expansion_nm": margin}});
-        let footprint_doc = json!({
-            "format": "pcbcraft-footprint/22",
-            "library": "view-aperture-test",
-            "id": "five-pad-stack",
-            "revision": 1,
-            "name": "Five pad stack",
-            "license": license,
-            "source": {"kind": "original", "reference": "View aperture test", "locator": "synthetic"},
-            "pads": [],
-            "pad_stacks": [
-                {"number": "1", "center": {"x_nm": -4_000_000, "y_nm": 0}, "stack": {"lands": {"component_side": rect_land, "inner": "none", "opposite_side": "none"}, "mask": exp(200_000), "paste": exp(-100_000)}},
-                {"number": "2", "center": {"x_nm": -2_000_000, "y_nm": 0}, "stack": {"lands": {"component_side": rect_land, "inner": "none", "opposite_side": "none"}, "mask": exp(-200_000), "paste": exp(-500_000)}},
-                {"number": "3", "center": {"x_nm": 0, "y_nm": 0}, "stack": {"lands": {"component_side": rect_land, "inner": "none", "opposite_side": "none"}, "mask": exp(-500_000)}},
-                {"number": "4", "center": {"x_nm": 2_000_000, "y_nm": 0}, "stack": {"lands": {"component_side": rect_land, "inner": "none", "opposite_side": "none"}, "paste": exp(0)}},
-                {"number": "5", "center": {"x_nm": 4_000_000, "y_nm": 0}, "stack": {"lands": {"component_side": round_land, "inner": "none", "opposite_side": "none"}, "mask": exp(50_000), "paste": exp(-100_000)}}
-            ],
-            "graphics": []
-        });
-        let manifest = json!({
-            "format": crate::library::LIBRARY_FORMAT,
-            "id": "view-aperture-test",
-            "name": "View aperture test",
-            "license": license
-        });
-
-        let make_session = |configured: bool| {
-            let mut session = Session::default();
-            session.apply("project.new", &json!({"create_board": true})).unwrap();
-            if configured {
-                session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
-            }
-            session
-                .execute(
-                    "library.load_source",
-                    &json!({
-                        "source": "view-aperture-test",
-                        "documents": {
-                            "library.json": manifest.to_string(),
-                            "footprints/five-pad-stack.json": footprint_doc.to_string(),
-                        }
-                    }),
-                )
-                .unwrap();
-            session.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
-            let component = session.project().unwrap().components().next().unwrap().id();
-            session
-                .apply(
-                    ASSIGN_FOOTPRINT,
-                    &json!({
-                        "component": component,
-                        "library": "view-aperture-test",
-                        "definition": "five-pad-stack",
-                        "definition_revision": 1,
-                        "mapping": {"1": "1", "2": "2"},
-                        "unconnected_pads": ["3", "4", "5"],
-                        "expected_revision": session.revision()
-                    }),
-                )
-                .unwrap();
-            session
-                .apply(
-                    PLACE_ASSIGNED_FOOTPRINT,
-                    &json!({"component": component, "x_nm": 10_000_000, "y_nm": 5_000_000, "expected_revision": session.revision()}),
-                )
-                .unwrap();
-            session
-        };
-
-        for configured in [true, false] {
-            let mut session = make_session(configured);
-            let footprint_id = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().id;
-            for (bottom, active, opposite) in [(false, Side::Front, Side::Back), (true, Side::Back, Side::Front)] {
-                if bottom {
-                    session
-                        .apply(
-                            SET_FOOTPRINT_TRANSFORM,
-                            &json!({"footprint": footprint_id, "x_nm": 10_000_000, "y_nm": 5_000_000, "rotation": 0, "side": "back", "expected_revision": session.revision()}),
-                        )
-                        .unwrap();
-                }
-                let board = session.project().unwrap().boards().next().unwrap();
-                let copper_layer = board
-                    .setup()
-                    .and_then(|setup| setup.layers().iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(active)))
-                    .map(|layer| layer.id);
-                let footprint = board.footprints().next().unwrap();
-                assert_eq!(footprint.bottom, bottom);
-                assert_eq!(footprint.pads.len(), 5);
-                for pad in &footprint.pads {
-                    if let Some(layer) = copper_layer {
-                        assert_eq!(pad.copper_land_on(layer).unwrap().size_nm, (1_000_000, 1_000_000));
-                    }
-                    assert_eq!(pad.aperture_override(opposite, false), None);
-                    assert_eq!(pad.aperture_override(opposite, true), None);
-                }
-                // Pad 1: +0.2 mm mask, -0.1 mm paste
-                let p1 = &footprint.pads[0];
-                assert_eq!(p1.aperture_override(active, false).flatten().unwrap().size_nm, (1_400_000, 1_400_000));
-                assert_eq!(p1.aperture_override(active, true).flatten().unwrap().size_nm, (800_000, 800_000));
-                // Pad 2: -0.2 mm mask, closed paste
-                let p2 = &footprint.pads[1];
-                assert_eq!(p2.aperture_override(active, false).flatten().unwrap().size_nm, (600_000, 600_000));
-                assert_eq!(p2.aperture_override(active, true), Some(None));
-                // Pad 3: closed/tented mask, rule paste
-                let p3 = &footprint.pads[2];
-                assert_eq!(p3.aperture_override(active, false), Some(None));
-                assert_eq!(p3.aperture_override(active, true), None);
-                // Pad 4: rule mask, 0 nm paste -> no stack override allocated
-                let p4 = &footprint.pads[3];
-                assert!(p4.stack.is_none());
-                assert_eq!(p4.aperture_override(active, false), None);
-                assert_eq!(p4.aperture_override(active, true), None);
-                // Pad 5: roundrect mask grows radius; paste collapses radius to sharp rectangle
-                let p5 = &footprint.pads[4];
-                let p5_mask = p5.aperture_override(active, false).flatten().unwrap();
-                assert_eq!((p5_mask.size_nm, p5_mask.shape, p5_mask.corner_radius_nm), ((1_100_000, 1_100_000), PadShape::RoundedRectangle, 150_000));
-                let p5_paste = p5.aperture_override(active, true).flatten().unwrap();
-                assert_eq!((p5_paste.size_nm, p5_paste.shape, p5_paste.corner_radius_nm), ((800_000, 800_000), PadShape::Rectangle, 0));
-            }
-
-            if configured {
-                // Flip preview transform swaps apertures automatically.
-                let mut transformed = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().pads[0].clone();
-                transformed.stack.as_mut().unwrap().transform(|point| point, |layer| layer, 0, true);
-                assert_eq!(transformed.aperture_override(Side::Front, false).flatten().unwrap().size_nm, (1_400_000, 1_400_000));
-                assert_eq!(transformed.aperture_override(Side::Back, false), None);
-
-                // Resolved copper membership with no mounting-face copper suppresses overrides.
-                let project = session.project().unwrap();
-                let placed = &project.board.footprints()[0];
-                let def = project.board.definition_for(placed).unwrap();
-                let entry = &def.pad_stacks[0];
-                let authored = entry.surface_land().unwrap();
-                let pad_view = project.boards().next().unwrap().footprints().next().unwrap().pads[0].clone();
-                let empty = CopperLayers::Resolved { binding: CopperBinding::ComponentSide, layers: Vec::new() };
-                assert_eq!(resolve_single_land_apertures(&pad_view, placed, &authored, &entry.stack, &empty), None);
             }
         }
     }

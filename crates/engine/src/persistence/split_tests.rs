@@ -1415,8 +1415,6 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
     );
 }
 
-/// Verify a board pass scans each shared footprint definition for pad-stack fields once
-/// regardless of how many placements reference it.
 #[test]
 fn shared_definition_padstack_scan_runs_once_per_board_pass() {
     use crate::board::{
@@ -1459,7 +1457,6 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         source: Source { kind: "standard".into(), reference: "IPC-7351B".into(), locator: "BGA1024".into() },
         pads: ordinary_pads,
         non_plated_holes: Vec::new(),
-        pad_stacks: Vec::new(),
         mechanical_slots: Vec::new(),
         user_layers: Vec::new(),
         layer_artwork: Vec::new(),
@@ -1543,7 +1540,6 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             },
         ],
         non_plated_holes: Vec::new(),
-        pad_stacks: Vec::new(),
         mechanical_slots: Vec::new(),
         user_layers: Vec::new(),
         layer_artwork: Vec::new(),

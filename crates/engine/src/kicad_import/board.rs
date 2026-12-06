@@ -234,7 +234,6 @@ fn convert(
             },
             pads: Vec::new(),
             non_plated_holes: Vec::new(),
-            pad_stacks: Vec::new(),
             mechanical_slots: Vec::new(),
             assets,
             imported_body_models,
@@ -3762,7 +3761,7 @@ mod tests {
         let reopened = decode_packed(&packed).unwrap().project;
         assert_eq!(encode_packed(reopened.clone()).unwrap(), packed);
         let definition = reopened.board.definitions.values().find(|definition| !definition.layer_artwork.is_empty()).unwrap();
-        assert_eq!(definition.format, "pcbcraft-footprint/22");
+        assert_eq!(definition.format, "pcbcraft-footprint/21");
         assert_eq!(definition.layer_artwork.len(), 6);
         let fills: Vec<_> = definition.layer_artwork.iter().flat_map(|item| item.paths()).filter(|path| !path.triangles.is_empty()).collect();
         assert_eq!(fills.len(), 2);

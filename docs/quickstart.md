@@ -1021,9 +1021,8 @@ Rounded rectangles can flash with circular corners, including at non-quarter-tur
 Rounded rectangles that do not qualify for the macro use polygon regions. If a macro
 core needs a fill but its outline could self-intersect and no exact fill is supported,
 export stops without a file set. A collapsed tiny rectangle can emit a retraced path with
-no area. Mask uses outer-layer pads; a supported single-land surface pad can override the
-opening size on mask and paste independently, or suppress either opening with `none`.
-Paste excludes through-hole pads.
+no area. Mask uses outer-layer pads without process expansion; paste excludes through-hole
+pads.
 Output names remain unique when layer names collide after sanitization; the
 [editor guide](editor-guide.md) describes the eligibility, shape approximations,
 file contents and save behavior.

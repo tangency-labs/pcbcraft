@@ -176,7 +176,7 @@ fn assembly_label_native_codec_round_trips_format_21() {
         downgraded["format"] = json!(format);
         assert_eq!(
             read_saved(&serde_json::to_vec(&downgraded).unwrap()).unwrap_err(),
-            "assembly label settings require pcbcraft-footprint/21 or pcbcraft-footprint/22",
+            "assembly label settings require footprint format 21",
             "{format}"
         );
     }
@@ -262,11 +262,11 @@ fn current_format_carries_format_14_records_and_bounds_their_body() {
     assert_eq!(*read_saved(&saved).unwrap(), definition, "format 21 carries a slot and label settings");
 
     definition.format = USER_ARTWORK_FORMAT.into();
-    assert_eq!(write_saved(&definition).unwrap_err(), "assembly label settings require pcbcraft-footprint/21 or pcbcraft-footprint/22");
+    assert_eq!(write_saved(&definition).unwrap_err(), "assembly label settings require footprint format 21");
     definition.assembly_label = None;
     assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 14 still reads without label settings");
     definition.format = ORIENTATION_FORMAT.into();
-    assert!(write_saved(&definition).unwrap_err().contains("require pcbcraft-footprint/14, pcbcraft-footprint/21 or pcbcraft-footprint/22"));
+    assert!(write_saved(&definition).unwrap_err().contains("require pcbcraft-footprint/14 or pcbcraft-footprint/21"));
 
     definition.format = CURRENT_FORMAT.into();
     definition.layer_artwork.push(Artwork::Shape {

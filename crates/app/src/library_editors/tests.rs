@@ -183,7 +183,7 @@ fn footprint_definition_properties_set_and_reset_the_assembly_label() {
     let reset = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(reset.assembly_label, None);
     let native = reset.export_native().unwrap();
-    assert_eq!(native["format"], "pcbcraft-footprint/22");
+    assert_eq!(native["format"], "pcbcraft-footprint/21");
     assert!(native.get("assembly_label").is_none());
     assert!(h.query_by_label("Reset assembly label").is_none());
 }
@@ -495,7 +495,7 @@ fn footprint_editor_draws_a_numbered_polygon_pad() {
     };
     assert_eq!(pad.number, "3");
     assert_eq!((pad.width_nm, pad.height_nm), (1_200_000, 1_200_000));
-    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/22");
+    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/21");
 }
 
 /// The rendered canvas selects copper ahead of an enclosing unfilled graphic, commits a move

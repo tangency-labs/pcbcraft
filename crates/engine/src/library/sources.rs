@@ -915,7 +915,6 @@ impl Catalog {
 
     /// Validate an unpublished native part against loaded exact dependencies without
     /// installing it, choosing revisions or changing any project or catalog state.
-    /// Every package must be project-usable, even when there is no symbol to map.
     pub fn validate_part(&self, part: Arc<PartDefinition>) -> Result<ResolvedPart, String> {
         let symbol = part
             .symbol
@@ -928,7 +927,6 @@ impl Catalog {
         let mut footprints = BTreeMap::new();
         for (id, package) in &part.packages {
             let footprint = self.exact(&package.footprint, Kind::Footprint)?.footprint().ok_or("Expected a footprint record.")?;
-            footprint.check_project_use().map_err(|error| format!("Package {id}: {error}"))?;
             if let Some(symbol) = &symbol {
                 package.validate_definitions(symbol, &footprint).map_err(|error| format!("Package {id}: {error}"))?;
             }

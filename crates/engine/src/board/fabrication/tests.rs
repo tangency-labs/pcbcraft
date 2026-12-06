@@ -6,8 +6,6 @@ use crate::board::{
 };
 use std::io::Read as _;
 
-mod no_pad_openings;
-
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
     aperture_fixture_with_pads(&std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, height, pad_rotation)), rotation, bottom)
@@ -156,18 +154,6 @@ fn build_footprint_fixture(
     }
     let definition = editor.snapshot().footprint().unwrap();
     let document = editor.snapshot().export_native().unwrap().to_string();
-    place_fixture_definition(&definition, document, (rotation, bottom), position, plated_from, mapping)
-}
-
-/// Load the supplied native library encoding, map its first two pads, and place via the catalog.
-fn place_fixture_definition(
-    definition: &crate::board::definition::FootprintDefinition,
-    document: String,
-    (rotation, bottom): (u16, bool),
-    position: Point,
-    plated_from: Option<usize>,
-    mapping: Option<serde_json::Value>,
-) -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     let manifest =
@@ -179,12 +165,11 @@ fn place_fixture_definition(
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":copper_layers,"expected_revision":s.revision()})).unwrap();
     s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let component = s.project().unwrap().components().next().unwrap().id();
-    let numbers: Vec<_> = definition.pad_centers().map(|(number, _)| number).collect();
-    let unconnected = if mapping.is_some() { &[][..] } else { &numbers[2..] };
+    let unconnected: Vec<&str> = if mapping.is_some() { Vec::new() } else { definition.pads[2..].iter().map(|pad| pad.number.as_str()).collect() };
     s.apply(
         crate::ASSIGN_FOOTPRINT,
         &json!({"component":component,"library":definition.library,"definition":definition.id,
-        "definition_revision":definition.revision,"mapping":mapping.unwrap_or_else(|| json!({"1":numbers[0],"2":numbers[1]})),
+        "definition_revision":definition.revision,"mapping":mapping.unwrap_or_else(|| json!({"1":definition.pads[0].number,"2":definition.pads[1].number})),
         "unconnected_pads":unconnected,"expected_revision":s.revision()}),
     )
     .unwrap();
@@ -1054,173 +1039,6 @@ fn surface_files(bottom: bool) -> [GerberFile; 3] {
 
 fn read_gerber(outputs: &[Output], (suffix, function, polarity): GerberFile) -> ReadGerber {
     try_read_gerber(file(outputs, suffix), function, polarity).unwrap_or_else(|error| panic!("{suffix}: {error}"))
-}
-
-/// Manufacture a synthetic legacy or single-land-stack package through the native library commands.
-fn material_fixture(shape: PadShape, margins: Option<(Option<i64>, Option<i64>)>, rotation: u16, bottom: bool) -> Session {
-    use crate::board::{
-        definition::{CURRENT_FORMAT, basic_components, write_saved},
-        pad_stack::{Opening, OpeningMode},
-    };
-    let mut definition = basic_components("resistor-0402").unwrap().as_ref().clone();
-    definition.library = "fixture-material".into();
-    for pad in &mut definition.pads {
-        pad.shape = shape.clone();
-        pad.width_nm = if shape == PadShape::Circle { 400_000 } else { 800_000 };
-        pad.height_nm = 400_000;
-        pad.corner_radius_nm = if shape == PadShape::RoundedRectangle { 100_000 } else { 0 };
-        pad.rotation = 0;
-    }
-    if let Some((mask, paste)) = margins {
-        definition.format = CURRENT_FORMAT.into();
-        let opening = |margin: Option<i64>| {
-            margin.map_or_else(Opening::default, |margin| Opening { mode: OpeningMode::Expansion, expansion_nm: Some(margin), ..Opening::default() })
-        };
-        definition.pad_stacks = definition
-            .pads
-            .drain(..)
-            .map(|pad| {
-                let mut stacked = pad.stacked();
-                stacked.stack.mask.component_side = opening(mask);
-                stacked.stack.paste.component_side = opening(paste);
-                stacked
-            })
-            .collect();
-    }
-    let native = String::from_utf8(write_saved(&definition).unwrap()).unwrap();
-    place_fixture_definition(&definition, native, (rotation, bottom), Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None, None)
-}
-
-/// The normal fabrication command grows mask and shrinks paste by 50 µm per edge,
-/// preserving copper placement and switching physical sides on a flipped package.
-#[test]
-fn single_land_signed_expansion_reaches_the_gerber_layers() {
-    for (rotation, bottom, sizes) in [
-        (0, false, [(800_000, 400_000), (900_000, 500_000), (700_000, 300_000)]),
-        (90, true, [(400_000, 800_000), (500_000, 900_000), (300_000, 700_000)]),
-    ] {
-        let mut s = material_fixture(PadShape::Rectangle, Some((Some(50_000), Some(-50_000))), rotation, bottom);
-        let before = s.revision();
-        let result = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
-        assert_eq!(s.revision(), before);
-        let files: Vec<Output> = serde_json::from_value(result["fabrication"]["files"].clone()).unwrap();
-        let centers: Vec<_> = read_gerber(&files, surface_files(bottom)[0]).flashes.iter().map(|(center, _)| *center).collect();
-        assert_eq!(centers.len(), 2);
-        for (file, (width, height)) in surface_files(bottom).into_iter().zip(sizes) {
-            let layer = read_gerber(&files, file);
-            assert_eq!(layer.flashes.len(), centers.len());
-            for ((at, aperture), center) in layer.flashes.iter().zip(&centers) {
-                assert_eq!(at, center);
-                assert_eq!((aperture.kind, aperture.width, aperture.height), ('R', width, height));
-            }
-        }
-        for file in &surface_files(!bottom)[1..] {
-            let empty = read_gerber(&files, *file);
-            assert!(empty.apertures.is_empty() && empty.regions.is_empty() && empty.rounded.is_empty());
-        }
-    }
-}
-
-/// A rotated circular pad uses the signed diameter exactly; a shrink to zero emits no opening.
-#[test]
-fn single_land_expansion_closes_at_zero_without_touching_copper_or_mask() {
-    for (margin, expected) in [(-199_999, Some(2)), (-200_000, None), (-200_001, None)] {
-        let s = material_fixture(PadShape::Circle, Some((Some(50_000), Some(margin))), 31, true);
-        let files = view(&s).fabrication_outputs().unwrap();
-        let [copper, mask, paste] = BOTTOM.map(|file| read_gerber(&files, file));
-        assert_eq!(copper.flashes.len(), 2);
-        assert_eq!(mask.flashes.len(), 2);
-        assert!(mask.flashes.iter().all(|(_, aperture)| aperture.width == 500_000));
-        assert!(paste.regions.is_empty() && paste.strokes.is_empty() && paste.rounded.is_empty());
-        if let Some(expected) = expected {
-            assert_eq!(paste.flashes.len(), 2);
-            assert!(paste.flashes.iter().all(|(_, aperture)| aperture.width == expected));
-        } else {
-            assert!(paste.flashes.is_empty() && paste.apertures.is_empty());
-        }
-    }
-}
-
-/// Reopen the pinned definition without a catalog and read back a rotated opening: mask
-/// grows the corner radius, while paste loses its rounding when the radius reaches zero.
-#[test]
-fn single_land_openings_keep_geometry_after_native_reopen() {
-    use crate::persistence::{decode_documents, encode_documents};
-    let s = material_fixture(PadShape::RoundedRectangle, Some((Some(50_000), Some(-100_000))), 37, true);
-    let documents = encode_documents(s.snapshot().unwrap()).unwrap();
-    let reopened = decode_documents(&documents).unwrap();
-    assert_eq!(encode_documents(reopened.clone()).unwrap(), documents);
-    let files = reopened.boards().next().unwrap().fabrication_outputs().unwrap();
-    assert_eq!(files, view(&s).fabrication_outputs().unwrap());
-    let [copper, mask, paste] = BOTTOM.map(|file| read_gerber(&files, file));
-    assert_eq!(copper.rounded_flashes.len(), 2);
-    assert_eq!(mask.rounded_flashes.len(), 2);
-    assert!(copper.rounded.values().flat_map(|a| &a.circles).all(|(diameter, _)| *diameter == 200_000));
-    assert!(mask.rounded.values().flat_map(|a| &a.circles).all(|(diameter, _)| *diameter == 300_000));
-    assert!(paste.rounded.is_empty() && paste.flashes.is_empty());
-    assert_eq!(paste.regions.len(), 2);
-    for (region, (at, _)) in paste.regions.iter().zip(&copper.rounded_flashes) {
-        assert_eq!(region.len(), 5);
-        let (sin, cos) = 37_f64.to_radians().sin_cos();
-        for (x, y) in [(-300_000., -100_000.), (-300_000., 100_000.), (300_000., -100_000.), (300_000., 100_000.)] {
-            let (x, y) = (x * cos - y * sin, x * sin + y * cos);
-            assert!(region.iter().any(|p| ((p.x_nm - at.x_nm) as f64 - x).abs() <= 2. && ((p.y_nm - at.y_nm) as f64 - y).abs() <= 2.));
-        }
-    }
-}
-
-/// Board-only placements declare all electrical pads, whether stored as flat pads or explicit stacks.
-#[test]
-fn board_only_single_land_reopen_requires_the_complete_pad_inventory() {
-    use crate::persistence::{decode_documents, encode_documents};
-    use std::sync::Arc;
-
-    let session = material_fixture(PadShape::Rectangle, Some((Some(50_000), Some(-50_000))), 0, false);
-    for mixed in [false, true] {
-        let mut project = session.snapshot().unwrap();
-        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
-        let placement = &mut board.footprints_mut()[0];
-        placement.component = 0;
-        placement.board_reference = Some("FID1".into());
-        placement.mapping = Some(Default::default());
-        placement.unconnected_pads = vec!["1".into(), "2".into()];
-        let key = placement.key().unwrap();
-        board.reindex_footprints();
-        if mixed {
-            let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
-            let first = definition.pad_stacks.remove(0).surface_land().unwrap();
-            definition.pads.push(first);
-        }
-        let path = project.board_document_path().unwrap();
-        let docs = encode_documents(project).unwrap();
-        let reopened = decode_documents(&docs).unwrap();
-        let definition = &reopened.board.definitions[&key];
-        assert_eq!((definition.pads.len(), definition.pad_stacks.len()), if mixed { (1, 1) } else { (0, 2) });
-        let placement = &reopened.board.footprints()[0];
-        assert_eq!(placement.board_reference.as_deref(), Some("FID1"));
-        assert_eq!(placement.unconnected_pads, ["1", "2"]);
-        assert_eq!(encode_documents(reopened).unwrap(), docs);
-
-        for wrong in [json!([]), json!(["1"]), json!(["2"]), json!(["1", "2", "2"]), json!(["1", "3"])] {
-            let mut invalid = docs.clone();
-            let mut saved: serde_json::Value = serde_json::from_slice(&invalid[&path]).unwrap();
-            saved["footprints"][0]["unconnected_pads"] = wrong;
-            invalid.insert(path.clone(), serde_json::to_vec(&saved).unwrap());
-            let error = decode_documents(&invalid).unwrap_err();
-            assert!(error.contains("board-only footprint pads must all be explicitly unconnected"), "{error}");
-        }
-    }
-}
-
-/// Default-rule stacks and explicit zero keep the equivalent legacy outputs byte-for-byte.
-#[test]
-fn single_land_default_and_zero_preserve_legacy_fabrication_bytes() {
-    let legacy = material_fixture(PadShape::RoundedRectangle, None, 0, false);
-    let outputs = view(&legacy).fabrication_outputs().unwrap();
-    for margins in [(None, None), (Some(0), Some(0))] {
-        let stacks = material_fixture(PadShape::RoundedRectangle, Some(margins), 0, false);
-        assert_eq!(view(&stacks).fabrication_outputs().unwrap(), outputs);
-    }
 }
 
 /// A mixed, command-built package uses C/R/O and a rounded macro in one file, including the swapped rectangle.

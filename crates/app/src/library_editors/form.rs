@@ -890,7 +890,7 @@ mod assembly_label_form_tests {
         assert_eq!(saved.position.map(|position| position.x_nm), Some(1_500_000));
         assert_eq!(saved.rotation, Some(90));
         assert_eq!(saved.size.map(|size| (size.height_nm, size.stroke_width_nm)), Some((800_000, 100_000)));
-        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/22");
+        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/21");
 
         let mut draft = Draft::new(&session.snapshot(), None, session.revision());
         assert_eq!(draft.value["assembly_label"]["rotation"], 90);
@@ -903,7 +903,7 @@ mod assembly_label_form_tests {
         draft.value["assembly_label"] = json!({});
         session.execute(session.revision(), draft.action().unwrap()).unwrap();
         assert_eq!(session.snapshot().assembly_label, None, "a reset label uses the defaults");
-        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/22");
+        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/21");
     }
 
     /// Extreme pad extents whose raw bounding-box centre exceeds the ±100 mm offset limit still

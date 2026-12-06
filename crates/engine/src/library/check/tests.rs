@@ -502,21 +502,19 @@ fn unsupported_or_mismatched_format_is_an_error() {
     }
 }
 
-/// The current footprint format and historical format 7 accept an orientation statement;
-/// historical format 6 remains readable without one but cannot carry it.
+/// The current footprint format accepts an orientation statement; historical format 6
+/// remains readable without one but cannot carry it.
 #[test]
 fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::board::definition::{MIXED_HOLES_FORMAT, ORIENTATION_FORMAT};
+    use crate::board::definition::MIXED_HOLES_FORMAT;
 
     let mut fixture = fixture();
     let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    definition["format"] = json!(CURRENT_FORMAT);
     definition["orientation"] = json!({"polarized":true,"pin_1":"1","zero":"ipc-7351"});
-    for format in [ORIENTATION_FORMAT, CURRENT_FORMAT] {
-        definition["format"] = json!(format);
-        let docs = edited(&fixture, |_| definition.to_string());
-        let report = fixture.session.execute(CHECK, &json!({"documents":docs}))?;
-        assert_eq!(report["findings"], json!([]), "{format}");
-    }
+    let current = edited(&fixture, |_| definition.to_string());
+    let report = fixture.session.execute(CHECK, &json!({"documents":current}))?;
+    assert_eq!(report["findings"], json!([]));
 
     definition["format"] = json!(MIXED_HOLES_FORMAT);
     let invalid = edited(&fixture, |_| definition.to_string());
@@ -529,110 +527,6 @@ fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<d
     let historical = edited(&fixture, |_| definition.to_string());
     let capture = Capture::from_documents(&historical, &catalog).map_err(|error| error.to_string())?;
     assert!(check(&capture).is_clean());
-    Ok(())
-}
-
-/// Format 14 footprints with supported single-land surface `pad_stacks` are captured and checked
-/// (both transported and catalog-referenced), including their resolved paste openings, while
-/// unsupported explicit `pad_stacks` remain refused instead of being silently ignored.
-#[test]
-fn explicit_pad_stacks_capture_supported_surface_lands_and_refuse_unsupported() -> Result<(), Box<dyn std::error::Error>> {
-    let mut fixture = fixture();
-    let make_stack = |number: &str, size_nm: i64, paste: Value| {
-        json!({
-            "number": number,
-            "center": {"x_nm": 4_000_000, "y_nm": 0},
-            "stack": {
-                "lands": {
-                    "component_side": {"shape": "rect", "size_x_nm": size_nm, "size_y_nm": size_nm},
-                    "inner": "none",
-                    "opposite_side": "none"
-                },
-                "paste": {"component_side": paste}
-            }
-        })
-    };
-
-    // Single-land surface stack with default rule paste, negative expansion shrinking below 0.66,
-    // closed paste (mode none or shrinkage to <= 0), and positive expansion restoring > 0.66.
-    let cases = [
-        (400_000, json!({"mode": "rule"}), vec![]),
-        (400_000, json!({"mode": "expansion", "from": "pad", "expansion_nm": -75_000}), vec![("4".into(), 500)]),
-        (250_000, json!({"mode": "none"}), vec![]),
-        (250_000, json!({"mode": "expansion", "from": "pad", "expansion_nm": -125_000}), vec![]),
-        (250_000, json!({"mode": "expansion", "from": "pad", "expansion_nm": 75_000}), vec![]),
-    ];
-    let mut digests = BTreeSet::new();
-    for (size_nm, paste, expected) in cases {
-        let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-        definition["format"] = json!(CURRENT_FORMAT);
-        definition["pad_stacks"] = json!([make_stack("4", size_nm, paste.clone())]);
-        let docs = edited(&fixture, |_| definition.to_string());
-        let capture = Capture::from_documents(&docs, &Catalog::default())?;
-        digests.insert(capture.digest().to_owned());
-        let report = check(&capture);
-        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), expected, "size={size_nm}, paste={paste}");
-    }
-    assert!(digests.len() >= 4, "resolved paste opening changes capture_digest");
-
-    // Duplicate pad number across `pads` and `pad_stacks` is caught, and catalog-referenced
-    // supported stacks are checked identically.
-    let mut dup_def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    dup_def["format"] = json!(CURRENT_FORMAT);
-    dup_def["pad_stacks"] = json!([make_stack("3", 400_000, json!({"mode": "rule"}))]);
-    let dup_report = check(&Capture::from_documents(&edited(&fixture, |_| dup_def.to_string()), &Catalog::default())?);
-    assert_eq!(rules(&dup_report), [RuleId::PadNumberRepeated]);
-
-    let mut cat_def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    cat_def["format"] = json!(CURRENT_FORMAT);
-    cat_def["pad_stacks"] = json!([make_stack("4", 250_000, json!({"mode": "rule"}))]);
-    let cat_docs = edited(&fixture, |_| cat_def.to_string());
-    let mut stacked_session = Session::default();
-    stacked_session.execute(LOAD, &json!({"source":"stacked-fixture","documents":cat_docs}))?;
-    let cat_capture = Capture::from_part_record(fixture.part_editor.record(), &Documents::new(), stacked_session.libraries())?;
-    let cat_report = check(&cat_capture);
-    assert_eq!(measured(&cat_report, RuleId::PadPasteAreaRatio), [("4".into(), 500)]);
-
-    // Unsupported explicit pad stacks (here a plated through-hole stack) remain refused both in
-    // transported documents and when resolved from a loaded library catalog.
-    let mut unsupported: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    unsupported["format"] = json!(CURRENT_FORMAT);
-    unsupported["pad_stacks"] = json!([{
-        "number": "4",
-        "center": {"x_nm": 4_000_000, "y_nm": 0},
-        "stack": {
-            "hole": {"shape": "circle", "width_nm": 800_000, "plating": "plated"},
-            "lands": {
-                "component_side": {"shape": "circle", "size_x_nm": 1_200_000, "size_y_nm": 1_200_000},
-                "inner": "same",
-                "opposite_side": "same"
-            }
-        }
-    }]);
-    let with_unsupported = edited(&fixture, |_| unsupported.to_string());
-    let err = Capture::from_documents(&with_unsupported, &Catalog::default()).unwrap_err();
-    assert!(
-        matches!(&err, CheckError::Malformed { file, reason } if file == &fixture.footprint_path && reason.contains("pad stacks")),
-        "expected unsupported pad_stacks refusal, got {err:?}"
-    );
-    let cmd_err = fixture.session.execute(CHECK, &json!({"documents":with_unsupported})).unwrap_err();
-    assert!(matches!(&cmd_err, crate::CommandError::InvalidParams(reason) if reason.contains("pad stacks")), "{cmd_err:?}");
-
-    let mut unsupported_session = Session::default();
-    unsupported_session.execute(LOAD, &json!({"source":"unsupported-stacked-fixture","documents":with_unsupported}))?;
-    let catalog_err = Capture::from_part_record(fixture.part_editor.record(), &Documents::new(), unsupported_session.libraries()).unwrap_err();
-    assert!(
-        matches!(&catalog_err, CheckError::Malformed { file, reason } if file == "record" && reason.contains("pad stacks")),
-        "expected catalog unsupported pad_stacks refusal, got {catalog_err:?}"
-    );
-
-    // Combined pads + pad_stacks exceeding MAX_PADS fails with TooLarge, not Malformed.
-    let mut over: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    over["format"] = json!(CURRENT_FORMAT);
-    let extra = MAX_PADS - over["pads"].as_array().unwrap().len() + 1;
-    over["pad_stacks"] = Value::Array((0..extra).map(|i| make_stack(&format!("S{i}"), 400_000, json!({"mode": "rule"}))).collect());
-    let over_err = Capture::from_documents(&edited(&fixture, |_| over.to_string()), &Catalog::default()).unwrap_err();
-    assert!(matches!(over_err, CheckError::TooLarge { limit: MAX_PADS, .. }), "got {over_err:?}");
     Ok(())
 }
 
@@ -1366,7 +1260,7 @@ fn non_plated_holes_are_not_pad_occurrences() {
     }
 }
 
-/// Repeated-pad findings sort by footprint identity and pad number, regardless of document insertion order.
+/// Reports sort by rule and exact identity, not by document path, insertion or authored order.
 #[test]
 fn findings_order_is_independent_of_document_order() {
     let fixture = fixture();
@@ -2348,6 +2242,11 @@ fn land(number: &str, x_nm: i64, (width_nm, height_nm): (i64, i64), shape: PadSh
     }
 }
 
+/// A simple circular non-plated hole with no post-machining operations.
+fn npth(center: Point, diameter_nm: i64) -> CircularNpth {
+    CircularNpth { center, diameter_nm, machining: Vec::new() }
+}
+
 /// The fixture footprint editor with more lands and non-plated holes inserted by ordinary
 /// editor transactions, which validate each as the native format does.
 fn drawn(pads: &[RectPad], holes: &[CircularNpth]) -> crate::authoring::Session {
@@ -2464,7 +2363,7 @@ fn geometry_limits_are_exact_at_the_boundary() {
 /// offset and the ring falls to 0.10 mm. A hole outside every land has no ring.
 #[test]
 fn ring_around_a_non_plated_hole_follows_land_rotation() {
-    let hole = |x_nm| CircularNpth { center: Point { x_nm, y_nm: 0 }, diameter_nm: 1_000_000, machining: Vec::new() };
+    let hole = |x_nm| npth(Point { x_nm, y_nm: 0 }, 1_000_000);
     let centred = land("4", 4_000_000, (1_200_000, 1_200_000), PadShape::Circle, None);
     let offset = land("5", 8_000_000, (2_000_000, 1_400_000), PadShape::Rectangle, None);
     let turned = RectPad { rotation: 90, ..land("6", 12_000_000, (2_000_000, 1_400_000), PadShape::Rectangle, None) };
@@ -2489,7 +2388,7 @@ fn circular_openings_use_native_odd_rectangle_edges() {
     let plated = |diameter| land("4", 4_000_000, (1_100_001, 2_000_000), PadShape::Rectangle, Some(diameter));
     let surface = land("5", 8_000_000, (1_300_001, 2_000_000), PadShape::Rectangle, None);
     for (diameter, expected) in [(1_000_000, None), (1_000_001, Some((49_999, 149_999)))] {
-        let hole = CircularNpth { center: surface.center, diameter_nm: diameter, machining: Vec::new() };
+        let hole = npth(surface.center, diameter);
         let item = drawn(&[plated(diameter), surface.clone()], &[hole]).snapshot();
         let report = check(&Capture::from_item(&item).unwrap());
         let results: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
@@ -2507,7 +2406,7 @@ fn circular_openings_use_native_odd_rectangle_edges() {
 fn circular_non_plated_ring_detects_a_tangential_one_nanometre_move() {
     let pad = RectPad { rotation: 137, ..land("4", 4_000_000, (2_600_000, 2_600_000), PadShape::Circle, None) };
     for (y_nm, expected) in [(0, vec![]), (1, vec![149_999])] {
-        let hole = CircularNpth { center: Point { x_nm: 4_650_000, y_nm }, diameter_nm: 1_000_000, machining: Vec::new() };
+        let hole = npth(Point { x_nm: 4_650_000, y_nm }, 1_000_000);
         let item = drawn(std::slice::from_ref(&pad), &[hole]).snapshot();
         let report = check(&Capture::from_item(&item).unwrap());
         let rings: Vec<_> = measured(&report, RuleId::HoleAnnularRingNonPlated).into_iter().map(|(_, value)| value).collect();
@@ -2526,7 +2425,7 @@ fn rotated_non_plated_ring_passes_at_the_minimum_but_not_below() {
         (circle, Point { x_nm: 12_300_000, y_nm: 400_000 }, Point { x_nm: 12_300_001, y_nm: 400_000 }),
     ] {
         for (center, expected) in [(exact, vec![]), (below, vec![149_999])] {
-            let hole = CircularNpth { center, diameter_nm: 1_000_000, machining: Vec::new() };
+            let hole = npth(center, 1_000_000);
             let item = drawn(std::slice::from_ref(&pad), &[hole]).snapshot();
             let report = check(&Capture::from_item(&item).unwrap());
             let rings: Vec<_> = measured(&report, RuleId::HoleAnnularRingNonPlated).into_iter().map(|(_, value)| value).collect();
@@ -2618,7 +2517,114 @@ fn format_eight_and_nine_overrides_are_measured_by_geometry_rules() -> Result<()
     Ok(())
 }
 
-/// Non-plated hole capture stops at MAX_HOLES (128) with TooLarge instead of accepting unbounded holes.
+/// Process paste margins/ratios (pad-level and footprint-inherited), windowed paste openings
+/// (formats 15/21), and polygon/analytic lands are resolved and measured consistently.
+#[test]
+fn process_overrides_windowed_paste_and_extended_shapes_are_measured() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{USER_ARTWORK_FORMAT, WINDOWED_PASTE_FORMAT};
+
+    let fixture = fixture();
+    // Format 14/21 process paste margin & ratio: negative margin shrinks 0.40 mm to 0.25 mm (500),
+    // closing margin suppresses paste, positive margin restores 0.25 mm to 0.40 mm (clean), and
+    // footprint-level process is inherited by pads without per-pad overrides (changing digest).
+    let mut digests = BTreeSet::new();
+    let process_cases = [
+        (None, json!({"paste_margin_nm": -75_000}), 400_000, vec![("1".to_owned(), 500)]),
+        (None, json!({"paste_margin_nm": -125_000}), 250_000, vec![]),
+        (None, json!({"paste_margin_nm": 75_000}), 250_000, vec![]),
+        (Some(json!({"paste_margin_nm": -75_000})), json!(null), 400_000, vec![("1".to_owned(), 500)]),
+    ];
+    for (fp_proc, pad_proc, size_nm, expected) in process_cases {
+        let mut def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        def["format"] = json!(USER_ARTWORK_FORMAT);
+        if let Some(proc) = fp_proc {
+            def["process"] = proc;
+        }
+        let p0 = def["pads"][0].as_object_mut().ok_or("pad 0")?;
+        p0.remove("corner_radius_nm");
+        p0.insert("shape".into(), json!("rectangle"));
+        p0.insert("width_nm".into(), json!(size_nm));
+        p0.insert("height_nm".into(), json!(size_nm));
+        if !pad_proc.is_null() {
+            p0.insert("process".into(), pad_proc);
+        }
+        let docs = edited(&fixture, |_| def.to_string());
+        assert!(NativeSource::load(&docs).unwrap().problems().is_empty(), "{def}");
+        let capture = Capture::from_documents(&docs, &Catalog::default())?;
+        digests.insert(capture.digest().to_owned());
+        let report = check(&capture);
+        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), expected, "{def}");
+    }
+    assert_eq!(digests.len(), 4, "process paste settings change capture_digest");
+
+    // Format 15/21 windowed paste openings: two separate windows on a 1.00 mm land, one 0.40 mm
+    // (passes) and one 0.25 mm (area ratio 500); process paste margin does not resize windows.
+    for format in [WINDOWED_PASTE_FORMAT, CURRENT_FORMAT] {
+        let mut def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        def["format"] = json!(format);
+        def["process"] = json!({"paste_margin_nm": 100_000});
+        let p0 = def["pads"][0].as_object_mut().ok_or("pad 0")?;
+        p0.insert("width_nm".into(), json!(1_200_000));
+        p0.insert("height_nm".into(), json!(1_200_000));
+        p0.insert(
+            "pad_stack".into(),
+            json!({
+                "mounting_paste_openings": [
+                    {
+                        "geometry": {"width_nm": 400_000, "height_nm": 400_000, "rotation": 0, "shape": "rectangle"},
+                        "offset": {"x_nm": -300_000, "y_nm": 0}
+                    },
+                    {
+                        "geometry": {"width_nm": 250_000, "height_nm": 250_000, "rotation": 0, "shape": "rectangle"},
+                        "offset": {"x_nm": 300_000, "y_nm": 0}
+                    }
+                ]
+            }),
+        );
+        let docs = edited(&fixture, |_| def.to_string());
+        assert!(NativeSource::load(&docs).unwrap().problems().is_empty(), "{format}");
+        let report = check(&Capture::from_documents(&docs, &Catalog::default())?);
+        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), [("1".into(), 500)], "{format}");
+    }
+
+    // Polygon (0.25 mm square polygon -> 500) and chamfered rectangle analytic pad (small vs large).
+    let poly_pad = land(
+        "4",
+        4_000_000,
+        (250_000, 250_000),
+        PadShape::Polygon {
+            points: vec![
+                Point { x_nm: -125_000, y_nm: -125_000 },
+                Point { x_nm: 125_000, y_nm: -125_000 },
+                Point { x_nm: 125_000, y_nm: 125_000 },
+                Point { x_nm: -125_000, y_nm: 125_000 },
+            ]
+            .into(),
+            stroke_nm: 0,
+        },
+        None,
+    );
+    let chamfer_small = land(
+        "5",
+        6_000_000,
+        (250_000, 250_000),
+        PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 0, chamfered: [false; 4], offset_nm: 0 },
+        None,
+    );
+    let chamfer_large = land(
+        "6",
+        8_000_000,
+        (400_000, 400_000),
+        PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true, false, false, false], offset_nm: 0 },
+        None,
+    );
+    let item = drawn(&[poly_pad, chamfer_small, chamfer_large], &[]).snapshot();
+    let shape_report = check(&Capture::from_item(&item)?);
+    assert_eq!(measured(&shape_report, RuleId::PadPasteAreaRatio), [("4".into(), 500), ("5".into(), 500)]);
+    Ok(())
+}
+
+/// Non-plated hole capture stops at MAX_HOLES (128) in both transported documents and drafts.
 #[test]
 fn non_plated_hole_capture_enforces_max_holes() {
     let fixture = fixture();
@@ -2633,8 +2639,15 @@ fn non_plated_hole_capture_enforces_max_holes() {
         })
     };
     assert!(Capture::from_documents(&with_holes(MAX_HOLES), &Catalog::default()).is_ok());
-    let err = Capture::from_documents(&with_holes(MAX_HOLES + 1), &Catalog::default()).unwrap_err();
-    assert!(matches!(err, CheckError::TooLarge { limit: MAX_HOLES, .. }), "got {err:?}");
+    let transported_err = Capture::from_documents(&with_holes(MAX_HOLES + 1), &Catalog::default()).unwrap_err();
+    assert!(matches!(transported_err, CheckError::Malformed { .. }), "got {transported_err:?}");
+
+    let mut draft = (*footprint_editor().snapshot()).clone();
+    for i in 0..=(MAX_HOLES as u64) {
+        draft.objects.insert(10_000 + i, Primitive::NonPlatedHole { hole: npth(Point { x_nm: (i as i64) * 500_000, y_nm: 5_000_000 }, 1_000_000) });
+    }
+    let draft_err = Capture::from_item(&draft).unwrap_err();
+    assert!(matches!(draft_err, CheckError::TooLarge { limit: MAX_HOLES, .. }), "got {draft_err:?}");
 }
 
 /// Geometry findings respect the report byte budget, list the report-order prefix, count the
@@ -3238,4 +3251,275 @@ fn multi_shape_concave_and_slanted_courtyard_protrusions_are_caught() {
     circle_overlap_in.execute(circle_overlap_in.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: circle_cy } }).unwrap();
     circle_overlap_in.execute(circle_overlap_in.revision(), Action::Insert { primitive: Primitive::Outline { graphic: right_overlap } }).unwrap();
     assert!(check(&Capture::from_item(&circle_overlap_in.snapshot()).unwrap()).is_clean());
+}
+
+/// Polygon, compound, chamfered-rectangle and trapezoid pads use their native geometry — not their
+/// anchor `width_nm x height_nm` bounding rectangle — for both courtyard enclosure and silkscreen
+/// overlap checks.
+#[test]
+fn polygon_compound_chamfered_and_trapezoid_pads_use_native_geometry_for_courtyard_and_silkscreen() {
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive as CompoundPrim};
+
+    let build = |pad1: RectPad, pad2: RectPad| {
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.objects.insert(1, Primitive::Pad { pad: pad1 });
+        item.objects.insert(2, Primitive::Pad { pad: pad2 });
+        let fab = GraphicRect {
+            purpose: GraphicPurpose::Fabrication,
+            center: Point { x_nm: 0, y_nm: 0 },
+            width_nm: 100_000,
+            height_nm: 100_000,
+            rotation: 0,
+        };
+        item.objects.insert(3, Primitive::Outline { graphic: fab });
+        item
+    };
+    let safe_pad2 = land("2", 0, (400_000, 400_000), PadShape::Circle, None);
+    let rect_cy = |center: Point, width_nm: i64, height_nm: i64| Primitive::Outline {
+        graphic: GraphicRect { purpose: GraphicPurpose::Courtyard, center, width_nm, height_nm, rotation: 0 },
+    };
+    let circle_cy = |radius_nm: i64| Primitive::Artwork {
+        artwork: Artwork {
+            purpose: GraphicPurpose::Courtyard,
+            graphic: Graphic { geometry: Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm }, stroke_nm: 50_000, fill: Fill::None },
+        },
+    };
+
+    // 1. Polygon: concave L-shaped pad (stroke_nm = 0) clears silkscreen inside its top-right notch
+    //    while flagging silkscreen on its vertical leg; convex stroked diamond extends past width/height.
+    let l_poly = land(
+        "1",
+        0,
+        (1_000_000, 1_000_000),
+        PadShape::Polygon {
+            points: vec![
+                Point { x_nm: -500_000, y_nm: -500_000 },
+                Point { x_nm: 500_000, y_nm: -500_000 },
+                Point { x_nm: 500_000, y_nm: 0 },
+                Point { x_nm: 0, y_nm: 0 },
+                Point { x_nm: 0, y_nm: 500_000 },
+                Point { x_nm: -500_000, y_nm: 500_000 },
+            ]
+            .into(),
+            stroke_nm: 0,
+        },
+        None,
+    );
+    let mut concave_clean = build(l_poly.clone(), safe_pad2.clone());
+    concave_clean.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 2_000_000, 2_000_000));
+    concave_clean.objects.insert(
+        5,
+        Primitive::Silkscreen {
+            path: SilkPath { points: vec![Point { x_nm: 250_000, y_nm: 250_000 }, Point { x_nm: 400_000, y_nm: 250_000 }], closed: false },
+        },
+    );
+    let report = check(&Capture::from_item(&concave_clean).unwrap());
+    assert!(report.is_clean(), "concave notch silkscreen should be clean: {:?}", report.findings());
+
+    let mut concave_hit = build(l_poly, safe_pad2.clone());
+    concave_hit.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 2_000_000, 2_000_000));
+    concave_hit.objects.insert(
+        5,
+        Primitive::Silkscreen {
+            path: SilkPath { points: vec![Point { x_nm: -300_000, y_nm: 250_000 }, Point { x_nm: -150_000, y_nm: 250_000 }], closed: false },
+        },
+    );
+    assert_eq!(rules(&check(&Capture::from_item(&concave_hit).unwrap())), [RuleId::PadSilkscreenOverlap]);
+
+    // Stroked convex diamond polygon: vertices at ±600 um + 100 um half-stroke = ±700 um extent,
+    // even though width_nm/height_nm are 400 um.
+    let stroked_poly = land(
+        "1",
+        0,
+        (400_000, 400_000),
+        PadShape::Polygon {
+            points: vec![
+                Point { x_nm: 0, y_nm: -600_000 },
+                Point { x_nm: 600_000, y_nm: 0 },
+                Point { x_nm: 0, y_nm: 600_000 },
+                Point { x_nm: -600_000, y_nm: 0 },
+            ]
+            .into(),
+            stroke_nm: 200_000,
+        },
+        None,
+    );
+    let mut poly_cy_fit = build(stroked_poly.clone(), safe_pad2.clone());
+    poly_cy_fit.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 1_400_000, 1_400_000));
+    assert!(check(&Capture::from_item(&poly_cy_fit).unwrap()).is_clean());
+    let mut poly_cy_tight = build(stroked_poly.clone(), safe_pad2.clone());
+    poly_cy_tight.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 1_399_998, 1_400_000));
+    let report = check(&Capture::from_item(&poly_cy_tight).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -1);
+    let mut poly_circle_fit = build(stroked_poly.clone(), safe_pad2.clone());
+    poly_circle_fit.objects.insert(4, circle_cy(700_000));
+    assert!(check(&Capture::from_item(&poly_circle_fit).unwrap()).is_clean());
+    let mut poly_circle_tight = build(stroked_poly, safe_pad2.clone());
+    poly_circle_tight.objects.insert(4, circle_cy(699_999));
+    let report = check(&Capture::from_item(&poly_circle_tight).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -1);
+
+    // 2. Compound pad: 600 x 600 um anchor with a round-capped arm extending to x = +800 um.
+    let compound_pad = land(
+        "1",
+        0,
+        (600_000, 600_000),
+        PadShape::Compound {
+            geometry: Arc::new(CompoundPad {
+                anchor: Anchor::Rectangle,
+                primitives: vec![CompoundPrim::Line { start: Point { x_nm: 0, y_nm: 0 }, end: Point { x_nm: 700_000, y_nm: 0 }, stroke_nm: 200_000 }],
+            }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        },
+        None,
+    );
+    // Courtyard covering only the 600 x 600 anchor fails by -400 um because of the arm to +800 um.
+    let mut comp_protrudes = build(compound_pad.clone(), safe_pad2.clone());
+    comp_protrudes.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 800_000, 800_000));
+    let report = check(&Capture::from_item(&comp_protrudes).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -400_000);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+
+    // Courtyard [-400, +800] x [-400, +400] um encloses the circular arc tip cleanly; circle r = 800 vs 799.999 um is exact.
+    let mut comp_fit = build(compound_pad.clone(), safe_pad2.clone());
+    comp_fit.objects.insert(4, rect_cy(Point { x_nm: 200_000, y_nm: 0 }, 1_200_000, 800_000));
+    assert!(check(&Capture::from_item(&comp_fit).unwrap()).is_clean());
+    let mut comp_circle_fit = build(compound_pad.clone(), safe_pad2.clone());
+    comp_circle_fit.objects.insert(4, circle_cy(800_000));
+    assert!(check(&Capture::from_item(&comp_circle_fit).unwrap()).is_clean());
+    let mut comp_circle_tight = build(compound_pad.clone(), safe_pad2.clone());
+    comp_circle_tight.objects.insert(4, circle_cy(799_999));
+    let report = check(&Capture::from_item(&comp_circle_tight).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -1);
+
+    // Silkscreen at x = +875 um clears the round arm tip (+800 um + 75 um half-stroke); x = +874.999 um flags -1 nm.
+    let mut comp_silk_ok = build(compound_pad.clone(), safe_pad2.clone());
+    comp_silk_ok.objects.insert(4, rect_cy(Point { x_nm: 200_000, y_nm: 0 }, 2_000_000, 2_000_000));
+    comp_silk_ok.objects.insert(
+        5,
+        Primitive::Silkscreen {
+            path: SilkPath { points: vec![Point { x_nm: 875_000, y_nm: -100_000 }, Point { x_nm: 875_000, y_nm: 100_000 }], closed: false },
+        },
+    );
+    assert!(check(&Capture::from_item(&comp_silk_ok).unwrap()).is_clean());
+    let mut comp_silk_hit = build(compound_pad.clone(), safe_pad2.clone());
+    comp_silk_hit.objects.insert(4, rect_cy(Point { x_nm: 200_000, y_nm: 0 }, 2_000_000, 2_000_000));
+    comp_silk_hit.objects.insert(
+        5,
+        Primitive::Silkscreen {
+            path: SilkPath { points: vec![Point { x_nm: 874_999, y_nm: -100_000 }, Point { x_nm: 874_999, y_nm: 100_000 }], closed: false },
+        },
+    );
+    assert_eq!(measured(&check(&Capture::from_item(&comp_silk_hit).unwrap()), RuleId::PadSilkscreenOverlap), [("1".into(), -1)]);
+
+    // Multi-shape/polygon courtyard also tracks the protruding compound arm (outside anchor).
+    let mut comp_poly_cy = build(compound_pad.clone(), safe_pad2.clone());
+    comp_poly_cy.objects.insert(
+        4,
+        Primitive::Artwork {
+            artwork: Artwork {
+                purpose: GraphicPurpose::Courtyard,
+                graphic: Graphic {
+                    geometry: Geometry::Polyline {
+                        points: vec![
+                            Point { x_nm: -600_000, y_nm: -600_000 },
+                            Point { x_nm: 600_000, y_nm: -600_000 },
+                            Point { x_nm: 600_000, y_nm: 600_000 },
+                            Point { x_nm: -600_000, y_nm: 600_000 },
+                        ],
+                        closed: true,
+                    },
+                    stroke_nm: 50_000,
+                    fill: Fill::None,
+                },
+            },
+        },
+    );
+    let report = check(&Capture::from_item(&comp_poly_cy).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -200_000);
+
+    // Filled silkscreen rectangle over the protruding compound arm (outside the anchor) is caught.
+    let mut comp_filled = build(compound_pad, safe_pad2.clone());
+    comp_filled.objects.insert(4, rect_cy(Point { x_nm: 200_000, y_nm: 0 }, 2_000_000, 2_000_000));
+    comp_filled.objects.insert(
+        5,
+        Primitive::Artwork {
+            artwork: Artwork {
+                purpose: GraphicPurpose::Silkscreen,
+                graphic: Graphic {
+                    geometry: Geometry::Rectangle { min: Point { x_nm: 550_000, y_nm: -50_000 }, max: Point { x_nm: 650_000, y_nm: 50_000 } },
+                    stroke_nm: 10_000,
+                    fill: Fill::Solid,
+                },
+            },
+        },
+    );
+    assert_eq!(rules(&check(&Capture::from_item(&comp_filled).unwrap())), [RuleId::PadSilkscreenOverlap]);
+
+    // 3. ChamferedRectangle: 1.0 x 1.0 mm with 50% chamfers on all 4 corners -> diamond of radius 500 um.
+    let chamfer_pad = land(
+        "1",
+        0,
+        (1_000_000, 1_000_000),
+        PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 500_000, chamfered: [true; 4], offset_nm: 0 },
+        None,
+    );
+    let mut chamf_circle = build(chamfer_pad.clone(), safe_pad2.clone());
+    chamf_circle.objects.insert(4, circle_cy(500_000));
+    assert!(check(&Capture::from_item(&chamf_circle).unwrap()).is_clean(), "chamfered corners fit inside r=500 um circle");
+    let mut chamf_silk_corner = build(chamfer_pad.clone(), safe_pad2.clone());
+    chamf_silk_corner.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 2_000_000, 2_000_000));
+    chamf_silk_corner.objects.insert(
+        5,
+        Primitive::Silkscreen {
+            path: SilkPath { points: vec![Point { x_nm: 400_000, y_nm: 400_000 }, Point { x_nm: 450_000, y_nm: 450_000 }], closed: false },
+        },
+    );
+    assert!(check(&Capture::from_item(&chamf_silk_corner).unwrap()).is_clean(), "cut corner avoids false silkscreen overlap");
+    let mut chamf_silk_hit = build(chamfer_pad, safe_pad2.clone());
+    chamf_silk_hit.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 2_000_000, 2_000_000));
+    chamf_silk_hit.objects.insert(
+        5,
+        Primitive::Silkscreen {
+            path: SilkPath { points: vec![Point { x_nm: 200_000, y_nm: 200_000 }, Point { x_nm: 300_000, y_nm: 200_000 }], closed: false },
+        },
+    );
+    assert_eq!(rules(&check(&Capture::from_item(&chamf_silk_hit).unwrap())), [RuleId::PadSilkscreenOverlap]);
+
+    // 4. Trapezoid: 1.0 x 1.0 mm with delta_nm = [400_000, 0] widens left edge to y in [-700, +700] um
+    //    and narrows right edge to y in [-300, +300] um.
+    let trap_pad = land("1", 0, (1_000_000, 1_000_000), PadShape::Trapezoid { delta_nm: [400_000, 0], offset_nm: 0 }, None);
+    let mut trap_protrudes = build(trap_pad.clone(), safe_pad2.clone());
+    trap_protrudes.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 1_200_000, 1_000_000));
+    let report = check(&Capture::from_item(&trap_protrudes).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -200_000);
+
+    let mut trap_fit = build(trap_pad.clone(), safe_pad2.clone());
+    trap_fit.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 1_200_000, 1_400_000));
+    // Silkscreen in the tapered right corner (inside 1.0 x 1.0 mm box, outside trapezoid) is clean.
+    trap_fit.objects.insert(
+        5,
+        Primitive::Silkscreen {
+            path: SilkPath { points: vec![Point { x_nm: 450_000, y_nm: 450_000 }, Point { x_nm: 480_000, y_nm: 450_000 }], closed: false },
+        },
+    );
+    assert!(check(&Capture::from_item(&trap_fit).unwrap()).is_clean());
+
+    // Silkscreen across the widened left edge (outside 1.0 x 1.0 mm box, inside trapezoid) is flagged.
+    let mut trap_hit = build(trap_pad, safe_pad2);
+    trap_hit.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 1_200_000, 1_600_000));
+    trap_hit.objects.insert(
+        5,
+        Primitive::Silkscreen {
+            path: SilkPath { points: vec![Point { x_nm: -450_000, y_nm: 650_000 }, Point { x_nm: -400_000, y_nm: 650_000 }], closed: false },
+        },
+    );
+    assert_eq!(rules(&check(&Capture::from_item(&trap_hit).unwrap())), [RuleId::PadSilkscreenOverlap]);
 }

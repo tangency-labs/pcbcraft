@@ -321,7 +321,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
             }
             continue;
         }
-        for (_, pad) in definition.board_pads() {
+        for pad in &definition.pads {
             yield_unit().await;
             let Some(number) = crate::schematic::PinNumber::new(&pad.number) else { continue };
             let number = number.as_str();

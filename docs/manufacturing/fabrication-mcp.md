@@ -87,24 +87,6 @@ no longer reported. Member records are independent of the ZIP filename. They
 support byte checks. Source identity and design-check freshness are unavailable. See
 [desktop/browser publication limits](../editor-guide.md).
 
-## Inspect a pad's openings
-
-Call `pcb.inspect_pad_openings` with `target: {"footprint":"footprint-1","pad":"1"}`
-(using the IDs from board inspection), `side: "front"` or `"back"`, and the board
-ID when needed. The command requires a board setup but does not require a
-manufacturable outline or generate files. It works in read-only sessions.
-
-`openings.mask` and `openings.paste` report the selected mode, its source
-(`default` for an unexpanded rule opening or `pad` for an authored choice),
-nominal geometry in board nanometers, and `area_nm2`. A closed opening has no
-geometry and has zero area; a side or output type that does not use this pad
-also has no source or mode. Paste coverage is `openings.paste_coverage_ppm`,
-where 1,000,000 is 100%. It can exceed 100% for expansion and is null when
-paste does not apply or no copper land exists on that side. Areas and coverage
-round to the nearest integer after analytic calculation. These are pad-derived
-openings before Gerber grid quantization; separate authored mask/paste artwork
-is not included.
-
 ## Review a fabrication ZIP
 
 [![Manufacturing workspace showing the LED flasher archive's verified layers, preflight, and drill counts.](../book/images/manufacturing-review.png)](../book/images/manufacturing-review.png)

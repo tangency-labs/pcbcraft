@@ -347,7 +347,7 @@ fn zero(value: &i64) -> bool {
 
 impl LandGeometry {
     /// Check local placement, dimensions, rotation, and the selected shape's corner radius.
-    pub(crate) fn valid(&self, center: Point) -> bool {
+    pub(super) fn valid(&self, center: Point) -> bool {
         rectangle(center, self.width_nm, self.height_nm, self.rotation)
             && match &self.shape {
                 PadShape::Rectangle | PadShape::Oval => self.corner_radius_nm == 0,
@@ -367,7 +367,7 @@ impl LandGeometry {
     }
 
     /// Project a local land without changing the center or diameter of its physical hole.
-    pub(crate) fn local_corners(&self, center: Point) -> [Point; 4] {
+    pub(super) fn local_corners(&self, center: Point) -> [Point; 4] {
         let (left, top) = (-self.width_nm / 2, -self.height_nm / 2);
         let (right, bottom) = (left + self.width_nm, top + self.height_nm);
         [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| {
@@ -376,11 +376,10 @@ impl LandGeometry {
         })
     }
 
-    /// The bounded native copper contour at `center`, including integer-projected local corners.
-    pub(crate) fn native_contour(self, center: Point) -> Option<super::geometry::Contour> {
-        self.valid(center).then(|| {
-            super::geometry::Contour::pad(center, self.local_corners(center), self.shape, self.corner_radius_nm, (self.width_nm, self.height_nm))
-        })
+    /// The bounded native copper contour at `center`, including integer-projected local corners,
+    /// polygons and analytic land shapes.
+    pub(crate) fn native_contour(&self, center: Point) -> Option<super::geometry::Contour> {
+        self.valid(center).then(|| self.place(center, &|point| point).contour())
     }
 
     /// Materialize the exact same integer corner convention as ordinary footprint pads.

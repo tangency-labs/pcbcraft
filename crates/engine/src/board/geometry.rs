@@ -324,17 +324,14 @@ impl Contour {
     }
 
     /// Compare a footprint-local boundary margin against a threshold in half nanometres.
-    /// For native half-nanometre radii, compare squared distances before taking any square root.
-    /// Callers must supply bounded native footprint geometry (offsets and dimensions ≤100 mm,
-    /// including integer-projected corners); the squared cross products then fit in i128.
-    /// An oblique rounded rectangle or analytic region can have a fractional native radius after
-    /// projection. Compare that contour in f64 without adding an acceptance tolerance.
+    /// For native half-nanometre radii on polygon/core contours, compare squared distances before
+    /// taking any square root. Callers must supply bounded native footprint geometry (offsets and
+    /// dimensions ≤100 mm, including integer-projected corners); the squared cross products then
+    /// fit in i128. Analytic regions, arcs and oblique rounded rectangles with a fractional native
+    /// radius are compared in f64 without adding an acceptance tolerance.
     pub(crate) fn cmp_local_boundary_margin(&self, point: Point, twice_target: i64) -> Ordering {
-        if self.resolved_regions().is_some() || self.concave {
-            return self.boundary_margin_nm(point).total_cmp(&(twice_target as f64 / 2.));
-        }
         let twice_radius = 2. * self.radius;
-        if twice_radius.fract() != 0. {
+        if self.regions.is_some() || self.arc.is_some() || twice_radius.fract() != 0. {
             return self.boundary_margin_nm(point).total_cmp(&(twice_target as f64 / 2.));
         }
         let inside = self.contains_core(point);
@@ -537,21 +534,6 @@ pub(super) fn segment_distance(a: Point, b: Point, c: Point, d: Point) -> f64 {
     [point_distance(a, c, d), point_distance(b, c, d), point_distance(c, a, b), point_distance(d, a, b)].into_iter().fold(f64::INFINITY, f64::min)
 }
 
-/// Compare the squared distance to a bounded closed segment with a squared half-nm threshold.
-fn cmp_local_segment_distance(p: Point, a: Point, b: Point, squared: i128) -> Ordering {
-    let (dx, dy) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
-    let (x, y) = (i128::from(p.x_nm - a.x_nm), i128::from(p.y_nm - a.y_nm));
-    let projection = x * dx + y * dy;
-    let length_sq = dx * dx + dy * dy;
-    if projection <= 0 {
-        (4 * (x * x + y * y)).cmp(&squared)
-    } else if projection >= length_sq {
-        (4 * ((x - dx).pow(2) + (y - dy).pow(2))).cmp(&squared)
-    } else {
-        (4 * (dx * y - dy * x).pow(2)).cmp(&(squared * length_sq))
-    }
-}
-
 /// Distance from a point to a closed segment; a degenerate segment is a point.
 pub(super) fn point_distance(p: Point, a: Point, b: Point) -> f64 {
     let ((px, py), (ax, ay), (dx, dy), t) = segment_projection(p, a, b);
@@ -609,6 +591,21 @@ fn closest_segment_pair(a: Point, b: Point, c: Point, d: Point) -> Witness {
     [(point_xy(b), closest_point(b, c, d)), (closest_point(c, a, b), point_xy(c)), (closest_point(d, a, b), point_xy(d))]
         .into_iter()
         .fold(first, |best, pair| if witness_distance_sq(pair) < witness_distance_sq(best) { pair } else { best })
+}
+
+/// Compare the squared distance to a bounded closed segment with a squared half-nm threshold.
+fn cmp_local_segment_distance(p: Point, a: Point, b: Point, squared: i128) -> Ordering {
+    let (dx, dy) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
+    let (x, y) = (i128::from(p.x_nm - a.x_nm), i128::from(p.y_nm - a.y_nm));
+    let projection = x * dx + y * dy;
+    let length_sq = dx * dx + dy * dy;
+    if projection <= 0 {
+        (4 * (x * x + y * y)).cmp(&squared)
+    } else if projection >= length_sq {
+        (4 * ((x - dx).pow(2) + (y - dy).pow(2))).cmp(&squared)
+    } else {
+        (4 * (dx * y - dy * x).pow(2)).cmp(&(squared * length_sq))
+    }
 }
 
 #[cfg(test)]

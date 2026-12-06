@@ -147,15 +147,15 @@ impl BoardView<'_> {
 /// the possibly different schematic terminal ID. Prefer `1`, then `A1`, without guessing
 /// a key from pad order. See Ucamco Gerber rev. 2026.05 §§5.6.10, 5.6.14 and 6.9.
 fn part_pins(writer: &mut Gerber, placement: &Footprint, definition: &FootprintDefinition, reference: &str) {
-    let key = if definition.pad_centers().any(|(number, _)| number == "1") { "1" } else { "A1" };
-    for (number, center) in definition.pad_centers() {
-        let aperture = if number == key { Aperture::Diamond(KEY_PIN_FLASH_NM) } else { Aperture::Circle(PIN_FLASH_NM) };
+    let key = if definition.pads.iter().any(|pad| pad.number == "1") { "1" } else { "A1" };
+    for pad in &definition.pads {
+        let aperture = if pad.number == key { Aperture::Diamond(KEY_PIN_FLASH_NM) } else { Aperture::Circle(PIN_FLASH_NM) };
         writer.aperture(aperture, Some(ApertureFunction::PartPin));
         writer.body.push_str("%TO.P,");
         attribute_field(&mut writer.body, reference);
         // Pinned pad identifiers are validated ASCII and cannot contain Gerber delimiters.
-        let _ = writeln!(writer.body, ",{number}*%");
-        let _ = writeln!(writer.body, "{}D03*", xy(writer.frame, placement.point(center)));
+        let _ = writeln!(writer.body, ",{}*%", pad.number);
+        let _ = writeln!(writer.body, "{}D03*", xy(writer.frame, placement.point(pad.center)));
         writer.body.push_str("%TD*%\n");
     }
 }

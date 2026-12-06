@@ -355,7 +355,7 @@ impl<'a> BoardView<'a> {
         board.footprints().iter().flat_map(move |footprint| {
             let definition = board.definition_for(footprint);
             let pads = (plated != Some(false)).then(|| footprint.projected_pads(definition)).into_iter().flatten().filter_map(|(_, center, pad)| {
-                let std::borrow::Cow::Borrowed(pad) = pad? else { return None };
+                let pad = pad?;
                 Some((center, pad.drill_nm?, pad.machining.as_slice()))
             });
             let holes = definition.filter(|_| plated != Some(true)).into_iter().flat_map(|definition| {

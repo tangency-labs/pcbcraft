@@ -49,7 +49,7 @@ pub mod wire;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
-pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
+pub use board::fabrication::EXPORT_FABRICATION;
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -3387,16 +3387,6 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
-        id: INSPECT_PAD_OPENINGS,
-        title: "Inspect Pad Openings",
-        summary: "Report the addressed pad's resolved mask and paste opening for one board side, including source, area and paste coverage. Edits nothing.",
-        params: &[
-            BOARD,
-            Param { name: "target", required: true, summary: "Placed footprint ID and physical pad number", kind: ParamKind::PadAddress },
-            Param { name: "side", required: true, summary: "Physical board side: front or back", kind: ParamKind::BoardSide },
-        ],
-    },
-    Command {
         id: netlist::EXPORT_BOARD_NETLIST,
         title: "Export Board Netlist",
         summary: "Generate the board's accepted components, packages, terminal pads and nets as versioned JSON. Unapplied connectivity changes are reported as findings; reference and value follow the live component. Edits nothing; execute returns the file's name and text and any findings.",
@@ -4636,7 +4626,6 @@ impl Session {
             | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
-            | INSPECT_PAD_OPENINGS
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
             | ADD_VIA
@@ -4894,10 +4883,6 @@ impl Session {
         if id == EXPORT_FABRICATION {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"fabrication":self.fabrication_report(params)?}));
-        }
-        if id == INSPECT_PAD_OPENINGS {
-            self.validate_project_command(id, params)?;
-            return Ok(json!({"revision":self.revision,"openings":self.pad_opening_report(params)?}));
         }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
@@ -5245,20 +5230,20 @@ impl Session {
 
     /// Check catalog parameters, board identity and availability without generating query data
     /// or changing the session. Layer-group inspection and output-recipe edits read or store only
-    /// metadata. Assembly orientation and pad-opening inspection read package definitions,
-    /// orientation statements, silkscreen settings, and placements rather than stored copper arcs
-    /// or teardrops, so they can run regardless of copper geometry. Track capacity reads the
-    /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
-    /// boards; design checking, zone refill, removal and status support circular tracks the same
-    /// way. All still refuse active teardrops. Track merge and unroute refuse active teardrops at
-    /// admission for both preview and apply. Fabrication checks its copper support in the writer
-    /// because a configured run can leave copper out. State-specific setup diagnostics remain with
-    /// handlers.
+    /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
+    /// reads package definitions with their orientation statements, the board's silkscreen
+    /// settings, and placements with their references and positions), so they can run regardless
+    /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
+    /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
+    /// and status support circular tracks the same way. All still refuse active teardrops.
+    /// Track merge and unroute refuse active teardrops at admission for both preview and apply.
+    /// Fabrication checks its copper support in the writer because a configured run can leave
+    /// copper out. State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry = id.starts_with("pcb.")
-            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | INSPECT_PAD_OPENINGS);
+        let check_copper_geometry =
+            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
             && !matches!(
                 id,
@@ -5338,7 +5323,6 @@ impl Session {
                 | board::route_length::MEASURE_ROUTES
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
-                | INSPECT_PAD_OPENINGS
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
                 | ADD_VIA
@@ -5758,9 +5742,6 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
-            }
-            INSPECT_PAD_OPENINGS => {
-                self.pad_opening_report(params)?;
             }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {

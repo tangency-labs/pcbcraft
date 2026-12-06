@@ -21,9 +21,7 @@
   files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
-  text, the resolved origin and member integrity metadata. The [pad-opening query](../manufacturing/fabrication-mcp.md#inspect-a-pads-openings)
-  reports mask and paste geometry, area and paste coverage for one placed pad and board side
-  without generating files.
+  text, the resolved origin and member integrity metadata.
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
@@ -59,9 +57,8 @@ rectangles retain resolved regions; other obrounds retain approximate round-ende
 or equal-sided C flashes. Rounded rectangles that qualify for aperture macros flash with
 circular corners; others use polygon regions. If a macro core needs a fill but its outline
 could self-intersect and no exact fill is supported, export stops without a file set.
-A collapsed tiny rectangle can emit a retraced path with zero area. Mask uses outer-layer pads;
-paste inherited from the copper land excludes through-hole pads. A supported single-land surface pad
-can grow, shrink or suppress its mask and paste openings independently without changing copper. An explicit
+A collapsed tiny rectangle can emit a retraced path with zero area. Mask uses outer-layer pads without process
+expansion. Paste inherited from the copper land excludes through-hole pads; an explicit
 paste opening is exported on any pad, and a pad with
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
 writes each opening separately instead of its land: a flash at right angles,

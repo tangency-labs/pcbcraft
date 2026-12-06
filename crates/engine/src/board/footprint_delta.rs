@@ -2,20 +2,15 @@
 use super::{
     Board, Footprint,
     clearance::index::Tree,
-    definition::{FootprintDefinition, PadShape, RectPad},
-    fabrication::pad_openings::{self, ResolvedOpening},
+    definition::{CopperBinding, FootprintDefinition, RectPad},
     geometry::Contour,
-    pad_stack::PadStack,
     padstack::LayerFeature,
     setup::{BoardSetup, Side},
-    view::{CopperLayers, PadView},
+    view::CopperLayers,
 };
 use crate::{CommandError, schematic::Point};
 use serde::Serialize;
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 // This is a reply budget, not a board capacity. Each compact endpoint row uses less than
@@ -57,81 +52,38 @@ enum Change {
 
 #[derive(Serialize)]
 struct Land<'a> {
-    geometry: Cow<'a, RectPad>,
+    geometry: &'a RectPad,
     board_center: Point,
     copper_layers: CopperLayers,
-    mask_sides: Vec<Side>,
-    paste_sides: Vec<Side>,
-    mask_openings: Vec<MaterialAperture>,
-    paste_openings: Vec<MaterialAperture>,
+    mask_sides: &'static [Side],
+    paste_sides: &'static [Side],
     #[serde(skip)]
     contour: Contour,
-}
-
-#[derive(Serialize)]
-struct MaterialAperture {
-    side: Side,
-    shape: PadShape,
-    width_nm: i64,
-    height_nm: i64,
-    corner_radius_nm: i64,
-    #[serde(skip)]
-    contour: Contour,
-}
-
-impl MaterialAperture {
-    /// Use the resolved land, omitting closed openings entirely. Dimensions are in pad axes.
-    fn on_sides(view: &PadView, placement: &Footprint, stack: Option<(&RectPad, &PadStack)>, mask: bool) -> Result<Vec<Self>, CommandError> {
-        let mut sides = Vec::new();
-        for side in [Side::Front, Side::Back] {
-            if stack.is_none()
-                && let Some(overridden) = view.aperture_override(side, !mask)
-            {
-                let Some(land) = overridden else { continue };
-                let (width_nm, height_nm) = land.size_nm;
-                let contour = land.contour();
-                sides.push(Self { side, shape: land.shape, width_nm, height_nm, corner_radius_nm: land.corner_radius_nm, contour });
-                continue;
-            }
-            let opening = pad_openings::resolve(view, placement, stack, side, mask).map_err(CommandError::InvalidParams)?;
-            let view = match &opening {
-                ResolvedOpening::Default(pad) => *pad,
-                ResolvedOpening::Expanded(pad) => pad.as_ref(),
-                ResolvedOpening::Closed => continue,
-            };
-            let (width_nm, height_nm) = view.size_nm;
-            let contour = land_contour(view)?;
-            sides.push(Self { side, shape: view.shape.clone(), width_nm, height_nm, corner_radius_nm: view.corner_radius_nm, contour });
-        }
-        Ok(sides)
-    }
-}
-
-/// Use board-coordinate outlines for comparison, keeping odd edges and symmetric rotations consistent.
-fn land_contour(pad: &PadView) -> Result<Contour, CommandError> {
-    pad.copper_contour().ok_or_else(|| CommandError::InvalidParams("Preview requires a physical pad land".into()))
 }
 
 impl<'a> Land<'a> {
-    /// Project the copper outline with the board transform and resolve pad-derived materials
-    /// through the fabrication resolver, without adding separate technical artwork.
-    fn new(pad: Cow<'a, RectPad>, stack: Option<&PadStack>, placement: &Footprint, setup: Option<&BoardSetup>) -> Result<Self, CommandError> {
-        let view = PadView::land(&pad, placement, placement.point(pad.center), setup, None, stack);
-        let stack = stack.map(|stack| (pad.as_ref(), stack));
-        let mask_openings = MaterialAperture::on_sides(&view, placement, stack, true)?;
-        let paste_openings = MaterialAperture::on_sides(&view, placement, stack, false)?;
-        let contour = land_contour(&view)?;
-        let copper_layers = view.copper_layers.ok_or_else(|| CommandError::InvalidParams("Preview requires a physical pad land".into()))?;
-        Ok(Self {
-            board_center: view.center,
-            copper_layers,
-            mask_sides: mask_openings.iter().map(|opening| opening.side).collect(),
-            paste_sides: paste_openings.iter().map(|opening| opening.side).collect(),
-            mask_openings,
-            paste_openings,
-            contour,
+    /// Project the copper outline by the board's existing mirroring and rotation rules.
+    /// Mask and paste describe the faces with an opening, not user artwork or process
+    /// expansion. A `pad_stack` mask or paste override opens (shape) or closes (omitted)
+    /// its face; an unspecified face keeps the opening derived from the copper binding.
+    fn new(pad: &'a RectPad, placement: &Footprint, setup: Option<&BoardSetup>) -> Self {
+        let center = placement.point(pad.center);
+        let mounting: &[Side] = if placement.bottom { &[Side::Back] } else { &[Side::Front] };
+        let (mask_sides, paste_sides): (&[Side], &[Side]) = match pad.copper {
+            CopperBinding::ComponentSide => (mounting, mounting),
+            CopperBinding::AllCopper => (&[Side::Front, Side::Back], &[]),
+        };
+        let [mounting_mask, opposite_mask, mounting_paste, opposite_paste] = overrides(pad);
+        let mask_sides = opening_sides(mask_sides, placement.bottom, mounting_mask, opposite_mask);
+        let paste_sides = opening_sides(paste_sides, placement.bottom, mounting_paste, opposite_paste);
+        Self {
             geometry: pad,
-        })
+            board_center: center,
+            copper_layers: CopperLayers::resolve(setup, pad.copper, placement.bottom),
+            mask_sides,
+            paste_sides,
+            contour: pad.land().place_on(pad.center, placement).contour(),
+        }
     }
 
     /// A through via spans all configured copper, while a track end requires its own layer.
@@ -221,6 +173,26 @@ fn has_layer_specific_copper(pad: &RectPad) -> bool {
     pad.opposite_copper.is_some() || pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty())
 }
 
+/// Resolve the board faces that carry one kind of opening. `derived` is the binding's default;
+/// a mounting or opposite override that supplies a shape opens that face and an omitted one closes it.
+fn opening_sides(derived: &'static [Side], bottom: bool, mounting: Option<&LayerFeature>, opposite: Option<&LayerFeature>) -> &'static [Side] {
+    let (mounting_side, opposite_side) = if bottom { (Side::Back, Side::Front) } else { (Side::Front, Side::Back) };
+    let open = |side: Side, feature: Option<&LayerFeature>| match feature {
+        Some(LayerFeature::Shape { .. }) => true,
+        Some(LayerFeature::Omitted) => false,
+        None => derived.contains(&side),
+    };
+    let faces = [(mounting_side, open(mounting_side, mounting)), (opposite_side, open(opposite_side, opposite))];
+    let front = faces.iter().any(|&(side, open)| open && side == Side::Front);
+    let back = faces.iter().any(|&(side, open)| open && side == Side::Back);
+    match (front, back) {
+        (true, true) => &[Side::Front, Side::Back],
+        (true, false) => &[Side::Front],
+        (false, true) => &[Side::Back],
+        (false, false) => &[],
+    }
+}
+
 /// List a pad's process-opening overrides as mounting mask, opposite mask, mounting paste and
 /// opposite paste. A missing `pad_stack` and an unspecified opening both read as `None`.
 fn overrides(pad: &RectPad) -> [Option<&LayerFeature>; 4] {
@@ -247,8 +219,6 @@ pub(crate) fn compare<'a>(
     candidate: &'a FootprintDefinition,
     pad_filter: Option<&str>,
 ) -> Result<Delta<'a>, CommandError> {
-    pinned.check_project_use().map_err(CommandError::InvalidParams)?;
-    candidate.check_project_use().map_err(CommandError::InvalidParams)?;
     if [pinned, candidate].into_iter().flat_map(|definition| &definition.pads).any(RectPad::has_paste_openings) {
         return Err(CommandError::Unavailable(
             "Footprint revision review does not yet support pads with separate paste openings (paste windows).".into(),
@@ -265,10 +235,8 @@ pub(crate) fn compare<'a>(
                 .into(),
         ));
     }
-    let mut old: BTreeMap<_, _> = pinned.board_pads().collect();
-    let mut new: BTreeMap<_, _> = candidate.board_pads().collect();
-    let old_stacks: BTreeMap<_, _> = pinned.pad_stacks.iter().filter_map(|pad| Some((pad.number.as_deref()?, &pad.stack))).collect();
-    let new_stacks: BTreeMap<_, _> = candidate.pad_stacks.iter().filter_map(|pad| Some((pad.number.as_deref()?, &pad.stack))).collect();
+    let old: BTreeMap<_, _> = pinned.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();
+    let new: BTreeMap<_, _> = candidate.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();
     let pad_numbers_changed = old.keys().ne(new.keys());
     let numbers: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
     if pad_filter.is_some_and(|pad| !numbers.contains(pad)) {
@@ -279,19 +247,14 @@ pub(crate) fn compare<'a>(
     let mut count = 0;
     let mut pads = Vec::new();
     for number in numbers.into_iter().filter(|&number| pad_filter.is_none_or(|pad| pad == number)) {
-        let old_pad = old.remove(number);
-        let new_pad = new.remove(number);
-        let old_stack = old_stacks.get(number).copied();
-        let new_stack = new_stacks.get(number).copied();
-        if old_pad == new_pad && old_stack == new_stack {
+        let old_pad = old.get(number).copied();
+        let new_pad = new.get(number).copied();
+        if old_pad == new_pad {
             continue;
         }
-        let before = old_pad.map(|pad| Land::new(pad, old_stack, placement, setup)).transpose()?;
-        let after = new_pad.map(|pad| Land::new(pad, new_stack, placement, setup)).transpose()?;
+        let before = old_pad.map(|pad| Land::new(pad, placement, setup));
+        let after = new_pad.map(|pad| Land::new(pad, placement, setup));
         let (changes, center_shift_nm, check_contact) = describe(before.as_ref(), after.as_ref());
-        if changes.is_empty() {
-            continue;
-        }
         let mut loose_ends = Vec::new();
         if let Some(before) = before.as_ref().filter(|_| check_contact && setup.is_some()) {
             let ends = ends.get_or_insert_with(|| Ends::new(board));
@@ -328,20 +291,15 @@ fn same_outline(a: &Contour, b: &Contour) -> bool {
     a.radius.to_bits() == b.radius.to_bits() && corners(a) == corners(b)
 }
 
-/// Compare open material outlines by physical side, not by the source fields that produced them.
-fn same_openings(a: &[MaterialAperture], b: &[MaterialAperture]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.side == b.side && same_outline(&a.contour, &b.contour))
-}
-
-/// Distinguish copper-affecting edits from drill-only and resolved aperture changes, including any
-/// `pad_stack` mask or paste override. Only copper outline or layer changes request a contact
-/// check; an aperture-only edit never produces loose ends.
+/// Distinguish copper-affecting edits from drill-only edits, and report changes in the nominal
+/// apertures, including any `pad_stack` mask or paste override. Only copper outline or layer
+/// changes request a contact check; an aperture-only edit never produces loose ends.
 fn describe(before: Option<&Land<'_>>, after: Option<&Land<'_>>) -> (Vec<Change>, Option<f64>, bool) {
     let (Some(before), Some(after)) = (before, after) else {
         return if before.is_some() { (vec![Change::Removed], None, true) } else { (vec![Change::Added], None, false) };
     };
-    let a = &before.geometry;
-    let b = &after.geometry;
+    let a = before.geometry;
+    let b = after.geometry;
     let moved = a.center != b.center;
     let resized = (a.width_nm, a.height_nm) != (b.width_nm, b.height_nm);
     let rotated = a.rotation != b.rotation;
@@ -353,8 +311,9 @@ fn describe(before: Option<&Land<'_>>, after: Option<&Land<'_>>) -> (Vec<Change>
     let (old_openings, new_openings) = (overrides(a), overrides(b));
     let mask_override = old_openings[..2] != new_openings[..2];
     let paste_override = old_openings[2..] != new_openings[2..];
-    let mask = mask_override || !same_openings(&before.mask_openings, &after.mask_openings);
-    let paste = paste_override || !same_openings(&before.paste_openings, &after.paste_openings);
+    let mask = profile || mask_override || before.mask_sides != after.mask_sides;
+    let paste =
+        (profile && (!before.paste_sides.is_empty() || !after.paste_sides.is_empty())) || paste_override || before.paste_sides != after.paste_sides;
     let changes = [
         (moved, Change::Moved),
         (resized, Change::Resized),

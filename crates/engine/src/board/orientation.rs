@@ -58,11 +58,8 @@ impl Frame {
     /// twice that centroid is then an integer point. Return none when it is not, because no
     /// such rotation can exist and the copper alone already shows the orientation.
     fn new(definition: &FootprintDefinition) -> Option<Self> {
-        let (n, sx, sy) =
-            definition.pad_centers().fold((0i128, 0i128, 0i128), |(n, x, y), (_, at)| (n + 1, x + i128::from(at.x_nm), y + i128::from(at.y_nm)));
-        if n == 0 {
-            return None;
-        }
+        let n = i128::try_from(definition.pads.len()).ok().filter(|n| *n > 0)?;
+        let (sx, sy) = definition.pads.iter().fold((0i128, 0i128), |(x, y), pad| (x + i128::from(pad.center.x_nm), y + i128::from(pad.center.y_nm)));
         ((2 * sx) % n == 0 && (2 * sy) % n == 0).then(|| Self { pivot: (2 * sx / n, 2 * sy / n) })
     }
 
@@ -93,8 +90,9 @@ type PadForm = (Doubled, Option<CopperForm>);
 /// and ignore rotation. Analytic outlines only contribute the center to this comparison.
 fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> Vec<(PadForm, &'d str)> {
     let mut forms: Vec<_> = definition
-        .board_pads()
-        .map(|(number, pad)| {
+        .pads
+        .iter()
+        .map(|pad| {
             const CIRCULAR: u8 = 2;
             let center = turn(frame.point(pad.center.x_nm, pad.center.y_nm), q);
             let shape = match pad.shape {
@@ -105,7 +103,7 @@ fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> V
                 PadShape::Oval => 3,
                 PadShape::Polygon { .. } => 4,
                 PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
-                    return ((center, None), number);
+                    return ((center, None), pad.number.as_str());
                 }
             };
             let copper = match pad.copper {
@@ -130,7 +128,7 @@ fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> V
                 Vec::new()
             };
             let form = (shape, copper, opening, pad.corner_radius_nm, rectangle_form(pad.width_nm, pad.height_nm, rotation), polygon);
-            ((center, Some(form)), number)
+            ((center, Some(form)), pad.number.as_str())
         })
         .collect();
     forms.sort();
@@ -344,9 +342,9 @@ fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings
 ///
 /// Silkscreen uses the effective board stroke width. Clearance violations belong to board DRC.
 ///
-/// A definition without pads or using unsupported explicit stacks is not marked.
+/// A definition without pads shows nothing and is not marked.
 pub fn orientation_marked(definition: &FootprintDefinition, silkscreen: Settings) -> bool {
-    if definition.pad_centers().next().is_none() || definition.check_project_use().is_err() {
+    if definition.pads.is_empty() {
         return false;
     }
     let Some(frame) = Frame::new(definition) else { return true };
@@ -380,9 +378,6 @@ impl BoardView<'_> {
         }
         let mut findings = Vec::new();
         for ((library, id, revision), (definition, placements)) in packages {
-            if definition.check_project_use().is_err() {
-                continue;
-            }
             let Some(orientation) = definition.orientation.as_ref() else { continue };
             if !orientation.polarized || orientation.zero.is_some() || orientation_marked(definition, silkscreen) {
                 continue;

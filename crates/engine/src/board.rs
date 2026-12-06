@@ -49,7 +49,6 @@ pub mod outline;
 pub mod output_recipe;
 pub mod pad_groups;
 pub mod pad_process;
-pub mod pad_stack;
 pub mod padstack;
 mod pair_index;
 pub mod post_machining;
@@ -342,11 +341,10 @@ impl Footprint {
     fn projected_pads<'a>(
         &'a self,
         definition: Option<&'a definition::FootprintDefinition>,
-    ) -> impl Iterator<Item = (PinNumber, Point, Option<std::borrow::Cow<'a, definition::RectPad>>)> + 'a {
-        let physical = definition.into_iter().flat_map(definition::FootprintDefinition::board_pads).filter_map(|(number, pad)| {
-            let center = self.point(pad.center);
-            let effective = self.pad_overrides.get(number).map(std::borrow::Cow::Borrowed).unwrap_or(pad);
-            Some((PinNumber::new(number)?, center, Some(effective)))
+    ) -> impl Iterator<Item = (PinNumber, Point, Option<&'a definition::RectPad>)> + 'a {
+        let physical = definition.into_iter().flat_map(|definition| &definition.pads).filter_map(|pad| {
+            let effective = self.pad_overrides.get(&pad.number).unwrap_or(pad);
+            Some((PinNumber::new(&pad.number)?, self.point(pad.center), Some(effective)))
         });
         let legacy = [("1", -HALF_PAD_PITCH_NM), ("2", HALF_PAD_PITCH_NM)]
             .into_iter()
@@ -364,10 +362,7 @@ impl Footprint {
     /// Locate a real pad center from the pinned definition, or the legacy marker's known pitch.
     fn pad_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
         let local = if self.library.is_some() {
-            board
-                .definition_pad(self, pad.as_str())
-                .map(|p| p.center)
-                .or_else(|| board.definition_for(self)?.pad_stacks.iter().find(|p| p.number.as_deref() == Some(pad.as_str())).map(|p| p.center))?
+            board.definition_pad(self, pad.as_str())?.center
         } else {
             let x_nm = match pad.as_str() {
                 "1" => -HALF_PAD_PITCH_NM,
@@ -416,7 +411,7 @@ impl Footprint {
                 if unconnected.contains(pad.as_str()) {
                     record["unconnected"] = json!(true);
                 }
-                if let Some(physical) = physical.as_deref() {
+                if let Some(physical) = physical {
                     let layers = view::CopperLayers::resolve(project.board.setup.as_ref(), physical.copper, self.bottom);
                     if let Some((layer, land)) = view::opposite_land(self, physical, &layers) {
                         record["opposite_copper"] = json!({"layer":layer,"land":land});
@@ -628,11 +623,7 @@ impl Board {
         if footprint.library.is_none() {
             return ["1", "2"].into_iter().filter_map(PinNumber::new).collect();
         }
-        self.definition_for(footprint)
-            .into_iter()
-            .flat_map(definition::FootprintDefinition::pad_centers)
-            .filter_map(|(number, _)| PinNumber::new(number))
-            .collect()
+        self.definition_for(footprint).into_iter().flat_map(|d| d.pads.iter()).filter_map(|p| PinNumber::new(&p.number)).collect()
     }
     /// Require a bijection between this symbol's terminal set and the pinned footprint's pads.
     pub(crate) fn mapping_valid(&self, footprint: &Footprint, symbol: &SymbolDefinition) -> bool {
@@ -731,7 +722,7 @@ impl Board {
         }
         if owner.is_none() {
             let definition = self.definition_for(&footprint).ok_or("missing board-only footprint definition")?;
-            let expected: BTreeSet<_> = definition.pad_centers().map(|(number, _)| number).collect();
+            let expected: BTreeSet<_> = definition.pads.iter().map(|pad| pad.number.as_str()).collect();
             let unconnected: BTreeSet<_> = footprint.unconnected_pads.iter().map(String::as_str).collect();
             if expected != unconnected || unconnected.len() != footprint.unconnected_pads.len() {
                 return Err("board-only footprint pads must all be explicitly unconnected");

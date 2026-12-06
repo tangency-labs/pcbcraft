@@ -1787,12 +1787,6 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
-            crate::board::arc::SET_ARCS => {
-                let item_props = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
-                for field in crate::board::arc::INSPECTION_ONLY_FIELDS {
-                    assert!(item_props.remove(field).is_some());
-                }
-            }
             crate::library::check::CHECK => {
                 let rules = props["severity"]["properties"].as_object_mut().unwrap();
                 for rule in [
@@ -1804,7 +1798,13 @@ fn a_eco_compat_exact_base_command_contracts() {
                     "pad.paste.area_ratio",
                     "pad.silkscreen.overlap",
                 ] {
-                    assert!(rules.remove(rule).is_some());
+                    assert!(rules.remove(rule).is_some(), "missing optional rule {rule}");
+                }
+            }
+            crate::board::arc::SET_ARCS => {
+                let fields = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
+                    assert!(fields.remove(field).is_some(), "missing optional arc field {field}");
                 }
             }
             _ => {}
