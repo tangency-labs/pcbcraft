@@ -12,6 +12,8 @@ use crate::{Dialog, PcbApp, dialog_target, editor_layout::HostId, name_prompt};
 
 /// The Add library action menu's kind; it has no dismiss target, and Escape closes it.
 const ADD_LIBRARY: &str = "add_library";
+/// Command search, open over the ribbon; like the Add Library menu it has no target to click.
+const COMMAND_SEARCH: &str = "command_search";
 
 /// The pin remap review's kind and title, shared by the open dialog and its preflight report.
 const PIN_REMAP: (&str, Option<&str>) = ("library_pin_remap", Some("Remap symbol pins"));
@@ -73,11 +75,15 @@ pub(crate) enum Blocker {
 impl Blocker {
     /// The refusal for `command`, naming the blocker and how to clear it: the dialog's dismiss
     /// target, `file.abandon` with the operation ID for a loading import, or Escape for the Add
-    /// library menu, which has no target to click.
+    /// library menu and command search, which have no target to click.
     pub(crate) fn message(&self, command: &str) -> String {
         match self {
             Self::Dialog(report) if report.kind == ADD_LIBRARY => format!(
                 "The Add Library menu is open in window {window}. Press Escape to close the Add Library menu (`ui.key` in window {window}) before running `{command}`",
+                window = report.window
+            ),
+            Self::Dialog(report) if report.kind == COMMAND_SEARCH => format!(
+                "Command search is open in window {window}. Press Escape to close it (`ui.key` in window {window}) before running `{command}`",
                 window = report.window
             ),
             Self::Dialog(DialogReport { dismiss: None, abandon: Some(operation), window, .. }) => format!(
@@ -119,8 +125,9 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 /// Kind, title and dismiss target of an open dialog, or `None` when no dialog is open.
 /// The match is exhaustive so that a new dialog cannot ship without a stable kind.
 ///
-/// Every dialog reports a dismiss target except `add_library`: that is an anchored action menu
-/// with no Cancel row, which Escape (`ui.key`) or a click outside closes. A loading KiCad import
+/// Every dialog reports a dismiss target except `add_library` and `command_search`: an anchored
+/// action menu with no Cancel row and the search expanded from the ribbon, which Escape
+/// (`ui.key`) or a click outside closes. A loading KiCad import
 /// has none either: UI input waits for the file job, so its report carries the operation ID
 /// that `file.abandon` takes instead. Some targets do more
 /// than close: `copper_pour` cancels the running pour (derived fill only, no project edit),
@@ -129,7 +136,7 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
-        Dialog::NoConnects(_) => ("no_connect_check", Some("No-connect check"), fixed(dialog_target!("no_connect_check", "close"))),
+        Dialog::NoConnects(_) => ("no_connect_check", Some("Electrical rules check"), fixed(dialog_target!("no_connect_check", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::KiCadImport(status) => {
             use crate::kicad_import_ui::Status;
@@ -142,7 +149,13 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         }
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
         Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), fixed(dialog_target!("delete_library", "cancel"))),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::DeleteLibraryItem(draft) if draft.command() == "app.library_delete_symbol" => {
+            ("delete_library_item", Some("Delete symbol"), fixed("delete_library_symbol:cancel"))
+        }
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::DeleteLibraryItem(_) => ("delete_library_item", Some("Delete part"), fixed("delete_library_part:cancel")),
         Dialog::NativePart(_) => ("part_selection", Some("Part selection"), fixed("native_part_selection:cancel")),
@@ -176,6 +189,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
+        Dialog::Pairs(_) => ("differential_pairs", Some("Differential pairs"), fixed(dialog_target!("differential_pairs", "cancel"))),
         Dialog::EditFields(_) => ("symbol_properties", None, fixed("edit_fields:cancel")),
         Dialog::LibraryClose(id) => (
             "library_close",
@@ -278,7 +292,7 @@ impl PcbApp {
             .or_else(|| self.external_paste_options_host());
         #[cfg(not(target_arch = "wasm32"))]
         let owned = owned.or_else(|| self.render_browse_host());
-        owned.or_else(|| self.report_dialog_host()).unwrap_or(self.views.main)
+        owned.or_else(|| self.window_dialog_host()).unwrap_or(self.views.main)
     }
 }
 
@@ -291,7 +305,8 @@ mod tests {
     enum Checked {
         /// Not a dialog: `describe` reports nothing.
         NotOpen,
-        /// The Add library action menu, which has no Cancel row; Escape or a click outside closes it.
+        /// The Add library action menu or command search, which have no Cancel row; Escape or a
+        /// click outside closes them.
         Menu,
         /// A KiCad import while it loads: UI input waits for the file job, so `file.abandon`
         /// with the reported operation ID stops it instead of a click.
@@ -311,6 +326,8 @@ mod tests {
         match dialog {
             Dialog::None => Checked::NotOpen,
             Dialog::AddLibrary(_) => Checked::Menu,
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::CommandSearch(_) => Checked::Menu,
             Dialog::About
             | Dialog::SaveEncoding
             | Dialog::Name { .. }
@@ -331,6 +348,7 @@ mod tests {
             | Dialog::NetLabel(_)
             | Dialog::Rules(_)
             | Dialog::BoardRules(_)
+            | Dialog::Pairs(_)
             | Dialog::Annotate(_)
             | Dialog::BoardUpdate(_)
             | Dialog::BoardSetup(_) => Checked::Harness,
@@ -366,7 +384,7 @@ mod tests {
 
     /// Every dialog the test can build without an app reports a non-blank snake_case kind, a
     /// non-blank title when it has one, and a dismiss target; scoped `dialog:` targets carry the
-    /// dialog's kind. Only the Add library menu has no target.
+    /// dialog's kind. Only the Add library menu and command search have no target.
     #[test]
     fn every_constructible_dialog_reports_a_dismiss_target() {
         let mut dialogs = vec![

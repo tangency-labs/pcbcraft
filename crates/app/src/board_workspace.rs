@@ -348,20 +348,18 @@ impl PcbApp {
                 active: self.views.active.board.tracks.via_tool,
                 menu_check: None,
             },
-        ];
-        let menu = [
             RibbonTool {
                 icon: ToolIcon::Settings,
                 label: "Router Settings",
-                description: "Interactive Router Settings",
+                description: "Choose how to route new tracks and drag existing tracks",
                 shortcut: "",
                 enabled,
                 active: self.views.active.board.router_settings_open,
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             },
-            planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"),
-            planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
         ];
+        let menu =
+            [planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"), planned(ToolIcon::Tune, "Tune", "Tune track length (planned)")];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
             Some(0) => self.start_route(),
             Some(1) => self.start_via(),
@@ -379,7 +377,8 @@ impl PcbApp {
     /// Draw live, view-local controls in the same movable shell as Layers and Properties.
     /// An in-progress edit keeps its captured policy and may continue outside the card.
     pub(super) fn router_settings_panel(&mut self, ui: &Ui, area: egui::Rect, dock: egui::Rect) -> egui::Rect {
-        use pcbcraft_chrome::{controls, settings, workspace::panels::Position};
+        use crate::board_tracks::DragPolicy;
+        use pcbcraft_chrome::{controls, menu, settings, workspace::panels::Position};
         use pcbcraft_engine::board::route::Mode;
 
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
@@ -397,31 +396,59 @@ impl PcbApp {
         let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
         let (original, original_merge) = state.tracks.policy();
         let (mut mode, mut merge) = (original, original_merge);
+        let mut drag_mode = state.tracks.drag_policy;
         let mut close = false;
         let (rect, toggle) = panel.show(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
             ui.add_enabled_ui(available, |ui| {
                 let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
-                ui.label("Policy");
-                if settings::choice(
+                let routing_label = "Routing new tracks";
+                ui.label(routing_label);
+                if menu::named_choice(
                     ui,
-                    "Router policy",
+                    routing_label,
                     &mut policy,
-                    &[(Mode::Walkaround, "Walkaround"), (Mode::Shove, "Shove"), (Mode::Highlight, "Highlight collisions")],
+                    &[
+                        (Mode::Walkaround, "walkaround", "Walkaround"),
+                        (Mode::Shove, "shove", "Shove"),
+                        (Mode::Highlight, "highlight", "Highlight collisions"),
+                    ],
+                    "router:new_track_policy",
                 ) {
                     mode = policy;
                 }
                 if policy == Mode::Shove {
                     let mut vias = mode == Mode::ShoveVias;
-                    if settings::checkbox(ui, "Shove through vias", "Shove through vias", &mut vias).changed() {
+                    let via_toggle = settings::checkbox(ui, "Shove through vias", "Shove through vias", &mut vias);
+                    pcbcraft_chrome::automation::publish(ui, &via_toggle, "router:new_tracks:shove_through_vias");
+                    if via_toggle.changed() {
                         mode = if vias { Mode::ShoveVias } else { Mode::Shove };
                     }
-                    settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
+                    let merge_toggle = settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
+                    pcbcraft_chrome::automation::publish(ui, &merge_toggle, "router:new_tracks:merge_same_net");
                 }
+                ui.separator();
+                let drag_label = "Dragging existing tracks";
+                ui.label(drag_label);
+                menu::named_choice(
+                    ui,
+                    drag_label,
+                    &mut drag_mode,
+                    &[
+                        (DragPolicy::Route(Mode::Highlight), "highlight", "Highlight collisions"),
+                        (DragPolicy::Free, "free", "Free drag"),
+                        (DragPolicy::Stop, "stop_at_clearance", "Stop at clearance"),
+                        (DragPolicy::Route(Mode::Shove), "shove", "Shove"),
+                        (DragPolicy::Route(Mode::ShoveVias), "shove_vias", "Shove through vias"),
+                        (DragPolicy::Route(Mode::Walkaround), "walkaround", "Walkaround"),
+                    ],
+                    "router:track_drag_policy",
+                );
             })
             .response
             .on_disabled_hover_text("Finish or cancel the current edit to change router policy.");
             let dismiss = controls::button(ui, "Close");
             dismiss.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Close Router Settings"));
+            pcbcraft_chrome::automation::publish(ui, &dismiss, "router:close");
             close = dismiss.clicked();
         });
         if available {
@@ -431,6 +458,7 @@ impl PcbApp {
             if merge != original_merge {
                 state.tracks.select_same_net_merge(merge);
             }
+            state.tracks.drag_policy = drag_mode;
         }
         state.router_settings_collapsed ^= toggle;
         if close {

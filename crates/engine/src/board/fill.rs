@@ -20,6 +20,7 @@ use uuid::Uuid;
 mod arcs;
 mod cache;
 mod cuts;
+pub(crate) mod inspect;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
@@ -54,6 +55,9 @@ pub enum ProblemKind {
     Unavailable,
     Clearance,
     BoardEdge,
+    /// Retained fill that fabrication export cannot write as Gerber regions, such as edges
+    /// closer than the §4.14.2 processing tolerance allows; located at the offending feature.
+    Fabrication,
 }
 
 /// An explicit zone problem; unavailable copper is never an empty successful fill.
@@ -174,7 +178,7 @@ fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, Strin
 /// Resolve raw intended memberships against current persistent terminals. An accepted net
 /// containing missing or competing terminal identities stays unknown, rather than being
 /// silently assigned the first name or UUID found on its copper island.
-fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<Uuid>>, String> {
+pub(super) fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<Uuid>>, String> {
     let project = view.project();
     let current = project.persistent_terminal_nets().map_err(|e| e.to_string())?;
     let mut membership = BTreeMap::<usize, Option<Uuid>>::new();
@@ -259,7 +263,7 @@ fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
 }
 
 /// Keep the simple-polygon fast path for zones with no internal cutouts.
-fn zone_material(zone: &Zone) -> Result<Regions, String> {
+pub(super) fn zone_material(zone: &Zone) -> Result<Regions, String> {
     if zone.holes.is_empty() {
         return Regions::polygon(&zone.points.iter().map(|point| [point.x_nm, point.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string());
     }
@@ -569,7 +573,10 @@ fn tighter_zone_violation(a: &Regions, b: &Regions, clearance_nm: i64) -> Result
 }
 
 /// Keep analytic findings and the corresponding physical connectivity in one captured result.
-/// A failed fill yields an unavailable-zone finding and no conductive fallback material.
+/// A failed fill yields an unavailable-zone finding and no conductive fallback material. Each
+/// retained island also goes through fabrication's Gerber contour conversion in the placement
+/// origin's frame; an island export would refuse becomes a [`ProblemKind::Fabrication`]
+/// finding at the offending feature or the centre of the island's bounds.
 pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
@@ -596,6 +603,10 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
             .transpose()?;
+        // Fabrication writes pours in the placement origin's frame unless an output setup names
+        // another origin; rounding to the file's 1 nm grid differs between frames only at
+        // half-nanometre ties.
+        let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
         for (index, zone) in fill.zones.iter().enumerate() {
             let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
             for island in &zone.islands {
@@ -629,6 +640,20 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             });
                         }
                     }
+                }
+                // Check the same island conversion export uses in this frame.
+                if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
+                    problems.push(Problem {
+                        kind: ProblemKind::Fabrication,
+                        zone: zone.id,
+                        message: format!(
+                            "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
+                            refusal.location(),
+                            refusal.reason
+                        ),
+                        at: refusal.at,
+                        items: Vec::new(),
+                    });
                 }
                 let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
                 for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {

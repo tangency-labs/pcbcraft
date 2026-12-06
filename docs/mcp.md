@@ -357,6 +357,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
+| `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node` or `dual-led`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
 | `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
 | `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open or KiCad import, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens or imports may still be running before abandoning is refused |
 
@@ -372,7 +373,10 @@ The command uses the same probe handler and **Follow selection** preference as
 the canvas. It preserves zoom, focus, edit selection, revision and history.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
-Headless sessions refuse window commands with a reason.
+Headless sessions refuse window commands with a reason. The exceptions are
+`file.save`, which an editable `pcbcraft-cli mcp --project` session runs to write
+its snapshot back to that project, and `file.save_as`, which writes it as a new
+project; see [saving a headless session](automation/headless-mcp.md#save-a-headless-session).
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
 `ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
@@ -438,6 +442,28 @@ zone crossings, mid-arc contacts and unspecified thickness are explicit
 statuses with reasons; the read-only, versioned report is identical headless
 and live. See [DC voltage drop](pcb/voltage-drop.md) for the method, sources
 and net resolution.
+
+`pcb.measure_routes` reports one addressed net's routed length: total and per
+copper layer, track, arc and via counts, and via barrel lengths per layer pair
+from the stackup. Given `from` and `to` pads of the net, it also reports the
+routed path between them with its per-layer lengths, the vias it crosses and
+the stubs that leave it. A track ending inside a pad is measured from its own
+end, arcs by swept length, and barrels separately with a `with_vias_nm` total.
+Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
+`not_connected`. The read-only report is identical headless and live and kept
+with `inspect: false`; see [Route length](pcb/route-length.md).
+
+## Board regions
+
+`pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of
+one board that meet a rectangle, with their IDs, nets and geometry, optionally
+on one copper layer and of chosen kinds. Use it to plan or check a local edit
+without reading the whole project inspection. Pages are bounded by records and
+bytes (by default 200 records and 32,000 bytes), and a continuation carries the
+revision it belongs to, so a page from an older revision is refused with
+`stale_revision`. The command is read-only, works headless and live, and keeps
+its result with `inspect: false`. See
+[region inspection](automation/board-commands.md#region-inspection).
 
 ## MCP reference
 

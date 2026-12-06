@@ -347,6 +347,25 @@ fn isolated_assignment_applies_class_defaults_targets_and_probe_rules() {
     assert!(view(&s).check_design(Rules::default()).violations.iter().any(|v| v.kind == Kind::Unconnected && v.items.contains(&id.to_string())));
 }
 
+/// An assigned via island without a pad reports the via's intended membership in `nets` and
+/// names it in the message, using the same index and name as the board's intent memberships.
+#[test]
+fn isolated_assigned_via_finding_names_its_net() {
+    let mut s = routed_fixture();
+    let target = targets(&s).remove(0);
+    let id = via(&mut s, Some(&target), -30_000_000);
+    let project = s.project().unwrap();
+    let intent = project.board_intent_memberships();
+    let member = intent.ids[&view(&s).vias()[0].net_assignment.unwrap().net];
+    let name = intent.names[&member].clone();
+    let report = view(&s).check_design(Rules::default());
+    let finding = report.violations.iter().find(|v| v.kind == Kind::Unconnected && v.items.contains(&id.to_string())).unwrap();
+    assert_eq!(finding.message, format!("Assigned via island on net {name} has no physical pad connection."));
+    assert_eq!(finding.nets.len(), 1, "{finding:#?}");
+    assert_eq!((finding.nets[0].net, finding.nets[0].name.as_str()), (member, name.as_str()));
+    assert!(finding.nets[0].terminals.is_empty());
+}
+
 /// Preparation can be dropped or finished after a peer revision/reopen without granting publication.
 #[test]
 fn prepared_assignment_cancellation_revision_and_replacement_keep_history() {

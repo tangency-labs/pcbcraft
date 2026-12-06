@@ -34,6 +34,9 @@ struct Job {
     receive: Receiver<LoadResult>,
     /// Folder name chosen in a desktop picker, so a failed read can still be listed by that name.
     picked: Option<Arc<std::sync::OnceLock<String>>>,
+    /// Path of an empty folder picked for Add library. The worker sets it before returning
+    /// `Ok(None)`, so the host offers **Create a library here** instead of an error (#728).
+    empty: Option<Arc<std::sync::OnceLock<String>>>,
 }
 
 /// None is a cancelled picker; a successful load carries parsed content and an optional personal locator.
@@ -57,6 +60,13 @@ pub(super) struct Sources {
     item_delete_pending: bool,
     #[cfg(not(target_arch = "wasm32"))]
     item_delete_canceled: bool,
+    /// An empty folder picked through Add library, waiting for the host to offer
+    /// **Create a library here**. Nothing has been written to it.
+    pub(super) create_here: Option<String>,
+    /// The live command that owns the pending or shown item deletion, so the other deletion
+    /// command can't cancel or confirm it before or after its review dialog opens.
+    #[cfg(not(target_arch = "wasm32"))]
+    item_delete_command: &'static str,
 }
 
 impl Sources {
@@ -154,13 +164,16 @@ impl Sources {
             })
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None, empty: None });
         Ok(())
     }
 
     /// Open a desktop picker inside the worker. Cancel preserves registration, catalog and prior status.
+    /// With `offer_create` (a new Add library, not Relocate), an empty folder completes like a
+    /// cancelled picker and is kept in [`Self::create_here`] so the host can offer
+    /// **Create a library here**; picking a folder never writes files.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64) -> Result<(), String> {
+    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64, offer_create: bool) -> Result<(), String> {
         if self.job.is_some() || self.mutation.is_some() {
             return Err("A library read is already running".into());
         }
@@ -168,27 +181,21 @@ impl Sources {
         let ctx = ctx.clone();
         let picked = Arc::new(std::sync::OnceLock::new());
         let picked_name = picked.clone();
+        let empty = Arc::new(std::sync::OnceLock::new());
+        let empty_path = empty.clone();
         std::thread::Builder::new()
             .name("pcbcraft-library-picker".into())
             .spawn(move || {
-                let result = rfd::FileDialog::new()
-                    .set_title("Native PCBcraft library folder")
-                    .pick_folder()
-                    .map(|path| {
-                        if let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) {
-                            let _ = picked_name.set(name);
-                        }
-                        let locator = path.to_str().ok_or("Library folder path is not valid UTF-8")?.to_owned();
-                        let writable = pcbcraft_storage::library::writable(&path);
-                        pcbcraft_storage::library::load(&path).map(|source| (Arc::new(source), Some(locator), writable))
-                    })
-                    .transpose();
+                let result = match rfd::FileDialog::new().set_title("Native PCBcraft library folder").pick_folder() {
+                    Some(path) => read_picked(&path, offer_create, &picked_name, &empty_path),
+                    None => Ok(None),
+                };
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: Some(picked) });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: Some(picked), empty: Some(empty) });
         Ok(())
     }
 
@@ -246,13 +253,16 @@ impl Sources {
             });
         }
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: cfg!(not(target_arch = "wasm32")), picked: None });
+        self.job =
+            Some(Job { source, previous_status, receive, generation, installing: cfg!(not(target_arch = "wasm32")), picked: None, empty: None });
         Ok(())
     }
 
     /// A request slot spans browser selection and reads; removing it invalidates completion.
+    /// The browser has no folder to write into, so `offer_create` is ignored.
     #[cfg(target_arch = "wasm32")]
-    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64) -> Result<(), String> {
+    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64, offer_create: bool) -> Result<(), String> {
+        let _ = offer_create;
         if self.job.is_some() || self.mutation.is_some() {
             return Err("A library read is already running".into());
         }
@@ -264,7 +274,7 @@ impl Sources {
             context.request_repaint();
         });
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None, empty: None });
         Ok(())
     }
 
@@ -300,7 +310,7 @@ impl Sources {
         let (send, receive) = mpsc::channel();
         let source = source.to_owned();
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None, empty: None });
         move || send.send(Ok(None)).unwrap()
     }
 
@@ -337,6 +347,7 @@ impl Sources {
                             return;
                         }
                         let picked = job.picked.as_ref().and_then(|picked| picked.get().cloned());
+                        let empty = job.empty.as_ref().and_then(|empty| empty.get().cloned());
                         match result {
                             Ok(Some((source, path, writable))) => match session.install_library_source(&job.source, source) {
                                 Ok(()) => {
@@ -377,6 +388,10 @@ impl Sources {
                                 } else {
                                     self.statuses.remove(&job.source);
                                 }
+                                // Nothing was registered or written; the host offers creation.
+                                if empty.is_some() {
+                                    self.create_here = empty;
+                                }
                             }
                             Err(error) => {
                                 session.mark_library_unavailable(&job.source);
@@ -413,6 +428,27 @@ impl Sources {
             }
         }
     }
+}
+
+/// Read a folder picked on desktop. A folder holding a library loads as usual. With
+/// `offer_create`, an existing empty real folder is not an error: its UTF-8 path is stored in
+/// `empty` and the result is `Ok(None)`, so the host can offer **Create a library here**. Any
+/// other folder without `library.json` keeps the ordinary load error. Nothing is written.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_picked(path: &std::path::Path, offer_create: bool, picked: &std::sync::OnceLock<String>, empty: &std::sync::OnceLock<String>) -> LoadResult {
+    if let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) {
+        let _ = picked.set(name);
+    }
+    let locator = path.to_str().ok_or("Library folder path is not valid UTF-8")?.to_owned();
+    if offer_create
+        && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+    {
+        let _ = empty.set(locator);
+        return Ok(None);
+    }
+    let writable = pcbcraft_storage::library::writable(path);
+    pcbcraft_storage::library::load(path).map(|source| Some((Arc::new(source), Some(locator), writable)))
 }
 
 impl PcbApp {
@@ -459,6 +495,13 @@ impl PcbApp {
         #[cfg(target_arch = "wasm32")]
         if let Err(error) = self.library_sources.persist_browser() {
             self.message = Some(error);
+        }
+        // An empty folder from Add library opens New library aimed at it once no other dialog
+        // is open; only its explicit confirmation writes files (#728).
+        if matches!(self.dialog, crate::Dialog::None)
+            && let Some(folder) = self.library_sources.create_here.take()
+        {
+            self.dialog = crate::Dialog::NewLibrary(crate::library_editors::publishing::NewLibrary::in_folder(folder));
         }
         if self.session.libraries().generation() != generation {
             self.repaint_editors(ctx);

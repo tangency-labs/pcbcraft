@@ -18,6 +18,12 @@ impl Regions {
         }
     }
 
+    /// How many boundary edges a distance query against this region set compares over,
+    /// including the closing joins the query adds between unequal adjacent endpoints.
+    pub fn boundary_edge_count(&self) -> Result<usize> {
+        Ok(self.boundary_edges()?.len())
+    }
+
     /// Return the shortest separation of two closed material sets in nanometres.
     /// Contact and overlap return zero, and either empty set returns `None`.
     /// Every outer and hole boundary participates. Supports lines and circular arcs,

@@ -18,22 +18,10 @@ const MAX_PAIR_WORK: usize = 1 << 28;
 
 /// Debit one candidate pair's worst-case comparison count from the shared work budget.
 /// Saturating multiplication keeps a degenerate count from wrapping into a cheap pass.
-fn charge_work(work: &mut usize, left: usize, right: usize) -> Result<(), String> {
-    let cost = left.saturating_mul(right).max(1);
-    *work = work.checked_sub(cost).ok_or("Profile connectivity exceeded its pair work budget")?;
+/// Debit a pair's already-computed work, treating zero as one unit.
+fn charge_pair(work: &mut usize, cost: usize) -> Result<(), String> {
+    *work = work.checked_sub(cost.max(1)).ok_or("Profile connectivity exceeded its pair work budget")?;
     Ok(())
-}
-
-/// A node's boundary complexity drives the worst-case cost of one gap query against it:
-/// resolved faces count every outer and hole edge, an analytic arc collapses to one operand,
-/// and an unresolved core counts its own edges.
-fn complexity(contour: &PadContour) -> Result<usize, String> {
-    if let Some(regions) = contour.resolved_regions() {
-        let boundaries = regions.boundaries().map_err(|error| format!("Cannot count conductor boundary edges: {error}"))?;
-        Ok(boundaries.iter().map(|boundary| boundary.outer.len() + boundary.holes.iter().map(Vec::len).sum::<usize>()).sum())
-    } else {
-        Ok(contour.edges().count().max(1))
-    }
 }
 
 /// A contact-only or numerically indistinguishable boundary may connect but cannot establish
@@ -187,7 +175,18 @@ fn connected_vias(
     }
     let mut overlays = MAX_OVERLAYS;
     let mut visits = MAX_PAIR_VISITS;
-    let edges: Vec<usize> = material.contours.iter().map(|(_, contour)| complexity(contour)).collect::<Result<_, _>>()?;
+    // Charge each pair by the edge count its gap query can compare over. A resolved contour's
+    // regions are borrowed, so its expanded count — including the closing joins the kernel
+    // adds between unequal adjacent endpoints — is exact and cheap to read from the shared
+    // conversion cache. An unresolved core in a pair with a resolved side is charged by a
+    // conservative bound instead of its planar conversion, which many such pairs never run
+    // because an interior witness settles them first; a pair of two unresolved cores compares
+    // stored contour segments directly, so it charges those exactly.
+    let expanded: Vec<Option<usize>> = material
+        .contours
+        .iter()
+        .map(|(_, contour)| contour.resolved_regions().map(|regions| regions.boundary_edge_count().map_err(|error| error.to_string())).transpose())
+        .collect::<Result<_, _>>()?;
     let mut pair_work = MAX_PAIR_WORK;
     for nodes in layers.values() {
         let shapes: Vec<_> = nodes.iter().map(|&index| CopperShape::Linear(material.contours[index].1.clone())).collect();
@@ -210,10 +209,17 @@ fn connected_vias(
                     return Ok(false);
                 }
                 check()?;
-                charge_work(&mut pair_work, edges[nodes[i]], edges[nodes[j]])?;
                 let (CopperShape::Linear(a), CopperShape::Linear(b)) = (&builder.shapes[i], &builder.shapes[j]) else {
                     return Err("Profile connectivity must use prepared contours".to_owned());
                 };
+                let stored = |contour: &PadContour| 4 * contour.edges().count() + 4;
+                let charge = match (expanded[nodes[i]], expanded[nodes[j]]) {
+                    (Some(left), Some(right)) => left * right,
+                    (Some(left), None) => left * stored(b),
+                    (None, Some(right)) => stored(a) * right,
+                    (None, None) => a.edges().count() * b.edges().count(),
+                };
+                charge_pair(&mut pair_work, charge)?;
                 let kind = contact(a, b, &mut overlays)?;
                 if kind != Contact::Separate {
                     join(&mut possible, nodes[i], nodes[j]);
@@ -378,6 +384,11 @@ mod tests {
     #[test]
     fn pair_work_charges_edge_products_and_refuses_on_exhaustion() {
         let mut work = 100;
+        fn charge_work(work: &mut usize, left: usize, right: usize) -> Result<(), String> {
+            let cost = left.saturating_mul(right).max(1);
+            *work = work.checked_sub(cost).ok_or("Profile connectivity exceeded its pair work budget")?;
+            Ok(())
+        }
         assert!(charge_work(&mut work, 5, 5).is_ok());
         assert_eq!(work, 75);
         assert!(charge_work(&mut work, 0, 9).is_ok());
@@ -444,5 +455,20 @@ mod tests {
         let mut budget = 4;
         let error = contact(&left, &right, &mut budget).unwrap_err();
         assert!(error.contains("boundary comparison budget"), "{error}");
+    }
+
+    /// Distance queries expand stored segments with closing joins between unequal adjacent
+    /// endpoints, so the walk charges each pair by the expanded count, not the stored one.
+    /// A capsule's planar region grows from four stored segments to six query edges, and a
+    /// plated annulus from two to four — the shapes every board walk compares most.
+    #[test]
+    fn gap_queries_expand_capsule_and_annulus_edges_with_joins() {
+        let capsule = PadContour::capsule(Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 }, 250_000.);
+        let capsule = regions(&capsule).unwrap();
+        let stored = capsule.boundaries().unwrap().iter().map(|b| b.outer.len() + b.holes.iter().map(Vec::len).sum::<usize>()).sum::<usize>();
+        assert_eq!((stored, capsule.boundary_edge_count().unwrap()), (4, 6), "a capsule region gains two closing joins");
+        let annulus = Regions::circular_ring([0, 0], 325_000.0, 175_000.0).unwrap();
+        let stored = annulus.boundaries().unwrap().iter().map(|b| b.outer.len() + b.holes.iter().map(Vec::len).sum::<usize>()).sum::<usize>();
+        assert_eq!((stored, annulus.boundary_edge_count().unwrap()), (2, 4), "an annulus gains one join per loop");
     }
 }

@@ -87,15 +87,17 @@ fn main() {
     }
 
     println!("board: {count} footprints, {zones} zones, 30 vias, 30 tracks, variant={:?}", std::env::var("PROFILE_VARIANT"));
+    // The first inspection builds and caches the physical contact report for this snapshot and
+    // fill; repeated reads of the same snapshot share it.
     let mut samples = Vec::new();
-    let iters: usize = std::env::var("PROFILE_INSPECT_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let iters: usize = std::env::var("PROFILE_INSPECT_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
     for _ in 0..iters {
         let started = Instant::now();
         let inspection = session.inspect();
         assert!(inspection["project"]["boards"].as_array().unwrap()[0]["vias"].as_array().unwrap().len() >= 30);
         samples.push(started.elapsed().as_secs_f64() * 1000.0);
     }
-    println!("inspect_ms: {:?}", samples);
+    println!("first_then_repeated_inspect_ms: {:?}", samples);
 
     let mut samples = Vec::new();
     let edits: usize = std::env::var("PROFILE_EDIT_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);

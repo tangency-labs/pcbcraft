@@ -60,11 +60,13 @@ pub fn import_with_model_files(
 }
 
 /// Import a routed board and its own electrical assignments without schematic components.
+/// The new project's IDs are seeded by `name` and `text`, so the same board gives the same project.
 pub fn import_standalone(
     name: &str,
     text: &str,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
 ) -> Result<Imported, CommandError> {
+    let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-standalone-board", name.as_bytes(), text.as_bytes()]);
     let mut session = crate::Session::default();
     let name = super::symbols::clip(name, 200).unwrap_or_else(|| "Imported".into());
     session.apply("project.new", &serde_json::json!({"name":name}))?;
@@ -72,7 +74,27 @@ pub fn import_standalone(
     convert(Imported { project, report: Default::default() }, text, None, resolve_model, true)
 }
 
+/// Resolve every distinct model path once, in source order, keyed by path. The sorted map is
+/// both the lookup for conversion and the deterministic seed input for the resolved metadata.
+fn resolve_models(
+    footprints: &[source::Footprint],
+    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+) -> BTreeMap<String, Option<board::footprint_assets::Asset>> {
+    let mut models = BTreeMap::new();
+    for model in footprints.iter().flat_map(|footprint| &footprint.models) {
+        if !models.contains_key(&model.path) {
+            models.insert(model.path.clone(), resolve_model(&model.path));
+        }
+    }
+    models
+}
+
 /// Convert geometry once in either mode. Only paired imports consult schematic terminals.
+/// New IDs are seeded by the incoming project's ID, the board text, the settings and the
+/// metadata `resolve_model` returns for each referenced model path, so a reproducible
+/// schematic import followed by the same board and model files gives the same project,
+/// while changed model bytes (a different SHA-256) change the imported footprint library pin.
+/// `resolve_model` is called once per distinct path, in source order.
 fn convert(
     mut imported: Imported,
     text: &str,
@@ -80,7 +102,18 @@ fn convert(
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
     standalone: bool,
 ) -> Result<Imported, CommandError> {
+    let settings_text = settings.map(serde_json::Value::to_string).unwrap_or_default();
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let models = resolve_models(&source.footprints, resolve_model);
+    let models_seed = serde_json::to_vec(&models).map_err(|error| CommandError::Unavailable(format!("model metadata: {error}")))?;
+    let _ids = crate::id_entropy::SeededScope::new(&[
+        b"kicad-board",
+        imported.project.id().as_bytes(),
+        &[u8::from(standalone), u8::from(settings.is_some())],
+        text.as_bytes(),
+        settings_text.as_bytes(),
+        &models_seed,
+    ]);
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
     if copper.first().map(String::as_str) != Some("F.Cu")
         || copper.last().map(String::as_str) != Some("B.Cu")
@@ -130,7 +163,9 @@ fn convert(
     let mut pad_nets = BTreeMap::new();
     let mut next = project.allocation_high_water();
     let mut asset_payloads = (*project.asset_payloads).clone();
-    let library = format!("kicad-{}", project.id().simple());
+    // Drawn under the board seed, not taken from the schematic-derived project ID, so a
+    // board-only edit that changes a saved definition also changes its library pin.
+    let library = format!("kicad-{}", crate::fresh_id()?.simple());
     for footprint in &source.footprints {
         let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
         let owner = if standalone || footprint.board_only {
@@ -172,7 +207,7 @@ fn convert(
         let mut imported_body_models = Vec::with_capacity(footprint.models.len());
         for source_model in &footprint.models {
             let mut model = convert_body_model(source_model);
-            if let Some(asset) = resolve_model(&source_model.path) {
+            if let Some(asset) = models.get(&source_model.path).cloned().flatten() {
                 model.asset = Some(asset.id.clone());
                 if !assets.iter().any(|existing| existing == &asset) {
                     assets.push(asset);
@@ -218,6 +253,7 @@ fn convert(
             reference: None,
             reference_offset: None,
             orientation: None,
+            assembly_label: None,
         };
         let unresolved_models = definition.imported_body_models.iter().filter(|model| model.asset.is_none()).count();
         if unresolved_models != 0 {
@@ -461,29 +497,6 @@ fn convert(
                 &format!("footprint {:?}: artwork on an unsupported layer or outside native drawing limits left out", footprint.reference),
                 omitted_artwork,
             );
-        }
-        if !definition.layer_artwork.is_empty()
-            || !definition.fields.is_empty()
-            || definition.process.is_some()
-            || definition
-                .pads
-                .iter()
-                .any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
-            || definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
-            || !definition.outline_cutouts.is_empty()
-            || !definition.outline_segments.is_empty()
-            || !definition.mechanical_slots.is_empty()
-            || !definition.rule_areas.is_empty()
-            || !definition.net_ties.is_empty()
-            || !definition.jumper_groups.is_empty()
-            || !definition.imported_body_models.is_empty()
-            || !definition.reference_images.is_empty()
-        {
-            definition.format = definition::USER_ARTWORK_FORMAT.into();
-        } else if definition.pads.iter().any(RectPad::has_polygon) {
-            definition.format = definition::POLYGON_PAD_FORMAT.into();
-        } else if definition.has_padstacks() {
-            definition.format = definition::LAYER_PADSTACK_FORMAT.into();
         }
         if owner.is_none()
             && definition.pads.is_empty()
@@ -1805,6 +1818,85 @@ mod tests {
         assert!(error.to_string().contains("trapezoid sides cross"), "{error}");
     }
 
+    /// IDs invented for records KiCad gives none (here the outline and the segment without a
+    /// UUID) and for the project, board, layers and fields follow from the source, so the same
+    /// files give byte-identical documents. A different board gives different invented IDs.
+    #[test]
+    fn reimporting_the_same_sources_gives_identical_documents() {
+        use crate::persistence::encode_documents;
+        let outline = r#" (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#;
+        let board = format!("{}{outline}", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let run = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import(schematic, board).unwrap().project;
+            (project.board_target().unwrap().board, encode_documents(project).unwrap())
+        };
+        let (first_board, first) = run(&board);
+        let (second_board, second) = run(&board);
+        assert_eq!(first_board, second_board);
+        assert_eq!(first.keys().collect::<Vec<_>>(), second.keys().collect::<Vec<_>>());
+        for (path, bytes) in &first {
+            assert!(second[path] == *bytes, "{path} differs between identical imports");
+        }
+        let (other_board, _) = run(&board.replace("(end 25 25)", "(end 25 26)"));
+        assert_ne!(first_board, other_board);
+        assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
+    }
+
+    /// A board-only edit that changes a footprint's pads gives that footprint a different
+    /// library pin, while the schematic-derived project ID stays the same.
+    #[test]
+    fn a_board_only_pad_edit_changes_the_imported_footprint_pin() {
+        let pins = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import(schematic, board).unwrap().project;
+            let pins: Vec<_> = project.board.footprints().iter().map(|footprint| (footprint.library.clone(), footprint.definition.clone())).collect();
+            (project.id(), pins)
+        };
+        let wide = ROUTED_BOARD.replacen("(at 0 -4) (size 0.8 0.8)", "(at 0 -4) (size 0.9 0.9)", 1);
+        assert_ne!(wide, ROUTED_BOARD);
+        let (project, original) = pins(ROUTED_BOARD);
+        let (same_project, edited) = pins(&wide);
+        assert_eq!(project, same_project);
+        assert_eq!(original, pins(ROUTED_BOARD).1);
+        for (before, after) in original.iter().zip(&edited) {
+            assert_ne!(before.0, after.0, "a changed board must not reuse the library pin {before:?}");
+        }
+    }
+
+    /// Review of #896: same source text, different resolved model bytes must not reuse the
+    /// library pin, and the same model bytes must give byte-identical output.
+    #[test]
+    fn changed_model_bytes_change_the_imported_footprint_pin() {
+        use board::footprint_assets::{Asset, MediaType, Storage};
+        let source = MECHANICAL_BOARD.replace(
+            r#"(property "Reference" "R1")"#,
+            r#"(property "Reference" "R1") (model "body.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))"#,
+        );
+        let packed = |digit: &str| {
+            let schematic = super::super::import(MECHANICAL_SCHEMATIC, "Model bytes").unwrap();
+            let mut resolve = |path: &str| {
+                (path == "body.step").then(|| Asset {
+                    id: "body-model".into(),
+                    sha256: digit.repeat(64),
+                    media_type: MediaType::Step,
+                    path: path.into(),
+                    storage: Storage::LibraryRelative,
+                })
+            };
+            let project = import_with_model_files(schematic, &source, None, &mut resolve).unwrap().project;
+            let pins: Vec<_> = project.board.footprints().iter().map(|footprint| footprint.library.clone()).collect();
+            (pins, crate::persistence::encode_packed(project).unwrap())
+        };
+        let (pins, bytes) = packed("a");
+        assert_eq!((pins.clone(), bytes), packed("a"));
+        let (changed, _) = packed("b");
+        assert_eq!(pins.len(), changed.len());
+        for (before, after) in pins.iter().zip(&changed) {
+            assert_ne!(before, after, "changed model bytes must not reuse the library pin");
+        }
+    }
+
     /// A front arc, through via and back track share the schematic net after offline reopen.
     #[test]
     fn routed_copper_connects_layers_and_reopens() {
@@ -2332,7 +2424,7 @@ mod tests {
         let project = crate::persistence::decode_packed(&bytes).unwrap().project;
         assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
         let definition = project.board.definitions.values().next().unwrap();
-        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, definition::CURRENT_FORMAT);
         let editor = crate::authoring::Item::from_footprint(definition).unwrap();
         assert!(editor.footprint().unwrap().pads[0].shape.needs_concave_format());
         let board = project.boards().next().unwrap();
@@ -2388,7 +2480,7 @@ mod tests {
             (pad "2" smd rect (at 3 0) (size 1 1) (layers "F.Cu" "F.Mask") (thermal_gap 0.45))))"#;
         let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Thermal fixture").unwrap(), source).unwrap();
         let definition = imported.project.board.definitions.values().next().unwrap();
-        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, definition::CURRENT_FORMAT);
         let footprint = definition.process.unwrap();
         assert_eq!(
             footprint,
@@ -3669,7 +3761,7 @@ mod tests {
         let reopened = decode_packed(&packed).unwrap().project;
         assert_eq!(encode_packed(reopened.clone()).unwrap(), packed);
         let definition = reopened.board.definitions.values().find(|definition| !definition.layer_artwork.is_empty()).unwrap();
-        assert_eq!(definition.format, "pcbcraft-footprint/14");
+        assert_eq!(definition.format, "pcbcraft-footprint/21");
         assert_eq!(definition.layer_artwork.len(), 6);
         let fills: Vec<_> = definition.layer_artwork.iter().flat_map(|item| item.paths()).filter(|path| !path.triangles.is_empty()).collect();
         assert_eq!(fills.len(), 2);
@@ -3871,7 +3963,7 @@ mod tests {
         let footprint = board.footprints().next().unwrap();
         assert_eq!(footprint.user_graphics.len(), 1);
         assert_eq!(footprint.user_graphics[0].triangles.len(), 2);
-        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, definition::CURRENT_FORMAT);
         assert!(board.fabrication_outputs().unwrap_err().contains("Accept the PCB connectivity baseline"));
         assert!(board.copper_shorts().unwrap_err().contains("Accept the PCB connectivity baseline"));
     }
@@ -4191,7 +4283,7 @@ mod tests {
         let hole = &definition.non_plated_holes[0];
         assert_eq!(hole.diameter_nm, 1_000_000);
         assert_eq!(hole.machining, [Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 2_000_000, depth_nm: 250_000 }]);
-        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, definition::CURRENT_FORMAT);
         let editor = crate::authoring::Item::from_footprint(definition).unwrap().footprint().unwrap();
         assert_eq!(editor.pads[0].machining, pad.machining);
         assert_eq!(editor.non_plated_holes[0], *hole);
