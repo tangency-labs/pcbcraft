@@ -1910,10 +1910,15 @@ fn right_press_off_the_board_canvas_keeps_the_group_move() {
             assert_eq!(canvas.contains(press), on_board, "{case}");
             h.hover_at(press);
             h.run();
-            for pressed in [true, false] {
-                h.event(egui::Event::PointerButton { pos: press, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-                h.run();
+            h.event(egui::Event::PointerButton { pos: press, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
+            h.run();
+            if held {
+                assert_eq!(h.state().views.active.board.movement.held_source().is_some(), !on_board, "{case}");
+            } else {
+                assert_eq!(h.state().views.active.board.movement.active(), !on_board, "{case}");
             }
+            h.event(egui::Event::PointerButton { pos: press, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
+            h.run();
             assert!(!egui::Popup::is_any_open(&h.ctx), "{case}");
             h.hover_at(end);
             h.run();
@@ -2466,7 +2471,7 @@ fn split_peer_pan_clears_pending_fit() {
     ]);
     h.run();
     assert!(screen(&h, other, a_at, other_rect).distance(other_before + delta) < 0.01, "pending Fit must not discard the routed peer pan");
-    assert!(h.state().views.view(owner).unwrap().board.movement.active());
+    assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some());
 }
 
 /// If Undo removes a sheet symbol while its hierarchy context menu is open, the popup closes
