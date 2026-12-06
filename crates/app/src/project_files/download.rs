@@ -9,15 +9,17 @@ use std::sync::Arc;
 pub(super) struct Original {
     snapshot: Arc<Project>,
     documents: Arc<Documents>,
+    has_current_write_formats: bool,
 }
 impl Original {
-    /// A baseline may preserve unchanged bytes after edits or migration, but never across projects.
-    pub(super) fn for_project(snapshot: Arc<Project>, documents: Arc<Documents>, current: &Project) -> Option<Self> {
-        snapshot.same_document(current).then_some(Self { snapshot, documents })
+    /// Keep a baseline only within the same project. Pass the format check cached on Open so
+    /// preparing a download does not scan authored data in the input handler.
+    pub(super) fn for_project(snapshot: Arc<Project>, documents: Arc<Documents>, has_current_write_formats: bool, current: &Project) -> Option<Self> {
+        snapshot.same_document(current).then_some(Self { snapshot, documents, has_current_write_formats })
     }
     /// Raw documents can bypass encoding only for the actual unmodified source snapshot.
     pub(super) fn unchanged(&self, snapshot: &Arc<Project>) -> Option<Arc<Documents>> {
-        (Arc::ptr_eq(&self.snapshot, snapshot) && super::has_current_write_formats(&self.documents, snapshot)).then(|| self.documents.clone())
+        (Arc::ptr_eq(&self.snapshot, snapshot) && self.has_current_write_formats).then(|| self.documents.clone())
     }
 }
 

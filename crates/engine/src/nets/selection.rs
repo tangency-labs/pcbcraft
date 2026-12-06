@@ -157,12 +157,12 @@ impl Project {
 
     /// Resolve authored via intent as `board_intent_memberships`, reporting each synthetic
     /// membership's resolved selector name (omitting fallback strings) and aliases.
-    /// Boards without via assignments have no intent.
+    /// Boards without local nets or via assignments have no intent.
     pub(crate) fn board_intent_memberships_with_aliases(
         &self,
         synthetic: impl FnMut(uuid::Uuid, usize, Option<&str>, &BTreeSet<String>),
     ) -> crate::board::via_nets::Memberships {
-        if !self.board.vias.iter().any(|v| v.net_assignment.is_some()) {
+        if self.board.local_nets.is_empty() && !self.board.vias.iter().any(|v| v.net_assignment.is_some()) {
             return crate::board::via_nets::Memberships::default();
         }
         self.accepted_net_memberships_with_aliases(synthetic)
@@ -180,7 +180,7 @@ impl Project {
         &self,
         mut synthetic: impl FnMut(uuid::Uuid, usize, Option<&str>, &BTreeSet<String>),
     ) -> crate::board::via_nets::Memberships {
-        let mut result = crate::board::via_nets::Memberships::default();
+        let mut result = crate::board::via_nets::Memberships { names: self.board.local_nets.names().collect(), ..Default::default() };
         if self.net_registry.records.is_empty() {
             return result;
         }
