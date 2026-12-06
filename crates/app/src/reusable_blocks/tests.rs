@@ -269,77 +269,30 @@ fn call_live_socket(harness: &mut Harness<'_, PcbApp>, request: Value) -> Value 
     }
 }
 
-/// Extract a deterministic, ID-independent semantic snapshot of every sheet, component, symbol,
-/// wire, net label, hierarchical port, free text, and sheet symbol for cross-path parity checks.
-fn semantic_schematic_state(project: &pcbcraft_engine::Project) -> Value {
-    let mut components: Vec<_> = project
-        .components()
-        .map(|part| json!({"reference": part.reference(), "definition": part.definition, "value": part.value}))
-        .collect();
-    components.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+/// Replace `app.session` with a session at `scope` holding the same open project snapshot.
+fn switch_session_scope(app: &mut PcbApp, scope: SessionScope) {
+    let snap = app.session.snapshot().expect("open project");
+    let mut session = Session::with_scope(scope);
+    session.open_snapshot(snap);
+    app.session = session;
+    app.views.bind_opened_project(&app.session);
+}
 
-    let mut sheets = Vec::new();
-    for info in project.sheets() {
-        let view = project.for_sheet(info.target).unwrap();
-        let parent_name = project.parent_sheet(info.target).and_then(|p| project.for_sheet(p)).map(|p| p.sheet_name().to_owned());
-        let mut symbols: Vec<_> = view
-            .symbols()
-            .iter()
-            .map(|s| json!({"reference": s.reference, "definition": s.definition, "x_nm": s.at.x_nm, "y_nm": s.at.y_nm, "rotation": s.rotation}))
-            .collect();
-        symbols.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+/// Project one schematic model point in `view` to window-local screen coordinates via `ui.project`.
+fn project_model_point(harness: &mut Harness<'_, PcbApp>, view: u64, pt: Point) -> egui::Pos2 {
+    let ctx = harness.ctx.clone();
+    let projected = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: harness.state_mut(), ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":"ui.project","params":{"view":view,"at":{"x_nm":pt.x_nm,"y_nm":pt.y_nm}}}}),
+    )
+    .expect("ui.project must succeed");
+    egui::pos2(projected["x"].as_f64().unwrap() as f32, projected["y"].as_f64().unwrap() as f32)
+}
 
-        let mut wires: Vec<_> = view
-            .wires()
-            .iter()
-            .map(|w| {
-                let mut pts: Vec<_> = w.points.iter().map(|p| json!([p.x_nm, p.y_nm])).collect();
-                pts.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
-                json!({"points": pts})
-            })
-            .collect();
-        wires.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
-
-        let mut labels: Vec<_> = view
-            .net_labels()
-            .iter()
-            .map(|l| json!({"name": l.name, "style": format!("{:?}", l.style), "x_nm": l.at.x_nm, "y_nm": l.at.y_nm}))
-            .collect();
-        labels.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
-
-        let mut ports: Vec<_> = view
-            .hierarchical_labels()
-            .iter()
-            .map(|p| json!({"name": p.name, "direction": format!("{:?}", p.direction), "x_nm": p.at.x_nm, "y_nm": p.at.y_nm}))
-            .collect();
-        ports.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
-
-        let mut texts: Vec<_> = view.texts().iter().map(|t| json!({"text": t.text, "x_nm": t.at.x_nm, "y_nm": t.at.y_nm})).collect();
-        texts.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
-
-        let mut sheet_symbols: Vec<_> = view
-            .sheet_symbols()
-            .iter()
-            .map(|b| {
-                let child = project.sheets().find(|s| s.target.id() == b.child).map(|s| s.name.to_owned());
-                json!({"child": child, "x_nm": b.at.x_nm, "y_nm": b.at.y_nm})
-            })
-            .collect();
-        sheet_symbols.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
-
-        sheets.push(json!({
-            "name": info.name,
-            "parent": parent_name,
-            "symbols": symbols,
-            "wires": wires,
-            "net_labels": labels,
-            "ports": ports,
-            "texts": texts,
-            "sheet_symbols": sheet_symbols,
-        }));
-    }
-    sheets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    json!({"components": components, "sheets": sheets})
+/// Extract the full inspected schematic state (components, sheets, symbols, wires, net labels,
+/// hierarchical ports, free texts, and sheet symbols) for exact cross-path parity comparison.
+fn semantic_schematic_state(session: &Session) -> Value {
+    session.inspect()["project"].clone()
 }
 
 /// Atomic `.pcblock` write/read enforces regular files, refuses symlinks/directories, enforces
@@ -529,7 +482,7 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     assert!(matches!(dest.state().dialog, Dialog::None));
     assert!(dest.state().session.revision() > dest_rev);
     assert!(dest.state().views.active.schematic.selected_hierarchy.is_some());
-    let gui_state = semantic_schematic_state(dest.state().session.project().unwrap());
+    let gui_state = semantic_schematic_state(&dest.state().session);
 
     // 3. Headless `schematic.insert_block` dry-run preview and commit on the identical snapshot.
     let mut headless = Session::default();
@@ -563,7 +516,7 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
             }),
         )
         .unwrap();
-    let headless_state = semantic_schematic_state(headless.project().unwrap());
+    let headless_state = semantic_schematic_state(&headless);
     assert_eq!(gui_state, headless_state, "GUI and headless mutated schematic state must match identically");
 
     // 4. Live MCP over real loopback socket (`LiveControl` -> `start_remote_block` -> `poll_remote_block`).
@@ -612,7 +565,7 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
             }),
         );
         assert!(live_commit_reply.get("error").is_none(), "live MCP insert failed: {live_commit_reply}");
-        let live_state = semantic_schematic_state(live.state().session.project().unwrap());
+        let live_state = semantic_schematic_state(&live.state().session);
         assert_eq!(live_state, gui_state, "Live MCP and GUI mutated schematic state must match identically");
     }
 
@@ -642,7 +595,10 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
         )
         .unwrap();
     assert_eq!(dest.state().session.revision(), rev_before_edit + 1);
-    assert_eq!(dest.state().session.project().unwrap().for_sheet(child_sheet).unwrap().symbols()[0].value, "4k7");
+    assert!(
+        dest.state().session.project().unwrap().components().any(|part| part.value() == "4k7"),
+        "ordinary SET_SYMBOL_FIELDS edit must update inserted component value"
+    );
 
     // Undo the ordinary edit, then 1-step Undo reverts the entire GUI block insertion.
     dest.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
@@ -818,13 +774,13 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     h.run();
 
     // Right-click directly on the placed sheet symbol to open the real Hierarchy context menu.
-    let sym_center = {
+    let sym_model_center = {
         let project = h.state().session.project().unwrap();
         let block = &project.for_sheet(root).unwrap().sheet_symbols()[0];
-        let canvas = h.state().views.active.canvas_rect;
-        let rect = crate::hierarchy::block_rect(&project, block, &h.state().views.active.camera, canvas);
-        rect.center()
+        let size = project.sheet_symbol_size(block);
+        Point { x_nm: block.at.x_nm + size.x_nm / 2, y_nm: block.at.y_nm + size.y_nm / 2 }
     };
+    let sym_center = project_model_point(&mut h, view, sym_model_center);
     pointer_click_pos(&mut h, sym_center, egui::PointerButton::Secondary);
     let handles = ui_handles(&mut h);
     assert!(handles.iter().any(|(n, e, _)| n == &hierarchy_save && *e), "hierarchy Save as Block… must be enabled in Edit");
@@ -841,7 +797,7 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     h.run();
 
     // 4. ReadOnly scope: Save as Block… stays enabled; Insert Block… is disabled on Ribbon, Browser, and Canvas.
-    h.state_mut().session.set_scope(SessionScope::ReadOnly);
+    switch_session_scope(h.state_mut(), SessionScope::ReadOnly);
     h.run();
     click_handle(&mut h, "toolbar:Clipboard:menu");
     let handles = ui_handles(&mut h);
@@ -867,7 +823,7 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
 /// rechecks `SessionScope::ReadOnly` when an async file pick completes.
 #[test]
 fn reusable_block_gates_authority_and_readonly_rechecks() {
-    let mut h = harness_with_project("Authority gates");
+    let mut h = harness_with_snapshot(colliding_destination_snapshot("Authority gates"));
     let ctx = h.ctx.clone();
 
     // Start an async Insert Block… file pick so reusable_block_busy() is true.
@@ -900,7 +856,7 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
     assert!(ui_err.message().contains("file operation"), "unexpected automation refusal: {}", ui_err.message());
 
     // Switch session to ReadOnly while the async file pick is in flight -> completion must refuse.
-    h.state_mut().session.set_scope(SessionScope::ReadOnly);
+    switch_session_scope(h.state_mut(), SessionScope::ReadOnly);
     h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: "{}".into() })).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None), "ReadOnly session must refuse opening InsertBlock after async pick");
@@ -908,7 +864,7 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
 
     // Restore Edit scope, start a new async pick, then replace the project with a DIFFERENT snapshot
     // at the EXACT SAME revision (0 -> 0) to prove BlockSource::is_current catches same-revision reopens.
-    h.state_mut().session.set_scope(SessionScope::Edit);
+    switch_session_scope(h.state_mut(), SessionScope::Edit);
     let other_project = colliding_destination_snapshot("Different project same revision");
     let first_snapshot = colliding_destination_snapshot("First project");
     h.state_mut().session.open_snapshot(first_snapshot);

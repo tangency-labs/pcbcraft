@@ -3367,6 +3367,7 @@ mod package_completion_tests {
         assert_eq!(app.session.revision(), redo_revision + 1);
     }
 
+    /// Poll `poll_remote_block` in a tight bounded loop until the deferred block reply arrives.
     fn poll_block_until_reply(app: &mut PcbApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

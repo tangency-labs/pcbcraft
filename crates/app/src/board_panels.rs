@@ -26,6 +26,7 @@ impl PcbApp {
         let input = self.views.active.input(&self.session);
         let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
         let can_close_project = self.can_close_document();
+        let block_actions = self.block_menu_availability();
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
         let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
@@ -39,7 +40,6 @@ impl PcbApp {
         let mut setup_open = false;
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
-        let block_actions = self.block_menu_availability();
         let (browser, collapse) = if self.browser.open {
             workspace::named_floating_card(
                 ui,

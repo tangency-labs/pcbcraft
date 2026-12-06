@@ -2217,6 +2217,7 @@ impl PcbApp {
                         let highlight = self.views.schematic_paint_highlight(self.views.active.id(), &self.session);
                         let net = self.views.net_probe_for(self.views.active.id(), &self.session).and_then(|probe| probe.schematic.clone());
                         let edited = self.views.active.schematic.text_edit.as_ref().map(|edit| edit.target.clone());
+                        let block_actions = self.block_menu_availability();
                         let click = schematic_canvas::show(
                             ui,
                             project,
@@ -2243,7 +2244,7 @@ impl PcbApp {
                             &self.views.active.schematic.wire_draft,
                             &label,
                             edited.as_ref(),
-                            self.block_menu_availability(),
+                            block_actions,
                         );
                         self.show_inline_text(ui, project);
                         return click;

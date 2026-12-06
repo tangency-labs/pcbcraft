@@ -293,6 +293,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             &Draft::default(),
             "Schematic canvas",
             None,
+            (true, true),
         );
     });
     output.textures_delta.clear();
