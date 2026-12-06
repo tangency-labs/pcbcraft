@@ -458,12 +458,9 @@ fn polygon_pad_measures_actual_rotated_copper_bounds() -> Result<(), Box<dyn std
     let h0 = 700_000 + stroke_nm;
     footprint.pads[0].shape = PadShape::Polygon { points, stroke_nm };
 
-    for (rotation, cx, cy, w, h) in [
-        (0, 150_001, 50_000, w0, h0),
-        (90, 50_000, -150_001, h0, w0),
-        (180, -150_001, -50_000, w0, h0),
-        (270, -50_000, 150_001, h0, w0),
-    ] {
+    for (rotation, cx, cy, w, h) in
+        [(0, 150_001, 50_000, w0, h0), (90, 50_000, -150_001, h0, w0), (180, -150_001, -50_000, w0, h0), (270, -50_000, 150_001, h0, w0)]
+    {
         footprint.pads[0].rotation = rotation;
         let report = deviation(&footprint, &pattern)?;
         assert_eq!(report.lands[0], expected("1", cx, cy, w - left.width_nm, h - left.height_nm), "rotation {rotation}");
@@ -487,10 +484,8 @@ fn polygon_pad_measures_actual_rotated_copper_bounds() -> Result<(), Box<dyn std
         stroke_nm: -1,
     };
     assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
-    footprint.pads[0].shape = PadShape::Polygon {
-        points: [Point { x_nm: -10, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 10, y_nm: 0 }].into(),
-        stroke_nm: 0,
-    };
+    footprint.pads[0].shape =
+        PadShape::Polygon { points: [Point { x_nm: -10, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 10, y_nm: 0 }].into(), stroke_nm: 0 };
     assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
     Ok(())
 }
@@ -626,13 +621,7 @@ fn trapezoid_pad_measures_taper_offset_and_rotation() -> Result<(), Box<dyn std:
     let y_half = 750_000.0 - 50_000.0 * std::f64::consts::SQRT_2;
     assert_eq!(
         deviation(&footprint, &pattern)?.lands[0],
-        expected(
-            "1",
-            ((x0 + x1) * 0.5).round() as i64,
-            0,
-            (x1 - x0).round() as i64 - left.width_nm,
-            (2.0 * y_half).round() as i64 - left.height_nm,
-        )
+        expected("1", ((x0 + x1) * 0.5).round() as i64, 0, (x1 - x0).round() as i64 - left.width_nm, (2.0 * y_half).round() as i64 - left.height_nm)
     );
 
     // A padstack mounting override carrying a trapezoid takes precedence over a matching default rectangle.
