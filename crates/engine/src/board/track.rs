@@ -1008,13 +1008,26 @@ impl IslandBuilder {
     /// to check before publishing any edit.
     pub(super) fn complete(lands: &[Land], tracks: &[Track], vias: &[Via], pad_contacts: Option<&DirectPadTies>) -> Self {
         let mut builder = Self::new(lands, tracks, vias);
-        while !builder.step(usize::MAX) {}
-        if let Some(ties) = pad_contacts {
-            builder.begin_pad_contacts();
-            builder.install_direct_pad_ties(lands, ties);
-            while !builder.step_pads(lands.len(), usize::MAX) {}
-        }
+        builder.finish_with_pads(lands, pad_contacts);
         builder
+    }
+
+    /// Finish mixed-geometry contact enumeration (pads, straight tracks, vias and circular arcs),
+    /// with optional direct pad contacts. Fails closed on invalid arc geometry.
+    pub(super) fn complete_with_arcs(items: CopperItems<'_>, pad_contacts: Option<&DirectPadTies>) -> Result<Self, String> {
+        let mut builder = Self::try_with_arcs(items)?;
+        builder.finish_with_pads(items.lands, pad_contacts);
+        Ok(builder)
+    }
+
+    /// Run the routed contact walk and optional direct pad pass to completion.
+    fn finish_with_pads(&mut self, lands: &[Land], pad_contacts: Option<&DirectPadTies>) {
+        while !self.step(usize::MAX) {}
+        if let Some(ties) = pad_contacts {
+            self.begin_pad_contacts();
+            self.install_direct_pad_ties(lands, ties);
+            while !self.step_pads(lands.len(), usize::MAX) {}
+        }
     }
 
     /// The same builder forced onto one path, to check that both give the same islands.
@@ -1290,7 +1303,7 @@ fn short(project: &Project, added: &BTreeSet<Uuid>) -> Option<(String, String)> 
 }
 
 /// Skip bridge validation on ordinary boards and boards with only unused tie definitions.
-fn has_placed_net_ties(project: &Project) -> bool {
+pub(super) fn has_placed_net_ties(project: &Project) -> bool {
     let board = &project.board;
     board.definitions.values().any(|definition| !definition.net_ties.is_empty())
         && board.footprints().iter().any(|footprint| board.definition_for(footprint).is_some_and(|definition| !definition.net_ties.is_empty()))
@@ -1298,7 +1311,7 @@ fn has_placed_net_ties(project: &Project) -> bool {
 
 /// Reject an unauthorized candidate bridge contact if the edit changed either endpoint
 /// or changed the ordinary connectivity that had previously allowed the contact.
-fn validate_tie_contacts(
+pub(super) fn validate_tie_contacts(
     before: &Project,
     target: super::view::BoardTarget,
     geometry: &super::clearance::BoardGeometry,

@@ -586,6 +586,7 @@ fn clipboard_combines_arcs_and_filled_silkscreen_in_format_14() {
 
     // Text and fill select /13 without arcs; a mixed selection must preserve all three in /14.
     let mut selection = BoardSelection { drawings: [label.id, drawing.id].into(), ..Default::default() };
+    let mut three_kind_text = String::new();
     for format in ["pcbcraft-clipboard/13", "pcbcraft-clipboard/14"] {
         if format == "pcbcraft-clipboard/14" {
             selection.arcs.insert(arc.id);
@@ -596,14 +597,27 @@ fn clipboard_combines_arcs_and_filled_silkscreen_in_format_14() {
         assert_eq!(envelope["format"], format);
         assert!(envelope["drawings"].as_array().unwrap().iter().any(|d| d["text"]["content"] == "R1"));
         assert_eq!(BoardFragment::from_text(text).unwrap().to_text().unwrap(), text);
+        if format == "pcbcraft-clipboard/14" {
+            three_kind_text = text.to_owned();
+        }
         envelope["format"] = json!(if selection.arcs.is_empty() { "pcbcraft-clipboard/14" } else { "pcbcraft-clipboard/13" });
         assert!(BoardFragment::from_text(&envelope.to_string()).is_err());
     }
 
+    let three_kind_env: Value = serde_json::from_str(&three_kind_text).unwrap();
+    let anchor: Point = serde_json::from_value(three_kind_env["anchor"].clone()).unwrap();
     let at = Point { x_nm: 35_000_000, y_nm: 35_000_000 };
-    s.apply(PASTE, &json!({"board": target.board, "text": text, "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()})).unwrap();
+    let expected_label_pos = Point { x_nm: label.points[0].x_nm - anchor.x_nm + at.x_nm, y_nm: label.points[0].y_nm - anchor.y_nm + at.y_nm };
+    s.apply(PASTE, &json!({"board": target.board, "text": three_kind_text, "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()}))
+        .unwrap();
     assert_eq!(view(&s).drawings().iter().filter(|d| d.filled).count(), 2);
     assert_eq!(view(&s).arc_tracks().len(), 2);
+    let pasted_labels: Vec<_> = view(&s).drawings().into_iter().filter(|d| d.text.as_ref().is_some_and(|t| t.content == "R1")).collect();
+    assert_eq!(pasted_labels.len(), 2);
+    assert!(
+        pasted_labels.iter().any(|d| d.id != label.id && d.points == vec![expected_label_pos]),
+        "expected pasted R1 label at {expected_label_pos:?}, got {pasted_labels:?}"
+    );
 }
 
 /// Mixed arc + non-arc cut and delete remove all selected items in one Undo step, keep
@@ -770,4 +784,280 @@ fn transform_arc_tracks_preview_and_apply_on_relation_bearing_board() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_bytes);
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), applied_bytes);
+}
+
+/// Composed `pcb.transform_arc_tracks` checks only the final points against the native coordinate
+/// limit, accepting valid placements whose intermediate mirror/rotation point exceeds the limit
+/// while rejecting final points outside the limit and keeping standalone helper checks intact.
+#[test]
+fn transform_arc_tracks_allows_out_of_bounds_intermediate_points_when_final_is_in_bounds() {
+    let (mut s, mut arc) = fixture();
+    let limit = crate::MAX_CENTER_NM;
+    arc.center = Point { x_nm: limit - 1_000_000, y_nm: 0 };
+    arc.start = Point { x_nm: limit, y_nm: 0 };
+    arc.end = Point { x_nm: limit - 1_000_000, y_nm: 1_000_000 };
+    arc.direction = Direction::Clockwise;
+
+    let anchor = Point { x_nm: -limit, y_nm: 0 };
+    // Standalone helpers keep their bound checks for direct callers.
+    assert_invalid_params(arc.rotated_quarter_turns(anchor, 2).unwrap_err(), "coordinate bounds");
+    assert_invalid_params(arc.mirrored(anchor, crate::schematic::MirrorAxis::Horizontal).unwrap_err(), "coordinate bounds");
+
+    s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
+    let board = view(&s).target.board;
+
+    // 180° about (-L, 0) temporarily places start at (-3L, 0), then dx = +2L lands at (-L, 0).
+    let req = |rev, dx_nm, dry_run| {
+        json!({
+            "board": board,
+            "expected_revision": rev,
+            "arcs": [arc.id],
+            "anchor": anchor,
+            "rotation": 180,
+            "dx_nm": dx_nm,
+            "dy_nm": 0,
+            "dry_run": dry_run
+        })
+    };
+    let preview = s.execute(TRANSFORM_ARCS, &req(s.revision(), 2 * limit, true)).unwrap();
+    assert_eq!(preview["arc_tracks"]["changed"], true);
+    let expected_rot = ArcTrack {
+        center: Point { x_nm: -limit + 1_000_000, y_nm: 0 },
+        start: Point { x_nm: -limit, y_nm: 0 },
+        end: Point { x_nm: -limit + 1_000_000, y_nm: -1_000_000 },
+        ..arc.clone()
+    };
+    assert_eq!(preview["arc_tracks"]["after"], json!([expected_rot]));
+
+    // A final point 1 nm outside the bound still fails in both preview and apply.
+    for dry_run in [true, false] {
+        assert_invalid_params(s.execute(TRANSFORM_ARCS, &req(s.revision(), 2 * limit - 1, dry_run)).unwrap_err(), "coordinate bounds");
+    }
+
+    // Apply publishes the exact rotated+translated placement, then undo restores the original.
+    s.execute(TRANSFORM_ARCS, &req(s.revision(), 2 * limit, false)).unwrap();
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&expected_rot));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&arc));
+
+    // Mirror across (-L, 0) + translate +2L also succeeds when the final placement is in bounds.
+    let mirror_req = |rev, dry_run| {
+        json!({
+            "board": board,
+            "expected_revision": rev,
+            "arcs": [arc.id],
+            "anchor": anchor,
+            "mirror": "horizontal",
+            "dx_nm": 2 * limit,
+            "dy_nm": 0,
+            "dry_run": dry_run
+        })
+    };
+    let expected_mirror = ArcTrack {
+        center: Point { x_nm: -limit + 1_000_000, y_nm: 0 },
+        start: Point { x_nm: -limit, y_nm: 0 },
+        end: Point { x_nm: -limit + 1_000_000, y_nm: 1_000_000 },
+        direction: Direction::Counterclockwise,
+        ..arc.clone()
+    };
+    let mirror_preview = s.execute(TRANSFORM_ARCS, &mirror_req(s.revision(), true)).unwrap();
+    assert_eq!(mirror_preview["arc_tracks"]["after"], json!([expected_mirror]));
+    s.execute(TRANSFORM_ARCS, &mirror_req(s.revision(), false)).unwrap();
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&expected_mirror));
+}
+
+/// `pcb.transform_arc_tracks` runs net-tie bridge-contact validation in both preview (`dry_run`)
+/// and apply, rejecting a transform that moves an arc onto an unauthorized net-tie bridge.
+#[test]
+fn transform_arc_tracks_rejects_unauthorized_net_tie_bridge_contact_in_preview_and_apply() {
+    use crate::board::{
+        definition::USER_ARTWORK_FORMAT,
+        pad_groups::Group,
+        rules::SET_RULES,
+        user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+    };
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+
+    let mut s = crate::board::track::tests::routed_fixture();
+    let mut project = s.snapshot().unwrap();
+    let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+    {
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        definition.pads[0].center = pt(-1_000_000, 0);
+        definition.pads[1].center = pt(1_000_000, 0);
+        definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+        definition.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+            shape: Graphic {
+                geometry: Geometry::Rectangle { min: pt(-900_000, -100_000), max: pt(900_000, 100_000) },
+                stroke_nm: 0,
+                fill: Fill::Solid,
+            },
+        });
+    }
+    s.open_snapshot(project);
+    let target = view(&s).target;
+    let mut rules = view(&s).effective_rules().values;
+    rules.clearance_nm = 0;
+    s.apply(SET_RULES, &json!({"board": target.board, "rules": rules, "expected_revision": s.revision()})).unwrap();
+
+    let at = view(&s).footprints().next().unwrap().position;
+    let layer = crate::board::track::tests::copper_layers(&s)[0];
+    // Unassigned arc well clear of both pads and the bridge; translating dy = -5_000_000
+    // lands its start on the bridge while staying clear of both member pads at at.x ± 1 mm.
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa301),
+        layer,
+        width_nm: 250_000,
+        center: pt(at.x_nm, at.y_nm + 5_350_000),
+        start: pt(at.x_nm, at.y_nm + 5_150_000),
+        end: pt(at.x_nm + 200_000, at.y_nm + 5_350_000),
+        direction: Direction::Clockwise,
+    };
+    s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+
+    for dry_run in [true, false] {
+        let err = s
+            .execute(
+                TRANSFORM_ARCS,
+                &json!({
+                    "board": target.board,
+                    "expected_revision": rev,
+                    "arcs": [arc.id],
+                    "dy_nm": -5_000_000,
+                    "dry_run": dry_run
+                }),
+            )
+            .unwrap_err();
+        assert_invalid_params(err, "unauthorized contact with net tie");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+
+    // Moving the same arc to a clear position still succeeds.
+    s.execute(TRANSFORM_ARCS, &json!({"board": target.board, "expected_revision": rev, "arcs": [arc.id], "dy_nm": 1_000_000})).unwrap();
+    assert_eq!(view(&s).arc_tracks()[0].start, pt(at.x_nm, at.y_nm + 6_150_000));
+}
+
+/// On a relation-bearing arc board, deleting a straight spur attached to a relation-named island
+/// shorted via a surviving arc must refuse with `affected_short`, while an unrelated deletion
+/// leaving that shorted island untouched still succeeds.
+#[test]
+fn relation_island_short_check_includes_surviving_arcs() {
+    use crate::board::relations::tests::{add, origin, pick, run};
+
+    let mut s = crate::board::track::tests::routed_fixture();
+    let layer = crate::board::track::tests::copper_layers(&s)[0];
+    let target = view(&s).target;
+    let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+    // Pick two pads on distinct nets where footprint 0 is named by a relation.
+    let fps: Vec<_> = view(&s).footprints().collect();
+    let pad_a = fps[0].pads.iter().find(|p| p.net_membership.is_some()).unwrap();
+    let pad_b = fps
+        .iter()
+        .flat_map(|f| f.pads.iter())
+        .find(|p| p.net_membership.is_some() && p.net_membership != pad_a.net_membership && p.center.y_nm == pad_a.center.y_nm)
+        .or_else(|| fps.iter().flat_map(|f| f.pads.iter()).find(|p| p.net_membership.is_some() && p.net_membership != pad_a.net_membership))
+        .unwrap();
+    let (pa, pb) = (pad_a.center, pad_b.center);
+
+    // Add a relation referencing footprint 0, a straight spur on pad_a, and an unrelated distant track.
+    let fp0 = pick(&mut s, 0, "fp.origin", None);
+    add(&mut s, "horizontal", origin(), fp0);
+    let spur_end = pt(pa.x_nm, pa.y_nm - 3_000_000);
+    crate::board::track::tests::route(&mut s, layer, &[pa, spur_end]).unwrap();
+    let spur_id = view(&s).tracks().iter().find(|t| t.start == spur_end || t.end == spur_end).unwrap().id;
+    let distant_a = pt(0, 45_000_000);
+    let distant_b = pt(5_000_000, 45_000_000);
+    crate::board::track::tests::route(&mut s, layer, &[distant_a, distant_b]).unwrap();
+    let distant_id = view(&s).tracks().iter().find(|t| t.start == distant_a || t.end == distant_a).unwrap().id;
+
+    // Install a pre-existing surviving semicircle arc bridging pad_a and pad_b directly
+    // (simulating an opened board with a pre-existing arc short on the relation island).
+    let mid = pt((pa.x_nm + pb.x_nm) / 2, (pa.y_nm + pb.y_nm) / 2);
+    let bridge_arc =
+        ArcTrack { id: Uuid::from_u128(0xa401), layer, width_nm: 250_000, center: mid, start: pa, end: pb, direction: Direction::Clockwise };
+    let mut project = s.snapshot().unwrap();
+    Arc::make_mut(&mut Arc::make_mut(&mut project).board).arcs.push(bridge_arc);
+    s.open_snapshot(project);
+
+    // Deleting the spur attached to pad_a marks the relation-named island; the surviving arc
+    // joins pad_a and pad_b, so the relation finalizer must refuse with `affected_short` on
+    // both direct delete and relation preview.
+    let before = s.snapshot().unwrap();
+    let err = run(&mut s, DELETE, json!({"board": target.board, "items": {"tracks": [spur_id]}})).unwrap_err();
+    assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+    let preview_err = run(
+        &mut s,
+        crate::board::relations::commands::PREVIEW,
+        json!({"intent": {"command": DELETE, "params": {"board": target.board, "items": {"tracks": [spur_id]}}}}),
+    )
+    .unwrap_err();
+    assert_eq!(preview_err.details()["reason"], "affected_short", "{preview_err:?}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // An unrelated deletion that leaves the shorted island untouched still succeeds.
+    run(&mut s, DELETE, json!({"board": target.board, "items": {"tracks": [distant_id]}})).unwrap();
+    assert!(!view(&s).tracks().iter().any(|t| t.id == distant_id));
+    assert!(view(&s).tracks().iter().any(|t| t.id == spur_id));
+}
+
+/// `pcb.preview_relation` and `pcb.apply_relation_preview` admit arc-aware intents (`pcb.move_items`,
+/// `pcb.delete_items`, `pcb.cut`) on arc boards while still refusing non-arc-aware intents with
+/// `arc_board`, keeping the published preview schema and runtime guard consistent.
+#[test]
+fn preview_relation_admits_arc_aware_intents_and_refuses_non_arc_intents() {
+    use crate::board::relations::commands::{APPLY, PREVIEW};
+    use crate::board::relations::tests::{add, origin, pick, run};
+
+    let mut s = crate::board::track::tests::routed_fixture();
+    let layer = crate::board::track::tests::copper_layers(&s)[0];
+    let target = view(&s).target;
+    let fp0_id = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let fp1_id = format!("footprint-{}", s.project().unwrap().board.footprints()[1].id);
+    let fp0 = pick(&mut s, 0, "fp.origin", None);
+    let row = add(&mut s, "horizontal", origin(), fp0);
+
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa501),
+        layer,
+        width_nm: 250_000,
+        center: Point { x_nm: 0, y_nm: 35_000_000 },
+        start: Point { x_nm: 5_000_000, y_nm: 35_000_000 },
+        end: Point { x_nm: 0, y_nm: 40_000_000 },
+        direction: Direction::Clockwise,
+    };
+    run(&mut s, SET_ARCS, json!({"board": target.board, "arcs": [arc]})).unwrap();
+    assert!(s.available(PREVIEW));
+    assert!(!s.available(APPLY));
+
+    // Non-arc-aware intents still fail with `arc_board` and create no review token.
+    let bad_intent =
+        json!({"command": crate::SET_FOOTPRINT_TRANSFORM, "params": {"footprint": fp1_id, "x_nm": 9_000_000, "y_nm": 2_000_000, "rotation": 0}});
+    let err = run(&mut s, PREVIEW, json!({"intent": bad_intent})).unwrap_err();
+    assert_eq!(err.details()["reason"], "arc_board");
+    assert!(!s.available(APPLY));
+
+    // Arc-aware `pcb.move_items` with `items.arcs` previews and applies cleanly on an arc board.
+    let move_intent = json!({"command": MOVE_ITEMS, "params": {"board": target.board, "items": {"arcs": [arc.id]}, "dx_nm": 1_000_000, "dy_nm": 0}});
+    let move_preview = run(&mut s, PREVIEW, json!({"intent": move_intent})).unwrap()["relation_preview"].clone();
+    assert!(s.available(APPLY));
+    run(&mut s, APPLY, json!({"token": move_preview["token"], "accept_loss": [], "confirm_remaps": []})).unwrap();
+    assert_eq!(view(&s).arc_tracks()[0].center, Point { x_nm: 1_000_000, y_nm: 35_000_000 });
+    assert!(!s.available(APPLY));
+
+    // Arc-aware `pcb.cut` of a relation-referenced footprint + arc discloses `would_lose`,
+    // and applying with `accept_loss` publishes the deletion and returns a `/14` clipboard.
+    let cut_intent = json!({"command": CUT, "params": {"board": target.board, "items": {"footprints": [fp0_id], "arcs": [arc.id]}}});
+    let cut_preview = run(&mut s, PREVIEW, json!({"intent": cut_intent})).unwrap()["relation_preview"].clone();
+    assert_eq!(cut_preview["disclosure"]["losses"][0]["id"], row);
+    let applied = run(&mut s, APPLY, json!({"token": cut_preview["token"], "accept_loss": [row], "confirm_remaps": []})).unwrap();
+    let clip: Value = serde_json::from_str(applied["clipboard"].as_str().unwrap()).unwrap();
+    assert_eq!(clip["format"], "pcbcraft-clipboard/14");
+    assert!(view(&s).arc_tracks().is_empty());
+    assert_eq!(s.project().unwrap().board.footprints().len(), 2);
 }

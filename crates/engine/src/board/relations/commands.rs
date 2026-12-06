@@ -174,6 +174,11 @@ const SOURCES: &[Source] = &[
 ];
 
 impl Source {
+    /// Whether this preview intent supports boards containing circular copper arcs.
+    fn supports_arcs(self) -> bool {
+        matches!(self, Self::BoardCut | Self::BoardDelete | Self::Move)
+    }
+
     /// Map only enumerated commands to their native handlers; never execute arbitrary requests.
     fn id(self) -> &'static str {
         match self {
@@ -404,8 +409,8 @@ impl Session {
                 && match command {
                     LIST | FEATURES => true,
                     ADD | EDIT | DELETE => p.board.arcs.is_empty() && p.board.teardrops.is_empty(),
-                    PREVIEW => p.board.arcs.is_empty(),
-                    APPLY => p.board.arcs.is_empty() && self.current_relation_preview().is_some(),
+                    PREVIEW => true,
+                    APPLY => self.current_relation_preview().is_some(),
                     _ => false,
                 }
         })
@@ -482,8 +487,8 @@ impl Session {
     /// intent before resolving or defaulting addresses so required targets cannot be inferred.
     fn preview_relation(&mut self, params: &Value, limit: usize) -> Result<Value, CommandError> {
         self.check_revision(params)?;
-        let Intent { command, params: args } = super::wire::object(params["intent"].clone()).map_err(invalid)?;
-        let command = command.id();
+        let Intent { command: source, params: args } = super::wire::object(params["intent"].clone()).map_err(invalid)?;
+        let command = source.id();
         let native = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?;
         let mut args = Value::Object(args);
         args["expected_revision"] = json!(self.revision);
@@ -493,7 +498,7 @@ impl Session {
         args.remove("expected_revision");
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(args.get("board").and_then(Value::as_str))?;
-        if !snapshot.board.arcs.is_empty() {
+        if !snapshot.board.arcs.is_empty() && !source.supports_arcs() {
             return Err(transaction::reason("arc_board", crate::board::arc::UNSUPPORTED, Value::Null));
         }
         if native.params.iter().any(|p| p.name == "board") && args.get("board").is_none_or(Value::is_string) {

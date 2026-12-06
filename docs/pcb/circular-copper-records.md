@@ -95,11 +95,17 @@ derived `net`, `net_id`, `net_status` and `connected_to_pad` as straight tracks 
 [resolved nets of routed copper](../automation/board-commands.md#resolved-nets-of-routed-copper)).
 `pcb.transform_arc_tracks`, `pcb.move_items` and board clipboard commands
 (`pcb.copy`, `pcb.cut`, `pcb.paste`, `pcb.delete_items`) also support circular
-arcs directly while enforcing bounds and copper short checks.
+arcs directly while enforcing coordinate and size bounds. `pcb.transform_arc_tracks`
+and `pcb.move_items` check edited copper for shorts, and `pcb.transform_arc_tracks`
+also rejects newly unauthorized net-tie bridge contacts. `pcb.paste` checks the
+added copper for shorts separately. `pcb.copy` captures and serializes the
+selection without a copper short check; `pcb.cut` and `pcb.delete_items` remove
+the selected items and check affected relation islands on relation-bearing boards.
 
 PCB Layout draws circular tracks with bounded screen-space sampling and supports
-pan, zoom, Fit, and layer visibility. If the board also contains saved teardrop
-intents, PCB Layout shows an unsupported-geometry notice in place of the canvas.
+pan, zoom, Fit, and layer visibility. A saved board containing both circular
+arcs and teardrop intents is rejected during native decoding when opening the
+project.
 **Pour copper** can refill authored zones on an arc-bearing board. Fill clears
 foreign and unassigned arcs on their own copper layer and includes same-net
 arc contacts in the derived connectivity. It uses curved geometry and round

@@ -321,8 +321,8 @@ arcs with any of the pinned features in the table is refused. Without arcs,
 text drawings select `pcbcraft-clipboard/13`, even alongside filled drawings;
 filled drawings without text keep `pcbcraft-clipboard/12`. Engine and MCP paste rotate
 arcs in exact integer quarter turns; PCB Layout renders arc boards view-only
-(without canvas picking or editing), and boards with both arcs and teardrops
-show an unsupported-geometry notice.
+(without canvas picking or editing), while a saved board containing both arcs
+and teardrops is rejected during native decoding when opening the project.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`

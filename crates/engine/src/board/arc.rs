@@ -146,6 +146,28 @@ impl ArcTrack {
         Ok(next)
     }
 
+    /// Apply optional reflection across `anchor`, counterclockwise quarter-turn rotation about
+    /// `anchor`, and translation by `(dx_nm, dy_nm)` as one composed integer isometry, checking
+    /// native coordinate bounds only on the final points.
+    pub(crate) fn apply_transform(
+        &self,
+        anchor: Point,
+        mirror: Option<crate::schematic::MirrorAxis>,
+        turns: u8,
+        dx_nm: i64,
+        dy_nm: i64,
+    ) -> Result<Self, CommandError> {
+        let next = Self {
+            center: transform_point(self.center, anchor, mirror, turns, dx_nm, dy_nm)?,
+            start: transform_point(self.start, anchor, mirror, turns, dx_nm, dy_nm)?,
+            end: transform_point(self.end, anchor, mirror, turns, dx_nm, dy_nm)?,
+            direction: if mirror.is_some() { self.direction.flipped() } else { self.direction },
+            ..self.clone()
+        };
+        next.validate().map_err(CommandError::InvalidParams)?;
+        Ok(next)
+    }
+
     /// Apply the shared clipboard quarter-turn rotation and translation from `anchor` to `at`.
     /// The anchor, destination, source points and placed points must be within native coordinate bounds.
     pub fn transformed(&self, anchor: Point, at: Point, turns: u8) -> Result<Self, CommandError> {
@@ -161,6 +183,38 @@ impl ArcTrack {
         next.validate().map_err(CommandError::InvalidParams)?;
         Ok(next)
     }
+}
+/// Compose optional reflection across `anchor`, counterclockwise quarter-turn rotation about
+/// `anchor`, and translation on unchecked `i128` coordinates, validating only the final point.
+fn transform_point(
+    point: Point,
+    anchor: Point,
+    mirror: Option<crate::schematic::MirrorAxis>,
+    turns: u8,
+    dx_nm: i64,
+    dy_nm: i64,
+) -> Result<Point, CommandError> {
+    let dx = i128::from(point.x_nm) - i128::from(anchor.x_nm);
+    let dy = i128::from(point.y_nm) - i128::from(anchor.y_nm);
+    let (mx, my) = match mirror {
+        None => (dx, dy),
+        Some(crate::schematic::MirrorAxis::Horizontal) => (-dx, dy),
+        Some(crate::schematic::MirrorAxis::Vertical) => (dx, -dy),
+    };
+    let (rx, ry) = match turns % 4 {
+        0 => (mx, my),
+        1 => (my, -mx),
+        2 => (-mx, -my),
+        _ => (-my, mx),
+    };
+    let bounds = || CommandError::InvalidParams("arc transform exceeds coordinate bounds".into());
+    let x_nm = i64::try_from(i128::from(anchor.x_nm) + rx + i128::from(dx_nm)).map_err(|_| bounds())?;
+    let y_nm = i64::try_from(i128::from(anchor.y_nm) + ry + i128::from(dy_nm)).map_err(|_| bounds())?;
+    let next = Point { x_nm, y_nm };
+    if !crate::wire::valid_point(&next) {
+        return Err(bounds());
+    }
+    Ok(next)
 }
 /// Shift one integer point within native coordinate bounds.
 fn shift_point(point: Point, dx_nm: i64, dy_nm: i64) -> Result<Point, CommandError> {
@@ -315,17 +369,12 @@ impl Session {
         let turns = (params.get("rotation").and_then(Value::as_u64).unwrap_or(0) / 90) as u8;
         let mirror = params.get("mirror").and_then(Value::as_str).and_then(crate::schematic::MirrorAxis::parse);
         let mut arcs = project.board.arcs.clone();
+        let mut changed_arcs = BTreeSet::new();
         for arc in &mut arcs {
             if selected.contains(&arc.id) {
-                let mut updated = arc.clone();
-                if let Some(axis) = mirror {
-                    updated = updated.mirrored(anchor, axis)?;
-                }
-                if !turns.is_multiple_of(4) {
-                    updated = updated.rotated_quarter_turns(anchor, turns)?;
-                }
-                if dx_nm != 0 || dy_nm != 0 {
-                    updated = updated.translated(dx_nm, dy_nm)?;
+                let updated = arc.apply_transform(anchor, mirror, turns, dx_nm, dy_nm)?;
+                if updated != *arc {
+                    changed_arcs.insert(arc.id);
                 }
                 *arc = updated;
             }
@@ -343,7 +392,13 @@ impl Session {
         let diff =
             json!({"board":target.board,"before":before,"after":arcs,"changed":changed,"dry_run":dry_run,"geometry_supported":arcs.is_empty()});
         if changed {
-            let prepared = self.prepare_change(crate::clipboard::validate_candidate(next)?)?;
+            let next = crate::clipboard::validate_candidate(next)?;
+            if super::track::has_placed_net_ties(&next) {
+                let view = next.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+                let geometry = super::clearance::BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+                super::track::validate_tie_contacts(project, target, &geometry, &changed_arcs, &BTreeSet::new())?;
+            }
+            let prepared = self.prepare_change(next)?;
             if !dry_run {
                 self.publish(prepared);
             }
