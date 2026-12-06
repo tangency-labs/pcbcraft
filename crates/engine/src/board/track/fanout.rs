@@ -404,8 +404,16 @@ impl<'q> Planner<'q> {
                     first_block.get_or_insert(block);
                     continue;
                 }
-                let via =
-                    Via { id: crate::fresh_id()?, net_assignment: None, locked: false, at, diameter_nm, drill_nm, test_points: Default::default() };
+                let via = Via {
+                    id: crate::fresh_id()?,
+                    net_assignment: None,
+                    locked: false,
+                    protection: None,
+                    at,
+                    diameter_nm,
+                    drill_nm,
+                    test_points: Default::default(),
+                };
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer, width_nm, start: center, end: at };
                 self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;
                 self.overlay.add(stub.id, stub_contour, vec![layer], Some(index))?;

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:symbol:9",
+  "title": "PCBcraft published symbol definition, format 9",
+  "description": "Format 9 keeps format 8 and adds an optional source provenance record with kind, reference and locator, as footprints and parts carry. See symbol-schema.md for semantic checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "id",
+    "revision",
+    "name",
+    "reference_prefix",
+    "default_value",
+    "terminals",
+    "units"
+  ],
+  "properties": {
+    "format": {
+      "const": "pcbcraft-symbol/9"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/name"
+    },
+    "reference_prefix": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/reference_prefix"
+    },
+    "default_value": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/default_value"
+    },
+    "terminals": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/terminals"
+    },
+    "units": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/units"
+    },
+    "behavior": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/behavior"
+    },
+    "defaults": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/defaults"
+    },
+    "category": {
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/category"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/source"
+    }
+  }
+}
