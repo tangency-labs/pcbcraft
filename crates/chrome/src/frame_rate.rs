@@ -392,12 +392,11 @@ mod tests {
         state: &mut FrameRate,
     ) -> (Duration, Vec<crate::automation::Target>) {
         let input = egui::RawInput { screen_rect: Some(view), time: Some(time), predicted_dt: dt, ..Default::default() };
-        let mut out_delay = Duration::MAX;
-        let _ = ctx.run_ui(input, |ui| {
+        let output = ctx.run_ui(input, |ui| {
             crate::automation::begin(ui.ctx(), true);
             paint(ui, view, covered, nav_bars, enabled, details, FrameMeta { frame_ms: 4.2, renderer: "Vulkan · Test GPU" }, state);
-            out_delay = ui.ctx().viewport(|vp| vp.output.repaint_delay);
         });
+        let out_delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         let targets = crate::automation::targets(ctx);
         (out_delay, targets)
     }
@@ -479,17 +478,17 @@ mod tests {
 
     #[test]
     fn box_width_stays_fixed_across_rate_changes() {
-        let ctx = Context::default();
-        crate::theme::apply(&ctx, true);
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
         let mut details = false;
         let mut widths = Vec::new();
-        for (time, dt) in [(1.0, 1.0 / 9.0), (2.0, 1.0 / 60.0), (3.0, 1.0 / 125.0), (5.0, 2.0)] {
+        for dt in [1.0 / 9.0, 1.0 / 60.0, 1.0 / 125.0, 2.0] {
+            let ctx = Context::default();
+            crate::theme::apply(&ctx, true);
             let mut state = FrameRate::default();
             if dt > IDLE_AFTER {
                 state.record(1.0 / 60.0);
             }
-            let (_, targets) = run_frame(&ctx, time, dt as f32, view, &[], &[], true, &mut details, &mut state);
+            let (_, targets) = run_frame(&ctx, 1.0, dt as f32, view, &[], &[], true, &mut details, &mut state);
             let readout = targets.iter().find(|target| target.name == "viewport:frame_rate").expect("readout published");
             widths.push(readout.rect.width());
         }

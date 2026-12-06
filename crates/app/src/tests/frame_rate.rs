@@ -10,11 +10,15 @@ fn target(h: &Harness<'_, PcbApp>, name: &str) -> Option<automation::Target> {
     automation::targets(&h.ctx).into_iter().find(|target| target.name == name)
 }
 
-/// Click the center of a published automation target and advance two frames to settle input.
+/// Click the center of a published automation target and advance frames to settle input.
 fn click_target(h: &mut Harness<'_, PcbApp>, name: &str) {
-    let rect = target(h, name).unwrap_or_else(|| panic!("missing automation target {name}")).rect;
-    h.click(rect.center());
+    let at = target(h, name).unwrap_or_else(|| panic!("missing automation target {name}")).rect.center();
+    h.hover_at(at);
     h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
 }
 
 /// Enabling the FPS counter publishes `viewport:frame_rate` on Home and Editor, clicking toggles
@@ -102,7 +106,7 @@ fn preferences_appearance_controls_cancel_and_defaults_for_frame_rate() {
     h.run_steps(2);
 
     // Scroll the Performance section into view inside Appearance.
-    h.get_by_label("Show frame rate").scroll_to_me();
+    h.get_by_role_and_label(egui::Role::CheckBox, "Show frame rate").scroll_to_me();
     h.run_steps(2);
     let show = target(&h, "prefs:show_frame_rate").expect("prefs:show_frame_rate published");
     assert!(show.enabled);
@@ -112,7 +116,7 @@ fn preferences_appearance_controls_cancel_and_defaults_for_frame_rate() {
     // Toggle both on, then verify Cancel restores both to false.
     click_target(&mut h, "prefs:show_frame_rate");
     assert!(h.state().preferences.show_frame_rate);
-    h.get_by_label("Frame rate details").scroll_to_me();
+    h.get_by_role_and_label(egui::Role::CheckBox, "Frame rate details").scroll_to_me();
     h.run_steps(2);
     assert!(target(&h, "prefs:frame_rate_details").expect("details published").enabled);
 
@@ -127,10 +131,10 @@ fn preferences_appearance_controls_cancel_and_defaults_for_frame_rate() {
     // Re-open, enable both, apply, then verify Restore page defaults resets both.
     h.state_mut().open_preferences();
     h.run_steps(2);
-    h.get_by_label("Show frame rate").scroll_to_me();
+    h.get_by_role_and_label(egui::Role::CheckBox, "Show frame rate").scroll_to_me();
     h.run_steps(2);
     click_target(&mut h, "prefs:show_frame_rate");
-    h.get_by_label("Frame rate details").scroll_to_me();
+    h.get_by_role_and_label(egui::Role::CheckBox, "Frame rate details").scroll_to_me();
     h.run_steps(2);
     click_target(&mut h, "prefs:frame_rate_details");
     click(&mut h, "Apply");
