@@ -357,7 +357,12 @@ impl ArcGeometry {
 
     /// Exact copper contact test: arc vs arc (including tangency, endpoint touch and coincidence).
     pub fn touches_arc(&self, other: &Self) -> bool {
-        self.distance_to_arc(other) <= self.half_width + other.half_width + CONTACT_TOLERANCE_NM
+        self.arc_gap(other) <= CONTACT_TOLERANCE_NM
+    }
+
+    /// Signed clearance between the rounded sweeps before applying the contact tolerance.
+    pub(in crate::board) fn arc_gap(&self, other: &Self) -> f64 {
+        self.distance_to_arc(other) - (self.half_width + other.half_width)
     }
 
     /// Exact copper contact test: arc vs round-ended straight segment with floating radius.
@@ -389,11 +394,19 @@ impl ArcGeometry {
     /// Exact copper contact test: arc vs pad (or linear copper) [`Contour`].
     /// Handles rectangle, rounded-rectangle, circle and oval pads, including full containment.
     pub fn touches_contour(&self, contour: &Contour) -> bool {
+        if let Some(other) = contour.arc_geometry() {
+            return self.touches_arc(other);
+        }
+        self.contour_gap(contour) <= CONTACT_TOLERANCE_NM
+    }
+
+    /// Signed separation from a convex rounded core, including enclosure by a pad.
+    pub(in crate::board) fn contour_gap(&self, contour: &Contour) -> f64 {
         if contour.contains_core(self.start_point) || contour.contains_core(self.end_point) {
-            return true;
+            return 0.;
         }
         let min_dist = contour.edges().map(|(a, b)| self.distance_to_segment(a, b)).fold(f64::INFINITY, f64::min);
-        min_dist <= self.half_width + contour.radius + CONTACT_TOLERANCE_NM
+        min_dist - self.half_width - contour.radius
     }
 }
 

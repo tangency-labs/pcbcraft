@@ -439,6 +439,36 @@ fn zone_modifier_clicks_keep_multiple_targets() {
     }
 }
 
+/// A hole edge can be crossed, while containment requires the entire zone.
+#[test]
+fn zone_box_distinguishes_hole_crossing_from_containment() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let zone = h.state().session.project().unwrap().boards().next().unwrap().zones()[0].id;
+    let hole =
+        [[3_000_000, 3_000_000], [6_000_000, 3_000_000], [6_000_000, 6_000_000], [3_000_000, 6_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":zone,"holes":[hole]}));
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    let top_left = at(&h, 2_000_000, 2_000_000);
+    let bottom_right = at(&h, 7_000_000, 7_000_000);
+    zone_box(&mut h, top_left, bottom_right, Modifiers::NONE);
+    assert!(h.state().views.active.board.zones.selection().is_empty());
+
+    zone_box(&mut h, bottom_right, top_left, Modifiers::NONE);
+    assert!(h.state().views.active.board.zones.selection().contains(&zone));
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.board.zones.selection().is_empty());
+
+    let top_left = at(&h, -1_000_000, -1_000_000);
+    let bottom_right = at(&h, 11_000_000, 11_000_000);
+    zone_box(&mut h, top_left, bottom_right, Modifiers::NONE);
+    assert!(h.state().views.active.board.zones.selection().contains(&zone));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Left-to-right boxes contain whole zones, right-to-left crosses edges; modifier boxes combine.
 #[test]
 fn zone_boxes_follow_direction_modifiers_and_visibility() {

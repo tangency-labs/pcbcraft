@@ -5,7 +5,7 @@ use egui::{Context, Pos2, Stroke, Ui, Vec2};
 use pcbcraft_chrome::{Tokens, board, controls, properties, shell, units::Unit};
 use pcbcraft_engine::{
     board::{
-        definition::{PadShape, RectPad},
+        definition::RectPad,
         view::{BoardTarget, CopperLayers, FootprintView, PadLand},
     },
     schematic::Point,
@@ -36,6 +36,22 @@ enum Fields {
 }
 
 impl Edit {
+    /// The live target prefix of this form's controls: `footprint_properties:<view>:<footprint>`,
+    /// or `pad_properties:<view>:<footprint>:<pad>` for a pad.
+    fn handle(&self) -> String {
+        let view = self.source.view().0;
+        match &self.fields {
+            Fields::Footprint { .. } => format!("footprint_properties:{view}:{}", self.footprint),
+            Fields::Pad { pad, .. } => format!("pad_properties:{view}:{}:{}", self.footprint, pad.number),
+        }
+    }
+
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.handle())
+    }
+
     /// Name the modal after the originally addressed object kind.
     fn title(&self) -> &'static str {
         match self.fields {
@@ -102,11 +118,7 @@ impl PcbApp {
         let current = view.accepts(edit.source, &self.session);
         let can_edit = current && !footprint.locked && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
         let unit = self.preferences.units;
-        let view = edit.source.view().0;
-        let handle = match &edit.fields {
-            Fields::Footprint { .. } => format!("footprint_properties:{view}:{}", edit.footprint),
-            Fields::Pad { pad, .. } => format!("pad_properties:{view}:{}:{}", edit.footprint, pad.number),
-        };
+        let handle = edit.handle();
         let mut apply = false;
         let mut cancel = false;
         let closing = shell::form_dialog_width(
@@ -236,14 +248,10 @@ impl Preview {
     }
 
     /// Tessellate draft copper and apertures through the existing PCB pad renderer.
-    fn contour(&self, land: PadLand) -> Vec<Pos2> {
-        let contour = match land.shape {
-            PadShape::Rectangle => board::PadContour::Rectangle,
-            PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: land.corner_radius_nm as f32 * self.scale },
-            PadShape::Circle => board::PadContour::Circle,
-            PadShape::Oval => board::PadContour::Oval,
-        };
-        board::pad_contour(&board::PadDrawing {
+    fn pad_drawing(&self, land: PadLand) -> board::PadDrawing {
+        let contour =
+            crate::board_canvas::pad_ink(&land.shape, land.analytic_material(), land.corner_radius_nm, self.scale, |point| self.point(point));
+        board::PadDrawing {
             number: String::new(),
             center: self.point(land.center),
             copper: Some(land.corners.map(|point| self.point(point))),
@@ -253,7 +261,7 @@ impl Preview {
             plated_slot: None,
             through_hole: false,
             net: None,
-        })
+        }
     }
 
     /// Draw the physical opening with the same scale as its surrounding copper.
@@ -288,11 +296,11 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
     let aperture = draft.opening.and_then(|opening| opening.place(pad.center, &local));
     let slot = pad.plated_slot.and_then(|slot| slot.resolve(pad.center, 0, false));
     let radius = original.width_nm.max(original.height_nm).max(slot.map_or(0, |slot| slot.width_nm())).max(pad.drill_nm.unwrap_or(0)) / 2;
-    let points = land.into_iter().chain(aperture).flat_map(|land| land.corners).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
+    let points = land.iter().chain(aperture.iter()).flat_map(PadLand::bounds_points).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
     let preview = Preview::new(ui, pad.center, points, radius);
     let tokens = Tokens::get();
     if let Some(land) = land {
-        preview.painter.add(egui::Shape::convex_polygon(preview.contour(land), tokens.accent, Stroke::NONE));
+        board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
     }
     if let Some(diameter) = pad.drill_nm {
         preview.opening(pad.center, diameter);
@@ -301,7 +309,7 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
         preview.slot(slot);
     }
     if let Some(aperture) = aperture {
-        preview.painter.add(egui::Shape::closed_line(preview.contour(aperture), Stroke::new(1.5, tokens.board_ink)));
+        preview.painter.add(board::pad_outline(&preview.pad_drawing(aperture), Stroke::new(1.5, tokens.board_ink)));
     }
 }
 
@@ -327,9 +335,10 @@ fn footprint_preview(
             let drill = hole_bounds(pad.center, pad.drill_nm.unwrap_or(0));
             let slot =
                 pad.plated_slot.into_iter().flat_map(|slot| slot.cap_centres().into_iter().flat_map(move |cap| hole_bounds(cap, slot.width_nm())));
-            pad.copper_lands().flat_map(|land| land.corners).chain(drill).chain(slot)
+            pad.copper_lands().flat_map(|land| land.bounds_points()).chain(drill).chain(slot)
         })
         .chain(footprint.non_plated_holes.iter().flat_map(|hole| hole_bounds(hole.center, hole.diameter_nm)))
+        .chain(footprint.mechanical_slots.iter().flat_map(|slot| slot.extents()))
         .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
     let preview = Preview::new(ui, pose.position, points, 1);
     let tokens = Tokens::get();
@@ -347,7 +356,7 @@ fn footprint_preview(
             _ => pad.default_copper_land(),
         };
         if let Some(land) = land {
-            preview.painter.add(egui::Shape::convex_polygon(preview.contour(land), tokens.accent, Stroke::NONE));
+            board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
         }
         if let Some(diameter) = pad.drill_nm {
             preview.opening(pad.center, diameter);
@@ -358,5 +367,8 @@ fn footprint_preview(
     }
     for hole in &footprint.non_plated_holes {
         preview.opening(hole.center, hole.diameter_nm);
+    }
+    for &slot in &footprint.mechanical_slots {
+        preview.slot(slot);
     }
 }

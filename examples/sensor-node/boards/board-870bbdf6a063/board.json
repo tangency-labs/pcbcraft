@@ -1,5 +1,5 @@
 {
-  "format": "pcbcraft-board/15",
+  "format": "pcbcraft-board/59",
   "setup": {
     "layers": [
     {"id":"2d12f365-98dc-427a-a734-d11874ed2b32","name":"Back courtyard","purpose":"courtyard","side":"back"}
@@ -61,7 +61,7 @@
     "components": {
       "2":{"library":"sensor-demo","definition":"attiny402","revision":1,"reference":"U1","value":"ATtiny402","terminals":["1","2","3","4","5","6","7","8"],"package":{"library":"sensor-demo","definition":"soic8","revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6","7":"7","8":"8"}}}
       ,
-      "3":{"library":"sensor-demo","definition":"tmp102","revision":1,"reference":"U2","value":"TMP102","terminals":["1","2","3","4","5","6"],"package":{"library":"sensor-demo","definition":"sot563","revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"}}}
+      "3":{"library":"sensor-demo","definition":"tmp102","revision":1,"reference":"U2","value":"TMP102","terminals":["1","2","3","4","5","6"],"package":{"library":"sensor-demo","definition":"sot563","revision":2,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"}}}
       ,
       "4":{"library":"basic-components","definition":"connector","revision":4,"reference":"J1","value":"3.3 V input","terminals":["1","2"],"package":{"library":"basic-components","definition":"header-1x02-254","revision":3,"mapping":{"1":"1","2":"2"}}}
       ,
@@ -542,7 +542,7 @@
     {"component":2,"library":"sensor-demo","definition":"soic8","definition_revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6","7":"7","8":"8"}}
 
     ,
-    {"component":3,"library":"sensor-demo","definition":"sot563","definition_revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"}}
+    {"component":3,"library":"sensor-demo","definition":"sot563","definition_revision":2,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"}}
 
     ,
     {"component":4,"library":"basic-components","definition":"header-1x02-254","definition_revision":3,"mapping":{"1":"1","2":"2"}}
@@ -587,7 +587,7 @@
     {"id":138,"component":2,"definition":"soic8","definition_revision":1,"library":"sensor-demo","mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6","7":"7","8":"8"},"x_nm":-7000000,"y_nm":0}
 
     ,
-    {"id":140,"component":3,"definition":"sot563","definition_revision":1,"library":"sensor-demo","mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"},"x_nm":7000000,"y_nm":0}
+    {"id":140,"component":3,"definition":"sot563","definition_revision":2,"library":"sensor-demo","mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"},"x_nm":7000000,"y_nm":0}
 
     ,
     {"id":142,"component":4,"definition":"header-1x02-254","definition_revision":3,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":-17000000,"y_nm":9000000}

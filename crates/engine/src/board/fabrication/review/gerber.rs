@@ -37,7 +37,7 @@ struct Plot {
     marks: Vec<Mark>,
 }
 
-/// Parse the PCBcraft writer's line-delimited X2 subset, including rounded-pad macros.
+/// Parse the PCBcraft writer's line-delimited X2 subset, including rounded and polygon pad macros.
 /// Fail a layer on unsupported geometry rather than showing a partial manufacturing plot.
 pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateFrame), String> {
     const MAX_DEFINITIONS: usize = 65_536;
@@ -55,7 +55,8 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
             return Err("Gerber plot has too many aperture definitions".into());
         }
         if let Some(name) = line.strip_prefix("%AM").and_then(|name| name.strip_suffix('*')) {
-            if !name.starts_with("RoundRect") || plot.macros.contains_key(name) {
+            let polygon_pad = name.starts_with("PolyPad");
+            if !(polygon_pad || name.starts_with("RoundRect")) || plot.macros.contains_key(name) {
                 return Err("Unsupported or duplicate aperture macro".into());
             }
             let mut marks = Vec::new();
@@ -64,10 +65,11 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
                 if record == "%" {
                     break;
                 }
-                if marks.len() >= 9 || record.len() > 512 {
+                let (max_primitives, max_record) = if polygon_pad { (65, 2048) } else { (9, 512) };
+                if marks.len() >= max_primitives || record.len() > max_record {
                     return Err("Aperture macro has too many primitives".into());
                 }
-                marks.push(macro_primitive(record)?);
+                marks.push(macro_primitive(record, polygon_pad)?);
             }
             if marks.is_empty() {
                 return Err("Gerber aperture macro has no primitives".into());
@@ -338,6 +340,8 @@ fn role(record: &str) -> Result<LayerRole, String> {
         ["Soldermask", "Bot"] => LayerRole::BottomMask,
         ["Paste", "Top"] => LayerRole::TopPaste,
         ["Paste", "Bot"] => LayerRole::BottomPaste,
+        ["Glue", "Top"] => LayerRole::TopAdhesive,
+        ["Glue", "Bot"] => LayerRole::BottomAdhesive,
         ["Legend", "Top"] => LayerRole::TopSilkscreen,
         ["Legend", "Bot"] => LayerRole::BottomSilkscreen,
         ["Profile", "NP"] => LayerRole::Profile,
@@ -371,8 +375,8 @@ fn size(s: &str) -> Result<i64, String> {
     if value > 0 { Ok(value) } else { Err("Invalid aperture dimensions".into()) }
 }
 
-/// Parse the exact exposed circle, strip and convex quadrilateral macro primitives.
-fn macro_primitive(record: &str) -> Result<Mark, String> {
+/// Read exposed circles, strips and the bounded convex outlines emitted by the pad writer.
+fn macro_primitive(record: &str, polygon_pad: bool) -> Result<Mark, String> {
     let fields: Vec<_> = record.strip_suffix('*').ok_or("Invalid aperture macro primitive")?.split(',').collect();
     let at = |x, y| -> Result<Point, String> { Ok(point(decimal(x)?, decimal(y)?)) };
     match fields.as_slice() {
@@ -383,6 +387,18 @@ fn macro_primitive(record: &str) -> Result<Mark, String> {
                 return Err("Aperture macro strip has identical endpoints".into());
             }
             Ok(Mark::Strip { ends, width_nm: size(d)? })
+        }
+        ["4", "1", count, coordinates @ .., "0"] if polygon_pad => {
+            let count = count.parse::<usize>().map_err(|_| "Invalid polygon aperture vertex count")?;
+            if !(3..=32).contains(&count) || coordinates.len() != 2 * (count + 1) {
+                return Err("Invalid polygon aperture vertex count".into());
+            }
+            let (pairs, _) = coordinates.as_chunks::<2>();
+            let mut vertices = pairs.iter().map(|[x, y]| at(x, y)).collect::<Result<Vec<_>, _>>()?;
+            if vertices.pop() != vertices.first().copied() || !crate::board::definition::PadShape::valid_polygon(&vertices, 0) {
+                return Err("Invalid aperture macro polygon".into());
+            }
+            Ok(Mark::Polygon(vertices.into_boxed_slice()))
         }
         ["4", "1", "4", ax, ay, bx, by, cx, cy, dx, dy, ex, ey, "0"] if at(ax, ay)? == at(ex, ey)? => {
             let vertices = [at(ax, ay)?, at(bx, by)?, at(cx, cy)?, at(dx, dy)?];

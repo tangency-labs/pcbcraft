@@ -495,8 +495,7 @@ fn clearance_read_back_from_the_files_matches_drc() {
 }
 
 /// Outline drawings nest by even-odd parity, as in DRC and the profile: a closed drawing inside a
-/// cut-out is board again. A pour wholly inside that innermost board exports, while pours that
-/// also cover the cut-out ring around it are still refused.
+/// cut-out is board again. Pours on both the inner and outer board can export around the ring.
 #[test]
 fn a_pour_on_the_board_inside_a_cut_out_exports() {
     let mut s = notched_board();
@@ -513,7 +512,12 @@ fn a_pour_on_the_board_inside_a_cut_out_exports() {
     assert!(file(&outputs, "-Top.gbr").contains("G36*"), "the inner board's pour is written");
 
     add_pours(&mut s, Connection::Solid, true);
-    assert!(format!("{:?}", s.export_fabrication(&json!({})).unwrap_err()).contains("cut-out"));
+    let output = view(&s).fabrication().unwrap();
+    let frame = output.origin.frame();
+    let read = copper(&output.files, true);
+    let (pours, _) = read_copper(&s, &read, frame);
+    let probe = frame.to_output(at(17 * MM, 29 * MM));
+    assert!(!pours.iter().any(|(contours, _)| inside(contours, [probe.x_nm as f64, probe.y_nm as f64])));
 }
 
 /// Two narrow foreign tracks 2 µm apart in Y under a 20 µm clearance rule: the horizontal
@@ -579,58 +583,103 @@ fn pours_are_conductor_regions_named_like_their_pads() {
     assert!(pour_nets.contains("ACCEPTED") && pour_nets.len() == 2, "{pour_nets:?}");
 }
 
-/// A foreign track whose clearance leaves a 500 nm copper strip beside another one: the facing
-/// edges could touch under the ±0.5 µm perturbation of Gerber §4.14.2, so export is refused
-/// with a message naming the zone, and nothing about the fill changes.
-#[test]
-fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
+/// A poured board with a second foreign track on top copper from y = 0 to 10 mm, placed so its
+/// clearance leaves a copper strip `strip_nm` wide beside the clearance of the foreign track
+/// along x = 4 mm. Returns the board, the top copper layer and the strip's left edge (board X).
+fn strip_board(strip_nm: i64) -> (Session, uuid::Uuid, i64) {
     let mut s = notched_board();
     let front = copper_layers(&s)[0];
     let v = view(&s);
     let margin = v.effective_rules().values.clearance_nm + crate::board::fill::CLEARANCE_RESERVE_NM;
     let width = v.tracks()[0].width_nm;
-    // Beside the foreign track along x = 4 mm.
-    let x = 4 * MM + width + 2 * margin + 500;
+    let x = 4 * MM + width + 2 * margin + strip_nm;
     route(&mut s, front, &[at(x, 0), at(x, 10 * MM)]).unwrap();
     add_pours(&mut s, Connection::Solid, true);
-    let error = s.export_fabrication(&json!({})).unwrap_err();
-    let layer = view(&s).layers().into_iter().find(|layer| layer.id == front).unwrap().name;
-    for part in ["ACCEPTED", layer.as_str(), "1 µm"] {
-        assert!(format!("{error:?}").contains(part), "{error:?} names {part:?}");
-    }
+    (s, front, 4 * MM + width / 2 + margin)
 }
 
-/// A closed Board Outline drawing inside the board is a cut-out for DRC and the profile file,
-/// but the fill unites every closed outline drawing and pours across it. Export is refused,
-/// naming the zone and the cut-out, before any file is produced, and the board is not edited;
-/// without the cut-out the same pours export.
-#[test]
-fn pours_reaching_a_board_cut_out_are_refused_before_any_file() {
-    use std::sync::Arc;
+/// The zone fill findings of a design check at the authored rules.
+fn fabrication_findings(s: &Session) -> Vec<crate::board::drc::Violation> {
+    let v = view(s);
+    v.check_design(v.effective_rules().values).violations.into_iter().filter(|f| f.kind == crate::board::drc::Kind::ZoneFabrication).collect()
+}
 
+/// #855: a 500 nm strip of pour between two foreign clearances passed DRC with no finding, yet
+/// export refused it. The design check now applies export's conversion and reports the strip
+/// on the zone, at the strip; a strip well over the §4.14.2 tolerance passes both.
+#[test]
+fn the_design_check_reports_a_pour_export_would_refuse() {
+    let (s, front, edge) = strip_board(500);
+    let findings = fabrication_findings(&s);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    let zone = view(&s).zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id;
+    assert_eq!(findings[0].items, [zone.to_string()]);
+    let at = findings[0].at;
+    assert!((at.x_nm - edge).abs() < 10_000 && (-100_000..=10_100_000).contains(&at.y_nm), "{at:?} is not at the strip by x = {edge}");
+    assert!(findings[0].message.contains("1 µm") && findings[0].message.contains(" mm: "), "{}", findings[0].message);
+    assert!(s.export_fabrication(&json!({})).is_err());
+
+    // Both the native checker and the browser worker must use the same captured fill.
+    for browser_worker in [false, true] {
+        let mut job = s.design_check_job(&json!({})).unwrap();
+        if browser_worker {
+            let request = job.browser_zone_request().unwrap().unwrap();
+            let response = crate::board::fill::worker::execute(&request);
+            job.accept_browser_zones(&response).unwrap();
+        }
+        while !job.step(256) {}
+        let actual: Vec<_> =
+            job.take_report().unwrap().violations.into_iter().filter(|finding| finding.kind == crate::board::drc::Kind::ZoneFabrication).collect();
+        assert_eq!(json!(actual), json!(findings), "browser_worker={browser_worker}");
+    }
+
+    let (wide, ..) = strip_board(50_000);
+    assert!(fabrication_findings(&wide).is_empty());
+    assert!(wide.export_fabrication(&json!({})).is_ok());
+}
+
+/// A foreign track whose clearance leaves a 500 nm copper strip beside another one: the facing
+/// edges could touch under the ±0.5 µm perturbation of Gerber §4.14.2, so export is refused
+/// with a message naming the zone, its net and layer, the rule and the board location the
+/// design check also reports, and nothing about the fill changes.
+#[test]
+fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
+    let (s, front, _) = strip_board(500);
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let error = s.export_fabrication(&json!({})).unwrap_err().to_string();
+    let v = view(&s);
+    let layer = v.layers().into_iter().find(|layer| layer.id == front).unwrap().name;
+    let zone = v.zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id.to_string();
+    let findings = fabrication_findings(&s);
+    let finding = &findings[0];
+    let location = finding.message.split(" at ").nth(1).and_then(|rest| rest.split(": ").next()).unwrap();
+    let place = format!("at {location} in board coordinates");
+    for part in ["ACCEPTED", layer.as_str(), zone.as_str(), "1 µm", place.as_str()] {
+        assert!(error.contains(part), "{error} names {part:?}");
+    }
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// Zone outlines can span a board cut-out while the exported copper leaves it clear.
+#[test]
+fn pours_export_around_the_board_cut_out_without_editing_the_board() {
     let mut s = notched_board();
     let cut_out = [(17, 27), (22, 27), (22, 32), (17, 32)].map(|(x, y)| at(x * MM, y * MM));
     add_fabrication_drawing(&mut s, LayerPurpose::Outline, &cut_out, true);
     add_pours(&mut s, Connection::Solid, true);
     let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
-    // Both ACCEPTED pours reach the cut-out; the first in fill order, which follows zone IDs, is named.
-    let zones: Vec<_> = copper_layers(&s)
-        .into_iter()
-        .map(|copper| format!("net ACCEPTED on {}", view(&s).layers().into_iter().find(|layer| layer.id == copper).unwrap().name))
-        .collect();
-    for error in [s.export_fabrication_archive(&json!({})).unwrap_err(), s.execute(EXPORT_FABRICATION, &json!({})).unwrap_err()] {
-        let text = format!("{error:?}");
-        assert!(zones.iter().any(|zone| text.contains(zone.as_str())), "{text} names one of {zones:?}");
-        for part in ["cut-out", "No fabrication files were generated"] {
-            assert!(text.contains(part), "{text} names {part:?}");
-        }
+    let output = view(&s).fabrication().unwrap();
+    let frame = output.origin.frame();
+    let probe = frame.to_output(at(20 * MM, 30 * MM));
+    for top in [true, false] {
+        let read = copper(&output.files, top);
+        let (pours, _) = read_copper(&s, &read, frame);
+        assert!(!pours.is_empty());
+        assert!(!pours.iter().any(|(contours, _)| inside(contours, [probe.x_nm as f64, probe.y_nm as f64])));
     }
     assert_eq!(s.revision(), revision);
-    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "the refusal edits nothing");
-
-    let mut plain = notched_board();
-    add_pours(&mut plain, Connection::Solid, true);
-    assert!(file(&plain.export_fabrication(&json!({})).unwrap(), "-Top.gbr").contains("G36*"));
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }
 
 /// A cut-out inside two overlapping outlines remains void under the shared outline classifier.
@@ -729,6 +778,7 @@ fn pours_leave_drills_and_other_layers_unchanged() {
 /// SHA-256 of every output of `plain_board()` exported by upstream main af0c6376, before pours,
 /// updated for #613: silkscreen strokes are written as continuous polylines. That drops repeated
 /// moves from `Silkscreen_Top.gbr` but draws the same 261 strokes with the same apertures.
+/// The baseline files declare generator version 0.1.0.
 const MAIN_PLAIN_BOARD_SHA256: &str = "40104b0884b2824f419b97a57d4a20b23db7478e8d4d68657f2012a04eb7e63b";
 
 /// The standard routed fixture with its rectangular outline and no zones or tracks.
@@ -738,14 +788,19 @@ fn plain_board() -> Session {
     s
 }
 
-/// A board without zones exports byte for byte as upstream main did.
+/// A board without zones exports the same names and bytes after normalizing the generator version.
 #[test]
 fn boards_without_zones_export_exactly_as_before() {
+    let version = env!("CARGO_PKG_VERSION");
+    let gerber_version = format!("%TF.GenerationSoftware,PCBcraft,PCBcraft,{version}*%\n");
+    let drill_version = format!("; #@! TF.GenerationSoftware,PCBcraft,PCBcraft,{version}\n");
     let mut hasher = Sha256::new();
     for output in view(&plain_board()).fabrication_outputs().unwrap() {
+        let contents = output.contents.replacen(&gerber_version, "%TF.GenerationSoftware,PCBcraft,PCBcraft,0.1.0*%\n", 1);
+        let contents = contents.replacen(&drill_version, "; #@! TF.GenerationSoftware,PCBcraft,PCBcraft,0.1.0\n", 1);
         hasher.update(output.name.as_bytes());
         hasher.update([0]);
-        hasher.update(output.contents.as_bytes());
+        hasher.update(contents.as_bytes());
         hasher.update([0]);
     }
     assert_eq!(format!("{:x}", hasher.finalize()), MAIN_PLAIN_BOARD_SHA256);

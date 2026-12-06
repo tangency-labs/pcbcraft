@@ -628,7 +628,8 @@ fn flat_block_keeps_mixed_anchored_bus_members_and_isolates_disjoint_same_prefix
 /// Build a native symbol source containing one published lifecycle assertion for adoption tests.
 fn lifecycle_fixture() -> (crate::library::sources::Documents, crate::library::sources::lifecycle::Assertion) {
     use crate::authoring::{Item, Kind as DraftKind, publishing};
-    use crate::library::sources::{Key, Kind, Reference, lifecycle};
+    use crate::library::parts::Reference;
+    use crate::library::sources::{Key, Kind, lifecycle};
 
     let manifest = publishing::new_library("block-lifecycle", "Block lifecycle", "MIT OR Apache-2.0").unwrap();
     let native = publishing::prepare(Arc::new(Item::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
@@ -830,11 +831,16 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
         (
             "assembly_profiles",
             tamper(&|s| {
+                let mut donor = Session::default();
+                donor.apply("project.new", &json!({"name":"Donor","create_board":true})).unwrap();
                 apply(
-                    s,
+                    &mut donor,
                     crate::SET_ASSEMBLY_PROFILE,
                     json!({"profile":Uuid::from_u128(0x456),"content":{"name":"Line A","revision":1,"provenance":{"kind":"authored"}}}),
                 );
+                let mut project = Project::clone(&s.snapshot().unwrap());
+                project.assembly_profiles = donor.project().unwrap().assembly_profiles.clone();
+                s.open_snapshot(Arc::new(project));
             }),
         ),
         (
@@ -899,6 +905,8 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
             assert_eq!((target.undo.len(), target.redo.len()), history, "{label} mutated history");
         }
     }
+}
+
 /// Off-thread preparation (`prepare_capture_block`, `prepare_insert_block`, `run_cancellable`,
 /// `commit_block`) matches synchronous `execute` for both flat and hierarchical blocks, honors
 /// cooperative cancellation, and refuses stale revisions without mutating session state.

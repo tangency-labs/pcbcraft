@@ -340,6 +340,16 @@ impl ColumnSort {
             sort.apply(items, |item| cell(item, column));
         }
     }
+
+    /// Sort by `column`, A to Z when `ascending`, otherwise Z to A, as a header click would.
+    pub fn by(column: usize, ascending: bool) -> Self {
+        Self(Some((column, if ascending { kit::Sort::Ascending } else { kit::Sort::Descending })))
+    }
+
+    /// The sorted column, or `None` while the table shows the listed order.
+    pub fn column(self) -> Option<usize> {
+        self.0.map(|(column, _)| column)
+    }
 }
 
 /// A read-only table whose headers sort the display. A header click steps that column through
@@ -384,6 +394,166 @@ pub fn sortable_table(
         });
     });
     clicked
+}
+
+/// The fixed layout of an [`edit_table`].
+pub struct EditTable<'a> {
+    /// Stable widget ID of the table and its scroll area.
+    pub id: &'a str,
+    /// Each column's heading and minimum width.
+    pub headers: &'a [(&'a str, f32)],
+    /// Maximum height of the scrolling rows.
+    pub height: f32,
+    /// Label of the add row under the last row.
+    pub add_label: &'a str,
+    /// Prefix of the live MCP targets: `{handle}:add` and `{handle}:{row key}:delete`.
+    pub handle: &'a str,
+}
+
+/// What an [`edit_table`] reports after a frame.
+#[derive(Debug, Default)]
+pub struct EditTableOutput {
+    /// A heading click changed the sort; the host reorders its rows now.
+    pub sorted: bool,
+    /// The add row was clicked.
+    pub added: bool,
+    /// The display index of a row whose delete control was clicked.
+    pub deleted: Option<usize>,
+}
+
+/// An editable table with the look of the library item tables: the kit's table with plain
+/// cells, sortable headings and row hover, plus a delete control per row and an add row.
+/// `cell` draws each cell of display row `row` and column `col`; the host shows a value and
+/// swaps in an editor such as [`cell_field`] for the cell being edited. Off-screen rows keep
+/// their space without building cells.
+pub fn edit_table(
+    ui: &mut Ui,
+    layout: EditTable<'_>,
+    sort: &mut ColumnSort,
+    rows: &[String],
+    mut cell: impl FnMut(&mut Ui, usize, usize),
+) -> EditTableOutput {
+    let EditTable { id, headers, height, add_label, handle } = layout;
+    let mut columns: Vec<_> = headers.iter().map(|(label, min)| kit::Column::new(label, *min).flex().min_content_width(*min)).collect();
+    columns.push(kit::Column::new("", Tokens::get().control_height).min_content_width(Tokens::get().control_height).icon_only());
+    let mut output = EditTableOutput::default();
+    egui::ScrollArea::vertical().id_salt((id, "vertical")).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        kit::table_custom(ui, id, &columns, "", |ui, table| {
+            table.headers(ui, |ui, column| {
+                let Some((label, _)) = headers.get(column) else { return false };
+                let mut order = match sort.0 {
+                    Some((current, order)) if current == column => order,
+                    _ => kit::Sort::Listed,
+                };
+                if kit::sort_header(ui, label, &mut order).clicked() {
+                    *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
+                    output.sorted = true;
+                }
+                true
+            });
+            for (index, key) in rows.iter().enumerate() {
+                table.row_visible(ui, key, false, false, |row| {
+                    for column in 0..headers.len() {
+                        row.cell(|ui| cell(ui, index, column));
+                    }
+                    row.cell(|ui| {
+                        let response = kit::bin_button(ui, "Delete row");
+                        crate::automation::publish(ui, &response, format!("{handle}:{key}:delete"));
+                        if response.clicked() {
+                            output.deleted = Some(index);
+                        }
+                    });
+                });
+            }
+            let add = table.add_prompt(ui, add_label, add_label);
+            crate::automation::publish(ui, &add, format!("{handle}:add"));
+            output.added = add.clicked();
+        });
+    });
+    output
+}
+
+/// A cell's value as plain text, as in the library tables. The whole cell takes the click, not
+/// only its text, and is announced as a button by its value, or by `empty` while it has none;
+/// `handle` is its live MCP target. Returns true when it was clicked.
+pub fn cell_value(ui: &mut Ui, text: &str, empty: &str, error: bool, handle: &str) -> bool {
+    paint_cell(ui, text, empty, error, handle, true).clicked()
+}
+
+/// A read-only cell's value as plain text, drawn like [`cell_value`] but announced as a label and
+/// not clickable, so assistive technology and live MCP do not offer an action that does nothing.
+/// `handle` is its live MCP target for reading the value.
+pub fn cell_text(ui: &mut Ui, text: &str, empty: &str, handle: &str) {
+    paint_cell(ui, text, empty, false, handle, false);
+}
+
+/// Paint a cell's text over the full cell, with the button role and a click sense only when
+/// `editable`.
+fn paint_cell(ui: &mut Ui, text: &str, empty: &str, error: bool, handle: &str, editable: bool) -> egui::Response {
+    let t = Tokens::get();
+    let sense = if editable { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), sense);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    kit::paint_text(ui, rect, text, font, if error { t.error } else { t.text }, false);
+    let name = if text.is_empty() { empty } else { text };
+    let role = if editable { egui::Role::Button } else { egui::Role::Label };
+    response.widget_info(|| egui::WidgetInfo::labeled(role, ui.is_enabled(), name));
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// The single-line field of the Properties panel in a cell, focused when it opens. Returns the
+/// field's response; the host ends the edit when it loses focus. The field takes over the cell's
+/// `handle`.
+pub fn cell_field(ui: &mut Ui, value: &mut String, open: bool, handle: &str) -> egui::Response {
+    let response = controls::text(ui, value);
+    crate::automation::publish(ui, &response, handle);
+    if open {
+        response.request_focus();
+    }
+    response
+}
+
+/// What happened to a [`cell_choice`] this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceCell {
+    /// The list is open or the dropdown is waiting.
+    Open,
+    /// An option was picked.
+    Picked,
+    /// The list closed without a pick, such as a click outside it.
+    Dismissed,
+}
+
+/// The dropdown of the Properties panel in a cell. With `open`, its list opens at once, so one
+/// click on a value both starts the edit and shows the options. `options` are stable keys with
+/// labels; the dropdown takes over the cell's `handle` and each option is `{handle}:{key}`.
+pub fn cell_choice(ui: &mut Ui, id: impl egui::AsIdSalt, selected: &mut usize, options: &[(&str, &str)], open: bool, handle: &str) -> ChoiceCell {
+    let before = *selected;
+    let current = options.get(*selected).map(|(_, label)| *label).unwrap_or_default();
+    let response = kit::dropdown_menu(ui, id, current, |ui| {
+        for (index, (key, label)) in options.iter().enumerate() {
+            let option = ui.selectable_value(selected, index, *label);
+            crate::automation::publish(ui, &option, format!("{handle}:{key}"));
+        }
+    });
+    crate::automation::publish(ui, &response, handle);
+    crate::shell::keep_dropdown_above(ui, &response);
+    if open {
+        egui::Popup::open_id(ui.ctx(), response.id.with("popup"));
+    }
+    if *selected != before {
+        ChoiceCell::Picked
+    } else if open || egui::ComboBox::is_open(ui.ctx(), response.id) {
+        ChoiceCell::Open
+    } else {
+        ChoiceCell::Dismissed
+    }
+}
+
+/// Compare two cell texts in the natural order the sortable headers use, so `2` comes before `10`.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    kit::natural_cmp(a, b)
 }
 
 /// Section headings retain the existing app's shared semibold face and type scale.

@@ -45,6 +45,64 @@ pub(super) fn at(
     }
 }
 
+/// Name the filter rows that leave out objects under `point`, for the status-bar hint after a
+/// click that selected nothing. Pins are left out: a pin click inspects and never selects.
+pub(super) fn excluded_at(
+    ui: &egui::Ui,
+    project: &Project,
+    camera: &Camera,
+    canvas: Rect,
+    point: Pos2,
+    filters: crate::selection_filters::Filters,
+) -> Vec<&'static str> {
+    let mut excluded = Vec::new();
+    if !filters.no_connects && crate::no_connect::marker_at(project, camera, canvas, point).is_some() {
+        excluded.push("no_connects");
+    }
+    if project
+        .net_labels()
+        .iter()
+        .any(|label| !filters.allows_net_label(label.style) && crate::net_labels::bounds(ui.painter(), camera, canvas, label).contains(point))
+    {
+        excluded.push("labels");
+    }
+    if !filters.text && project.texts().iter().any(|text| crate::sheet_text::bounds(ui.ctx(), camera, canvas, text).contains(point)) {
+        excluded.push("text");
+    }
+    if !filters.symbols
+        && (super::symbol_at(project, camera, canvas, point).is_some() || super::fields::at(ui, project, camera, canvas, point).is_some())
+    {
+        excluded.push("symbols");
+    }
+    if !filters.wires && super::wires::at(project, camera, canvas, point).is_some() {
+        excluded.push("wires");
+    }
+    let all = crate::selection_filters::Filters::ALL;
+    if let Some((kind, ..)) = crate::hierarchy::hit(project, camera, ui.ctx(), canvas, point, all).filter(|(kind, ..)| !kind.allowed(filters)) {
+        excluded.push(match kind {
+            crate::hierarchy::Kind::Sheet => "sheets",
+            crate::hierarchy::Kind::Label => "labels",
+        });
+    }
+    excluded
+}
+
+/// Name the filter rows that leave out objects a box reached, for the status-bar hint after a
+/// box that selected nothing. Called only then, so every category it finds was filtered out.
+pub(super) fn excluded_in_box(ui: &egui::Ui, project: &Project, camera: &Camera, canvas: Rect, start: Pos2, end: Pos2) -> Vec<&'static str> {
+    let hits = boxed(ui, project, camera, canvas, start, end, crate::selection_filters::Filters::ALL);
+    [
+        ("symbols", hits.symbols.is_empty()),
+        ("wires", hits.wires.is_empty()),
+        ("labels", hits.net_labels.is_empty()),
+        ("no_connects", hits.no_connects.is_empty()),
+        ("text", hits.texts.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(key, empty)| (!empty).then_some(key))
+    .collect()
+}
+
 /// Window selection contains whole symbol bodies and complete wire paths; crossing selection
 /// touches bodies or actual orthogonal segments, never merely a wire's overall bounding box.
 /// Named-net anchors, including power/ground symbols, use their painted glyph/text bounds.

@@ -47,6 +47,12 @@ pub(crate) struct SaveDraft {
     pub(crate) focused: bool,
 }
 
+impl SaveDraft {
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("save_block:{}:{}:cancel", self.source.view().0, self.sheet.id())
+    }
+}
+
 /// Summary counts returned by `schematic.insert_block` with `dry_run: true`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub(crate) struct BlockCounts {
@@ -134,6 +140,10 @@ impl InsertDraft {
 
     fn can_insert(&self) -> bool {
         self.preview.is_ok() && self.parsed_point().is_ok()
+    }
+
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("insert_block:{}:{}:cancel", self.source.view().0, self.sheet.id())
     }
 }
 
@@ -782,7 +792,7 @@ impl PcbApp {
                 if controls::named_button(ui, can_save, "Save Block…", format!("{scope}:ok")).clicked() || (enter && can_save) {
                     save = true;
                 }
-                if controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked() {
+                if controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked() {
                     cancel = true;
                 }
             });
@@ -877,7 +887,7 @@ impl PcbApp {
                 if controls::named_button(ui, can_insert, "Insert Block", format!("{scope}:ok")).clicked() || (enter && can_insert) {
                     insert = true;
                 }
-                if controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked() {
+                if controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked() {
                     cancel = true;
                 }
             });

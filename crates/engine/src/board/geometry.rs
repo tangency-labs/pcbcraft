@@ -1,40 +1,163 @@
 //! Supported copper contours shared by connectivity, clearance and board-edge checks.
-//! A convex integer core expanded by a floating radius preserves the existing nanometer
+//! Integer cores expanded by a floating radius preserve the existing nanometer
 //! projection, including rotated pad rounding and half-nanometer track/via radii.
+use super::arc::{
+    ArcTrack, Direction,
+    geometry::{ArcGeometry, CONTACT_TOLERANCE_NM},
+};
 use crate::schematic::Point;
+use pcbcraft_geometry::{ErrorCode, GeometryError, planar::Regions};
+use std::sync::Arc;
 
-/// The pad's inner rectangle, segment or point, expanded by a round radius.
-#[derive(Clone, Debug)]
+pub(crate) mod polygon;
+
+/// Copper from a rounded core, simple polygon, native circular sweep, or resolved planar material.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Contour {
     pub(crate) core: [Point; 4],
     pub(crate) radius: f64,
+    polygon: Option<Arc<[Point]>>,
+    concave: bool,
+    pub(super) arc: Option<Box<ArcGeometry>>,
+    regions: Option<Arc<Regions>>,
 }
 
 impl Contour {
-    /// Return the board-space core and its expansion radius in nanometres for display geometry.
-    pub fn rounded_core(&self) -> ([Point; 4], f64) {
-        (self.core, self.radius)
+    /// Store a validated, nonempty analytic profile in board coordinates. The
+    /// anchor is retained for scope and display, independently of material.
+    pub fn from_regions(regions: Arc<Regions>, anchor: Point) -> Self {
+        Self { core: [anchor; 4], radius: 0.0, polygon: None, concave: false, arc: None, regions: Some(regions) }
+    }
+
+    /// Borrow placed analytic material, including its holes, without rebuilding it.
+    pub fn resolved_regions(&self) -> Option<&Regions> {
+        self.regions.as_deref()
+    }
+
+    /// Return a convex core and its expansion radius in nanometres.
+    pub fn rounded_core(&self) -> Option<(&[Point], f64)> {
+        (self.arc.is_none() && self.regions.is_none() && !self.concave).then(|| (self.vertices(), self.radius))
+    }
+
+    /// The outline vertices, using the inline points for compact primitives.
+    pub(crate) fn vertices(&self) -> &[Point] {
+        self.polygon.as_deref().unwrap_or(&self.core)
+    }
+
+    /// Return a conservative core for the router's obstacle detours.
+    pub(super) fn routing_hull_vertices(&self) -> std::borrow::Cow<'_, [Point]> {
+        if self.regions.is_none() {
+            return std::borrow::Cow::Borrowed(self.vertices());
+        }
+        let [left, top, right, bottom] = self.bounds();
+        let [left, top, right, bottom] = [left.floor() as i64, top.floor() as i64, right.ceil() as i64, bottom.ceil() as i64];
+        std::borrow::Cow::Owned([(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x_nm, y_nm)| Point { x_nm, y_nm }).to_vec())
+    }
+
+    /// Return a copy of the compact core for consumers with fixed-width cache keys.
+    pub(crate) fn compact_core(&self) -> Option<[Point; 4]> {
+        (self.arc.is_none() && self.regions.is_none() && self.polygon.is_none()).then_some(self.core)
+    }
+
+    /// Use an already validated pad outline and its optional round stroke.
+    pub(crate) fn polygon(points: Arc<[Point]>, stroke_nm: i64) -> Self {
+        let concave = stroke_nm == 0 && !polygon::strictly_convex(&points);
+        Self { core: [points[0]; 4], radius: stroke_nm as f64 / 2., polygon: Some(points), concave, arc: None, regions: None }
+    }
+
+    /// Resolve a non-arc conductor to exact planar material in the caller's coordinate frame.
+    /// Convex cores retain the analytic rounded path. Simple concave outlines are polygons,
+    /// with a positive clearance offset applied to the entire outline.
+    pub fn planar_region(
+        &self,
+        point: impl Fn(Point) -> [i64; 2],
+        expansion_nm: i64,
+    ) -> pcbcraft_geometry::Result<pcbcraft_geometry::planar::Regions> {
+        if self.arc.is_some() {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "Circular sweeps need their own planar construction"));
+        }
+        if self.regions.is_some() {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "Resolved material needs an explicit planar coordinate transform"));
+        }
+        let points: Vec<_> = self.vertices().iter().copied().map(point).collect();
+        if self.concave {
+            debug_assert_eq!(self.radius, 0., "validated concave copper has no stroke");
+            let core = Regions::polygon(&points)?;
+            if expansion_nm == 0 { Ok(core) } else { core.offset(expansion_nm) }
+        } else {
+            Regions::rounded_core(&points, self.radius + expansion_nm as f64)
+        }
+    }
+
+    /// Build an unexpanded polygon with four inline points.
+    pub(super) fn quadrilateral(core: [Point; 4]) -> Self {
+        Self { core, radius: 0., polygon: None, concave: false, arc: None, regions: None }
+    }
+
+    /// Capture the exact sweep of a validated native arc for candidate enumeration and probes.
+    pub fn circular(track: &ArcTrack) -> Result<Self, crate::CommandError> {
+        ArcGeometry::from_track(track).map(Self::from_arc).map_err(crate::CommandError::InvalidParams)
+    }
+
+    /// Return the validated sweep for a circular contour.
+    pub fn arc_geometry(&self) -> Option<&ArcGeometry> {
+        self.arc.as_deref()
+    }
+
+    /// Store the sweep and an authored centerline anchor for outline containment.
+    pub(super) fn from_arc(arc: ArcGeometry) -> Self {
+        Self { core: [arc.start_point(); 4], radius: arc.half_width(), polygon: None, concave: false, arc: Some(Box::new(arc)), regions: None }
+    }
+
+    /// Normalize numerical equality for comparisons involving a circular sweep.
+    pub(super) fn clearance_gap(&self, other: &Self, gap: f64, required: f64) -> f64 {
+        if gap != f64::MIN_POSITIVE
+            && (self.arc.is_some() || other.arc.is_some() || self.regions.is_some() || other.regions.is_some())
+            && (gap - required).abs() <= CONTACT_TOLERANCE_NM
+        {
+            required
+        } else {
+            gap
+        }
     }
 
     /// Resolve a trusted pad through the same contour used for copper connectivity.
     /// `size_nm` is the authored width and height before rotation. A circle takes its radius
     /// from that diameter, so rounding its rotated bounds cannot make it depend on the angle.
-    pub(super) fn pad(center: Point, corners: [Point; 4], shape: super::definition::PadShape, corner_radius_nm: i64, size_nm: (i64, i64)) -> Self {
+    pub(super) fn pad(
+        center: Point,
+        corners: [Point; 4],
+        shape: impl std::borrow::Borrow<super::definition::PadShape>,
+        corner_radius_nm: i64,
+        size_nm: (i64, i64),
+    ) -> Self {
         use super::definition::PadShape;
-        if shape == PadShape::Rectangle {
-            return Self { core: corners, radius: 0. };
+        let shape = shape.borrow();
+        if let PadShape::Polygon { points, stroke_nm } = shape {
+            return Self::polygon(points.clone(), *stroke_nm);
+        }
+        if *shape == PadShape::Rectangle {
+            return Self::quadrilateral(corners);
+        }
+        if shape.uses_analytic_material() {
+            // An unresolvable analytic land cannot prove copper contact.
+            return Self::from_regions(Arc::new(Regions::default()), center);
         }
         let c = &corners;
         let (ux, uy) = ((c[1].x_nm - c[0].x_nm) as f64, (c[1].y_nm - c[0].y_nm) as f64);
         let (vx, vy) = ((c[3].x_nm - c[0].x_nm) as f64, (c[3].y_nm - c[0].y_nm) as f64);
         let (w, h) = (ux.hypot(uy), vx.hypot(vy));
         let radius = match shape {
-            PadShape::Rectangle => 0.,
+            PadShape::Rectangle
+            | PadShape::Polygon { .. }
+            | PadShape::Compound { .. }
+            | PadShape::ChamferedRectangle { .. }
+            | PadShape::Trapezoid { .. } => 0.,
             PadShape::RoundedRectangle => (corner_radius_nm as f64).min(w.min(h) / 2.),
             PadShape::Circle => size_nm.0.min(size_nm.1) as f64 / 2.,
             PadShape::Oval => w.min(h).round() / 2.,
         };
-        let (x, y) = if shape == PadShape::RoundedRectangle {
+        let (x, y) = if *shape == PadShape::RoundedRectangle {
             ((c[0].x_nm as f64 + c[2].x_nm as f64) / 2., (c[0].y_nm as f64 + c[2].y_nm as f64) / 2.)
         } else {
             (center.x_nm as f64, center.y_nm as f64)
@@ -48,7 +171,7 @@ impl Contour {
             x_nm: (x + a * ux / w.max(1.) + b * vx / h.max(1.)).round() as i64,
             y_nm: (y + a * uy / w.max(1.) + b * vy / h.max(1.)).round() as i64,
         });
-        Self { core, radius }
+        Self { core, radius, polygon: None, concave: false, arc: None, regions: None }
     }
 
     /// A round-ended segment in board nanometers. A zero-length skeleton is supported for
@@ -65,18 +188,22 @@ impl Contour {
 
     /// Construct a trusted native segment or circle, preserving fractional radii.
     pub(crate) fn capsule(start: Point, end: Point, radius: f64) -> Self {
-        Self { core: [start, end, end, start], radius }
+        Self { core: [start, end, end, start], radius, polygon: None, concave: false, arc: None, regions: None }
     }
 
     /// Only straight, nondegenerate capsule cores describe track centerlines.
     pub(super) fn track_centerline(&self) -> Option<[Point; 2]> {
         let [a, b, c, d] = self.core;
-        (a == d && b == c && a != b).then_some([a, b])
+        (self.regions.is_none() && self.polygon.is_none() && a == d && b == c && a != b).then_some([a, b])
     }
 
     /// Interval where a track would be too close to this convex copper core.
     /// A line through the core meets it at edges or starts/ends inside it.
     pub(super) fn track_proximity(&self, leg: [Point; 2], expansion: f64) -> Option<(f64, f64)> {
+        // A compound profile can give several separate contact intervals.
+        if self.regions.is_some() {
+            return None;
+        }
         self.edges()
             .filter_map(|(a, b)| proximity_interval(leg, [a, b], self.radius + expansion))
             .chain(self.contains_core(leg[0]).then_some((0., 0.)))
@@ -84,11 +211,24 @@ impl Contour {
             .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
     }
 
-    /// Copper separation in nanometers. Zero or negative means contact; containment returns
-    /// zero, not a penetration depth. Equality with a required clearance passes. Distances use
-    /// the existing floating predicates and rounded integer pad cores, without a new epsilon.
+    /// Copper separation in nanometers. Zero or negative means contact; containment may return
+    /// zero. Arc pairs normalize numerical tangency using the documented arc contact tolerance.
+    /// If a resolved query fails, return a positive sentinel that fails clearance without proving contact.
     pub fn gap(&self, other: &Self) -> f64 {
-        if self.core.iter().any(|p| other.contains_core(*p)) || other.core.iter().any(|p| self.contains_core(*p)) {
+        if let Some((regions, candidate)) = self.region_pair(other) {
+            // A failed measurement neither proves contact nor clears any positive spacing.
+            return candidate.gap_to_region(regions).map_or(f64::MIN_POSITIVE, |gap| self.clearance_gap(other, gap, 0.0));
+        }
+        let arc_gap = match (self.arc_geometry(), other.arc_geometry()) {
+            (Some(a), Some(b)) => Some(a.arc_gap(b)),
+            (Some(a), None) => Some(a.contour_gap(other)),
+            (None, Some(b)) => Some(b.contour_gap(self)),
+            (None, None) => None,
+        };
+        if let Some(gap) = arc_gap {
+            return self.clearance_gap(other, gap, 0.);
+        }
+        if self.vertices().iter().any(|p| other.contains_core(*p)) || other.vertices().iter().any(|p| self.contains_core(*p)) {
             return 0.;
         }
         self.edges()
@@ -98,32 +238,103 @@ impl Contour {
 
     /// Closed copper contact, including tangency and degenerate segment skeletons.
     pub fn touches(&self, other: &Self) -> bool {
+        if let Some((regions, candidate)) = self.region_pair(other) {
+            // A failed geometric query also cannot establish electrical connectivity.
+            return candidate.gap_to_region(regions).is_ok_and(|gap| self.clearance_gap(other, gap, 0.0) <= 0.0);
+        }
         self.gap(other) <= 0.
+    }
+
+    /// Prefer the resolved operand where one is available and return the other as the candidate.
+    fn region_pair<'a>(&'a self, other: &'a Self) -> Option<(&'a Regions, &'a Self)> {
+        self.resolved_regions().map(|regions| (regions, other)).or_else(|| other.resolved_regions().map(|regions| (regions, self)))
+    }
+
+    /// Compare physical material in nanometres. Missing material or an unsupported query returns an error.
+    fn gap_to_region(&self, regions: &Regions) -> pcbcraft_geometry::Result<f64> {
+        let gap = if let Some(other) = self.resolved_regions() {
+            regions.material_gap_nm(other)?
+        } else if let Some(arc) = self.arc_geometry() {
+            let (x, y) = arc.center();
+            let sweep = if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
+            let stroke = Regions::circular_stroke([x as i64, y as i64], arc.radius(), arc.start_angle(), sweep, arc.half_width())?;
+            // The authored end may be up to one nanometre off the circle and
+            // carries its own round copper cap in the native contact predicate.
+            let end = point_nm_f64(arc.end_point());
+            let cap_gap = regions.segment_gap_nm(end, end)?.map(|gap| gap - arc.half_width());
+            match (regions.material_gap_nm(&stroke)?, cap_gap) {
+                (Some(stroke), Some(cap)) => Some(stroke.min(cap)),
+                (stroke, cap) => stroke.or(cap),
+            }
+        } else if self.orientation() == 0 {
+            // A point or line core has no planar area. Measure its closed
+            // skeleton directly before subtracting the finite copper radius.
+            let mut nearest = f64::INFINITY;
+            for (a, b) in self.edges() {
+                if let Some(gap) = regions.segment_gap_nm(point_nm_f64(a), point_nm_f64(b))? {
+                    nearest = nearest.min(gap - self.radius);
+                }
+            }
+            nearest.is_finite().then_some(nearest)
+        } else {
+            let planar = self.planar_region(|p| [p.x_nm, p.y_nm], 0)?;
+            regions.material_gap_nm(&planar)?
+        };
+        gap.ok_or_else(|| GeometryError::new(ErrorCode::InvalidParams, "Copper clearance needs nonempty material"))
     }
 
     /// Core edges, collapsing the repeated capsule skeleton to its one closed segment.
     /// Point and oval degeneracies retain at least one edge for distance evaluation.
     pub(crate) fn edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
-        self.core
-            .iter()
-            .copied()
-            .zip(self.core.iter().copied().cycle().skip(1))
-            .take(if self.core[0] == self.core[3] && self.core[1] == self.core[2] { 1 } else { 4 })
+        let points = self.vertices();
+        let count = if self.polygon.is_none() && self.core[0] == self.core[3] && self.core[1] == self.core[2] { 1 } else { points.len() };
+        points.iter().copied().zip(points.iter().copied().cycle().skip(1)).take(if self.regions.is_some() { 0 } else { count })
+    }
+
+    /// Orientation of the projected core. A collapsed point or line has no interior.
+    fn orientation(&self) -> i128 {
+        if self.polygon.is_some() {
+            return self
+                .edges()
+                .map(|(a, b)| i128::from(a.x_nm) * i128::from(b.y_nm) - i128::from(b.x_nm) * i128::from(a.y_nm))
+                .sum::<i128>()
+                .signum();
+        }
+        let [a, b, _, d] = self.core;
+        (i128::from(b.x_nm - a.x_nm) * i128::from(d.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(d.x_nm - a.x_nm)).signum()
     }
 
     /// Check containment in a core with area. Line and point cores are handled by edge distance.
     pub(crate) fn contains_core(&self, p: Point) -> bool {
-        let [a, b, _, d] = self.core;
-        let area = (b.x_nm - a.x_nm) as i128 * (d.y_nm - a.y_nm) as i128 - (b.y_nm - a.y_nm) as i128 * (d.x_nm - a.x_nm) as i128;
-        area != 0 && inside(p, &self.core)
+        if let Some(regions) = self.resolved_regions() {
+            return regions.signed_point_margin_nm(point_nm_f64(p)).is_ok_and(|margin| margin.is_some_and(|margin| margin <= 0.0));
+        }
+        if self.concave { polygon::contains_closed(self.vertices(), p) } else { self.orientation() != 0 && inside(p, self.vertices()) }
     }
 
     /// Signed distance from a point to the boundary, positive inside. Inside an area core,
     /// the expansion adds to the nearest core edge distance; outside the core it subtracts
     /// the distance back to the core. This also supports point and segment cores.
-    pub(super) fn boundary_margin_nm(&self, point: Point) -> f64 {
+    pub(crate) fn boundary_margin_nm(&self, point: Point) -> f64 {
+        if let Some(regions) = self.resolved_regions() {
+            return regions.signed_point_margin_nm(point_nm_f64(point)).ok().flatten().map_or(f64::NEG_INFINITY, |margin| -margin);
+        }
         let distance = self.edges().map(|(a, b)| point_distance(point, a, b)).fold(f64::INFINITY, f64::min);
         if self.contains_core(point) { self.radius + distance } else { self.radius - distance }
+    }
+
+    /// Check a rectangular anchor, including re-entrant edges that can cut between its corners.
+    pub(crate) fn encloses_centered_rectangle(&self, x: i64, y: i64) -> bool {
+        if let Some(regions) = self.resolved_regions() {
+            let (x, y) = (x as f64, y as f64);
+            return regions.covers_box([-x, -y, x, y]).unwrap_or(false);
+        }
+        let corners = [(-x, -y), (x, -y), (x, y), (-x, y)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+        corners.iter().all(|&corner| self.boundary_margin_nm(corner) >= 0.)
+            && (!self.concave || {
+                let anchor = Self::quadrilateral(corners);
+                self.edges().all(|(a, b)| !anchor.penetrates_segment(a, b))
+            })
     }
 
     /// Test a round-ended segment against the pad, with a zero-length segment for an endpoint or via.
@@ -134,12 +345,18 @@ impl Contour {
     /// Test whether an unexpanded board edge enters copper's interior. Exact tangency is
     /// distinct from penetration, including point/line cores and a zero rounding radius.
     pub(crate) fn penetrates_segment(&self, start: Point, end: Point) -> bool {
+        if let Some(regions) = self.resolved_regions() {
+            return regions.segment_penetrates(point_nm_f64(start), point_nm_f64(end)).unwrap_or(true);
+        }
+        if let Some(arc) = self.arc_geometry() {
+            return arc.distance_to_segment(start, end) < arc.half_width() - CONTACT_TOLERANCE_NM;
+        }
         if self.radius > 0. {
             return self.contains_core(start)
                 || self.contains_core(end)
                 || self.edges().any(|(a, b)| segment_distance(start, end, a, b) < self.radius);
         }
-        self.segment_enters_core(start, end)
+        if self.concave { polygon::penetrates(self.vertices(), start, end) } else { self.segment_enters_core(start, end) }
     }
 
     /// Clip a segment to the open convex core. Boundary-only contact has no interior interval;
@@ -149,12 +366,12 @@ impl Contour {
         let cross = |a: Point, b: Point, p: Point| {
             (b.x_nm - a.x_nm) as i128 * (p.y_nm - a.y_nm) as i128 - (b.y_nm - a.y_nm) as i128 * (p.x_nm - a.x_nm) as i128
         };
-        let orientation = cross(self.core[0], self.core[1], self.core[3]).signum();
+        let orientation = self.orientation();
         if orientation == 0 {
             return false;
         }
         let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
-        for (a, b) in self.edges() {
+        for (a, b) in self.edges().filter(|(a, b)| a != b) {
             let from = orientation * cross(a, b, start);
             let to = orientation * cross(a, b, end);
             if from <= 0 && to <= 0 {
@@ -177,7 +394,16 @@ impl Contour {
     /// Bound the nearest pair of core points, expanding each by its own copper radius and
     /// rounding outward to whole nanometres. Overlapping cores use a common point. This is
     /// display geometry only: it does not change the checking distance or predicate.
+    /// For circular sweeps or resolved material, return the conservative envelope of both contours.
     pub fn nearest_pair_bounds(&self, other: &Self) -> [Point; 2] {
+        if self.arc.is_some() || other.arc.is_some() || self.regions.is_some() || other.regions.is_some() {
+            let [ax, ay, bx, by] = self.bounds();
+            let [cx, cy, dx, dy] = other.bounds();
+            return [
+                Point { x_nm: ax.min(cx).floor() as i64, y_nm: ay.min(cy).floor() as i64 },
+                Point { x_nm: bx.max(dx).ceil() as i64, y_nm: by.max(dy).ceil() as i64 },
+            ];
+        }
         let (a, b) = self.nearest_core_pair(other);
         [
             Point {
@@ -194,8 +420,21 @@ impl Contour {
     /// The middle of the gap between two contours: halfway between the nearest points of their
     /// copper boundaries, rounded to whole nanometres. Each nearest core point moves out by its
     /// own radius towards the other; cores that cross or overlap give a point they share. Like
-    /// [`Self::nearest_pair_bounds`], display geometry only.
+    /// [`Self::nearest_pair_bounds`], display geometry only. An arc uses its sweep midpoint.
+    /// A resolved contour uses its anchor, or the midpoint of two such anchors.
     pub fn gap_midpoint(&self, other: &Self) -> Point {
+        match (self.regions.is_some(), other.regions.is_some()) {
+            (true, true) => {
+                let (a, b) = (self.core[0], other.core[0]);
+                return Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: a.y_nm.midpoint(b.y_nm) };
+            }
+            (true, false) => return self.core[0],
+            (false, true) => return other.core[0],
+            (false, false) => {}
+        }
+        if let Some(arc) = self.arc_geometry().or_else(|| other.arc_geometry()) {
+            return arc.midpoint();
+        }
         let ((ax, ay), (bx, by)) = self.nearest_core_pair(other);
         let (dx, dy) = (bx - ax, by - ay);
         let length = dx.hypot(dy);
@@ -206,8 +445,11 @@ impl Contour {
     /// The nearest pair of core points, in caller order. A core point inside the other core is
     /// shared; otherwise the closest witnesses of every pair of core edges decide.
     fn nearest_core_pair(&self, other: &Self) -> Witness {
-        let shared =
-            self.core.iter().find(|&&point| other.contains_core(point)).or_else(|| other.core.iter().find(|&&point| self.contains_core(point)));
+        let shared = self
+            .vertices()
+            .iter()
+            .find(|&&point| other.contains_core(point))
+            .or_else(|| other.vertices().iter().find(|&&point| self.contains_core(point)));
         if let Some(&point) = shared {
             let point = point_xy(point);
             return (point, point);
@@ -220,8 +462,14 @@ impl Contour {
 
     /// Bounds for pruning pad contact and clearance candidates before testing their contours.
     pub fn bounds(&self) -> [f64; 4] {
+        if let Some(bounds) = self.resolved_regions().and_then(Regions::bounds_nm) {
+            return bounds;
+        }
+        if let Some(arc) = self.arc_geometry() {
+            return arc.bounds();
+        }
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        for p in self.core {
+        for p in self.vertices() {
             let (x, y) = (p.x_nm as f64, p.y_nm as f64);
             bounds = [bounds[0].min(x - self.radius), bounds[1].min(y - self.radius), bounds[2].max(x + self.radius), bounds[3].max(y + self.radius)];
         }
@@ -239,7 +487,7 @@ pub(crate) fn continues_straight(a: Point, b: Point, c: Point) -> bool {
 }
 
 /// Point-in-convex-polygon by consistent cross-product sign; boundary points count as inside.
-pub(super) fn inside(point: Point, corners: &[Point; 4]) -> bool {
+pub(super) fn inside(point: Point, corners: &[Point]) -> bool {
     let mut sign = 0i8;
     for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
         let cross = (b.x_nm - a.x_nm) as i128 * (point.y_nm - a.y_nm) as i128 - (b.y_nm - a.y_nm) as i128 * (point.x_nm - a.x_nm) as i128;
@@ -273,6 +521,10 @@ pub(super) fn point_distance(p: Point, a: Point, b: Point) -> f64 {
 
 type XY = (f64, f64);
 type Witness = (XY, XY);
+
+fn point_nm_f64(point: Point) -> [f64; 2] {
+    [point.x_nm as f64, point.y_nm as f64]
+}
 
 fn point_xy(point: Point) -> XY {
     (point.x_nm as f64, point.y_nm as f64)
@@ -326,6 +578,50 @@ mod nearest_pair_tests {
 
     fn at(x_nm: i64, y_nm: i64) -> Point {
         Point { x_nm, y_nm }
+    }
+
+    #[test]
+    fn resolved_contour_respects_ring_holes_and_degenerate_capsules() {
+        let profile = Arc::new(Regions::circular_ring([0, 0], 2_000_000.0, 500_000.0).unwrap());
+        let ring = Contour::from_regions(profile.clone(), at(0, 0));
+        assert!(std::ptr::eq(ring.resolved_regions().unwrap(), profile.as_ref()));
+        assert!(ring.rounded_core().is_none() && ring.compact_core().is_none());
+        assert_eq!(ring.clone(), ring);
+        assert!(!ring.contains_core(at(0, 0)));
+        assert!(ring.contains_core(at(2_000_000, 0)));
+        assert!((ring.boundary_margin_nm(at(0, 0)) + 1_500_000.0).abs() < 1e-6);
+        let bounds = ring.bounds();
+        assert!(bounds[0] <= -2_500_000.0 && bounds[2] >= 2_500_000.0);
+
+        let via = Contour::capsule(at(0, 0), at(0, 0), 250_000.5);
+        assert!((ring.gap(&via) - 1_249_999.5).abs() < 1e-6);
+        assert_eq!(ring.gap(&via), via.gap(&ring));
+        assert!(!ring.touches(&via));
+        let tangent = Contour::capsule(at(-1_000_000, 2_750_000), at(1_000_000, 2_750_000), 250_000.0);
+        assert!(ring.touches(&tangent));
+        assert!(!ring.penetrates_segment(at(-1_000_000, 2_500_000), at(1_000_000, 2_500_000)));
+        assert!(ring.penetrates_segment(at(0, 0), at(3_000_000, 0)));
+
+        let close = Contour::quadrilateral([at(2_500_002, -500), at(2_501_000, -500), at(2_501_000, 500), at(2_500_002, 500)]);
+        assert!((ring.gap(&close) - 2.0).abs() < 1e-6);
+        assert!(ring.touches(&Contour::from_regions(profile, at(1, 1))));
+    }
+
+    #[test]
+    fn resolved_contour_measures_native_arc_sweeps() {
+        let arc = Contour::circular(&ArcTrack {
+            id: uuid::Uuid::from_u128(1),
+            layer: uuid::Uuid::from_u128(2),
+            center: at(0, 0),
+            start: at(3_000_000, 0),
+            end: at(0, 3_000_000),
+            width_nm: 250_000,
+            direction: Direction::Clockwise,
+        })
+        .unwrap();
+        let ring = Contour::from_regions(Arc::new(Regions::circular_ring([0, 0], 2_000_000.0, 500_000.0).unwrap()), at(0, 0));
+        assert!((ring.gap(&arc) - 375_000.0).abs() < 1e-6);
+        assert!(!ring.touches(&arc));
     }
 
     /// The far track endpoint does not affect the local frame; both half-nanometre radii fit.

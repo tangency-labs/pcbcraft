@@ -1,7 +1,7 @@
 # Local build from this checkout (see Makefile: `make pkg`).
-# Test builds report tag+commits.ghash (.dirty with uncommitted changes), e.g. 0.1.0+g1aed2920.
+# Test builds report the workspace version and Git revision, e.g. 0.2.0+g1aed2920.
 pkgname=pcbcraft
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Electronics design that feels like KiCad, built for people and agents to work on the same board"
 arch=('x86_64' 'aarch64')
@@ -18,23 +18,21 @@ install=pcbcraft.install
 source=()
 sha256sums=()
 
-# Version from git. Only the `nightly` tag exists today, so without a v<semver> tag this is the
-# manifest version plus the commit hash. Never installs a test build under a plain release version.
+# Start with the workspace version, then describe the checkout relative to its matching tag.
+# An older release tag cannot override the version compiled into the editor and CLI.
 pkgver() {
     cd "$startdir"
     local base
     base=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml | head -1)
-    git rev-parse --git-dir >/dev/null 2>&1 || { echo "${base:-$pkgver}"; return; }
+    base="${base:-$pkgver}"
+    local version="${base//-/_}" meta=() described
+    git rev-parse --git-dir >/dev/null 2>&1 || { echo "$version"; return; }
 
-    local version meta=() described
-    if described=$(git describe --tags --long --match 'v[0-9]*' 2>/dev/null); then
+    if described=$(git describe --tags --long --match "v$base" 2>/dev/null); then
         local rest="${described%-g*}"
-        version="${rest%-*}"
-        version="${version#v}"
         local count="${rest##*-}"
         (( count > 0 )) && meta+=("$count.g${described##*-g}")
     else
-        version="${base:-$pkgver}"
         meta+=("g$(git rev-parse --short HEAD)")
     fi
     # makepkg writes the computed pkgver back to this file. Ignore only that

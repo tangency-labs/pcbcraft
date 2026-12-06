@@ -27,7 +27,7 @@ uninstall:
 	@rmdir -- "$(DESTDIR)$(PREFIX)/share/licenses/pcbcraft" 2>/dev/null || true
 
 version:
-	@bash -c 'pkgver=0.1.0; startdir=$$PWD; source <(sed -n "/^pkgver()/,/^}/p" PKGBUILD); pkgver'
+	@bash -c 'startdir=$$PWD; source ./PKGBUILD; pkgver'
 
 check:
 	cargo fmt --all --check

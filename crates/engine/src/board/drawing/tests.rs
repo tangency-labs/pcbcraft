@@ -232,3 +232,79 @@ fn drawings_for_ids_returns_only_selected_drawings() {
     assert_eq!(outline.len(), 1);
     assert_eq!(view.drawings_for_ids(&BTreeSet::from([outline[0].id])), outline);
 }
+
+/// A concave polygon is dark material in the assigned Gerber and remains filled in native and clipboard data.
+#[test]
+fn filled_silkscreen_survives_storage_and_fabrication() {
+    use crate::board::clipboard::{BoardFragment, BoardSelection};
+    let mut s = session(true, false);
+    s.apply(ADD_DRAWING, &json!({"layer":edge(&s),"points":points(),"closed":true,"expected_revision":s.revision()})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let layer = view
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(super::super::setup::Side::Front))
+        .unwrap()
+        .id;
+    let before = view.fabrication_outputs().unwrap();
+    let polygon = [[0, 0], [3_000_000, 0], [3_000_000, 1_000_000], [1_000_000, 1_000_000], [1_000_000, 3_000_000], [0, 3_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let params = json!({"layer":layer,"points":polygon,"closed":true,"filled":true,"expected_revision":s.revision()});
+    for (key, value) in [("layer", json!(edge(&s))), ("closed", json!(false))] {
+        let mut invalid = params.clone();
+        invalid[key] = value;
+        assert!(s.apply(ADD_DRAWING, &invalid).is_err());
+    }
+    s.apply(ADD_DRAWING, &params).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let path = crate::persistence::test_board_path(&saved);
+    let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/62");
+    board["format"] = json!(crate::persistence::CURRENT_BOARD_FORMAT);
+    let mut old = saved.clone();
+    old.insert(path, serde_json::to_vec(&board).unwrap());
+    assert!(decode_documents(&old).unwrap_err().contains("filled drawings require format 62"));
+    let project = s.project().unwrap();
+    let view = project.boards().next().unwrap();
+    let artwork = view.drawings().into_iter().find(|drawing| drawing.filled).unwrap();
+    let copy =
+        BoardFragment::capture(project, &BoardSelection { drawings: [artwork.id].into(), ..Default::default() }, false).unwrap().to_text().unwrap();
+    assert!(copy.contains("pcbcraft-clipboard/12"));
+    assert_eq!(BoardFragment::from_text(&copy).unwrap().to_text().unwrap(), copy);
+    let after = view.fabrication_outputs().unwrap();
+    let changed: Vec<_> = before.iter().zip(after).filter(|(old, new)| old.contents != new.contents).map(|(_, new)| new).collect();
+    assert_eq!(changed.len(), 1);
+    assert!(changed[0].name.contains("Silkscreen_Top"));
+    assert!(changed[0].contents.contains("G36*"));
+}
+
+#[test]
+fn non_square_text_aligns_the_physical_stroke_with_its_anchor() {
+    use crate::schematic::TextAlign;
+    let anchor = Point { x_nm: 2_000_000, y_nm: 4_000_000 };
+    let radius = 75_000;
+    let mut drawing = Drawing {
+        id: Uuid::nil(),
+        layer: Uuid::nil(),
+        points: vec![anchor],
+        closed: false,
+        filled: false,
+        stroke_nm: Some(2 * radius),
+        text: Some(Text {
+            content: "Ω".into(),
+            height_nm: 1_000_000,
+            width_nm: 2_000_000,
+            rotation_mdeg: 0,
+            horizontal: TextAlign::Start,
+            vertical: VerticalAlign::Top,
+            mirrored: false,
+        }),
+    };
+    let ohm = drawing.text_paths();
+    assert_eq!(ohm.iter().flatten().map(|point| point.x_nm).min(), Some(anchor.x_nm + radius));
+    drawing.text.as_mut().unwrap().content = "?".into();
+    assert_ne!(ohm, drawing.text_paths());
+    drawing.text.as_mut().unwrap().horizontal = TextAlign::End;
+    assert_eq!(drawing.text_paths().iter().flatten().map(|point| point.x_nm).max(), Some(anchor.x_nm - radius));
+}

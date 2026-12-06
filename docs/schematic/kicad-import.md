@@ -1,18 +1,29 @@
-# KiCad schematic import
+# KiCad project, schematic and board import
 
 PCBcraft can import a KiCad schematic as a new, editable project
-([#60](https://github.com/tangency-labs/pcbcraft/issues/60)). The command line
-loads the root `.kicad_sch` and its child sheets, including repeated
+([#60](https://github.com/tangency-labs/pcbcraft/issues/60)). The desktop importer and command line
+load the root `.kicad_sch` and its child sheets, including repeated
 occurrences of a source sheet. The headless engine command accepts one
-self-contained sheet. Board import is tracked separately.
+self-contained sheet. The desktop importer and CLI also open standalone routed boards.
 
 The import is exact or refused: a project it produces connects the same pins
 the file describes. Anything that would change a connection refuses the whole
-file, listing up to 20 reasons; appearance the native model doesn't hold is left
-out and listed.
+file, listing up to 20 reasons and then how many more there are ("and N more");
+appearance the native model doesn't hold is left out and listed.
 
 ## Running it
 
+- **Desktop:** choose **File → Import…** or **Import…** on Home. The file
+  picker lists KiCad projects, schematics and boards. A root `.kicad_sch` imports
+  its schematic hierarchy. A `.kicad_pro` also finds its same-name board
+  and imports supported board limits and default routing sizes. If the
+  schematic is missing, the picker asks where to find it. A standalone
+  `.kicad_pcb` opens directly in PCB Layout. The editor opens
+  a new unsaved project and shows the import report. Use **Save As** to
+  choose its native location. Canceling or a refusal leaves the previous
+  project open. Live MCP can use `file.import_kicad` with an absolute
+  project, schematic or standalone board `path`. Use the optional absolute `board` path
+  to pair a schematic with a matching board explicitly.
 - **Headless MCP and agents:** `project.import_kicad_schematic` with `text` (the
   file's UTF-8 contents, at most 8 MiB) and an optional `name`. It replaces the
   open project in one undoable step and returns the revision and a `report` of
@@ -23,14 +34,34 @@ out and listed.
   typical 8 MiB schematic once escaped as JSON; text that escapes heavily
   (many quotes, backslashes or control characters, or non-ASCII text from a
   client that escapes it) can exceed that, and the CLI has no such limit.
-- **Command line:** `pcbcraft-cli import-kicad SCHEMATIC DESTINATION` writes a
+- **Command line:** `pcbcraft-cli import-kicad SOURCE DESTINATION` takes a `.kicad_pro`, root
+  `.kicad_sch` or standalone `.kicad_pcb` and writes a
   new project folder, or a `.pc` package when the destination ends in `.pc`, and
   prints the report. Keep referenced files within the root schematic’s
   directory tree. Paths resolve relative to the sheet that declares them.
-  The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
+  The CLI accepts up to 8 MiB of schematic source text and 64 sheet occurrences.
+  The board source limit is 32 MiB.
   Existing destinations are never replaced.
 
-To import the matching board's embedded packages at the same time, use
+Importing the same source files again gives the same project: the IDs the
+import creates for the project, sheets, board, layers, fields and records
+without a KiCad UUID are derived from the source content, so a second import
+into a fresh destination writes the same folder names, file names and bytes.
+A change to a schematic source file changes all of those derived IDs. A change
+only to the board source file changes the board-derived IDs, including the
+library that pins the imported footprints, and leaves the project, sheet and
+schematic IDs unchanged. The board-derived IDs also cover what the importer
+resolves outside the source text: a change to the bytes of a referenced local
+3D model file (its SHA-256) changes the footprint library pin too. The guarantee covers imports into a
+fresh destination: importing into an open session keeps that session's ID
+allocation watermark, so IDs are never reused after Undo. IDs created by later
+edits stay random.
+
+Ordinary symbol pins that touch in the KiCad schematic keep their electrical
+connection in PCBcraft. The import preserves their original positions and draws
+no extra wire at the contact.
+
+To import the matching board's embedded packages, routed copper, and board outline at the same time, use
 `pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION`. This pins the
 converted footprints in the project, including front and back placements,
 supported per-layer copper and process openings, plated slots and round
@@ -42,24 +73,174 @@ Unsupported pad geometry, a board-only pad with an explicit net, or an
 unmatched footprint without that designation stops the import with a source
 reference.
 
+A standalone board keeps its footprint placements, outline, copper layers, pad
+net assignments, tracks, arcs and supported vias. The project has an empty
+schematic. Board nets remain assigned even when copper is physically disconnected,
+and the native project reopens offline. Standalone copper zones are listed in
+the conversion report. Boards with circular tracks currently open in a view-only
+PCB canvas.
+
+The board importer resolves solder-mask and paste clearances from the pad,
+footprint and board setup, in that order. For board formats older than
+`20240202`, a written zero in a pad or footprint inherits the next setting.
+On later formats it overrides that setting. Paste combines its absolute
+clearance with its relative clearance along each pad axis. Copper-derived
+openings follow later copper edits when the clearances leave the copper shape
+and size intact. Openings that differ from the copper land are pinned as native
+geometry. Paste openings on plated through-hole pads are pinned even when they
+match the copper. Pads on process layers only keep their written shape and size.
+If a clearance closes an opening, the imported pad keeps the opening
+omitted. The report names any non-plated hole or layered copper pad stack whose
+clearance was left out. Unsupported aperture geometry stops import with the
+footprint, pad and process layer in the error.
+
+The clearance rules were checked against KiCad 10.0.8 Gerber exports from
+hand-written boards, including the two file versions at the zero-override
+boundary. DRC on a pair of pads also confirmed that a zero copper clearance
+inherits through board version 20240201 and overrides from 20240202. The
+importer uses independently implemented geometry.
+
+A custom SMD pad can use a filled straight-edged polygon or a union of filled,
+unstroked straight polygons and rectangles. The result must have a single simple
+outline that covers the anchor. A single convex polygon may have a stroke.
+The converter preserves pad numbering, orientation and layer membership. Mask and
+paste use the resolved process clearances where the native opening can represent
+them. Unsupported geometry such as curved primitives, disconnected unions, or
+a convex-hull clearance on concave copper stops import with a pad reference.
+
 Board-only logos can carry supported stroke artwork. A footprint with no
-supported pads, holes or artwork reports an error with its reference.
+supported pads, holes, artwork or outline paths reports an error with its
+reference.
 
 The project library shows pinned items under **Schematic symbols** and **Board
 footprints**. The footprint rows use source package names and list the
 placements that use them. The project carries the definitions for offline use.
 
+Supported footprint lines, rectangles, circles, polygons, arcs and stroke
+text on user layers stay on the footprint. Standalone `${REFERENCE}` and
+`${VALUE}` text follows the placement’s live designator or value. Closed
+shapes can retain a solid fill without an outline stroke. Board-visible artwork
+creates corresponding user layers in PCB Layout, while private artwork stays
+in the Footprint Editor. Footprint arcs use the native whole-degree arc
+representation.
+
+Closed contours written on a footprint's KiCad `Edge.Cuts` layer follow the
+footprint onto **Board Outline**. The combined board profile determines which
+contours supply the exterior and which are enclosed cutouts. Line segments and converted curves use the
+same contour assembly as board-level outline geometry. A cutout's complete
+contour must stay inside the board profile for copper pours, 3D, and
+fabrication to use it. Open footprint paths can complete the board profile
+when their endpoints meet the other outline paths at the placed coordinates.
+The importer reports an unresolved profile so it can be corrected in Layout.
+
+Centered non-plated oval drills retain their finished width, length, centre and
+angle as mechanical slots. Fabrication writes the slots to the non-plated
+drill file as linear routes, using [Ucamco XNC 2021.11 §§3.6–3.12](https://www.ucamco.com/files/downloads/file_en/452/xnc-format-specification-revision-2021-11_en.pdf#page=15).
+Footprint and board previews show the finished capsule, and the 3D substrate
+subtracts the same opening. A requested mask opening that matches the slot
+is retained for its original face. Import refuses a nonzero solder-mask margin
+for a masked non-plated slot because the native slot aperture uses the finished
+drill size. The import report identifies other mismatched mask geometry.
+
+Single-axis trapezoids and pads with straight chamfers retain their copper
+contours as native polygons. Those contours also carry through to inherited
+mask and paste openings. Pads with both rounded and chamfered corners still
+require mixed curve support.
+
 The report names footprints whose artwork was left out and lists omitted
 manufacturing settings.
-This stage uses the source copper layer order with a native stackup preset.
-It leaves board outlines, tracks, vias and zones for later import stages.
+The converter preserves straight tracks, circular tracks and through vias with
+their source positions, sizes and copper layer assignments. Routed copper gets its
+net from the pads it reaches. The import checks those contacts against the KiCad
+net records. For an island without a connected netted pad, a through via can hold
+the matching schematic net as an explicit assignment. The import reports
+remaining copper without recoverable net intent, including copper whose
+connection may depend on a zone. A conflicting copper connection,
+an unsupported via span or an arc that cannot be represented within native
+precision stops the import with the routing record's address.
 
-An open editor doesn't offer the import: live MCP and the in-app Assistant
-leave it out of their command lists and refuse it. In an editor the import
-would block the window while it runs, and a request can expire before it
-finishes; a live request may also be at most 64 KiB. Offering it there needs the import prepared off the window's thread
-and checked again against the request, the project and unsaved work before it
-replaces anything. There is no desktop menu entry yet.
+Open the imported board in PCB Layout to inspect its tracks and vias, toggle
+layers, and use Fit. If the board contains circular tracks, the canvas supports
+navigation and display while picking and editing remain disabled.
+
+Board-level Edge.Cuts lines, rectangles, polygons, arcs, and circles become
+closed drawings on Board Outline. The importer joins paths at their written
+endpoints and keeps nested cutouts as separate contours. It reports when it
+joins a mutually unique pair of endpoints separated by at most 5 µm, and refuses
+other open, branched, touching, or crossing boundaries. Native outline drawings
+use straight segments, so curved edges become chords with a 10 µm tolerance
+before endpoint repair. Unsupported footprint-local Edge.Cuts records stop import
+with the source footprint reference.
+
+The stackup preserves the source copper layer order, declared finished thickness,
+and supported copper and dielectric thicknesses. For core and prepreg entries,
+it also preserves material names and declared Dk/Df values. Measurement
+frequency and method remain unspecified when the board supplies neither.
+A single prepreg entry maps to one native entry without inferred stock
+thickness. Multi-sublayer dielectrics, coating details, and manufacturing
+options are reported as omissions. A detailed stack that conflicts with the
+copper layer order is refused. Missing physical dimensions stay unspecified.
+
+Simple board-level silkscreen polygons keep their coordinates, face, fill, and
+supported stroke. A stroke-free polygon with cutouts linked by retraced edges
+becomes simple filled pieces that leave the cutouts clear. If rounding leaves
+a linked contour invalid, the importer can retry after collapsing edges up to
+2 nm long. Successful repairs and unsupported contours appear in the import
+report.
+
+Standalone regular stroke text on either silkscreen face imports as editable
+board text, preserving its anchor, rotation, size, justification, and mirror
+setting. When board editing is enabled, select a label in PCB Layout to edit
+its content in Properties or drag it to move it. The circular-track restriction
+above also applies to label selection and editing. Layout and Gerber export
+both draw the PCBcraft Technical stroke font. The import report identifies
+omitted text boxes, custom fonts, stylized or hidden text, variable expressions,
+overbar, superscript and subscript markup, and text on other artwork layers.
+Standard footprint reference text on the mounting-side silkscreen imports as
+an editable printed reference. It follows the footprint and appears in Layout,
+3D, and Gerber export. It uses the PCBcraft Technical font and retains the
+source anchor, height, stroke width, justification, and whole-degree rotation.
+Hidden references stay hidden in print. The report identifies reference styles
+or faces the native printed reference cannot represent.
+
+Text on Edge.Cuts is an invalid outline record. The report also covers other
+unsupported board graphics, omitted via treatments, and circular-track locks.
+
+Supported copper zone outlines become editable native zones on their declared
+copper layers. KiCad zones spanning multiple layers become one outline per
+layer, sharing a net resolved through verified schematic pad membership.
+The importer preserves priority, clearance, thermal gap and spoke width, pad
+connection style and unconditional removal of disconnected islands where
+specified. The report names skipped zone records, including unsupported
+keepout rules, invalid outline cutouts, hatched fills, through-hole-only thermal connections
+and isolated-island area thresholds.
+
+Enclosed outline holes stay attached to their zone and remain free of that
+zone's copper after reopen and refill.
+
+Copper-pour keepouts preserve their polygons and copper layers, and refill
+leaves those areas clear. When the same rule area also restricts tracks,
+vias, pads, or footprints, the import report names the additional
+restrictions it could not preserve. Inspect imported rule areas through the
+board's `pour_keepouts` field in `project.inspect`.
+
+The import carries authored intent. Cached KiCad fill, minimum fill thickness
+and outline smoothing are reported when omitted. When every imported zone layer
+has a usable cached polygon and the board fits the verification limits, the
+importer recalculates a temporary native pour with PCBcraft's own
+[fill rules](../pcb/copper-zone-outlines.md). It compares each island’s contacts with pads, vias, and both straight and
+circular tracks, along with the resulting physical copper connections. It names
+zones when the comparison is unavailable or differs. The importer
+reports whether it collapsed contour edges up to 10 nm long to make the
+reference usable by the geometry kernel. A match
+covers contacts and connections for this snapshot and the geometry actually
+compared. Clearance and manufacturing checks are separate. The source polygons
+and temporary native pour are both discarded.
+
+The desktop and CLI resolve child sheets from the local filesystem and can
+import a matching routed board at the same time. The browser editor
+does not open KiCad projects. The synchronous headless import command remains
+limited to a self-contained sheet.
 
 A symbol pin placed directly on a sheet pin or hierarchical port requires a
 wire between separate endpoints before import. The importer reports the source
@@ -82,6 +263,7 @@ file, sheet occurrence, and contact coordinates.
 | Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port |
 | Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size |
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
+| Sheet text and text boxes | [Text notes](../formats/native-project-storage.md#sheet-text-records), one per line, with the source position, quarter-turn rotation, letter height and horizontal alignment. Lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block. A text box's text is anchored inside its margins, or on its centre when centred, and wrapped at spaces to its width; its border is left out. A box written in the older corner form, `(start ...) (end ...)`, imports as KiCad upgrades it: anchored at its start corner and sized to its end corner, in either order. The margins stay on the box's own sides when the box is turned or its size is negative, and default to half the border width plus 0.75 letter heights. Lines longer than 128 characters wrap at spaces; a line that fits keeps its spaces as written. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
 | The paper (`paper`), A4 to A1, landscape or portrait | The sheet's paper and orientation, its top-left corner at the origin the file measures from, so the drawing sits on the paper as in KiCad |
 
 ## What refuses a file
@@ -100,10 +282,11 @@ file, sheet occurrence, and contact coordinates.
   use `convert` for this selector. Both spellings must specify a single positive
   integer, and a symbol with both spellings or repeated selectors is refused.
   Without a selector, the symbol is read as showing the normal style.
-- A KiCad 10 library symbol that declares body styles (`body_styles`, which
-  KiCad 10 writes for a symbol with a De Morgan style). The setting isn't read
-  yet, so the file is refused as having a library-symbol setting the reader
-  doesn't know, even when both styles have the same pins.
+- A KiCad 10 library symbol whose `body_styles` setting says anything but
+  `demorgan`, such as named custom body styles. The message names the setting
+  with its value. `(body_styles demorgan)`, which KiCad 10 writes for a symbol
+  with a De Morgan body, is read: such a symbol imports its normal body while
+  every part placed from it shows the normal body (see below).
 - Parts that join their own pins: a library symbol with a KiCad 10 jumper pin
   group of two or more pins, or with *duplicate pin numbers are jumpers* set
   (even if no number repeats), including through `extends`. The message names
@@ -112,9 +295,9 @@ file, sheet occurrence, and contact coordinates.
 - Missing sheet files, cycles, conflicting occurrence records, and parent pins
   without a matching child label. Sub-sheets or hierarchical labels supplied
   through the single-sheet headless command also fail.
-- Diagonal wires, and symbols turned by other than a quarter turn.
-- Pins of two ordinary symbols touching without a wire. Power symbols and labels
-  on pins connect as in KiCad.
+- Diagonal wires, and symbols turned by other than a quarter turn. Every
+  diagonal wire piece is named by both its ends, in file order (wire by wire,
+  then along each wire), so all of them can be fixed in one pass.
 - One name used by more than one kind of named marker (local label, global label,
   power symbol, local power symbol), such as a global label `+3V3` beside a
   `+3V3` power symbol.
@@ -132,9 +315,11 @@ file, sheet occurrence, and contact coordinates.
   the symbol's origin on either axis, pin
   numbers other than 1 to 8 letters, digits, `+`, `-` or `_`, a number with a
   different name or type in different units, more than 32 units, hidden power
-  pins on ordinary symbols, which KiCad joins to a net by name, and an alternate
-  (De Morgan) body style that places, names, types or hides pins differently from
-  the normal one, or whose pin names are too long (over 512 bytes) to compare.
+  pins on ordinary symbols, which KiCad joins to a net by name, and, in a symbol
+  that doesn't declare `(body_styles demorgan)`, an alternate (De Morgan) body
+  style that places, names, types or hides pins differently from the normal one,
+  or whose pin names are too long (over 512 bytes) to compare. Such a file may
+  not say which body a part shows, so the two must connect alike.
 - More than 1,000 placed symbols (this slice's own limit; a sheet holds 4,096),
   4,000 straight wire pieces, 256 labels or 4,096 native wires, for now: the import runs every placement and wire through the ordinary commands
   and can't be cancelled, so this slice keeps it within seconds, and a sheet holds
@@ -166,10 +351,15 @@ also what a misplaced pin would leave behind.
 
 ## What is left out, and reported
 
-Sheet text and drawings, images, text boxes and tables; custom-field text positions,
+Sheet drawings (lines, rectangles, circles, arcs and curves), which native sheets don't hold yet; images
+and tables; text markup and variables, kept as written; custom-field text positions,
 which use the native defaults; global label shapes; alternate (De Morgan) body
 styles that place, name, type and hide their pins like the normal one, and any further
-styles; power flags; no-connect marks that are not
+styles; the alternate (De Morgan) body of a symbol that declares
+`(body_styles demorgan)`, whatever its pins and drawing, reported per symbol as
+"alternate (De Morgan) body of `<symbol>` left out" (the symbol imports its
+normal body and the units drawn in every body; a part placed in the alternate
+body is still refused); power flags; no-connect marks that are not
 on a pin or wire end; and drawing details the native format holds differently.
 For other sizes, including A5, US and custom sizes, and A0, which extends past
 the schematic range when placed at the origin, the importer fits a replacement

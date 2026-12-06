@@ -9,6 +9,7 @@ use std::{
 use uuid::Uuid;
 
 mod nudge;
+pub use nudge::TrackDrag;
 mod segment;
 pub use segment::{dragged_ends, track_projection};
 
@@ -102,7 +103,9 @@ impl MovePlan {
             board.outline = None;
         }
         for z in board.zones.iter_mut().filter(|z| self.items.zones.contains(&z.id)) {
-            z.points = z.points.iter().copied().map(shift).collect::<Result<_, _>>()?;
+            for point in z.points.iter_mut().chain(z.holes.iter_mut().flatten()) {
+                *point = shift(*point)?;
+            }
         }
         for t in &mut board.tracks {
             let selected = self.items.tracks.contains(&t.id);
@@ -208,7 +211,7 @@ impl Session {
             board.vias = vias;
         }
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change(next)
+        self.change_with_native_poses(next, plan.items.footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
     }
 }
 

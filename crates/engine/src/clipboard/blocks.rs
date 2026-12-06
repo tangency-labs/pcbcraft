@@ -398,6 +398,7 @@ pub struct BlockSource {
     opening: u64,
     revision: u64,
     defer_net_reconciliation: bool,
+    relation_stage: crate::board::relations::RelationStage,
 }
 
 impl BlockSource {
@@ -412,6 +413,7 @@ impl BlockSource {
             && self.opening == session.history_root_revision()
             && self.revision == session.revision()
             && self.defer_net_reconciliation == session.defer_net_reconciliation
+            && self.relation_stage == session.relation_stage
             && session.snapshot().is_some_and(|project| Arc::ptr_eq(&project, &self.snapshot))
     }
 }
@@ -538,7 +540,15 @@ impl BlockJob {
                 if is_cancelled() {
                     return Ok(None);
                 }
-                let (next, highest) = Session::prepare_snapshot_change(Some(&self.source.snapshot), self.source.defer_net_reconciliation, next)?;
+                let (next, highest) = Session::prepare_change_from_snapshot(
+                    Some(&self.source.snapshot),
+                    self.source.revision,
+                    self.source.defer_net_reconciliation,
+                    self.source.relation_stage,
+                    next,
+                    Project::reconcile_nets,
+                    |disclosure| disclosure.require_no_decisions(),
+                )?;
                 if is_cancelled() {
                     return Ok(None);
                 }
@@ -621,6 +631,7 @@ impl Session {
             opening: self.history_root_revision(),
             revision: self.revision(),
             defer_net_reconciliation: self.defer_net_reconciliation,
+            relation_stage: self.relation_stage,
         }
     }
 
@@ -695,7 +706,7 @@ impl Session {
 
     /// Plan a validated disposable insertion on the addressed sheet. Neither preview nor a failed
     /// insertion consumes object IDs, history, or the saved `.pcblock` document.
-    pub(crate) fn block_candidate(&self, params: &Value) -> Result<(Project, u64, Value), CommandError> {
+    pub(crate) fn block_candidate(&self, params: &Value) -> Result<(crate::board::relations::Prepared, Value), CommandError> {
         self.check_revision(params)?;
         let destination = self.open_project()?;
         let destination =
@@ -706,9 +717,9 @@ impl Session {
         let (next, _) = fragment.placed(&destination, at, self.next_object_id()?, &PasteOptions::default())?;
         let mut next = if fragment.has_hierarchy() { next } else { validate_candidate(next)? };
         next.sheet_index = 0;
-        let (next, highest) = self.prepare_change(next)?;
-        let preview = build_preview(&destination, &next, self.revision(), id, version, name);
-        Ok((next, highest, preview))
+        let prepared = self.prepare_change(next)?;
+        let preview = build_preview(&destination, &prepared.snapshot, self.revision(), id, version, name);
+        Ok((prepared, preview))
     }
 }
 

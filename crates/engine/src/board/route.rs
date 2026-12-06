@@ -31,6 +31,7 @@ mod walkaround;
 pub use preparation::{PlanningContext, PlanningJob};
 
 pub use posture::Posture;
+pub(in crate::board) use posture::elbow;
 
 /// Plan a route around existing copper without editing the board.
 pub const PLAN_ROUTE: &str = "pcb.plan_route";
@@ -38,6 +39,20 @@ pub const PLAN_ROUTE: &str = "pcb.plan_route";
 pub const DEFAULT_BUDGET: usize = 4096;
 /// The largest accepted probe budget.
 pub const MAX_BUDGET: usize = 65_536;
+
+/// Connected moves use routed copper. An enabled pour is relevant even if its
+/// calculation is pending, until the user explicitly removes pours.
+pub(super) fn has_enabled_zone_pours(view: super::view::BoardView<'_>) -> bool {
+    !view.zones().is_empty() && view.zone_fill_enabled()
+}
+
+/// Require explicit removal of pours before dragging tracks or displacing vias.
+pub(super) fn check_joint_drag_pours(view: super::view::BoardView<'_>) -> Result<(), CommandError> {
+    if has_enabled_zone_pours(view) {
+        return Err(CommandError::Unavailable("Use Remove pours before dragging tracks or moving vias on a board with zones.".into()));
+    }
+    Ok(())
+}
 
 /// One planning request on one copper layer. `previous` is the caller's last result for the
 /// same gesture, if any: an unchanged, still-legal result is kept as is, and otherwise the walk
@@ -151,6 +166,9 @@ pub fn walkaround(query: &ClearanceQuery, request: &Request, budget: usize, canc
 
 /// Reject malformed requests before any search work or asynchronous capture.
 fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<(), CommandError> {
+    if let Some(view) = query.authority().view() {
+        view.require_linear_copper().map_err(CommandError::Unavailable)?;
+    }
     if !crate::wire::valid_point(&request.head)
         || !crate::wire::valid_point(&request.target)
         || request.origin.is_some_and(|(point, _)| !crate::wire::valid_point(&point))

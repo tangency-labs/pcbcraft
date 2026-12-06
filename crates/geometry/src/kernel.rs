@@ -7,7 +7,7 @@ use solidcore_record::step::product::{ItemKind, MAX_ASSEMBLY_DEPTH, MAX_VISITS, 
 use solidcore_step::write::product::{ExportBody, ExportError, ExportProduct, Header};
 
 use crate::guard::guard;
-use crate::substrate::{BoardMesh, BoardPoint, Region, RoundDrill};
+use crate::substrate::{BoardMesh, BoardPoint, Recess, RecessProfile, Region, RoundDrill, SlotDrill};
 use crate::{ErrorCode, GeometryError, NM_PER_MM, RefusedItem, Result, point_nm};
 
 /// Written into the STEP header as the originating system.
@@ -23,7 +23,7 @@ pub(crate) fn cuboid(origin: [f64; 3], size: [f64; 3]) -> Result<KernelBody> {
 
 /// Extrude the resolved material regions after subtracting the union of round drill profiles
 /// in the same XY plane. Keep the circular boundaries analytic until tessellation.
-pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, thickness_nm: i64) -> Result<KernelBody> {
+pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots: &[SlotDrill], thickness_nm: i64) -> Result<KernelBody> {
     use solidcore_ops::{BooleanOp, prism};
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
 
@@ -47,10 +47,14 @@ pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, thickn
     guard("build board substrate", || {
         let regions: Vec<_> =
             regions.iter().map(|r| Region2 { outer: polygon(&r.outer, true), holes: r.holes.iter().map(|h| polygon(h, false)).collect() }).collect();
-        let drills: Vec<_> = drills
+        let mut drills: Vec<_> = drills
             .into_iter()
             .map(|d| Region2 { outer: Loop2::circle(xy(d.center), d.diameter_nm as f64 / (2.0 * NM_PER_MM as f64)), holes: Vec::new() })
             .collect();
+        let slots: BTreeSet<_> = slots.iter().copied().collect();
+        for slot in slots {
+            drills.extend(slot.profile()?.into_profiles());
+        }
         let remaining = if drills.is_empty() {
             regions
         } else {
@@ -63,6 +67,50 @@ pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, thickn
         prism::extrude_planar_regions(&Plane::XY, &remaining, 0.0, thickness_nm as f64 / NM_PER_MM as f64)
             .map(KernelBody)
             .map_err(|e| ops_error("extrude board substrate", e))
+    })
+}
+
+/// Subtract each secondary tool from the drilled substrate. The tool crosses the stock face
+/// and overlaps the round pilot, so the subtraction does not depend on coincident cap surfaces.
+pub(crate) fn cut_recesses(body: KernelBody, recesses: &[Recess], thickness_nm: i64) -> Result<KernelBody> {
+    use solidcore_ops::{BooleanOp, boolean::boolean, make_cone, make_cylinder};
+
+    let mm = |nm: i64| nm as f64 / NM_PER_MM as f64;
+    let thickness = mm(thickness_nm);
+    guard("cut board recesses", || {
+        let mut body = body.0;
+        for recess in recesses {
+            let [x, y] = recess.pilot.center.0.map(mm);
+            let mouth_radius = mm(recess.diameter_nm) / 2.0;
+            let pilot_radius = mm(recess.pilot.diameter_nm) / 2.0;
+            // One percent of the mouth radius supplies overlap outside the stock.
+            let overrun = mouth_radius * 0.01;
+            let tool = match recess.profile {
+                RecessProfile::Counterbore { depth_nm } => {
+                    let depth = mm(depth_nm);
+                    let base = if recess.from_bottom { -overrun } else { thickness - depth };
+                    make_cylinder([x, y, base], mouth_radius, depth + overrun)
+                }
+                RecessProfile::Countersink { included_angle_mdeg } => {
+                    let slope = (f64::from(included_angle_mdeg) / 2_000.0).to_radians().tan();
+                    // Extend to a cap within the pilot while preserving the exact mouth radius at the board face.
+                    let inside_radius = 0.5 * pilot_radius;
+                    let inside_depth = (mouth_radius - inside_radius) / slope;
+                    let outside_depth = overrun / slope;
+                    let outside_radius = mouth_radius + overrun;
+                    if recess.from_bottom {
+                        make_cone([x, y, -outside_depth], outside_radius, inside_radius, inside_depth + outside_depth)
+                    } else {
+                        make_cone([x, y, thickness - inside_depth], inside_radius, outside_radius, inside_depth + outside_depth)
+                    }
+                }
+            }
+            .map_err(|error| ops_error("make board recess tool", error))?;
+            body = boolean(body, tool, BooleanOp::Subtract)
+                .map_err(|error| ops_error("subtract board recess", error))?
+                .ok_or_else(|| GeometryError::new(ErrorCode::InvalidParams, "secondary drill removes all board material"))?;
+        }
+        Ok(KernelBody(body))
     })
 }
 
@@ -116,8 +164,10 @@ pub(crate) fn write(part_name: &str, bodies: &[(&str, &KernelBody)]) -> Result<S
         bodies,
         |body| body.0.to_record().map(|(record, _)| record),
         |records| {
-            let list =
-                records.iter().map(|(name, record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new() }).collect();
+            let list = records
+                .iter()
+                .map(|(name, record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new(), layer: String::new() })
+                .collect();
             solidcore_step::write::product::bodies(list, &header).map_err(export_error)
         },
     )
@@ -140,7 +190,7 @@ pub(crate) fn write_assembly(name: &str, parts: &[(&str, Vec<(&str, &KernelBody)
                 let bodies = rest
                     .by_ref()
                     .take(bodies.len())
-                    .map(|(body, record)| ExportBody { name: (*body).to_string(), record, color: None, faces: Vec::new() })
+                    .map(|(body, record)| ExportBody { name: (*body).to_string(), record, color: None, faces: Vec::new(), layer: String::new() })
                     .collect();
                 products.push(ExportProduct { name: (*part).to_string(), bodies, children: Vec::new() });
             }

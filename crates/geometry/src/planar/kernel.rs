@@ -10,6 +10,7 @@ use solidcore::{
     kernel::{Kernel, KernelOptions, Tolerances},
     primitive::{api_trim_ops::create_planar_faces, primitive_creation::Boolean2d},
     prism::{profile, sheet},
+    topology::{brep, face, loopuse, vertex, vertexuse},
 };
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
@@ -27,8 +28,25 @@ fn prepare(regions: &[Region2]) -> crate::Result<Option<Prepared>> {
     operand(&mut context(), regions).map(|body| body.map(|body| Prepared { body: Mutex::new(body) })).map_err(super::kernel_error)
 }
 
+/// Refuse an operand whose prepared body was interrupted, even if the requested
+/// operation can otherwise be evaluated from its analytic profile alone.
+pub(super) fn check_operand_health(regions: &Regions) -> crate::Result<()> {
+    if let Some(Ok(Some(prepared))) = regions.prepared.get()
+        && prepared.body.is_poisoned()
+    {
+        return Err(interrupted_copy());
+    }
+    Ok(())
+}
+
+/// An unwound copy can leave geometry memos in an unusable state.
+fn interrupted_copy() -> crate::GeometryError {
+    crate::GeometryError::new(crate::ErrorCode::KernelInternal, "planar operand copy was interrupted")
+}
+
 /// Copy a prepared operand into a fresh operation context. Never reuse poisoned topology after
-/// an unwound copy, and never let an operation mutate another reader's source body.
+/// an unwound copy, and never let an operation mutate another reader's source body. A cached
+/// preparation error is returned directly, and a poisoned body lock refuses further copies.
 fn copy_operand(kernel: &mut Kernel, regions: &Regions) -> crate::Result<Option<Brep>> {
     if regions.is_empty() {
         return Ok(None);
@@ -41,8 +59,7 @@ fn copy_operand(kernel: &mut Kernel, regions: &Regions) -> crate::Result<Option<
         .as_ref()
         .map_err(Clone::clone)?;
     let Some(prepared) = prepared else { return Ok(None) };
-    let body =
-        prepared.body.lock().map_err(|_| crate::GeometryError::new(crate::ErrorCode::KernelInternal, "planar operand copy was interrupted"))?;
+    let body = prepared.body.lock().map_err(|_| interrupted_copy())?;
     solidcore::topology::brep::p3::brep_copy(kernel, &body).map(Some).map_err(super::kernel_error)
 }
 
@@ -86,22 +103,29 @@ pub(super) fn boolean(a: &Regions, b: &Regions, operation: Operation) -> crate::
 }
 
 /// Validate analytic output before retaining its already constructed operand. The body belongs
-/// only to this new value, so subsequent queries need no profile-to-topology reconstruction.
-fn finish(kernel: &Kernel, body: Brep) -> crate::Result<Regions> {
+/// only to this new value. Cache the original body, including when readback used a scratch
+/// copy, so subsequent operations can copy the existing topology.
+pub(super) fn finish(kernel: &Kernel, body: Brep) -> crate::Result<Regions> {
     let regions = super::checked(read(kernel, &body).map_err(super::kernel_error)?)?;
     let _ = regions.prepared.set(Ok(Some(Prepared { body: Mutex::new(body) })));
     Ok(regions)
 }
 
 /// Read analytic loops, accepting empty material only after the topology walk proves it has
-/// no faces. A generic status/error from either the Boolean or traversal is never swallowed.
+/// no faces. If signed area and turning cannot classify a loop, retry on a scratch copy
+/// after removing isolated vertex loops. Other errors propagate directly.
 pub(super) fn read(kernel: &Kernel, body: &Brep) -> Result<Vec<Region2>> {
     if solidcore::topology::brep::p1::faces(body, None)?.is_empty() {
         return Ok(Vec::new());
     }
     let frame = solidcore_convert::plane(&Plane::XY);
-    let mut regions: Vec<Region2> =
-        sheet::sheet_regions(kernel, body, &frame, TOLERANCE_MM)?.regions.iter().map(solidcore_convert::record_region2).collect();
+    let sheet = match sheet::sheet_regions(kernel, body, &frame, TOLERANCE_MM) {
+        Err(
+            error @ SolidError::Unsupported { operation: "prism::sheet::sheet_regions", reason: "a loop whose turning its area does not decide" },
+        ) => read_without_isolated_vertex_loops(body)?.ok_or(error)?,
+        result => result?,
+    };
+    let mut regions: Vec<Region2> = sheet.regions.iter().map(solidcore_convert::record_region2).collect();
     // SolidCore resolves some crossings within its fixed internal zone tolerance (1e-5 mm, not
     // the configured one): a crossing 2 nm from an arc's end joins that end vertex while the
     // arc keeps its full sweep, and the edge records the tolerance it is held to. Read back
@@ -120,6 +144,48 @@ pub(super) fn read(kernel: &Kernel, body: &Brep) -> Result<Vec<Region2>> {
         region.holes.iter_mut().for_each(|hole| close(hole, 2. * within));
     }
     Ok(regions)
+}
+
+/// The pinned reader sends single-vertex loops through its signed-area classifier.
+/// They enclose no material. Retry on an independent body after removing only
+/// isolated point loops from faces with an edge boundary.
+fn read_without_isolated_vertex_loops(body: &Brep) -> Result<Option<sheet::SheetRegions>> {
+    let mut kernel = context();
+    let mut copy = brep::p3::brep_copy(&mut kernel, body)?;
+    let mut removable = Vec::new();
+    for id in brep::p1::faces(&copy, None)? {
+        let loops = face::loops(&copy, id, false, None)?;
+        let Some((&outer, inner)) = loops.split_first() else { return Ok(None) };
+        if !loopuse::is_edge_loopuse(&copy, loopuse::loop_loopuses(&copy, outer)?.0)? {
+            return Ok(None);
+        }
+        for &inner in inner {
+            let (primary, mate) = loopuse::loop_loopuses(&copy, inner)?;
+            if !loopuse::is_vertex_loopuse(&copy, primary)? {
+                continue;
+            }
+            let Some(mate) = mate else { return Ok(None) };
+            let point = loopuse::vertices(&copy, primary, None)?;
+            let [Some(vertex)] = point.as_slice() else { return Ok(None) };
+            if !loopuse::is_vertex_loopuse(&copy, mate)? || loopuse::vertices(&copy, mate, None)? != point {
+                return Ok(None);
+            }
+            for usage in vertex::vertexuses(&copy, *vertex)? {
+                if !vertexuse::is_loop_vertexuse(&copy, usage)? {
+                    return Ok(None);
+                }
+            }
+            removable.push((id, inner));
+        }
+    }
+    if removable.is_empty() {
+        return Ok(None);
+    }
+    for (id, inner) in removable {
+        face::delete_inner_loop_with_kernel_callbacks(&mut kernel, &mut copy, id, inner)?;
+    }
+    let frame = solidcore_convert::plane(&Plane::XY);
+    sheet::sheet_regions(&kernel, &copy, &frame, TOLERANCE_MM).map(Some)
 }
 
 /// Close each junction gap the kernel holds within edge tolerance by trimming the segment left
@@ -358,12 +424,39 @@ fn refused(reason: &'static str) -> SolidError {
 mod tests {
     use super::*;
 
+    /// Point loops may share an isolated vertex but cannot change a face's material.
+    #[test]
+    fn readback_ignores_only_isolated_inner_vertex_loops() {
+        use solidcore_record::brep::{Loop, Vertex};
+
+        let mut kernel = context();
+        let square = Loop2::polygon(&[Vec2::new(0., 0.), Vec2::new(2., 0.), Vec2::new(2., 2.), Vec2::new(0., 2.)]);
+        let frame = solidcore_convert::plane(&Plane::XY);
+        let curves = solidcore_convert::loop2(&square)
+            .segs
+            .iter()
+            .map(|segment| profile::curve_on_frame(&kernel, &frame, 0., segment))
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let mut square_body = create_planar_faces(&mut kernel, &curves).unwrap();
+        let expected = read(&kernel, &square_body).unwrap();
+        let (mut record, _) = solidcore_convert::brep::to_record(&mut kernel, &mut square_body).unwrap();
+        let vertex = u32::try_from(record.vertices.len()).unwrap();
+        record.vertices.push(Vertex { point: [1., 1., 0.], tolerance: record.tolerance });
+        record.faces[0].loops.extend([Loop::Vertex { vertex }, Loop::Vertex { vertex }]);
+        let (body, _) = solidcore_convert::brep::to_kernel(&mut kernel, &record, true).unwrap();
+
+        assert_eq!(read(&kernel, &body).unwrap(), expected);
+        let faces = brep::p1::faces(&body, None).unwrap();
+        assert_eq!(face::loops(&body, faces[0], false, None).unwrap().len(), 3);
+    }
+
     /// An interrupted copy poisons only that derived operand; an independently decoded source
     /// still works. A caught kernel unwind must never authorize reuse of possibly changed memos.
     #[test]
     fn poisoned_operand_is_refused_without_poisoning_an_independent_source() {
         let region = Regions::polygon(&[[0, 0], [1_000_000, 0], [1_000_000, 1_000_000], [0, 1_000_000]]).unwrap();
-        let result = region.boolean(&region, Operation::Intersection).unwrap();
+        let result = boolean(&region, &region, Operation::Intersection).unwrap();
         let bytes = result.worker_bytes().unwrap();
         let prepared = result.prepared.get().unwrap().as_ref().unwrap().as_ref().unwrap();
         assert!(
