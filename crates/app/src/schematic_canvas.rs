@@ -197,6 +197,9 @@ pub(crate) enum Click {
     ProbeNet(Option<WireEndpoint>),
     /// A native symbol template dragged from the catalog was released at this snapped point.
     Drop(PartDrag, Point),
+    /// The click or box reached only objects behind these filter rows; apply the inner
+    /// selection, then say so in the status bar.
+    Excluded(Box<Click>, Vec<&'static str>),
 }
 
 /// A component/power catalog drag bound to its originating view, sheet and revision.
@@ -711,7 +714,14 @@ pub(crate) fn show(
             let hits = selection::boxed(ui, project, camera, rect, drag.start, pointer, filters);
             pcbcraft_chrome::selection::marquee(&painter, Rect::from_two_pos(drag.start, pointer), pointer.x < drag.start.x, hits.len());
             if release.is_some() {
-                return Some(Click::SelectItems(if input_enabled { drag.base.combine(&hits, drag.add, drag.toggle) } else { drag.base.clone() }));
+                let click = Click::SelectItems(if input_enabled { drag.base.combine(&hits, drag.add, drag.toggle) } else { drag.base.clone() });
+                if input_enabled && hits.is_empty() {
+                    let excluded = selection::excluded_in_box(ui, project, camera, rect, drag.start, pointer);
+                    if !excluded.is_empty() {
+                        return Some(Click::Excluded(Box::new(click), excluded));
+                    }
+                }
+                return Some(click);
             }
         }
         return None;
@@ -1204,7 +1214,14 @@ pub(crate) fn show(
         {
             return Some(Click::SelectLeg(leg));
         }
-        return Some(choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command)));
+        let click = choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command));
+        if hit.is_empty() {
+            let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters);
+            if !excluded.is_empty() {
+                return Some(Click::Excluded(Box::new(click), excluded));
+            }
+        }
+        return Some(click);
     }
     match tool? {
         Tool::PlaceSymbol { definition, unit, value, turns, .. } => placement_preview(

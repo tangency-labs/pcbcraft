@@ -659,3 +659,53 @@ fn part_description_and_keywords_are_searchable_but_links_are_not() {
     }
     assert_eq!(catalog.search("low-noise", Some(Kind::Symbol)).len(), 0);
 }
+
+/// A fixed quantity written `"1.0"` is refused with the parameter, the rule and the canonical
+/// spelling, and that reason reaches the load problems, `library.check` and
+/// `library.resolve_part` instead of a bare "Unavailable" (#877). `"1"` and `"2.5"` resolve.
+#[test]
+fn noncanonical_fixed_quantity_reports_why_the_part_is_unavailable() {
+    use crate::CommandError;
+    use std::sync::atomic::AtomicBool;
+    let with_resistance = |value: &str| {
+        let mut docs = documents();
+        let mut part: serde_json::Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+        part["fixed_parameters"] = json!({"pcbcraft:resistance": {"type":"quantity","value":value,"unit":"Ohm"}});
+        docs.insert("parts/resistor.json".into(), part.to_string());
+        docs
+    };
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    for accepted in ["1", "2.5"] {
+        let mut session = crate::Session::default();
+        session.execute("library.load_source", &json!({"source":"parts-demo","documents":with_resistance(accepted)})).unwrap();
+        session.execute("library.resolve_part", &reference).unwrap();
+    }
+
+    let docs = with_resistance("1.0");
+    let reason = "Fixed parameter pcbcraft:resistance (unit \"Ohm\"): Quantity value \"1.0\" is not a canonical decimal; write \"1\"";
+    let source = NativeSource::load(&docs).unwrap();
+    assert!(
+        source.problems().iter().any(|problem| problem.starts_with("parts/resistor.json: ") && problem.contains(reason)),
+        "{:?}",
+        source.problems()
+    );
+
+    let mut session = crate::Session::default();
+    let loaded = session.execute("library.load_source", &json!({"source":"parts-demo","documents":docs.clone()})).unwrap();
+    let listed = loaded.as_array().unwrap().iter().find(|s| s["library"] == "parts-demo").unwrap();
+    assert!(listed["problems"].as_array().unwrap().iter().any(|problem| problem.as_str().unwrap().contains(reason)), "{listed}");
+
+    let Err(CommandError::InvalidParams(resolve)) = session.execute("library.resolve_part", &reference) else { panic!("1.0 must not resolve") };
+    assert!(resolve.starts_with("Unavailable Part parts-demo/resistor r1: parts/resistor.json: ") && resolve.contains(reason), "{resolve}");
+
+    let checked = session.library_check_job().run(&json!({"documents":docs}), Arc::new(AtomicBool::new(false)));
+    let Err(CommandError::InvalidParams(check)) = checked else { panic!("library.check must refuse 1.0: {checked:?}") };
+    assert!(check.starts_with("parts/resistor.json: ") && check.contains(reason), "{check}");
+
+    let Err(CommandError::InvalidParams(missing)) =
+        session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":"resistor","definition_revision":2}))
+    else {
+        panic!("an absent revision must not resolve")
+    };
+    assert_eq!(missing, "Unavailable Part parts-demo/resistor r2.");
+}

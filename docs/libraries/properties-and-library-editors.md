@@ -151,8 +151,24 @@ alignment and rotation rather than becoming anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
 and set its default X/Y offset. The editor shows the whole `REF` at that position
-and warns below the offset fields while the default pad clearance would clip it.
+and warns below the offset fields when that template may violate the default pad clearance.
 The native definition retains the offset when exported or forked.
+
+The same properties show the assembly label. By default it sits at the body
+centre with no rotation and the default text size. **Custom label position**,
+**Custom label rotation** and **Custom label size** each replace one default with
+typed values, starting from the current default. Clearing a custom setting and
+enabling it again in the same edit also starts from the default, not from the
+value it replaced. **Reset assembly label** returns
+every setting to its default. The canvas previews `REF` at the resolved
+position, rotation and size on the fabrication layer. The settings are an
+optional record: changing them leaves the authoring format unchanged, and
+exports write [`pcbcraft-footprint/21`](footprint-schema.md#assembly-label).
+Live MCP sets them with the `app.library_edit` `metadata` action's optional
+`assembly_label` member. Omitting it keeps the current settings, while `null`
+or `{}` resets them to the defaults. An object sets the settings with the members
+and limits of the published record: `position` and `size` must be objects rather than
+positional lists, and `rotation` takes whole degrees 0 to 359. Unlike the published record, the edit accepts an empty object.
 
 Footprints support SMD/plated through-hole rectangular, rounded, circular and oval
 pads. Pad numbers accept the same 1–8 alphanumeric/`+`/`-`/`_` spelling as terminal
@@ -196,7 +212,9 @@ symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
 plated slots. The envelope records definition identity,
-revision, provenance (including a forked footprint’s original source record)
+revision, provenance (including a forked footprint’s original source record and
+a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
+`pcbcraft-library-item/12`)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512
 primitives per symbol or 1,536 primitives per footprint (covering up to 1,024
@@ -210,14 +228,16 @@ Undo can therefore leave allocation bookkeeping unsaved even when geometry retur
 to its saved state. Runtime document IDs and edit revisions are not saved. Save Library Copy publishes a new `.pcitem.json` file atomically on
 desktop and refuses existing destinations, including source files. An exact
 captured snapshot becomes saved only after publication and sync succeed; newer
-edits remain unsaved. Open validates an editor file into a new document and
-refuses replacing an already open identity. A cancelled picker or failed write
+edits remain unsaved. Open validates an editor file into a new document. If that
+identity (kind, library and id) is already open, Open and Parts Library Edit switch to
+the open document instead, with a status-bar notice; the file is not loaded, its
+edits, history and view are kept, and the document limit does not apply. A cancelled picker or failed write
 leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
-[`pcbcraft-footprint/7`](footprint-schema.md) for footprints, including after
+[`pcbcraft-footprint/21`](footprint-schema.md) for footprints, including after
 optional records are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
@@ -278,6 +298,36 @@ MCP uses `part_instances.set_pin_function` with `target: {part, terminal}`,
 `dry_run: true` returns the same before/after function report without editing.
 A stale revision or unknown selection is refused; selecting the current function
 is a no-op.
+
+## Edit pins in a table
+
+In a Symbol Editor, **Library → Pin table…** or the Library ribbon's **Pin table**
+lists every pin of every unit in one table: unit (for multi-unit symbols), number,
+name, electrical type, style, orientation, length, X and Y, with lengths and
+coordinates in millimetres. The header shows the pin count, the number range and
+numbers that repeat within one unit; a number shown in several units is one shared
+terminal, not a duplicate. A click on a value edits it in place with the field or
+dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
+**Add pin** row adds a pin that continues the unit's last pin, and each row's bin
+deletes it. An added pin whose number another unit already shows joins that terminal
+and takes its name and type. A sorted table stays sorted when a pin is added or an
+edit in the sorted column ends. A pin without a native lead shows an empty length
+and keeps no lead unless a length is entered; its style and orientation are
+read-only until then.
+
+**OK** applies all changed, added and deleted pins as one library transaction, so
+one Undo reverts the table. Name and electrical type stay the same in every unit
+that shows a terminal: a row that only moves a pin follows a name or type changed
+in another unit's row, while two different new names for one terminal are refused. A changed number of an existing pin changes its electrical
+identity, so OK does not apply it: after the other changes, the
+[pin remap review](#review-pin-renumbering) opens with the new numbers entered.
+**Copy CSV** and **Save CSV…** export the displayed rows: those the **Unit**
+filter shows, in the displayed order, with every column. **Import…** opens the
+pin-table preview; it is unavailable while the table holds unapplied changes. Live automation submits the same transaction with the
+`edit_pins` action of `app.library_edit`; each change is
+`{"change":"replace","unit","object","primitive"}`, `{"change":"insert","unit","primitive"}`
+or `{"change":"delete","unit","object"}`. A replacement that alters the terminal
+number is refused.
 
 ## Review pin renumbering
 
