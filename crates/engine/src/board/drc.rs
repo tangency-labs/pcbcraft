@@ -36,6 +36,8 @@ pub const DEFAULT_MIN_ANNULAR_RING_NM: i64 = 100_000;
 /// Violations listed per report; the counts still cover every finding.
 const MAX_LISTED: usize = 1000;
 
+pub use super::relations::advisory::RelationAdvisory;
+
 /// The shared effective board defaults; hard limits and preferences have distinct fields.
 pub use super::rules::Values as Rules;
 
@@ -125,6 +127,9 @@ pub struct Report {
     pub violations: Vec<Violation>,
     pub counts: BTreeMap<Kind, usize>,
     pub total: usize,
+    /// Read-only results from the same checked snapshot. Never included in native counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relations: Option<RelationAdvisory>,
 }
 
 /// Count every finding while retaining only the first canonical report page. The sequence
@@ -156,9 +161,18 @@ impl Findings {
             }
         }
     }
-    /// Produce the deterministic capped report after every phase has completed.
-    fn finish(self, rules: Rules, sources: BTreeMap<String, super::rules::Source>) -> Report {
-        Report { rules, sources, class_rules: None, violations: self.listed.into_values().collect(), counts: self.counts, total: self.total }
+    /// Finish either checker with the advisory from its exact board snapshot. Both sections
+    /// are bounded independently; the advisory cannot change native findings or authored state.
+    fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        Report {
+            rules: effective.values,
+            sources: effective.sources,
+            class_rules,
+            violations: self.listed.into_values().collect(),
+            counts: self.counts,
+            total: self.total,
+            relations: RelationAdvisory::capture(view.project()),
+        }
     }
 }
 
@@ -197,18 +211,18 @@ fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation 
     }
 }
 
-/// Ray-casting point-in-polygon for a closed outline; boundary points count as outside.
+/// A point is inside if a ray to its right crosses an odd number of edges. Count crossings
+/// strictly to the right, over each edge's half-open y range `[min_y, max_y)`.
+/// For an axis-aligned rectangle this includes the minimum x and y sides but excludes the maxima.
 fn in_polygon(point: Point, polygon: &[Point]) -> bool {
+    polygon_edges(polygon).fold(false, |inside, (a, b)| inside ^ ray_crosses(point, a, b))
+}
+
+/// The half-open horizontal ray test shared by eager and stepped outline containment.
+fn ray_crosses(point: Point, a: Point, b: Point) -> bool {
     let (x, y) = (point.x_nm as f64, point.y_nm as f64);
-    let mut inside = false;
-    for (i, a) in polygon.iter().enumerate() {
-        let b = polygon[(i + 1) % polygon.len()];
-        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
-        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
-            inside = !inside;
-        }
-    }
-    inside
+    let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+    (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay)
 }
 
 /// The midpoint of two points, as a violation marker.
@@ -350,7 +364,7 @@ impl BoardView<'_> {
                 .collect(),
             nets: Vec::new(),
         });
-        found.finish(effective.values, effective.sources.clone())
+        found.finish(self, effective.clone(), None)
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
@@ -409,9 +423,7 @@ impl BoardView<'_> {
         let mut silk = silk.finish(self, &mut found);
         while !silk.step(4096, &mut found) {}
 
-        let mut report = found.finish(rules, effective.sources);
-        report.class_rules = class_rules;
-        report
+        found.finish(self, effective, class_rules)
     }
 
     fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
@@ -524,9 +536,10 @@ impl BoardView<'_> {
     /// Reports one [`Kind::Short`] violation per copper island that joins distinct intended nets,
     /// including direct pad contacts and arcs touching foreign copper. Listed violations are
     /// capped at [`MAX_LISTED`] (1,000); `report.total > report.violations.len()` indicates
-    /// truncation. Only `violations`, `counts` and `total` carry meaning on the returned
-    /// [`Report`] (`rules` is default and `sources` is empty). Does not run clearance, dimension,
-    /// outline or courtyard DRC checks. Requires a complete unbroken conductor projection.
+    /// truncation. The report carries the board's effective defaults and their sources, but
+    /// physical shorts do not consult class-specific rules, so `class_rules` is absent. Does not
+    /// run clearance, dimension, outline or courtyard DRC checks; refuses teardrop boards.
+    /// Requires a complete unbroken conductor projection.
     pub fn copper_shorts(self) -> Result<Report, String> {
         self.require_pad_group_support()?;
         self.require_no_teardrops()?;
@@ -565,7 +578,7 @@ impl BoardView<'_> {
             },
             &mut found,
         );
-        Ok(found.finish(Rules::default(), BTreeMap::new()))
+        Ok(found.finish(self, self.effective_rules(), None))
     }
 
     /// Report one short per physical island containing pads from distinct intended nets.
@@ -793,6 +806,7 @@ impl BoardView<'_> {
 /// cut-out is board again, as for the 3D board substrate. Each multi-polygon component is
 /// recorded in `ambiguous` so DRC reports that nesting among those meeting drawings could not
 /// be resolved.
+#[derive(Default)]
 pub(super) struct Outline {
     /// Whether any outline drawing exists, even one that is not closed.
     pub(super) drawn: bool,
@@ -1043,10 +1057,7 @@ impl Outline {
                 let (gap, crosses) = edge.measure(contour);
                 (edge.drawing, gap, crosses)
             })
-            .min_by(|a, b| {
-                let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
-                crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
-            })
+            .min_by(|a, b| edge_order(outside, a, b))
     }
 }
 
@@ -1153,6 +1164,20 @@ pub(crate) mod short_tests;
 
 mod courtyard;
 mod silkscreen;
+/// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
+fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
+    let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
+    crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
+}
+
+mod move_edge;
+#[cfg(test)]
+pub(super) use move_edge::EDGE_VISITS;
+pub(super) use move_edge::MoveEdge;
+mod move_outline;
+pub(super) use move_outline::MoveOutline;
+#[cfg(test)]
+pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_OUTLINE_STEPS};
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};
