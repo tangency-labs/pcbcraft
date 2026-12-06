@@ -762,9 +762,12 @@ launch `target/debug/pcbcraft-cli` with arguments
 repository as its working directory. Use `.exe` on Windows. Running that command
 in a terminal waits for MCP input; it is not an interactive command prompt.
 Headless edits change only that process's in-memory session. They do not edit an
-open GUI window or save back to the file. For a review that must not edit even
-that snapshot, add `--read-only` to the headless arguments. See
-[headless MCP](automation/headless-mcp.md#headless-mcp) for scope discovery and refusal details.
+open GUI window or save back to the file. To keep the result, call `execute` with
+`{"command":"file.save_as","params":{"path":"/absolute/path/copy","format":"folder"}}`
+(or `"format":"archive"` for a `.pc` file). It writes a new project there and
+refuses existing destinations; the opened project stays unchanged. For a review
+that must not edit even that snapshot, add `--read-only` to the headless arguments. See
+[headless MCP](automation/headless-mcp.md#save-a-headless-copy) for saving, and for scope discovery and refusal details.
 
 To read back a connectivity export, call `execute` with
 `{"command":"project.export_netlist","params":{}}`. Take the text from
@@ -938,7 +941,8 @@ changes, in one Undo step. Cancel leaves both documents alone. To associate nets
 edit the same published identity/revision used by the project; **Edit copy** does
 not infer that association. See [pin renumbering](libraries/properties-and-library-editors.md#review-pin-renumbering).
 
-On desktop, **Parts Library → New → Library** creates a writable native folder.
+On desktop, **Parts Library → New → Library** creates a writable native library
+in an empty folder you pick, or in a new folder made in the picker.
 Create a symbol or footprint and publish it to that collection first, or choose an
 existing populated writable collection. Select a published item and choose **Edit**, then change its
 geometry in the matching editor. **Library → Publish…** (Ctrl/Cmd+S) adds an
@@ -1020,7 +1024,8 @@ file contents and save behavior.
 Choose **Parts Library** in the workspace picker, or **Libraries → Sources**. Select a
 library and Type in Browser, search its items, and select a row for Preview.
 **Add library** opens a folder or bundle; desktop bundles install into a new
-folder. Remove leaves files intact, while Delete moves an eligible folder to
+folder. On desktop, an empty folder offers **Create a library here**, which asks
+for the library name, ID and license before writing anything. Remove leaves files intact, while Delete moves an eligible folder to
 system trash after confirmation. In the browser, added libraries need reopening
 after a reload. Projects keep their pinned copies. See the
 [native source guide](libraries/native-library-sources.md) for limits and source diagnostics.
