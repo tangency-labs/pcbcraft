@@ -119,12 +119,16 @@ enum Geometry {
     Track { ends: [Point; 2], width_nm: i64 },
     Via { at: Point, diameter_nm: i64, drill_nm: i64 },
     Path { points: Vec<Point>, closed: bool, width_nm: Option<i64> },
+    Text { paths: Vec<Vec<Point>>, width_nm: i64 },
     Zone { points: Vec<Point>, holes: Vec<Vec<Point>> },
 }
 
 impl Geometry {
-    /// Keep only the authored drawing's spatial properties.
+    /// Keep only the authored drawing's spatial properties, expanding board text into glyph strokes.
     fn drawing(drawing: &Drawing) -> Self {
+        if let Some(width_nm) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
+            return Self::Text { paths: drawing.text_paths(), width_nm };
+        }
         Self::Path { points: drawing.points.clone(), closed: drawing.closed, width_nm: drawing.stroke_nm }
     }
 
@@ -166,6 +170,11 @@ impl Geometry {
             Self::Track { ends, width_nm } => extend(ends, *width_nm),
             Self::Via { at, diameter_nm, .. } => extend(std::slice::from_ref(at), *diameter_nm),
             Self::Path { points, width_nm, .. } => extend(points, width_nm.unwrap_or(0)),
+            Self::Text { paths, width_nm } => {
+                for path in paths {
+                    extend(path, *width_nm);
+                }
+            }
             Self::Zone { points, holes } => {
                 extend(points, 0);
                 for hole in holes {
@@ -188,6 +197,22 @@ impl Geometry {
             }
             Self::Path { points, closed, width_nm } => {
                 board::drawing(painter, points.iter().copied().map(screen).collect(), *closed, width_nm.map(width), false, false, color);
+            }
+            Self::Text { paths, width_nm } => {
+                let stroke = width(*width_nm);
+                for path in paths {
+                    let mut screen = path.iter().copied().map(screen);
+                    if let Some(mut previous) = screen.next() {
+                        let mut segments = screen.peekable();
+                        if segments.peek().is_none() {
+                            board::track(painter, [previous; 2], stroke, color, false, false);
+                        }
+                        for next in segments {
+                            board::track(painter, [previous, next], stroke, color, false, false);
+                            previous = next;
+                        }
+                    }
+                }
             }
             Self::Zone { points, holes } => {
                 board::drawing(painter, points.iter().copied().map(screen).collect(), true, None, false, false, color);

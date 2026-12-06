@@ -7,7 +7,7 @@ use egui::Key;
 use egui_kittest::{Harness, kittest::Queryable};
 use pcbcraft_engine::{
     CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
-    board::{track, zones},
+    board::{drawing, track, zones},
     persistence::encode_packed,
 };
 use serde_json::{Value, json};
@@ -358,4 +358,80 @@ fn zone_hole_change_projects_previous_and_current_contours() {
     assert_eq!(preview.diff.counts, diff::ChangeCounts { added: 0, removed: 0, changed: 1 });
     assert!(preview.marks.contains(&(PREVIOUS, Geometry::Zone { points: outer.clone(), holes: Vec::new() })));
     assert!(preview.marks.contains(&(CHANGED, Geometry::Zone { points: outer, holes: vec![hole] })));
+}
+
+/// Added, removed, and property-edited board silkscreen text drawings expand to visible glyph
+/// strokes, contribute stroke extents to camera bounds, and keep prior geometry on in-place edits.
+#[test]
+fn board_text_changes_paint_glyph_strokes_and_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let before_path = dir.path().join("text-before.pc");
+    let after_path = dir.path().join("text-after.pc");
+    let (mut session, _) = session();
+    let silk = {
+        let project = session.project().unwrap();
+        let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
+        view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id
+    };
+    let spec = |content: &str| {
+        json!({
+            "content": content,
+            "height_nm": 2_000_000,
+            "width_nm": 2_000_000,
+            "rotation_mdeg": 0,
+            "horizontal": "start",
+            "vertical": "top",
+            "mirrored": false,
+        })
+    };
+    edit(
+        &mut session,
+        drawing::ADD_DRAWING,
+        json!({"layer":silk,"points":[{"x_nm":0,"y_nm":0}],"closed":false,"stroke_nm":250_000,"text":spec("OLD")}),
+    );
+    edit(
+        &mut session,
+        drawing::ADD_DRAWING,
+        json!({"layer":silk,"points":[{"x_nm":0,"y_nm":4_000_000}],"closed":false,"stroke_nm":250_000,"text":spec("REV 1")}),
+    );
+    save(&session, &before_path);
+    let project = session.project().unwrap();
+    let drawings = project.board_view(project.resolve_board(None).unwrap()).unwrap().drawings();
+    let removed = drawings.iter().find(|item| item.text.as_ref().is_some_and(|t| t.content == "OLD")).unwrap().id;
+    let changed = drawings.iter().find(|item| item.text.as_ref().is_some_and(|t| t.content == "REV 1")).unwrap().id;
+    edit(&mut session, drawing::DELETE_DRAWING, json!({"drawing":removed}));
+    edit(
+        &mut session,
+        drawing::SET_DRAWING,
+        json!({"drawing":changed,"points":[{"x_nm":0,"y_nm":4_000_000}],"closed":false,"stroke_nm":250_000,"text":spec("W2")}),
+    );
+    edit(
+        &mut session,
+        drawing::ADD_DRAWING,
+        json!({"layer":silk,"points":[{"x_nm":0,"y_nm":8_000_000}],"closed":false,"stroke_nm":250_000,"text":spec("NEW")}),
+    );
+    save(&session, &after_path);
+
+    let preview = Preview::read(&before_path, &after_path).unwrap();
+    assert_eq!(preview.diff.counts, diff::ChangeCounts { added: 1, removed: 1, changed: 1 });
+    assert_eq!(preview.marks.len(), 4);
+    assert!(preview.marks.iter().all(|(_, geometry)| matches!(geometry, Geometry::Text { paths, .. } if !paths.is_empty())));
+    assert!(preview.bounds.max[0] > 2_000_000.0, "text bounds did not include glyph strokes: {:?}", preview.bounds);
+    let pixels = screenshot(vec2(320.0, 180.0), |painter, rect| preview.paint(painter, rect, &View::default()));
+    for color in [ADDED, REMOVED, PREVIOUS, CHANGED] {
+        assert!(pixels.contains(&color.to_array()), "missing highlight {color:?}");
+    }
+
+    // A single-point glyph stroke (such as a period dot) still extends bounds and renders a visible mark.
+    let dot = Geometry::Text { paths: vec![vec![Point { x_nm: 0, y_nm: 0 }]], width_nm: 500_000 };
+    let mut dot_bounds = Bounds { min: [f64::INFINITY; 2], max: [f64::NEG_INFINITY; 2] };
+    dot.extend_bounds(&mut dot_bounds);
+    assert_eq!(dot_bounds.min, [-250_000.0, -250_000.0]);
+    assert_eq!(dot_bounds.max, [250_000.0, 250_000.0]);
+    let dot_pixels = screenshot(vec2(32.0, 32.0), |painter, rect| {
+        painter.rect_filled(rect, 0.0, BACKGROUND);
+        let projection = Projection { center: [0.0, 0.0], origin: rect.center(), scale: 16.0 / 1_000_000.0 };
+        dot.paint(painter, projection, ADDED);
+    });
+    assert!(dot_pixels.contains(&ADDED.to_array()), "single-point text stroke painted no pixels");
 }
