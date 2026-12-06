@@ -390,10 +390,11 @@ mod tests {
         state: &mut FrameRate,
     ) -> (Duration, Vec<crate::automation::Target>) {
         let input = egui::RawInput { screen_rect: Some(view), time: Some(time), predicted_dt: dt, ..Default::default() };
-        let output = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             crate::automation::begin(ui.ctx(), true);
             paint(ui, view, &[], &[], enabled, details, FrameMeta { frame_ms: 4.2, renderer: "Vulkan · Test GPU" }, state);
         });
+        output.textures_delta.clear();
         let out_delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         let targets = crate::automation::targets(ctx);
         (out_delay, targets)
