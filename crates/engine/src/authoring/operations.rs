@@ -65,17 +65,19 @@ impl Primitive {
             Self::Pad { pad } => Self::Pad {
                 pad: footprint::RectPad {
                     center: t.point(pad.center)?,
-                    rotation: t.angle(pad.rotation as i16),
+                    rotation: pad.shape.transformed_rotation(pad.rotation, t),
+                    shape: pad.shape.reflected_local(t),
                     plated_slot: pad.plated_slot.map(|slot| slot.transformed(t)),
-                    opposite_copper: pad.opposite_copper.map(|mut land| {
-                        land.rotation = t.angle(land.rotation as i16);
+                    opposite_copper: pad.opposite_copper.clone().map(|mut land| {
+                        land.rotation = land.shape.transformed_rotation(land.rotation, t);
+                        land.shape = land.shape.reflected_local(t);
                         land
                     }),
                     pad_stack: pad.pad_stack.as_deref().cloned().map(|stack| stack.transformed(t).map(Box::new)).transpose()?,
                     ..pad.clone()
                 },
             },
-            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: t.point(hole.center)?, ..*hole } },
+            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: t.point(hole.center)?, ..hole.clone() } },
             Self::Outline { graphic } => Self::Outline {
                 graphic: footprint::GraphicRect { center: t.point(graphic.center)?, rotation: t.angle(graphic.rotation as i16), ..graphic.clone() },
             },
