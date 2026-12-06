@@ -963,7 +963,6 @@ fn footprint_with_png_asset(
 fn capture_strips_binary_and_utf8_asset_payloads_and_keeps_library_relative_footprints() {
     use crate::board::{assignment::Assignment, footprint_assets::Storage};
 
-    assert!(std::str::from_utf8(TEST_PNG).is_err());
     let mut source = Session::default();
     source.apply("project.new", &json!({"name":"Asset source","create_board":true})).unwrap();
     let root = source.project().unwrap().sheet_target();
@@ -998,7 +997,7 @@ fn capture_strips_binary_and_utf8_asset_payloads_and_keeps_library_relative_foot
     }
 
     let source_docs = crate::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
-    assert!(source_docs.contains_key(&png_path));
+    assert!(std::str::from_utf8(&source_docs[&png_path]).is_err());
     assert!(source_docs.contains_key(&utf8_path));
 
     let sheet_block =
