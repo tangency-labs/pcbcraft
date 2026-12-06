@@ -588,6 +588,55 @@ fn set_pitch_refuses_locked_attached_copper_then_carries_it_unlocked() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A set-pitch dry run is planned on the direct footprint-move path while the edit runs through
+/// the prepared copper path. Both refuse locked attached copper alike, and the dry run's dragged
+/// track and courtyard report match what the committed edit publishes, without editing.
+#[test]
+fn set_pitch_dry_run_matches_the_committed_copper_edit() {
+    use crate::board::track::preparation::can_prepare_copper_edit;
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut s = routed_fixture();
+    let footprints: Vec<_> = view(&s).footprints().collect();
+    let (mover, anchor) = (footprints[0].id.clone(), footprints[2].id.clone());
+    let pad = footprints[0].pads[0].center;
+    let layer = copper_layers(&s)[0];
+    route(&mut s, layer, &[pad, Point { x_nm: pad.x_nm, y_nm: pad.y_nm + 3_000_000 }]).unwrap();
+    let track = view(&s).tracks()[0].id;
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut lock = json!({"board":board,"tracks":[track],"locked":true,"expected_revision":s.revision()});
+    s.apply(crate::SET_COPPER_LOCKED, &lock).unwrap();
+    let mut edit = json!({"footprints":[mover, anchor],"mode":"distribute_x","pitch_nm":22_000_000,"expected_revision":s.revision()});
+    let mut dry = edit.clone();
+    dry["dry_run"] = json!(true);
+    assert!(can_prepare_copper_edit(ALIGN_FOOTPRINTS, &edit) && !can_prepare_copper_edit(ALIGN_FOOTPRINTS, &dry));
+    let locked = format!("Track {track} is locked");
+    assert_alignment_refused(&mut s, &dry, ErrorCode::InvalidParams, &locked);
+    assert_alignment_refused(&mut s, &edit, ErrorCode::InvalidParams, &locked);
+    assert!(s.apply(ALIGN_FOOTPRINTS, &dry).unwrap_err().to_string().contains(&locked));
+
+    lock["expected_revision"] = json!(s.revision());
+    lock["locked"] = json!(false);
+    s.apply(crate::SET_COPPER_LOCKED, &lock).unwrap();
+    let before = s.snapshot().unwrap();
+    let (revision, history) = (s.revision(), (s.undo.len(), s.redo.len()));
+    edit["expected_revision"] = json!(revision);
+    dry["expected_revision"] = json!(revision);
+    let planned = s.execute(ALIGN_FOOTPRINTS, &dry).unwrap();
+    assert_eq!((planned["revision"].clone(), planned["dry_run"].clone()), (json!(revision), json!(true)), "{planned}");
+    assert_eq!(s.apply(ALIGN_FOOTPRINTS, &dry).unwrap(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+
+    s.apply(ALIGN_FOOTPRINTS, &edit).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    let carried = view(&s).tracks().iter().find(|t| t.id == track).unwrap().inspect();
+    assert_eq!(planned["dragged_tracks"]["count"], 1, "{planned}");
+    assert_eq!(planned["dragged_tracks"]["tracks"][0], carried);
+    let expected: Vec<Value> =
+        design_check_courtyards(&s).as_array().unwrap().iter().filter(|v| v["items"].as_array().unwrap().contains(&json!(mover))).cloned().collect();
+    assert_eq!(planned["courtyard_overlaps"]["overlaps"], json!(expected));
+}
+
 /// Landing a moved conductive pad on a pad of another accepted net refuses the entire edit.
 #[test]
 fn set_pitch_refuses_new_shorts_atomically() {

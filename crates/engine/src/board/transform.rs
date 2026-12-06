@@ -326,16 +326,18 @@ impl Session {
     /// `dry_run: true` plans and refuses the same way but publishes nothing.
     pub(crate) fn align_footprints(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
         let planned = self.aligned_footprints(params)?;
-        self.commit_planned_move(planned.next, params)?;
+        self.commit_planned_move(planned.next, planned.poses, params)?;
         Ok(planned.dragged)
     }
 
     /// Prepare a planned move's candidate through the shared transaction validation, including
-    /// locked-copper protection, and publish it unless `params` asks for a dry run. A dry run is
-    /// refused exactly as the edit would be and publishes nothing; `None` does nothing.
-    fn commit_planned_move(&mut self, next: Option<Project>, params: &Value) -> Result<(), CommandError> {
+    /// locked-copper protection, and publish it unless `params` asks for a dry run. `poses` are
+    /// the native footprint poses the request selects, carried to relation review (see
+    /// `change_with_native_poses`). A dry run is refused exactly as the edit would be and
+    /// publishes nothing, not even into a relation preview; `None` does nothing.
+    fn commit_planned_move(&mut self, next: Option<Project>, poses: Vec<u64>, params: &Value) -> Result<(), CommandError> {
         let Some(next) = next else { return Ok(()) };
-        if is_dry_run(params) { self.prepare_change(next).map(drop) } else { self.change(next) }
+        if is_dry_run(params) { self.prepare_change(next).map(drop) } else { self.change_with_native_poses(next, poses) }
     }
 
     /// Plan [`Self::align_footprints`] without publishing it: the unprepared candidate, or `None`
@@ -348,7 +350,16 @@ impl Session {
             return Ok(PlannedMove::unchanged(project));
         };
         let dragged = super::track::carry_copper(project, &mut next, &moved)?;
-        Ok(PlannedMove { next: Some(next), moved, dragged })
+        // Disclose the selected footprints and the fixed reference even when passed separately.
+        let poses = params["footprints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(params["reference_footprint"].as_str())
+            .filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-"))
+            .collect();
+        Ok(PlannedMove { next: Some(next), moved, poses, dragged })
     }
 }
 
@@ -358,6 +369,9 @@ pub(crate) struct PlannedMove {
     pub(crate) next: Option<Project>,
     /// IDs of the footprints whose placement changes; empty when `next` is `None`.
     pub(crate) moved: std::collections::BTreeSet<String>,
+    /// Native IDs of the footprints whose poses the request selects, including an unchanged
+    /// fixed alignment reference, for relation review; empty when `next` is `None`.
+    pub(crate) poses: Vec<u64>,
     /// Tracks whose ends follow the moved pads.
     pub(crate) dragged: DraggedTracks,
 }
@@ -368,6 +382,7 @@ impl PlannedMove {
         Self {
             next: None,
             moved: std::collections::BTreeSet::new(),
+            poses: Vec::new(),
             dragged: DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() },
         }
     }
@@ -501,7 +516,7 @@ impl Session {
     /// `dry_run: true` plans and refuses the same way but publishes nothing.
     pub(crate) fn set_footprint_transform(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
         let planned = self.transformed_footprint(params)?;
-        self.commit_planned_move(planned.next, params)?;
+        self.commit_planned_move(planned.next, planned.poses, params)?;
         Ok(planned.dragged)
     }
 
@@ -540,7 +555,7 @@ impl Session {
         Arc::make_mut(&mut next.board).footprints[index] = footprint;
         let moved = std::collections::BTreeSet::from([format!("footprint-{}", current.id)]);
         let dragged = super::track::carry_copper(project, &mut next, &moved)?;
-        Ok(PlannedMove { next: Some(next), moved, dragged })
+        Ok(PlannedMove { next: Some(next), moved, poses: vec![current.id], dragged })
     }
 }
 

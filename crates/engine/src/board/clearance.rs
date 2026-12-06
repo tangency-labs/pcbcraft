@@ -283,7 +283,7 @@ impl Session {
 
 impl ClearanceQuery {
     /// Resolve policy over prepared contacts, preserving the source's session and board authority.
-    fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>) -> Result<Self, CommandError> {
+    pub(super) fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>) -> Result<Self, CommandError> {
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable".into()))?;
         let rules = source.effective.clone();
         let copper_layers = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Copper).map(|l| l.id).collect();
@@ -1256,6 +1256,26 @@ impl BoardGeometry {
             }
             None
         })
+    }
+    /// Free at most `budget` objects, lands, islands or net-tie entries, returning the unused
+    /// budget, for a job that owns the geometry after its last query. What stays for the final
+    /// drop is one allocation per emptied list and the lazily built query index, which holds one
+    /// group per copper layer plus the spanning group.
+    pub(in crate::board) fn release(&mut self, mut budget: usize) -> usize {
+        while budget > 0 && (self.items.pop().is_some() || self.lands.pop().is_some() || self.members.pop().is_some()) {
+            budget -= 1;
+        }
+        if let Some(ties) = Arc::get_mut(&mut self.tie_clearance) {
+            while budget > 0
+                && (ties.pads.pop_first().is_some()
+                    || ties.bridges.pop_first().is_some()
+                    || ties.resolved_routes.pop_first().is_some()
+                    || ties.resolved_pads.pop_first().is_some())
+            {
+                budget -= 1;
+            }
+        }
+        budget
     }
     /// Bound every pair search by the largest authored pad request or supplied class rule.
     fn local_clearance_floor(&self, requested: i64) -> i64 {

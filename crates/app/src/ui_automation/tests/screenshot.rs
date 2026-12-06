@@ -22,17 +22,19 @@ fn take(h: &mut Harness<'_, PcbApp>, token: u64) {
     panic!("screenshot {token} was not taken");
 }
 
-/// Collect and paint until `token` is answered, as the live host does each frame.
+/// Start the delivered frame's encoder and await its result through the test seam. Encoding
+/// runs on a worker, so simulated paint counts and short polling delays cannot bound its work
+/// on a loaded CI host. The seam still fails if no encoder finishes within its bounded wait.
 fn answer(h: &mut Harness<'_, PcbApp>, token: u64) -> Result<Value, String> {
     let ctx = h.ctx.clone();
-    for _ in 0..400 {
-        if let Some((_, result)) = h.state_mut().automation_screenshots(&ctx).into_iter().find(|(answered, _)| *answered == token) {
-            return result;
-        }
-        h.step();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!("screenshot {token} was not answered");
+    h.state_mut().automation.shots.begin_encoding(&ctx);
+    h.state_mut().automation.shots.wait_for_encoders();
+    h.state_mut()
+        .automation_screenshots(&ctx)
+        .into_iter()
+        .find(|(answered, _)| *answered == token)
+        .unwrap_or_else(|| panic!("screenshot {token} was not answered"))
+        .1
 }
 
 /// The token of an accepted request.
