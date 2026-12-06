@@ -93,7 +93,8 @@ impl Review {
         let busy = self.job.busy();
         let mut back = false;
         let mut changed = false;
-        let action = catalog::settings_form(ctx, "Review pair suggestions", "Build review list", current && !busy, |ui| {
+        let target = crate::dialog_target!("differential_pairs");
+        let action = catalog::settings_form(ctx, target, "Review pair suggestions", "Build review list", current && !busy, |ui| {
             let back_button = controls::button(ui, "Back to pairs");
             automation::publish(ui, &back_button, format!("{scope}:back"));
             back = back_button.clicked();

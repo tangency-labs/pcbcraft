@@ -145,11 +145,11 @@ fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[ch
         .width(ui.available_width().min(500.))
         .selected_text(label)
         .show_ui(ui, |ui| {
-            for (id, label) in rows.iter().take(50) {
+            for (id, label) in rows.iter().take(choices::VISIBLE) {
                 let option = ui.selectable_value(selected, Some(*id), label.as_ref());
                 automation::publish(ui, &option, format!("{handle}:{id}"));
             }
-            if rows.len() > 50 {
+            if rows.len() > choices::VISIBLE {
                 ui.label("Use Filter choices to narrow this list.");
             }
         })
@@ -200,7 +200,8 @@ impl PcbApp {
         let mut open_review = false;
         let current_pair = edit.current().cloned();
         let index = edit.index.clone();
-        let action = catalog::settings_form(ctx, "Differential pairs", "Save pair", current && !preparing && dirty && edit.complete(), |ui| {
+        let can_save = current && !preparing && dirty && edit.complete();
+        let action = catalog::settings_form(ctx, crate::dialog_target!("differential_pairs"), "Differential pairs", "Save pair", can_save, |ui| {
             egui::ScrollArea::vertical().id_salt("differential_pair_form").auto_shrink([false, false]).show(ui, |ui| {
                 pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
                 if !current {

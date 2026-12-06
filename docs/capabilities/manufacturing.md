@@ -41,8 +41,9 @@
 
 PCB Draw tools operate on the active visible layer: copper linework uses the
 validated conductive-segment path, while non-copper graphics preserve physical
-strokes through saves and clipboard operations. Silkscreen, mask and paste
-artwork is included in the matching fabrication layer; documentation-layer
+strokes through saves and clipboard operations. Standalone silkscreen text,
+including text from KiCad import, uses the same strokes in Layout and Gerbers.
+Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
 The Gerber profile plots each closed Board Outline path as a separate loop,
@@ -55,7 +56,11 @@ or equal-sided C flashes. Rounded rectangles that qualify for aperture macros fl
 circular corners; others use polygon regions. If a macro core needs a fill but its outline
 could self-intersect and no exact fill is supported, export stops without a file set.
 A collapsed tiny rectangle can emit a retraced path with zero area. Mask uses outer-layer pads without process
-expansion; paste excludes through-hole pads. Persistent layer/width/via controls stay visible across PCB tabs, with
+expansion. Paste inherited from the copper land excludes through-hole pads; an explicit
+paste opening is exported on any pad, and a pad with
+[windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
+writes each opening separately instead of its land: a flash at right angles,
+otherwise a filled region for a rectangle and a round-ended stroke for an oval. Persistent layer/width/via controls stay visible across PCB tabs, with
 routing in Layout and alignment in its Modify menu.
 
 [Output recipes](../formats/native-project-storage.md#authored-output-recipes) can be saved,

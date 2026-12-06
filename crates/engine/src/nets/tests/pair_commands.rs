@@ -289,6 +289,73 @@ fn pair_commands_cold_preparation_is_batched_and_snapshot_bound() {
     assert!(session.project().unwrap().differential_pairs().is_empty());
 }
 
+/// A live host checks the complete reply before the edit is published. A refused check leaves
+/// the project, revision, Undo/Redo, saved bytes and the edit observer untouched; an accepted
+/// check sees the inspection of the edited project, which is then the reply.
+#[test]
+fn pair_reply_check_runs_before_publication() {
+    #[derive(Debug, Default)]
+    struct Log(std::sync::Mutex<Vec<(String, u64)>>);
+    impl crate::edits::EditObserver for Log {
+        fn opened(&self, _: Arc<Project>) {}
+        fn committed(&self, edit: crate::edits::CommittedEdit) {
+            self.0.lock().unwrap().push((edit.command, edit.revision));
+        }
+    }
+    for board in [false, true] {
+        let (mut session, [p, n, _]) = pair_fixture(board);
+        let log = Arc::new(Log::default());
+        session.observe_edits(Some(log.clone()));
+        apply(&mut session, "project.rename", json!({"name":"Redo witness"}));
+        apply(&mut session, "edit.undo", json!({}));
+        let pair = new_pair_id().unwrap();
+        let revision = session.revision();
+        let create = json!({"pair":pair,"name":"Checked","positive":p,"negative":n,"expected_revision":revision});
+        let prepare = |session: &Session| {
+            let mut job = session.prepare_pair_edit(CREATE_PAIR, &create).unwrap();
+            while !job.step(256) {}
+            job.take_result().unwrap().expect("prepared")
+        };
+        let before = session.snapshot().unwrap();
+        let initial = bytes(&session);
+        let (undo, redo) = (session.undo.len(), session.redo.len());
+        let committed = log.0.lock().unwrap().len();
+
+        let mut seen = Value::Null;
+        let prepared = prepare(&session);
+        let refused = session
+            .complete_pair_edit_with_reply_check(prepared, true, |reply: &Value| {
+                seen = reply.clone();
+                Err(crate::CommandError::CapExceeded("reply too large".into()))
+            })
+            .unwrap_err();
+        assert_eq!(refused.code().as_str(), "cap_exceeded");
+        assert_eq!(seen["project"]["net_registry"]["pairs"][0]["id"], json!(pair), "the check sees the edited project");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(bytes(&session), initial);
+        assert_eq!(log.0.lock().unwrap().len(), committed, "a refused reply notified the observer");
+
+        let mut checked = Value::Null;
+        let prepared = prepare(&session);
+        let reply = session
+            .complete_pair_edit_with_reply_check(prepared, true, |reply: &Value| -> Result<(), crate::CommandError> {
+                checked = reply.clone();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reply, checked);
+        assert_eq!(reply["project"]["net_registry"]["pairs"][0]["id"], json!(pair));
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(session.undo.len(), undo + 1);
+        assert_eq!(log.0.lock().unwrap().len(), committed + 1, "an accepted reply reports exactly one commit");
+        assert_eq!(log.0.lock().unwrap().last().unwrap(), &(CREATE_PAIR.to_owned(), revision + 1));
+        apply(&mut session, "edit.undo", json!({}));
+        assert_eq!(bytes(&session), initial);
+    }
+}
+
 /// Large history fields in even one record must advance independently, preserving
 /// the exact compact registry and native row bytes of the Serde representation.
 #[test]
@@ -350,6 +417,7 @@ fn large_board_pair_registry_sizing_respects_the_poll_budget() {
         layer,
         net: late,
         points: vec![crate::Point { x_nm: 0, y_nm: 0 }, crate::Point { x_nm: 10_000_000, y_nm: 0 }, crate::Point { x_nm: 0, y_nm: 10_000_000 }],
+        holes: Vec::new(),
         options: crate::board::zones::Options::default(),
     });
     let original_bytes = encode_documents(Arc::new(project)).unwrap();
@@ -522,6 +590,42 @@ fn pair_capacity_reuses_only_exact_net_record_proof() {
     assert!(opened.net_registry.require_records_proof(&opened).is_ok());
 }
 
+/// The cold capacity probe writes net rows through the shared Save encoder, so one net with a
+/// long lineage list advances an entry per work unit instead of in a single native row write.
+#[test]
+fn pair_capacity_probe_steps_large_net_lineage_incrementally() {
+    const LINEAGE_LEN: usize = 64;
+    let units = |project: Arc<Project>| {
+        let mut probe = crate::persistence::PairDocumentProbe::new(project, 0);
+        let mut units = 0usize;
+        while probe.step(1).unwrap().is_none() {
+            units += 1;
+        }
+        units
+    };
+    for board in [false, true] {
+        let (session, _) = pair_fixture(board);
+        let small = session.snapshot().unwrap();
+        small.net_registry.validate(&small).unwrap();
+        let mut large = Project::clone(&small);
+        let registry = Arc::make_mut(&mut large.net_registry);
+        let other = registry.records[1].id;
+        let anchor = registry.records[0].primary.clone();
+        Arc::make_mut(&mut registry.records)[0].lineage = (0..LINEAGE_LEN)
+            .map(|index| Lineage {
+                snapshot: crate::board::update::SourceCapture { capture_id: Uuid::from_u128(100 + index as u128), content_digest: "a".repeat(64) },
+                net: (index % 2 == 0).then_some(other),
+                anchor: anchor.clone(),
+            })
+            .collect();
+        let large = Arc::new(large);
+        large.net_registry.validate(&large).unwrap();
+        assert!(large.net_registry.has_records_proof(&large));
+        let (small_units, large_units) = (units(small), units(large));
+        assert!(large_units >= small_units + LINEAGE_LEN, "lineage was written in one unit: {small_units} -> {large_units}");
+    }
+}
+
 /// An explicitly recorded review reason survives naming edits with unchanged endpoints,
 /// while updating endpoints with both members live clears `NeedsReview` back to `Active`.
 #[test]
@@ -660,8 +764,12 @@ fn class_only_edit_revalidates_bindings_and_refuses_dangling_class() {
     let bound = session.snapshot().unwrap();
     assert!(bound.net_registry.has_records_proof(&bound));
 
-    // Catalog-only update keeps sheets/units/components/net_registry Arcs identical and preserves proof.
+    // Catalog-only update keeps sheets/units/components/net_registry Arcs identical and preserves
+    // proof, re-verifying the bindings without a full record validation.
+    let validations = || super::super::validation::RECORD_VALIDATIONS.with(std::cell::Cell::get);
+    let validated_before = validations();
     apply(&mut session, crate::net_classes::UPDATE, json!({"class":class_id,"name":"HS_UPDATED","rules":{"clearance_nm":250000}}));
+    assert_eq!(validations(), validated_before, "a catalog-only update must not revalidate net records");
     let updated = session.snapshot().unwrap();
     assert!(Arc::ptr_eq(&bound.sheets, &updated.sheets));
     assert!(Arc::ptr_eq(&bound.net_registry, &updated.net_registry));
@@ -673,6 +781,17 @@ fn class_only_edit_revalidates_bindings_and_refuses_dangling_class() {
     dangling.net_classes = Arc::default();
     let err = dangling.reconcile_nets(Some(&updated)).unwrap_err();
     assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams);
+    let mut dangling = Project::clone(&updated);
+    dangling.net_classes = Arc::default();
+    let err = dangling.net_registry.validate_after_catalog_edit(&updated, &dangling).unwrap_err();
+    assert!(err.contains("dangling"), "{err}");
+    assert_eq!(validations(), validated_before, "the dangling check must not revalidate net records");
+
+    // Without the source's proof for the same inputs, the catalog check falls back to full validation.
+    let mut renamed = Project::clone(&updated);
+    Arc::make_mut(&mut renamed.sheets)[0].sheet_name.push_str(" B");
+    renamed.net_registry.validate_after_catalog_edit(&updated, &renamed).unwrap();
+    assert!(validations() > validated_before, "a changed hierarchy must validate net records in full");
 }
 
 /// Resolving an ambiguous net onto a provisional branch retires that branch with `Resolution`

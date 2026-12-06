@@ -152,5 +152,10 @@ and board-baseline acceptance does not promote unnamed networks. Promotion alone
 leaves the accepted baseline unchanged and its connectivity update a no-op.
 Pair regressions cover both storage homes, packed and split round trips,
 older-header refusal, invalid record shapes and references, history sharing,
-first-board transfer and retention when a member retires. Pair authoring and
-physical consumers remain separate.
+first-board transfer, shared pair authoring commands (`nets.create_pair`,
+`nets.update_pair`, `nets.remove_pair`) with one-step undo, live-member checks,
+pre-publish capacity checks, read-only session enforcement on prepared edits,
+and retaining pair and member UUIDs while flagging `needs_review` when a member
+retires, resolves ambiguity, or splits with changed endpoints (including
+surviving-UUID splits) until repaired or explicitly marked reviewed. Physical
+consumers (such as differential-pair routing) remain separate.

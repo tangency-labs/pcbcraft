@@ -340,8 +340,8 @@ impl Project {
     }
 
     /// The top-left and bottom-right corners of everything drawn on the current sheet: symbol
-    /// pins and strokes after their pose, wire routes, net and hierarchical labels and sheet
-    /// symbols. Text that extends past its anchor is not measured. `None` for an empty sheet.
+    /// pins and strokes after their pose, wire routes, net and hierarchical labels, text notes
+    /// and sheet symbols. Text that extends past its anchor is not measured. `None` for an empty sheet.
     pub fn drawing_bounds(&self) -> Option<[Point; 2]> {
         let mut bounds: Option<[Point; 2]> = None;
         let mut add = |p: Point| {
@@ -372,6 +372,7 @@ impl Project {
             self.wire_path(wire).into_iter().for_each(&mut add);
         }
         self.net_labels().iter().map(|label| label.at).chain(self.hierarchical_labels().iter().map(|label| label.at)).for_each(&mut add);
+        self.texts().iter().map(|text| text.at).for_each(&mut add);
         for block in self.sheet_symbols() {
             let size = self.sheet_symbol_size(block);
             add(block.at);
