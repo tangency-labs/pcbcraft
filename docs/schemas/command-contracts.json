@@ -1263,6 +1263,23 @@
         "type": "object"
       }
     },
+    "nets.find_class_candidates": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "pattern": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
     "nets.inspect_appearance": {
       "params": {
         "additionalProperties": false,

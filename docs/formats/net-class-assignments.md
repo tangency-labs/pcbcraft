@@ -43,6 +43,29 @@ history or pending board update. `Project::resolve_net_assignment(NetAddress)`
 offers the same typed active resolution to native consumers, including the exact
 project/owner/net address and binding origins.
 
+## Pattern candidates
+
+`nets.find_class_candidates` with `pattern` lists the current nets whose authored
+names match a whole-name, case-sensitive pattern of 1–200 characters: `*`
+matches any run of characters (including none), `?` exactly one, and every other
+character only itself. Label, port and power names count, including every alias
+of a net with several; generated numbers and display names never match. Each
+registered match is returned under `candidates` with its persistent `target`, the
+matching `names` and its current complete `classes`, sorted by name. Matching
+meaningful nets without a saved identity are listed under `unregistered` with a
+derived target. Including one in an explicit assignment can give it a saved
+identity; review these matches separately before including them.
+
+The query returns the unchanged `revision` and saves no pattern or history step.
+To assign a class, pass the chosen `target` objects as `targets` to
+`nets.set_properties`, the preview's `revision` as `expected_revision`, and
+`changes: {"add_classes": ["<class UUID>"]}`. Existing memberships are retained.
+One edit applies to at most 64 distinct nets, atomically. If the revision is
+stale, refresh the preview and review the selection again. For more than 64
+nets, refresh and review between batches; each batch is a separate edit.
+Assignment is explicit: a net that later gains a matching name is not added,
+and nothing is re-evaluated on edit or reopen.
+
 ## Topology and origin
 
 A record's optional `class_bindings` array contains sorted, unique

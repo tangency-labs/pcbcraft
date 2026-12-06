@@ -16,6 +16,7 @@ pub mod command_api;
 pub mod edits;
 pub mod erc;
 pub mod error_codes;
+mod glob;
 pub mod hierarchy;
 pub mod id_entropy;
 #[cfg(test)]
@@ -194,6 +195,8 @@ enum ParamKind {
     Name,
     /// Free text for a symbol's reference or value. Its length and characters are checked by the command.
     Text,
+    /// Whole-name `*`/`?` glob pattern: 1–200 characters without control characters.
+    GlobPattern,
     SymbolDefinition,
     SymbolId,
     FootprintDefinition,
@@ -577,6 +580,13 @@ impl ParamKind {
             Self::TextHeight => json!({"type":"integer","minimum":sheet_text::HEIGHT_RANGE_NM.start(),"maximum":sheet_text::HEIGHT_RANGE_NM.end()}),
             Self::TextAlign => json!({"type":"string","enum":["start","middle","end"]}),
             Self::Name | Self::Text => json!({"type": "string"}),
+            // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
+            Self::GlobPattern => json!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": glob::MAX_PATTERN_CHARS,
+                "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
+            }),
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
             Self::PartIds => {
@@ -1131,6 +1141,7 @@ impl ParamKind {
             Self::TextHeight if value.as_i64().is_some_and(|n| sheet_text::HEIGHT_RANGE_NM.contains(&n)) => Ok(()),
             Self::TextAlign if serde_json::from_value::<schematic::TextAlign>(value.clone()).is_ok() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
+            Self::GlobPattern if value.as_str().is_some_and(|s| glob::validate_pattern(s).is_ok()) => Ok(()),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
             Self::SymbolDefinition if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
             Self::Coordinate if value.as_i64().is_some_and(|n| (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -1181,6 +1192,7 @@ impl ParamKind {
             Self::TextHeight => Err("must be a letter height from 100000 to 10000000 nanometers"),
             Self::TextAlign => Err("must be start, middle or end"),
             Self::Name | Self::Text => Err("must be a string"),
+            Self::GlobPattern => Err("must contain 1–200 characters without control characters"),
             Self::SymbolId => Err("must identify a placed symbol"),
             Self::SymbolDefinition => Err("must identify a native symbol"),
             Self::Coordinate => Err("must be a whole number of nanometers within the schematic bounds"),
@@ -3631,6 +3643,17 @@ const CATALOG: &[Command] = &[
         }],
     },
     Command {
+        id: nets::FIND_CLASS_CANDIDATES,
+        title: "Find Net Class Candidates",
+        summary: "Preview authored net names matching a case-sensitive `*`/`?` pattern and return targets and current classes for explicit edits with nets.set_properties.",
+        params: &[Param {
+            name: "pattern",
+            kind: ParamKind::GlobPattern,
+            required: true,
+            summary: "Whole-name pattern of 1–200 characters; `*` matches any run and `?` one character",
+        }],
+    },
+    Command {
         id: nets::SET_APPEARANCE,
         title: "Set Net Appearance",
         summary: "Set one net's schematic wire color and drawn stroke width with stable identity, promotion, revision check and one undo step. Connectivity and PCB rules are unchanged.",
@@ -4548,6 +4571,7 @@ impl Session {
             | nets::REMOVE_PAIR
             | nets::SET_CLASSES
             | nets::INSPECT_CLASSES
+            | nets::FIND_CLASS_CANDIDATES
             | nets::intent::SET
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
@@ -4900,6 +4924,10 @@ impl Session {
         if id == netlist::EXPORT_BOARD_NETLIST {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.board_netlist_report(params)?}));
+        }
+        if id == nets::FIND_CLASS_CANDIDATES {
+            self.validate_project_command(id, params)?;
+            return self.find_net_class_candidates(params);
         }
         if id == nets::INSPECT_CLASSES {
             self.validate_project_command(id, params)?;
@@ -5384,6 +5412,7 @@ impl Session {
                 | nets::REMOVE_PAIR
                 | nets::SET_CLASSES
                 | nets::INSPECT_CLASSES
+                | nets::FIND_CLASS_CANDIDATES
                 | nets::intent::SET
                 | nets::intent::INSPECT
                 | nets::SHEET_OVERVIEW
@@ -5534,6 +5563,9 @@ impl Session {
                 self.inspect_electrical_intent(params)?;
             }
             nets::SET_CLASSES => self.set_net_classes(params)?,
+            nets::FIND_CLASS_CANDIDATES => {
+                self.find_net_class_candidates(params)?;
+            }
             nets::INSPECT_CLASSES => {
                 self.inspect_net_class_target(params)?;
             }

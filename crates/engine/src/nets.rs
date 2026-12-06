@@ -2,6 +2,8 @@
 
 mod anchor;
 mod appearance;
+mod candidates;
+pub use candidates::FIND_CLASS_CANDIDATES;
 mod classes;
 mod commands;
 pub use appearance::{Appearance, DEFAULT_WIDTH_CP, INSPECT_APPEARANCE, MAX_WIDTH_CP, MIN_WIDTH_CP, SET_APPEARANCE};
