@@ -706,7 +706,10 @@ impl PreferencesWindow {
 }
 
 /// Put back `kept`, as Cancel does. Explicit live preference changes survive, and so do theme
-/// files imported or removed meanwhile; the theme choice itself goes back.
+/// files imported or removed meanwhile; the theme choice itself goes back. A restored theme ID
+/// whose file was removed meanwhile is cleared, leaving its base, so a later file with that ID
+/// is only kept, never used. When the restored file was replaced meanwhile, the saved dark or
+/// light base follows the file that stays in use.
 fn cancel(kept: &Preferences, preferences: &mut Preferences) {
     *preferences = Preferences {
         autosave_minutes: preferences.autosave_minutes,
@@ -714,6 +717,14 @@ fn cancel(kept: &Preferences, preferences: &mut Preferences) {
         custom_themes: std::mem::take(&mut preferences.custom_themes),
         ..kept.clone()
     };
+    let Some(id) = preferences.theme_file.as_deref() else { return };
+    match pcbcraft_chrome::theme::theme_files::find(id, &preferences.custom_themes).map(|file| file.base.is_dark()) {
+        None => preferences.theme_file = None,
+        Some(dark) if preferences.theme != ThemeChoice::System => {
+            preferences.theme = if dark { ThemeChoice::Dark } else { ThemeChoice::Light };
+        }
+        Some(_) => {}
+    }
 }
 
 /// Reset the settings on one page and leave the others as they are.
@@ -1321,10 +1332,11 @@ mod tests {
         let mut preferences = Preferences::default();
         preferences.import_theme(BENCH).unwrap();
         let kept = preferences.clone();
-        // A dark-based file replaces Bench, then Cancel restores `theme` but keeps the file.
+        // A dark-based file replaces Bench, then Cancel keeps the file, and the saved base
+        // follows it, so the fallback for an unavailable ID or an older build is dark too.
         preferences.import_theme(dark_bench).unwrap();
         cancel(&kept, &mut preferences);
-        assert_eq!((preferences.theme, preferences.theme_id()), (ThemeChoice::Light, "bench"));
+        assert_eq!((preferences.theme, preferences.theme_id()), (ThemeChoice::Dark, "bench"));
         assert!(preferences.is_dark(None), "the replacement's dark base is in use");
         preferences.remove_theme("bench").unwrap();
         assert_eq!(preferences.theme_id(), "dark");
@@ -1335,6 +1347,22 @@ mod tests {
         assert_eq!(preferences.theme_id(), "system", "keeping a file does not use it");
         preferences.remove_theme("other").unwrap();
         assert_eq!((preferences.theme, preferences.custom_themes.len()), (ThemeChoice::System, 0));
+    }
+
+    /// Removing the theme in use and then cancelling leaves it removed: the restored ID is
+    /// cleared, so a late file with that ID is kept without being used, and its base stays.
+    #[test]
+    fn cancel_after_removing_the_theme_in_use_keeps_it_unused() {
+        pcbcraft_chrome::theme::install_themes();
+        let mut preferences = Preferences::default();
+        preferences.import_theme(BENCH).unwrap();
+        let kept = preferences.clone();
+        preferences.remove_theme("bench").unwrap();
+        cancel(&kept, &mut preferences);
+        assert_eq!((preferences.theme_file.as_deref(), preferences.theme_id()), (None, "light"));
+        assert_eq!(preferences.keep_theme(BENCH), Ok("bench".into()));
+        assert_eq!(preferences.theme_id(), "light", "a late file does not bring the removed theme back");
+        assert_eq!(preferences.custom_themes.len(), 1);
     }
 
     /// Keeping a file never changes the theme in use: one that would replace it is refused and
