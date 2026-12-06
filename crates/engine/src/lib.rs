@@ -1269,6 +1269,10 @@ impl Command {
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
+        if self.id == EXPORT_FABRICATION {
+            schema["if"] = json!({"required": ["recipe"]});
+            schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
+        }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
                 "if": {"required": [flag], "properties": {(flag): {"const": true}}},

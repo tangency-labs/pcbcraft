@@ -7119,6 +7119,11 @@
     "pcb.export_fabrication": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "required": [
+            "recipe"
+          ]
+        },
         "properties": {
           "board": {
             "format": "uuid",
@@ -7315,6 +7320,13 @@
           }
         },
         "required": [],
+        "then": {
+          "properties": {
+            "configuration": {
+              "type": "null"
+            }
+          }
+        },
         "type": "object"
       }
     },
