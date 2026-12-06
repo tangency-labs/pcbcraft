@@ -1752,7 +1752,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs and the ignored inspection-only arc record fields.
+/// contracts to be optional ECO inputs, the ignored inspection-only arc record fields, and
+/// optional circular drawing arcs on `pcb.add_drawing` / `pcb.set_drawing`.
 /// The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
@@ -1769,10 +1770,16 @@ fn a_eco_compat_exact_base_command_contracts() {
     for arm in arms {
         let id = arm["properties"]["command"]["const"].as_str().unwrap();
         assert!(seen.insert(id));
+        let mut arm_params = arm["properties"]["params"].clone();
+        if matches!(id, board::drawing::ADD_DRAWING | board::drawing::SET_DRAWING) {
+            // Optional circular drawing arcs match the top-level drawing command contract.
+            let arcs = arm_params["properties"].as_object_mut().unwrap().remove("arcs");
+            assert_eq!(arcs, Some(current["commands"][id]["params"]["properties"]["arcs"].clone()));
+        }
         let mut native = base["commands"][id]["params"].clone();
         native["properties"].as_object_mut().unwrap().remove("expected_revision");
         native["required"].as_array_mut().unwrap().retain(|p| p != "expected_revision");
-        assert_eq!(arm["properties"]["params"], native, "nested native contract drift: {id}");
+        assert_eq!(arm_params, native, "nested native contract drift: {id}");
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
@@ -1796,6 +1803,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            board::drawing::ADD_DRAWING | board::drawing::SET_DRAWING => {
+                // Optional circular drawing arcs extend drawing commands without changing required fields.
+                assert!(props.remove("arcs").is_some());
             }
             _ => {}
         }
