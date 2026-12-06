@@ -1023,8 +1023,11 @@ impl Keymap {
                             shortcuts::button(ui, &text, shortcuts::Button::Primary)
                                 .backing_on_hover_text("Press a key combination, or Esc to cancel")
                         } else {
-                            shortcuts::shortcut_binding(ui, &text, "Not assigned", spec.editable)
-                                .backing_on_hover_text(if spec.editable { "Click, then press the new key" } else { "Built-in shortcut" })
+                            shortcuts::shortcut_binding(ui, &text, "Not assigned", spec.editable).backing_on_hover_text(if spec.editable {
+                                "Click, then press the new key"
+                            } else {
+                                "Built-in shortcut"
+                            })
                         };
                         focused |= capture.has_focus();
                         let name = if slot == 0 { format!("keymap:capture:{}", spec.id) } else { format!("keymap:capture:{}:{slot}", spec.id) };
@@ -1106,11 +1109,8 @@ impl Keymap {
 /// Preferences search (by label, action ID, section name, canonical chord, or platform label).
 fn row_matches(spec: &ShortcutSpec, keys: &[String], searching: bool, page_matched: bool, global_query: &str, local_query: &str) -> bool {
     let displayed: Vec<String> = keys.iter().map(|key| shortcuts::chord_label(key)).collect();
-    let mac_symbols: Vec<String> = keys
-        .iter()
-        .filter(|key| key.contains("Ctrl+") || key.contains("Cmd+"))
-        .map(|key| key.replace("Ctrl+", "⌘").replace("Cmd+", "⌘"))
-        .collect();
+    let mac_symbols: Vec<String> =
+        keys.iter().filter(|key| key.contains("Ctrl+") || key.contains("Cmd+")).map(|key| key.replace("Ctrl+", "⌘").replace("Cmd+", "⌘")).collect();
     let candidates = || {
         [spec.label, spec.id, spec.section]
             .into_iter()
@@ -1646,13 +1646,7 @@ mod tests {
         let mods = egui::Modifiers { ctrl: true, command: true, shift: true, ..egui::Modifiers::NONE };
         let mut press = input_at(10.0, mods);
         press.keys_down.insert(egui::Key::J);
-        press.events.push(egui::Event::Key {
-            key: egui::Key::J,
-            physical_key: Some(egui::Key::J),
-            pressed: true,
-            repeat: false,
-            modifiers: mods,
-        });
+        press.events.push(egui::Event::Key { key: egui::Key::J, physical_key: Some(egui::Key::J), pressed: true, repeat: false, modifiers: mods });
         assert_eq!(rec.update_on(&press, false), Recording::Waiting);
         assert_eq!(rec.preview().as_deref(), Some(format!("{}…", shortcuts::chord_label("Ctrl+Shift+J")).as_str()));
         assert_eq!(rec.hint(&press), "Release keys…");

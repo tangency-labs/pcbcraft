@@ -1131,10 +1131,10 @@ fn preferences_search_filters_rows_across_pages() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
     let search = |harness: &mut Harness<'_, PcbApp>, text: &str| {
-        harness.get_by_role(egui::accesskit::Role::TextInput).click();
+        harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").click();
         harness.run();
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        harness.get_by_role(egui::accesskit::Role::TextInput).type_text(text);
+        harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").type_text(text);
         harness.run();
         harness.run();
     };
