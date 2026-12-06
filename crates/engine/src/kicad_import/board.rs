@@ -692,7 +692,7 @@ fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
         return None;
     }
     let purpose = match layer {
-        // Footprint artwork holds outlines only; owner-less footprints move filled silk to the board.
+        // Footprint artwork holds outlines only; board-only footprints move filled silk to the board.
         "Fab" | "SilkS" if source.filled => return None,
         "SilkS" => GraphicPurpose::Silkscreen,
         "Fab" => GraphicPurpose::Fabrication,

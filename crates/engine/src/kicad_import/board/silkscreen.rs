@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// Keep simple polygons whole and import each linked fill atomically as a set of simple pieces.
 ///
 /// `polygons` are board-level records and `footprint_polygons` the filled silkscreen of
-/// owner-less footprints, each with its footprint reference. Every polygon is validated before
+/// board-only footprints, each with its footprint reference. Every polygon is validated before
 /// it is counted: the report names the footprint of each transferred, repaired or rejected
 /// footprint polygon, and board-level polygons keep their board notes. A filled polygon whose
 /// outline is thinner than the native minimum track width keeps its fill without the outline,
