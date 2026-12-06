@@ -169,8 +169,9 @@ with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON 
 (at most 256 KiB) and uses it; a file that does not read is refused with the
 reason and changes nothing. Imported themes are kept with your
 preferences, so they also work in the browser, and stay imported when you
-cancel. A file whose picker finishes after you close Preferences is kept but not
-used. Right-click an imported card and choose **Remove** to drop it; if it was
+cancel. A file whose picker finishes after you close that Preferences window is
+kept but not used, even if you have opened Preferences again; one that would
+replace the theme in use is refused instead. Right-click an imported card and choose **Remove** to drop it; if it was
 in use, its light or dark base takes over. Removing is not undone by **Cancel**:
 to use that theme again, import its file again.
 

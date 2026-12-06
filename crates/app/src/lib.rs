@@ -3083,7 +3083,7 @@ impl PcbApp {
                 #[cfg(target_arch = "wasm32")]
                 let outcome = window.show(ctx, &mut self.preferences, &shortcuts, &mut self.library_preferences, self.session.libraries());
                 if std::mem::take(&mut window.import_theme) {
-                    self.start_theme_import(ctx);
+                    self.start_theme_import(ctx, window.session());
                 }
                 match outcome {
                     preferences::Outcome::Open => self.dialog = Dialog::Preferences(window),
@@ -3166,23 +3166,24 @@ impl PcbApp {
         }
     }
 
-    /// Open the theme file picker the Preferences window asked for; one at a time.
-    fn start_theme_import(&mut self, ctx: &egui::Context) {
-        if let Err(e) = self.theme_import.start(ctx) {
+    /// Open the theme file picker the Preferences window `session` asked for; one at a time.
+    fn start_theme_import(&mut self, ctx: &egui::Context, session: u64) {
+        if let Err(e) = self.theme_import.start(ctx, session) {
             self.message = Some(format!("Theme import: {e}"));
         }
     }
 
     /// Read a picked theme file into the preferences, or say why it was refused. It is used only
-    /// while Preferences is still open; once it has closed the file is just kept with the imported
-    /// themes. A cancelled picker changes nothing.
+    /// while the Preferences window that asked for it is still open; once that window has closed,
+    /// even if another has opened since, the file is just kept with the imported themes, and one
+    /// that would replace the theme in use is refused. A cancelled picker changes nothing.
     fn poll_theme_import(&mut self) {
         match self.theme_import.poll() {
-            Some(Ok(Some(text))) => {
-                // While Preferences is open the theme is used as a draft that Cancel can undo.
-                // After OK or Cancel the file is only kept, so a late picker never changes a
-                // theme the person already confirmed or cancelled.
-                let imported = if matches!(self.dialog, Dialog::Preferences(_)) {
+            Some((origin, Ok(Some(text)))) => {
+                // While its Preferences window is open the theme is used as a draft that Cancel
+                // can undo. After OK or Cancel the file is only kept, so a late picker never
+                // changes a theme the person already confirmed or cancelled.
+                let imported = if matches!(&self.dialog, Dialog::Preferences(window) if window.session() == origin) {
                     self.preferences.import_theme(&text)
                 } else {
                     self.preferences.keep_theme(&text)
@@ -3191,8 +3192,8 @@ impl PcbApp {
                     self.message = Some(format!("Theme import: {e}"));
                 }
             }
-            Some(Err(e)) => self.message = Some(format!("Theme import: {e}")),
-            Some(Ok(None)) | None => {}
+            Some((_, Err(e))) => self.message = Some(format!("Theme import: {e}")),
+            Some((_, Ok(None))) | None => {}
         }
     }
 

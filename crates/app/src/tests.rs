@@ -1042,15 +1042,20 @@ fn theme_imports_apply_while_open_and_are_only_kept_after_cancel() {
     let mut h = harness();
     click(&mut h, "Preferences");
     let resolved_panel = |h: &Harness<'_, PcbApp>| theme_files::resolve(h.state().preferences().active_theme_file().unwrap()).panel;
+    let session = |h: &Harness<'_, PcbApp>| match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        _ => panic!("Preferences is open"),
+    };
+    let first_session = session(&h);
 
-    h.state_mut().theme_import.stand_in().send(Ok(Some(file("Bench", "#f4efe2")))).unwrap();
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Bench", "#f4efe2")))).unwrap();
     h.run();
     assert_eq!(h.state().preferences().theme_id(), "bench");
     let first = resolved_panel(&h);
     assert_eq!(Tokens::get().panel, first);
 
     // The same ID with new colours replaces the file and the interface follows.
-    h.state_mut().theme_import.stand_in().send(Ok(Some(file("Bench", "#d8e8f0")))).unwrap();
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Bench", "#d8e8f0")))).unwrap();
     h.run();
     let second = resolved_panel(&h);
     assert_ne!(second, first);
@@ -1061,12 +1066,53 @@ fn theme_imports_apply_while_open_and_are_only_kept_after_cancel() {
     assert_eq!(Tokens::get(), Tokens::dark());
 
     // A picker opened before Cancel that reports afterwards keeps the file without using it.
-    h.state_mut().theme_import.stand_in().send(Ok(Some(file("Late", "#e8e0f0")))).unwrap();
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Late", "#e8e0f0")))).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().preferences().theme_id(), "dark");
     let kept: Vec<_> = h.state().preferences().custom_themes.iter().map(|theme| theme.id.as_str()).collect();
     assert_eq!(kept, ["bench", "late"]);
+
+    // A picker from the cancelled window that reports after Preferences opened again is only
+    // kept too: it belongs to the window that asked for it.
+    click(&mut h, "Preferences");
+    assert_ne!(session(&h), first_session);
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Later", "#f0e8e0")))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+    assert_eq!(Tokens::get(), Tokens::dark());
+    assert!(h.state().preferences().custom_themes.iter().any(|theme| theme.id == "later"));
+    click(&mut h, "Cancel");
+
+    // A late file replacing the theme in use is refused, so the theme in use never changes
+    // without the person choosing it.
+    click(&mut h, "Preferences");
+    let bench_session = session(&h);
+    h.state_mut().theme_import.stand_in(bench_session).send(Ok(Some(file("Bench", "#f4efe2")))).unwrap();
+    h.run();
+    click(&mut h, "OK");
+    assert_eq!(h.state().preferences().theme_id(), "bench");
+    let in_use = resolved_panel(&h);
+    h.state_mut().theme_import.stand_in(bench_session).send(Ok(Some(file("Bench", "#102030")))).unwrap();
+    h.run();
+    assert_eq!(resolved_panel(&h), in_use);
+    assert_eq!(Tokens::get().panel, in_use);
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("in use")));
+}
+
+/// A theme set through `app.set_preferences`, as live MCP does after the frame's style sync,
+/// repaints at once rather than on the next frame.
+#[test]
+fn theme_set_through_the_preferences_command_applies_at_once() {
+    use pcbcraft_chrome::theme::theme_files;
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    let file = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2"}}"##;
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme_import": file})).unwrap();
+    let panel = theme_files::resolve(h.state().preferences().active_theme_file().unwrap()).panel;
+    assert_eq!(Tokens::get().panel, panel);
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme": "dark"})).unwrap();
+    assert_eq!(Tokens::get(), Tokens::dark());
 }
 
 /// Opening the Theme search result from further down the page scrolls the theme picker back

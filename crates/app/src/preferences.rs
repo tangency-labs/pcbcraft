@@ -423,17 +423,30 @@ impl Preferences {
     /// themes (replacing one with the same ID) and use it. Returns the ID it is kept under; a file
     /// that does not read changes nothing.
     pub fn import_theme(&mut self, text: &str) -> Result<String, String> {
-        let id = self.keep_theme(text)?;
+        let id = self.store_theme(text, true)?;
         self.select_theme(&id)?;
         Ok(id)
     }
 
     /// Read a theme file's text as [`Self::import_theme`] does and keep it with the imported
     /// themes without using it. Returns the ID it is kept under; a file that does not read
-    /// changes nothing.
+    /// changes nothing. A file that would replace the theme in use is refused, since replacing
+    /// it would change the interface without the person choosing it.
     pub fn keep_theme(&mut self, text: &str) -> Result<String, String> {
+        self.store_theme(text, false)
+    }
+
+    /// Parse `text` and add it to the imported themes, replacing one with the same ID. Unless
+    /// `replace_active`, a file whose ID is the theme in use is refused and nothing changes.
+    fn store_theme(&mut self, text: &str, replace_active: bool) -> Result<String, String> {
         let theme = pcbcraft_chrome::theme::theme_files::parse(text)?;
-        pcbcraft_chrome::theme::theme_files::add(&mut self.custom_themes, theme)
+        let mut themes = self.custom_themes.clone();
+        let id = pcbcraft_chrome::theme::theme_files::add(&mut themes, theme)?;
+        if !replace_active && self.active_theme_file().is_some_and(|file| file.id == id) {
+            return Err(format!("`{id}` is in use; import it from Preferences to replace it."));
+        }
+        self.custom_themes = themes;
+        Ok(id)
     }
 
     /// Remove an imported theme. When it is in use, its file's dark or light base takes over,
@@ -485,6 +498,9 @@ pub(crate) struct PreferencesWindow {
     pub(crate) return_to_catalog: bool,
     /// The theme picker asked to import a theme file; the app opens its picker and clears this.
     pub(crate) import_theme: bool,
+    /// Identifies this opening of the window, so a theme file picked for it is used only while
+    /// it stays open, never by a later Preferences window.
+    session: u64,
 }
 
 /// What the window asks the app to do after a frame.
@@ -542,7 +558,16 @@ impl PreferencesWindow {
             libraries: None,
             return_to_catalog: false,
             import_theme: false,
+            session: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }
+    }
+
+    /// This opening of the window: unique among the windows opened in this process.
+    pub(crate) fn session(&self) -> u64 {
+        self.session
     }
 
     /// Open placement discovery settings while retaining the originating catalog's browsing state.
@@ -1310,6 +1335,25 @@ mod tests {
         assert_eq!(preferences.theme_id(), "system", "keeping a file does not use it");
         preferences.remove_theme("other").unwrap();
         assert_eq!((preferences.theme, preferences.custom_themes.len()), (ThemeChoice::System, 0));
+    }
+
+    /// Keeping a file never changes the theme in use: one that would replace it is refused and
+    /// leaves the stored file as it was, while one not in use is replaced.
+    #[test]
+    fn keeping_a_file_never_replaces_the_theme_in_use() {
+        pcbcraft_chrome::theme::install_themes();
+        let dark_bench = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"dark","colors":{"panel":"#202020"}}"##;
+        let mut preferences = Preferences::default();
+        preferences.import_theme(BENCH).unwrap();
+        let before = preferences.clone();
+        assert!(preferences.keep_theme(dark_bench).is_err());
+        assert_eq!(preferences, before, "the theme in use and its file are unchanged");
+        assert!(!preferences.is_dark(None));
+
+        preferences.select_theme("dark").unwrap();
+        assert_eq!(preferences.keep_theme(dark_bench), Ok("bench".into()));
+        assert_eq!((preferences.theme_id(), preferences.custom_themes.len()), ("dark", 1));
+        assert!(preferences.custom_themes[0].base.is_dark(), "a theme not in use is replaced");
     }
 
     /// Choosing a theme changes the interface palette at once. Cancel puts the previous choice

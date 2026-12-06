@@ -2528,6 +2528,9 @@ mod live {
                     self.preferences = updated_preferences(self.preferences.clone(), params)?;
                     self.library_preferences = libraries;
                     self.sync_library_preferences();
+                    // Live MCP runs after this frame's style sync, so apply a theme change now
+                    // rather than on the next frame.
+                    self.sync_style(ctx);
                 }
                 ("app.set_home", _, _) => {
                     self.library_editors.focus(None)?;

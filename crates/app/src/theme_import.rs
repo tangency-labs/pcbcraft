@@ -1,6 +1,7 @@
 //! The theme file picker for Preferences › Appearance. One app-owned slot: the picker and the
 //! bounded read run off the editor loop and hand back only the file's text, which the app reads
-//! through the toolkit's theme checks ([`crate::Preferences::import_theme`]).
+//! through the toolkit's theme checks ([`crate::Preferences::import_theme`]). Each request
+//! carries the Preferences session that made it, so a result outliving that session is only kept.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -9,11 +10,11 @@ use pcbcraft_chrome::theme::theme_files::MAX_BYTES;
 /// What the picker produced: the chosen file's text, nothing (cancelled), or why it failed.
 pub(crate) type Picked = Result<Option<String>, String>;
 
-/// The pending picker, if any. It survives the Preferences window closing; the import still
-/// lands in the preferences.
+/// The pending picker, if any, with the Preferences session that asked for it. It survives the
+/// Preferences window closing; the import still lands in the preferences.
 #[derive(Debug, Default)]
 pub(crate) struct ThemeImport {
-    pending: Option<Receiver<Picked>>,
+    pending: Option<(u64, Receiver<Picked>)>,
 }
 
 impl ThemeImport {
@@ -22,9 +23,12 @@ impl ThemeImport {
         self.pending.is_some()
     }
 
-    /// Open the file picker unless one is already open. Returns whether one was started.
-    pub(crate) fn start(&mut self, ctx: &egui::Context) -> Result<bool, String> {
-        if self.busy() {
+    /// Open the file picker for the Preferences session `origin`, unless one is already open.
+    /// Returns whether one was started. A request while a picker is open starts no second one;
+    /// the open picker's result then belongs to `origin`, the session that asked last.
+    pub(crate) fn start(&mut self, ctx: &egui::Context, origin: u64) -> Result<bool, String> {
+        if let Some((session, _)) = &mut self.pending {
+            *session = origin;
             return Ok(false);
         }
         let (send, receive) = mpsc::sync_channel(1);
@@ -46,27 +50,30 @@ impl ThemeImport {
                 ctx.request_repaint();
             });
         }
-        self.pending = Some(receive);
+        self.pending = Some((origin, receive));
         Ok(true)
     }
 
-    /// The finished picker's result, without waiting; a worker that stopped reports an error.
-    pub(crate) fn poll(&mut self) -> Option<Picked> {
-        let receive = self.pending.as_ref()?;
+    /// The finished picker's result and the Preferences session it belongs to, without waiting;
+    /// a worker that stopped reports an error.
+    pub(crate) fn poll(&mut self) -> Option<(u64, Picked)> {
+        let (origin, receive) = self.pending.as_ref()?;
+        let origin = *origin;
         let result = match receive.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("The theme file picker stopped before reporting its result.".into()),
         };
         self.pending = None;
-        Some(result)
+        Some((origin, result))
     }
 
-    /// Replace the slot with a controlled completion channel for tests.
+    /// Replace the slot with a controlled completion channel for tests, asked for by the
+    /// Preferences session `origin`.
     #[cfg(test)]
-    pub(crate) fn stand_in(&mut self) -> mpsc::SyncSender<Picked> {
+    pub(crate) fn stand_in(&mut self, origin: u64) -> mpsc::SyncSender<Picked> {
         let (send, receive) = mpsc::sync_channel(1);
-        self.pending = Some(receive);
+        self.pending = Some((origin, receive));
         send
     }
 }
@@ -140,9 +147,20 @@ mod tests {
     #[test]
     fn a_stopped_worker_frees_the_slot_with_an_error() {
         let mut slot = ThemeImport::default();
-        drop(slot.stand_in());
+        drop(slot.stand_in(7));
         assert!(slot.busy());
-        assert!(slot.poll().is_some_and(|r| r.is_err()));
+        assert!(slot.poll().is_some_and(|(origin, r)| origin == 7 && r.is_err()));
         assert!(!slot.busy());
+    }
+
+    /// A second request while the picker is open starts no other picker; the open one's result
+    /// belongs to the session that asked last.
+    #[test]
+    fn a_request_while_open_takes_over_the_open_picker() {
+        let mut slot = ThemeImport::default();
+        let send = slot.stand_in(1);
+        assert_eq!(slot.start(&egui::Context::default(), 2), Ok(false));
+        send.send(Ok(None)).unwrap();
+        assert_eq!(slot.poll(), Some((2, Ok(None))));
     }
 }
