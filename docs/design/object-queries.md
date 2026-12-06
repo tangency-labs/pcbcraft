@@ -131,11 +131,15 @@ positive `net =` match; `net !=` is the boolean complement. Equal display names
 do not establish identity or connectivity.
 
 Unknown or ambiguous values and unsupported predicates refuse the entire query,
-even in a branch that could not match. Semantic errors point to the expression's
-starting byte (the opening parenthesis if it is grouped). Evaluation uses the
-same parser bounds and visits only the addressed board's model-bounded objects.
-Only a net predicate requests copper membership. There is no new saved netlist
-or query cache. Net class, part and numeric property selectors remain syntax-only.
+even in a branch that could not match. Semantic errors report the failing
+predicate's starting byte, not the span of an enclosing boolean group or
+negation. Parentheses affect the offset only when they directly group that
+failing predicate: `(net = "missing")` reports byte 0, whereas
+`(true or net = "missing")` reports byte 9 rather than byte 0. Evaluation uses
+the same parser bounds and visits only the addressed board's model-bounded
+objects. Only a net predicate requests copper membership. There is no new saved
+netlist or query cache. Net class, part and numeric property selectors remain
+syntax-only.
 
 ## Extension and compatibility boundary
 
