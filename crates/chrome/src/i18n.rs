@@ -128,7 +128,7 @@ pub fn resolve_preference(choice: LanguageChoice) -> &'static str {
     }
 }
 
-/// Detect Hebrew from the system locale or legacy POSIX tags after confirming font availability.
+/// Detect Hebrew or Portuguese from the system locale or legacy POSIX tags after confirming font availability.
 fn resolve_system_language() -> &'static str {
     if cfg!(test) {
         return ENGLISH;
@@ -136,6 +136,9 @@ fn resolve_system_language() -> &'static str {
     let detected = solidcraft_ui_text::system_language();
     if detected == HEBREW {
         return HEBREW;
+    }
+    if detected == PORTUGUESE {
+        return PORTUGUESE;
     }
     #[cfg(not(target_arch = "wasm32"))]
     if detected == ENGLISH && resolve_posix_env_hebrew(|name| std::env::var(name).ok()) {
