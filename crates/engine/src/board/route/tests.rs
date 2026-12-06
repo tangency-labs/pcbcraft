@@ -127,7 +127,7 @@ fn dense_warm_neck_down_probe_yields_and_can_be_superseded() {
         let elapsed = started.elapsed();
         let first_visits = ROUTE_VISITS.get();
         assert!((1..=8 * 32).contains(&first_visits));
-        assert_eq!(warm.progress().completed, 1, "the first speculative query is still in flight");
+        assert_eq!(warm.progress().completed, 2, "the head probe finished and the straight speculative query is still in flight");
         assert!(warm.take_result().unwrap().is_none());
         for _ in 0..8 {
             let before_slice = ROUTE_VISITS.get();
@@ -1101,6 +1101,170 @@ fn command_raw_mixed_width_add_is_not_a_clearance_certificate() {
     assert_eq!(s.revision(), rev + 1);
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Failed neck-down attempts stay inside one eighth of the remaining budget (capped at 128)
+/// and skip completely on tighter budgets so ordinary detours are not starved.
+#[test]
+fn failed_neck_down_caps_budget_and_preserves_tight_detour() {
+    let s = neck_down_board(200_000, 25_001);
+    let q = query(&s);
+    let mut req = request(&s, p(0, -3_000_000), p(0, 3_000_000));
+    req.width_nm = 300_000;
+
+    // On a tight budget where the 1/8 allowance cannot fit neck-down's worst-case probes,
+    // neck-down is skipped with zero spend and ordinary walkaround reaches the target.
+    let tight = s.plan_route(&q, &req, 100, &|| false).unwrap();
+    assert_eq!(tight.outcome, Outcome::Reached, "{tight:?}");
+    assert!(tight.narrowed.is_none());
+    let at_exact = s.plan_route(&q, &req, tight.probes, &|| false).unwrap();
+    assert_eq!(at_exact.outcome, Outcome::Reached, "{at_exact:?}");
+    assert!(at_exact.narrowed.is_none());
+    assert_eq!(at_exact.probes, tight.probes);
+
+    // On a larger budget where neck-down runs and fails, its extra probes stay within
+    // min((budget - 1) / 8, 128) and ordinary walkaround still reaches the target.
+    let budget = 500;
+    let allowance = ((budget - 1) / 8).min(128);
+    let ample = s.plan_route(&q, &req, budget, &|| false).unwrap();
+    assert_eq!(ample.outcome, Outcome::Reached, "{ample:?}");
+    assert!(ample.narrowed.is_none());
+    assert!(ample.probes <= budget);
+    assert!(ample.probes <= tight.probes + allowance, "ample={} tight={} allowance={}", ample.probes, tight.probes, allowance);
+}
+
+/// A still-legal previous path is checked and kept before trying neck-down, preserving
+/// full-width detours and avoiding an extra probe before previous-path confirmation.
+#[test]
+fn legal_previous_path_wins_before_neck_down() {
+    let s = neck_down_board(200_000, 25_000);
+    let q = query(&s);
+    let (from, to) = (p(0, -3_000_000), p(0, 3_000_000));
+    let detour = vec![from, p(-5_000_000, -3_000_000), p(-5_000_000, 3_000_000), to];
+    let mut req = request(&s, from, to);
+    req.width_nm = 300_000;
+    req.previous = detour.clone();
+    let kept = s.plan_route(&q, &req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(kept.outcome, Outcome::Reached, "{kept:?}");
+    assert!(kept.narrowed.is_none());
+    assert_eq!(kept.points, detour);
+
+    // A 60-vertex straight previous path on a clear board fits in exactly 60 probes
+    // (1 head probe + 59 leg probes) without spending an extra neck-down probe first.
+    let mut clear = Session::default();
+    clear.apply("project.new", &json!({"create_board":true})).unwrap();
+    add(&mut clear, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let board = view(&clear).target.board;
+    add(
+        &mut clear,
+        crate::SET_RULES,
+        json!({"board":board,"rules":crate::board::rules::Values {
+            min_track_width_nm: 200_000, preferred_track_width_nm: 300_000, ..Default::default()
+        }}),
+    );
+    let previous: Vec<_> = (0..60).map(|i| p(0, i * 100_000)).collect();
+    let mut straight = request(&clear, *previous.first().unwrap(), *previous.last().unwrap());
+    straight.width_nm = 300_000;
+    straight.previous = previous.clone();
+    let reused = clear.plan_route(&query(&clear), &straight, 60, &|| false).unwrap();
+    assert_eq!(reused.outcome, Outcome::Reached, "{reused:?}");
+    assert!(reused.narrowed.is_none());
+    assert_eq!(reused.points, previous);
+    assert_eq!(reused.probes, 60);
+}
+
+/// A continuation whose fixed prefix is narrower than the connected net's class minimum
+/// cannot be reported as Reached by either neck-down or ordinary walkaround fallback.
+#[test]
+fn fixed_prefix_narrower_than_class_minimum_is_rejected_by_neck_down_and_fallback() {
+    // Case 1: origin sits on the classed net (min 220_000) with a 200_000 nm fixed prefix.
+    // Planning rejects it; raising the fixed prefix to 220_000 nm restores neck-down.
+    let (mut fixture, from, to) = classed_neck_down_board(150_000, 15_000, 220_000, 15_000, None);
+    let layer = copper_layers(&fixture)[0];
+    let head = p(0, -1_400_000);
+    let mut req = request(&fixture, head, to);
+    req.width_nm = 300_000;
+    req.origin = Some((from, layer));
+    req.fixed = vec![FixedCopper::Segment { start: from, end: head, layer, width_nm: 200_000 }];
+    let rejected = fixture.plan_route(&query(&fixture), &req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_ne!(rejected.outcome, Outcome::Reached, "{rejected:?}");
+    assert!(rejected.narrowed.is_none());
+
+    req.fixed = vec![FixedCopper::Segment { start: from, end: head, layer, width_nm: 220_000 }];
+    let ok = fixture.plan_route(&query(&fixture), &req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(ok.outcome, Outcome::Reached, "{ok:?}");
+    assert_eq!(ok.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+    let mut ok_points = vec![from];
+    ok_points.extend_from_slice(&ok.points);
+    fixture
+        .execute(
+            ADD_TRACKS,
+            &json!({
+                "layer": layer,
+                "points": ok_points,
+                "segment_widths_nm": [220_000, 300_000, 220_000, 300_000],
+                "expected_revision": fixture.revision()
+            }),
+        )
+        .unwrap();
+
+    // Case 2: origin and head start in free space (legal under board minimum 150_000) and only
+    // contact the classed net (min 220_000) at the target pad boundary. Neither neck-down nor
+    // ordinary walkaround may report Reached with a 200_000 nm fixed prefix; raising the prefix
+    // to 220_000 nm restores neck-down and commits cleanly.
+    let (mut s, _, pad_center) = classed_neck_down_board(150_000, 0, 220_000, 0, None);
+    let layer = copper_layers(&s)[0];
+    let bottom_edge_y = view(&s)
+        .footprints()
+        .flat_map(|fp| fp.pads)
+        .find(|pad| pad.center == pad_center)
+        .unwrap()
+        .copper
+        .unwrap()
+        .iter()
+        .map(|pt| pt.y_nm)
+        .min()
+        .unwrap();
+    let tangent_to = p(0, bottom_edge_y - 150_000);
+    let origin = p(0, -1_800_000);
+    let head = p(0, -1_400_000);
+    let mut continuation = request(&s, head, tangent_to);
+    continuation.width_nm = 300_000;
+    continuation.origin = Some((origin, layer));
+    continuation.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer, width_nm: 200_000 }];
+    let blocked = s.plan_route(&query(&s), &continuation, DEFAULT_BUDGET, &|| false).unwrap();
+    assert!(!blocked.start_blocked, "{blocked:?}");
+    assert_ne!(blocked.outcome, Outcome::Reached, "{blocked:?}");
+    assert!(blocked.narrowed.is_none());
+
+    continuation.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer, width_nm: 220_000 }];
+    let reached = s.plan_route(&query(&s), &continuation, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(reached.outcome, Outcome::Reached, "{reached:?}");
+    assert_eq!(reached.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+    let mut points = vec![origin];
+    points.extend_from_slice(&reached.points);
+    assert!(
+        s.execute(
+            ADD_TRACKS,
+            &json!({
+                "layer": layer,
+                "points": points,
+                "segment_widths_nm": [200_000, 300_000, 220_000, 300_000],
+                "expected_revision": s.revision()
+            }),
+        )
+        .is_err()
+    );
+    s.execute(
+        ADD_TRACKS,
+        &json!({
+            "layer": layer,
+            "points": points,
+            "segment_widths_nm": [220_000, 300_000, 220_000, 300_000],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
 }
 
 /// A command-created 0805 pair and connected rails matching the pad-gap walkaround report.

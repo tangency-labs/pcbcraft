@@ -661,3 +661,69 @@ fn highlight_reports_foreign_via_causing_short() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert!(matches!(&error, CommandError::CopperCollision { blockers } if blockers.contains(&via.to_string())), "{error:?}");
 }
+
+/// Compound route pickup uses the resolved first segment width, not a wider scalar `width_nm`,
+/// so a narrower first segment that misses a pad cannot inherit that pad's net/island exemption.
+#[test]
+fn compound_route_pickup_uses_first_segment_width() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols().last().unwrap().id();
+    s.apply(
+        crate::PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        crate::board::rules::SET_RULES,
+        &json!({"board":view(&s).target.board,"rules":crate::board::rules::Values {
+            clearance_nm: 200_000, min_track_width_nm: 150_000, preferred_track_width_nm: 300_000, ..Default::default()
+        },"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let layer = copper_layers(&s)[0];
+    let pad = view(&s).footprints().next().unwrap().pads.iter().max_by_key(|pad| pad.center.x_nm).unwrap().clone();
+    let edge_x = pad.copper.unwrap().iter().map(|p| p.x_nm).max().unwrap();
+    let y = pad.center.y_nm;
+    let miss = [Point { x_nm: edge_x + 125_000, y_nm: y }, Point { x_nm: edge_x + 2_000_000, y_nm: y }, Point { x_nm: edge_x + 4_000_000, y_nm: y }];
+    let rev = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    // Actual 200,000 nm first segment misses the pad by 25,000 nm (< 200,000 nm clearance),
+    // even though the scalar 300,000 nm width would overlap it. Both with and without width_nm,
+    // compound validation must refuse the clearance violation.
+    for with_scalar in [true, false] {
+        let mut cmd = json!({
+            "layer": layer,
+            "points": miss,
+            "segment_widths_nm": [200_000, 300_000],
+            "replacements": [],
+            "expected_revision": rev
+        });
+        if with_scalar {
+            cmd["width_nm"] = json!(300_000);
+        }
+        assert!(s.apply(ADD_TRACKS, &cmd).is_err(), "with_scalar={with_scalar}");
+        assert_eq!(s.revision(), rev);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+
+    // Starting at edge_x + 100_000 lets the actual 200,000 nm first segment touch the pad,
+    // preserving the genuine pickup exemption.
+    let touch = [Point { x_nm: edge_x + 100_000, y_nm: y }, Point { x_nm: edge_x + 2_000_000, y_nm: y }, Point { x_nm: edge_x + 4_000_000, y_nm: y }];
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer": layer,
+            "width_nm": 300_000,
+            "points": touch,
+            "segment_widths_nm": [200_000, 300_000],
+            "replacements": [],
+            "expected_revision": rev
+        }),
+    )
+    .expect("actual first-segment contact preserves pickup exemption");
+    assert_eq!(s.revision(), rev + 1);
+}

@@ -2,6 +2,11 @@
 use super::*;
 use crate::board::{clearance::ObjectKind, route::NarrowedLeg, track::MIN_WIDTH_NM};
 
+/// Optional straight-gap narrowing may spend at most one eighth of the remaining probe
+/// budget (and at most 128 probes), reserving at least seven eighths for ordinary walkaround.
+const MAX_PROBES: usize = 128;
+const BUDGET_DIVISOR: usize = 8;
+
 impl Walker<'_> {
     /// Isolate the part of a straight approach where the requested width hits a pair of
     /// opposing pads. Both wide ends and the exact narrow leg must pass under joint membership.
@@ -9,16 +14,30 @@ impl Walker<'_> {
         let (from, to) = (request.head, request.target);
         let (steps, _) = lattice(from, to);
         let baseline = self.query.authority().rules().values;
-        // Two integer bisections, three final checks, and bounded setup. Low-budget queries
-        // go directly to ordinary walkaround rather than spending their budget on this attempt.
-        let reserve = 2 * steps.max(1).ilog2() as usize + 10;
-        if steps < 3
-            || !request.posture.allows(from, to)
-            || request.width_nm <= baseline.min_track_width_nm.max(MIN_WIDTH_NM)
-            || self.budget.saturating_sub(self.probes) < reserve
-        {
+        if steps < 3 || !request.posture.allows(from, to) || request.width_nm <= baseline.min_track_width_nm.max(MIN_WIDTH_NM) {
             return Ok(None);
         }
+        // Worst-case probes: straight check (1), target check (1), two integer bisections
+        // (ceil(log2(steps)) each), and three final leg checks (3). Only enter when this fits
+        // inside the capped optional allowance so ordinary walkaround retains at least 7/8 of
+        // the remaining budget after any failed attempt.
+        let needed = 2 * ((steps - 1).ilog2() as usize + 1) + 5;
+        let allowance = (self.budget.saturating_sub(self.probes) / BUDGET_DIVISOR).min(MAX_PROBES);
+        if allowance < needed {
+            return Ok(None);
+        }
+        let budget = self.budget;
+        self.budget = budget.min(self.probes.saturating_add(allowance));
+        let result = self.try_neck_down(request, from, to, steps).await;
+        self.budget = budget;
+        match result {
+            Ok(plan) => Ok(plan),
+            Err(Stop::Exhausted) => Ok(None),
+            Err(stop) => Err(stop),
+        }
+    }
+
+    async fn try_neck_down(&mut self, request: &Request, from: Point, to: Point, steps: i64) -> Result<Option<Plan>, Stop> {
         let wide = self.check(from, to).await?;
         let [(a, a_clearance), (b, b_clearance)] = wide.blockers.as_slice() else { return Ok(None) };
         let (Some(a), Some(b)) = (self.query.get(*a), self.query.get(*b)) else { return Ok(None) };
@@ -29,7 +48,7 @@ impl Walker<'_> {
         if wide.edge_blocked || a.kind != ObjectKind::Pad || b.kind != ObjectKind::Pad || side(a.at).signum() * side(b.at).signum() >= 0 {
             return Ok(None);
         }
-        if !self.check(from, from).await?.legal || !self.check(to, to).await?.legal {
+        if !self.check(to, to).await?.legal {
             return Ok(None);
         }
         let left = self.wide_limit(from, to, steps).await?;
@@ -96,6 +115,9 @@ impl Walker<'_> {
         // middle leg. No second full candidate scan is needed just to resolve its rules.
         let nets: Vec<_> = net.into_iter().collect();
         let rules = self.query.route_rules(&nets).map_err(Stop::Failed)?;
+        if self.fixed_min_width_nm.is_some_and(|width| width < rules.min_track_width_nm) {
+            return Ok(None);
+        }
         widths[1] = widths[1].max(rules.min_track_width_nm);
         if widths[1] >= request.width_nm {
             return Ok(None);

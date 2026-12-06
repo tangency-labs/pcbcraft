@@ -116,6 +116,8 @@ pub(super) struct Walker<'a> {
     clear: BTreeSet<(i64, i64, i64, i64)>,
     /// The side of the head-to-target line the previous result ran on, if any.
     prefer_side: Option<i8>,
+    /// Narrowest segment in the contiguous fixed prefix joined at the route head.
+    fixed_min_width_nm: Option<i64>,
 }
 
 impl<'a> Walker<'a> {
@@ -164,6 +166,7 @@ impl<'a> Walker<'a> {
             progress,
             clear: BTreeSet::new(),
             prefer_side: None,
+            fixed_min_width_nm: fixed_prefix_min_width(&request.fixed, request.head, request.layer),
         };
         walker.prefer_side = walker.side(&request.previous);
         Ok(walker)
@@ -176,6 +179,7 @@ impl<'a> Walker<'a> {
         self.displacement_contacts = contacts;
         self.own_islands = [object.island].into_iter().collect();
         self.intended_from = None;
+        self.fixed_min_width_nm = None;
     }
 
     /// Restrict displacement to the side ahead of the incoming gesture. A parallel approach
@@ -237,20 +241,25 @@ impl<'a> Walker<'a> {
         Ok(self.check(start, end).await?.legal)
     }
 
-    /// Plan the route, yielding between work units. Errors are budget exhaustion or a refused probe; the owner cancels by dropping the continuation.
-    pub(super) async fn run(&mut self, request: &Request) -> Result<Plan, Stop> {
+    /// Check the route head and reuse an eligible still-legal previous path before searching.
+    async fn start(&mut self, request: &Request) -> Result<Option<Plan>, Stop> {
         let head = self.check(self.head, self.head).await?;
         if !head.legal {
             let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, head.blockers.first().map(|b| b.0));
             plan.start_blocked = true;
-            return Ok(plan);
+            return Ok(Some(plan));
         }
         if self.head == self.target {
-            return Ok(self.plan(vec![self.head], Outcome::Reached, None));
+            return Ok(Some(self.plan(vec![self.head], Outcome::Reached, None)));
         }
         if self.continues(&request.previous).await? {
-            return Ok(self.plan(request.previous.clone(), Outcome::Reached, None));
+            return Ok(Some(self.plan(request.previous.clone(), Outcome::Reached, None)));
         }
+        Ok(None)
+    }
+
+    /// Run ordinary hull walkaround after the head and previous-path checks have been cleared.
+    async fn walk_plan(&mut self, request: &Request) -> Result<Plan, Stop> {
         let walked = self.walk(self.head, self.target, request.flipped).await?;
         if walked.points.len() > MAX_PATH_POINTS {
             return Ok(self.plan(vec![self.head], Outcome::Incomplete, None));
@@ -260,19 +269,34 @@ impl<'a> Walker<'a> {
         Ok(self.plan(walked.points, outcome, walked.blocker))
     }
 
+    /// Plan the route, yielding between work units. Errors are budget exhaustion or a refused probe; the owner cancels by dropping the continuation.
+    pub(super) async fn run(&mut self, request: &Request) -> Result<Plan, Stop> {
+        if let Some(plan) = self.start(request).await? {
+            return Ok(plan);
+        }
+        self.walk_plan(request).await
+    }
+
     /// Resolve an exact target, retry legal concave pockets from their other end, or approach
     /// an obstructed walkaround cursor's clearance boundary. All searches retain the original
     /// pickup intent and global budget; a nearby boundary stays explicitly blocked.
     pub(super) async fn run_target(&mut self, request: &Request) -> Result<Plan, Stop> {
-        if request.mode == super::Mode::Walkaround
-            && let Some(plan) = self.neck_down(request).await?
-        {
-            return Ok(plan);
-        }
-        let first = match self.run(request).await {
-            Ok(plan) if plan.outcome == Outcome::Reached || plan.start_blocked => return Ok(plan),
+        let first = match self.start(request).await {
+            Ok(Some(plan)) => return Ok(plan),
+            Ok(None) => {
+                if request.mode == super::Mode::Walkaround
+                    && let Some(plan) = self.neck_down(request).await?
+                {
+                    return Ok(plan);
+                }
+                match self.walk_plan(request).await {
+                    Ok(plan) if plan.outcome == Outcome::Reached => return Ok(plan),
+                    Err(Stop::Failed(error)) => return Err(Stop::Failed(error)),
+                    result => result,
+                }
+            }
             Err(Stop::Failed(error)) => return Err(Stop::Failed(error)),
-            result => result,
+            Err(Stop::Exhausted) => Err(Stop::Exhausted),
         };
         if self.probes >= self.budget {
             return first;
@@ -356,6 +380,7 @@ impl<'a> Walker<'a> {
         reverse_request.flipped = !request.flipped;
         reverse_request.previous.reverse();
         let mut reverse = Self::new(self.query, &reverse_request, self.budget, self.progress.clone()).map_err(Stop::Failed)?;
+        reverse.fixed_min_width_nm = self.fixed_min_width_nm;
         let result = reverse.run(&reverse_request).await;
         self.probes = reverse.probes();
         match result {
@@ -483,7 +508,7 @@ impl<'a> Walker<'a> {
         }
         let baseline = self.query.authority().rules().values;
         let rules = results.probe_rules.as_ref().map_or(baseline, |rules| rules.hard_values(baseline));
-        if self.half * 2. < rules.min_track_width_nm as f64 {
+        if self.half * 2. < rules.min_track_width_nm as f64 || self.fixed_min_width_nm.is_some_and(|width| width < rules.min_track_width_nm) {
             legal = false;
         }
         let edge_blocked = !self.outline.allows_copper(&contour, rules.edge_clearance_nm);
@@ -870,4 +895,25 @@ pub(super) fn simplify(points: &[Point]) -> Vec<Point> {
         out.push(p);
     }
     out
+}
+
+/// Narrowest segment in the contiguous fixed prefix joined at `head`, including earlier
+/// segments connected across fixed vias at layer-change junctions.
+fn fixed_prefix_min_width(fixed: &[super::FixedCopper], mut head: Point, mut layer: Uuid) -> Option<i64> {
+    let mut min_width: Option<i64> = None;
+    for piece in fixed.iter().rev() {
+        let super::FixedCopper::Segment { start, end, layer: seg_layer, width_nm } = *piece else { continue };
+        if end != head {
+            break;
+        }
+        if seg_layer != layer {
+            if !fixed.iter().any(|p| matches!(p, super::FixedCopper::Via { at, .. } if *at == head)) {
+                break;
+            }
+            layer = seg_layer;
+        }
+        min_width = Some(min_width.map_or(width_nm, |m| m.min(width_nm)));
+        head = start;
+    }
+    min_width
 }

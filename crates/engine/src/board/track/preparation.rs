@@ -231,6 +231,7 @@ pub struct CopperEditJob {
     replacement_origins: Option<BTreeMap<Uuid, Uuid>>,
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
+    first_segment_width_nm: Option<i64>,
     class_rules: Option<crate::board::class_rules::Context>,
 }
 
@@ -411,6 +412,7 @@ impl Session {
             replacement_origins: None,
             replacement_geometry: None,
             replacement_validation: None,
+            first_segment_width_nm: None,
             class_rules: None,
         }
     }
@@ -834,10 +836,11 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements } =
+                let CandidateEdit { candidate, added, replacements, first_segment_width_nm } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.added = added;
                 self.replacement_origins = replacements;
+                self.first_segment_width_nm = first_segment_width_nm;
                 self.candidate = candidate.map(Arc::new);
                 if matches!(self.command, ADD_TRACKS | ADD_VIA)
                     && let Some(candidate) = &self.candidate
@@ -1174,9 +1177,12 @@ impl CopperEditJob {
                     let validation = replacements::Validation::new(
                         self.context.source.clone(),
                         self.context.replacement_source.clone(),
-                        geometry,
-                        origins,
-                        self.added.clone(),
+                        replacements::CandidateGeometry {
+                            geometry,
+                            origins,
+                            changed: self.added.clone(),
+                            first_segment_width_nm: self.first_segment_width_nm,
+                        },
                         &self.params,
                         self.displacements.as_ref().ok_or_else(|| CommandError::Unavailable("Missing compound displacements.".into()))?,
                     )?;

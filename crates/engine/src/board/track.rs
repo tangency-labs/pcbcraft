@@ -1723,6 +1723,7 @@ struct CandidateEdit {
     candidate: Option<Project>,
     added: BTreeSet<Uuid>,
     replacements: Option<BTreeMap<Uuid, Uuid>>,
+    first_segment_width_nm: Option<i64>,
 }
 
 /// Count-checked route input, still without sizes or allocated board item identities.
@@ -1882,6 +1883,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut vias = project.board.vias.clone();
     let mut added = BTreeSet::new();
     let mut bent_drags = BTreeSet::new();
+    let mut first_segment_width_nm = None;
     if let Some(RouteAddition { mut layer, points, changes, segment_widths_nm }) = route {
         let widths = if let Some(widths) = segment_widths_nm {
             widths
@@ -1893,6 +1895,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             };
             vec![width; points.len() - 1]
         };
+        first_segment_width_nm = widths.first().copied();
         let size = |name| -> Result<i64, CommandError> {
             if params.get(name).is_none() {
                 Ok(match name {
@@ -1969,12 +1972,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             assigned.insert(via.id);
         }
         if assigned.is_empty() {
-            return Ok(CandidateEdit { candidate: None, added: assigned, replacements: None });
+            return Ok(CandidateEdit { candidate: None, added: assigned, replacements: None, first_segment_width_nm: None });
         }
         let mut next = next;
         std::sync::Arc::make_mut(&mut next.board).vias = vias;
         protect_locked(original, &next)?;
-        return Ok(CandidateEdit { candidate: Some(next), added: assigned, replacements: None });
+        return Ok(CandidateEdit { candidate: Some(next), added: assigned, replacements: None, first_segment_width_nm: None });
     } else if command == MOVE_TRACKS {
         let moved_tracks = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         let moved_vias = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
@@ -2059,7 +2062,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     };
     validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
     if tracks == project.board.tracks && vias == project.board.vias {
-        return Ok(CandidateEdit { candidate: None, added, replacements });
+        return Ok(CandidateEdit { candidate: None, added, replacements, first_segment_width_nm });
     }
     let mut next = project.clone();
     let board = std::sync::Arc::make_mut(&mut next.board);
@@ -2079,7 +2082,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         size_from_zone_net(&mut next, via, address, params)?;
     }
     protect_locked(project, &next)?;
-    Ok(CandidateEdit { candidate: Some(next), added, replacements })
+    Ok(CandidateEdit { candidate: Some(next), added, replacements, first_segment_width_nm })
 }
 
 /// Give a via that took a zone's net the default dimensions of that net's class policy, as an
