@@ -293,16 +293,14 @@ fn annotate_options_renumber_and_sheet_numbering_apply_as_one_undo_step() {
     let suffix_label = format!("Designator suffix for {}", sheets.other);
     h.get_by_label(&start_label).click();
     h.run();
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num3);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
+    h.get_by_label(&start_label).type_text("300");
     h.run();
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     h.get_by_label("Settings changed. Preview again before annotating.");
 
     h.get_by_label(&suffix_label).click();
     h.run();
-    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::B);
+    h.get_by_label(&suffix_label).type_text("B");
     h.run();
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 
@@ -331,7 +329,7 @@ fn annotate_invalid_start_and_start_collision_block_apply() {
     let start_label = format!("Start number for {}", sheets.shown);
     h.get_by_label(&start_label).click();
     h.run();
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
+    h.get_by_label(&start_label).type_text("0");
     h.run();
     click(&mut h, "Preview again");
     h.get_by_label(&format!("Enter a positive whole-number start for {}.", sheets.shown));
@@ -340,8 +338,9 @@ fn annotate_invalid_start_and_start_collision_block_apply() {
     // Replacing 0 with 1 collides with kept R1 on the shown sheet while renumber is off.
     h.get_by_label(&start_label).click();
     h.run();
-    h.key_press(Key::Backspace);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_label(&start_label).type_text("1");
     h.run();
     click(&mut h, "Preview again");
     h.get_by_label(&format!("{}: the requested start would use R1, which is already reserved.", sheets.shown));
