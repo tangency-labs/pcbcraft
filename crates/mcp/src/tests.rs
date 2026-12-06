@@ -1654,6 +1654,59 @@ fn describe_command_distinguishes_live_typos_from_headless_refusals() {
     }
 }
 
+/// A host-supplied writer gives headless sessions `file.save_as`: it receives the snapshot, the
+/// destination (an archive name gains `.pc`) and the encoding, and is never reached by invalid
+/// params, a read-only session or a session without a project. Without a writer it stays refused.
+#[test]
+fn headless_save_as_reaches_only_the_host_writer() {
+    use pcbcraft_engine::{SessionScope, persistence::Encoding};
+    use std::sync::{Arc, Mutex};
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writer = |scope: SessionScope, project: Option<Arc<pcbcraft_engine::Project>>| {
+        let written = Arc::clone(&written);
+        let save_as = crate::SaveAs::new(move |project: Arc<pcbcraft_engine::Project>, path, encoding| {
+            written.lock().unwrap().push((project.name.clone(), path, encoding));
+            Ok(())
+        });
+        Server::new(Box::new(Headless::with_scope(scope, project).with_save_as(save_as)))
+    };
+    let mut editor = Session::default();
+    editor.execute("project.new", &json!({"name": "Headless copy"})).unwrap();
+    let base = std::env::temp_dir().join("headless-copy");
+    let save = |server: &mut Server, params: Value| call(server, "execute", json!({"command": "file.save_as", "params": params}));
+
+    let mut edit = writer(SessionScope::Edit, editor.snapshot());
+    let reply = body(&save(&mut edit, json!({"path": base, "format": "archive"})));
+    let archive = base.with_file_name("headless-copy.pc");
+    assert_eq!((&reply["path"], &reply["format"]), (&json!(archive.display().to_string()), &json!("archive")));
+    assert!(reply["revision"].is_u64(), "{reply}");
+    body(&save(&mut edit, json!({"path": base, "format": "folder"})));
+    for bad in [
+        json!({"path": "relative", "format": "folder"}),
+        json!({"path": base, "format": "zip"}),
+        json!({"path": base}),
+        json!({"path": base, "format": "folder", "x": 1}),
+    ] {
+        assert_eq!(save(&mut edit, bad.clone())["structuredContent"]["error"]["code"], "invalid_params", "{bad}");
+    }
+    // A call pinned to another command API version is refused before the writer runs.
+    let version = pcbcraft_engine::command_api::COMMAND_API_VERSION;
+    let pinned = call(&mut edit, "execute", json!({"command": "file.save_as", "version": version + 1, "params": {"path": base, "format": "folder"}}));
+    assert_eq!(pinned["structuredContent"]["error"]["code"], "version_mismatch", "{pinned}");
+    let described = call(&mut edit, "describe_command", json!({"command": "file.save_as"}));
+    assert_eq!(body(&described)["params"]["required"], json!(["path", "format"]));
+    let refused = save(&mut writer(SessionScope::ReadOnly, editor.snapshot()), json!({"path": base, "format": "folder"}));
+    assert_eq!(refused["structuredContent"]["error"]["code"], "out_of_scope", "{refused}");
+    let empty = save(&mut writer(SessionScope::Edit, None), json!({"path": base, "format": "folder"}));
+    assert_eq!(empty["structuredContent"]["error"]["code"], "unavailable", "{empty}");
+    assert_eq!(
+        *written.lock().unwrap(),
+        [("Headless copy".to_owned(), archive, Encoding::Zip), ("Headless copy".to_owned(), base.clone(), Encoding::Json)]
+    );
+    let plain = save(&mut server(), json!({"path": base, "format": "folder"}));
+    assert_eq!(plain["structuredContent"]["error"]["code"], "needs_live_editor", "{plain}");
+}
+
 /// `ui.screenshot` reaches the agent as MCP image content, followed by what the picture shows
 /// without the base64 text; a headless session refuses it as needing a live editor.
 #[test]
