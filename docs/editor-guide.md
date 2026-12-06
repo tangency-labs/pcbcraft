@@ -160,6 +160,29 @@ in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames 
 
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
+**Appearance → Theme** shows a card for each theme: **System**, **Dark** and
+**Light**, then the shared Craft themes (such as Nord, Gruvbox, Solarized, High
+Contrast and the phosphor themes), then any theme files you imported. Click a
+card to use it; the window changes at once, **Cancel** goes back to the theme you
+had and **Apply** or **OK** keeps it. **System** follows your desktop or browser
+with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON file
+(at most 256 KiB) and uses it; a file that does not read is refused with the
+reason and changes nothing. Imported themes are kept with your
+preferences, so they also work in the browser, and stay imported when you
+cancel. A file whose picker finishes after you close that Preferences window is
+kept but not used, even if you have opened Preferences again; one that would
+replace the theme in use is refused instead. Right-click an imported card and choose **Remove** to drop it; if it was
+in use, its light or dark base takes over. Removing is not undone by **Cancel**:
+to use that theme again, import its file again.
+
+A theme changes the interface: panels, text, accents, fields, the Home page and
+dialogs. The schematic, PCB, layer and stackup material colours keep PCBCraft's
+own, picked by the theme's light or dark base, so layer colours mean the same
+under every theme. Theming the canvas and layer colours is not offered yet.
+Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
+`inspect_editor` `preferences.themes`), import one with `theme_import`, or click
+the live targets `preferences:theme:<id>` and `preferences:theme_import`.
+
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 **Off**, **Dots** or **Lines** for all PCB views and windows. This choice is remembered
 between sessions and leaves snapping unchanged. **Grid opacity** fades visible grids

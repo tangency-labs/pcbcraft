@@ -6,17 +6,17 @@ use egui::{Align2, Color32, FontId, Painter, Rect, Stroke, StrokeKind, vec2};
 /// Paint the selection window and hit count. Crossing uses a dashed border; containment is solid.
 /// The caller supplies a painter clipped to its canvas, so the rectangle never covers chrome.
 pub fn marquee(painter: &Painter, rect: Rect, crossing: bool, count: usize) {
-    paint(painter, rect, crossing, count, Tokens::get().text);
+    paint(painter, rect, crossing, count, Tokens::plain().text);
 }
 
 /// Paint a marquee with the PCB canvas ink so its count remains readable in either shell theme.
 pub fn board_marquee(painter: &Painter, rect: Rect, crossing: bool, count: usize) {
-    paint(painter, rect, crossing, count, Tokens::get().board_ink);
+    paint(painter, rect, crossing, count, Tokens::plain().board_ink);
 }
 
 /// Share the directional border and fill while allowing each canvas to choose legible text ink.
 fn paint(painter: &Painter, rect: Rect, crossing: bool, count: usize, ink: Color32) {
-    let t = Tokens::get();
+    let t = Tokens::plain();
     painter.rect_filled(rect, 0, t.selected_bg.gamma_multiply(0.25));
     let stroke = Stroke::new(1.0, t.accent);
     if crossing {

@@ -903,6 +903,13 @@ to the light theme:
 {"command": "app.set_preferences", "params": {"theme": "light"}}
 ```
 
+A built-in theme from `inspect_editor` `preferences.themes` works the same way,
+for example `{"theme_file": "nord"}`. Its own colours change only the interface,
+but its light or dark base also picks the canvas colours: Nord is dark-based, so
+after the Light example above it switches the schematic back to the dark canvas.
+See [Preferences and grid](editor-guide.md#preferences-and-grid) for choosing and
+importing themes.
+
 The window splits and changes palette, but the project's revision, unsaved state
 and undo history stay as they were. A headless session refuses these commands
 and says they need a live editor.

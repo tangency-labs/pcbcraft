@@ -895,6 +895,9 @@ fn preferences_change_the_palette_and_the_scale_and_the_about_box_opens() {
     harness.run();
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     assert_eq!(harness.ctx.global_style().visuals.panel_fill, Tokens::light().panel);
+    // The theme browser sits above the scale, so it may be below the fold.
+    harness.get_by_label("125%").scroll_to_me();
+    harness.run();
     harness.get_by_label("125%").click();
     harness.run();
     assert_eq!(harness.state().preferences().scale_percent, 125);
@@ -936,6 +939,8 @@ fn preferences_scale_applies_after_release_or_numeric_confirmation() {
     let mut h = harness();
     click(&mut h, "Preferences");
     let role = egui::accesskit::Role::Slider;
+    h.get_by_role_and_label(role, "Interface scale").scroll_to_me();
+    h.run();
     let rect = h.get_by_role_and_label(role, "Interface scale").rect();
     let press = rect.center();
     let end = press + egui::vec2(rect.width() * 0.1, 0.0);
@@ -961,6 +966,8 @@ fn preferences_scale_applies_after_release_or_numeric_confirmation() {
     assert_eq!(h.ctx.zoom_factor(), 1.0);
 
     click(&mut h, "Preferences");
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface scale").scroll_to_me();
+    h.run();
     h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface scale").click();
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
@@ -1001,8 +1008,8 @@ fn preferences_cancel_restores_and_apply_keeps() {
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Dark);
 }
 
-/// The shared segments fall back to a named dropdown when the setting column is too narrow.
-/// Choosing from that dropdown updates the same draft and Cancel restores the original theme.
+/// In a narrow window the theme cards and the import button stay inside the window and can be
+/// clicked. Choosing a card updates the same draft and Cancel restores the original theme.
 #[test]
 fn narrow_preferences_keep_theme_choices_available() {
     let mut h = harness();
@@ -1010,12 +1017,123 @@ fn narrow_preferences_keep_theme_choices_available() {
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Theme").click();
-    h.run();
+    // Theme cards are radio choices; the import action is a button.
+    let radio = egui::accesskit::Role::RadioButton;
+    let targets = [(radio, "System"), (radio, "Dark"), (radio, "Light"), (egui::accesskit::Role::Button, "Import theme file…")];
+    for (role, label) in targets {
+        h.get_by_role_and_label(role, label).scroll_to_me();
+        h.run();
+        let rect = h.get_by_role_and_label(role, label).rect();
+        assert!(rect.width() > 0.0 && rect.left() >= 0.0 && rect.right() <= 340.0, "{label} at {rect:?}");
+    }
     click(&mut h, "Light");
     assert_eq!(h.state().preferences().theme, ThemeChoice::Light);
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// An imported theme is used while Preferences is open, and re-importing it with new colours
+/// repaints the interface at once. A picker that finishes after Cancel only keeps its file.
+#[test]
+fn theme_imports_apply_while_open_and_are_only_kept_after_cancel() {
+    use pcbcraft_chrome::theme::theme_files;
+    let file =
+        |name: &str, panel: &str| format!(r##"{{"format":"solidcraft-theme/1","name":"{name}","base":"light","colors":{{"panel":"{panel}"}}}}"##);
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    let resolved_panel = |h: &Harness<'_, PcbApp>| theme_files::resolve(h.state().preferences().active_theme_file().unwrap()).panel;
+    let session = |h: &Harness<'_, PcbApp>| match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        _ => panic!("Preferences is open"),
+    };
+    let first_session = session(&h);
+
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Bench", "#f4efe2")))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().theme_id(), "bench");
+    let first = resolved_panel(&h);
+    assert_eq!(Tokens::get().panel, first);
+
+    // The same ID with new colours replaces the file and the interface follows.
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Bench", "#d8e8f0")))).unwrap();
+    h.run();
+    let second = resolved_panel(&h);
+    assert_ne!(second, first);
+    assert_eq!(Tokens::get().panel, second);
+
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+    assert_eq!(Tokens::get(), Tokens::dark());
+
+    // A picker opened before Cancel that reports afterwards keeps the file without using it.
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Late", "#e8e0f0")))).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+    let kept: Vec<_> = h.state().preferences().custom_themes.iter().map(|theme| theme.id.as_str()).collect();
+    assert_eq!(kept, ["bench", "late"]);
+
+    // A picker from the cancelled window that reports after Preferences opened again is only
+    // kept too: it belongs to the window that asked for it.
+    click(&mut h, "Preferences");
+    assert_ne!(session(&h), first_session);
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Later", "#f0e8e0")))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+    assert_eq!(Tokens::get(), Tokens::dark());
+    assert!(h.state().preferences().custom_themes.iter().any(|theme| theme.id == "later"));
+    click(&mut h, "Cancel");
+
+    // A late file replacing the theme in use is refused, so the theme in use never changes
+    // without the person choosing it.
+    click(&mut h, "Preferences");
+    let bench_session = session(&h);
+    h.state_mut().theme_import.stand_in(bench_session).send(Ok(Some(file("Bench", "#f4efe2")))).unwrap();
+    h.run();
+    click(&mut h, "OK");
+    assert_eq!(h.state().preferences().theme_id(), "bench");
+    let in_use = resolved_panel(&h);
+    h.state_mut().theme_import.stand_in(bench_session).send(Ok(Some(file("Bench", "#102030")))).unwrap();
+    h.run();
+    assert_eq!(resolved_panel(&h), in_use);
+    assert_eq!(Tokens::get().panel, in_use);
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("in use")));
+}
+
+/// A theme set through `app.set_preferences`, as live MCP does after the frame's style sync,
+/// repaints at once rather than on the next frame.
+#[test]
+fn theme_set_through_the_preferences_command_applies_at_once() {
+    use pcbcraft_chrome::theme::theme_files;
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    let file = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2"}}"##;
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme_import": file})).unwrap();
+    let panel = theme_files::resolve(h.state().preferences().active_theme_file().unwrap()).panel;
+    assert_eq!(Tokens::get().panel, panel);
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme": "dark"})).unwrap();
+    assert_eq!(Tokens::get(), Tokens::dark());
+}
+
+/// Opening the Theme search result from further down the page scrolls the theme picker back
+/// into view, as ordinary rows are.
+#[test]
+fn opening_the_theme_search_result_scrolls_the_picker_into_view() {
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    let card = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "System").rect();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Language").scroll_to_me();
+    h.run();
+    let search = h.get_by_label("Search settings").rect();
+    assert!(card(&h).bottom() < search.bottom(), "the picker scrolled out of view above the page: {:?}", card(&h));
+    h.get_by_label("Search settings").click();
+    h.run();
+    h.get_by_label("Search settings").type_text("palette");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    let shown = card(&h);
+    assert!(shown.top() >= search.bottom() && shown.bottom() <= 700.0, "the System card is in view: {shown:?}");
 }
 
 /// A click over the editor outside Preferences dismisses its draft and never reaches the editor.
