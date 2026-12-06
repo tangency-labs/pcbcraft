@@ -35,6 +35,8 @@ struct InactiveTab {
 pub(super) struct TabView {
     pub(super) name: String,
     pub(super) dirty: bool,
+    pub(super) can_save: bool,
+    pub(super) can_open_in_window: bool,
 }
 
 impl ProjectTabs {
@@ -61,6 +63,8 @@ impl ProjectTabs {
                     TabView {
                         name: active_session.project().map_or_else(|| "Start".to_owned(), |project| project.name.clone()),
                         dirty: active_files.dirty(active_session),
+                        can_save: active_session.project().is_some() && !active_files.busy(),
+                        can_open_in_window: can_reopen_in_window(active_session, active_files),
                     }
                 } else {
                     let tab = entry.inactive.as_ref().expect("inactive tab state");
@@ -71,6 +75,8 @@ impl ProjectTabs {
                             tab.session.project().map_or_else(|| "Untitled".to_owned(), |project| project.name.clone())
                         },
                         dirty: tab.files.dirty(&tab.session),
+                        can_save: tab.session.project().is_some() && !tab.files.busy(),
+                        can_open_in_window: can_reopen_in_window(&tab.session, &tab.files),
                     }
                 }
             })
@@ -116,6 +122,19 @@ impl ProjectTabs {
     }
 }
 
+/// A project can be shown in another host while its live session is available.
+fn can_reopen_in_window(session: &Session, files: &ProjectFiles) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        session.project().is_some() && !files.busy()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (session, files);
+        false
+    }
+}
+
 impl PcbApp {
     /// Build a fresh [`EditorViews`] configured with the user's grid and snap preferences.
     pub(super) fn fresh_views(&self) -> EditorViews {
@@ -133,11 +152,54 @@ impl PcbApp {
                 ProjectTabAction::Select(index) => self.select_tab(index, ctx),
                 ProjectTabAction::Close(index) => self.close_tab(index, ctx),
                 ProjectTabAction::Reorder { from, to } => self.tabs.reorder(from, to),
+                ProjectTabAction::Save(index) => self.save_project_tab(index, ctx),
+                ProjectTabAction::OpenInWindow(index) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.open_project_tab_in_window(index, ctx);
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = index;
+                }
                 ProjectTabAction::Maximize => {
                     let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
             }
+        }
+    }
+
+    /// Switch to the selected tab and save it through its ordinary project-file lifecycle.
+    pub(super) fn save_project_tab(&mut self, index: usize, ctx: &egui::Context) {
+        if index >= self.tabs.items.len() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+            return;
+        }
+        if index != self.tabs.active {
+            self.select_tab(index, ctx);
+        }
+        if self.tabs.active == index && self.session.project().is_some() && !self.files.busy() {
+            self.primary_save(ctx);
+        }
+    }
+
+    /// Show the selected project's live editor view in another native window.
+    /// The view shares this application's session, so edits and undo history remain authoritative.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn open_project_tab_in_window(&mut self, index: usize, ctx: &egui::Context) {
+        if index >= self.tabs.items.len() {
+            return;
+        }
+        let available = if index == self.tabs.active {
+            self.session.project().is_some() && !self.files.busy()
+        } else {
+            self.tabs.items[index].inactive.as_ref().is_some_and(|tab| tab.session.project().is_some() && !tab.files.busy())
+        };
+        if !available || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+            return;
+        }
+        if index != self.tabs.active {
+            self.swap_to_tab(index);
+        }
+        if self.views.open_window(self.views.active.id()).is_some() {
+            ctx.request_repaint();
         }
     }
 

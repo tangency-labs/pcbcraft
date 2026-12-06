@@ -985,7 +985,12 @@ impl PcbApp {
             self.new_project(ui.ctx());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if MenuItem::new("New Window").named("file:new_window").shortcut(&ui.ctx().format_shortcut(&COMMAND_SHIFT_N)).show(ui) {
+        if MenuItem::new("New Window")
+            .named("file:new_window")
+            .icon(MenuIcon::ExternalLink)
+            .shortcut(&ui.ctx().format_shortcut(&COMMAND_SHIFT_N))
+            .show(ui)
+        {
             self.launch_project_window(None);
         }
         let file_ready = !self.files.busy();
@@ -1360,8 +1365,16 @@ impl PcbApp {
                 }
             },
             |ui| {
-                let items: Vec<shell::ProjectTabItem<'_>> =
-                    tab_views.iter().map(|tab| shell::ProjectTabItem { name: &tab.name, dirty: tab.dirty, place: "" }).collect();
+                let items: Vec<shell::ProjectTabItem<'_>> = tab_views
+                    .iter()
+                    .map(|tab| shell::ProjectTabItem {
+                        name: &tab.name,
+                        dirty: tab.dirty,
+                        place: "",
+                        can_save: tab.can_save,
+                        can_open_in_window: tab.can_open_in_window,
+                    })
+                    .collect();
                 tab_actions = shell::project_tabs(ui, &items, tab_selected, integrated);
             },
             |ui, width| picked = utilities(ui, width, assistant, update.as_deref()),

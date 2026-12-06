@@ -14,6 +14,10 @@ pub struct ProjectTabItem<'a> {
     pub name: &'a str,
     pub dirty: bool,
     pub place: &'a str,
+    /// Saving this project from its tab is currently available.
+    pub can_save: bool,
+    /// A live project can be shown in another native editor window.
+    pub can_open_in_window: bool,
 }
 
 /// User actions emitted by the top-bar project tab strip.
@@ -22,9 +26,14 @@ pub enum ProjectTabAction {
     Select(usize),
     Close(usize),
     Reorder { from: usize, to: usize },
+    Save(usize),
+    OpenInWindow(usize),
     New,
     Maximize,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct ProjectTabDrag(usize);
 
 /// Lay out the brand, Home button, file and history actions, project title, and right-side utilities.
 /// Pass the project name and whether it has unsaved edits, or `None` for the empty workspace.
@@ -231,16 +240,24 @@ pub fn project_tabs(ui: &mut Ui, tabs: &[ProjectTabItem<'_>], selected: Option<u
         if resp.drag_started_by(egui::PointerButton::Primary) && !over_close && n > 1 {
             let grab = ui.ctx().pointer_latest_pos().map_or(0.0, |p| p.x - left);
             drag = Some((i, grab));
+            egui::DragAndDrop::set_payload(ui.ctx(), ProjectTabDrag(i));
+        }
+        if let Some(payload) = resp.dnd_release_payload::<ProjectTabDrag>()
+            && payload.0 != i
+        {
+            actions.push(ProjectTabAction::Reorder { from: payload.0, to: i });
         }
         if released
             && let Some((from, _)) = drag
             && from == i
         {
-            if let Some(p) = ui.ctx().pointer_latest_pos() {
+            if let Some(p) = ui.ctx().pointer_latest_pos().filter(|p| rect.contains(*p)) {
                 let target = (((p.x - x0) / tab_w).floor() as isize).clamp(0, (shown as isize) - 1) as usize + first;
                 if target != from {
                     actions.push(ProjectTabAction::Reorder { from, to: target });
                 }
+            } else if ui.ctx().pointer_latest_pos().is_some_and(|p| p.y > rect.bottom() + 8.0) {
+                actions.push(ProjectTabAction::OpenInWindow(from));
             }
             drag = None;
         }
@@ -344,21 +361,45 @@ pub fn project_tabs(ui: &mut Ui, tabs: &[ProjectTabItem<'_>], selected: Option<u
 
     if let Some((i, at)) = menu.filter(|(i, _)| *i < n) {
         let mut close_chosen = false;
+        let mut save_chosen = false;
+        let mut open_chosen = false;
         let resp = kit::Container::new(ui.ctx(), kit::Surface::Popup).area(menu_id.with("area")).fixed_pos(at).order(egui::Order::Foreground).show(
             ui.ctx(),
             |ui| {
                 kit::menu::menu_frame(ui, |ui| {
-                    if crate::MenuItem::new("Close").named("project-tab-menu:close").show(ui) {
+                    if crate::MenuItem::new("Save")
+                        .named("project-tab-menu:save")
+                        .icon(crate::menu::MenuIcon::Save)
+                        .enabled(tabs[i].can_save)
+                        .show(ui)
+                    {
+                        save_chosen = true;
+                    }
+                    if crate::MenuItem::new("Open in separate window")
+                        .named("project-tab-menu:open_window")
+                        .icon(crate::menu::MenuIcon::ExternalLink)
+                        .enabled(tabs[i].can_open_in_window)
+                        .show(ui)
+                    {
+                        open_chosen = true;
+                    }
+                    if crate::MenuItem::new("Close").named("project-tab-menu:close").icon(crate::menu::MenuIcon::Close).show(ui) {
                         close_chosen = true;
                     }
                 });
             },
         );
+        if save_chosen {
+            actions.push(ProjectTabAction::Save(i));
+        }
+        if open_chosen {
+            actions.push(ProjectTabAction::OpenInWindow(i));
+        }
         if close_chosen {
             actions.push(ProjectTabAction::Close(i));
         }
         let outside = ui.ctx().input(|x| x.pointer.any_pressed()) && !resp.response.contains_pointer();
-        if close_chosen || outside || ui.ctx().input(|x| x.key_pressed(egui::Key::Escape)) {
+        if save_chosen || open_chosen || close_chosen || outside || ui.ctx().input(|x| x.key_pressed(egui::Key::Escape)) {
             menu = None;
         }
     }
