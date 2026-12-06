@@ -109,7 +109,9 @@ The location is the offending feature when available or the centre of the
 island's bounds. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
-`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
+`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `hole_to_hole` and
+`hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
+are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `zone_fabrication` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
 not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each

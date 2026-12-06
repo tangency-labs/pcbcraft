@@ -1752,8 +1752,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO and design-check paging inputs and the ignored inspection-only
-/// arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
+/// contracts to be optional ECO, design-check paging and drill-spacing inputs and the ignored
+/// inspection-only arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1788,11 +1788,15 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
-            // Optional report paging inputs; every other check field is unchanged.
+            // Optional report paging (#276) and drill-spacing (#906) inputs; every other check
+            // field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
-                for page in ["offset", "after", "limit", "fingerprint"] {
-                    assert!(props.remove(page).is_some(), "{page}");
+                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
                 }
+            }
+            crate::board::rules::SET_RULES => {
+                assert!(props.remove("hole_spacing").is_some());
             }
             board::arc::SET_ARCS => {
                 // Inspection-only arc fields are accepted and ignored on replacement (#925). The
