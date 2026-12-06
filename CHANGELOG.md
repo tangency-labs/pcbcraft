@@ -10,7 +10,7 @@
 - Headless MCP can save an edited project as a new folder or archive with `file.save_as`. [#820](https://github.com/tangency-labs/pcbcraft/pull/820)
 - **Parts Library → New → Library** creates the library directly in the selected empty folder. [#819](https://github.com/tangency-labs/pcbcraft/pull/819)
 - Release packages have stable download names so the README can link to the latest desktop builds. [#1025](https://github.com/tangency-labs/pcbcraft/pull/1025)
-- A copper edit refused because it would connect two nets now says where: its `details` name the nets, the edited track, via or pad with its route segment, the copper it touches, the layer and a contact point. [#908](https://github.com/tangency-labs/pcbcraft/issues/908)
+- A copper edit refused because it would connect two nets now says where: its `details` name the nets, the edited track, via or pad with its route segment, the copper it touches, the layer and a contact point. [#1067](https://github.com/tangency-labs/pcbcraft/pull/1067)
 
 ## 0.2.0 · 2026-12-05
 
