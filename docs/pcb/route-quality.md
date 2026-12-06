@@ -19,7 +19,7 @@ keeps its result with `inspect: false`.
 | --- | --- |
 | `board` | The board to report; optional while the project has one board. |
 | `target` | Optional scoped net target, persistent or derived, as for [track capacity](track-capacity.md). Omitted reports every routed net. |
-| `region` | Optional `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` box. Only findings whose location lies inside are kept; net rows are not filtered. |
+| `region` | Optional `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` box. Only findings whose location lies inside are kept; net rows, including their per-net `findings` count, still cover the whole net. |
 | `limit` | The most findings and net rows listed, 1 to 500 (default 100). |
 
 ## Reply
