@@ -18,10 +18,16 @@ use uuid::Uuid;
 /// track from point `i` to `i + 1`, `("vertex", i)` for a via at point `i`.
 pub(crate) type RouteIndex = BTreeMap<Uuid, (&'static str, usize)>;
 
-/// Most bounding-box pairs [`NetJoin::locate`] tests in one shorted island. Past it the join
-/// stays unlocated, so a refusal never costs more than this on a large island.
+/// Most overlapping bounding-box pairs [`NetJoin::locate`] tests for contact in one shorted
+/// island. Past it the join stays unlocated, so a refusal never costs more than this on a
+/// large island.
 /// shortcut: a fixed cap, not resumable work; make it resumable if large refused islands need details.
 const PAIR_BUDGET: usize = 50_000;
+
+/// Most sweep candidates (pairs overlapping in x) [`NetJoin::locate`] scans in one island. Only
+/// a cheap y comparison runs for each, so a sparse route aligned with the y axis stays well
+/// inside it while the scan still has a bound.
+const SCAN_BUDGET: usize = 20 * PAIR_BUDGET;
 
 /// Two nets an edit would join, with what is needed to say where: the island's copper grouped
 /// as it stands without the edit, and every touch of an edited object.
@@ -100,11 +106,15 @@ impl NetJoin {
         // Sweep the island by bounds so a large island does not test every pair.
         let mut sweep: Vec<usize> = (0..nodes.len()).collect();
         sweep.sort_by(|&i, &j| nodes[i].1.2[0].total_cmp(&nodes[j].1.2[0]));
-        let (mut touches, mut tested) = (Vec::new(), 0);
+        let (mut touches, mut scanned, mut tested) = (Vec::new(), 0, 0);
         'sweep: for (p, &i) in sweep.iter().enumerate() {
             for &j in sweep[p + 1..].iter().take_while(|&&j| nodes[j].1.2[0] <= nodes[i].1.2[2]) {
-                tested += 1;
-                if tested > PAIR_BUDGET {
+                scanned += 1;
+                let (a, b) = (nodes[i].1.2, nodes[j].1.2);
+                if a[1] <= b[3] && b[1] <= a[3] {
+                    tested += 1;
+                }
+                if scanned > SCAN_BUDGET || tested > PAIR_BUDGET {
                     touches.clear();
                     break 'sweep;
                 }
@@ -256,9 +266,9 @@ fn contact_point(a: &CopperShape, b: &CopperShape) -> Option<Point> {
 
 /// How far along a track (`ends`: centerline and half width) it first meets `obstacle`, as a
 /// fraction of its length in `[0, 1]`; zero for objects that are not tracks. Where the exact
-/// interval is unavailable (arcs, resolved pads), a point where both touch, projected onto the
-/// track. Bounds corners are only the last resort: a large obstacle's box can reach behind
-/// the track's start and would otherwise sort ahead of the copper the track starts on.
+/// interval is unavailable (arcs, resolved pads), bisect for the shortest prefix of the track
+/// that touches the obstacle under the same contact test as the island pass, to within 2^-24
+/// of the length. A track that does not reach the obstacle at all sorts last.
 fn along(ends: Option<([Point; 2], f64)>, obstacle: &CopperShape) -> f64 {
     let Some(([start, end], half_width)) = ends else { return 0. };
     if let CopperShape::Linear(contour) = obstacle
@@ -266,14 +276,23 @@ fn along(ends: Option<([Point; 2], f64)>, obstacle: &CopperShape) -> f64 {
     {
         return first;
     }
-    let (dx, dy) = ((end.x_nm - start.x_nm) as f64, (end.y_nm - start.y_nm) as f64);
-    let fraction = |x: f64, y: f64| (((x - start.x_nm as f64) * dx + (y - start.y_nm as f64) * dy) / (dx * dx + dy * dy).max(1.)).clamp(0., 1.);
-    let track = CopperShape::Linear(PadContour::capsule(start, end, half_width));
-    if let Some(point) = contact_point(&track, obstacle) {
-        return fraction(point.x_nm as f64, point.y_nm as f64);
+    let at = |t: f64| Point {
+        x_nm: start.x_nm + ((end.x_nm - start.x_nm) as f64 * t).round() as i64,
+        y_nm: start.y_nm + ((end.y_nm - start.y_nm) as f64 * t).round() as i64,
+    };
+    let reaches = |t: f64| CopperShape::Linear(PadContour::capsule(start, at(t), half_width)).touches(obstacle);
+    if reaches(0.) {
+        return 0.;
     }
-    let [x0, y0, x1, y1] = obstacle.bounds();
-    [(x0, y0), (x0, y1), (x1, y0), (x1, y1)].map(|(x, y)| fraction(x, y)).into_iter().fold(f64::INFINITY, f64::min)
+    if !reaches(1.) {
+        return 1.;
+    }
+    let (mut short, mut long) = (0., 1.);
+    for _ in 0..24 {
+        let mid = (short + long) / 2.;
+        if reaches(mid) { long = mid } else { short = mid }
+    }
+    long
 }
 
 /// The contour form of a contact shape, for locating the point where two shapes meet.
@@ -307,6 +326,34 @@ mod tests {
         let obstacle = CopperShape::Arc(ArcGeometry::from_track(&arc).unwrap());
         assert!(obstacle.bounds()[0] < 0., "the arc's box reaches behind the track's start");
         let t = along(Some(([mm(0, 0), mm(8, 0)], 100_000.)), &obstacle);
-        assert!((0.4..0.85).contains(&t), "sorted by the contact near x = 5 mm, got {t}");
+        // The arc's 0.1 mm half width meets the track's within 1.66 mm of x = 5 mm, so the first
+        // contact is near x = 3.34 mm, 0.418 of the track.
+        assert!((0.41..0.43).contains(&t), "sorted by the first contact, got {t}");
+    }
+
+    /// A sparse route along the y axis overlaps every other segment in x. Its 79,800 x-overlapping
+    /// pairs pass the scan bound and only neighbours reach the contact test, so it stays located.
+    #[test]
+    fn a_long_vertical_chain_stays_located() {
+        let layer = Uuid::from_u128(1);
+        let tracks: Vec<_> = (0..400_i64)
+            .map(|k| super::super::Track {
+                id: Uuid::from_u128(100 + k as u128),
+                locked: false,
+                layer,
+                width_nm: 200_000,
+                start: Point { x_nm: 0, y_nm: k * 2_000_000 },
+                end: Point { x_nm: 0, y_nm: (k + 1) * 2_000_000 },
+            })
+            .collect();
+        let items = CopperItems { lands: &[], tracks: &tracks, vias: &[], arcs: &[] };
+        let island: Vec<usize> = (0..tracks.len()).collect();
+        let mut intrinsic = vec![None; tracks.len()];
+        (intrinsic[0], intrinsic[399]) = (Some(0), Some(1));
+        let names = BTreeMap::from([(0, "A".to_owned()), (1, "B".to_owned())]);
+        let join = NetJoin::locate(("A".into(), "B".into()), names, items, &island, |node| node == 399, &intrinsic, None);
+        let details = join.refuse(|a, b| format!("{a} and {b}"), &RouteIndex::new()).details();
+        assert_eq!(details["edited"]["id"], tracks[399].id.to_string(), "{details}");
+        assert_eq!(details["obstacle"]["id"], tracks[398].id.to_string(), "{details}");
     }
 }
