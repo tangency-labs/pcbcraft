@@ -1787,6 +1787,15 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
+            // Optional drill-spacing inputs (#906); every other rule field is unchanged.
+            crate::board::drc::CHECK_DESIGN => {
+                for field in ["hole_to_hole_nm", "hole_to_copper_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
+                }
+            }
+            crate::board::rules::SET_RULES => {
+                assert!(props.remove("hole_spacing").is_some());
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
