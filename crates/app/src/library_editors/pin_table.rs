@@ -573,6 +573,9 @@ impl PcbApp {
         let is_empty = draft.raw_text.trim().is_empty();
         let can_stage = !is_empty && draft.preview.can_accept() && !loading;
         let can_generate = can_stage && draft.generation_error.is_none();
+        let total_rows = draft.preview.rows.len();
+        let finding_count = draft.preview.findings.len();
+        let unit_count = draft.preview.units.len();
 
         let dismissed = shell::scrolling_dialog_width(ctx, "library_pin_table", "Pin table preview", DIALOG_WIDTH, |ui| {
             let outer_height = (ctx.content_rect().height() - tokens.form_header_height - 4.0 * tokens.space_16).max(0.0);
@@ -733,9 +736,6 @@ impl PcbApp {
 
                 // Live preview
                 library_workspace::heading(ui, "Live preview");
-                let total_rows = draft.preview.rows.len();
-                let finding_count = draft.preview.findings.len();
-                let unit_count = draft.preview.units.len();
                 if is_empty {
                     ui.label(shell::dim("Paste or load a pin table to preview."));
                 } else {
@@ -888,7 +888,7 @@ impl PcbApp {
                 }
             });
 
-            let footer_height = ui.scope(|ui| {
+            let footer_response = ui.scope(|ui| {
                 ui.add_space(tokens.space_8);
                 ui.separator();
 
@@ -967,7 +967,8 @@ impl PcbApp {
                         },
                     );
                 }
-            }).response.rect.height();
+            });
+            let footer_height = footer_response.response.rect.height();
             if (footer_height - reserved_footer).abs() >= 1.0 {
                 ui.data_mut(|data| data.insert_temp(footer_id, footer_height));
                 ui.ctx().request_repaint();
