@@ -133,6 +133,7 @@ fn via_contact_prefilter_includes_wider_and_offset_padstack_lands() {
     let mut via = Via {
         id: uuid::Uuid::nil(),
         net_assignment: None,
+        protection: None,
         locked: false,
         at: Point { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm + 1_350_000 },
         diameter_nm: 600_000,
@@ -520,7 +521,7 @@ fn windowed_resistor() -> crate::board::definition::FootprintDefinition {
     definition
 }
 
-/// Separate openings need format 15, survive a native round trip byte for byte, and stay out
+/// Separate openings need format 15 or 21, survive a native round trip byte for byte, and stay out
 /// of files without them. A single opening keeps its format 9 encoding. A format 14 file that
 /// carries a list is refused on read and write, and format 15 is refused without a list.
 #[test]
@@ -555,7 +556,7 @@ fn windowed_paste_openings_round_trip_and_need_format_15() {
         definition.format = format.into();
         assert!(write_saved(&definition).unwrap_err().contains(&required));
     }
-    // Format 15 is written only for a list, so a definition without one keeps its older bytes.
+    // Format 15 requires a list, so a definition without one is refused in that format.
     let mut unwindowed = (*basic_components("resistor-0402").unwrap()).clone();
     unwindowed.format = WINDOWED_PASTE_FORMAT.into();
     assert!(unwindowed.validate().unwrap_err().contains(&required));
@@ -769,7 +770,8 @@ pub(crate) fn place_windowed(mut definition: crate::board::definition::Footprint
 /// A window list stored only in a board-local pad override needs board format 67. The library
 /// footprint keeps its own format, the board reopens byte for byte, and a board without such an
 /// override keeps its earlier format. An older board header carrying the list is refused, and so
-/// is format 67 without one.
+/// is format 67 without one. Adding via protection raises the board to format 68 and clearing it
+/// returns to 67.
 #[test]
 fn board_local_windowed_paste_override_needs_board_format_67() {
     use crate::board::track::tests::view;
@@ -778,6 +780,7 @@ fn board_local_windowed_paste_override_needs_board_format_67() {
     const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
     const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
     const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+    const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 
     /// Save the session and return the documents with the parsed board document and its path.
     fn save(session: &crate::Session) -> (crate::persistence::Documents, String, Value) {
@@ -825,6 +828,23 @@ fn board_local_windowed_paste_override_needs_board_format_67() {
     assert_eq!(view(&session).pad_properties(&id, "1").unwrap().effective, &windowed);
     let pad = view(&session).footprint(&id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap();
     assert_eq!(pad.paste_openings(crate::board::setup::Side::Front).len(), 4);
+
+    // Via protection needs board format 68 alongside the windows; clearing it returns to 67.
+    let target = session.project().unwrap().board_target().unwrap().board;
+    let protect = |session: &mut crate::Session, protection: Value| {
+        let params = json!({"board":target,"board_default":true,"protection":protection,"expected_revision":session.revision()});
+        session.apply(crate::SET_VIA_PROTECTION, &params).unwrap();
+    };
+    protect(&mut session, json!("tented"));
+    let (protected, protected_path, protected_board) = save(&session);
+    assert_eq!(protected_board["format"], VIA_PROTECTION_BOARD_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&protected).unwrap()).unwrap(), protected);
+    let mut lowered = protected.clone();
+    let protected_text = String::from_utf8(protected[&protected_path].clone()).unwrap();
+    lowered.insert(protected_path, protected_text.replacen(VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, 1).into_bytes());
+    assert!(decode_documents(&lowered).unwrap_err().contains("format 68"));
+    protect(&mut session, Value::Null);
+    assert_eq!(save(&session).0, saved, "clearing the protection restores the windowed board's bytes");
 
     let text = String::from_utf8(saved[&path].clone()).unwrap();
     for older in [LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT] {

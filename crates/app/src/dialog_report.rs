@@ -136,7 +136,7 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
-        Dialog::NoConnects(_) => ("no_connect_check", Some("No-connect check"), fixed(dialog_target!("no_connect_check", "close"))),
+        Dialog::NoConnects(_) => ("no_connect_check", Some("Electrical rules check"), fixed(dialog_target!("no_connect_check", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::KiCadImport(status) => {
             use crate::kicad_import_ui::Status;

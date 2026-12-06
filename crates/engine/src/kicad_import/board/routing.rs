@@ -95,6 +95,7 @@ pub(super) fn import<'a>(
                     diameter_nm: *diameter_nm,
                     drill_nm: *drill_nm,
                     net_assignment: None,
+                    protection: None,
                     test_points: Default::default(),
                 };
                 via.validate().map_err(|why| bad(&why))?;

@@ -759,6 +759,25 @@ impl Document {
         Some((paths, trimmed))
     }
 
+    /// Preview every footprint's assembly label with a sample designator, at its default or custom
+    /// position, rotation and size, with the stroke width it uses.
+    fn assembly_label_preview(&mut self, item: &Item) -> Option<(std::sync::Arc<[Vec<Point>]>, i64)> {
+        if item.kind != Kind::Footprint {
+            return None;
+        }
+        let revision = self.session.revision();
+        if let Some((cached, paths, stroke)) = &self.assembly_label_preview
+            && *cached == revision
+        {
+            return Some((paths.clone(), *stroke));
+        }
+        let definition = item.draft_footprint().ok()?;
+        let stroke = definition.assembly_label().size.stroke_width_nm;
+        let paths: std::sync::Arc<[_]> = definition.assembly_label_paths("REF").into();
+        self.assembly_label_preview = Some((revision, paths.clone(), stroke));
+        Some((paths, stroke))
+    }
+
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
     /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
@@ -771,6 +790,7 @@ impl Document {
                 pcbcraft_engine::board::user_artwork::paths(&item.layer_artwork, &item.fields, None, |_| true).map(|(_, path)| path).collect();
             self.user_artwork_paths = Some((revision, paths));
         }
+        let assembly_label = self.assembly_label_preview(&item);
         let t = Tokens::get();
         // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
         // to selection, so the bar steps the zoom and fits.
@@ -800,7 +820,7 @@ impl Document {
             .objects
             .values()
             .flat_map(points)
-            .chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied()))
+            .chain(reference.iter().chain(assembly_label.iter().map(|(paths, _)| paths)).flat_map(|paths| paths.iter().flatten().copied()))
             .chain(labels)
             .chain(self.user_artwork_paths.iter().flat_map(|(_, paths)| paths).flat_map(|path| path.points.iter().copied()));
         let extents = extents.chain(item.outline_cutouts.iter().chain(&item.outline_segments).flatten().copied());
@@ -1403,7 +1423,14 @@ impl Document {
                 .collect();
             board::footprint(&painter, &[], &graphics, "", origin, board::copper_color(Some(true)), false, false, false, egui::Vec2::ZERO);
         }
-        // Keep both stationary and dragged resize handles above the artwork and reference.
+        if let Some((paths, stroke_width_nm)) = &assembly_label {
+            let width = *stroke_width_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32 * self.camera.unit_step();
+            let stroke = egui::Stroke::new(width, pcbcraft_chrome::board::graphic_color(pcbcraft_chrome::board::GraphicStyle::Fabrication));
+            for path in paths.iter() {
+                painter.add(egui::Shape::line(path.iter().map(|point| self.camera.screen(*point, area)).collect(), stroke));
+            }
+        }
+        // Keep both stationary and dragged resize handles above the artwork, reference and assembly label.
         let resize_handles = if resized_in_place.is_some() {
             preview.first()
         } else if self.selection.len() == 1 && matches!(self.tool, Tool::Select) {
@@ -2396,6 +2423,29 @@ mod tests {
         let Primitive::Pin { number, .. } = &primitive else { panic!("pin expected") };
         assert_eq!(number, "514");
         doc.execute(doc.session.revision(), Action::Insert { primitive }).unwrap();
+    }
+    /// The assembly label preview stays on the canvas while a footprint draft has no pads or
+    /// holes, centred on its fabrication body.
+    #[test]
+    fn assembly_label_preview_shows_for_a_draft_without_pads() {
+        let mut editors = super::super::Editors::default();
+        let id = editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let doc = editors.documents.get_mut(&id).unwrap();
+        doc.execute(0, Action::Delete { objects: vec![1, 2, 3] }).unwrap();
+        let body = pcbcraft_engine::board::definition::GraphicRect {
+            purpose: pcbcraft_engine::board::definition::GraphicPurpose::Fabrication,
+            center: Point { x_nm: 4_000_000, y_nm: 0 },
+            width_nm: 1_600_000,
+            height_nm: 800_000,
+            rotation: 0,
+        };
+        doc.execute(1, Action::Insert { primitive: Primitive::Outline { graphic: body } }).unwrap();
+        let item = doc.session.snapshot();
+        assert!(item.footprint().is_err());
+        let (paths, stroke) = doc.assembly_label_preview(&item).unwrap();
+        assert_eq!(stroke, pcbcraft_engine::board::definition::AssemblyLabel::DEFAULT_SIZE.stroke_width_nm);
+        let xs = || paths.iter().flatten().map(|point| point.x_nm);
+        assert!(((xs().min().unwrap() + xs().max().unwrap()) / 2 - 4_000_000).abs() <= 1, "the label is centred on the body");
     }
     /// Selecting a drawing cannot turn the Text tool into a rectangle repetition tool.
     #[test]

@@ -24,10 +24,10 @@ impl Job {
     fn after_save(previous: Option<(Arc<Project>, Target)>, result: &Result<Outcome, String>) -> Option<Self> {
         let (project, old) = previous?;
         let Ok(Outcome::Saved(saved, _)) = result else { return None };
-        if old.path != saved.target.path || old.encoding != saved.target.encoding {
+        if old.path() != saved.target.path() || old.encoding() != saved.target.encoding() {
             return None;
         }
-        if old.encoding == Encoding::Zip && Arc::ptr_eq(&old.bytes, &saved.target.bytes) {
+        if old.encoding() == Encoding::Zip && Arc::ptr_eq(old.bytes(), saved.target.bytes()) {
             return None;
         }
         Some(Self { project_id: project.id(), old, saved: saved.target.clone(), saved_until: history::unix_millis(SystemTime::now()) })
@@ -35,19 +35,19 @@ impl Job {
 
     /// Perform comparison, hashing and all filesystem work away from the save worker.
     fn record(self, store: Result<Store, String>) -> Result<(), String> {
-        let previous = if self.old.encoding == Encoding::Zip {
-            if self.old.bytes == self.saved.bytes {
+        let previous = if self.old.encoding() == Encoding::Zip {
+            if self.old.bytes() == self.saved.bytes() {
                 return Ok(());
             }
             if let Ok(store) = &store
                 && let Some(published) = self.saved.published_archive.as_deref()
-                && self.old.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
+                && self.old.path().extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
             {
-                let _ = store.archive_backup(&self.old.path, published, &self.old.bytes, &self.saved.bytes);
+                let _ = store.archive_backup(self.old.path(), published, self.old.bytes(), self.saved.bytes());
             }
-            Previous::Archive(&self.old.bytes)
+            Previous::Archive(self.old.bytes())
         } else {
-            let (Some(old), Some(saved)) = (&self.old.documents, &self.saved.documents) else { return Ok(()) };
+            let (Some(old), Some(saved)) = (self.old.documents(), self.saved.documents()) else { return Ok(()) };
             if old == saved {
                 return Ok(());
             }

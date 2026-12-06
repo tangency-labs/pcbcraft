@@ -159,15 +159,15 @@ fn three_saves_restore_first_and_full_history_keeps_saving() {
         let mut session = Session::default();
         session.apply("project.new", &json!({"name":"First version"})).unwrap();
         let first = saved(super::super::save_new(session.snapshot().unwrap(), None, format, path.clone()));
-        let first_archive = first.1.bytes.clone();
-        let first_hash = documents_sha256(first.1.documents.as_deref().unwrap());
+        let first_archive = first.1.bytes().clone();
+        let first_hash = documents_sha256(first.1.documents().unwrap());
         let store = Store::new(&root, &first.0.id().to_string(), Retention::new(2, 30).unwrap()).unwrap();
         assert!(store.list().unwrap().is_empty());
 
         let (second, recorded) = replace(&mut session, first, "Second version", &root);
         recorded.unwrap();
         let first_id = store.list().unwrap().remove(0).id;
-        let second_archive = second.1.bytes.clone();
+        let second_archive = second.1.bytes().clone();
         let (third, recorded) = replace(&mut session, second, "Third version", &root);
         recorded.unwrap();
         assert_eq!(store.list().unwrap().len(), 2);

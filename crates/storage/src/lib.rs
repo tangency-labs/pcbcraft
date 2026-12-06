@@ -14,6 +14,7 @@ mod bound;
 pub mod conversion;
 mod folder;
 pub mod history;
+pub mod in_place;
 pub mod kicad;
 pub mod layout;
 pub mod library;

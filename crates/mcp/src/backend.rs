@@ -1,11 +1,14 @@
 //! Dispatch MCP tools to a headless session or an open desktop editor.
 
+use std::path::{Path, PathBuf};
+
 use pcbcraft_engine::{
-    Project, Session, SessionScope,
+    CommandError, Project, Session, SessionScope,
     board::Pad,
     catalog,
     command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation},
     error_codes::ErrorCode,
+    persistence::Encoding,
     schematic::Terminal,
 };
 use serde_json::{Value, json};
@@ -93,17 +96,193 @@ pub(crate) fn describe_engine_commands(deprecations: &[Deprecation]) -> Vec<Valu
         .collect()
 }
 
+/// The `file.` command that writes a new project copy when the host supplies [`SaveAs`].
+pub const SAVE_AS: &str = "file.save_as";
+
+/// The `file.` command that writes the session back to the project it opened when the host
+/// supplies [`Save`].
+pub const SAVE: &str = "file.save";
+
+/// The longest `file.save_as` path accepted, in characters, as the live editor's path schema.
+const MAX_PATH_CHARS: usize = 4096;
+
+/// A host's way to write a validated snapshot as a new project at an unused absolute
+/// destination, in the given encoding: [`Encoding::Zip`] for a `.pc` archive, else a folder.
+/// The host owns the storage path and its refusals; it must never replace an existing file or
+/// folder or touch the project the session was opened from. Errors are coded tool failures.
+pub struct SaveAs(Box<SaveAsWriter>);
+
+/// The writer behind [`SaveAs`]: snapshot, destination and encoding in, a coded failure out.
+type SaveAsWriter = dyn FnMut(std::sync::Arc<Project>, PathBuf, Encoding) -> Result<(), Failure> + Send;
+
+impl SaveAs {
+    /// Wrap the host's writer. Nothing is written until an edit-scope session runs `file.save_as`.
+    pub fn new(write: impl FnMut(std::sync::Arc<Project>, PathBuf, Encoding) -> Result<(), Failure> + Send + 'static) -> Self {
+        Self(Box::new(write))
+    }
+}
+
+impl std::fmt::Debug for SaveAs {
+    /// The writer is opaque; say only that one is installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaveAs(..)")
+    }
+}
+
+/// `file.save_as` as a headless session describes it, with the live editor's parameter names.
+fn save_as_descriptor() -> Value {
+    json!({
+        "id": SAVE_AS,
+        "title": "Save As",
+        "summary": "Write the session's current project as a new project folder or .pc archive, through the same storage path as `pcbcraft-cli import-kicad`. An existing file or folder, or one inside the project folder this session opened, is refused; the opened project is never changed. The session's saved location does not change: file.save, where offered, still writes to the project the session opened. Edit-scope sessions only; read-only sessions refuse it.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_PATH_CHARS,
+                    "description": "Absolute path of the new project folder or archive; an archive without .pc gets it",
+                },
+                "format": {"type": "string", "enum": ["folder", "archive"], "description": "A project folder or a portable .pc archive"},
+            },
+            "required": ["path", "format"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+/// Read `file.save_as` parameters: an absolute `path` of at most 4096 characters and a `format`
+/// of `folder` or `archive`. An archive name without `.pc`, in any case, gains it. Missing,
+/// unknown or ill-typed parameters are refused with `invalid_params` before anything is written.
+fn save_as_target(params: &Value) -> Result<(PathBuf, Encoding), Failure> {
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let empty = serde_json::Map::new();
+    let fields = match params {
+        Value::Null => &empty,
+        Value::Object(fields) => fields,
+        _ => return Err(invalid(format!("`{SAVE_AS}` params must be an object"))),
+    };
+    if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "path" | "format")) {
+        return Err(invalid(format!("`{SAVE_AS}` has no parameter `{key}`")));
+    }
+    let path = fields
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty() && path.chars().count() <= MAX_PATH_CHARS && Path::new(path).is_absolute())
+        .ok_or_else(|| invalid(format!("`path` must be an absolute path of at most {MAX_PATH_CHARS} characters")))?;
+    let encoding = match fields.get("format").and_then(Value::as_str) {
+        Some("folder") => Encoding::Json,
+        Some("archive") => Encoding::Zip,
+        _ => return Err(invalid("`format` must be \"folder\" or \"archive\"".to_owned())),
+    };
+    let mut path = PathBuf::from(path);
+    if encoding == Encoding::Zip && !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc")) {
+        let mut name = path.file_name().ok_or_else(|| invalid("`path` has no file name".to_owned()))?.to_os_string();
+        name.push(".pc");
+        path.set_file_name(name);
+    }
+    Ok((path, encoding))
+}
+
+/// Write `session`'s snapshot through the host's writer. Scope is checked before the parameters,
+/// and the parameters before the open project, so a read-only session never reaches the writer.
+/// Success reports the written path and format and the revision that was written; the session,
+/// its history and its revision stay unchanged, and a failed write leaves them as they were.
+fn write_copy(session: &Session, write: &mut SaveAs, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: SAVE_AS }));
+    }
+    let (path, encoding) = save_as_target(params)?;
+    let project = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
+    (write.0)(project, path.clone(), encoding)?;
+    let format = if encoding == Encoding::Zip { "archive" } else { "folder" };
+    Ok(json!({"path": path.display().to_string(), "format": format, "revision": session.revision()}))
+}
+
+/// What a host's in-place save wrote, for [`Save`].
+#[derive(Clone, Debug)]
+pub struct SavedProject {
+    /// The snapshot as written. Storage may have added layout metadata, which the session
+    /// adopts without a new revision so the next save compares against what is on disk.
+    pub snapshot: std::sync::Arc<Project>,
+    /// The project folder or `.pc` archive written.
+    pub path: PathBuf,
+    /// [`Encoding::Zip`] for an archive, else a folder.
+    pub encoding: Encoding,
+}
+
+/// A host's way to write a validated snapshot back to the project the session opened. The
+/// host owns the saved location, its baseline and its refusals: it must leave the files as
+/// they were when they changed on disk since they were opened or last saved, write nothing
+/// for an unchanged project, and refuse when the session has no saved location. Errors are
+/// coded tool failures.
+pub struct Save(Box<SaveWriter>);
+
+/// The writer behind [`Save`]: the snapshot in, what was written or a coded failure out.
+type SaveWriter = dyn FnMut(std::sync::Arc<Project>) -> Result<SavedProject, Failure> + Send;
+
+impl Save {
+    /// Wrap the host's writer. Nothing is written until an edit-scope session runs `file.save`.
+    pub fn new(write: impl FnMut(std::sync::Arc<Project>) -> Result<SavedProject, Failure> + Send + 'static) -> Self {
+        Self(Box::new(write))
+    }
+}
+
+impl std::fmt::Debug for Save {
+    /// The writer is opaque; say only that one is installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Save(..)")
+    }
+}
+
+/// `file.save` as a headless session describes it: like the live editor's, without parameters.
+fn save_descriptor() -> Value {
+    json!({
+        "id": SAVE,
+        "title": "Save",
+        "summary": "Write the session's current project back to the project folder or .pc archive it opened, through the same storage path as the desktop editor's File › Save, and return when the write is done. Documents the session did not change keep their exact bytes, and an unchanged project writes nothing. A project changed on disk since this session opened or last saved it is refused with `unavailable` and left as it was; use file.save_as to keep the session's edits. A session started without a project file has no saved location and refuses it. Edit-scope sessions only; read-only sessions refuse it.",
+        "params": {"type": "object", "properties": {}, "additionalProperties": false},
+    })
+}
+
+/// Write `session`'s snapshot back through the host's in-place writer. Scope is checked before
+/// the parameters (none, or an empty object) and the parameters before the open project, so a
+/// read-only session never reaches the writer. On success the session adopts the saved
+/// snapshot's storage metadata without a new revision, and the written path, format and
+/// unchanged revision are reported; a failed write leaves the session as it was.
+fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: SAVE }));
+    }
+    let unexpected = match params {
+        Value::Null => None,
+        Value::Object(fields) => fields.keys().next(),
+        _ => return Err(Failure::new(ErrorCode::InvalidParams, format!("`{SAVE}` params must be an object"))),
+    };
+    if let Some(key) = unexpected {
+        return Err(Failure::new(ErrorCode::InvalidParams, format!("`{SAVE}` has no parameter `{key}`")));
+    }
+    let project = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
+    let saved = (write.0)(std::sync::Arc::clone(&project))?;
+    session.adopt_saved_metadata(&project, &saved.snapshot);
+    let format = if saved.encoding == Encoding::Zip { "archive" } else { "folder" };
+    Ok(json!({"path": saved.path.display().to_string(), "format": format, "revision": session.revision()}))
+}
+
 /// A session of its own, with no window.
 #[derive(Debug)]
 pub struct Headless {
     session: Session,
     api_version: u32,
     deprecations: &'static [Deprecation],
+    save_as: Option<SaveAs>,
+    save: Option<Save>,
 }
 
 impl Default for Headless {
     fn default() -> Self {
-        Self { session: Session::default(), api_version: COMMAND_API_VERSION, deprecations: DEPRECATIONS }
+        Self { session: Session::default(), api_version: COMMAND_API_VERSION, deprecations: DEPRECATIONS, save_as: None, save: None }
     }
 }
 
@@ -120,6 +299,43 @@ impl Headless {
             session.open_snapshot(project);
         }
         Self { session, ..Self::default() }
+    }
+
+    /// Offer `file.save_as` through the host's storage writer. Discovery then lists it; an
+    /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
+    /// this, `file.save_as` is refused like every other window command.
+    pub fn with_save_as(mut self, save_as: SaveAs) -> Self {
+        self.save_as = Some(save_as);
+        self
+    }
+
+    /// Offer `file.save` through the host's in-place writer. Discovery then lists it; an
+    /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
+    /// this, `file.save` is refused like every other window command.
+    pub fn with_save(mut self, save: Save) -> Self {
+        self.save = Some(save);
+        self
+    }
+
+    /// Run `file.save_as` or `file.save` when the host offered it, else `None` so ordinary
+    /// dispatch refuses it like any other window command. A stated command API `version` is
+    /// checked first, as for every other command, so a call pinned to another version writes
+    /// nothing.
+    fn try_file_command(&mut self, request: &Value) -> Option<Result<Value, Failure>> {
+        let command = if request["command"] == SAVE_AS {
+            SAVE_AS
+        } else if request["command"] == SAVE {
+            SAVE
+        } else {
+            return None;
+        };
+        let pinned = |api_version| command_api::check_version(command, &request["version"], api_version).map_err(Failure::from);
+        if command == SAVE_AS {
+            let write = self.save_as.as_mut()?;
+            return Some(pinned(self.api_version).and_then(|()| write_copy(&self.session, write, &request["params"])));
+        }
+        let write = self.save.as_mut()?;
+        Some(pinned(self.api_version).and_then(|()| save_in_place(&mut self.session, write, &request["params"])))
     }
 
     /// Install a trusted in-memory fixture source without granting MCP catalog mutation.
@@ -149,7 +365,19 @@ impl Backend for Headless {
     /// Apply the requested command and return either inspection or the resulting revision.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         if method == "engine.commands" {
-            return Ok(Value::Array(describe_engine_commands(self.deprecations)));
+            let mut commands = describe_engine_commands(self.deprecations);
+            if self.save.is_some() {
+                commands.push(save_descriptor());
+            }
+            if self.save_as.is_some() {
+                commands.push(save_as_descriptor());
+            }
+            return Ok(Value::Array(commands));
+        }
+        if method == "engine.execute"
+            && let Some(result) = self.try_file_command(&params)
+        {
+            return result;
         }
         serve_session(&mut self.session, method, &params, self.api_version)
     }
@@ -159,7 +387,10 @@ impl Backend for Headless {
     }
 
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
-        let result = serve_session(&mut self.session, "engine.execute", &request, self.api_version)?;
+        let result = match self.try_file_command(&request) {
+            Some(result) => result?,
+            None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
+        };
         Ok((result, execute_warnings(&request, self.deprecations)))
     }
 
@@ -168,10 +399,13 @@ impl Backend for Headless {
         Some(self.session.scope())
     }
 
-    /// Describe this headless process and the scope it actually enforces.
+    /// Describe this headless process, the scope it actually enforces and which file commands
+    /// its host offers: `file.save` and `file.save_as`.
     fn describe(&self) -> String {
+        let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
+        let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}",
             self.session.scope().as_str()
         )
     }
@@ -180,8 +414,8 @@ impl Backend for Headless {
 /// Run an operation against the supplied session. Its owner controls execution policy.
 /// Window commands and editor inspection fail with a reason instead of silently succeeding,
 /// because a bare session has no window to act on. Clipboard/export queries, provisional
-/// property, annotation and pair previews, connection unroute and the KiCad import's report
-/// retain their result data even when project inspection is suppressed.
+/// property, annotation and pair previews, relation commands, connection unroute and the KiCad
+/// import's report retain their result data even when project inspection is suppressed.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) -> Result<Value, Failure> {
     serve_session(session, method, params, COMMAND_API_VERSION)
@@ -217,6 +451,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 && !pair_preview
                 && !pcbcraft_engine::is_document_preview(id, &params["params"])
                 && !read_command_keeps_result(id)
+                && !pcbcraft_engine::is_relation_command(id)
                 && !matches!(
                     id,
                     pcbcraft_engine::nets::INSPECT_CLASSES
@@ -225,7 +460,9 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::nets::INSPECT_APPEARANCE
                         | pcbcraft_engine::board::class_rules::ROUTE_RULES
                         | pcbcraft_engine::board::power::TRACK_CAPACITY
+                        | pcbcraft_engine::board::region::INSPECT_REGION
                         | pcbcraft_engine::board::power::VOLTAGE_DROP
+                        | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                         | pcbcraft_engine::board::route::PLAN_ROUTE
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT
