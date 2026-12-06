@@ -1787,6 +1787,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
+            // Reference intent ships as optional ECO inputs on the two setup commands.
+            crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+                assert!(props.remove("reference_intent").is_some());
+                assert!(props.remove("review_reference_bindings").is_some());
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");

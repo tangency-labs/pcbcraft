@@ -51,6 +51,48 @@ fn headless_refill_and_status_are_revision_checked_derived_results() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), native);
 }
 
+/// Read-only observations capture authority even without material. A ready observation retains
+/// its result, but cannot authorize publication after a repour or unfill at the same revision.
+#[test]
+fn fill_observation_captures_authority_and_stamps_completed_slots() {
+    let mut s = fixture(Connection::Solid, 0);
+    let target = view(&s).target;
+    let revision = s.revision();
+    let (pending_authority, pending) = view(&s).observe_zone_fill();
+    assert!(matches!(pending, FillObservation::Pending));
+    let job = s.prepare_zone_fill(target, false).unwrap();
+    assert!(s.fail_zone_fill(job.source(), "Worker could not load".into()));
+    let (failed_authority, failure) = view(&s).observe_zone_fill();
+    let FillObservation::Failed { stamp: failed_stamp, message } = failure else { panic!("Expected failed fill") };
+    assert_eq!(message, "Worker could not load");
+    assert!(Arc::ptr_eq(&pending_authority, &failed_authority));
+    assert!(view(&s).project().fill_source_current(target, &failed_authority, Some(&failed_stamp)));
+
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let (authority, ready) = view(&s).observe_zone_fill();
+    let FillObservation::Ready { stamp, fill } = ready else { panic!("Expected completed fill") };
+    assert!(Arc::ptr_eq(&fill, &view(&s).filled_zones().unwrap().unwrap()));
+    assert!(view(&s).project().fill_source_current(target, &authority, Some(&stamp)));
+    assert!(!view(&s).project().fill_source_current(target, &failed_authority, None));
+
+    let mut replacement = s.prepare_zone_fill(target, true).unwrap();
+    let (replacement_authority, pending) = view(&s).observe_zone_fill();
+    assert!(matches!(pending, FillObservation::Pending));
+    assert!(!view(&s).project().fill_source_current(target, &authority, None));
+    assert!(!view(&s).project().fill_source_current(target, &replacement_authority, Some(&stamp)));
+    assert!(replacement.step(1));
+    let (completed_authority, ready) = view(&s).observe_zone_fill();
+    assert!(matches!(ready, FillObservation::Ready { .. }));
+    assert!(Arc::ptr_eq(&replacement_authority, &completed_authority));
+
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    let (unfilled_authority, suppressed) = view(&s).observe_zone_fill();
+    assert!(matches!(suppressed, FillObservation::Suppressed));
+    assert!(!Arc::ptr_eq(&unfilled_authority, &completed_authority));
+    assert_eq!(s.revision(), revision);
+}
+
+/// v1 transport preserves existing material and connectivity without exporting implicit groups.
 #[test]
 fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     let s = fixture(Connection::Solid, 0);
@@ -60,6 +102,8 @@ fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     let response = super::worker::execute_reporting(&request, &mut |count| completed.push(count));
     assert_eq!(completed, vec![1]);
     let filled = job.accept_worker_response(&response).unwrap().unwrap();
+    assert!(!filled.zones[0].islands.is_empty());
+    assert_eq!(filled.island_component(0, 0), None);
     assert!(view(&s).ratsnest_with_copper(&filled.copper).unwrap().lines.len() < 3);
     let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
     wrong["source"] = json!("another immutable source");
@@ -706,7 +750,7 @@ fn incremental_checks_retain_the_fill_used_for_zone_diagnostics() {
 /// an unavailable fill; equal independently computed material may reuse the canonical winner.
 #[test]
 fn browser_checker_uses_only_canonical_same_slot_material() {
-    for failure in [false, true] {
+    for (failure, native_winner) in [(true, false), (false, false), (false, true)] {
         let s = fixture(Connection::Solid, 0);
         let target = view(&s).target;
         let mut fill_job = s.prepare_zone_fill(target, false).unwrap();
@@ -719,6 +763,11 @@ fn browser_checker_uses_only_canonical_same_slot_material() {
             assert!(s.fail_zone_fill(fill_job.source(), "Automatic fill worker failed".into()));
             assert!(view(&s).filled_zones().unwrap().is_err());
             None
+        } else if native_winner {
+            assert!(fill_job.step(1));
+            let fill = fill_job.take_result().unwrap().unwrap();
+            assert!((0..fill.zones[0].islands.len()).any(|index| matches!(fill.island_component(0, index), Some(IslandComponent::Copper(_)))));
+            Some(fill)
         } else {
             let request = fill_job.worker_request().unwrap();
             Some(fill_job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap())
@@ -1064,6 +1113,15 @@ fn unconnected_island_removal_keeps_a_connected_island_of_the_same_size() {
     assert_eq!(kept.zones[0].islands.len(), 2);
     assert!(kept.zones[0].removed.is_empty());
     assert_eq!(kept.zones[0].islands.iter().filter(|island| island.contacts.is_empty()).count(), 1);
+    for (index, island) in kept.zones[0].islands.iter().enumerate() {
+        let component = kept.island_component(0, index);
+        if island.contacts.is_empty() {
+            assert_eq!(component, Some(IslandComponent::Floating(0)));
+        } else {
+            let Some(IslandComponent::Copper(id)) = component else { panic!("Expected canonical copper group") };
+            assert!(island.contacts.iter().all(|node| kept.members[id].contains(node)));
+        }
+    }
 
     let s = two_islands(true);
     let target = view(&s).target;
@@ -1071,6 +1129,8 @@ fn unconnected_island_removal_keeps_a_connected_island_of_the_same_size() {
     let zone = &filled.zones[0];
     assert_eq!(zone.islands.len(), 1);
     assert!(!zone.islands[0].contacts.is_empty());
+    assert!(matches!(filled.island_component(0, 0), Some(IslandComponent::Copper(_))));
+    assert_eq!(filled.island_component(0, 1), None, "removed islands have no component witness");
     let connected = zone.islands[0].region.bounds_nm().unwrap();
     assert!(connected[2] < 30_000_000.0, "{connected:?}");
     assert_eq!(zone.dropped, 1);

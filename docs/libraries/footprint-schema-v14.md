@@ -164,8 +164,8 @@ requires a list. New and forked definitions are written as
 existing files keep their format and bytes. The reader refuses a list under
 format 14 or earlier, and refuses format 15 without one. Editor drafts with a list use
 `pcbcraft-library-item/11`. A board-local **Pad Properties** override carries
-its own copy of the pad stack, openings included; a board with such an
-override is saved as `pcbcraft-board/67` (see
+its own copy of the pad stack, openings included; such an override requires
+`pcbcraft-board/67` or later (see
 [native project storage](../formats/native-project-storage.md#current-board-records)).
 
 Placement, rotation and flips move the openings with the pad. The paste

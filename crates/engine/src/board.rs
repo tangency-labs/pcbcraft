@@ -51,10 +51,13 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod plane_zone;
 pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
 pub mod reference;
+pub mod reference_check;
+pub mod reference_intent;
 pub mod region;
 pub(crate) mod relations;
 pub mod route;
@@ -516,6 +519,8 @@ pub(crate) struct Board {
     pub(crate) outline: Option<outline::Outline>,
     pub(crate) drawings: Option<drawing::Drawings>,
     pub(crate) setup: Option<setup::BoardSetup>,
+    /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
+    pub(crate) reference_intent: Arc<reference_intent::StoredReferenceIntent>,
     pub(crate) silkscreen: Option<silkscreen::Settings>,
     pub(crate) rules: Option<rules::Settings>,
     /// The named origin outputs are measured from; absent boards use board zero.
@@ -542,6 +547,7 @@ impl Board {
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
+            reference_intent: _,
             local_nets,
             zones,
             pour_keepouts,

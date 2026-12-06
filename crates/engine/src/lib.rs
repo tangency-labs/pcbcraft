@@ -220,6 +220,11 @@ enum ParamKind {
     Point,
     Selection,
     BoardSetup,
+    ReferenceIntent,
+    ReferenceSides,
+    ReferenceProfileId,
+    ReferenceCopperMethod,
+    ReviewReferenceBindings,
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
@@ -550,6 +555,11 @@ impl ParamKind {
             Self::ParameterValue => json!({"type":["string","null"], "maxLength":parameters::MAX_VALUE_LEN}),
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
             Self::BoardSetup => board::setup::BoardSetup::schema(),
+            Self::ReferenceIntent => board::reference_intent::ReferenceIntent::schema(),
+            Self::ReferenceSides => board::reference_check::references_schema(),
+            Self::ReferenceProfileId => non_nil_uuid_schema(),
+            Self::ReferenceCopperMethod => json!({"type":"string","enum":["zone_fill"],"default":"zone_fill"}),
+            Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::review_schema(),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
@@ -815,7 +825,11 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::DrawingId | Self::TrackId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::DrawingId | Self::TrackId | Self::ReferenceProfileId
+                if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) =>
+            {
+                Ok(())
+            }
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
@@ -1060,6 +1074,7 @@ impl ParamKind {
             }
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::TrackId => Err("must identify a straight track by non-nil UUID"),
+            Self::ReferenceProfileId => Err("must identify a reference profile by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
@@ -1091,7 +1106,14 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::BoardSetup | Self::SilkscreenSettings if value.is_object() => Ok(()),
+            Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
+            Self::ReferenceSides if value.is_object() => Ok(()),
+            Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
+            Self::ReferenceCopperMethod if value.as_str() == Some("zone_fill") => Ok(()),
+            Self::ReferenceCopperMethod => Err("must be `zone_fill`"),
+            Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::parse_reviews(value)
+                .map(|_| ())
+                .map_err(|_| "must list distinct valid reference binding selectors"),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
             Self::Junctions
@@ -1161,7 +1183,7 @@ impl ParamKind {
             Self::BoardId => Err("must identify a board by UUID"),
             Self::NetId => Err("must identify a persistent net by UUID"),
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
-            Self::BoardSetup | Self::SilkscreenSettings => Err("must contain a settings object"),
+            Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
@@ -1269,6 +1291,9 @@ impl Command {
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
+        if self.id == board::reference_check::CHECK {
+            schema["oneOf"] = json!([{"required":["profile"]},{"required":["references"]}]);
+        }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
                 "if": {"required": [flag], "properties": {(flag): {"const": true}}},
@@ -1362,6 +1387,18 @@ const BOARD: Param = Param {
 };
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
+const REFERENCE_INTENT: Param = Param {
+    name: "reference_intent",
+    required: false,
+    summary: "Board-local plane defaults and signal reference profiles. Omitted preserves intent; empty object clears it.",
+    kind: ParamKind::ReferenceIntent,
+};
+const REVIEW_REFERENCE_BINDINGS: Param = Param {
+    name: "review_reference_bindings",
+    required: false,
+    summary: "Explicitly reaffirm only these existing reference bindings after reviewing their current net branches",
+    kind: ParamKind::ReviewReferenceBindings,
+};
 const PAIR_REVISION: Param = Param {
     name: "expected_revision",
     kind: ParamKind::PairRevision,
@@ -2562,6 +2599,8 @@ const CATALOG: &[Command] = &[
                 summary: "Current session's setup preview token; candidate and consent must match",
                 kind: ParamKind::Text,
             },
+            REFERENCE_INTENT,
+            REVIEW_REFERENCE_BINDINGS,
             EXPECTED_REVISION,
         ],
     },
@@ -2585,6 +2624,8 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::ResolveExistingFootprints,
             },
             Param { required: false, name: "silkscreen", summary: "Board print settings reviewed with setup", kind: ParamKind::SilkscreenSettings },
+            REFERENCE_INTENT,
+            REVIEW_REFERENCE_BINDINGS,
             EXPECTED_REVISION,
         ],
     },
@@ -2633,6 +2674,67 @@ const CATALOG: &[Command] = &[
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
     part_instances::table::COMMAND,
+    Command {
+        id: board::reference_check::CHECK,
+        title: "Check Reference Copper",
+        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net sides or a named board profile. Does not refill or certify terminal continuity.",
+        params: &[
+            Param { required: true, summary: "Physical board UUID from inspection", ..BOARD },
+            Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::TrackId },
+            Param {
+                name: "profile",
+                required: false,
+                summary: "Board-local reference profile UUID; choose exactly one of profile or references",
+                kind: ParamKind::ReferenceProfileId,
+            },
+            Param {
+                name: "references",
+                required: false,
+                summary: "Explicit above and/or below layer/net pairs for this check only; choose exactly one of profile or references",
+                kind: ParamKind::ReferenceSides,
+            },
+            Param {
+                name: "method",
+                required: false,
+                summary: "Zone fill only; omission also selects zone fill",
+                kind: ParamKind::ReferenceCopperMethod,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: board::plane_zone::PREVIEW_PLANE_ZONE,
+        title: "Preview Plane Zone",
+        summary: "Review an ordinary full-board zone for the selected copper layer's active plane default. Does not publish any edits.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Copper layer UUID with a plane-net default", kind: ParamKind::DrawingId },
+            Param {
+                name: "options",
+                required: false,
+                summary: "Complete ordinary zone settings; omitted uses defaults",
+                kind: ParamKind::ZoneOptions,
+            },
+        ],
+    },
+    Command {
+        id: board::plane_zone::APPLY_PLANE_ZONE,
+        title: "Apply Reviewed Plane Zone",
+        summary: "Create a reviewed ordinary zone in one undo step, without changing the plane default or explicitly pouring copper.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Reviewed copper layer UUID", kind: ParamKind::DrawingId },
+            Param { name: "options", required: false, summary: "Identical zone options to the reviewed preview", kind: ParamKind::ZoneOptions },
+            Param {
+                name: "acceptance",
+                required: true,
+                summary: "Exact acceptance digest from pcb.preview_plane_zone",
+                kind: ParamKind::LibraryDigest,
+            },
+        ],
+    },
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
@@ -3737,8 +3839,8 @@ pub fn replaces_project(id: &str) -> bool {
     matches!(id, "project.new" | kicad_import::IMPORT)
 }
 
-/// Whether the synchronous command must stay out of live editor automation. Live hosts leave
-/// these commands out of discovery and refuse them before work. A dedicated desktop worker can
+/// Whether the synchronous command must stay out of live editor automation. Live hosts omit
+/// these commands from discovery and refuse them before work. A dedicated desktop worker can
 /// still run a library check on an immutable capture.
 pub fn headless_only(id: &str) -> bool {
     matches!(id, kicad_import::IMPORT | library::check::CHECK)
@@ -4268,6 +4370,8 @@ pub struct Session {
     relation_stage: board::relations::RelationStage,
     /// Only the closed generic preview dispatcher constructs this one-use private capture.
     relation_capture: Option<(board::relations::RelationInput, Option<board::relations::Prepared>)>,
+    /// Session-local salt for plane reviews, initialized on demand and never persisted or included in history.
+    plane_review_identity: std::sync::OnceLock<uuid::Uuid>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
@@ -4299,6 +4403,7 @@ impl Default for Session {
             update_plan: None,
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
+            plane_review_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
             erc: None,
@@ -4618,6 +4723,9 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::reference_check::CHECK
+            | board::plane_zone::PREVIEW_PLANE_ZONE
+            | board::plane_zone::APPLY_PLANE_ZONE
             | board::class_rules::ROUTE_RULES
             | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
@@ -4701,13 +4809,15 @@ impl Session {
     /// coordinates. Editable board drawings and the assembled fabrication profile are separate.
     /// Each board's `tracks`, `arcs` and `vias` report their resolved `net`, `net_status` and
     /// `connected_to_pad` from one shared copper island pass; see `BoardView::inspect_routed`.
+    /// Its `reference_intent` describes saved defaults and profiles without assigning copper;
+    /// `reference_bindings_needing_review` identifies the bindings whose nets need attention.
     pub fn inspect(&self) -> Value {
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| { let routed = board.inspect_routed(); json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})}).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| { let routed = board.inspect_routed(); json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})}).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -4770,6 +4880,8 @@ impl Session {
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
+    /// Plane-zone preview returns the review; Apply returns the zone and its current fill status
+    /// whether it creates a zone or confirms an existing match.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
     /// board has no setup.
@@ -4959,6 +5071,22 @@ impl Session {
         if id == REFILL_ZONES {
             self.validate_project_command(id, params)?;
             return self.refill_zones(params);
+        }
+        if id == board::reference_check::CHECK {
+            return self.check_reference_copper(params);
+        }
+        if id == board::plane_zone::PREVIEW_PLANE_ZONE {
+            self.validate_project_command(id, params)?;
+            return self.preview_plane_zone(params);
+        }
+        if id == board::plane_zone::APPLY_PLANE_ZONE {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let reply = self.apply_plane_zone(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(reply);
         }
         if id == board::fill::INSPECT_FILL {
             self.validate_project_command(id, params)?;
@@ -5235,19 +5363,30 @@ impl Session {
     /// settings, and placements with their references and positions), so they can run regardless
     /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
     /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
-    /// and status support circular tracks the same way. All still refuse active teardrops.
+    /// and status support circular tracks the same way. Plane-zone review defers the arc check
+    /// to its plan so it can confirm an exact existing zone without editing. The zone-only
+    /// reference check classifies each side's availability itself, so unsupported teardrops do
+    /// not mask a known zone-free side. All still refuse active teardrops.
     /// Track merge and unroute refuse active teardrops at admission for both preview and apply.
+    /// Setup requests with reference metadata defer copper compatibility to the prepared
+    /// candidate, which must leave every other board field unchanged to retain unsupported copper.
     /// Fabrication checks its copper support in the writer because a configured run can leave
     /// copper out. State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let reviews_reference_intent = matches!(id, SET_BOARD_SETUP | PREVIEW_BOARD_SETUP)
+            && (params.get(REFERENCE_INTENT.name).is_some() || params.get(REVIEW_REFERENCE_BINDINGS.name).is_some());
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !reviews_reference_intent
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | CANCEL_BOARD_SETUP_PREVIEW);
         if check_copper_geometry
             && !matches!(
                 id,
                 board::arc::SET_ARCS
+                    | board::reference_check::CHECK
+                    | board::plane_zone::PREVIEW_PLANE_ZONE
+                    | board::plane_zone::APPLY_PLANE_ZONE
                     | CHECK_DESIGN
                     | REFILL_ZONES
                     | UNFILL_ZONES
@@ -5267,7 +5406,7 @@ impl Session {
             });
         }
         if check_copper_geometry
-            && id != board::teardrop::EDIT_TEARDROPS
+            && !matches!(id, board::teardrop::EDIT_TEARDROPS | board::reference_check::CHECK)
             // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
             // an intent without reporting its loss in preview. Refuse both before planning.
             && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
@@ -5315,6 +5454,9 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::reference_check::CHECK
+                | board::plane_zone::PREVIEW_PLANE_ZONE
+                | board::plane_zone::APPLY_PLANE_ZONE
                 | board::class_rules::ROUTE_RULES
                 | board::region::INSPECT_REGION
                 | board::power::TRACK_CAPACITY
@@ -5700,6 +5842,15 @@ impl Session {
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
             SET_SILKSCREEN => self.set_silkscreen(params)?,
+            board::reference_check::CHECK => {
+                self.reference_check_job(params)?;
+            }
+            board::plane_zone::PREVIEW_PLANE_ZONE => {
+                self.preview_plane_zone(params)?;
+            }
+            board::plane_zone::APPLY_PLANE_ZONE => {
+                self.apply_plane_zone(params)?;
+            }
             board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => self.edit_zone(id, params)?,
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => self.edit_board_drawing(id, params)?,
             ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => self.edit_tracks(id, params)?,
@@ -6329,6 +6480,7 @@ impl Session {
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points()
+                || !project.board.reference_intent.is_empty()
                 || relations && project.board.relations.is_some())
     }
 
@@ -6453,7 +6605,8 @@ impl Session {
                 Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
             }
             board::track::protect_locked(previous, &project)?;
-            if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
+            let retains_arcs = !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs;
+            if retains_arcs && Self::board_changed_beyond_reference_intent(&previous.board, &project.board) {
                 return Err(if relation_stage == RelationStage::Outer && (previous.board.relations.is_some() || project.board.relations.is_some()) {
                     relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null)
                 } else {
@@ -6464,7 +6617,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && previous.board != project.board
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -6578,8 +6731,28 @@ impl Session {
         Ok(relations::Prepared { snapshot: project, highest, digest, disclosure })
     }
 
+    /// The compatibility guard still rejects all other board changes when it cannot revalidate
+    /// existing arc or teardrop geometry. Reference intent does not affect physical copper, so
+    /// compare the complete candidate with only that field temporarily restored to its old value.
+    /// The comparison runs on a private copy and never disturbs the shared board.
+    fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
+        if Arc::ptr_eq(before, after) {
+            return false;
+        }
+        if before.reference_intent == after.reference_intent {
+            return before != after;
+        }
+        // Compare on a private copy with the old intent restored, so the shared board and its
+        // pointer identity are never disturbed by the check itself.
+        let mut candidate = (**after).clone();
+        candidate.reference_intent = before.reference_intent.clone();
+        before.as_ref() != &candidate
+    }
+
     /// A preview's private session captures one prepared candidate; ordinary callers publish
-    /// without acquiring or accepting approval.
+    /// without acquiring or accepting approval. Prepare and publish an edit, retaining the
+    /// allocation watermark and bounded undo history. New edits clear redo and advance the
+    /// revision past the highest ID allocated in the edit.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
         self.change_with_native_poses(project, [])
     }
