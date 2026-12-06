@@ -5,9 +5,21 @@
 `pcb.export_fabrication` generates the addressed board's fabrication files without
 editing it; `execute` returns `fabrication.files`, each with a `name` and text `contents`,
 and `fabrication.origin`, the placement origin used for coordinates in the generated
-files. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
+files. An export whose configuration gives no `origin` uses the board's saved
+placement origin, or board zero when none is saved, with Y up. Board coordinates
+grow downward, so with no saved origin a board drawn at positive y has negative Y
+in the output. To measure such exports from the outline's lower-left corner, which
+gives the board nonnegative coordinates, set
+[`pcb.set_placement_origin`](../automation/board-commands.md#placement-origin) with
+`{"kind":"outline_lower_left"}`; no export configuration is needed. A configured
+`origin` always takes precedence for that run. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
-holes also get a separate non-plated drill file. Export requires a board setup, a
+holes also get a separate non-plated drill file. When drill files are selected and a
+via has a stated [protection](../pcb/via-protection.md#fabrication-output), the set
+also contains `-Via-Protection.csv`, listing those vias with their IPC-4761 type; the
+mask files write a via's own opening only on the faces its protection leaves
+uncovered. Pad openings and authored mask artwork are written independently and
+can still expose a covered face. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
 profile includes the closed loops and omits open outline paths. Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
@@ -74,24 +86,6 @@ requiring all files in the default set. Clients that used
 no longer reported. Member records are independent of the ZIP filename. They
 support byte checks. Source identity and design-check freshness are unavailable. See
 [desktop/browser publication limits](../editor-guide.md).
-
-## Inspect a pad's openings
-
-Call `pcb.inspect_pad_openings` with `target: {"footprint":"footprint-1","pad":"1"}`
-(using the IDs from board inspection), `side: "front"` or `"back"`, and the board
-ID when needed. The command requires a board setup but does not require a
-manufacturable outline or generate files. It works in read-only sessions.
-
-`openings.mask` and `openings.paste` report the selected mode, its source
-(`default` for an unexpanded rule opening or `pad` for an authored choice),
-nominal geometry in board nanometers, and `area_nm2`. A closed opening has no
-geometry and has zero area; a side or output type that does not use this pad
-also has no source or mode. Paste coverage is `openings.paste_coverage_ppm`,
-where 1,000,000 is 100%. It can exceed 100% for expansion and is null when
-paste does not apply or no copper land exists on that side. Areas and coverage
-round to the nearest integer after analytic calculation. These are pad-derived
-openings before Gerber grid quantization; separate authored mask/paste artwork
-is not included.
 
 ## Review a fabrication ZIP
 

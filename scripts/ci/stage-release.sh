@@ -4,11 +4,12 @@ set -euo pipefail
 
 repo="repos/$GITHUB_REPOSITORY"
 tag="v$RELEASE_VERSION"
+built_sha="${RELEASE_SHA:-$GITHUB_SHA}"
 ref="refs/tags/$tag"
 
 release_sha="$(gh api "$repo/git/ref/heads/release" --jq '.object.sha')"
-if [[ "$release_sha" != "$GITHUB_SHA" ]]; then
-    echo "Release has moved since this commit was selected. Use the newer CI run." >&2
+if [[ "$release_sha" != "$built_sha" ]]; then
+    echo "Release has moved since this commit was selected. Run Release PCBcraft on the new revision." >&2
     exit 1
 fi
 
@@ -16,8 +17,8 @@ existing_ref="$(gh api "$repo/git/matching-refs/tags/$tag" |
     jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .ref')"
 if [[ -n "$existing_ref" ]]; then
     tagged_sha="$(gh api "$repo/commits/$ref" --jq .sha)"
-    if [[ "$tagged_sha" != "$GITHUB_SHA" ]]; then
-        echo "Release tag $tag points to $tagged_sha instead of $GITHUB_SHA." >&2
+    if [[ "$tagged_sha" != "$built_sha" ]]; then
+        echo "Release tag $tag points to $tagged_sha instead of $built_sha." >&2
         exit 1
     fi
 fi
@@ -30,13 +31,13 @@ if [[ "$release" != '{}' ]]; then
         echo "Release $tag is already published or immutable." >&2
         exit 1
     fi
-    if [[ -z "$existing_ref" ]] && ! jq -e --arg sha "$GITHUB_SHA" '.target_commitish == $sha' <<< "$release" > /dev/null; then
+    if [[ -z "$existing_ref" ]] && ! jq -e --arg sha "$built_sha" '.target_commitish == $sha' <<< "$release" > /dev/null; then
         echo "Draft $tag targets a different commit. Review that draft before staging another." >&2
         exit 1
     fi
     gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber release/*
 else
-    target=(--target "$GITHUB_SHA")
+    target=(--target "$built_sha")
     if [[ -n "$existing_ref" ]]; then
         target=(--verify-tag)
     fi

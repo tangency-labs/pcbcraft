@@ -444,6 +444,7 @@ impl Driver {
                 if !app.views.active.board.tracks.select_mode(pcbcraft_engine::board::route::Mode::Shove) {
                     return Err("could not select shove mode".into());
                 }
+                app.views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(pcbcraft_engine::board::route::Mode::Shove);
             }
             Action::ShovePreview => events = Self::pointer(app, Point { x_nm: -52_000_000, y_nm: -19_900_000 }, None)?,
             Action::ShoveHistory => {

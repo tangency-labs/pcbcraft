@@ -20,8 +20,8 @@ use crate::{
     authoring::{Item, Kind, Primitive},
     board::{
         definition::{CircularNpth, CopperBinding, FootprintDefinition, MAX_MECHANICAL_HOLES, MAX_OFFSET_NM, PadShape, RectPad},
-        fabrication::pad_openings::{ResolvedLandOpening, resolve_surface_opening},
         geometry::Contour,
+        pad_process::Process,
         padstack::{LandGeometry, LayerFeature},
     },
     part_authoring::Record,
@@ -75,20 +75,10 @@ pub enum CaptureSource {
     Catalog,
 }
 
-/// Resolved paste aperture for a captured explicit single-land surface pad stack whose paste
-/// opening differs from the copper land.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PasteAperture {
-    Closed,
-    Land(LandGeometry),
-}
-
 /// One authored pad. Occurrences stay in authored order and repeated numbers are kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PadOccurrence {
-    /// Position in the native `pads` array (followed by supported explicit `pad_stacks`),
-    /// or the authoring primitive ID for a draft.
+    /// Position in the native `pads` array, or the authoring primitive ID for a draft.
     pub index: u64,
     /// 1-based count among the pads with the same number, in authored order.
     pub ordinal: u16,
@@ -96,20 +86,17 @@ pub struct PadOccurrence {
     pub number: String,
     /// The complete authored pad, so later rules read its other fields without a new capture.
     pub pad: RectPad,
-    /// Resolved paste aperture override when captured from a format-14 single-land pad stack.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paste: Option<PasteAperture>,
 }
 
 /// One authored non-plated hole. It is not a pad and has no number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HoleOccurrence {
     /// Position in the native `non_plated_holes` array, or the authoring primitive ID for a draft.
     pub index: u64,
     pub hole: CircularNpth,
 }
 
-/// The pads and non-plated holes of one exact footprint revision.
+/// The pads, non-plated holes and inherited process settings of one exact footprint revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FootprintCapture {
     pub reference: Reference,
@@ -117,6 +104,9 @@ pub struct FootprintCapture {
     pub pads: Vec<PadOccurrence>,
     /// Non-plated holes in authored order; a land around one has an unsupported annular ring.
     pub holes: Vec<HoleOccurrence>,
+    /// Footprint-level process defaults inherited by pads without per-pad overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<Process>,
 }
 
 /// One package of a part with the terminals of its exact resolved symbol, kept as authored.
@@ -627,7 +617,7 @@ impl Transported {
                     return Err(malformed("Another document defines the same footprint revision"));
                 }
                 let source = CaptureSource::Document { path: path.clone() };
-                let footprint = capture_definition(reference.clone(), source, &definition, path, work)?;
+                let footprint = capture_definition(reference.clone(), source, &definition, work)?;
                 transported.footprints.insert(reference, footprint);
             } else if path.starts_with("symbols/") {
                 reject_duplicate_json_keys(text).map_err(|reason| malformed(&reason))?;
@@ -699,42 +689,13 @@ fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, Check
     if !definition.has_valid_identity() {
         return Err(CheckError::Malformed { file: path.into(), reason: "invalid footprint identity".into() });
     }
-    check_pad_stacks(&definition, path)?;
     // Leave oversized footprints to the existing capture limit instead of scanning their pads.
-    let total_pads = definition.pads.len().saturating_add(definition.pad_stacks.len());
-    if total_pads <= MAX_PADS
+    if definition.pads.len() <= MAX_PADS
         && let Some(index) = definition.pads.iter().position(|pad| crate::schematic::PinNumber::new(&pad.number).is_none())
     {
         return Err(CheckError::Malformed { file: path.into(), reason: format!("invalid footprint pad number at pads[{index}].number") });
     }
-    if total_pads <= MAX_PADS
-        && let Some(index) = definition
-            .pad_stacks
-            .iter()
-            .position(|stack| stack.number.as_deref().is_some_and(|number| crate::schematic::PinNumber::new(number).is_none()))
-    {
-        return Err(CheckError::Malformed { file: path.into(), reason: format!("invalid footprint pad number at pad_stacks[{index}].number") });
-    }
     Ok(definition)
-}
-
-/// Validate explicit format-14 `pad_stacks` and refuse kinds the checker cannot capture yet,
-/// so unsupported stacks are never silently dropped. Supported single-land surface stacks are
-/// captured alongside `pads` with their resolved paste openings.
-fn check_pad_stacks(definition: &FootprintDefinition, file: &str) -> Result<(), CheckError> {
-    if definition.pads.len().saturating_add(definition.pad_stacks.len()) > MAX_PADS {
-        return Ok(());
-    }
-    for stack in &definition.pad_stacks {
-        stack.stack.validate(stack.number.is_some()).map_err(|reason| CheckError::Malformed { file: file.into(), reason })?;
-        if stack.surface_land().is_none() {
-            return Err(CheckError::Malformed {
-                file: file.into(),
-                reason: "library.check does not yet capture unsupported explicit pad stacks".into(),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Decode a transported part with native format and header checks but without strict package-map validation.
@@ -752,38 +713,42 @@ fn decode_part(path: &str, text: &str) -> Result<PartDefinition, CheckError> {
 
 /// Preserve native content errors for transported definitions and typed drafts, while keeping
 /// the unsupported-format error for versions the native validator does not recognize.
+/// Fixed parameter values are checked too, so a value the catalog loader would refuse (such
+/// as a quantity written `"1.0"`) is reported as malformed with its parameter and rule.
 fn validate_part_format(file: &str, part: &PartDefinition) -> Result<(), CheckError> {
     part.validate_format().map_err(|error| match error {
         PartFormatError::Incompatible(_) if PartDefinition::supported_format(&part.format).is_none() => {
             CheckError::UnsupportedFormat { file: file.into(), format: part.format.clone() }
         }
         PartFormatError::Incompatible(reason) | PartFormatError::InvalidContent(reason) => CheckError::Malformed { file: file.into(), reason },
-    })
+    })?;
+    part.validate_fixed_parameters().map_err(|reason| CheckError::Malformed { file: file.into(), reason })
 }
 
 /// Keep every pad and non-plated hole in authored order and number same-number pad occurrences.
-fn capture_footprint(
+fn capture_footprint<'a>(
     reference: Reference,
     source: CaptureSource,
-    pads: impl Iterator<Item = (u64, RectPad, Option<PasteAperture>)>,
-    holes: impl Iterator<Item = (u64, CircularNpth)>,
+    pads: impl Iterator<Item = (u64, &'a RectPad)>,
+    holes: impl Iterator<Item = (u64, &'a CircularNpth)>,
+    process: Option<Process>,
     work: &mut Budget,
 ) -> Result<FootprintCapture, CheckError> {
     work.charge(128)?;
     work.reference(&reference)?;
     work.source(&source)?;
     let what = |items: &str| format!("{items} of footprint {}/{} revision {}", reference.library, reference.id, reference.revision);
-    let mut ordinals: BTreeMap<String, u16> = BTreeMap::new();
+    let mut ordinals: BTreeMap<&str, u16> = BTreeMap::new();
     let mut occurrences = Vec::new();
-    for (index, pad, paste) in pads {
+    for (index, pad) in pads {
         if occurrences.len() == MAX_PADS {
             return Err(CheckError::TooLarge { what: what("Pads"), limit: MAX_PADS });
         }
         work.charge(256)?;
         work.text(&pad.number)?;
-        let ordinal = ordinals.entry(pad.number.clone()).or_insert(0);
+        let ordinal = ordinals.entry(pad.number.as_str()).or_insert(0);
         *ordinal = ordinal.saturating_add(1);
-        occurrences.push(PadOccurrence { index, ordinal: *ordinal, number: pad.number.clone(), pad, paste });
+        occurrences.push(PadOccurrence { index, ordinal: *ordinal, number: pad.number.clone(), pad: pad.clone() });
     }
     let mut captured = Vec::new();
     for (index, hole) in holes {
@@ -791,45 +756,22 @@ fn capture_footprint(
             return Err(CheckError::TooLarge { what: what("Non-plated holes"), limit: MAX_HOLES });
         }
         work.charge(64)?;
-        captured.push(HoleOccurrence { index, hole });
+        captured.push(HoleOccurrence { index, hole: hole.clone() });
     }
-    Ok(FootprintCapture { reference, source, pads: occurrences, holes: captured })
+    Ok(FootprintCapture { reference, source, pads: occurrences, holes: captured, process })
 }
 
-/// Capture a decoded native definition, indexing pads (then supported single-land `pad_stacks`)
-/// and non-plated holes by their array positions.
+/// Capture a decoded native definition, indexing pads and non-plated holes by array position.
 fn capture_definition(
     reference: Reference,
     source: CaptureSource,
     definition: &FootprintDefinition,
-    file: &str,
     work: &mut Budget,
 ) -> Result<FootprintCapture, CheckError> {
-    work.checkpoint()?;
-    let base = definition.pads.len();
-    if base.saturating_add(definition.pad_stacks.len()) > MAX_PADS {
-        let what = format!("Pads of footprint {}/{} revision {}", reference.library, reference.id, reference.revision);
-        return Err(CheckError::TooLarge { what, limit: MAX_PADS });
-    }
     let index = |position: usize| u64::try_from(position).unwrap_or(u64::MAX);
-    let mut stacked = Vec::with_capacity(definition.pad_stacks.len());
-    for (offset, entry) in definition.pad_stacks.iter().enumerate() {
-        let Some(pad) = entry.surface_land() else {
-            return Err(CheckError::Malformed {
-                file: file.into(),
-                reason: "library.check does not yet capture unsupported explicit pad stacks".into(),
-            });
-        };
-        let paste = match resolve_surface_opening(&pad, &entry.stack, false).map_err(|reason| CheckError::Malformed { file: file.into(), reason })? {
-            ResolvedLandOpening::Default => None,
-            ResolvedLandOpening::Closed => Some(PasteAperture::Closed),
-            ResolvedLandOpening::Expanded(geometry) => Some(PasteAperture::Land(geometry)),
-        };
-        stacked.push((index(base.saturating_add(offset)), pad, paste));
-    }
-    let pads = definition.pads.iter().enumerate().map(|(position, pad)| (index(position), pad.clone(), None)).chain(stacked);
-    let holes = definition.non_plated_holes.iter().enumerate().map(|(position, hole)| (index(position), *hole));
-    capture_footprint(reference, source, pads, holes, work)
+    let pads = definition.pads.iter().enumerate().map(|(position, pad)| (index(position), pad));
+    let holes = definition.non_plated_holes.iter().enumerate().map(|(position, hole)| (index(position), hole));
+    capture_footprint(reference, source, pads, holes, definition.process, work)
 }
 
 /// Capture the pads and non-plated holes of a footprint authoring draft. Holes are not pads.
@@ -841,15 +783,15 @@ fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, C
     work.text(&item.library)?;
     work.text(&item.id)?;
     let pads = item.objects.iter().filter_map(|(id, primitive)| match primitive {
-        Primitive::Pad { pad } => Some((*id, pad.clone(), None)),
+        Primitive::Pad { pad } => Some((*id, pad)),
         _ => None,
     });
     let holes = item.objects.iter().filter_map(|(id, primitive)| match primitive {
-        Primitive::NonPlatedHole { hole } => Some((*id, *hole)),
+        Primitive::NonPlatedHole { hole } => Some((*id, hole)),
         _ => None,
     });
     let reference = Reference { library: item.library.clone(), id: item.id.clone(), revision: item.revision };
-    capture_footprint(reference, CaptureSource::Draft, pads, holes, work)
+    capture_footprint(reference, CaptureSource::Draft, pads, holes, item.process, work)
 }
 
 /// Refuse an oversized package, and charge all map entries before copying the map. Repeated
@@ -995,8 +937,7 @@ impl Capture {
                     let definition = catalog
                         .footprint(&target.library, &target.id, target.revision)
                         .ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: target.clone() })?;
-                    check_pad_stacks(&definition, file)?;
-                    let footprint = capture_definition(target.clone(), CaptureSource::Catalog, &definition, file, work)?;
+                    let footprint = capture_definition(target.clone(), CaptureSource::Catalog, &definition, work)?;
                     entry.insert(footprint);
                 }
                 packages.push(package);
@@ -1070,73 +1011,147 @@ fn by_number<'a>(pads: &'a [PadOccurrence], work: &mut Budget) -> Result<BTreeMa
     Ok(groups)
 }
 
-/// Radius of the rounded corners that make up a land or paste aperture outline: none for a
-/// rectangle, the authored radius for a rounded rectangle and half the shorter side for an oval
-/// or circle.
-fn land_corner_radius_nm(geometry: LandGeometry) -> f64 {
-    let half_short = geometry.width_nm.min(geometry.height_nm) as f64 / 2.;
-    match geometry.shape {
-        PadShape::Rectangle => 0.,
-        PadShape::RoundedRectangle => (geometry.corner_radius_nm as f64).clamp(0., half_short),
-        PadShape::Oval | PadShape::Circle => half_short,
-    }
+/// Exact perimeter of one closed planar boundary loop (line and arc segments) in nanometres.
+fn loop_perimeter_nm(edges: &[pcbcraft_geometry::planar::Edge]) -> f64 {
+    use pcbcraft_geometry::planar::Edge;
+    edges
+        .iter()
+        .enumerate()
+        .map(|(index, edge)| match *edge {
+            Edge::Line { start_nm } => {
+                let next = match edges[(index + 1) % edges.len()] {
+                    Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+                };
+                (next[0] - start_nm[0]).hypot(next[1] - start_nm[1])
+            }
+            Edge::Arc { radius_nm, sweep_rad, .. } => radius_nm * sweep_rad.abs(),
+        })
+        .sum()
 }
 
 /// Unrounded stencil area ratio of one paste aperture in thousandths: aperture area over wall
-/// area on a [`STENCIL_FOIL_NM`] foil.
-fn land_area_ratio_per_mille(geometry: LandGeometry) -> Option<f64> {
-    if geometry.width_nm <= 0 || geometry.height_nm <= 0 {
+/// area on a [`STENCIL_FOIL_NM`] foil. When an analytic paste opening splits into multiple
+/// islands, returns the smallest island's area ratio.
+fn land_area_ratio_per_mille(geometry: &LandGeometry) -> Option<f64> {
+    if !(1..=MAX_OFFSET_NM).contains(&geometry.width_nm) || !(1..=MAX_OFFSET_NM).contains(&geometry.height_nm) {
         return None;
     }
-    let (width, height, radius) = (geometry.width_nm as f64, geometry.height_nm as f64, land_corner_radius_nm(geometry));
     let foil = STENCIL_FOIL_NM as f64;
-    // For a circular outline, cancel π so equality does not depend on floating roundoff.
-    if width == height && radius == width / 2. {
-        return Some(1000. * width / (4. * foil));
+    match &geometry.shape {
+        PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Oval | PadShape::Circle => {
+            let (width, height) = (geometry.width_nm as f64, geometry.height_nm as f64);
+            let half_short = geometry.width_nm.min(geometry.height_nm) as f64 / 2.;
+            let radius = match geometry.shape {
+                PadShape::Rectangle => 0.,
+                PadShape::RoundedRectangle => (geometry.corner_radius_nm as f64).clamp(0., half_short),
+                PadShape::Oval | PadShape::Circle => half_short,
+                _ => unreachable!(),
+            };
+            // For a circular outline, cancel π so equality does not depend on floating roundoff.
+            if width == height && radius == width / 2. {
+                return Some(1000. * width / (4. * foil));
+            }
+            let area = width * height - (4. - std::f64::consts::PI) * radius * radius;
+            let perimeter = 2. * (width + height) - (8. - 2. * std::f64::consts::PI) * radius;
+            Some(1000. * area / (perimeter * foil))
+        }
+        PadShape::Polygon { points, stroke_nm } => {
+            if !PadShape::valid_polygon(points, *stroke_nm) {
+                return None;
+            }
+            let (mut twice_area, mut perimeter) = (0.0_f64, 0.0_f64);
+            for (index, &a) in points.iter().enumerate() {
+                let b = points[(index + 1) % points.len()];
+                twice_area += a.x_nm as f64 * b.y_nm as f64 - b.x_nm as f64 * a.y_nm as f64;
+                perimeter += ((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64);
+            }
+            let mut area = twice_area.abs() / 2.;
+            if *stroke_nm > 0 {
+                // Native validation permits positive stroke only on strictly convex polygons.
+                // Steiner's formula gives exact area and perimeter of the rounded offset.
+                let r = *stroke_nm as f64 / 2.;
+                area += perimeter * r + std::f64::consts::PI * r * r;
+                perimeter += 2. * std::f64::consts::PI * r;
+            }
+            (area > 0. && perimeter > 0.).then(|| 1000. * area / (perimeter * foil))
+        }
+        PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+            let material = geometry.shape.analytic_material([geometry.width_nm, geometry.height_nm]).ok()?;
+            material
+                .islands()
+                .filter_map(|island| {
+                    let area = island.area().ok()?.value_nm2;
+                    let boundaries = island.boundaries().ok()?;
+                    let perimeter: f64 = boundaries
+                        .iter()
+                        .flat_map(|boundary| std::iter::once(&boundary.outer).chain(boundary.holes.iter()))
+                        .map(|edges| loop_perimeter_nm(edges))
+                        .sum();
+                    (area > 0. && perimeter > 0.).then(|| 1000. * area / (perimeter * foil))
+                })
+                .reduce(f64::min)
+        }
     }
-    let area = width * height - (4. - std::f64::consts::PI) * radius * radius;
-    let perimeter = 2. * (width + height) - (8. - 2. * std::f64::consts::PI) * radius;
-    Some(1000. * area / (perimeter * foil))
 }
 
-/// Resolved paste apertures of one captured pad: explicit format-14 single-land stack openings,
-/// format-9 per-side paste overrides, or the default mounting copper land on a surface pad.
-fn paste_apertures(occurrence: &PadOccurrence) -> [Option<LandGeometry>; 2] {
-    if let Some(paste) = occurrence.paste {
-        return match paste {
-            PasteAperture::Closed => [None, None],
-            PasteAperture::Land(geometry) => [Some(geometry), None],
-        };
-    }
-    let pad = &occurrence.pad;
-    let mounting = match pad.pad_stack.as_ref().and_then(|stack| stack.mounting_paste) {
-        Some(LayerFeature::Omitted) => None,
-        Some(LayerFeature::Shape { land }) => Some(land.geometry),
-        None if pad.copper == CopperBinding::ComponentSide && pad.drill_nm.is_none() && pad.plated_slot.is_none() => {
-            pad.mounting_land().map(|land| land.geometry)
+/// Resolved paste apertures of one captured pad: explicit windowed paste openings (formats 15/21),
+/// per-side paste overrides (format 9+), process-derived paste offsets (format 14+), or the
+/// default mounting copper land on a surface pad.
+fn paste_apertures(pad: &RectPad, footprint_process: Option<Process>) -> Vec<LandGeometry> {
+    let mut apertures = Vec::new();
+    let valid_process = pad.process.is_none_or(Process::valid) && footprint_process.is_none_or(Process::valid);
+    let process = pad.process.unwrap_or_default().inherit(footprint_process.unwrap_or_default());
+    for mounting in [true, false] {
+        if let Some(stack) = &pad.pad_stack {
+            let openings = stack.paste_openings(mounting);
+            if !openings.is_empty() {
+                apertures.extend(openings.iter().map(|land| land.geometry.clone()));
+                continue;
+            }
+            let explicit = if mounting { &stack.mounting_paste } else { &stack.opposite_paste };
+            if let Some(feature) = explicit {
+                if let LayerFeature::Shape { land } = feature {
+                    apertures.push(land.geometry.clone());
+                }
+                continue;
+            }
         }
-        None => None,
-    };
-    let opposite = match pad.pad_stack.as_ref().and_then(|stack| stack.opposite_paste) {
-        Some(LayerFeature::Shape { land }) => Some(land.geometry),
-        Some(LayerFeature::Omitted) | None => None,
-    };
-    [mounting, opposite]
+        if mounting && pad.copper == CopperBinding::ComponentSide && pad.drill_nm.is_none() && pad.plated_slot.is_none() {
+            let Some(land) = pad.mounting_land() else {
+                continue;
+            };
+            if !(1..=MAX_OFFSET_NM).contains(&land.geometry.width_nm) || !(1..=MAX_OFFSET_NM).contains(&land.geometry.height_nm) {
+                continue;
+            }
+            if valid_process && (process.paste_margin_nm.unwrap_or(0) != 0 || process.paste_ratio_ppm.unwrap_or(0) != 0) {
+                if let Ok(Some(Some(derived))) = process.derived_aperture(pad, true, true) {
+                    apertures.push(derived.geometry);
+                }
+            } else {
+                apertures.push(land.geometry);
+            }
+        }
+    }
+    apertures
 }
 
 /// Minimum unrounded stencil area ratio across the resolved paste apertures of one pad.
-fn area_ratio_per_mille(occurrence: &PadOccurrence) -> Option<f64> {
-    paste_apertures(occurrence).into_iter().flatten().filter_map(land_area_ratio_per_mille).reduce(f64::min)
+fn area_ratio_per_mille(pad: &RectPad, footprint_process: Option<Process>) -> Option<f64> {
+    paste_apertures(pad, footprint_process).iter().filter_map(land_area_ratio_per_mille).reduce(f64::min)
 }
 
 /// Return the measured ring only when it is below the inclusive minimum. The contour compares
 /// the margin to the opening radius plus the minimum before producing the rounded report value.
 fn undersized_ring_nm(land: &Contour, center: Point, diameter: i64, minimum: i64) -> Option<i64> {
+    let margin = land.boundary_margin_nm(center);
+    if !margin.is_finite() {
+        return None;
+    }
     let compare = |ring| land.cmp_local_boundary_margin(center, diameter + 2 * ring);
     if compare(minimum) != Ordering::Less {
         return None;
     }
-    let estimate = (land.boundary_margin_nm(center) - diameter as f64 / 2.).floor() as i64;
+    let estimate = (margin - diameter as f64 / 2.).floor() as i64;
     // At bounded footprint scales the estimate can only mis-floor next to an integer.
     // Check both adjacent boundaries with the same predicate used for acceptance.
     Some(if compare(estimate) == Ordering::Less {
@@ -1149,7 +1164,7 @@ fn undersized_ring_nm(land: &Contour, center: Point, diameter: i64, minimum: i64
 }
 
 /// Minimum margin around the whole plated opening on one external copper contour. A slot's cap
-/// discs bound the ring of its connecting strip too, because the native land contour is convex.
+/// discs bound the ring of its connecting strip too, because a supported slotted land is convex.
 fn undersized_plated_ring_nm(pad: &RectPad, land: &Contour) -> Option<i64> {
     if let Some(slot) = pad.plated_slot {
         let slot = slot.resolve(pad.center, 0, false)?;
@@ -1176,7 +1191,7 @@ fn geometry_findings(footprint: &FootprintCapture, work: &Budget, listing: &mut 
         let pad_bytes = Budget::finding_bytes(&footprint.reference, &footprint.source, None, &occurrence.number, 1);
 
         let paste = RuleId::PadPasteAreaRatio;
-        if let Some(ratio) = area_ratio_per_mille(occurrence).filter(|ratio| paste.limit().broken_by(*ratio)) {
+        if let Some(ratio) = area_ratio_per_mille(&occurrence.pad, footprint.process).filter(|ratio| paste.limit().broken_by(*ratio)) {
             let value = ratio.floor() as i64;
             listing.offer(paste, pad_key, Some(&occ_ref), pad_bytes, || {
                 let subject =

@@ -1,4 +1,4 @@
-//! Geometry of finished plated obround holes, independent of the surrounding copper land.
+//! Geometry of finished obround holes, independent of the surrounding copper land.
 use super::{definition::MAX_OFFSET_NM, geometry::Contour};
 use crate::{
     CommandError,
@@ -90,7 +90,34 @@ impl PlatedSlot {
             [-half, half].map(|x| ((x * cos).round() as i64, (-x * sin).round() as i64))
         };
         let cap_centres = offsets.map(|(dx, dy)| Point { x_nm: center.x_nm + dx, y_nm: center.y_nm + dy });
-        Some(ResolvedPlatedSlot { cap_centres, width_nm: self.width_nm })
+        Some(ResolvedPlatedSlot { cap_centres, width_nm: self.width_nm, length_nm: self.length_nm })
+    }
+}
+
+/// A finished non-plated mechanical slot in footprint coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MechanicalSlot {
+    pub center: Point,
+    pub width_nm: i64,
+    pub length_nm: i64,
+    pub rotation_mdeg: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mounting_mask: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opposite_mask: bool,
+}
+
+impl MechanicalSlot {
+    pub(super) fn valid(self) -> bool {
+        (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&self.center.x_nm)
+            && (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&self.center.y_nm)
+            && PlatedSlot::new(self.width_nm, self.length_nm, self.rotation_mdeg).is_ok()
+    }
+
+    /// The slot's finished capsule at a placed centre, independent of plating.
+    pub fn resolve(self, center: Point, rotation: u16, bottom: bool) -> Option<ResolvedPlatedSlot> {
+        PlatedSlot::new(self.width_nm, self.length_nm, self.rotation_mdeg).ok()?.resolve(center, rotation, bottom)
     }
 }
 
@@ -99,6 +126,7 @@ impl PlatedSlot {
 pub struct ResolvedPlatedSlot {
     cap_centres: [Point; 2],
     width_nm: i64,
+    length_nm: i64,
 }
 
 impl ResolvedPlatedSlot {
@@ -115,6 +143,21 @@ impl ResolvedPlatedSlot {
     /// Diameter of both round caps and the perpendicular width of the straight section.
     pub fn width_nm(self) -> i64 {
         self.width_nm
+    }
+
+    /// Authored finished length before placement quantizes the cap centres.
+    pub fn length_nm(self) -> i64 {
+        self.length_nm
+    }
+
+    /// Opposite corners of an integer box enclosing both caps.
+    pub fn extents(self) -> [Point; 2] {
+        let [a, b] = self.cap_centres;
+        let radius = (self.width_nm + 1) / 2;
+        [
+            Point { x_nm: a.x_nm.min(b.x_nm) - radius, y_nm: a.y_nm.min(b.y_nm) - radius },
+            Point { x_nm: a.x_nm.max(b.x_nm) + radius, y_nm: a.y_nm.max(b.y_nm) + radius },
+        ]
     }
 
     /// The same capsule primitives used for board copper clearance and contact queries.

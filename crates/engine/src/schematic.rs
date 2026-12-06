@@ -7,6 +7,7 @@ mod designator_tests;
 pub(crate) mod wiring;
 
 pub mod fields;
+pub mod overlaps;
 pub mod pins;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 
@@ -165,6 +166,9 @@ pub struct SymbolDefinition {
     pub defaults: Option<crate::library::Defaults>,
     /// Explicit default category for symbol-only workflows; never inferred from names or drawings.
     pub category: Option<crate::library::parts::CategoryBinding>,
+    /// Where the drawing came from, such as a datasheet or another library. Only
+    /// `pcbcraft-symbol/9` carries it; it is descriptive and never fetched.
+    pub source: Option<crate::board::definition::Source>,
     pub(crate) reference_prefix: String,
     pub(crate) value: String,
     /// Logical terminals in native terminal order; geometry is the first appearance only.
@@ -233,6 +237,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            9 => crate::library::SYMBOL_FORMAT_V9,
             8 => crate::library::SYMBOL_FORMAT_V8,
             7 => crate::library::SYMBOL_FORMAT_V7,
             6 => crate::library::SYMBOL_FORMAT_V6,
@@ -411,9 +416,10 @@ impl PartInstance {
     }
 
     /// Publish component-owned fields independently of schematic placement geometry.
+    /// `value` is the stored text; `display_value` is the presentation text from [`Self::display_value`].
     pub(crate) fn inspect(&self) -> Value {
         let mut value = json!({"id": self.id(), "definition": self.definition.id, "definition_revision": self.definition.revision(),
-            "reference": self.reference, "value": self.value, "designator_locked": self.designator_locked, "metadata": self.metadata});
+            "reference": self.reference, "value": self.value, "display_value": self.display_value(),"designator_locked": self.designator_locked, "metadata": self.metadata});
         if let Some(part) = &self.part {
             value["part"] = part.inspect();
         }

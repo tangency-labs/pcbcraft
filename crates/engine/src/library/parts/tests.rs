@@ -149,68 +149,6 @@ fn package_maps_cover_every_terminal_and_pad_once() {
     assert!(package.validate_definitions(&symbol, &footprint).is_err());
 }
 
-/// Convert the resistor fixture's surface lands to pad stacks without changing its identity.
-/// An off-center land exercises the unsupported-geometry boundary.
-fn resistor_with_pad_stacks(text: &str, land_offset_nm: i64) -> Result<String, String> {
-    let mut native: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    let stacks: Vec<serde_json::Value> = native["pads"]
-        .as_array()
-        .ok_or("Resistor fixture has no pad array.")?
-        .iter()
-        .map(|pad| {
-            json!({"number":pad["number"],"center":pad["center"],"stack":{"lands":{
-                "component_side":{"shape":"rect","size_x_nm":pad["width_nm"],"size_y_nm":pad["height_nm"],"offset_x_nm":land_offset_nm},"inner":"none","opposite_side":"none"}}})
-        })
-        .collect();
-    native["format"] = json!(crate::board::definition::CURRENT_FORMAT);
-    native["pads"] = json!([]);
-    native["pad_stacks"] = json!(stacks);
-    Ok(native.to_string())
-}
-
-/// A package maps supported stacks by their stored pad numbers, but refuses offset lands.
-#[test]
-fn package_maps_single_land_stacks_and_refuses_offset_lands() -> Result<(), String> {
-    let docs = documents();
-    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"])?;
-    let part = PartDefinition::read(&docs["parts/resistor.json"])?;
-    let package = part.packages.get("0603").ok_or("Resistor fixture has no 0603 package.")?;
-    let read = |offset| crate::board::definition::read_saved(resistor_with_pad_stacks(&docs["footprints/resistor-0603.json"], offset)?.as_bytes());
-    let centered = read(0)?;
-    package.validate_definitions(&symbol, &centered)?;
-    let offset = read(1)?;
-    let error = package.validate_definitions(&symbol, &offset).unwrap_err();
-    assert!(error.contains("cannot be used in projects or boards yet"), "{error}");
-    Ok(())
-}
-
-/// The catalog enforces footprint usability even for a package with no symbol or terminal map.
-/// Each case uses its own catalog because the fixtures share an immutable footprint revision.
-#[test]
-fn catalog_refuses_an_unsupported_pad_stack_package_without_a_symbol() -> Result<(), String> {
-    let mut docs = documents();
-    let mut part = PartDefinition::read(&docs["parts/resistor.json"])?;
-    part.symbol = None;
-    for package in part.packages.values_mut() {
-        package.mapping.clear();
-    }
-    docs.insert("parts/resistor.json".into(), part.encode()?);
-    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
-    let mut legacy_catalog = Catalog::default();
-    legacy_catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
-    let resolved = legacy_catalog.resolve_part(&reference)?;
-    assert!(resolved.symbol.is_none() && resolved.footprints.contains_key("0603"));
-
-    let path = "footprints/resistor-0603.json";
-    let native = resistor_with_pad_stacks(&docs[path], 1)?;
-    docs.insert(path.into(), native);
-    let mut pad_stack_catalog = Catalog::default();
-    pad_stack_catalog.install("demo", Arc::new(NativeSource::load(&docs)?))?;
-    let error = pad_stack_catalog.resolve_part(&reference).unwrap_err();
-    assert!(error.starts_with("Package 0603:") && error.contains("cannot be used in projects or boards yet"), "{error}");
-    Ok(())
-}
-
 /// A package's independent unconnected-pad vector accepts 1,024 unique pads and names the next count.
 #[test]
 fn package_unconnected_pad_vector_stops_at_the_footprint_limit() {
@@ -720,4 +658,54 @@ fn part_description_and_keywords_are_searchable_but_links_are_not() {
         assert!(catalog.search(query, Some(Kind::Part)).is_empty(), "{query}");
     }
     assert_eq!(catalog.search("low-noise", Some(Kind::Symbol)).len(), 0);
+}
+
+/// A fixed quantity written `"1.0"` is refused with the parameter, the rule and the canonical
+/// spelling, and that reason reaches the load problems, `library.check` and
+/// `library.resolve_part` instead of a bare "Unavailable" (#877). `"1"` and `"2.5"` resolve.
+#[test]
+fn noncanonical_fixed_quantity_reports_why_the_part_is_unavailable() {
+    use crate::CommandError;
+    use std::sync::atomic::AtomicBool;
+    let with_resistance = |value: &str| {
+        let mut docs = documents();
+        let mut part: serde_json::Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+        part["fixed_parameters"] = json!({"pcbcraft:resistance": {"type":"quantity","value":value,"unit":"Ohm"}});
+        docs.insert("parts/resistor.json".into(), part.to_string());
+        docs
+    };
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    for accepted in ["1", "2.5"] {
+        let mut session = crate::Session::default();
+        session.execute("library.load_source", &json!({"source":"parts-demo","documents":with_resistance(accepted)})).unwrap();
+        session.execute("library.resolve_part", &reference).unwrap();
+    }
+
+    let docs = with_resistance("1.0");
+    let reason = "Fixed parameter pcbcraft:resistance (unit \"Ohm\"): Quantity value \"1.0\" is not a canonical decimal; write \"1\"";
+    let source = NativeSource::load(&docs).unwrap();
+    assert!(
+        source.problems().iter().any(|problem| problem.starts_with("parts/resistor.json: ") && problem.contains(reason)),
+        "{:?}",
+        source.problems()
+    );
+
+    let mut session = crate::Session::default();
+    let loaded = session.execute("library.load_source", &json!({"source":"parts-demo","documents":docs.clone()})).unwrap();
+    let listed = loaded.as_array().unwrap().iter().find(|s| s["library"] == "parts-demo").unwrap();
+    assert!(listed["problems"].as_array().unwrap().iter().any(|problem| problem.as_str().unwrap().contains(reason)), "{listed}");
+
+    let Err(CommandError::InvalidParams(resolve)) = session.execute("library.resolve_part", &reference) else { panic!("1.0 must not resolve") };
+    assert!(resolve.starts_with("Unavailable Part parts-demo/resistor r1: parts/resistor.json: ") && resolve.contains(reason), "{resolve}");
+
+    let checked = session.library_check_job().run(&json!({"documents":docs}), Arc::new(AtomicBool::new(false)));
+    let Err(CommandError::InvalidParams(check)) = checked else { panic!("library.check must refuse 1.0: {checked:?}") };
+    assert!(check.starts_with("parts/resistor.json: ") && check.contains(reason), "{check}");
+
+    let Err(CommandError::InvalidParams(missing)) =
+        session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":"resistor","definition_revision":2}))
+    else {
+        panic!("an absent revision must not resolve")
+    };
+    assert_eq!(missing, "Unavailable Part parts-demo/resistor r2.");
 }

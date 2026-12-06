@@ -1,7 +1,7 @@
 //! Native part relationships are edited here; geometry remains in the drawing editors.
 use super::*;
 use pcbcraft_engine::library::parts::{
-    Category, FieldType, MAX_DESCRIPTION_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_LINK_LABEL_CHARS, MAX_LINKS, Package, PartDefinition, PartLink,
+    Category, FieldType, MAX_DESCRIPTION_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_LINK_LABEL_CHARS, MAX_LINKS, PartDefinition, PartLink,
     Value as TypedValue,
 };
 use std::{collections::BTreeSet, sync::Arc};
@@ -203,7 +203,7 @@ impl PcbApp {
         let next = if let Some(part) = open_orderable {
             Record::new_orderable(self.session.libraries(), part).and_then(|record| self.library_editors.open_part(record, false, None)).map(Some)
         } else if let Some(record) = edit_orderable {
-            self.library_editors.open_part(record, true, None).map(Some)
+            self.edit_orderable_document(record).map(Some)
         } else {
             Ok(None)
         };
@@ -750,53 +750,6 @@ fn typed_fields(
         }
     });
 }
-/// Lookup state for one render of the selected package, separate from its editable draft.
-struct MappingIndex<'a> {
-    native: BTreeSet<&'a str>,
-    terminal_by_pad: BTreeMap<&'a str, &'a str>,
-}
-
-impl<'a> MappingIndex<'a> {
-    /// Consume footprint IDs once and reverse the draft map once. For an invalid draft,
-    /// keep the first terminal in map order ahead of any unconnected entry, as in the form.
-    fn new(native: impl Iterator<Item = &'a str>, package: &'a Package) -> Self {
-        let native = native.collect();
-        let mut terminal_by_pad = BTreeMap::new();
-        for (terminal, pads) in &package.mapping {
-            for pad in pads {
-                terminal_by_pad.entry(pad.as_str()).or_insert(terminal.as_str());
-            }
-        }
-        for pad in &package.unconnected_pads {
-            terminal_by_pad.entry(pad.as_str()).or_insert("__nc");
-        }
-        Self { native, terminal_by_pad }
-    }
-
-    /// Retain a row for each old assignment, even when the footprint no longer contains it.
-    fn display_pads(&self) -> Vec<String> {
-        let mut pads: Vec<_> = self
-            .native
-            .iter()
-            .copied()
-            .chain(self.terminal_by_pad.keys().copied().filter(|pad| !self.native.contains(pad)))
-            .map(str::to_owned)
-            .collect();
-        pcbcraft_engine::authoring::natural_sort(&mut pads);
-        pads
-    }
-
-    /// Selection can point at a native pad or a still-visible removed assignment.
-    fn contains(&self, pad: &str) -> bool {
-        self.native.contains(pad) || self.terminal_by_pad.contains_key(pad)
-    }
-
-    /// Look up a terminal or the explicit unconnected sentinel; a missing entry is unassigned.
-    fn terminal(&self, pad: &str) -> &str {
-        self.terminal_by_pad.get(pad).copied().unwrap_or_default()
-    }
-}
-
 /// Choose physical packages independently of schematic symbols. When a symbol is present,
 /// each pad is explicitly assigned or marked unconnected; geometry never infers a mapping.
 /// Retained assignments to removed pads remain visible until explicitly removed during review.
@@ -843,145 +796,71 @@ fn package_form(ui: &mut egui::Ui, part: &mut PartDefinition, doc: &mut Document
     let Some(footprint) = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision) else { return };
     let Some(symbol) = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision)) else { return };
     properties::section(ui, "Pin mapping");
-    let index = MappingIndex::new(footprint.pad_centers().map(|(number, _)| number), package);
-    let pads = index.display_pads();
-    if doc.selected_pad.as_ref().is_some_and(|pad| !index.contains(pad)) {
+    let mut pads: Vec<_> = footprint.pads.iter().map(|pad| pad.number.clone()).collect();
+    let removed: std::collections::BTreeSet<_> =
+        package.mapping.values().flatten().chain(&package.unconnected_pads).filter(|pad| !pads.contains(pad)).cloned().collect();
+    pads.extend(removed.iter().cloned());
+    pcbcraft_engine::authoring::natural_sort(&mut pads);
+    if doc.selected_pad.as_ref().is_some_and(|pad| !pads.contains(pad)) {
         doc.selected_pad = None;
     }
-    let mut options = vec![("", "Unassigned".into()), ("__nc", "Unconnected".into())];
-    options.extend(
-        symbol
-            .pins()
-            .iter()
-            .map(|pin| (pin.number.as_str(), format!("{}{}", pin.number, pin.name.as_ref().map(|name| format!(" · {name}")).unwrap_or_default()))),
-    );
-    options[2..].sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(a.0, b.0));
-    let labels: BTreeMap<_, _> = options.iter().rev().map(|(id, name)| (*id, name.as_str())).collect();
-    let mut edit = None;
     pcbcraft_chrome::part_form::mapping(ui, &pads, &mut doc.selected_pad, |ui, pad| {
-        if !index.native.contains(pad) {
+        if removed.contains(pad) {
             ui.horizontal(|ui| {
                 ui.label("Removed pad");
                 let response = controls::button(ui, "Remove assignment");
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("Remove assignment for pad {pad}")));
                 if response.clicked() {
-                    edit = Some((pad.to_owned(), String::new()));
+                    for pads in package.mapping.values_mut() {
+                        pads.retain(|p| p != pad);
+                    }
+                    package.mapping.retain(|_, pads| !pads.is_empty());
+                    package.unconnected_pads.retain(|p| p != pad);
                 }
             });
             return;
         }
-        let before = index.terminal(pad);
-        let selected = labels.get(before).copied().unwrap_or("Unassigned");
+        let mut terminal = package
+            .mapping
+            .iter()
+            .find(|(_, pads)| pads.iter().any(|p| p == pad))
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| if package.unconnected_pads.iter().any(|p| p == pad) { "__nc".into() } else { String::new() });
+        let before = terminal.clone();
+        let mut options = vec![("", "Unassigned".into()), ("__nc", "Unconnected".into())];
+        options.extend(
+            symbol.pins().iter().map(|pin| {
+                (pin.number.as_str(), format!("{}{}", pin.number, pin.name.as_ref().map(|name| format!(" · {name}")).unwrap_or_default()))
+            }),
+        );
+        options[2..].sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(a.0, b.0));
+        let selected = options.iter().find(|(id, _)| *id == terminal).map(|(_, name)| name.as_str()).unwrap_or("Unassigned");
         let response = controls::Choice::from_id_salt(ui.scope_id().with(pad))
             .selected_text(selected)
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for (id, name) in &options {
-                    if pcbcraft_chrome::MenuItem::new(name).choice(*id == before).show(ui) && *id != before {
-                        edit = Some((pad.to_owned(), (*id).to_owned()));
+                    if pcbcraft_chrome::MenuItem::new(name).choice(*id == terminal).show(ui) {
+                        terminal = (*id).into();
                     }
                 }
             })
             .response;
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), format!("Terminal for pad {pad}")));
-    });
-    if let Some((pad, terminal)) = edit {
-        for pads in package.mapping.values_mut() {
-            pads.retain(|p| p != &pad);
-        }
-        package.mapping.retain(|_, pads| !pads.is_empty());
-        package.unconnected_pads.retain(|p| p != &pad);
-        if terminal == "__nc" {
-            package.unconnected_pads.push(pad);
-            package.unconnected_pads.sort();
-        } else if !terminal.is_empty() {
-            let pads = package.mapping.entry(terminal).or_default();
-            pads.push(pad);
-            pads.sort();
-        }
-    }
-}
-
-#[cfg(test)]
-mod mapping_tests {
-    use super::*;
-    use pcbcraft_engine::library::sources::NativeSource;
-    use serde_json::{Value, json};
-    use std::cell::Cell;
-
-    /// The form's view model reads all 1,024 native stack IDs once. A complete mapping
-    /// and a draft with only stale assignments both support indexed selection and lookup.
-    #[test]
-    fn package_mapping_indexes_a_full_stack_footprint() {
-        const COUNT: usize = 1024;
-        let pads: Vec<_> = (1..=COUNT).map(|n| n.to_string()).collect();
-        let stacks: Vec<Value> = pads
-            .iter()
-            .enumerate()
-            .map(|(i, id)| {
-                json!({
-                    "number":id,"center":{"x_nm":i*100_000,"y_nm":0},"stack":{"lands":{
-                        "component_side":{"shape":"rect","size_x_nm":60_000,"size_y_nm":40_000},"inner":"none","opposite_side":"none"}}
-                })
-            })
-            .collect();
-        let license = "MIT OR Apache-2.0";
-        let documents = BTreeMap::from([
-            ("library.json".into(), json!({"format":"pcbcraft-library/1","id":"index-test","name":"Index test","license":license}).to_string()),
-            (
-                "footprints/grid.json".into(),
-                json!({"format":"pcbcraft-footprint/14","library":"index-test","id":"grid","revision":1,
-                "name":"Grid","license":license,"source":{"kind":"original","reference":"Index test","locator":"synthetic"},
-                "pads":[],"pad_stacks":stacks,"graphics":[]})
-                .to_string(),
-            ),
-        ]);
-        let mut catalog = Catalog::default();
-        catalog.install("test", Arc::new(NativeSource::load(&documents).unwrap())).unwrap();
-        let footprint = catalog.footprint("index-test", "grid", 1).unwrap();
-        for stale in [false, true] {
-            let mapped = |i: usize| if stale { format!("old-{}", i + 1) } else { pads[i].clone() };
-            let package = Package {
-                name: "Grid".into(),
-                footprint: Reference { library: "index-test".into(), id: "grid".into(), revision: 1 },
-                mapping: BTreeMap::from([("1".into(), (0..COUNT / 2).map(mapped).collect())]),
-                unconnected_pads: (COUNT / 2..COUNT).map(mapped).collect(),
-            };
-            package.validate().unwrap();
-            let reads = Cell::new(0);
-            let index = MappingIndex::new(
-                footprint.pad_centers().map(|(id, _)| {
-                    reads.set(reads.get() + 1);
-                    id
-                }),
-                &package,
-            );
-            assert_eq!(index.native.len(), COUNT);
-            assert_eq!(index.terminal_by_pad.len(), COUNT);
-            let rows = index.display_pads();
-            assert_eq!(rows.len(), if stale { COUNT * 2 } else { COUNT });
-            assert_eq!(&rows[..COUNT], pads.as_slice());
-            for (i, id) in pads.iter().enumerate() {
-                assert!(index.contains(id));
-                assert_eq!(
-                    index.terminal(id),
-                    if stale {
-                        ""
-                    } else if i < COUNT / 2 {
-                        "1"
-                    } else {
-                        "__nc"
-                    }
-                );
-                if stale {
-                    let id = mapped(i);
-                    assert!(index.contains(&id));
-                    assert!(!index.native.contains(id.as_str()));
-                    assert_eq!(index.terminal(&id), if i < COUNT / 2 { "1" } else { "__nc" });
-                }
+        if terminal != before {
+            for pads in package.mapping.values_mut() {
+                pads.retain(|p| p != pad);
             }
-            assert!(!index.contains("missing"));
-            assert_eq!(reads.get(), COUNT, "display, selection and reverse lookup must not reread the footprint list");
+            package.mapping.retain(|_, pads| !pads.is_empty());
+            package.unconnected_pads.retain(|p| p != pad);
+            if terminal == "__nc" {
+                package.unconnected_pads.push(pad.into());
+                package.unconnected_pads.sort();
+            } else if !terminal.is_empty() {
+                let pads = package.mapping.entry(terminal).or_default();
+                pads.push(pad.into());
+                pads.sort();
+            }
         }
-    }
+    });
 }

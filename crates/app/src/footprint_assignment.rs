@@ -51,7 +51,7 @@ impl Mounting {
 
 /// Through-hole footprints have at least one all-copper pad (circular drill or plated slot).
 fn is_through_hole(definition: &FootprintDefinition) -> bool {
-    definition.board_pads().any(|(_, p)| p.copper == CopperBinding::AllCopper)
+    definition.pads.iter().any(|p| p.copper == CopperBinding::AllCopper)
 }
 
 fn mounting_label(definition: &FootprintDefinition) -> &'static str {
@@ -88,7 +88,7 @@ impl Edit {
         let text = format!("{} {} {}", d.library, d.id, d.name).to_lowercase();
         (self.library.is_empty() || self.library == d.library)
             && self.query.split_whitespace().all(|word| text.contains(&word.to_lowercase()))
-            && (!self.compatible || pin_count == Some(d.pad_centers().count()))
+            && (!self.compatible || pin_count == Some(d.pads.len()))
             && self.mounting.matches(d)
     }
 
@@ -347,7 +347,7 @@ impl PcbApp {
                                     let detail = format!(
                                         "{} · {} pads · {} · r{}",
                                         definition.library,
-                                        definition.pad_centers().count(),
+                                        definition.pads.len(),
                                         mounting_label(&definition),
                                         definition.revision
                                     );
@@ -400,13 +400,13 @@ impl PcbApp {
                                         let mut pins: Vec<_> = component.definition.pins().iter().collect();
                                         pins.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(&a.number, &b.number));
                                         let numbers: std::collections::BTreeSet<_> = pins.iter().map(|p| p.number.as_str()).collect();
-                                        let pads: std::collections::BTreeSet<_> = definition.pad_centers().map(|(number, _)| number).collect();
+                                        let pads: std::collections::BTreeSet<_> = definition.pads.iter().map(|p| p.number.as_str()).collect();
                                         form::mapping_header(ui);
                                         let multiple = pads.len() > numbers.len()
                                             || !edit.unconnected_pads.is_empty()
                                             || edit.mapping.values().any(|ids| ids.pads().len() > 1);
                                         let mut options: Vec<_> =
-                                            definition.pad_centers().map(|(number, _)| (number, format!("Pad {number}"))).collect();
+                                            definition.pads.iter().map(|pad| (pad.number.as_str(), format!("Pad {}", pad.number))).collect();
                                         options.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(a.0, b.0));
                                         for pin in pins {
                                             let mapped = edit.mapping.entry(pin.number.clone()).or_insert_with(|| PadIds::Many(Vec::new()));

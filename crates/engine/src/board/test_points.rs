@@ -175,7 +175,7 @@ impl Location {
             Target::Pad(pad) => {
                 let index = board.footprints.binary_search_by_key(&pad.footprint, |placement| placement.id).ok()?;
                 let definition = board.definition_for(board.footprints.get(index)?)?;
-                definition.pad_centers().any(|(number, _)| number == pad.number.as_str()).then_some(Self::Pad(index, pad.number))
+                definition.pads.iter().any(|land| land.number == pad.number.as_str()).then_some(Self::Pad(index, pad.number))
             }
             Target::Via(id) => Some(Self::Via(board.vias.binary_search_by_key(&id, |via| via.id).ok()?)),
         }

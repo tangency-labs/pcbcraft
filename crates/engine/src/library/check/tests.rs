@@ -490,21 +490,19 @@ fn unsupported_or_mismatched_format_is_an_error() {
     }
 }
 
-/// The current footprint format and historical format 7 accept an orientation statement;
-/// historical format 6 remains readable without one but cannot carry it.
+/// The current footprint format accepts an orientation statement; historical format 6
+/// remains readable without one but cannot carry it.
 #[test]
 fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::board::definition::{MIXED_HOLES_FORMAT, ORIENTATION_FORMAT};
+    use crate::board::definition::MIXED_HOLES_FORMAT;
 
     let mut fixture = fixture();
     let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    definition["format"] = json!(CURRENT_FORMAT);
     definition["orientation"] = json!({"polarized":true,"pin_1":"1","zero":"ipc-7351"});
-    for format in [ORIENTATION_FORMAT, CURRENT_FORMAT] {
-        definition["format"] = json!(format);
-        let docs = edited(&fixture, |_| definition.to_string());
-        let report = fixture.session.execute(CHECK, &json!({"documents":docs}))?;
-        assert_eq!(report["findings"], json!([]), "{format}");
-    }
+    let current = edited(&fixture, |_| definition.to_string());
+    let report = fixture.session.execute(CHECK, &json!({"documents":current}))?;
+    assert_eq!(report["findings"], json!([]));
 
     definition["format"] = json!(MIXED_HOLES_FORMAT);
     let invalid = edited(&fixture, |_| definition.to_string());
@@ -517,110 +515,6 @@ fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<d
     let historical = edited(&fixture, |_| definition.to_string());
     let capture = Capture::from_documents(&historical, &catalog).map_err(|error| error.to_string())?;
     assert!(check(&capture).is_clean());
-    Ok(())
-}
-
-/// Format 14 footprints with supported single-land surface `pad_stacks` are captured and checked
-/// (both transported and catalog-referenced), including their resolved paste openings, while
-/// unsupported explicit `pad_stacks` remain refused instead of being silently ignored.
-#[test]
-fn explicit_pad_stacks_capture_supported_surface_lands_and_refuse_unsupported() -> Result<(), Box<dyn std::error::Error>> {
-    let mut fixture = fixture();
-    let make_stack = |number: &str, size_nm: i64, paste: Value| {
-        json!({
-            "number": number,
-            "center": {"x_nm": 4_000_000, "y_nm": 0},
-            "stack": {
-                "lands": {
-                    "component_side": {"shape": "rect", "size_x_nm": size_nm, "size_y_nm": size_nm},
-                    "inner": "none",
-                    "opposite_side": "none"
-                },
-                "paste": {"component_side": paste}
-            }
-        })
-    };
-
-    // Single-land surface stack with default rule paste, negative expansion shrinking below 0.66,
-    // closed paste (mode none or shrinkage to <= 0), and positive expansion restoring > 0.66.
-    let cases = [
-        (400_000, json!({"mode": "rule"}), vec![]),
-        (400_000, json!({"mode": "expansion", "from": "pad", "expansion_nm": -75_000}), vec![("4".into(), 500)]),
-        (250_000, json!({"mode": "none"}), vec![]),
-        (250_000, json!({"mode": "expansion", "from": "pad", "expansion_nm": -125_000}), vec![]),
-        (250_000, json!({"mode": "expansion", "from": "pad", "expansion_nm": 75_000}), vec![]),
-    ];
-    let mut digests = BTreeSet::new();
-    for (size_nm, paste, expected) in cases {
-        let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-        definition["format"] = json!(CURRENT_FORMAT);
-        definition["pad_stacks"] = json!([make_stack("4", size_nm, paste.clone())]);
-        let docs = edited(&fixture, |_| definition.to_string());
-        let capture = Capture::from_documents(&docs, &Catalog::default())?;
-        digests.insert(capture.digest().to_owned());
-        let report = check(&capture);
-        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), expected, "size={size_nm}, paste={paste}");
-    }
-    assert!(digests.len() >= 4, "resolved paste opening changes capture_digest");
-
-    // Duplicate pad number across `pads` and `pad_stacks` is caught, and catalog-referenced
-    // supported stacks are checked identically.
-    let mut dup_def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    dup_def["format"] = json!(CURRENT_FORMAT);
-    dup_def["pad_stacks"] = json!([make_stack("3", 400_000, json!({"mode": "rule"}))]);
-    let dup_report = check(&Capture::from_documents(&edited(&fixture, |_| dup_def.to_string()), &Catalog::default())?);
-    assert_eq!(rules(&dup_report), [RuleId::PadNumberRepeated]);
-
-    let mut cat_def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    cat_def["format"] = json!(CURRENT_FORMAT);
-    cat_def["pad_stacks"] = json!([make_stack("4", 250_000, json!({"mode": "rule"}))]);
-    let cat_docs = edited(&fixture, |_| cat_def.to_string());
-    let mut stacked_session = Session::default();
-    stacked_session.execute(LOAD, &json!({"source":"stacked-fixture","documents":cat_docs}))?;
-    let cat_capture = Capture::from_part_record(fixture.part_editor.record(), &Documents::new(), stacked_session.libraries())?;
-    let cat_report = check(&cat_capture);
-    assert_eq!(measured(&cat_report, RuleId::PadPasteAreaRatio), [("4".into(), 500)]);
-
-    // Unsupported explicit pad stacks (here a plated through-hole stack) remain refused both in
-    // transported documents and when resolved from a loaded library catalog.
-    let mut unsupported: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    unsupported["format"] = json!(CURRENT_FORMAT);
-    unsupported["pad_stacks"] = json!([{
-        "number": "4",
-        "center": {"x_nm": 4_000_000, "y_nm": 0},
-        "stack": {
-            "hole": {"shape": "circle", "diameter_nm": 800_000, "plating": "plated"},
-            "lands": {
-                "component_side": {"shape": "circle", "size_x_nm": 1_200_000, "size_y_nm": 1_200_000},
-                "inner": "same",
-                "opposite_side": "same"
-            }
-        }
-    }]);
-    let with_unsupported = edited(&fixture, |_| unsupported.to_string());
-    let err = Capture::from_documents(&with_unsupported, &Catalog::default()).unwrap_err();
-    assert!(
-        matches!(&err, CheckError::Malformed { file, reason } if file == &fixture.footprint_path && reason.contains("pad stacks")),
-        "expected unsupported pad_stacks refusal, got {err:?}"
-    );
-    let cmd_err = fixture.session.execute(CHECK, &json!({"documents":with_unsupported})).unwrap_err();
-    assert!(matches!(&cmd_err, crate::CommandError::InvalidParams(reason) if reason.contains("pad stacks")), "{cmd_err:?}");
-
-    let mut unsupported_session = Session::default();
-    unsupported_session.execute(LOAD, &json!({"source":"unsupported-stacked-fixture","documents":with_unsupported}))?;
-    let catalog_err = Capture::from_part_record(fixture.part_editor.record(), &Documents::new(), unsupported_session.libraries()).unwrap_err();
-    assert!(
-        matches!(&catalog_err, CheckError::Malformed { file, reason } if file == "record" && reason.contains("pad stacks")),
-        "expected catalog unsupported pad_stacks refusal, got {catalog_err:?}"
-    );
-
-    // Combined pads + pad_stacks exceeding MAX_PADS fails with TooLarge, not Malformed.
-    let mut over: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    over["format"] = json!(CURRENT_FORMAT);
-    let extra = MAX_PADS - over["pads"].as_array().unwrap().len() + 1;
-    over["pad_stacks"] = Value::Array((0..extra).map(|i| make_stack(&format!("S{i}"), 400_000, json!({"mode": "rule"}))).collect());
-    let over_err = Capture::from_documents(&edited(&fixture, |_| over.to_string()), &Catalog::default()).unwrap_err();
-    assert!(matches!(over_err, CheckError::TooLarge { limit: MAX_PADS, .. }), "got {over_err:?}");
     Ok(())
 }
 
@@ -676,6 +570,39 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     assert_eq!(
         Capture::from_documents(&edited(&fixture, |_| v9_missing.to_string()), &catalog),
         Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+    Ok(())
+}
+
+/// Footprint format 21 accepts optional assembly label settings and per-layer pad stacks;
+/// earlier footprint formats refuse `assembly_label`.
+#[test]
+fn transported_footprint_assembly_label_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT};
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    let mut current: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    current["format"] = json!(CURRENT_FORMAT);
+    current["assembly_label"] = json!({"rotation": 90});
+    current["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let current_docs = edited(&fixture, |_| current.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":current_docs}))?["findings"], json!([]));
+
+    let mut v9 = current.clone();
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+
+    let mut v7 = current;
+    v7["format"] = json!(ORIENTATION_FORMAT);
+    v7["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("pad_stack");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v7.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ORIENTATION_FORMAT.into() })
     );
     Ok(())
 }
@@ -1289,7 +1216,7 @@ fn package_distinct_pad_limit_is_enforced_without_blocking_repeated_pads() {
 fn non_plated_holes_are_not_pad_occurrences() {
     let mut fixture = fixture();
     let editor = &mut fixture.footprint_editor;
-    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000 };
+    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let manifest = fixture.documents["library.json"].clone();
@@ -1307,7 +1234,7 @@ fn non_plated_holes_are_not_pad_occurrences() {
     }
 }
 
-/// Repeated-pad findings sort by footprint identity and pad number, regardless of document insertion order.
+/// Reports sort by rule and exact identity, not by document path, insertion or authored order.
 #[test]
 fn findings_order_is_independent_of_document_order() {
     let fixture = fixture();
@@ -2279,9 +2206,16 @@ fn land(number: &str, x_nm: i64, (width_nm, height_nm): (i64, i64), shape: PadSh
         corner_radius_nm: 0,
         drill_nm,
         plated_slot: None,
+        machining: Vec::new(),
         opposite_copper: None,
         pad_stack: None,
+        process: None,
     }
+}
+
+/// A simple circular non-plated hole with no post-machining operations.
+fn npth(center: Point, diameter_nm: i64) -> CircularNpth {
+    CircularNpth { center, diameter_nm, machining: Vec::new() }
 }
 
 /// The fixture footprint editor with more lands and non-plated holes inserted by ordinary
@@ -2292,7 +2226,7 @@ fn drawn(pads: &[RectPad], holes: &[CircularNpth]) -> crate::authoring::Session 
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad: pad.clone() } }).unwrap();
     }
     for hole in holes {
-        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole: *hole } }).unwrap();
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole: hole.clone() } }).unwrap();
     }
     editor
 }
@@ -2400,7 +2334,7 @@ fn geometry_limits_are_exact_at_the_boundary() {
 /// offset and the ring falls to 0.10 mm. A hole outside every land has no ring.
 #[test]
 fn ring_around_a_non_plated_hole_follows_land_rotation() {
-    let hole = |x_nm| CircularNpth { center: Point { x_nm, y_nm: 0 }, diameter_nm: 1_000_000 };
+    let hole = |x_nm| npth(Point { x_nm, y_nm: 0 }, 1_000_000);
     let centred = land("4", 4_000_000, (1_200_000, 1_200_000), PadShape::Circle, None);
     let offset = land("5", 8_000_000, (2_000_000, 1_400_000), PadShape::Rectangle, None);
     let turned = RectPad { rotation: 90, ..land("6", 12_000_000, (2_000_000, 1_400_000), PadShape::Rectangle, None) };
@@ -2425,7 +2359,7 @@ fn circular_openings_use_native_odd_rectangle_edges() {
     let plated = |diameter| land("4", 4_000_000, (1_100_001, 2_000_000), PadShape::Rectangle, Some(diameter));
     let surface = land("5", 8_000_000, (1_300_001, 2_000_000), PadShape::Rectangle, None);
     for (diameter, expected) in [(1_000_000, None), (1_000_001, Some((49_999, 149_999)))] {
-        let hole = CircularNpth { center: surface.center, diameter_nm: diameter };
+        let hole = npth(surface.center, diameter);
         let item = drawn(&[plated(diameter), surface.clone()], &[hole]).snapshot();
         let report = check(&Capture::from_item(&item).unwrap());
         let results: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
@@ -2443,7 +2377,7 @@ fn circular_openings_use_native_odd_rectangle_edges() {
 fn circular_non_plated_ring_detects_a_tangential_one_nanometre_move() {
     let pad = RectPad { rotation: 137, ..land("4", 4_000_000, (2_600_000, 2_600_000), PadShape::Circle, None) };
     for (y_nm, expected) in [(0, vec![]), (1, vec![149_999])] {
-        let hole = CircularNpth { center: Point { x_nm: 4_650_000, y_nm }, diameter_nm: 1_000_000 };
+        let hole = npth(Point { x_nm: 4_650_000, y_nm }, 1_000_000);
         let item = drawn(std::slice::from_ref(&pad), &[hole]).snapshot();
         let report = check(&Capture::from_item(&item).unwrap());
         let rings: Vec<_> = measured(&report, RuleId::HoleAnnularRingNonPlated).into_iter().map(|(_, value)| value).collect();
@@ -2462,7 +2396,7 @@ fn rotated_non_plated_ring_passes_at_the_minimum_but_not_below() {
         (circle, Point { x_nm: 12_300_000, y_nm: 400_000 }, Point { x_nm: 12_300_001, y_nm: 400_000 }),
     ] {
         for (center, expected) in [(exact, vec![]), (below, vec![149_999])] {
-            let hole = CircularNpth { center, diameter_nm: 1_000_000 };
+            let hole = npth(center, 1_000_000);
             let item = drawn(std::slice::from_ref(&pad), &[hole]).snapshot();
             let report = check(&Capture::from_item(&item).unwrap());
             let rings: Vec<_> = measured(&report, RuleId::HoleAnnularRingNonPlated).into_iter().map(|(_, value)| value).collect();
@@ -2554,7 +2488,111 @@ fn format_eight_and_nine_overrides_are_measured_by_geometry_rules() -> Result<()
     Ok(())
 }
 
-/// Non-plated hole capture stops at MAX_HOLES (128) with TooLarge instead of accepting unbounded holes.
+/// Process paste margins/ratios (pad-level and footprint-inherited), windowed paste openings
+/// (formats 15/21), and polygon/analytic lands are resolved and measured consistently.
+#[test]
+fn process_overrides_windowed_paste_and_extended_shapes_are_measured() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{USER_ARTWORK_FORMAT, WINDOWED_PASTE_FORMAT};
+
+    let fixture = fixture();
+    // Format 14/21 process paste margin & ratio: negative margin shrinks 0.40 mm to 0.25 mm (500),
+    // closing margin suppresses paste, positive margin restores 0.25 mm to 0.40 mm (clean), and
+    // footprint-level process is inherited by pads without per-pad overrides (changing digest).
+    let mut digests = BTreeSet::new();
+    let process_cases: [(Option<Value>, Value, i64, Vec<(String, i64)>); 4] = [
+        (None, json!({"paste_margin_nm": -75_000}), 400_000, vec![("1".into(), 500)]),
+        (None, json!({"paste_margin_nm": -125_000}), 250_000, vec![]),
+        (None, json!({"paste_margin_nm": 75_000}), 250_000, vec![]),
+        (Some(json!({"paste_margin_nm": -75_000})), json!(null), 400_000, vec![("1".into(), 500)]),
+    ];
+    for (fp_proc, pad_proc, size_nm, expected) in process_cases {
+        let mut def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        def["format"] = json!(USER_ARTWORK_FORMAT);
+        if let Some(proc) = fp_proc {
+            def["process"] = proc;
+        }
+        let p0 = def["pads"][0].as_object_mut().ok_or("pad 0")?;
+        p0.insert("width_nm".into(), json!(size_nm));
+        p0.insert("height_nm".into(), json!(size_nm));
+        if !pad_proc.is_null() {
+            p0.insert("process".into(), pad_proc);
+        }
+        let docs = edited(&fixture, |_| def.to_string());
+        assert!(NativeSource::load(&docs).unwrap().problems().is_empty(), "{def}");
+        let capture = Capture::from_documents(&docs, &Catalog::default())?;
+        digests.insert(capture.digest().to_owned());
+        let report = check(&capture);
+        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), expected, "{def}");
+    }
+    assert_eq!(digests.len(), 4, "process paste settings change capture_digest");
+
+    // Format 15/21 windowed paste openings: two separate windows on a 1.00 mm land, one 0.40 mm
+    // (passes) and one 0.25 mm (area ratio 500); process paste margin does not resize windows.
+    for format in [WINDOWED_PASTE_FORMAT, CURRENT_FORMAT] {
+        let mut def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        def["format"] = json!(format);
+        def["process"] = json!({"paste_margin_nm": 100_000});
+        let p0 = def["pads"][0].as_object_mut().ok_or("pad 0")?;
+        p0.insert("width_nm".into(), json!(1_200_000));
+        p0.insert("height_nm".into(), json!(1_200_000));
+        p0.insert(
+            "pad_stack".into(),
+            json!({
+                "mounting_paste_openings": [
+                    {
+                        "geometry": {"width_nm": 400_000, "height_nm": 400_000, "rotation": 0, "shape": "rectangle"},
+                        "offset": {"x_nm": -300_000, "y_nm": 0}
+                    },
+                    {
+                        "geometry": {"width_nm": 250_000, "height_nm": 250_000, "rotation": 0, "shape": "rectangle"},
+                        "offset": {"x_nm": 300_000, "y_nm": 0}
+                    }
+                ]
+            }),
+        );
+        let docs = edited(&fixture, |_| def.to_string());
+        assert!(NativeSource::load(&docs).unwrap().problems().is_empty(), "{format}");
+        let report = check(&Capture::from_documents(&docs, &Catalog::default())?);
+        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), [("1".into(), 500)], "{format}");
+    }
+
+    // Polygon (0.25 mm square polygon -> 500) and chamfered rectangle analytic pad (small vs large).
+    let poly_pad = land(
+        "4",
+        4_000_000,
+        (250_000, 250_000),
+        PadShape::Polygon {
+            points: vec![
+                Point { x_nm: -125_000, y_nm: -125_000 },
+                Point { x_nm: 125_000, y_nm: -125_000 },
+                Point { x_nm: 125_000, y_nm: 125_000 },
+                Point { x_nm: -125_000, y_nm: 125_000 },
+            ],
+            stroke_nm: 0,
+        },
+        None,
+    );
+    let chamfer_small = land(
+        "5",
+        6_000_000,
+        (250_000, 250_000),
+        PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 0, chamfered: [false; 4], offset_nm: 0 },
+        None,
+    );
+    let chamfer_large = land(
+        "6",
+        8_000_000,
+        (400_000, 400_000),
+        PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true, false, false, false], offset_nm: 0 },
+        None,
+    );
+    let item = drawn(&[poly_pad, chamfer_small, chamfer_large], &[]).snapshot();
+    let shape_report = check(&Capture::from_item(&item)?);
+    assert_eq!(measured(&shape_report, RuleId::PadPasteAreaRatio), [("4".into(), 500), ("5".into(), 500)]);
+    Ok(())
+}
+
+/// Non-plated hole capture stops at MAX_HOLES (128) in both transported documents and drafts.
 #[test]
 fn non_plated_hole_capture_enforces_max_holes() {
     let fixture = fixture();
@@ -2569,8 +2607,18 @@ fn non_plated_hole_capture_enforces_max_holes() {
         })
     };
     assert!(Capture::from_documents(&with_holes(MAX_HOLES), &Catalog::default()).is_ok());
-    let err = Capture::from_documents(&with_holes(MAX_HOLES + 1), &Catalog::default()).unwrap_err();
-    assert!(matches!(err, CheckError::TooLarge { limit: MAX_HOLES, .. }), "got {err:?}");
+    let transported_err = Capture::from_documents(&with_holes(MAX_HOLES + 1), &Catalog::default()).unwrap_err();
+    assert!(matches!(transported_err, CheckError::Malformed { .. }), "got {transported_err:?}");
+
+    let mut draft = footprint_editor().snapshot();
+    for i in 0..=(MAX_HOLES as u64) {
+        draft.objects.insert(
+            10_000 + i,
+            Primitive::NonPlatedHole { hole: npth(Point { x_nm: (i as i64) * 500_000, y_nm: 5_000_000 }, 1_000_000) },
+        );
+    }
+    let draft_err = Capture::from_item(&draft).unwrap_err();
+    assert!(matches!(draft_err, CheckError::TooLarge { limit: MAX_HOLES, .. }), "got {draft_err:?}");
 }
 
 /// Geometry findings respect the report byte budget, list the report-order prefix, count the
