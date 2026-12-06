@@ -1388,8 +1388,7 @@ impl FootprintDefinition {
                     && (!matches!(
                         self.format.as_str(),
                         ORIENTATION_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT | ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT
-                    )
-                        || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
+                    ) || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
             || self.artwork.iter().any(|a| a.graphic.fill != crate::library_graphics::Fill::None || a.graphic.validate(MAX_OFFSET_NM).is_err())
