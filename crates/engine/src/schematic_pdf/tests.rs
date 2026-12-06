@@ -1018,11 +1018,8 @@ fn white_knockout_lettering_preserves_color_ink() {
             fill: Fill::None,
         })
     };
-    let solid = Shape::Graphic(Graphic {
-        geometry: Geometry::Circle { center: point(0, 0), radius_nm: 2_540_000 },
-        stroke_nm: 100_000,
-        fill: Fill::Solid,
-    });
+    let solid =
+        Shape::Graphic(Graphic { geometry: Geometry::Circle { center: point(0, 0), radius_nm: 2_540_000 }, stroke_nm: 100_000, fill: Fill::Solid });
     let mut page = Drawing::new(sheet.page().unwrap());
     page.pdf.set_ink(SYMBOL_INK);
     draw_shapes(&mut page, &symbol, vec![solid, text(0, "IN"), text(5_080_000, "OUT")], &mut [0; 2]).unwrap();
