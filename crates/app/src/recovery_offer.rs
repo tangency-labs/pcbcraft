@@ -133,6 +133,11 @@ impl Startup {
         }
     }
 
+    /// Whether the recovery dialog is currently showing its discard confirmation step.
+    pub(crate) fn confirming_discard(&self) -> bool {
+        self.confirm.is_some()
+    }
+
     /// Quit gives an already-started cleanup a brief opportunity to finish, but cannot be
     /// held open by a slow filesystem. A future startup may still offer that entry.
     pub(super) fn finish_cleanup(&mut self) {
