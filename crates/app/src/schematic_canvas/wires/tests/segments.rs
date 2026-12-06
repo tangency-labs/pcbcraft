@@ -125,16 +125,18 @@ fn dragging_a_split_step_consumes_the_folded_corner() {
             let revision = h.state().session.revision();
             h.state_mut().run(pcbcraft_engine::SLICE_WIRE, &json!({"wire":wire,"at":grid(0,6),"expected_revision":revision}));
             h.run();
-            select_segment(&mut h, id, grid(0, 8));
+            // Grab the leg above its middle: in the stacked layout the middle sits under the
+            // navigation bar, which keeps the pointer from the canvas.
+            select_segment(&mut h, id, grid(0, 7));
             let before = h.state().session.snapshot().unwrap();
-            slide_preview(&mut h, id, grid(0, 8), grid(16, 8));
+            slide_preview(&mut h, id, grid(0, 7), grid(16, 7));
             let expected = vec![grid(16, 0), grid(16, 10), grid(12, 10), grid(12, 18)];
             assert_painted(&h, id, &expected, pcbcraft_chrome::Tokens::get().schematic_wire);
             assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
             h.key_press(Key::Escape);
             h.run();
             assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
-            let end = slide_preview(&mut h, id, grid(0, 8), grid(16, 8));
+            let end = slide_preview(&mut h, id, grid(0, 7), grid(16, 7));
             h.drop_at(end);
             h.run();
             assert_eq!(h.state().message, None);

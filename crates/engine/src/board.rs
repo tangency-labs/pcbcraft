@@ -13,20 +13,28 @@ pub mod assignment;
 pub mod class_rules;
 pub mod clearance;
 pub mod clipboard;
+pub mod compound_pad;
 pub mod correspondence;
+mod cutouts;
 pub mod definition;
 pub mod diff;
 pub mod drawing;
 pub mod drc;
 pub mod fabrication;
 pub mod fill;
+pub mod footprint_assets;
 pub(crate) mod footprint_delta;
+pub mod footprint_rule_area;
 pub mod geometry;
 pub mod identity;
+pub mod impedance;
 pub mod land_pattern;
 mod library_migration;
+pub(crate) mod local_nets;
 #[cfg(test)]
 mod lock_storage_tests;
+pub(crate) mod net_successors;
+pub mod user_artwork;
 
 #[cfg(test)]
 std::thread_local! {
@@ -39,8 +47,12 @@ pub mod orientation;
 pub mod origin;
 pub mod outline;
 pub mod output_recipe;
+pub mod pad_groups;
+pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod post_machining;
+pub mod power;
 pub mod ratsnest;
 pub mod reference;
 pub mod route;
@@ -240,6 +252,30 @@ impl Footprint {
         })
     }
 
+    /// Value text drawn for this placement: the live component's presentation value (a typed
+    /// primary quantity with an SI prefix, such as `1 µF`), else the accepted history's, else
+    /// the definition's Value field or name for a board-only placement. Display only; stored
+    /// values are unchanged.
+    pub(crate) fn display_value<'a>(&self, project: &'a crate::Project) -> std::borrow::Cow<'a, str> {
+        if let Some(component) = project.components.get(&self.component) {
+            return component.display_value();
+        }
+        if let Some(historical) = project.board.baseline.as_ref().and_then(|baseline| baseline.components.get(&self.component)) {
+            return historical.display_value();
+        }
+        project
+            .board
+            .definition_for(self)
+            .map_or("", |definition| {
+                definition
+                    .fields
+                    .iter()
+                    .find(|field| field.role == user_artwork::FieldRole::Value)
+                    .map_or(definition.name.as_str(), |field| field.value.as_str())
+            })
+            .into()
+    }
+
     /// Board-only placements are independent of updates from the schematic.
     pub(crate) fn pending_removal(&self, project: &crate::Project) -> bool {
         self.schematic_owner().is_some_and(|owner| !project.component_is_board_eligible(owner))
@@ -336,11 +372,24 @@ impl Footprint {
     }
     /// Resolve mechanical openings using the same mirror-then-rotate placement transform as pads.
     fn non_plated_holes<'a>(&'a self, definition: &'a definition::FootprintDefinition) -> impl Iterator<Item = definition::CircularNpth> + 'a {
-        definition.non_plated_holes.iter().map(move |hole| definition::CircularNpth { center: self.point(hole.center), ..*hole })
+        definition.non_plated_holes.iter().map(move |hole| definition::CircularNpth { center: self.point(hole.center), ..hole.clone() })
     }
 
     /// Publish immutable identity, mapping and resolved centers for GUI and MCP clients.
     /// Always include the `locked` boolean, including when false.
+    /// Finished non-plated openings in board coordinates.
+    fn mechanical_slots<'a>(
+        &'a self,
+        definition: &'a definition::FootprintDefinition,
+    ) -> impl Iterator<Item = (Point, slot::ResolvedPlatedSlot)> + 'a {
+        definition.mechanical_slots.iter().filter_map(move |slot| {
+            let at = self.point(slot.center);
+            Some((at, slot.resolve(at, self.rotation, self.bottom)?))
+        })
+    }
+
+    /// Report the placement, its pads and terminals, and `display_value`: the value text drawn
+    /// on the board (see [`Self::display_value`]), so clients can check it without rendering.
     pub(crate) fn inspect(&self, project: &crate::Project) -> Value {
         let definition = project.board.definition_for(self);
         let pins = self.terminals_by_pad();
@@ -384,6 +433,7 @@ impl Footprint {
                 }
                 record
             }).collect::<Vec<_>>()});
+        value["display_value"] = json!(self.display_value(project));
         if let Some(reference) = &self.board_reference {
             value["board_reference"] = json!(reference);
         }
@@ -401,6 +451,15 @@ impl Footprint {
             value["reference_text"] = json!(text);
         }
         if let Some(definition) = definition {
+            if !definition.mechanical_slots.is_empty() {
+                value["mechanical_slots"] = json!(
+                    self.mechanical_slots(definition)
+                        .map(|(center, slot)| json!({
+                            "center": center, "ends": slot.cap_centres(), "width_nm": slot.width_nm()
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
             if !definition.non_plated_holes.is_empty() {
                 value["non_plated_holes"] =
                     json!(self.non_plated_holes(definition).map(|hole| json!({
@@ -443,6 +502,7 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 /// Board-local placements and immutable definitions, indexed independently from view state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
+    pub(crate) local_nets: Arc<local_nets::LocalNets>,
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
     pub(crate) ownership: identity::Ownership,
@@ -494,14 +554,6 @@ impl Board {
     /// Resolve only the exact pinned definition; missing revisions never use the current catalog.
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)
-    }
-    /// Whether the board contains placed pads with different copper lands by layer.
-    pub(super) fn has_padstacks(&self) -> bool {
-        (self.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty())
-            || self.definitions.values().any(|definition| definition.has_padstacks()))
-            && self.footprints.iter().any(|footprint| {
-                !footprint.pad_overrides.is_empty() || self.definition_for(footprint).is_some_and(|definition| definition.has_padstacks())
-            })
     }
     /// List real pad identities, retaining the legacy two-marker definition only for old records.
     pub(crate) fn pad_numbers(&self, footprint: &Footprint) -> Vec<PinNumber> {
@@ -557,6 +609,14 @@ impl Board {
         if !next.valid() {
             return Err("Replacement footprint is outside supported bounds.".into());
         }
+        if !definition.rule_areas.is_empty()
+            && !self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| footprint_rule_area::compatible(&definition.rule_areas, &padstack::copper_order(setup), next.bottom))
+        {
+            return Err("footprint rule areas require a compatible copper stackup".into());
+        }
         if let Some(baseline) = &mut self.baseline {
             Arc::make_mut(baseline).replace_reviewed_package(old, &assignment)?;
         }
@@ -569,6 +629,15 @@ impl Board {
     pub(crate) fn append(&mut self, footprint: Footprint) -> Result<(), &'static str> {
         if self.setup.is_none() && self.definition_for(&footprint).is_some_and(definition::FootprintDefinition::has_padstacks) {
             return Err("initialize the board stackup before placing layer-specific pads");
+        }
+        if let Some(definition) = self.definition_for(&footprint)
+            && !definition.rule_areas.is_empty()
+            && !self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| footprint_rule_area::compatible(&definition.rule_areas, &padstack::copper_order(setup), footprint.bottom))
+        {
+            return Err("footprint rule areas require a compatible copper stackup");
         }
         self.append_saved(footprint)
     }
