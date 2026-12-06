@@ -1682,12 +1682,8 @@ impl PcbApp {
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
-                crate::board_drc::Action::Close { cancel_deferred_frame } => {
-                    if cancel_deferred_frame {
-                        self.views.active.camera.cancel_pending_frame();
-                    }
-                }
-                crate::board_drc::Action::None => {}
+                crate::board_drc::Action::Close { cancel_deferred_frame: true } => self.views.active.camera.cancel_pending_frame(),
+                crate::board_drc::Action::Close { cancel_deferred_frame: false } | crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
             if self.views.active.board.voltage_drop.open {

@@ -2612,6 +2612,12 @@ fn drc_closing_card_cancels_deferred_narrow_pane_frame() {
     let board = h.state().views.active.board.target.unwrap();
     let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
     let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
     let msg = target["message"].as_str().unwrap().to_owned();
     let label = format!("Track width · {msg}");
 
@@ -2621,27 +2627,27 @@ fn drc_closing_card_cancels_deferred_narrow_pane_frame() {
     h.state_mut().views.active.camera.set_zoom(1.0);
     h.state_mut().views.active.camera.center_on(origin);
     h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
 
     h.get_by_label(&label).click();
     h.run();
     assert!(h.state().views.active.camera.has_pending_frame());
-    assert_eq!(h.state().views.active.camera.center(), origin);
-    assert_eq!(h.state().views.active.camera.zoom(), 1.0);
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
     assert!(h.query_by_label_contains("Narrow view: collapse or move panels to frame the finding.").is_some());
 
     // Closing the card frees canvas space, but cancels the deferred frame so the camera stays put.
     click(&mut h, "Close");
     assert!(!h.state().views.active.board.drc.open);
     assert!(!h.state().views.active.camera.has_pending_frame(), "closing DRC cancels its deferred frame");
-    assert_eq!(h.state().views.active.camera.center(), origin, "closing DRC must not move the camera to the closed finding");
-    assert_eq!(h.state().views.active.camera.zoom(), 1.0, "closing DRC must not zoom to the closed finding");
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before, "closing DRC must not move or zoom the camera");
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)), "closing DRC must not frame the closed finding");
     assert!(h.query_by_label_contains("Narrow view:").is_none());
 
     // Widening the pane afterwards also leaves the camera untouched.
     h.set_size(egui::vec2(1400., 900.));
     h.run();
-    assert_eq!(h.state().views.active.camera.center(), origin);
-    assert_eq!(h.state().views.active.camera.zoom(), 1.0);
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
 }
 
 /// Focusing a bare-footprint courtyard overlap finding with hidden Bottom copper and default-hidden

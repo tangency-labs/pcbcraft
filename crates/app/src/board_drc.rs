@@ -78,9 +78,7 @@ pub(super) enum Action {
     Rerun,
     /// The card closed; callers cancel any DRC-owned deferred camera frame so newly uncovered
     /// canvas space does not frame the closed finding.
-    Close {
-        cancel_deferred_frame: bool,
-    },
+    Close { cancel_deferred_frame: bool },
 }
 
 /// A short human label for each finding kind.
