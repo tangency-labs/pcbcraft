@@ -2630,10 +2630,7 @@ fn drc_shows_and_focuses_an_existing_short() {
 /// while keeping logical cues so reopening the split restores the overlay.
 #[test]
 fn drc_finding_handles_and_parked_pane_overlay_cache_release() {
-    use pcbcraft_engine::board::{
-        Track,
-        drc::{Kind, Violation},
-    };
+    use pcbcraft_engine::board::drc::{Kind, Violation};
 
     let mut h = routable();
     let at = |x_nm, y_nm| Point { x_nm, y_nm };
