@@ -102,7 +102,7 @@ fn ribbon_chamfer_previews_commits_remembers_distance_and_undoes() {
     // Reopen Chamfer: remembered distance (2.5 mm) is pre-filled.
     click(&mut h, "Chamfer corners of a board outline");
     let field_value = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Chamfer distance").value();
-    assert_eq!(field_value.as_deref(), Some("2.5"));
+    assert_eq!(field_value.as_deref(), Some("2.5 mm"));
     click(&mut h, "Cancel");
 
     // Storage round-trip preserves exact nanometres.
