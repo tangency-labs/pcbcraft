@@ -288,3 +288,38 @@ fn schematic_only_projects_do_not_offer_matching_groups() {
         assert!(session.available(command), "{command}");
     }
 }
+
+/// The stepped board size check writes at most one group record per budget unit, reports
+/// exact progress and counts the same bytes Save writes.
+#[test]
+fn the_board_size_check_writes_one_group_per_unit() {
+    use crate::persistence::{BoardSizeCheck, take_board_record_writes};
+    let (mut session, nets, _) = board_with_nets(4);
+    let first = group(&session, &nets[..2]);
+    apply(&mut session, CREATE, first);
+    let mut second = group(&session, &nets[2..]);
+    second["name"] = json!("RGMII TX");
+    apply(&mut session, CREATE, second);
+    let project = session.snapshot().unwrap();
+    assert_eq!(project.board.matching_groups.len(), 2);
+    let saved = save(&session);
+    let saved = &saved[&test_board_path(&saved)];
+    let mut whole = BoardSizeCheck::new(true);
+    assert!(whole.step(&project, usize::MAX).unwrap());
+    assert_eq!(whole.byte_count(), saved.len());
+    let mut check = BoardSizeCheck::new(true);
+    let (_, total) = check.progress(&project);
+    let mut steps = 0;
+    loop {
+        take_board_record_writes();
+        let done = check.step(&project, 1).unwrap();
+        assert!(take_board_record_writes() <= 1);
+        if done {
+            break;
+        }
+        steps += 1;
+    }
+    assert_eq!(check.byte_count(), saved.len());
+    assert_eq!(check.progress(&project), (steps, steps));
+    assert!(steps >= total, "the lower-bound total never overshoots the finished count");
+}
