@@ -224,8 +224,10 @@ plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 `pcbcraft-library-item/10` with format-14 extended footprint records, and
 `pcbcraft-library-item/11` with windowed paste openings. A
 footprint draft with a courtyard height or the courtyard requirement uses
-`pcbcraft-library-item/12` until both are removed. The envelope records definition identity,
-revision, provenance (including a forked footprint’s original source record)
+`pcbcraft-library-item/13` until both are removed. The envelope records definition identity,
+revision, provenance (including a forked footprint’s original source record and
+a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
+`pcbcraft-library-item/12`)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512
 primitives per symbol or 1,536 primitives per footprint (covering up to 1,024

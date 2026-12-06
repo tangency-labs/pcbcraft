@@ -10,6 +10,8 @@ pub mod publishing;
 #[cfg(test)]
 mod publishing_tests;
 pub mod remap;
+#[cfg(test)]
+mod symbol_source_tests;
 use crate::{
     board::definition as footprint,
     library,
@@ -40,8 +42,10 @@ const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
 const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 /// Library item format 10 plus separate paste openings on a footprint pad.
 const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
+/// A version-9 symbol draft, which may carry the symbol's own `source` provenance record.
+const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/12";
 /// Library item format 11 plus courtyard height bands or a courtyard requirement.
-const COURTYARD_HEIGHT_ITEM_FORMAT: &str = "pcbcraft-library-item/12";
+const COURTYARD_HEIGHT_ITEM_FORMAT: &str = "pcbcraft-library-item/13";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -82,6 +86,15 @@ pub struct SymbolSettings {
     /// Omission preserves the binding; an explicit null clears it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_category")]
     pub category: Option<Option<library::parts::CategoryBinding>>,
+    /// The symbol's own provenance record. Omission preserves it; an explicit null clears it.
+    /// Recording one keeps the draft in the version-9 symbol format.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_source")]
+    pub source: Option<Option<footprint::Source>>,
+}
+
+/// Preserve the distinction between an omitted source update and an explicit null.
+fn present_source<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<footprint::Source>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// Preserve the distinction between an omitted category update and an explicit null.
@@ -278,6 +291,8 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::board::reference::present")]
     pub assembly_label: Option<footprint::AssemblyLabel>,
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
+    /// For a symbol it is the definition's own `source` record, kept across edits and forks and
+    /// written back only by the version-9 symbol format.
     pub original_source: Option<footprint::Source>,
     /// A footprint flag the library check uses to report pads drawn without a courtyard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "footprint::present_true")]
@@ -723,6 +738,7 @@ impl Item {
         item.behavior = definition.behavior.clone();
         item.defaults = definition.defaults.clone();
         item.category = definition.category.clone();
+        item.original_source = definition.source.clone();
         item.allocation.object = 0;
         for unit in &definition.units {
             let mut consumed = std::collections::BTreeSet::new();
@@ -761,6 +777,7 @@ impl Item {
             item.format = MULTI_UNIT_FORMAT.into();
         }
         match definition.format() {
+            library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
             library::SYMBOL_FORMAT_V6 => item.format = EXACT_SYMBOL_FORMAT.into(),
@@ -856,7 +873,7 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
-    /// Courtyard height content selects format 12 (keeping every format 11 feature); separate paste openings select
+    /// Courtyard height content selects format 13 (keeping every format 11 feature); separate paste openings select
     /// format 11 (keeping every format 10 feature), so drafts without either keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
         if self.has_courtyard_height_content() {
@@ -982,6 +999,7 @@ impl Item {
             }
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
             let format = match self.format.as_str() {
+                SOURCED_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V9,
                 WIDE_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V8,
                 SHARED_CONTACT_FORMAT => library::SYMBOL_FORMAT_V7,
                 EXACT_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V6,
@@ -997,6 +1015,9 @@ impl Item {
             }
             if let Some(category) = &self.category {
                 value["category"] = json!(category);
+            }
+            if let Some(source) = &self.original_source {
+                value["source"] = json!(source);
             }
             if draft {
                 library::read_saved_draft(value.clone())?;
@@ -1071,7 +1092,9 @@ impl Item {
     /// Maximum primitives permitted in each drawing for this document kind and format.
     pub(super) fn max_objects(&self) -> usize {
         match self.kind {
-            Kind::Symbol if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) => {
+            Kind::Symbol
+                if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT) =>
+            {
                 MAX_EXACT_SYMBOL_OBJECTS
             }
             Kind::Symbol => MAX_SYMBOL_OBJECTS,
@@ -1096,8 +1119,10 @@ impl Item {
                 | PADSTACK_ITEM_FORMAT
                 | USER_ARTWORK_ITEM_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
+                | SOURCED_SYMBOL_FORMAT
                 | COURTYARD_HEIGHT_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
+            || (self.kind == Kind::Symbol && self.original_source.is_some() && self.format != SOURCED_SYMBOL_FORMAT)
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
@@ -1124,8 +1149,10 @@ impl Item {
                     || !self.reference_images.is_empty()))
             || (self.kind == Kind::Symbol && self.assembly_label.is_some())
             || self.assembly_label.is_some_and(|label| label.validate().is_err())
-            || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
-                && self.has_alternate_functions())
+            || (!matches!(
+                self.format.as_str(),
+                PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+            ) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
                 && (self.unit_order.len() != self.other_units.len() + 1
@@ -1370,7 +1397,10 @@ impl Session {
                         if next.kind != Kind::Symbol || !footprint::valid_id(&unit) || unit == next.unit || next.other_units.contains_key(&unit) {
                             return Err("A new symbol unit needs an unused portable identity.".into());
                         }
-                        if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) {
+                        if !matches!(
+                            next.format.as_str(),
+                            PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                        ) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
                         if next.unit_order.is_empty() {
@@ -1477,6 +1507,12 @@ impl Session {
                             next.defaults = settings.defaults;
                             if let Some(category) = settings.category {
                                 next.category = category;
+                            }
+                            if let Some(source) = settings.source {
+                                if source.is_some() {
+                                    next.format = SOURCED_SYMBOL_FORMAT.into();
+                                }
+                                next.original_source = source;
                             }
                         }
                         if let Some(settings) = footprint_reference {
@@ -1613,8 +1649,10 @@ impl Session {
                         alternates.clone_from(shared_alternates);
                     }
                 }
-                if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
-                    && next.has_alternate_functions()
+                if !matches!(
+                    next.format.as_str(),
+                    PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                ) && next.has_alternate_functions()
                 {
                     next.format = PIN_FUNCTION_FORMAT.into();
                 }
@@ -1983,7 +2021,7 @@ mod tests {
         assert!(draft.native().is_err());
     }
 
-    /// Combining a pad stack with courtyard metadata uses library-item/12 and footprint/22,
+    /// Combining a pad stack with courtyard metadata uses library-item/13 and footprint/22,
     /// while clearing the courtyard metadata restores library-item/9 and keeps footprint/22.
     #[test]
     fn pad_stack_with_courtyard_height_uses_current_formats_and_reverts_when_cleared() {

@@ -163,7 +163,7 @@ requires a list. Historical `pcbcraft-footprint/21` and newly written
 [`pcbcraft-footprint/22`](footprint-schema.md) definitions carry the lists optionally;
 existing files keep their format and bytes. The reader refuses a list under
 format 14 or earlier, and refuses format 15 without one. Editor drafts with a list use
-`pcbcraft-library-item/11` (or `/12` when they also carry courtyard height metadata). A board-local **Pad Properties** override carries
+`pcbcraft-library-item/11` (or `/13` when they also carry courtyard height metadata). A board-local **Pad Properties** override carries
 its own copy of the pad stack, openings included; a board with such an
 override is saved as `pcbcraft-board/67` (see
 [native project storage](../formats/native-project-storage.md#current-board-records)).

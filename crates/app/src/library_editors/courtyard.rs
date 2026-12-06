@@ -2810,7 +2810,7 @@ mod tests {
     /// The height fields of the polygon courtyard panel (`show_courtyard_heights`), the panel
     /// generated and hand-drawn outlines use, set a band on Apply without moving a vertex or
     /// changing the stroke. Emptying both fields and applying again removes the saved keys.
-    /// The draft envelope follows the band, from `/1` to `/12` and back.
+    /// The draft envelope follows the band, from `/1` to `/13` and back.
     #[test]
     fn polygon_courtyard_panel_sets_and_clears_the_height_band() {
         use pcbcraft_engine::authoring::Primitive;
@@ -2841,7 +2841,7 @@ mod tests {
         assert_eq!((banded.height_min_nm, banded.height_max_nm), (Some(200_000), Some(800_000)));
         assert_eq!(banded.graphic, before.graphic, "points and stroke stay as drawn");
         assert_eq!(banded.purpose, before.purpose);
-        assert_eq!(envelope["format"], "pcbcraft-library-item/12");
+        assert_eq!(envelope["format"], "pcbcraft-library-item/13");
 
         for label in ["Minimum height (mm)", "Maximum height (mm)"] {
             h.get_by_label(label).click();

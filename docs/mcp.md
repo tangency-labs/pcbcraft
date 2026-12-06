@@ -373,9 +373,10 @@ The command uses the same probe handler and **Follow selection** preference as
 the canvas. It preserves zoom, focus, edit selection, revision and history.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
-Headless sessions refuse window commands with a reason. The exception is
-`file.save_as`, which an editable `pcbcraft-cli mcp` session runs to write its
-snapshot as a new project; see [saving a headless copy](automation/headless-mcp.md#save-a-headless-copy).
+Headless sessions refuse window commands with a reason. The exceptions are
+`file.save`, which an editable `pcbcraft-cli mcp --project` session runs to write
+its snapshot back to that project, and `file.save_as`, which writes it as a new
+project; see [saving a headless session](automation/headless-mcp.md#save-a-headless-session).
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
 `ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
@@ -441,6 +442,28 @@ zone crossings, mid-arc contacts and unspecified thickness are explicit
 statuses with reasons; the read-only, versioned report is identical headless
 and live. See [DC voltage drop](pcb/voltage-drop.md) for the method, sources
 and net resolution.
+
+`pcb.measure_routes` reports one addressed net's routed length: total and per
+copper layer, track, arc and via counts, and via barrel lengths per layer pair
+from the stackup. Given `from` and `to` pads of the net, it also reports the
+routed path between them with its per-layer lengths, the vias it crosses and
+the stubs that leave it. A track ending inside a pad is measured from its own
+end, arcs by swept length, and barrels separately with a `with_vias_nm` total.
+Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
+`not_connected`. The read-only report is identical headless and live and kept
+with `inspect: false`; see [Route length](pcb/route-length.md).
+
+## Board regions
+
+`pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of
+one board that meet a rectangle, with their IDs, nets and geometry, optionally
+on one copper layer and of chosen kinds. Use it to plan or check a local edit
+without reading the whole project inspection. Pages are bounded by records and
+bytes (by default 200 records and 32,000 bytes), and a continuation carries the
+revision it belongs to, so a page from an older revision is refused with
+`stale_revision`. The command is read-only, works headless and live, and keeps
+its result with `inspect: false`. See
+[region inspection](automation/board-commands.md#region-inspection).
 
 ## MCP reference
 

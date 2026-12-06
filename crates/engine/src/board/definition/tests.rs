@@ -424,7 +424,7 @@ fn courtyard_requirement_set_kept_and_cleared_by_the_editor() {
 
 /// Absence is the only encoding for `courtyard_required: false`: every published footprint
 /// format and editable library-item draft rejects explicit `false` or `null`, and formats
-/// before format 22 (and drafts before format 12) also reject `true`.
+/// before format 22 (and drafts before format 13) also reject `true`.
 #[test]
 fn courtyard_required_false_is_rejected_across_formats_and_drafts() {
     use crate::authoring::{Item, Kind};
@@ -492,7 +492,7 @@ fn courtyard_required_false_is_rejected_across_formats_and_drafts() {
     let draft_3 = Item::edit_footprint(&format_4).unwrap();
     let draft_4 = Item::edit_footprint(&format_5).unwrap();
     let draft_9 = Item::edit_footprint(&format_9).unwrap();
-    let draft_12 = Item::edit_footprint(&format_22).unwrap();
+    let draft_13 = Item::edit_footprint(&format_22).unwrap();
     let symbol_draft = Item::new(Kind::Symbol).unwrap();
 
     for (label, draft, accepts_true) in [
@@ -500,7 +500,7 @@ fn courtyard_required_false_is_rejected_across_formats_and_drafts() {
         ("item/3", &draft_3, false),
         ("item/4", &draft_4, false),
         ("item/9", &draft_9, false),
-        ("item/12", &draft_12, true),
+        ("item/13", &draft_13, true),
         ("symbol", &symbol_draft, false),
     ] {
         let base = serde_json::to_value(draft).unwrap();
@@ -543,7 +543,7 @@ fn courtyard_band_with_slot_and_npth_round_trips() {
     assert!(read_saved(&serde_json::to_vec(&downgraded).unwrap()).is_err());
 }
 
-/// Editable footprint drafts use `pcbcraft-library-item/12` only while they record a courtyard
+/// Editable footprint drafts use `pcbcraft-library-item/13` only while they record a courtyard
 /// height band or requirement. Drafts without them keep `/1`, `/3` or `/4` and their bytes,
 /// and height content under an older envelope label is refused on decode, as an older
 /// reader refuses the unknown fields.
@@ -585,7 +585,7 @@ fn courtyard_height_drafts_take_their_own_library_item_format() {
     let encoded_plain = String::from_utf8(plain.encode().unwrap()).unwrap();
     assert!(!encoded_plain.contains("height_min_nm") && !encoded_plain.contains("height_max_nm"));
     assert!(!encoded_plain.contains("courtyard_required"));
-    relabel_refused(&plain, &["pcbcraft-library-item/12"]);
+    relabel_refused(&plain, &["pcbcraft-library-item/12", "pcbcraft-library-item/13"]);
 
     // A band on the existing courtyard rectangle needs the new envelope, and clearing it
     // returns the draft to its old format and bytes.
@@ -602,7 +602,7 @@ fn courtyard_height_drafts_take_their_own_library_item_format() {
     raised.height_max_nm = Some(800_000);
     editor.execute(editor.revision(), Action::Replace { object: rect_id, primitive: Primitive::Outline { graphic: raised } }).unwrap();
     let banded_draft = editor.snapshot();
-    assert_eq!(format_of(&banded_draft), "pcbcraft-library-item/12");
+    assert_eq!(format_of(&banded_draft), "pcbcraft-library-item/13");
     assert_eq!(Item::decode(&banded_draft.encode().unwrap()).unwrap(), *banded_draft);
     relabel_refused(&banded_draft, &["pcbcraft-library-item/1", "pcbcraft-library-item/3", "pcbcraft-library-item/4"]);
     editor.execute(editor.revision(), Action::Replace { object: rect_id, primitive: Primitive::Outline { graphic: rect } }).unwrap();
@@ -612,7 +612,7 @@ fn courtyard_height_drafts_take_their_own_library_item_format() {
     // The requirement flag alone selects the same envelope, and clearing it restores the old one.
     editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(true))).unwrap();
     let required = editor.snapshot();
-    assert_eq!(format_of(&required), "pcbcraft-library-item/12");
+    assert_eq!(format_of(&required), "pcbcraft-library-item/13");
     assert_eq!(serde_json::to_value(required.as_ref()).unwrap()["courtyard_required"], true);
     assert_eq!(Item::decode(&required.encode().unwrap()).unwrap(), *required);
     relabel_refused(&required, &["pcbcraft-library-item/1"]);
@@ -641,7 +641,7 @@ fn courtyard_height_drafts_take_their_own_library_item_format() {
         let artwork = banded(GraphicPurpose::Courtyard, 4_000_000, Some(0), Some(2_000_000));
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
         let with_band = editor.snapshot();
-        assert_eq!(format_of(&with_band), "pcbcraft-library-item/12");
+        assert_eq!(format_of(&with_band), "pcbcraft-library-item/13");
         assert_eq!(Item::decode(&with_band.encode().unwrap()).unwrap(), *with_band);
         assert_eq!(with_band.footprint().unwrap().has_plated_slots(), definition.has_plated_slots());
         relabel_refused(&with_band, &[hole_format]);
@@ -652,7 +652,7 @@ fn courtyard_height_drafts_take_their_own_library_item_format() {
 
     // Symbols never use the footprint height envelope.
     let mut symbol = serde_json::to_value(Item::new(Kind::Symbol).unwrap()).unwrap();
-    symbol["format"] = json!("pcbcraft-library-item/12");
+    symbol["format"] = json!("pcbcraft-library-item/13");
     assert_eq!(Item::decode(&serde_json::to_vec(&symbol).unwrap()).unwrap_err(), REFUSED);
 }
 

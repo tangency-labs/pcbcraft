@@ -482,7 +482,7 @@ A draft with a per-layer pad stack uses `pcbcraft-library-item/9`, format-14
 extended footprint records use `pcbcraft-library-item/10`, and windowed paste
 openings use `pcbcraft-library-item/11`.
 A courtyard height band or `courtyard_required` moves the draft to
-`pcbcraft-library-item/12`, which also carries every format-11 feature.
+`pcbcraft-library-item/13`, which also carries every format-11 feature.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.
@@ -521,7 +521,7 @@ carrying this extension. Definitions with no new data keep their existing bytes
 on no-op save. The format-15 board extension provides an explicit version for
 placed overrides.
 
-Slot-bearing editor drafts use `pcbcraft-library-item/4`, or `/12` when they also
+Slot-bearing editor drafts use `pcbcraft-library-item/4`, or `/13` when they also
 record courtyard height content. Schematic and board
 clipboard envelopes carrying slots use `pcbcraft-clipboard/7` and `/8`
 respectively. With device supply ranges in the same fragment, they use `/10`
@@ -569,7 +569,7 @@ Clipboard envelopes keep their existing format numbers, because the footprint
 definitions they embed carry their own formats.
 Editable library-item drafts embed primitives rather than definitions, so a
 draft that records a band or the requirement is saved as
-`pcbcraft-library-item/12`, and earlier readers refuse it rather than dropping
+`pcbcraft-library-item/13`, and earlier readers refuse it rather than dropping
 the fields. Drafts without either keep `pcbcraft-library-item/1`, `/3`, `/4`,
 `/9`, `/10` or `/11` and their bytes, and removing the last band and the flag
 returns a draft to that format.

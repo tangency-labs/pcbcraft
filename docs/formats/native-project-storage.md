@@ -66,6 +66,15 @@ or removed by a save. Other unknown files under `sheets/`, `library/` and `asset
 Only the exact registered board and instance files are read under the selected board area;
 unregistered folders and related user files are left alone and are not packaged.
 
+The desktop editor's Save and an editable headless `pcbcraft-cli mcp --project`
+session's `file.save` share one implementation in `pcbcraft-storage`
+(`in_place`): opening records the documents (or archive bytes) as the save
+baseline, and Save publishes only changed documents through the journaled folder
+save or an atomic archive replacement after checking, under the save lock, that
+the disk still matches that baseline. Neither holds the lock between saves, so a
+project saved by one of them is refused by the other's next Save rather than
+overwritten.
+
 ```text
 my-board/
   project.json
@@ -364,6 +373,18 @@ inferred or reconstructed from free text. Folder and archive saves carry the
 same historical records.
 
 ### Current board records
+
+Boards with [via protection](../pcb/via-protection.md#storage) use
+`pcbcraft-board/68`. A via record may carry `protection`, and the board may
+carry a top-level `via_protection` default; each is one of `open`,
+`tented_top`, `tented_bottom`, `tented`, `plugged`, `filled` or
+`filled_capped`. Absence means the board default for a via and an unspecified
+default for the board; explicit null and unknown values are refused. Format 68
+requires at least one of these fields and accepts all format 67 records,
+including windowed paste openings and an optional local net table. Earlier
+formats refuse both fields. Boards without via protection retain their
+existing storage format, and clearing the last protection returns the board to
+it.
 
 Boards with a board-local pad override that lists
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
