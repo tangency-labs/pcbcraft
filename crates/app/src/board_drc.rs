@@ -404,11 +404,8 @@ fn record_hidden_technical(purpose: GraphicPurpose, side: Side, layers: &[Layer]
         GraphicPurpose::Silkscreen => LayerPurpose::Silkscreen,
         GraphicPurpose::Courtyard => LayerPurpose::Courtyard,
     };
-    let matching: Vec<Uuid> = layers
-        .iter()
-        .filter(|layer| layer.purpose == target && (layer.side == Some(side) || layer.side.is_none()))
-        .map(|layer| layer.id)
-        .collect();
+    let matching: Vec<Uuid> =
+        layers.iter().filter(|layer| layer.purpose == target && (layer.side == Some(side) || layer.side.is_none())).map(|layer| layer.id).collect();
     if !matching.is_empty() && matching.iter().all(|id| hidden.contains(&id.to_string())) {
         hidden_ids.extend(matching);
     }
