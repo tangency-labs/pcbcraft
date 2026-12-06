@@ -715,11 +715,7 @@ pub struct ChordKey {
 /// Normalize Windows AltGr (`AltRight` held without explicit `alt`/`ctrl`/`mac_cmd` flags) to
 /// `Ctrl+Alt` for shortcut matching while leaving text input and non-Windows platforms unchanged.
 pub fn with_altgr(mods: egui::Modifiers, altgr: bool, windows: bool) -> egui::Modifiers {
-    if windows && altgr && !mods.alt && !mods.ctrl && !mods.mac_cmd {
-        egui::Modifiers { alt: true, ctrl: true, command: true, ..mods }
-    } else {
-        mods
-    }
+    if windows && altgr && !mods.alt && !mods.ctrl && !mods.mac_cmd { egui::Modifiers { alt: true, ctrl: true, command: true, ..mods } } else { mods }
 }
 
 /// Whether `AltRight` was already down before the frame's first event.
@@ -881,10 +877,7 @@ mod tests {
         assert_eq!(km.effective(BOARD_FLIP).as_deref(), Some("F"));
 
         // Binding onto a same-workspace key fails without replace, then transfers with replace.
-        assert_eq!(
-            km.bind(SCHEMATIC_DRAW_WIRE, "R", false),
-            Err(BindError::Conflict { key: "R".to_owned(), holders: vec![SCHEMATIC_ROTATE] })
-        );
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "R", false), Err(BindError::Conflict { key: "R".to_owned(), holders: vec![SCHEMATIC_ROTATE] }));
         assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "R", true), Ok(()));
         assert_eq!(km.effective(SCHEMATIC_DRAW_WIRE).as_deref(), Some("R"));
         assert_eq!(km.effective(SCHEMATIC_ROTATE), None);
