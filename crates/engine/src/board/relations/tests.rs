@@ -1752,9 +1752,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs, plus the optional `front_solder_mask` and
-/// `back_solder_mask` stackup entries in board setup. The fixture is the exact main snapshot
-/// at `076617f63e8d`.
+/// contracts to be optional ECO inputs, the optional `front_solder_mask` and `back_solder_mask`
+/// stackup entries in board setup, and the ignored inspection-only arc record fields. The
+/// fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1794,6 +1794,15 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());
+            }
+            board::arc::SET_ARCS => {
+                // Inspection-only arc fields are accepted and ignored on replacement (#925). The
+                // list is spelled out so a new field in the implementation still shows as drift,
+                // and each must stay unconstrained so a copied row (`net_id: null`) is accepted.
+                let item = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
+                    assert_eq!(item.remove(field), Some(json!({})), "{field}");
+                }
             }
             _ => {}
         }
