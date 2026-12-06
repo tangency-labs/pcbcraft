@@ -3386,7 +3386,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
-        summary: "Generate the per-part BOM, grouped BOM and placement CSV files of a board from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply, and for an unknown variant or one with choices for deleted parts. Returns each file's name and text without editing the project.",
+        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply, and for an unknown variant or one with choices for deleted parts. Returns each file's name and text without editing the project.",
         params: &[
             BOARD,
             Param {
@@ -3400,7 +3400,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CREATE_VARIANT,
         title: "Create Assembly Variant",
-        summary: "Create a named assembly variant of a board in one undo step. It starts with no choices, so every part follows Base do-not-populate until pcb.set_variant_population changes it. Names are 1-80 characters, unique on the board without regard to case, and never Base. A board keeps at most 128 variants.",
+        summary: "Create a named assembly variant. It is one undo step on the board. It starts with no choices, so every part follows Base do-not-populate until pcb.set_variant_population changes it. Names are 1-80 characters, unique on the board without regard to case, and never Base. A board keeps at most 128 variants.",
         params: &[
             BOARD,
             Param { required: true, ..EXPECTED_REVISION },
@@ -3411,7 +3411,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: RENAME_VARIANT,
         title: "Rename Assembly Variant",
-        summary: "Rename an assembly variant in one undo step. Its choices and identity are unchanged.",
+        summary: "Rename an assembly variant. It is one undo step; its choices and identity are unchanged.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "variant", required: true, summary: "Variant UUID from pcb.inspect_variants", kind: ParamKind::VariantId },
@@ -3421,7 +3421,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VARIANT_POPULATION,
         title: "Set Variant Population",
-        summary: "Set whether an assembly variant fits each listed part, in one undo step: true fits it, false leaves it off, null clears the choice so the part follows Base do-not-populate again. A choice for a deleted part is kept as stale and can only be cleared. Base do-not-populate, the board and connectivity are not changed.",
+        summary: "Set which listed parts a variant fits. One undo step: true fits a part, false leaves it off, null clears the choice so the part follows Base do-not-populate again. A choice for a deleted part is kept as stale and can only be cleared. Base do-not-populate, the board and connectivity are not changed.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "variant", required: true, summary: "Variant UUID from pcb.inspect_variants", kind: ParamKind::VariantId },
@@ -3436,7 +3436,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_VARIANT,
         title: "Delete Assembly Variant",
-        summary: "Delete an assembly variant and its choices in one undo step.",
+        summary: "Delete an assembly variant. Its choices go with it, in one undo step.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "variant", required: true, summary: "Variant UUID from pcb.inspect_variants", kind: ParamKind::VariantId },
@@ -3445,7 +3445,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: INSPECT_VARIANTS,
         title: "Inspect Assembly Variants",
-        summary: "List a board's assembly variants: ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export. Edits nothing.",
+        summary: "List a board's assembly variants. Edits nothing. Each has its ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export.",
         params: &[BOARD],
     },
     Command {
