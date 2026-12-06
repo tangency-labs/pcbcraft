@@ -606,7 +606,7 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement, supported by formats 7, 8, 9 and the current format.
+    /// Optional assembly orientation statement, supported by formats 7 and later (7, 8, 9, 10, 14, 15 and 16).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
     /// The library check reports this footprint when it has pads but no courtyard.

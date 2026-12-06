@@ -78,7 +78,7 @@ artwork. It also describes proposed pad, manufacturing and asset records.
 
 A footprint owns pads, mechanical holes, physical artwork and a generated reference's default
 position and font. A component instance owns its reference text, such as `R12`.
-Board-only placements carry their own reference. Formats 7 and 15 can also
+Board-only placements carry their own reference. Formats 7, 14 and 16 can also
 describe a footprint with only artwork, such as an unfilled silkscreen logo.
 Test-point marks refer to individual placed pads and are board-owned. They are
 [stored on the board](../formats/native-project-storage.md#test-point-records), not in the
@@ -114,7 +114,7 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `revision` | Integer 1…4,294,967,295 | Immutable content revision |
 | `name`, `license` | Nonempty trimmed strings, at most 200 UTF-8 bytes each | Display name and license declaration |
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
-| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole (formats 4, 6, 7 or 14–16), artwork or silkscreen (formats 7 or 14–16), or extended format 14+ content | Physical lands with optional plated circular or obround holes |
+| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole (formats 4, 6, 7, 14 or 16), artwork or silkscreen (formats 7, 14 or 16), or extended format-14 content (formats 14 or 16) | Physical lands with optional plated circular or obround holes |
 | `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5 and later, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
@@ -444,7 +444,7 @@ other fields or project state.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in footprint formats 7, 8, 9 and 15, and its
+- An `orientation` statement appears only in footprint formats 7 and later (7, 8, 9, 10, 14, 15 and 16), and its
   `pin_1`, when given, names one of the definition's pads.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
@@ -535,7 +535,7 @@ uses `pcbcraft-footprint/16`, which keeps every format 15 feature; footprints
 without either keep their earlier format and bytes. Older formats refuse
 courtyard height bands and `courtyard_required`, and format 16 without either
 is refused. A format 16 footprint without pads needs at least one non-plated
-hole, artwork, silkscreen path, or extended format-14+ content. Earlier readers
+hole, artwork, silkscreen path, or extended format-14 content. Earlier readers
 refuse format 16 rather than silently dropping a height. Removing every band
 and the flag omits those fields and returns the next export to the lowest
 format needed for its remaining features (such as format 7, 8, 9, 10, 14 or 15).

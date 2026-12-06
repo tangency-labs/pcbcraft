@@ -204,7 +204,7 @@ Fabrication export writes straight plated and non-plated slots in their
 respective drill files, using the finished slot width. See the
 [format 14 contract](footprint-schema-v14.md#pads-and-finished-openings) for
 non-plated slots. Footprints allow up to 1,024 distinct pads,
-and formats 4, 6, 7, 14, 15 and 16 also support footprints made only of mechanical holes.
+and formats 4, 6, 7, 14 and 16 also support footprints made only of mechanical holes.
 Each format allows up to 64 graphics. Graphics use the
 same rectangular geometry and a `purpose` of
 `fabrication`, `silkscreen` or `courtyard`. Coordinates and dimensions are bounded

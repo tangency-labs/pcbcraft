@@ -2810,7 +2810,7 @@ mod tests {
     /// The height fields of the polygon courtyard panel (`show_courtyard_heights`), the panel
     /// generated and hand-drawn outlines use, set a band on Apply without moving a vertex or
     /// changing the stroke. Emptying both fields and applying again removes the saved keys.
-    /// The draft envelope follows the band, from `/1` to `/14` and back.
+    /// The draft envelope follows the band, from `/1` to `/12` and back.
     #[test]
     fn polygon_courtyard_panel_sets_and_clears_the_height_band() {
         use pcbcraft_engine::authoring::Primitive;

@@ -814,7 +814,7 @@ impl Item {
     }
 
     /// Whether the draft records a courtyard height band or requires a courtyard; only
-    /// [`COURTYARD_HEIGHT_FORMAT`] carries these fields.
+    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`] carries these fields.
     fn has_courtyard_height_content(&self) -> bool {
         self.courtyard_required
             || self.objects.values().any(|object| match object {

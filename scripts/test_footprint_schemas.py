@@ -148,6 +148,21 @@ class FootprintSchemaTests(unittest.TestCase):
         validator.validate(padless)
         empty = {key: item for key, item in padless.items() if key not in ("artwork", "silkscreen")}
         self.assertFalse(validator.is_valid(empty))
+        visible_field = {
+            "id": "edge-note",
+            "name": "Edge note",
+            "value": "Align edge",
+            "role": "custom",
+            "visible": True,
+            "layer": {"kind": "user", "id": "drawings"},
+            "at": {"x_nm": 0, "y_nm": 0},
+            "style": {"height_nm": 500000, "width_nm": 420000, "stroke_nm": 80000},
+        }
+        user_layers = [{"id": "drawings", "name": "Mechanical", "visibility": "board"}]
+        validator.validate(dict(empty, user_layers=user_layers, fields=[visible_field]))
+        self.assertFalse(validator.is_valid(dict(empty, user_layers=user_layers, fields=[dict(visible_field, visible=False)])))
+        layerless_field = {key: item for key, item in visible_field.items() if key not in ("layer", "at", "style")}
+        self.assertFalse(validator.is_valid(dict(empty, fields=[layerless_field])))
 
     def test_reference_metadata_and_pad_identifiers_reject_control_characters(self):
         """Catch newline suffixes that Python's dollar anchor previously accepted."""

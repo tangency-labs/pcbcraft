@@ -138,7 +138,17 @@
           ],
           "properties": {
             "fields": {
-              "minItems": 1
+              "contains": {
+                "required": [
+                  "layer",
+                  "visible"
+                ],
+                "properties": {
+                  "visible": {
+                    "const": true
+                  }
+                }
+              }
             }
           }
         },
