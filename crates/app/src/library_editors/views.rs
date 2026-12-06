@@ -55,6 +55,31 @@ impl Presentation {
             error: None,
         }
     }
+    /// Start a copied pane from this pane's retained navigation and panel choices, as
+    /// [`Self::fresh`] does from the bound pane. Pending zoom, Fit and centering are cancelled on
+    /// this pane's camera, as on the bound pane, while its displayed transform, selection and
+    /// unapplied fields stay as they are.
+    fn copied(&mut self) -> Self {
+        Self {
+            selected: None,
+            selection: Default::default(),
+            prototype: self.prototype.clone(),
+            drawing_purpose: self.drawing_purpose,
+            drawing_stroke_nm: self.drawing_stroke_nm,
+            drawing_fill: self.drawing_fill,
+            array_requested: false,
+            courtyard_requested: false,
+            details_requested: false,
+            show_courtyard: self.show_courtyard,
+            selected_vertex: None,
+            draft: None,
+            camera: self.camera.fork_navigation(),
+            collapsed: self.collapsed,
+            tool: canvas::Tool::Select,
+            ribbon_tab: self.ribbon_tab,
+            error: None,
+        }
+    }
     /// Only presentation exchanges render slots; the definition's session/history never moves.
     fn swap(&mut self, doc: &mut Document) {
         std::mem::swap(&mut self.selected, &mut doc.selected);
@@ -218,7 +243,18 @@ impl PcbApp {
     }
     /// A completed import opens in its initiating pane, or the surviving main host if that
     /// pane was closed. It never replaces another definition's session or unsaved fields.
+    /// A failed open becomes the shell message, so it shows in any workspace, including the
+    /// schematic or board from which Libraries > Open was started. The next save, export,
+    /// open or publication result clears that message again, so the newer library notice is not hidden by it.
     pub(crate) fn adopt_opened_library(&mut self, ctx: &Context) {
+        if let Some(error) = self.library_editors.take_failed_open() {
+            self.library_editors.shown_open_error = Some(error.clone());
+            self.message = Some(error);
+        } else if self.library_editors.take_notice_written()
+            && self.library_editors.shown_open_error.take().is_some_and(|shown| self.message.as_ref() == Some(&shown))
+        {
+            self.message = None;
+        }
         if let Some(id) = self.library_editors.pending_document.take() {
             if let Some(view) = self.library_editors.open_target.take()
                 && let Some(host) = self.views.owner(view)
@@ -257,6 +293,39 @@ impl PcbApp {
         self.library_editors.documents.get_mut(&id)?.bind_view(view, simultaneous);
         Some(id)
     }
+
+    /// Start each copied definition pane from its own source pane, so a window opened like
+    /// another does not put every definition pane on whichever pane is bound when it first
+    /// renders. A copy of the bound pane takes the bound camera, as any new view of the document
+    /// does; a copy of another pane takes that pane's retained navigation and panel choices, and
+    /// that pane's pending zoom, Fit or centering is cancelled as it is on the bound pane.
+    /// Selection and unapplied fields are not copied, and no source pane's presentation moves.
+    pub(crate) fn seed_copied_library_views(&mut self, copies: &[(ViewId, ViewId)]) {
+        for (copy, source) in copies {
+            let Some(definition) = self.views.view(*source).and_then(|view| view.definition) else { continue };
+            let Some(doc) = self.library_editors.documents.get_mut(&definition) else { continue };
+            let presentation = match doc.bound_view {
+                Some(bound) if bound == *source => Some(Presentation::fresh(doc)),
+                _ => doc.presentations.get_mut(source).map(Presentation::copied),
+            };
+            if let Some(presentation) = presentation {
+                doc.presentations.insert(*copy, presentation);
+            }
+        }
+    }
+    /// Commit a dialog edit to its originating pane and retire status messages on a revision change.
+    pub(super) fn apply_library_pane_edit(&mut self, view: ViewId, document: u64, revision: u64, action: Action) -> Result<(), String> {
+        if self.bind_library_view(view) != Some(document) {
+            return Err("The source definition pane is no longer open.".into());
+        }
+        self.library_editors.edit(document, revision, action)?;
+        if self.library_editors.documents.get(&document).is_some_and(|doc| doc.session.revision() != revision) {
+            self.message = None;
+            self.library_editors.notice = None;
+        }
+        Ok(())
+    }
+
     /// Keep the bound host's focused presentation current without changing its document or selection.
     pub(crate) fn sync_library_focus(&mut self) {
         let id = if self.home && self.views.host == self.views.main { None } else { self.bind_library_view(self.views.active.id()) };
@@ -302,7 +371,10 @@ impl PcbApp {
         Ok(())
     }
     /// Render any definition pane in its scoped rectangle, including mixed project/library splits.
-    pub(crate) fn library_pane(&mut self, ui: &mut Ui, view: ViewId) {
+    /// A pane pass that changes its document's revision clears the shell message and library
+    /// notice, so an older error does not stay next to the edited drawing. The navigation bar
+    /// keeps clear of `covered`, what the window floats over the pane.
+    pub(crate) fn library_pane(&mut self, ui: &mut Ui, view: ViewId, covered: &[egui::Rect]) {
         let Some(id) = self.bind_library_view(view) else { return };
         // Mixed hosts can be framed by a project or Library workspace rather than
         // library_frame, so enforce the source mutation boundary here as well.
@@ -312,11 +384,32 @@ impl PcbApp {
         if self.views.active.id() == view && matches!(self.dialog, Dialog::None) && !egui::Popup::is_any_open(ui.ctx()) {
             self.take_panel_escape(ui.ctx());
         }
+        // No item gap below the "Used by" row: nothing paints that strip, so it would show black.
+        let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.part_drawing_actions(ui, id);
+        ui.spacing_mut().item_spacing.y = spacing;
+        let properties_modal = matches!(self.dialog, Dialog::LibraryProperties(document, source) if document == id && source == view);
+        let (name, blocked) = (self.canvas_name(view, "Library canvas"), self.navigation_blocked());
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
+        doc.reference_images.sync(ui.ctx(), &doc.session.snapshot(), self.session.project(), self.session.libraries());
+        doc.host_cards = covered.to_vec();
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
-        let expanded = ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, active, panel)).inner;
+        let grid = self.preferences.definition_grid();
+        let revision = doc.session.revision();
+        let expanded =
+            ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel)).inner;
+        // The bar the canvas measured this frame moves this pane's presentation of the drawing.
+        let bar = doc.navigation_bar.take();
+        if let Some(bar) = &bar
+            && let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, view, bar, &name, false, false)
+        {
+            doc.camera.navigate_bar(command);
+            ui.ctx().request_repaint();
+        }
+        // A canvas or property edit that succeeded in this pane is the user's next action, so it
+        // replaces older messages, as menu choices and shortcuts do; a refused edit sets its own.
+        let edited = doc.session.revision() != revision;
         let array = std::mem::take(&mut doc.array_requested).then(|| editing::ArrayDraft::new(id, view, doc));
         let courtyard_dialog = std::mem::take(&mut doc.courtyard_requested).then(|| courtyard::CourtyardDraft::new(id, view, doc));
         if let Some(array) = array {
@@ -324,9 +417,16 @@ impl PcbApp {
         } else if let Some(draft) = courtyard_dialog {
             self.dialog = Dialog::LibraryCourtyard(Box::new(draft));
         }
+        if edited {
+            self.message = None;
+            self.library_editors.notice = None;
+        }
         if expanded {
             self.dialog = Dialog::LibraryProperties(id, view);
             ui.ctx().send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), egui::ViewportCommand::Focus);
+        }
+        if let Some(bar) = bar {
+            self.note_navigation_bar(bar.rect);
         }
     }
     /// A closed definition removes only its runtime bindings. Hidden draft state remains with

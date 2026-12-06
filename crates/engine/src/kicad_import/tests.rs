@@ -3,6 +3,46 @@ use crate::persistence::{decode_documents, encode_documents};
 
 const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
 
+#[test]
+fn imported_filled_arc_keeps_its_solid_segment() {
+    use crate::{
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Shape,
+    };
+    let source = file(&place("T:Tri", "Q1", 20., 20., 0, "")).replace(
+        "(rectangle (start -1.27 -1.27) (end 1.27 1.27))",
+        "(arc (start -1 0) (mid 0 1) (end 1 0) (stroke (width 0.2)) (fill (type outline)))",
+    );
+    let imported = import(&source, "Filled segment").unwrap();
+    assert!(imported.project.symbols()[0].unit_definition().graphics().iter().any(|shape| matches!(
+        shape, Shape::Graphic(Graphic { geometry: Geometry::Polyline { closed: true, points }, fill: Fill::Solid, .. })
+        if points.len() > 3
+    )));
+}
+
+#[test]
+fn imported_local_label_keeps_text_above_its_wire_at_either_end() {
+    let source = file(
+        r#"(wire (pts (xy 20 30) (xy 40 30)))
+           (label "Signal" (at 20 30 0) (effects (font (size 1.27 1.27)) (justify left bottom)))
+           (label "Signal" (at 40 30 180) (effects (font (size 1.27 1.27)) (justify right bottom)))"#,
+    );
+    let imported = import(&source, "Label direction").unwrap();
+    let saved = encode_documents(imported.project).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    let [left, right] = reopened.net_labels() else { panic!("expected both labels") };
+    let left_text = left.text.as_ref().unwrap();
+    let right_text = right.text.as_ref().unwrap();
+    assert_eq!((left.at, left.rotation, left_text.align), (crate::schematic::Point { x_nm: 20_000_000, y_nm: 30_000_000 }, 0, TextAlign::Start));
+    assert_eq!((right.at, right.rotation, right_text.align), (crate::schematic::Point { x_nm: 40_000_000, y_nm: 30_000_000 }, 180, TextAlign::End));
+    let left_offset = left_text.offset.unwrap();
+    let right_offset = right_text.offset.unwrap();
+    assert_eq!(left_offset.x_nm, right_offset.x_nm);
+    assert_eq!(left_offset.y_nm, -right_offset.y_nm);
+    assert!(left_offset.x_nm > 0 && left_offset.y_nm < 0);
+    assert_eq!((left_text.rotation, right_text.rotation), (0, 0));
+}
+
 /// The nets of a project as sorted groups of `reference.pin`, unconnected pins left out.
 fn nets(project: &Project) -> BTreeSet<BTreeSet<String>> {
     let connectivity = project.connectivity();
@@ -49,7 +89,9 @@ fn imports_the_divider_with_its_parts_values_and_connections() {
     assert!(found.contains(&net(&["R1.2", "R2.1"])), "{found:?}");
     assert!(found.contains(&net(&["#PWR02.1", "R2.2"])), "{found:?}");
     let report: Vec<_> = imported.report.notes().collect();
-    assert!(report.contains(&("sheet texts left out", 1)), "{report:?}");
+    assert!(!report.iter().any(|(what, _)| what.contains("text")), "{report:?}");
+    let texts: Vec<_> = project.texts().iter().map(|t| (t.text.as_str(), t.at.x_nm, t.align)).collect();
+    assert_eq!(texts, [("Divider sets VOUT to half of 3.3 V", 90_170_000, TextAlign::Start)]);
 }
 
 #[test]
@@ -262,9 +304,114 @@ fn what_would_change_connections_refuses_the_whole_file() {
     assert!(refused(&wire(&[(0.0, 0.0), (2.54, 2.54)])).contains("diagonal"));
     assert!(refused(&place("T:Missing", "U1", 0.0, 0.0, 0, "")).contains("doesn't hold"));
     assert!(refused(&place("T:R", "R1", 0.0, 0.0, 45, "")).contains("quarter turn"));
-    // Two resistors touching pin to pin, with no wire between them.
-    let touching = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R2", 0.0, 7.62, 0, "")].concat();
-    assert!(refused(&touching).contains("pins touch without a wire"));
+}
+
+/// Every diagonal wire piece is named in one refusal, in file order (#834).
+#[test]
+fn every_diagonal_wire_is_named_in_file_order() {
+    let refused = |items: &str| match import(&file(items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    // Listed out of coordinate order, so file order is what the message must follow; the
+    // second wire's diagonal piece follows a straight one.
+    let items =
+        [wire(&[(20.32, 5.08), (22.86, 7.62)]), wire(&[(0.0, 10.16), (2.54, 10.16), (5.08, 12.7)]), wire(&[(10.16, 0.0), (7.62, 2.54)])].concat();
+    let message = refused(&items);
+    let lines: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
+    assert_eq!(
+        lines,
+        [
+            "- a wire from (20.32 mm, 5.08 mm) to (22.86 mm, 7.62 mm) is diagonal",
+            "- a wire from (2.54 mm, 10.16 mm) to (5.08 mm, 12.70 mm) is diagonal",
+            "- a wire from (10.16 mm, 0.00 mm) to (7.62 mm, 2.54 mm) is diagonal",
+        ],
+        "{message}"
+    );
+}
+
+/// More diagonal pieces than a refusal names: the first 20 are named, the rest counted (#834).
+#[test]
+fn diagonal_wires_past_the_refusal_cap_are_counted() {
+    let items: String = (0..25).map(|i| wire(&[(2.54 * i as f64, 0.0), (2.54 * i as f64 + 2.54, 2.54)])).collect();
+    let message = match import(&file(&items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let named: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
+    assert_eq!(named.len(), 20, "{message}");
+    assert_eq!(named[0], "- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal");
+    assert_eq!(named[19], "- a wire from (48.26 mm, 0.00 mm) to (50.80 mm, 2.54 mm) is diagonal");
+    assert_eq!(message.lines().last(), Some("- and 5 more"), "{message}");
+}
+
+/// Two diagonal pieces from the same point are two reasons, told apart by their far ends (#834).
+#[test]
+fn diagonal_wires_sharing_a_start_are_named_separately() {
+    let items = [wire(&[(0.0, 0.0), (2.54, 2.54)]), wire(&[(0.0, 0.0), (2.54, -2.54)])].concat();
+    let message = match import(&file(&items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let lines: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
+    assert_eq!(
+        lines,
+        ["- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal", "- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, -2.54 mm) is diagonal",],
+        "{message}"
+    );
+}
+
+/// Pieces whose ends differ only past the second decimal are still named apart, and every one of
+/// them past the refusal cap is counted (#834).
+#[test]
+fn diagonal_wires_differing_past_two_decimals_are_named_and_counted_apart() {
+    let items: String = (1..=22).map(|i| wire(&[(0.0, 0.0), (2.54 + 0.001 * f64::from(i), 2.54)])).collect();
+    let message = match import(&file(&items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let named: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
+    assert_eq!(named.len(), 20, "{message}");
+    assert_eq!(named[0], "- a wire from (0.00 mm, 0.00 mm) to (2.541 mm, 2.54 mm) is diagonal");
+    assert_eq!(named[1], "- a wire from (0.00 mm, 0.00 mm) to (2.542 mm, 2.54 mm) is diagonal");
+    assert_eq!(message.lines().last(), Some("- and 2 more"), "{message}");
+}
+
+/// A diagonal wire is refused together with the file's other reasons, such as a bus (#834).
+#[test]
+fn diagonal_wires_are_refused_with_other_reasons() {
+    let items = ["(bus (pts (xy 0 20) (xy 5 20)))".to_owned(), wire(&[(0.0, 0.0), (2.54, 2.54)])].concat();
+    let message = match import(&file(&items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(message.contains("buses"), "{message}");
+    assert!(message.contains("- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal"), "{message}");
+    assert!(!message.contains("more"), "{message}");
+}
+
+/// Preserve the direct contact both on its own and when a wire branches from it.
+#[test]
+fn touching_pins_stay_connected_after_save_and_reopen() {
+    for branch in [false, true] {
+        let mut items = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R2", 0.0, 7.62, 0, "")].concat();
+        let mut pins = vec!["R1.2", "R2.1"];
+        if branch {
+            items.push_str(&place("T:R", "R3", 10.16, 0.0, 0, ""));
+            items.push_str(&wire(&[(0.0, 3.81), (10.16, 3.81)]));
+            pins.push("R3.2");
+        }
+        let project = import(&file(&items), "Touching pins").unwrap().project;
+        let expected = BTreeSet::from([net(&pins)]);
+        assert_eq!(nets(&project), expected);
+        assert_eq!(project.wires().len(), 1 + usize::from(branch));
+        let contact = project.wires().last().unwrap();
+        assert_eq!(project.wire_path(contact), [crate::schematic::Point { x_nm: 0, y_nm: 3_810_000 }]);
+
+        let reopened = decode_documents(&encode_documents(project).unwrap()).unwrap();
+        assert_eq!(nets(&reopened), expected);
+        assert_eq!(reopened.wire_path(reopened.wires().last().unwrap()).len(), 1);
+    }
 }
 
 #[test]
@@ -279,12 +426,70 @@ fn symbols_the_native_format_cant_hold_are_refused_by_name() {
         Err(CommandError::InvalidParams(message)) => message,
         other => panic!("expected a refusal, got {other:?}"),
     };
-    let far = message(symbol(r#"(pin passive line (at 100.001 0 180) (length 2.54) (number "1"))"#));
-    assert!(far.contains("`L:Wide`") && far.contains("100 mm"), "{far}");
+    let far = message(symbol(r#"(pin passive line (at 500.001 0 180) (length 2.54) (number "1"))"#));
+    assert!(far.contains("`L:Wide`") && far.contains("500 mm"), "{far}");
     let hidden = message(symbol(r#"(pin power_in line (at 0 0 0) (length 2.54) hide (name "VCC") (number "1"))"#));
     assert!(hidden.contains("hidden power pin"), "{hidden}");
     let long_number = message(symbol(r#"(pin passive line (at 0 0 0) (length 2.54) (number "123456789"))"#));
     assert!(long_number.contains("1 to 8"), "{long_number}");
+}
+
+/// A symbol with a pin beyond 100 mm keeps its pins, leads and body in format 8 through native
+/// reopen and the symbol editor. One whose pins fit 100 mm converts as it did before format 8:
+/// its older format, with the drawing beyond 100 mm left out and reported.
+#[test]
+fn symbols_with_pins_beyond_100_mm_use_the_wide_format_and_survive_native_reopen() {
+    let text = r#"(kicad_sch (version 20231120) (paper "A1")
+      (lib_symbols
+        (symbol "L:Tall" (property "Reference" "U")
+          (symbol "Tall_0_1" (rectangle (start -5.08 116.84) (end 5.08 -114.3)))
+          (symbol "Tall_1_1"
+            (pin passive line (at -7.62 116.84 0) (length 2.54) (number "1"))
+            (pin passive line (at -7.62 -114.3 0) (length 2.54) (number "2"))))
+        (symbol "L:Short" (property "Reference" "U")
+          (symbol "Short_0_1" (rectangle (start -5.08 116.84) (end 5.08 -114.3)))
+          (symbol "Short_1_1"
+            (pin passive line (at -7.62 2.54 0) (length 2.54) (number "1"))
+            (pin passive line (at -7.62 -2.54 0) (length 2.54) (number "2")))))
+      (symbol (lib_id "L:Tall") (at 100 200 0) (unit 1) (property "Reference" "U1") (property "Value" "v"))
+      (symbol (lib_id "L:Short") (at 300 200 0) (unit 1) (property "Reference" "U2") (property "Value" "v"))
+      (wire (pts (xy 92.38 83.16) (xy 80 83.16)))
+      (wire (pts (xy 80 83.16) (xy 80 314.3)))
+      (wire (pts (xy 80 314.3) (xy 92.38 314.3))))"#;
+    let imported = import(text, "Tall symbol").unwrap();
+    let notes: Vec<_> = imported.report.notes().collect();
+    assert_eq!(notes, [("symbol drawings that are empty or beyond 100 mm left out", 1)], "only the short symbol's body is out of its reach");
+    let saved = encode_documents(imported.project).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    assert_eq!(nets(&reopened), BTreeSet::from([net(&["U1.1", "U1.2"])]));
+
+    let tall = reopened.symbols().iter().find(|s| reopened.reference(s) == "U1").unwrap();
+    assert_eq!(tall.definition.format(), crate::library::SYMBOL_FORMAT_V8);
+    let positions: Vec<_> = tall.pins().into_iter().map(|point| (point.x_nm, point.y_nm)).collect();
+    assert_eq!(positions, [(92_380_000, 83_160_000), (92_380_000, 314_300_000)]);
+    assert!(tall.unit_definition().pins().iter().all(|pin| pin.appearance.is_some()), "both leads are within the wide reach");
+    assert_eq!(tall.unit_definition().drawing.len(), 1, "the body taller than 200 mm is kept");
+    let native = crate::authoring::Item::from_symbol(&tall.definition).unwrap().native().unwrap();
+    assert_eq!(native["format"], crate::library::SYMBOL_FORMAT_V8);
+    let editor = crate::authoring::Session::new(crate::authoring::Item::edit_symbol(&tall.definition).unwrap(), false).unwrap();
+    assert_eq!(editor.snapshot().native().unwrap()["units"], native["units"], "the symbol editor opens the wide geometry unchanged");
+    assert_eq!(crate::library::read_saved_copy(native).unwrap().default_unit().pins(), tall.unit_definition().pins());
+
+    let short = reopened.symbols().iter().find(|s| reopened.reference(s) == "U2").unwrap();
+    assert_eq!(short.definition.format(), crate::library::SYMBOL_FORMAT_V4);
+    assert!(short.unit_definition().drawing.is_empty());
+
+    // Near the sheet edge the far pin decides, exactly as for the narrower exact formats.
+    let tall_id = tall.id();
+    let mut session = crate::Session::default();
+    session.open_snapshot(reopened);
+    let revision = session.revision();
+    let error = session
+        .apply(crate::MOVE_SYMBOL, &json!({"symbol":tall_id,"x_nm":0,"y_nm":crate::MAX_CENTER_NM - 100_000_000,"expected_revision":revision}))
+        .unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(message) if message.contains("pin outside the schematic bounds")));
+    assert_eq!(session.revision(), revision);
 }
 
 #[test]
@@ -366,14 +571,14 @@ fn pin_labels_keep_source_scale_rotation_and_inset() {
     let (at, _, rotation, align) = text("V-");
     assert_eq!((at.y_nm, rotation, align), (1_143_000, 270, TextAlign::Start));
     let (at, height, rotation, align) = text("1");
-    assert!(at.x_nm > 0);
+    assert!(at.x_nm < 0);
     assert_eq!((height, rotation, align), (800_000, 270, TextAlign::Middle));
 
     let beside = import(&source.replace("(offset 0.127)", "(offset 0)"), "Pin text").unwrap();
     let graphics = beside.project.symbols()[0].unit_definition().graphics();
     assert!(graphics.iter().any(|shape| matches!(shape,
         Shape::Graphic(graphic) if matches!(&graphic.geometry,
-            Geometry::Text { text, at, rotation: 270, align: TextAlign::Middle, .. } if text == "V+" && at.x_nm < 0 && at.y_nm == -2_540_000))));
+            Geometry::Text { text, at, rotation: 270, align: TextAlign::Middle, .. } if text == "V+" && at.x_nm > 0 && at.y_nm == -2_540_000))));
 
     let default = import(&source.replace("(pin_names (offset 0.127))", ""), "Pin text").unwrap();
     let unit = default.project.symbols()[0].unit_definition();
@@ -426,6 +631,12 @@ fn shared_symbol_contacts_preserve_pin_identity_and_nets_through_reopen() {
     assert_eq!(project.wires()[0].terminals().len(), 1);
     assert_eq!(nets(project), separate);
 
+    let touching = import(&fixture("").replace("(at 20 0 0)", "(at 0 0 0)"), "Touching shared pins").unwrap().project;
+    let expected_touch = BTreeSet::from([net(&["U1.1", "U1.2", "U2.1", "U2.2"])]);
+    assert_eq!(nets(&touching), expected_touch);
+    let reopened_touch = decode_documents(&encode_documents(touching).unwrap()).unwrap();
+    assert_eq!(nets(&reopened_touch), expected_touch);
+
     let wired = import(&fixture(&wire(&[(0.0, 0.0), (20.0, 0.0)])), "Wired contacts").unwrap().project;
     let saved = encode_documents(wired).unwrap();
     let reopened = decode_documents(&saved).unwrap();
@@ -461,7 +672,8 @@ fn the_command_replaces_the_project_in_one_undoable_step_or_changes_nothing() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     let result = session.execute(IMPORT, &json!({"name": "Divider", "text": DIVIDER})).unwrap();
     assert_eq!(result["revision"], session.revision());
-    assert!(result["report"].as_array().unwrap().iter().any(|n| n["what"] == "sheet texts left out" && n["count"] == 1));
+    assert!(result["report"].is_array());
+    assert_eq!(session.project().unwrap().texts().len(), 1);
     assert_eq!(session.project().unwrap().name, "Divider");
     assert_eq!(session.project().unwrap().symbols().len(), 6);
     session.apply("edit.undo", &Value::Null).unwrap();
@@ -1169,14 +1381,134 @@ fn a_power_flag_shown_in_another_body_style_refuses_the_file() {
     assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("#FLG01 shows body style 2 of `power:PWR_FLAG`")), "{refused:?}");
 }
 
+/// An original KiCad 10 schematic with a symbol `L:Gate` of `units` units, each a normal body
+/// (a square, input pin `U1` on the left, output `U2` on the right, where `U` is the unit) and a
+/// passive pin `99` common to every unit. With `alternate`, the symbol declares
+/// `(body_styles demorgan)` and has a De Morgan body that differs: a circle, the input pin moved,
+/// an extra pin `U3` and the common pin moved. Part U1 places every unit, side by side, in body
+/// style `shown`.
+fn de_morgan_gates(units: u32, alternate: bool, shown: u32) -> String {
+    let pin = |kind: &str, x: f64, y: f64, angle: u32, name: &str, number: String| {
+        format!("(pin {kind} line (at {x} {y} {angle}) (length 2.54) (name \"{name}\") (number \"{number}\"))")
+    };
+    let mut bodies = format!(r#"(symbol "Gate_0_1" {})"#, pin("passive", 0.0, -5.08, 90, "C", "99".into()));
+    if alternate {
+        bodies += &format!(r#"(symbol "Gate_0_2" {})"#, pin("passive", 0.0, -7.62, 90, "C", "99".into()));
+    }
+    for unit in 1..=units {
+        bodies += &format!(
+            r#"(symbol "Gate_{unit}_1" (rectangle (start -2.54 -2.54) (end 2.54 2.54) (stroke (width 0.254)) (fill (type none))) {} {})"#,
+            pin("input", -5.08, 0.0, 0, "A", format!("{unit}1")),
+            pin("output", 5.08, 0.0, 180, "Y", format!("{unit}2")),
+        );
+        if alternate {
+            bodies += &format!(
+                r#"(symbol "Gate_{unit}_2" (circle (center 0 0) (radius 2.54) (stroke (width 0.254)) (fill (type none))) {} {} {})"#,
+                pin("input", -5.08, 1.27, 0, "A", format!("{unit}1")),
+                pin("output", 5.08, 0.0, 180, "Y", format!("{unit}2")),
+                pin("input", 0.0, 5.08, 270, "B", format!("{unit}3")),
+            );
+        }
+    }
+    let declared = if alternate { "(body_styles demorgan)" } else { "" };
+    let placed: String = (1..=units)
+        .map(|unit| {
+            format!(
+                r#"(symbol (lib_id "L:Gate") (at {:.2} 50.8 0) (unit {unit}) (body_style {shown}) (property "Reference" "U1") (property "Value" "Gate"))"#,
+                25.4 * f64::from(unit)
+            )
+        })
+        .collect();
+    format!(
+        r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "aaaaaaaa-0000-4000-8000-000000000835")
+        (paper "A4")
+        (lib_symbols (symbol "L:Gate" {declared} (property "Reference" "U") (property "Value" "Gate") {bodies}))
+        {placed})"#
+    )
+}
+
+/// Each placed symbol as reference, unit, terminal numbers, pin positions on the sheet and
+/// drawing, in reference and unit order.
+type Body = (String, String, Vec<String>, Vec<crate::schematic::Point>, Vec<crate::schematic::Shape>);
+
+/// The [`Body`] of every placed symbol of `project`.
+fn bodies(project: &Project) -> Vec<Body> {
+    let mut found: Vec<Body> = project
+        .symbols()
+        .iter()
+        .map(|symbol| {
+            let numbers = symbol.terminals().iter().map(|terminal| terminal.number().to_owned()).collect();
+            (project.reference(symbol), symbol.unit_id().to_owned(), numbers, symbol.pins(), symbol.unit_definition().graphics())
+        })
+        .collect();
+    found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    found
+}
+
 #[test]
-fn a_kicad_10_symbol_that_declares_body_styles_refuses_the_file() {
-    // KiCad 10.0.8 writes `(body_styles demorgan)` on a symbol with a De Morgan style (#503). Until
-    // the setting is read, such a file is refused by name, even placed in the normal style.
-    let (control, _) = kicad10("jumper-control");
-    let declared = control.replace("(duplicate_pin_numbers_are_jumpers no)", "(duplicate_pin_numbers_are_jumpers no) (body_styles demorgan)");
-    let refused = import(&declared, "Declared");
-    assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("library symbol setting `body_styles` left out")), "{refused:?}");
+fn a_de_morgan_symbol_placed_in_its_normal_body_imports_that_body() {
+    // KiCad 10 writes `(body_styles demorgan)` on a symbol with a De Morgan body (#503, #835).
+    // Placed in the normal body, the part imports exactly as the same symbol without the
+    // alternate body would: only the normal body's pins and drawing, and the common pin where
+    // the normal body puts it.
+    let imported = import(&de_morgan_gates(1, true, 1), "Declared").unwrap();
+    let control = import(&de_morgan_gates(1, false, 1), "Control").unwrap();
+    let found = bodies(&imported.project);
+    assert_eq!(found, bodies(&control.project));
+    let [(reference, _, numbers, _, drawing)] = found.as_slice() else { panic!("one placed symbol expected: {found:?}") };
+    assert_eq!(reference, "U1");
+    assert_eq!(numbers.iter().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["11", "12", "99"]));
+    assert!(!drawing.is_empty());
+    let note = "alternate (De Morgan) body of `L:Gate` left out";
+    assert!(imported.report.notes().any(|(what, count)| what == note && count == 1), "{:?}", imported.report.notes().collect::<Vec<_>>());
+    assert!(!control.report.notes().any(|(what, _)| what == note));
+    // Without the declaration, a file may not say which body a part shows, so an alternate body
+    // that differs still refuses the symbol.
+    let undeclared = de_morgan_gates(1, true, 1).replace("(body_styles demorgan)", "");
+    let refused = import(&undeclared, "Undeclared");
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("places, names, types or hides pins differently")), "{refused:?}");
+}
+
+#[test]
+fn a_de_morgan_symbol_placed_in_its_alternate_body_is_refused() {
+    let refused = import(&de_morgan_gates(1, true, 2), "Alternate");
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("U1 shows body style 2 of `L:Gate`")), "{refused:?}");
+    // One unit of several in the alternate body refuses the file too.
+    let one = de_morgan_gates(2, true, 1).replacen("(unit 2) (body_style 1)", "(unit 2) (body_style 2)", 1);
+    let refused = import(&one, "One alternate");
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("U1 shows body style 2 of `L:Gate`")), "{refused:?}");
+}
+
+#[test]
+fn a_body_styles_setting_other_than_de_morgan_is_refused_by_name() {
+    let declared = de_morgan_gates(1, true, 1);
+    for (setting, named) in [
+        (r#"(body_styles "Open" "Closed")"#, "library symbol setting `body_styles Open Closed` left out"),
+        ("(body_styles mystery)", "library symbol setting `body_styles mystery` left out"),
+        // A quoted string is not the bare `demorgan` keyword.
+        (r#"(body_styles "demorgan")"#, "library symbol setting `body_styles demorgan` left out"),
+    ] {
+        let refused = import(&declared.replace("(body_styles demorgan)", setting), "Other");
+        assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains(named)), "{setting}: {refused:?}");
+    }
+}
+
+#[test]
+fn every_unit_of_a_multi_unit_de_morgan_symbol_imports_its_normal_body() {
+    let imported = import(&de_morgan_gates(3, true, 1), "Declared").unwrap();
+    let control = import(&de_morgan_gates(3, false, 1), "Control").unwrap();
+    let found = bodies(&imported.project);
+    assert_eq!(found, bodies(&control.project));
+    let units: Vec<(&str, &str)> = found.iter().map(|(reference, unit, ..)| (reference.as_str(), unit.as_str())).collect();
+    assert_eq!(units, [("U1", "a"), ("U1", "b"), ("U1", "c")]);
+    for ((_, _, numbers, _, _), unit) in found.iter().zip(1..) {
+        let expected = BTreeSet::from([format!("{unit}1"), format!("{unit}2"), "99".to_owned()]);
+        assert_eq!(numbers.iter().cloned().collect::<BTreeSet<_>>(), expected);
+    }
+    // The units are one part, and the symbol is noted once.
+    assert_eq!(imported.project.components().count(), 1);
+    let note = "alternate (De Morgan) body of `L:Gate` left out";
+    assert!(imported.report.notes().any(|(what, count)| what == note && count == 1));
 }
 
 #[test]
@@ -1306,6 +1638,18 @@ fn the_files_paper_is_kept_or_replaced_and_reported() {
         assert!(report.contains(&(PAPER_REPLACED, 1)), "{paper}: {report:?}");
         assert!(on_paper(&imported.project), "{paper}");
     }
+}
+
+#[test]
+fn fallback_paper_holds_imported_text_notes() {
+    // A note far right of the only part: the paper fitted around the drawing must reach it.
+    let part = place("T:R", "R1", 50.8, 50.8, 0, "");
+    let note = r#"(text "far note" (at 350 20 0) (effects (font (size 1.27 1.27))))"#;
+    let imported = import(&file(&format!("(paper \"USLetter\") {part} {note}")), "Paper").unwrap();
+    let [low, high] = imported.project.page().unwrap().corners();
+    let at = imported.project.texts()[0].at;
+    assert!(low.x_nm <= at.x_nm && at.x_nm <= high.x_nm && low.y_nm <= at.y_nm && at.y_nm <= high.y_nm, "{at:?} outside {low:?}..{high:?}");
+    assert!(on_paper(&imported.project));
 }
 
 #[test]

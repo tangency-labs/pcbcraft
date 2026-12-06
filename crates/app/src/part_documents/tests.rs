@@ -502,6 +502,56 @@ fn drawing_publication_opens_reviewed_part_reference_update() {
     assert_eq!(std::fs::read_dir(path.join("parts")).unwrap().count(), 2);
 }
 
+/// A drawing opened from its published revision, edited and published again offers the parts
+/// that use the opened revision, for symbols and footprints alike.
+#[test]
+fn edited_drawing_publication_offers_parts_using_the_opened_revision() {
+    use pcbcraft_engine::authoring::{Item, publishing as publisher};
+    let (mut app, temp, id) = fixture();
+    let ctx = egui::Context::default();
+    let path = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&path).unwrap();
+    let symbol = app.session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let footprint = app.session.libraries().footprint("basic-components", "header-1x02-254", 3).unwrap();
+    for mut item in [Item::from_symbol(&symbol).unwrap(), Item::from_footprint(&footprint).unwrap()] {
+        item.id = if item.kind == pcbcraft_engine::authoring::Kind::Symbol { symbol.id.clone() } else { footprint.id.clone() };
+        item.library = "workshop".into();
+        let prepared = publisher::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        pcbcraft_storage::library::publishing::publish(&path, &prepared).unwrap();
+    }
+    app.session.install_library_source("workshop", Arc::new(pcbcraft_storage::library::load(&path).unwrap())).unwrap();
+    let mut record = app.library_editors.parts[&id].session.record().clone();
+    let Record::Part(p) = &mut record else { panic!() };
+    p.symbol = Some(Reference { library: "workshop".into(), id: "connector".into(), revision: 1 });
+    p.packages.get_mut("header").unwrap().footprint = Reference { library: "workshop".into(), id: "header-1x02-254".into(), revision: 1 };
+    app.replace_part_document(id, 2, record).unwrap();
+    app.publish_library_item(&ctx, id, 3, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    app.library_editors.close_part(id, false).unwrap();
+    for (kind, browse, item) in [(Kind::Symbol, 1, "connector"), (Kind::Footprint, 2, "header-1x02-254")] {
+        // Open the published r1 through Parts Library > Edit, then change its drawing.
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"workspace":"library"})).unwrap();
+        let view = app.views.active.id();
+        app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop","type":browse,"item":item})).unwrap();
+        app.edit_catalog_selection(&ctx, false).unwrap();
+        let editors = &crate::window_commands::inspect_editor(&app)["library_editors"];
+        let doc = editors["active"].as_u64().unwrap();
+        let state = &editors["documents"].as_array().unwrap().iter().find(|entry| entry["document"] == doc).unwrap()["state"];
+        let objects: Vec<u64> = state["item"]["objects"].as_object().unwrap().keys().map(|key| key.parse().unwrap()).collect();
+        let transform = json!({"pivot":{"x_nm":0,"y_nm":0},"offset":{"x_nm":2_540_000,"y_nm":0},"quarter_turns":0,"mirror_x":false,"mirror_y":false});
+        let revision = app.library_editors.document_revision(doc).unwrap();
+        let action = json!({"operation":"transform","objects":objects,"transform":transform});
+        app.run_window_command(&ctx, "app.library_edit", &json!({"document":doc,"expected_revision":revision,"action":action})).unwrap();
+        let revision = app.library_editors.document_revision(doc).unwrap();
+        app.publish_library_item(&ctx, doc, revision, "workshop", false).unwrap();
+        finish(&mut app, &ctx);
+        assert_eq!(app.library_editors.published_drawing(doc).unwrap().1.revision, 2, "{:?}", app.library_editors.notice());
+        let offered: Vec<_> =
+            app.part_updates.iter().map(|update| (update.kind, update.old.revision, update.new.revision, update.name.as_str())).collect();
+        assert_eq!(offered, [(kind, 1, 2, "Original connector")], "publishing an edited r2 must offer the part that uses r1");
+        app.part_updates.clear();
+    }
+}
 /// Real mapping choices preserve explicit pad ownership and disable publication until every
 /// terminal is mapped again, using the same menus and engine validator as live clients.
 #[test]
@@ -1378,5 +1428,91 @@ fn rejected_keyword_and_description_edits_keep_their_typed_text() {
         assert!(doc.pending.contains_key(key), "{field}: {:?}", doc.pending);
         assert_eq!(doc.session.record(), &padded, "{field} must not move the refused draft");
         assert!(doc.error.as_deref().is_some_and(|error| error.contains("1 MiB")), "{field}: {:?}", doc.error);
+    }
+}
+
+/// Edit on a published part that is already open shows that document with its edits instead of
+/// refusing, and the notice says so.
+#[test]
+fn catalog_edit_of_an_open_part_switches_to_it() {
+    use pcbcraft_engine::authoring::{Item, publishing as publisher};
+    let (mut app, temp, id) = fixture();
+    let ctx = egui::Context::default();
+    let path = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&path).unwrap();
+    let symbol = app.session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let footprint = app.session.libraries().footprint("basic-components", "header-1x02-254", 3).unwrap();
+    for mut item in [Item::from_symbol(&symbol).unwrap(), Item::from_footprint(&footprint).unwrap()] {
+        item.id = if item.kind == pcbcraft_engine::authoring::Kind::Symbol { symbol.id.clone() } else { footprint.id.clone() };
+        item.library = "workshop".into();
+        let prepared = publisher::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        pcbcraft_storage::library::publishing::publish(&path, &prepared).unwrap();
+    }
+    app.session.install_library_source("workshop", Arc::new(pcbcraft_storage::library::load(&path).unwrap())).unwrap();
+    let mut record = app.library_editors.parts[&id].session.record().clone();
+    let Record::Part(p) = &mut record else { panic!() };
+    p.symbol = Some(Reference { library: "workshop".into(), id: "connector".into(), revision: 1 });
+    p.packages.get_mut("header").unwrap().footprint = Reference { library: "workshop".into(), id: "header-1x02-254".into(), revision: 1 };
+    app.replace_part_document(id, 2, record).unwrap();
+    app.publish_library_item(&ctx, id, 3, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    // Change the open part again after publishing, so it carries unsaved edits.
+    let mut record = app.library_editors.parts[&id].session.record().clone();
+    let Record::Part(p) = &mut record else { panic!() };
+    p.name = "Edited connector".into();
+    let revision = app.library_editors.parts[&id].session.revision();
+    app.replace_part_document(id, revision, record).unwrap();
+    let reference = app.library_editors.parts[&id].session.record().reference().clone();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop","type":0,"item":reference.id})).unwrap();
+    let before = app.library_editors.parts[&id].session.inspect();
+    let dirty = app.library_editors.parts[&id].dirty();
+    assert!(dirty);
+    for _ in 0..2 {
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        assert_eq!(app.library_editors.parts.len(), 1);
+        assert_eq!(app.views.active.library.as_ref().unwrap().part_document, Some(id));
+        assert_eq!(app.library_editors.parts[&id].session.inspect(), before);
+        assert!(app.library_editors.parts[&id].dirty());
+        assert_eq!(app.library_editors.notice(), Some("Switched to the open part; its edits were kept."));
+    }
+}
+
+/// An orderable button on the part form opens the orderable's editor; pressing it again while
+/// that orderable is open (with unsaved edits) shows the open document instead of failing. The
+/// egui button click only sets the record that `edit_orderable_document` receives, so the test
+/// drives that function with the record the button would pass.
+#[test]
+fn orderable_button_of_an_open_orderable_switches_to_it() {
+    let (mut app, _temp, id) = fixture();
+    let ctx = egui::Context::default();
+    app.publish_library_item(&ctx, id, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let part = app.library_editors.parts[&id].session.record().reference();
+    let orderable = app.new_orderable_document(&ctx, part.clone()).unwrap();
+    let mut record = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut record else { panic!() };
+    m.manufacturer = "Synthetic test maker".into();
+    m.mpn = "TEST-2PIN".into();
+    app.replace_part_document(orderable, 1, record).unwrap();
+    app.publish_library_item(&ctx, orderable, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    // Unsaved edit on top of the published orderable.
+    let mut record = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut record else { panic!() };
+    m.mpn = "TEST-2PIN-EDITED".into();
+    let revision = app.library_editors.parts[&orderable].session.revision();
+    app.replace_part_document(orderable, revision, record).unwrap();
+    let before = app.library_editors.parts[&orderable].session.inspect();
+    // The record the part form's button builds from the catalog entry.
+    let listed = app.session.libraries().manufacturers_for(&part).first().cloned().expect("published orderable is listed");
+    let button = Record::Orderable((*listed).clone());
+    for _ in 0..2 {
+        assert_eq!(app.edit_orderable_document(button.clone()), Ok(orderable));
+        assert_eq!(app.library_editors.parts.len(), 2);
+        assert_eq!(app.library_editors.parts[&orderable].session.inspect(), before);
+        assert!(app.library_editors.parts[&orderable].dirty());
+        assert_eq!(app.library_editors.notice(), Some("Switched to the open orderable; its edits were kept."));
+        assert_eq!(app.message, None);
     }
 }

@@ -202,6 +202,10 @@ fn zero_area_turned_body_uses_centered_field_fallback() {
     let centered = [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)];
     assert_eq!(body_bounds(&symbol, &[horizontal]), centered);
     assert_eq!(body_bounds(&symbol, &[vertical]), centered);
+    // The extent itself keeps the whole stroke, for callers that need the drawn ink.
+    let [low, high] = body_extent(&symbol, &[Shape::Line(Point { x_nm: -4 * GRID_NM, y_nm: 0 }, Point { x_nm: 4 * GRID_NM, y_nm: 0 })]).unwrap();
+    assert_eq!((high.x_nm - low.x_nm) + (high.y_nm - low.y_nm), 8 * GRID_NM);
+    assert_eq!(body_extent(&symbol, &[]), None);
 }
 
 /// A saved net-name offset follows the contact's quarter-turn without turning the text itself.
@@ -781,4 +785,107 @@ fn link_rectangles_are_clipped_to_paper() {
     let objects = objects(&bytes);
     let pages = kids(&objects);
     assert_eq!(annotations(&objects, pages[0]), [(pages[1], [0., 20., 30., 60.])]);
+}
+/// A bus label exports the canvas glyph: a heavy stub from its anchor and a width slash across
+/// it, with the name as searchable text. An ordinary local label draws neither stroke.
+#[test]
+fn bus_labels_export_their_stub_and_width_slash() {
+    let (mut session, target) = fixture();
+    let (x, y) = (80 * GRID_NM, 40 * GRID_NM);
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":target.id(),"name":"D[0..7]","style":"bus","x_nm":x,"y_nm":y}));
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let objects = objects(&bytes);
+    assert!(runs(&objects, 3).iter().any(|(text, _)| text == "D[0..7]"));
+    let page = |dx: i64, dy: i64| ((x + dx) as f64 * PT_PER_NM, (210_000_000 - (y + dy)) as f64 * PT_PER_NM);
+    let stroke = |width: i64, a: (f64, f64), b: (f64, f64)| {
+        format!("{:.5} w\n{:.5} {:.5} m\n{:.5} {:.5} l\nS\n", width as f64 * PT_PER_NM, a.0, a.1, b.0, b.1)
+    };
+    let unit = GRID_NM / 10;
+    let stub = stroke(3 * STROKE_NM, page(0, 0), page(20 * unit, 0));
+    let slash = stroke(STROKE_NM, page(7 * unit, 4 * unit), page(13 * unit, -4 * unit));
+    assert!(objects[3].contains(&stub), "the bus stub starts at the anchor");
+    assert!(objects[3].contains(&slash), "the width slash crosses the stub");
+
+    let (session, target) = fixture();
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let heavy = format!("{:.5} w\n", (3 * STROKE_NM) as f64 * PT_PER_NM);
+    assert!(!self::objects(&bytes)[3].contains(&heavy), "ordinary labels draw no bus stub");
+}
+
+/// Free sheet text is drawn on its own page at its saved anchor, height and quarter turn, and
+/// stays off the pages of other sheets.
+#[test]
+fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
+    let (mut session, target) = fixture();
+    let id = target.id();
+    apply(&mut session, "schematic.place_text", json!({"sheet":id,"text":"Fit before power-up","x_nm":30*GRID_NM,"y_nm":40*GRID_NM}));
+    apply(
+        &mut session,
+        "schematic.place_text",
+        json!({"sheet":id,"text":"Turned note","x_nm":80*GRID_NM,"y_nm":40*GRID_NM,"rotation":90,"height_nm":2_540_000}),
+    );
+    let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
+    let bytes = export(&project, target).unwrap();
+    let objects = objects(&bytes);
+    let runs = text_runs(&objects, 3);
+    let (_, flat) = runs.iter().find(|(text, _)| text == "Fit before power-up").expect("upright note is drawn");
+    let (_, turned) = runs.iter().find(|(text, _)| text == "Turned note").expect("turned note is drawn");
+    let mm = |pt: f64| pt * 25.4 / 72.;
+    // Upright: an unrotated matrix; X starts at the anchor.
+    assert!((flat[0] - 1.).abs() < 1e-6 && flat[1].abs() < 1e-6, "{flat:?}");
+    assert!((mm(flat[4]) - 30. * 1.27).abs() < 0.1, "{flat:?}");
+    // A quarter turn counterclockwise on the sheet.
+    assert!(turned[0].abs() < 1e-6 && (turned[1] - 1.).abs() < 1e-6, "{turned:?}");
+    // Font sizes in points: the 1.27 mm default and the 2.54 mm turned note.
+    let content = objects.iter().find(|object| object.contains("Tf")).unwrap();
+    for size in [1.27, 2.54] {
+        assert!(content.contains(&format!(" {:.5} Tf", size * 72. / 25.4)), "missing {size} mm text: {content}");
+    }
+    let first = session.project().unwrap().sheets().next().unwrap().target;
+    let other = objects_text(&export(&project, first).unwrap());
+    assert!(!other.contains("Fit before power-up"));
+}
+
+/// The extracted text of the one page an export of a single sheet writes.
+fn objects_text(bytes: &[u8]) -> String {
+    extract(&objects(bytes), 3)
+}
+
+/// Lettering over a Solid rectangle is printed black, then again in white clipped to the
+/// rectangle, so exactly the glyphs on the fill turn white; both fill and stroke colour are
+/// set because viewers paint Type 3 glyphs with either (#732).
+#[test]
+fn lettering_on_a_solid_fill_prints_white() {
+    use crate::{library_graphics::Geometry, schematic::Shape};
+    let (session, target) = fixture();
+    let sheet = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = sheet.symbols()[0].clone();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let text = |x_nm| {
+        Shape::Graphic(Graphic {
+            geometry: Geometry::Text { at: point(x_nm, 0), text: "IN".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        })
+    };
+    let solid = Shape::Graphic(Graphic {
+        geometry: Geometry::Rectangle { min: point(-2_540_000, -2_540_000), max: point(2_540_000, 2_540_000) },
+        stroke_nm: 100_000,
+        fill: Fill::Solid,
+    });
+    let covering = Shape::Graphic(Graphic {
+        geometry: Geometry::Rectangle { min: point(0, -1_270_000), max: point(1_270_000, 1_270_000) },
+        stroke_nm: 100_000,
+        fill: Fill::Background,
+    });
+    let mut page = Drawing::new(sheet.page().unwrap());
+    draw_shapes(&mut page, &symbol, vec![text(0), solid, covering], &mut [0; 2]).unwrap();
+    let ink = page.pdf.ink();
+    let clips: Vec<_> = ink.split("re W n\n").collect();
+    assert_eq!(clips.len(), 4, "paper, Solid rectangle, and covering Background clips: {ink}");
+    let base = clips[1];
+    assert!(base.find("1 g B 0 g").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
+    assert!(!base.contains("1 g 1 G"), "{ink}");
+    assert!(clips[2].starts_with("1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
+    assert!(clips[3].starts_with("BT\n"), "black lettering across the covering Background: {ink}");
 }

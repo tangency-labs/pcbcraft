@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use crate::{
     Project, SheetTarget,
     library_graphics::{Fill, Geometry, Graphic},
+    net_labels::Style,
     schematic::{GRID_NM, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
     sheets::{page::Page, template::Align},
 };
@@ -106,7 +107,17 @@ fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(
         draw_symbol(sheet, &mut page, symbol)?;
     }
     draw_labels(sheet, &mut page, nav)?;
+    draw_texts(sheet, &mut page)?;
     Ok(page.pdf)
+}
+
+/// Draw the sheet's free text notes as searchable text, upright like the canvas.
+fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
+    for text in sheet.texts() {
+        let (degrees, align) = text.drawn();
+        page.text(text.at, text.height_nm, degrees, align, &text.text)?;
+    }
+    Ok(())
 }
 
 struct Drawing {
@@ -142,6 +153,19 @@ impl Drawing {
     /// Anchor regular text at its mid height; angles are counter-clockwise on the finished page.
     fn text(&mut self, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
         self.pdf.text(self.point(at), pt(height), f64::from(degrees).to_radians(), align, text)
+    }
+
+    /// Text as [`Self::text`], printed in paper white when `knockout` is set (lettering on a
+    /// Solid fill) and back in black ink afterwards. Without `knockout` the output is unchanged.
+    fn knockout_text(&mut self, knockout: bool, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
+        if knockout {
+            self.pdf.lettering_white(true);
+        }
+        let result = self.text(at, height, degrees, align, text);
+        if knockout {
+            self.pdf.lettering_white(false);
+        }
+        result
     }
 
     /// Render a vector circle with the same bounded polyline projection as authored graphics.
@@ -190,12 +214,41 @@ fn draw_wires(sheet: &Project, page: &mut Drawing) {
     }
 }
 
+/// Draw one placed unit. When Solid fills are present, paint lettering above the geometry
+/// and apply the ordered contrast clips. Other drawings keep their authored PDF paint order.
+fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
+    let fills = crate::library_graphics::LetteringFills::new(shapes.iter().filter_map(|shape| match shape {
+        Shape::Graphic(graphic) => Some(graphic),
+        _ => None,
+    }));
+    let anchor = |shape: &Shape| match shape {
+        Shape::Text(at, ..) | Shape::Graphic(Graphic { geometry: Geometry::Text { at, .. }, .. }) => Some(*at),
+        _ => None,
+    };
+    for shape in &shapes {
+        if !fills.has_solid() || anchor(shape).is_none() {
+            draw_shape(page, symbol, shape, false, bounds)?;
+        }
+    }
+    if fills.has_solid() {
+        for (shape, at) in shapes.iter().filter_map(|shape| anchor(shape).map(|at| (shape, at))) {
+            let (knockout, clips) = fills.contrast(at);
+            draw_shape(page, symbol, shape, knockout, bounds)?;
+            for (min, max, knockout) in clips {
+                page.pdf.clip_rect(page.point(posed(symbol, min)), page.point(posed(symbol, max)));
+                let result = draw_shape(page, symbol, shape, knockout, bounds);
+                page.pdf.restore();
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Draw the selected unit of a placed symbol in its authored pose, then its instance fields.
 fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) -> Result<(), PdfError> {
     let mut bounds = [symbol.position.y_nm; 2];
-    for shape in sheet.symbol_graphics(symbol) {
-        draw_shape(page, symbol, &shape, &mut bounds)?;
-    }
+    draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds)?;
     let Some(part) = sheet.component(symbol) else { return Ok(()) };
     let reference = symbol.display_reference(part.reference());
     let value = part.display_value();
@@ -238,9 +291,9 @@ fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) ->
     Ok(())
 }
 
-/// Bound the posed body drawing without generated pin ink, as the canvas does for automatic
-/// field placement. An empty or zero-area drawing uses a two-grid square around the symbol center.
-fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point; 2] {
+/// The extent of the posed body drawing without generated pin ink, or `None` for an empty
+/// drawing. A body of collinear strokes has an extent without area.
+pub(crate) fn body_extent(symbol: &SymbolPlacement, drawing: &[Shape]) -> Option<[Point; 2]> {
     let mut points = Vec::new();
     for shape in drawing {
         match shape {
@@ -252,19 +305,24 @@ fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point; 2] {
         }
     }
     let mut points = points.into_iter().map(|p| posed(symbol, p));
-    if let Some(first) = points.next() {
-        let [low, high] = points.fold([first; 2], |[low, high], p| {
-            [Point { x_nm: low.x_nm.min(p.x_nm), y_nm: low.y_nm.min(p.y_nm) }, Point { x_nm: high.x_nm.max(p.x_nm), y_nm: high.y_nm.max(p.y_nm) }]
-        });
-        if low.x_nm < high.x_nm && low.y_nm < high.y_nm {
-            return [low, high];
-        }
+    let first = points.next()?;
+    Some(points.fold([first; 2], |[low, high], p| {
+        [Point { x_nm: low.x_nm.min(p.x_nm), y_nm: low.y_nm.min(p.y_nm) }, Point { x_nm: high.x_nm.max(p.x_nm), y_nm: high.y_nm.max(p.y_nm) }]
+    }))
+}
+
+/// Bound the posed body drawing without generated pin ink, as the canvas does for automatic
+/// field placement. An empty or zero-area drawing uses a two-grid square around the symbol center.
+pub(crate) fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point; 2] {
+    match body_extent(symbol, drawing) {
+        Some([low, high]) if low.x_nm < high.x_nm && low.y_nm < high.y_nm => [low, high],
+        _ => [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)],
     }
-    [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)]
 }
 
 /// Reuse physical graphics polylines, but keep all lettering as PDF text rather than outlining it.
-fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
+/// Use white for lettering whose contrast pass is over Solid ink.
+fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, knockout: bool, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
     let mut path = |local: &[Point], width_nm, closed, fill| {
         let path = local.iter().map(|&p| posed(symbol, p)).inspect(|p| {
             bounds[0] = bounds[0].min(p.y_nm);
@@ -288,13 +346,13 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, bound
                 (0, true) | (2, false) => reverse_align(*align),
                 _ => *align,
             };
-            page.text(posed(symbol, *at), LABEL_NM, 0, align, text)?;
+            page.knockout_text(knockout, posed(symbol, *at), LABEL_NM, 0, align, text)?;
         }
         Shape::Graphic(graphic) => {
             if let Geometry::Text { at, text, height_nm, rotation, align } = &graphic.geometry {
                 let local = if symbol.is_mirrored() { 180 - i32::from(*rotation) } else { i32::from(*rotation) };
                 let (degrees, align) = upright(local - 90 * i32::from(symbol.turns()), *align);
-                page.text(posed(symbol, *at), *height_nm, (360 - degrees) % 360, align, text)?;
+                page.knockout_text(knockout, posed(symbol, *at), *height_nm, (360 - degrees) % 360, align, text)?;
             } else {
                 for line in graphic.paths() {
                     path(&line, graphic.stroke_nm, graphic.closed(), graphic.fill);
@@ -327,6 +385,13 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
             let (dx, dy) = place(x, y, (label.rotation / 90) as u8, false);
             add(label.at, dx, dy)
         };
+        if label.style == Style::Bus {
+            // The canvas glyph in tenths of a grid step: a heavy stub along the label's direction
+            // and a short width slash across it. The name sits above it like a local label's.
+            let unit = GRID_NM / 10;
+            page.path([pose(0, 0), pose(20 * unit, 0)], 3 * STROKE_NM, false, Fill::None);
+            page.path([pose(7 * unit, 4 * unit), pose(13 * unit, -4 * unit)], STROKE_NM, false, Fill::None);
+        }
         let shown = if layout.show_name { format!("Net name: {}", label.name) } else { label.name.clone() };
         let at = if global {
             let h = layout.height_nm.max(LABEL_NM);

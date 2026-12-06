@@ -98,7 +98,9 @@ impl PcbApp {
                 state.opened.extend(self.library_sources.registered.iter().map(|registration| registration.source.clone()));
                 state.opened.extend(self.library_sources.statuses.keys().cloned());
                 if let Ok(inventory) = self.project_library_inventory() {
-                    state.opened.extend(inventory.entries().map(|entry| format!("project/{}", project_group(&entry.item.key.library))));
+                    state
+                        .opened
+                        .extend(inventory.entries().map(|entry| format!("project/{}", inventory.project_collection(&entry.item.key.library))));
                 }
             }
         }
@@ -137,11 +139,14 @@ impl PcbApp {
                 state.project = Some(project);
                 state.source = None;
                 if let Some(library) = params["library"].as_str() {
-                    if !library.is_empty()
-                        && library != "project-only"
-                        && !self.project_library_inventory()?.entries().any(|entry| entry.item.key.library == library)
-                    {
-                        return Err("Library is not pinned in this project".into());
+                    if !library.is_empty() && library != "project-only" {
+                        let inventory = self.project_library_inventory()?;
+                        if !inventory
+                            .entries()
+                            .any(|entry| entry.item.key.library == library || inventory.project_collection(&entry.item.key.library) == library)
+                        {
+                            return Err("Library is not pinned in this project".into());
+                        }
                     }
                     state.project_library = (!library.is_empty()).then(|| library.into());
                 }
@@ -184,7 +189,7 @@ impl PcbApp {
         if let Some(id) = params["item"].as_str() {
             let inventory = state.project.map(|_| self.project_library_inventory()).transpose()?;
             let items: Vec<_> = if let Some(inventory) = &inventory {
-                inventory.entries().map(|entry| &entry.item).filter(|item| state.includes_project(&item.key)).collect()
+                inventory.entries().map(|entry| &entry.item).filter(|item| state.includes_project(&item.key, inventory)).collect()
             } else {
                 self.session.libraries().source_items(state.source.as_deref().unwrap_or("")).iter().collect()
             };
@@ -258,10 +263,10 @@ impl PcbApp {
             );
             return;
         };
-        let libraries: BTreeSet<String> = inventory.entries().map(|entry| project_group(&entry.item.key.library).to_owned()).collect();
+        let libraries: BTreeSet<String> = inventory.entries().map(|entry| inventory.project_collection(&entry.item.key.library).to_owned()).collect();
         for library in libraries {
             let name = self.project_collection_name(&inventory, &library, loaded);
-            let entries: Vec<_> = inventory.entries().filter(|entry| project_group(&entry.item.key.library) == library).collect();
+            let entries: Vec<_> = inventory.entries().filter(|entry| inventory.project_collection(&entry.item.key.library) == library).collect();
             let id = format!("project/{library}");
             let open = state.opened.contains(&id);
             let (clicked, fold) = chrome::tree(
@@ -369,7 +374,7 @@ impl PcbApp {
                     cells: vec![
                         item.name.clone(),
                         kind_name(item.key.kind).into(),
-                        self.project_collection_name(&inventory, project_group(&item.key.library), loaded),
+                        self.project_collection_name(&inventory, inventory.project_collection(&item.key.library), loaded),
                         format!("r{}", item.key.revision),
                         entry.used_by.iter().cloned().collect::<Vec<_>>().join(", "),
                         inventory.status(item, self.session.libraries()).into(),
@@ -405,9 +410,9 @@ impl State {
         self.compact = 1;
         self.part_document = None;
     }
-    /// Exact project-local IDs remain addressable alongside the Project-only aggregate.
-    fn includes_project(&self, key: &Key) -> bool {
-        self.project_library.as_deref().is_none_or(|library| key.library == library || project_group(&key.library) == library)
+    /// Exact pinned IDs and their displayed collection both select the same records.
+    fn includes_project(&self, key: &Key, inventory: &Inventory) -> bool {
+        self.project_library.as_deref().is_none_or(|library| key.library == library || inventory.project_collection(&key.library) == library)
     }
 }
 
@@ -418,7 +423,7 @@ fn project_rows<'a>(state: &State, inventory: &'a Inventory) -> Vec<&'a Entry> {
         .entries()
         .filter(|entry| {
             let item = &entry.item;
-            state.includes_project(&item.key)
+            state.includes_project(&item.key, inventory)
                 && (state.kind == 0 || state.kind == kind_index(item.key.kind))
                 && format!("{} {} {} {}", item.name, item.key.library, item.key.id, entry.used_by.iter().cloned().collect::<Vec<_>>().join(" "))
                     .to_lowercase()
@@ -429,24 +434,20 @@ fn project_rows<'a>(state: &State, inventory: &'a Inventory) -> Vec<&'a Entry> {
     entries
 }
 
-/// The reserved native namespace, rather than source availability, identifies deliberate variants.
-fn project_group(library: &str) -> &str {
-    if library.starts_with("project-") { "project-only" } else { library }
-}
-
 #[cfg(test)]
 mod filter_tests {
     use super::*;
     /// Explicit native variant IDs select one namespace; the tree aggregate includes both.
     #[test]
     fn exact_project_local_filters_do_not_become_empty_aggregates() {
+        let inventory = Inventory::default();
         let key = |library: &str| Key { library: library.into(), kind: Kind::Symbol, id: "connector".into(), revision: 1 };
         let mut state = State { project_library: Some("project-abc".into()), ..Default::default() };
-        assert!(state.includes_project(&key("project-abc")));
-        assert!(!state.includes_project(&key("project-def")));
+        assert!(state.includes_project(&key("project-abc"), &inventory));
+        assert!(!state.includes_project(&key("project-def"), &inventory));
         state.project_library = Some("project-only".into());
-        assert!(state.includes_project(&key("project-abc")));
-        assert!(state.includes_project(&key("project-def")));
-        assert!(!state.includes_project(&key("workshop")));
+        assert!(state.includes_project(&key("project-abc"), &inventory));
+        assert!(state.includes_project(&key("project-def"), &inventory));
+        assert!(!state.includes_project(&key("workshop"), &inventory));
     }
 }

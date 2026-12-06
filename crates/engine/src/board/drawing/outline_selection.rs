@@ -112,6 +112,9 @@ impl Session {
             if matches!(purpose(source.layer), Some(LayerPurpose::Outline | LayerPurpose::Copper)) {
                 return Err(CommandError::InvalidParams("select graphics on a non-copper layer other than Board Outline".into()));
             }
+            if source.text.is_some() {
+                return Err(CommandError::InvalidParams("board text cannot be used to form a Board Outline".into()));
+            }
             sources.push(source);
         }
         let stroke_nm = sources[0].stroke_nm;
@@ -131,7 +134,8 @@ impl Session {
         data.items.retain(|item| !replaced.contains(&item.id));
         let mut outlines = Vec::with_capacity(loops.len());
         for ring in loops {
-            let drawing = Drawing { id: crate::fresh_id()?, layer, points: ring.points, closed: true, stroke_nm, arcs: ring.arcs };
+            let drawing =
+                Drawing { id: crate::fresh_id()?, layer, points: ring.points, closed: true, filled: false, stroke_nm, text: None, arcs: ring.arcs };
             drawing.validate().map_err(CommandError::InvalidParams)?;
             outlines.push(drawing);
         }
@@ -146,9 +150,9 @@ impl Session {
         let board = Arc::make_mut(&mut next.board);
         board.outline = None;
         board.drawings = Some(data);
-        let (next, highest) = self.prepare_change(next)?;
+        let prepared = self.prepare_change(next)?;
         if !dry_run {
-            self.publish_prepared_change(next, highest);
+            self.publish(prepared);
         }
         Ok(json!({"revision":self.revision(),"outline_from_drawings":report}))
     }

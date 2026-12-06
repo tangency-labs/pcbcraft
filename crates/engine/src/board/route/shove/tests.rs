@@ -1206,6 +1206,375 @@ fn connected_drag_pushes_a_neighbor() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// A single pointer sample may land beyond a rail with clearance on both
+/// ends of the motion. The cursor must retain the rail on the far side of
+/// the grabbed trace and may still push it while searching for a landing.
+#[test]
+fn shove_cursor_keeps_crossed_rails_ahead_of_the_dragged_span() {
+    for mode in ["shove", "shove_vias"] {
+        check_fast_shove(mode, false, false);
+        check_fast_shove(mode, true, false);
+        check_fast_shove(mode, false, true);
+    }
+}
+
+/// Copper can cross during a drag even when the rail centerline stays beyond
+/// the four sides of the sweep. Only a replacement with its full width clear can pass.
+#[test]
+fn sweep_checks_the_full_width_of_fixed_and_replacement_rails() {
+    use crate::board::track::Ends;
+    use std::task::{Context, Poll, Waker};
+    let mut s = board();
+    let grabbed = add(&mut s, vec![p(0, 0), p(100, 0)], 250_000)[0];
+    let rail = add(&mut s, vec![p(102, 10), p(150, 10)], 250_000)[0];
+    let query = query(&s);
+    let pickup = pickup(&query, &Request { head: p(50, 0), ..request(&s) }).unwrap();
+    let ends = [Ends { track: grabbed, start: p(0, 20), end: p(100, 20), bends: Vec::new() }];
+    let dragged = BTreeSet::from([grabbed]);
+    let blocker = Some(rail.to_string());
+    for (replacements, expected) in [
+        (vec![], blocker.clone()),
+        (vec![Replacement { track: rail, points: vec![p(102, 12), p(150, 12)] }], blocker),
+        (vec![Replacement { track: rail, points: vec![p(103, 12), p(150, 12)] }], None),
+    ] {
+        let mut probe = std::pin::pin!(sweep::obstruction(&query, view(&s).tracks(), &ends, &dragged, &replacements, &pickup));
+        let mut context = Context::from_waker(Waker::noop());
+        let result = (0..16).find_map(|_| match probe.as_mut().poll(&mut context) {
+            Poll::Pending => None,
+            Poll::Ready(result) => Some(result),
+        });
+        assert_eq!(result.expect("one rail completes within the work bound").unwrap(), expected);
+    }
+}
+
+/// Opposite offsets produce a zero midpoint, but the last clear nonzero
+/// offset is still available as a prepared edit.
+#[test]
+fn shove_cursor_retries_previous_clear_when_the_midpoint_is_zero() {
+    use crate::board::{movement::TrackDrag, track::preparation::ShoveCursor};
+    let mut s = board();
+    let grabbed = add(&mut s, vec![p(25, 0), p(75, 0)], 250_000)[0];
+    let rail = add(&mut s, vec![p(0, 10), p(100, 10)], 250_000)[0];
+    s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[rail],"locked":true,"expected_revision":s.revision()})).unwrap();
+    let geometry = Arc::new(TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap());
+    let previous_clear = (0, -2_000_000);
+    let cursor = ShoveCursor { geometry, pickup: p(50, 0), target: (0, 2_000_000), slide: true, previous_clear, pixel_nm: 10_000 };
+    let context = s.copper_preparation(view(&s).target).unwrap();
+    let params = json!({"tracks":[{"track":grabbed,"start":p(25,20),"end":p(75,20)}],"mode":"shove","expected_revision":s.revision()});
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert_eq!(prepared.shove_landing().unwrap().offset, previous_clear);
+    assert!(prepared.drag_replacements().is_empty());
+    s.commit_copper_edit(prepared).unwrap();
+    assert!(view(&s).tracks().iter().any(|track| track.id == grabbed && [track.start, track.end] == [p(25, -20), p(75, -20)]));
+}
+
+/// A midpoint along a via-anchored track leaves its geometry unchanged, so a
+/// blocked shove still needs to try the previous clear offset.
+#[test]
+fn shove_cursor_retries_previous_clear_when_the_midpoint_is_tangential() {
+    use crate::board::{
+        movement::TrackDrag,
+        track::{Ends, preparation::ShoveCursor},
+    };
+
+    let mut s = board();
+    let anchors = [p(0, 0), p(0, 100)];
+    let grabbed = add(&mut s, anchors.to_vec(), 250_000)[0];
+    for at in anchors {
+        via_with_followers(&mut s, at, &[]);
+    }
+    let rail_points = [Point { x_nm: -650_000, y_nm: 2_500_000 }, Point { x_nm: -650_000, y_nm: 7_500_000 }];
+    let rail = add(&mut s, rail_points.to_vec(), 250_000)[0];
+    s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[rail],"locked":true,"expected_revision":s.revision()})).unwrap();
+
+    let geometry = Arc::new(TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap());
+    let pickup = p(0, 50);
+    let target = (-1_270_000, 300_000);
+    let previous_clear = (1_270_000, 300_000);
+    assert!(geometry.paths_at((0, 300_000), true, pickup).unwrap().is_empty());
+    let blocked = geometry.paths_at(target, true, pickup).unwrap();
+    let [path] = blocked.as_slice() else { panic!("expected one path for the blocked offset") };
+    let row =
+        Ends { track: grabbed, start: path.points[0], end: *path.points.last().unwrap(), bends: path.points[1..path.points.len() - 1].to_vec() };
+    let params = json!({"tracks":[row],"mode":"shove","expected_revision":s.revision()});
+    let context = s.copper_preparation(view(&s).target).unwrap();
+    let cursor = ShoveCursor { geometry, pickup, target, slide: true, previous_clear, pixel_nm: 10_000 };
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    let landing = prepared.shove_landing().unwrap();
+    assert_eq!(landing.offset, previous_clear);
+    assert!(prepared.drag_clearance_collisions().contains(&rail.to_string()));
+    s.commit_copper_edit(prepared).unwrap();
+
+    let board = view(&s);
+    let copper = board.copper().unwrap();
+    assert!(board.vias().iter().all(|via| copper.vias[&via.id] == copper.tracks[&grabbed]));
+    assert!(board.tracks().iter().any(|track| track.start.x_nm == previous_clear.0 && track.end.x_nm == previous_clear.0));
+}
+
+/// Compare the same fast move against an unlocked, locked and other-layer
+/// rail. A recent clear hover does not replace the gesture's source copper.
+fn check_fast_shove(mode: &str, locked: bool, other_layer: bool) {
+    use crate::board::{
+        movement::TrackDrag,
+        track::{Ends, preparation::ShoveCursor},
+    };
+    let mut s = board();
+    let grabbed = add(&mut s, vec![p(25, 20), p(75, 20)], 250_000)[0];
+    let rail = [p(0, 10), p(10, 0), p(90, 0), p(100, 10)];
+    let layers = copper_layers(&s);
+    s.apply(ADD_TRACKS, &json!({"layer":layers[usize::from(other_layer)],"width_nm":250_000,"points":rail,"expected_revision":s.revision()}))
+        .unwrap();
+    let source_rail = view(&s).tracks().iter().find(|track| track.start == rail[1] && track.end == rail[2]).unwrap().id;
+    if locked {
+        s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[source_rail],"locked":true,"expected_revision":s.revision()}))
+            .unwrap();
+    }
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let geometry = Arc::new(TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap());
+    let target = (0, -4_000_000);
+    let pickup = p(50, 20);
+    let paths = geometry.paths_at(target, true, pickup).unwrap();
+    let rows: Vec<_> = paths.iter().map(|path| Ends { track: path.track, start: path.points[0], end: path.points[1], bends: Vec::new() }).collect();
+    let context = s.copper_preparation(view(&s).target).unwrap();
+    let revision = s.revision();
+    let mut previous_clear = (0, -1_000_000);
+    if !locked && !other_layer {
+        let preceding = ShoveCursor { geometry: geometry.clone(), pickup, target: (0, -1_800_000), slide: true, previous_clear, pixel_nm: 10_000 };
+        let preview = json!({"tracks":[{"track":grabbed,"start":p(25,2),"end":p(75,2)}],"mode":mode,"expected_revision":revision});
+        let mut job = s.prepare_shove_cursor_with(&context, &preview, preceding).unwrap();
+        while !job.step(64) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        assert!(prepared.shove_landing().is_none());
+        assert!(prepared.drag_replacements().iter().any(|path| path.track == source_rail));
+        previous_clear = (0, -1_800_000);
+    }
+    let cursor = ShoveCursor { geometry, pickup, target, slide: true, previous_clear, pixel_nm: 10_000 };
+    let params = json!({"tracks":rows,"mode":mode,"expected_revision":revision});
+    let mut exact = s.prepare_copper_edit_with(&context, crate::RESHAPE_TRACKS, &params).unwrap();
+    while !exact.step(64) {}
+    assert!(exact.take_result().unwrap().unwrap().drag_replacements().is_empty());
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    if other_layer {
+        assert!(prepared.shove_landing().is_none());
+        assert!(prepared.drag_replacements().is_empty());
+    } else {
+        let landing = prepared.shove_landing().expect("crossing a same-layer rail cannot keep the unreachable landing");
+        assert!(landing.offset.1 > target.1);
+        assert_eq!(prepared.drag_replacements().iter().any(|path| path.track == source_rail), !locked);
+    }
+    s.commit_copper_edit(prepared).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    let saved = view(&s);
+    let placed = saved.tracks().iter().find(|track| track.id == grabbed).unwrap();
+    let placed_rail = saved.tracks().iter().find(|track| track.id == source_rail).unwrap();
+    if other_layer {
+        assert_eq!(placed.start, p(25, -20));
+        assert_eq!([placed_rail.start, placed_rail.end], [rail[1], rail[2]]);
+    } else {
+        assert!(placed.start.y_nm > placed_rail.start.y_nm);
+    }
+    assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+}
+
+/// A drag away from an existing tight gap can keep its requested offset.
+#[test]
+fn shove_cursor_can_drag_away_from_existing_clearance() {
+    use crate::board::{movement::TrackDrag, track::preparation::ShoveCursor};
+    let mut s = board();
+    let grabbed = add(&mut s, vec![p(25, 4), p(75, 4)], 250_000)[0];
+    add(&mut s, vec![p(0, 0), p(100, 0)], 250_000);
+    assert!(query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation));
+    let geometry = Arc::new(TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap());
+    let cursor = ShoveCursor { geometry, pickup: p(50, 4), slide: true, target: (0, 300_000), previous_clear: (0, 0), pixel_nm: 10_000 };
+    let context = s.copper_preparation(view(&s).target).unwrap();
+    let params = json!({"tracks":[{"track":grabbed,"start":p(25,7),"end":p(75,7)}],"mode":"shove","expected_revision":s.revision()});
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert!(prepared.shove_landing().is_none());
+    assert!(prepared.drag_replacements().is_empty());
+    s.commit_copper_edit(prepared).unwrap();
+    assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+}
+
+/// A parallel run can slide into the available clearance when a percentage of
+/// pointer travel would overshoot it. The exact solution keeps both returns attached.
+#[test]
+fn connected_drag_shoves_a_parallel_run_to_its_clearance_boundary() {
+    tight_parallel_drag(false, 340_000, -560_000, 110_000);
+    tight_parallel_drag(true, 240_416, -395_982, 77_783);
+}
+
+/// Exercise the same corridor on axis and 45-degree lines. In the rotated
+/// corridor the exact distance falls between lattice points and needs outward rounding.
+fn tight_parallel_drag(diagonal: bool, dropped_y: i64, rail_y: i64, displacement: i64) {
+    let mut s = board();
+    let point = |x_nm, y_nm| if diagonal { Point { x_nm: x_nm - y_nm, y_nm: x_nm + y_nm } } else { Point { x_nm, y_nm } };
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":outline,"closed":true,"points":[point(-2_000_000,-1_300_000),point(12_000_000,-1_300_000),
+            point(12_000_000,3_000_000),point(-2_000_000,3_000_000)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let picked = [point(1_000_000, 1_590_000), point(2_000_000, 590_000), point(8_000_000, 590_000), point(9_000_000, 1_590_000)];
+    let neighbor = [point(-1_000_000, 1_000_000), point(0, 0), point(10_000_000, 0), point(11_000_000, 1_000_000)];
+    add(&mut s, picked.to_vec(), 250_000);
+    add(&mut s, neighbor.to_vec(), 250_000);
+    let rail = add(&mut s, vec![point(-1_300_000, rail_y), point(11_300_000, rail_y)], 250_000)[0];
+    s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[rail],"locked":true,"expected_revision":s.revision()})).unwrap();
+    let original_rail = view(&s).tracks().iter().find(|track| track.id == rail).unwrap().clone();
+    let id = |a, b| view(&s).tracks().iter().find(|track| track.start == a && track.end == b).unwrap().id;
+    let neighbor_middle = id(neighbor[1], neighbor[2]);
+    let slide = 590_000 - dropped_y;
+    let dropped = [picked[0], point(2_000_000 + slide, dropped_y), point(8_000_000 - slide, dropped_y), picked[3]];
+    let rows: Vec<_> = [1, 0, 2].into_iter().map(|i| json!({"track":id(picked[i],picked[i+1]),"start":dropped[i],"end":dropped[i+1]})).collect();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    s.apply(crate::RESHAPE_TRACKS, &json!({"tracks":rows,"mode":"shove","expected_revision":revision})).unwrap();
+    let shifted = [neighbor[0], point(displacement, -displacement), point(10_000_000 - displacement, -displacement), neighbor[3]];
+    assert_eq!(s.revision(), revision + 1);
+    let saved = view(&s);
+    assert!(saved.tracks().contains(&original_rail));
+    assert!(saved.tracks().iter().any(|track| track.id == neighbor_middle && [track.start, track.end] == [shifted[1], shifted[2]]));
+    assert!(shifted.windows(2).all(|leg| saved.tracks().iter().any(|track| [track.start, track.end] == [leg[0], leg[1]])));
+    assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+}
+
+/// Shove bends the grabbed stroke around a fixed via and then displaces the
+/// unlocked track in its new path. The via and locked track stay fixed.
+#[test]
+fn shove_drag_detours_a_fixed_via_before_pushing_a_movable_neighbor() {
+    let mut s = board();
+    let dragged = add(&mut s, vec![p(0, -20), p(100, -20)], 250_000)[0];
+    let locked = add(&mut s, vec![p(25, -10), p(75, -10)], 250_000)[0];
+    let rail = add(&mut s, vec![p(0, 9), p(100, 9)], 250_000)[0];
+    let at = p(50, 0);
+    s.apply(crate::ADD_VIA, &json!({"at":at,"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias()[0].id;
+    s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[locked],"vias":[via],"locked":true,"expected_revision":s.revision()}))
+        .unwrap();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let tracks = json!([{"track":dragged,"start":p(0,0),"end":p(100,0)}]);
+    let strict = json!({"tracks":tracks,"mode":"highlight","expected_revision":s.revision()});
+    assert!(s.apply(crate::RESHAPE_TRACKS, &strict).is_err());
+    for mode in ["shove", "shove_vias"] {
+        let shove = json!({"tracks":tracks,"mode":mode,"expected_revision":s.revision()});
+        let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &shove).unwrap();
+        while !job.step(64) {}
+        let prepared = job.take_result().unwrap_or_else(|error| panic!("{mode}: {error}")).unwrap();
+        let drawn = prepared.drag_replacements();
+        assert!(drawn.iter().any(|path| path.track == dragged && path.points.len() > 2));
+        assert!(drawn.iter().any(|path| path.track == rail && path.points.len() > 2));
+        assert!(!drawn.iter().any(|path| path.track == locked));
+        assert!(prepared.drag_vias().is_empty());
+        s.commit_copper_edit(prepared).unwrap();
+        assert_eq!(view(&s).vias()[0].at, at);
+        assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|decision| decision.clearance_violation || decision.conflicting_nets));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// A diagonal drag can move nearby bends of a routed neighbor while retaining its remote return.
+#[test]
+fn connected_diagonal_drag_preserves_the_neighbors_remote_return() {
+    let mut s = board();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let source = [
+        point(109_591_197, 81_731_595),
+        point(110_250_000, 81_072_792),
+        point(110_250_000, 80_712_394),
+        point(111_812_394, 79_150_000),
+        point(114_410_000, 79_150_000),
+        point(116_135_000, 77_425_000),
+    ];
+    let neighbor = [
+        point(109_198_538, 83_278_519),
+        point(109_199_073, 83_277_984),
+        point(109_199_073, 83_087_330),
+        point(109_108_234, 82_748_315),
+        point(109_108_234, 81_217_764),
+        point(111_625_998, 78_700_000),
+        point(113_590_000, 78_700_000),
+        point(114_865_000, 77_425_000),
+    ];
+    add(&mut s, source.to_vec(), 250_000);
+    add(&mut s, neighbor.to_vec(), 250_000);
+    let track = |a, b| view(&s).tracks().iter().find(|t| t.start == a && t.end == b).unwrap().clone();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let remote = track(neighbor[1], neighbor[2]);
+    let hit = track(neighbor[4], neighbor[5]);
+    let shift = |p: Point| point(p.x_nm - 127_000, p.y_nm - 127_000);
+    let primary = track(source[2], source[3]);
+    let tracks = json!([
+        {"track": primary.id, "start": shift(source[2]), "end": shift(source[3])},
+        {"track": track(source[1], source[2]).id, "start": source[1], "end": shift(source[2])},
+        {"track": track(source[3], source[4]).id, "start": shift(source[3]), "end": source[4]},
+    ]);
+    s.apply(crate::RESHAPE_TRACKS, &json!({"tracks":tracks,"mode":"shove","expected_revision":s.revision()})).unwrap();
+    let saved = view(&s);
+    assert!(saved.tracks().iter().any(|t| t.id == primary.id && t.start == shift(primary.start) && t.end == shift(primary.end)));
+    assert!(saved.tracks().iter().any(|t| t.id == remote.id && t.start == remote.start && t.end == remote.end));
+    assert!(saved.tracks().iter().any(|t| t.id == hit.id && (t.start != hit.start || t.end != hit.end)));
+    assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A short connected return leaves overlapping rounded ends at separate fixed stations.
+/// Repeated drags retain that contact without moving the far leg.
+#[test]
+fn connected_drag_preserves_overlapping_stationary_return_caps() {
+    let mut s = board();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let points = [p(0, 0), p(371_272, 0), p(868_631, 497_359), p(868_631, 2_095_981), p(1_006_646, 2_233_996), p(1_732_896, 2_233_996)];
+    add(&mut s, points.to_vec(), 250_000);
+    let tracks: Vec<_> = points.windows(2).map(|leg| view(&s).tracks().iter().find(|t| t.start == leg[0] && t.end == leg[1]).unwrap().id).collect();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    for (mode, clearance, overlap) in [("highlight", false, false), ("highlight", true, false), ("highlight", false, true), ("shove", false, false)] {
+        for offset in [50_000, 75_000] {
+            let start = p(points[1].x_nm - offset, points[1].y_nm);
+            let end = p(points[2].x_nm, points[2].y_nm + offset);
+            let params = json!({
+                "tracks":[
+                    {"track":tracks[1],"start":start,"end":end},
+                    {"track":tracks[0],"start":points[0],"end":start},
+                    {"track":tracks[2],"start":end,"end":points[3]},
+                ],
+                "mode":mode,
+                "allow_clearance_violations":clearance,
+                "allow_copper_collisions":overlap,
+                "expected_revision":s.revision(),
+            });
+            s.apply(crate::RESHAPE_TRACKS, &params).unwrap();
+            let board = view(&s);
+            assert!(board.tracks().iter().any(|t| t.id == tracks[1] && t.start == start && t.end == end));
+            assert!(board.tracks().iter().any(|t| t.id == tracks[4] && t.start == points[4] && t.end == points[5]));
+        }
+        s.apply("edit.undo", &Value::Null).unwrap();
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// A direct collision is visible to highlight mode. Walkaround moves the proposed track
 /// around the fixed via and its followers, keeping the reshaped branch attached.
 #[test]
@@ -1363,6 +1732,87 @@ fn via_shove_keeps_an_off_axis_oval_pad_contact() {
     commit(&mut s, &request, &plan);
 }
 
+/// A pad/via drag keeps both contacts and the source identity on the offset
+/// span. A protected endpoint cannot be moved by supplying substitute bends.
+#[test]
+fn drag_offsets_middle_between_a_pad_and_via() {
+    use crate::board::{definition::PadShape, drc::contour_tests::fixture, movement::TrackDrag};
+
+    let mut s = fixture(PadShape::Oval, 2_000_000, 1_000_000, p(100, 0), 200_000);
+    let pad = Point { x_nm: 0, y_nm: -250_000 };
+    let via = p(0, -50);
+    s.apply(crate::ADD_VIA, &json!({"at":via,"expected_revision":s.revision()})).unwrap();
+    let track = add(&mut s, vec![pad, via], 250_000)[0];
+    let pickup = p(0, -4);
+    let drag = TrackDrag::capture(view(&s), &BTreeSet::from([track]), track).unwrap();
+    assert!(drag.paths_at((0, 120_000), true, pickup).unwrap().is_empty());
+    let paths = drag.paths_at((400_000, 0), true, pickup).unwrap();
+    let path = &paths[0].points;
+    assert_eq!(path.first(), Some(&pad));
+    assert_eq!(path.last(), Some(&via));
+    assert!(path.windows(2).all(|leg| Posture::Diagonal.allows(leg[0], leg[1])));
+    let center = path.windows(2).find(|leg| leg[0].x_nm == 400_000 && leg[1].x_nm == 400_000).unwrap();
+    assert!((center[1].y_nm..=center[0].y_nm).contains(&pickup.y_nm));
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let rev = s.revision();
+    let row = json!({"track":track,"start":pad,"end":via,"bends":path[1..path.len()-1]});
+    let mut edit = json!({"mode":"highlight","tracks":[row],"expected_revision":rev});
+
+    let mut detached = edit.clone();
+    detached["tracks"][0]["end"] = json!(p(0, -51));
+    assert!(s.apply(crate::RESHAPE_TRACKS, &detached).is_err());
+    assert_eq!(s.revision(), rev);
+    for mode in ["highlight", "shove", "walkaround", "shove_vias"] {
+        edit["mode"] = json!(mode);
+        edit["expected_revision"] = json!(s.revision());
+        assert!(s.apply(crate::RESHAPE_TRACKS, &edit).map_err(|e| panic!("{mode}: {e:?}")).is_ok());
+        let tracks = view(&s).tracks();
+        assert_eq!(tracks.len(), path.len() - 1);
+        assert!(tracks.iter().any(|t| t.id == track && [t.start, t.end] == center));
+        assert_eq!(view(&s).vias()[0].at, via);
+        assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// The two axis-aligned returns of an anchored 45-degree track can meet at a single corner.
+#[test]
+fn anchored_diagonal_drag_can_form_an_orthogonal_elbow() {
+    use crate::board::{definition::PadShape, drc::contour_tests::fixture, movement::TrackDrag};
+
+    let mut s = fixture(PadShape::Oval, 2_000_000, 1_000_000, p(100, 0), 200_000);
+    let pad = Point { x_nm: 0, y_nm: -250_000 };
+    let via = Point { x_nm: 3_000_000, y_nm: -3_250_000 };
+    s.apply(crate::ADD_VIA, &json!({"at":via,"expected_revision":s.revision()})).unwrap();
+    let track = add(&mut s, vec![pad, via], 250_000)[0];
+    let drag = TrackDrag::capture(view(&s), &BTreeSet::from([track]), track).unwrap();
+    let corner = Point { x_nm: via.x_nm, y_nm: pad.y_nm };
+    let path = drag.paths_at((1_500_000, 1_500_000), false, p(8, -10)).unwrap();
+    assert_eq!(path[0].points, [pad, corner, via]);
+    let farther = drag.paths_at((1_500_001, 1_500_001), false, p(8, -10)).unwrap();
+    let beyond = &farther[0].points[1..farther[0].points.len() - 1];
+    assert!(beyond.len() > 1);
+    assert!(beyond.iter().all(|point| point.x_nm.abs_diff(corner.x_nm) <= 2 && point.y_nm.abs_diff(corner.y_nm) <= 2));
+    s.apply(
+        crate::RESHAPE_TRACKS,
+        &json!({"mode":"highlight","tracks":[{"track":track,"start":pad,"end":via,"bends":[corner]}],
+            "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let tracks = view(&s).tracks();
+    assert_eq!(tracks.len(), 2);
+    assert!(tracks.iter().any(|t| t.start == pad && t.end == corner));
+    assert!(tracks.iter().any(|t| t.start == corner && t.end == via));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply(
+        crate::RESHAPE_TRACKS,
+        &json!({"mode":"highlight","tracks":[{"track":track,"start":pad,"end":via,"bends":beyond}],
+            "expected_revision":s.revision()}),
+    )
+    .unwrap();
+}
+
 /// A straight D-drag keeps its original angle even when neither routing elbow would hit the via.
 #[test]
 fn diagonal_drag_moves_a_via_on_the_actual_segment() {
@@ -1483,4 +1933,444 @@ fn highlight_mixed_width_return_uses_both_radii() {
         let expected = if reaches_target { Outcome::Reached } else { Outcome::Blocked { last_legal: route.head } };
         assert_eq!(plan.outcome, expected, "gap {gap}");
     }
+}
+
+/// Add a through via at `at` with one follower per entry, each ending on the via center, and
+/// return the via ID with the followers in authored order.
+fn via_with_followers(s: &mut Session, at: Point, followers: &[(Uuid, Point, i64)]) -> (Uuid, Vec<crate::board::track::Track>) {
+    s.apply(crate::ADD_VIA, &json!({"at":at,"expected_revision":s.revision()})).unwrap();
+    let via = view(s).vias().iter().find(|v| v.at == at).unwrap().id;
+    let mut tracks = Vec::new();
+    for &(layer, from, width) in followers {
+        let ids = add_on(s, layer, vec![from, at], width);
+        tracks.push(view(s).tracks().iter().find(|t| t.id == ids[0]).unwrap().clone());
+    }
+    (via, tracks)
+}
+
+/// Author one track chain on `layer` and return the new segment IDs.
+fn add_on(s: &mut Session, layer: Uuid, points: Vec<Point>, width: i64) -> Vec<Uuid> {
+    let old: BTreeSet<_> = view(s).tracks().iter().map(|t| t.id).collect();
+    s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":width,"points":points,"expected_revision":s.revision()})).unwrap();
+    view(s).tracks().iter().filter(|t| !old.contains(&t.id)).map(|t| t.id).collect()
+}
+
+/// A same-net zone can supply the via's only contact. With pours active the
+/// solver must keep that via in place even if a detour for the dragged track fits.
+#[test]
+fn shove_vias_preserves_a_vias_connection_to_its_own_pour() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let target = json!({"kind":"derived","anchor":anchor});
+    let at = p(50, -200);
+    s.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias().iter().find(|via| via.at == at).unwrap().id;
+    let track = add(&mut s, vec![p(20, -170), p(80, -170)], 250_000)[0];
+    let params = json!({"tracks":[{"track":track,"start":p(20,-198),"end":p(80,-198)}],"mode":"shove_vias"});
+    let prepare = |s: &Session| {
+        let mut input = params.clone();
+        input["expected_revision"] = json!(s.revision());
+        let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &input).unwrap();
+        while !job.step(256) {}
+        job.take_result()
+    };
+    assert!(prepare(&s).unwrap().unwrap().drag_vias().iter().any(|movement| movement.via == via));
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"layer":layer,"target":target,
+        "points":[p(45,-205),p(55,-205),p(55,-195),p(45,-195)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    match prepare(&s) {
+        Ok(Some(landing)) => assert!(landing.drag_vias().is_empty()),
+        Err(crate::CommandError::CopperCollision { blockers }) => assert!(blockers.contains(&via.to_string())),
+        _ => panic!("expected a checked detour or the pinned via"),
+    }
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
+}
+
+/// A via drag can carry both layers with pours enabled. New-route via moves
+/// still require suppressed pours, and repour revokes a prepared drag.
+#[test]
+fn connected_via_shove_on_a_zoned_board_preserves_followers_and_fill_authority() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    let layers = copper_layers(&s);
+    // The fixture footprints sit near the origin; the joint fixture stays 20 mm below them.
+    let y = -200;
+    let at = p(50, y);
+    let (via, followers) = via_with_followers(&mut s, at, &[(layers[0], p(50, y - 30), 250_000), (layers[1], p(50, y - 30), 250_000)]);
+    let a = add(&mut s, vec![p(20, y + 40), p(80, y + 40)], 250_000)[0];
+    let b = add(&mut s, vec![p(20, y + 60), p(20, y + 40)], 250_000)[0];
+    let request = Request { head: p(20, y + 3), target: p(80, y + 3), mode: Mode::ShoveVias, ..request(&s) };
+    let without_zone = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(without_zone.via_moves.len(), 1, "the same route moves the via before a zone exists: {without_zone:?}");
+
+    let unzoned = encode_documents(s.snapshot().unwrap()).unwrap();
+    let anchor = s.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"layer":layers[0],"target":{"kind":"derived","anchor":anchor},
+        "points":[{"x_nm":0,"y_nm":50_000_000},{"x_nm":10_000_000,"y_nm":50_000_000},{"x_nm":10_000_000,"y_nm":60_000_000}],
+        "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    assert_eq!(view(&s).zones().len(), 1);
+    let zoned = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+
+    let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert!(plan.via_moves.is_empty(), "{plan:?}");
+    assert!(plan.replacements.iter().all(|r| followers.iter().all(|f| f.id != r.track)), "{plan:?}");
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
+
+    let params = json!({"tracks":[{"track":a,"start":p(20,y+1),"end":p(80,y+1)},{"track":b,"start":p(20,y+60),"end":p(20,y+1)}],
+        "mode":"shove_vias","expected_revision":revision});
+    let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &params).unwrap();
+    while !job.step(256) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    let moved = prepared.drag_vias().iter().find(|m| m.via == via).expect("preview must displace the via").at;
+    s.commit_copper_edit(prepared).unwrap();
+    assert_ne!(moved, at);
+    assert!(view(&s).zone_fill_enabled());
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, moved);
+    for follower in &followers {
+        let laid = view(&s).tracks().iter().find(|track| track.id == follower.id).unwrap();
+        assert_eq!((laid.start, laid.end, laid.layer), (follower.start, moved, follower.layer));
+    }
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), unzoned);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+
+    s.apply(crate::UNFILL_ZONES, &json!({})).unwrap();
+    let zones = view(&s).zones().to_vec();
+    let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(plan.via_moves, without_zone.via_moves);
+    let routed_via = plan.via_moves[0].at;
+    let revision = s.revision();
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer":request.layer,"width_nm":request.width_nm,"points":plan.points,
+        "via_moves":plan.via_moves,"replacements":plan.replacements,"expected_revision":revision}),
+    )
+    .unwrap();
+    let board = view(&s);
+    assert_eq!(board.vias().iter().find(|v| v.id == via).unwrap().at, routed_via);
+    for follower in &followers {
+        let moved = board.tracks().iter().find(|t| t.id == follower.id).unwrap();
+        assert_eq!((moved.start, moved.end, moved.layer), (follower.start, routed_via, follower.layer));
+    }
+    assert_eq!(board.zones(), zones);
+    assert_eq!(s.revision(), revision + 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+
+    let revision = s.revision();
+    let params = json!({"tracks":[{"track":a,"start":p(20,y+30),"end":p(80,y+30)},{"track":b,"start":p(20,y+60),"end":p(20,y+30)}],
+        "mode":"shove_vias","expected_revision":revision});
+    let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &params).unwrap();
+    while !job.step(256) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert!(prepared.drag_vias().is_empty());
+    let refill = s.prepare_zone_refill(&json!({})).unwrap();
+    assert!(s.commit_copper_edit(prepared).unwrap_err().to_string().contains("stale"));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+    drop(refill);
+
+    s.apply(crate::UNFILL_ZONES, &json!({})).unwrap();
+    s.apply(crate::RESHAPE_TRACKS, &params).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(view(&s).zones(), zones);
+    assert!(!view(&s).zone_fill_enabled());
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
+    let moved = view(&s).tracks().iter().find(|t| t.id == a).unwrap();
+    assert_eq!((moved.start, moved.end), (p(20, y + 30), p(80, y + 30)));
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+}
+
+/// The two diagonals of a short dogleg occupy each other's clearance envelopes.
+#[test]
+fn connected_drag_does_not_highlight_its_own_forward_bend() {
+    let mut s = board();
+    let points = [p(20, 100), p(40, 120), p(40, 123), p(62, 145)];
+    let ids = add(&mut s, points.to_vec(), 250_000);
+    let shift = |p: Point| Point { x_nm: p.x_nm + 100_000, ..p };
+    let tracks: Vec<_> =
+        view(&s).tracks().iter().filter(|t| ids.contains(&t.id)).map(|t| json!({"track":t.id,"start":shift(t.start),"end":shift(t.end)})).collect();
+    for warn in [true, false] {
+        let params = json!({"tracks":tracks,"mode":"highlight","allow_clearance_violations":warn,"expected_revision":s.revision()});
+        let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &params).unwrap();
+        while !job.step(256) {}
+        assert!(job.take_result().unwrap().unwrap().drag_clearance_collisions().is_empty());
+    }
+}
+
+/// Touching a foreign via must light up that via alone, even while the proposed
+/// segment still touches the original via and a fixed leg on its own net.
+#[test]
+fn highlight_drag_identifies_only_the_foreign_contact() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let joint = p(50, 100);
+    let foreign = p(85, 150);
+    let (own, legs) = via_with_followers(&mut s, joint, &[(layer, p(85, 100), 250_000), (layer, p(25, 100), 250_000)]);
+    let (obstacle, _) = via_with_followers(&mut s, foreign, &[]);
+    let registry = s.snapshot().unwrap().inspect_net_registry().unwrap();
+    for (i, via) in [own, obstacle].into_iter().enumerate() {
+        s.apply(
+            crate::board::via_nets::SET_VIA_NET,
+            &json!({"vias":[via],"target":{"kind":"derived","anchor":registry["nets"][i]["anchor"]},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    for warn in [true, false] {
+        let params = json!({"tracks":[{"track":legs[0].id,"start":foreign,"end":joint}],"mode":"highlight","allow_clearance_violations":warn,"expected_revision":s.revision()});
+        assert!(
+            matches!(s.apply(crate::RESHAPE_TRACKS, &params), Err(crate::CommandError::CopperCollision { blockers }) if blockers == BTreeSet::from([obstacle.to_string()]))
+        );
+    }
+    let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    let free = json!({"tracks":[{"track":legs[0].id,"start":foreign,"end":joint}],"mode":"highlight","allow_copper_collisions":true,"expected_revision":s.revision()});
+    let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &free).unwrap();
+    while !job.step(256) {}
+    let candidate = job.take_result().unwrap().unwrap();
+    assert_eq!(candidate.drag_clearance_collisions(), &BTreeSet::from([obstacle.to_string()]));
+    s.commit_copper_edit(candidate).unwrap();
+    let board = view(&s);
+    assert_eq!(board.tracks().iter().find(|t| t.id == legs[0].id).unwrap().start, foreign);
+    assert!(board.check_design(board.effective_rules().values).counts.contains_key(&crate::board::drc::Kind::Short));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
+}
+
+/// Stacking tracks is still a collision when they already connect elsewhere.
+#[test]
+fn highlight_track_drag_rejects_stacking_on_the_same_island() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    let points = [p(80, 100), p(20, 100), p(0, 100), p(0, 140), p(90, 140)];
+    add(&mut s, points.to_vec(), 250_000);
+    let path: Vec<_> = points.windows(2).map(|leg| view(&s).tracks().iter().find(|t| [t.start, t.end] == leg).unwrap().id).collect();
+    let revision = s.revision();
+    let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    let params = json!({"mode":"highlight","allow_clearance_violations":true,"expected_revision":revision,"tracks":[
+        {"track":path[0],"start":p(80,140),"end":p(20,140)},
+        {"track":path[1],"start":p(20,140),"end":p(0,100)}
+    ]});
+    let error = s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err();
+    assert!(matches!(error, crate::CommandError::CopperCollision {ref blockers} if blockers.contains(&path[3].to_string())), "{error}");
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
+}
+
+/// A direct drag can place with copper clearance below the rule on a filled
+/// board. It retains the attached leg and still refuses a contact or lock.
+#[test]
+fn direct_track_drag_warns_and_commits_with_pours_enabled() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    crate::board::drc::tests::outline(&mut s);
+    let layer = copper_layers(&s)[0];
+    let fixed = p(20, 120);
+    let joint = p(20, 140);
+    let follower = add(&mut s, vec![fixed, joint], 250_000)[0];
+    let segment = add(&mut s, vec![joint, p(80, 140)], 250_000)[0];
+    let obstacle = add(&mut s, vec![p(40, 173), p(60, 173)], 250_000)[0];
+    let anchor = s.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"layer":layer,"target":{"kind":"derived","anchor":anchor},
+        "points":[p(0,50),p(100,50),p(100,90),p(0,90)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::REFILL_ZONES, &json!({})).unwrap();
+    assert!(view(&s).completed_zone_fill().is_some());
+    let zones = view(&s).zones().to_vec();
+    let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let mut params = json!({"mode":"highlight","expected_revision":revision,"tracks":[
+        {"track":segment,"start":p(20,170),"end":p(80,170)},
+        {"track":follower,"start":fixed,"end":p(20,170)}
+    ]});
+    assert!(
+        matches!(s.apply(crate::RESHAPE_TRACKS, &params), Err(crate::CommandError::CopperCollision { blockers }) if blockers.contains(&obstacle.to_string()))
+    );
+    params["allow_clearance_violations"] = json!(true);
+    let mut overlap = params.clone();
+    overlap["tracks"][0]["start"] = json!(p(20, 173));
+    overlap["tracks"][0]["end"] = json!(p(80, 173));
+    overlap["tracks"][1]["end"] = json!(p(20, 173));
+    assert!(s.apply(crate::RESHAPE_TRACKS, &overlap).is_err());
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
+
+    let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &params).unwrap();
+    while !job.step(256) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert_eq!(prepared.drag_clearance_collisions(), &BTreeSet::from([obstacle.to_string()]));
+    s.commit_copper_edit(prepared).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    let board = view(&s);
+    let attached = board.tracks().iter().find(|track| track.id == follower).unwrap();
+    assert_eq!((attached.start, attached.end), (fixed, p(20, 170)));
+    assert!(board.zone_fill_enabled());
+    assert_eq!(board.zones(), zones);
+    let report = board.check_design(board.effective_rules().values);
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|violation| { violation.kind == crate::board::drc::Kind::Clearance && violation.items.contains(&obstacle.to_string()) })
+    );
+    let mut strict = params.clone();
+    strict["allow_clearance_violations"] = json!(false);
+    strict["expected_revision"] = json!(s.revision());
+    // Opening the existing 50 µm gap to 150 µm leaves it below the 200 µm rule.
+    strict["tracks"][0]["start"] = json!(p(20, 169));
+    strict["tracks"][0]["end"] = json!(p(80, 169));
+    strict["tracks"][1]["end"] = json!(p(20, 169));
+    s.apply(crate::RESHAPE_TRACKS, &strict).unwrap();
+    strict["tracks"] = params["tracks"].clone();
+    strict["expected_revision"] = json!(s.revision());
+    assert!(matches!(s.apply(crate::RESHAPE_TRACKS, &strict), Err(crate::CommandError::CopperCollision { .. })));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
+    let revision = s.revision();
+    let board = view(&s).target.board;
+    s.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[follower],"locked":true,"expected_revision":revision})).unwrap();
+    params["expected_revision"] = json!(s.revision());
+    assert!(s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err().to_string().contains("unlocked"));
+    params["mode"] = json!("walkaround");
+    assert!(s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err().to_string().contains("Highlight collisions"));
+}
+
+/// On four copper layers a moved through via carries followers of three widths on outer and
+/// inner copper. Each keeps its ID, layer, width and far end, meets the new via center and stays
+/// in the via's copper island, apart from the incoming route, with no clearance violation. The
+/// via is assigned a known schematic net, and the via and all three followers keep that net.
+#[test]
+fn a_multilayer_via_move_keeps_mixed_width_followers() {
+    // Placed resistors give the board real nets; the via is assigned one of them below.
+    let mut s = crate::board::ratsnest::tests::fixture();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    crate::board::drc::tests::outline(&mut s);
+    let outer = copper_layers(&s);
+    let inner: Vec<_> = view(&s)
+        .layers()
+        .into_iter()
+        .filter(|l| l.purpose == crate::board::setup::LayerPurpose::Copper && !outer.contains(&l.id))
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(inner.len(), 2);
+    let at = p(50, 0);
+    let (via, followers) =
+        via_with_followers(&mut s, at, &[(outer[0], p(50, -30), 250_000), (inner[0], p(20, -30), 400_000), (outer[1], p(80, -30), 200_000)]);
+    let row = s.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0].clone();
+    let target = json!({"kind":"derived","anchor":row["anchor"]});
+    s.apply(crate::board::via_nets::SET_VIA_NET, &json!({"vias":[via],"target":target,"expected_revision":s.revision()})).unwrap();
+    let assignment = view(&s).vias().iter().find(|v| v.id == via).unwrap().net_assignment;
+    let net = row["name"].as_str().unwrap().to_owned();
+    let members = std::iter::once(via).chain(followers.iter().map(|t| t.id)).collect::<Vec<_>>();
+    let nets = |s: &Session| {
+        let nets = view(s).copper_nets().unwrap();
+        members.iter().map(|id| nets.get(id).cloned()).collect::<Vec<_>>()
+    };
+    assert!(assignment.is_some());
+    assert_eq!(nets(&s), vec![Some(net.clone()); 4], "before the move");
+    let request = Request { head: p(20, 3), target: p(80, 3), mode: Mode::ShoveVias, ..request(&s) };
+    let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(plan.via_moves.len(), 1, "{plan:?}");
+    assert_eq!(plan.replacements.len(), followers.len(), "{plan:?}");
+    let moved = plan.via_moves[0].at;
+    assert!(moved.y_nm < at.y_nm, "{plan:?}");
+    commit(&mut s, &request, &plan);
+
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, moved);
+    for original in &followers {
+        let track = view(&s).tracks().iter().find(|t| t.id == original.id).unwrap().clone();
+        assert_eq!((track.layer, track.width_nm, track.start, track.end), (original.layer, original.width_nm, original.start, moved));
+    }
+    let snapshot = query(&s);
+    let island = |id: Uuid| snapshot.objects().iter().find(|o| o.name == id.to_string()).unwrap().island;
+    assert!(followers.iter().all(|t| island(t.id) == island(via)));
+    let routed = view(&s).tracks().iter().find(|t| t.layer == request.layer && t.start == request.head).unwrap().id;
+    assert_ne!(island(routed), island(via));
+    assert!(!snapshot.exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().net_assignment, assignment);
+    assert_eq!(nets(&s), vec![Some(net); 4], "after the move");
+}
+
+/// The via land keeps its edge clearance on every layer it spans. In open board space a route
+/// just above the via pushes it down; beside the bottom edge the same route moves it up, away
+/// from the edge, and its followers on the other copper layer follow. Neither result leaves an
+/// edge-clearance or outside-board finding.
+#[test]
+fn a_via_move_keeps_its_board_edge_clearance() {
+    for (y, down) in [(100, true), (-42, false)] {
+        let mut s = board();
+        crate::board::drc::tests::outline(&mut s);
+        let bottom = copper_layers(&s)[1];
+        let at = p(50, y);
+        let (via, followers) = via_with_followers(&mut s, at, &[(bottom, p(10, y), 250_000), (bottom, p(90, y), 250_000)]);
+        let request = Request { head: p(20, y + 3), target: p(80, y + 3), mode: Mode::ShoveVias, ..request(&s) };
+        let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+        assert_eq!(plan.via_moves.len(), 1, "y {y}: {plan:?}");
+        let moved = plan.via_moves[0].at;
+        assert_eq!(moved.y_nm < at.y_nm, down, "y {y}: {plan:?}");
+        commit(&mut s, &request, &plan);
+        assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, moved);
+        for original in &followers {
+            let track = view(&s).tracks().iter().find(|t| t.id == original.id).unwrap().clone();
+            assert_eq!((track.layer, track.width_nm, track.start, track.end), (original.layer, original.width_nm, original.start, moved));
+        }
+        let report = view(&s).check_design(crate::board::drc::Rules::default());
+        let edge =
+            report.violations.iter().filter(|v| matches!(v.kind, crate::board::drc::Kind::EdgeClearance | crate::board::drc::Kind::OutsideBoard));
+        assert_eq!(edge.count(), 0, "y {y}: {report:#?}");
+    }
+}
+
+/// A directly locked through via stays fixed. A compound commit that still names its earlier
+/// move is refused without changing copper, the revision or history, and a new plan leaves it.
+#[test]
+fn a_directly_locked_via_stays_fixed() {
+    let mut s = board();
+    let at = p(50, 0);
+    let layers = copper_layers(&s);
+    let (via, followers) = via_with_followers(&mut s, at, &[(layers[0], p(50, -30), 250_000), (layers[1], p(50, -30), 250_000)]);
+    let request = Request { head: p(20, 3), target: p(80, 3), mode: Mode::ShoveVias, ..request(&s) };
+    let earlier = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(earlier.via_moves.len(), 1, "{earlier:?}");
+    let unlocked = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"vias":[via],"locked":true,"expected_revision":s.revision()})).unwrap();
+    let locked = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+
+    let stale = json!({"layer":request.layer,"width_nm":request.width_nm,"points":earlier.points,"via_moves":earlier.via_moves,
+        "replacements":earlier.replacements,"expected_revision":revision});
+    assert!(s.apply(ADD_TRACKS, &stale).is_err());
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), locked);
+
+    let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert!(plan.via_moves.is_empty(), "{plan:?}");
+    assert!(plan.replacements.iter().all(|r| followers.iter().all(|f| f.id != r.track)), "{plan:?}");
+    assert_eq!(s.revision(), revision);
+    // The lock stays the latest Undo step: the refused commit recorded nothing.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), unlocked);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), locked);
+    if plan.outcome == Outcome::Reached {
+        commit(&mut s, &request, &plan);
+    }
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
+    assert!(followers.iter().all(|f| view(&s).tracks().contains(f)));
 }

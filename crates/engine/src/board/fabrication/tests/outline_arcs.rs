@@ -188,8 +188,8 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
     let capture = s.export_fabrication_archive(&addressed).unwrap();
     assert_eq!(capture.bytes(), zip(&shifted).unwrap().as_slice());
     assert_eq!(exported["fabrication"]["manifest"], embedded_manifest(&capture));
-    let error = review::Package::read(capture.bytes()).unwrap_err();
-    assert!(error.ends_with("-Outline.gbr: Manufacturing review cannot display circular Gerber strokes (G75*)"), "{error}");
+    let package = review::Package::read(capture.bytes()).unwrap();
+    assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::Profile && !layer.marks.is_empty()));
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), documents);
 }

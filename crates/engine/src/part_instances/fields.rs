@@ -142,16 +142,15 @@ impl Session {
         let prepared = if changes.is_empty() {
             None
         } else {
-            let (candidate, highest) = self.prepare_change(candidate)?;
-            let candidate = self.retain_allocation_watermark(Arc::new(candidate));
-            crate::persistence::encode_documents(candidate.clone()).map_err(CommandError::InvalidParams)?;
-            (params["dry_run"].as_bool() != Some(true)).then_some((candidate, highest))
+            let prepared = self.prepare_change(candidate)?;
+            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+            (params["dry_run"].as_bool() != Some(true)).then_some(prepared)
         };
-        let revision = prepared.as_ref().map_or(self.revision, |(_, highest)| (self.revision + 1).max(*highest));
+        let revision = prepared.as_ref().map_or(self.revision, |prepared| (self.revision + 1).max(prepared.highest));
         let reply = json!({"revision": revision, "changes": changes});
         check_reply(&reply, prepared.is_some())?;
-        if let Some((candidate, highest)) = prepared {
-            self.publish_change(candidate, highest);
+        if let Some(prepared) = prepared {
+            self.publish(prepared);
             self.report_committed(SET_FIELDS, params);
         }
         Ok(reply)
@@ -163,6 +162,7 @@ impl Session {
     fn edited_components(&self, before: &Project, edits: &[Edit]) -> Result<Project, CommandError> {
         let mut candidate = before.clone();
         let mut seen = BTreeSet::new();
+        let mut removed_fields = BTreeMap::<u64, Vec<&str>>::new();
         for edit in edits {
             let id = ordinal(&edit.component)
                 .filter(|id| seen.insert(*id))
@@ -190,14 +190,22 @@ impl Session {
             for (key, field) in &edit.fields {
                 match field {
                     Some(field) => part.metadata.fields.insert(key.clone(), field.clone()),
-                    None => part.metadata.fields.remove(key),
+                    None => {
+                        let removed = part.metadata.fields.remove(key);
+                        if removed.is_some() {
+                            removed_fields.entry(id).or_default().push(key);
+                        }
+                        removed
+                    }
                 };
             }
             part.metadata.validate().map_err(fail)?;
-            let metadata = part.metadata.clone();
-            for symbol in candidate.all_symbols().filter(|symbol| symbol.component == id) {
-                schematic::fields::validate_layouts(&symbol.field_layout, &metadata).map_err(fail)?;
-            }
+        }
+        remove_field_layouts(&mut candidate, &removed_fields);
+        for symbol in candidate.all_symbols().filter(|symbol| seen.contains(&symbol.component)) {
+            let part = &candidate.components[&symbol.component];
+            schematic::fields::validate_layouts(&symbol.field_layout, &part.metadata)
+                .map_err(|message| row_error(&part.id(), CommandError::InvalidParams(message)))?;
         }
         for edit in edits.iter().filter(|edit| edit.reference.is_some()) {
             let id = ordinal(&edit.component).unwrap_or_default();
@@ -214,6 +222,7 @@ impl Session {
             libraries: self.libraries.clone(),
             revision: self.revision,
             history_root_revision: self.history_root_revision,
+            relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
         for edit in edits {
@@ -233,6 +242,31 @@ impl Session {
         let candidate = transaction.open_project()?.clone();
         super::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
         Ok(candidate)
+    }
+}
+
+/// Drop layouts that refer to deleted fields on every placed unit, copying only sheets whose
+/// symbols actually need an edit. This runs on the candidate for both preview and apply.
+fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64, Vec<&str>>) {
+    if removed.is_empty() {
+        return;
+    }
+    for index in 0..project.sheets.len() {
+        if !project.sheets[index]
+            .symbols
+            .iter()
+            .any(|unit| removed.get(&unit.component).is_some_and(|fields| fields.iter().any(|field| unit.field_layout.contains_key(*field))))
+        {
+            continue;
+        }
+        let sheet = &mut Arc::make_mut(&mut project.sheets)[index];
+        for unit in Arc::make_mut(&mut sheet.symbols) {
+            if let Some(fields) = removed.get(&unit.component) {
+                for field in fields {
+                    unit.field_layout.remove(*field);
+                }
+            }
+        }
     }
 }
 

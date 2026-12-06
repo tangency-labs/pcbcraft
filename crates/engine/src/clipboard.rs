@@ -109,6 +109,14 @@ pub(crate) fn transformed(point: Point, anchor: Point, at: Point, turns: u8) -> 
     Ok(point)
 }
 
+/// Move and turn one pasted note with the whole-group transform and check it again. The
+/// committed paste and its preview both use this, so they place notes by the same rule.
+pub(crate) fn transform_text(text: &mut crate::sheet_text::Text, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
+    text.at = transformed(text.at, anchor, at, turns)?;
+    text.rotation = (text.rotation + u16::from(turns % 4) * 90) % 360;
+    text.validate().map_err(invalid)
+}
+
 impl Fragment {
     /// Capture exactly the selected objects. Unselected endpoints become independent free endpoints;
     /// selected wire routes retain their full geometry and shared endpoint identities.
@@ -130,6 +138,7 @@ impl Fragment {
         sheet.occurrence_id = project.sheet_occurrence(project.sheet_target()).map(|record| record.id);
         sheet.symbols = Arc::new(project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).cloned().collect());
         sheet.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
+        sheet.texts = Arc::new(project.texts().iter().filter(|t| items.texts.contains(&t.object_id())).cloned().collect());
         let symbols: BTreeSet<_> = sheet.symbols.iter().map(|s| s.ordinal).collect();
         let labels: BTreeSet<_> = sheet.net_labels.iter().map(|l| l.id).collect();
         let mut detached = BTreeMap::new();
@@ -235,6 +244,7 @@ impl Fragment {
             .or_else(|| fragment.net_labels().first().map(|l| l.at))
             .or_else(|| fragment.hierarchical_labels().first().map(|l| l.at))
             .or_else(|| fragment.sheet_symbols().first().map(|s| s.at))
+            .or_else(|| fragment.texts().first().map(|t| t.at))
             .ok_or_else(|| invalid("nothing to copy"))?;
         Ok(Self { project: Arc::new(fragment), anchor, cut_sheets })
     }
@@ -369,6 +379,14 @@ impl Fragment {
     /// separate from existing geometry except for explicitly retained named-net semantics.
     /// A newly copied locked part adopts its required storage metadata in the candidate.
     pub fn placed(&self, destination: &Project, at: Point, first_id: u64, options: &PasteOptions) -> Result<(Project, Selection), CommandError> {
+        if !options.net_name_suffix.is_empty() {
+            // A suffix cannot rename a bus: `D[0..7]_A` breaks the grammar, and no spelling
+            // could rename its members `D0_A`..`D7_A`.
+            let mut buses = self.project.sheets.iter().flat_map(|sheet| sheet.net_labels.iter());
+            if let Some(bus) = buses.find(|label| label.style == crate::net_labels::Style::Bus) {
+                return Err(invalid(format!("A net-name suffix cannot rename bus label {}; paste without a suffix, then rename the bus", bus.name)));
+            }
+        }
         if self.has_hierarchy() {
             return self.placed_hierarchy(destination, at, first_id, options);
         }
@@ -396,6 +414,7 @@ impl Fragment {
         if destination.all_symbols().count() + self.project.all_symbols().count() > crate::schematic::MAX_SYMBOLS
             || destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len() > crate::schematic::wiring::MAX_WIRES
             || destination.sheets.iter().map(|s| s.net_labels.len()).sum::<usize>() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
+            || destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS
         {
             return Err(CommandError::CapExceeded("pasted objects exceed project limits".into()));
         }
@@ -491,6 +510,7 @@ impl Fragment {
         let mut new_junctions = BTreeMap::new();
         let mut new_labels = Vec::new();
         let mut new_wires = Vec::new();
+        let mut new_texts = Vec::new();
         for source in self.project.symbols() {
             let mut copy = source.clone();
             copy.ordinal = allocate(&mut cursor)?;
@@ -519,6 +539,13 @@ impl Fragment {
             copy.name.push_str(&options.net_name_suffix);
             selected.net_labels.insert(copy.object_id());
             new_labels.push(copy);
+        }
+        for source in self.project.texts() {
+            let mut copy = source.clone();
+            copy.id = allocate(&mut cursor)?;
+            transform_text(&mut copy, self.anchor, at, options.quarter_turns)?;
+            selected.texts.insert(copy.object_id());
+            new_texts.push(copy);
         }
         for source in self.project.wires() {
             let mut copy = source.clone();
@@ -550,6 +577,7 @@ impl Fragment {
         Arc::make_mut(&mut sheet.junctions).extend(new_junctions);
         Arc::make_mut(&mut sheet.net_labels).extend(new_labels);
         Arc::make_mut(&mut sheet.wires).extend(new_wires);
+        Arc::make_mut(&mut sheet.texts).extend(new_texts);
         Arc::make_mut(&mut sheet.no_connect_ends).extend(self.project.no_connect_ends.iter().filter_map(|id| junctions.get(id).copied()));
         sheet.connectivity = Arc::default();
         next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
@@ -618,6 +646,7 @@ impl Session {
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|w| !items.wires.contains(&w.id()));
         Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !items.symbols.contains(&s.id()));
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().texts).retain(|t| !items.texts.contains(&t.object_id()));
         Arc::make_mut(&mut next.units).retain(|_, s| !removed_symbols.contains(s));
         let removed: BTreeSet<_> = project
             .symbols()
@@ -664,7 +693,11 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     crate::board::zones::validate(&project).map_err(invalid)?;
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
-    Arc::make_mut(&mut geometry.board).zones.clear();
+    let board = Arc::make_mut(&mut geometry.board);
+    board.zones.clear();
+    board.pour_keepouts.clear();
+    // The outer transaction validates the retained relations after reconciliation.
+    board.relations = None;
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)

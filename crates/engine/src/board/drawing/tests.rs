@@ -240,7 +240,7 @@ fn curved_board_format_preserves_pad_and_via_marks_across_clear_and_undo() {
         assert_eq!(board["test_points"], marks);
         assert_eq!(&encode_documents(decode_documents(docs).unwrap()).unwrap(), docs);
     };
-    assert_marks(&curved, "pcbcraft-board/62");
+    assert_marks(&curved, "pcbcraft-board/69");
     s.open_snapshot(decode_documents(&curved).unwrap());
     s.apply(SET_DRAWING, &json!({"drawing":id,"points":points,"closed":false,"arcs":[],"expected_revision":s.revision()})).unwrap();
     let straight = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -252,7 +252,7 @@ fn curved_board_format_preserves_pad_and_via_marks_across_clear_and_undo() {
 }
 
 /// Circular-arc drawing edges enforce the shared 1 nm circle contract, step board storage lazily
-/// to pcbcraft-board/62 and board clipboard to pcbcraft-clipboard/13, translate and rotate arc
+/// to pcbcraft-board/69 and board clipboard to pcbcraft-clipboard/14, translate and rotate arc
 /// centers on move and paste, include arc extrema in outline bounds, and export native Gerber arcs.
 #[test]
 fn curved_drawing_validation_format_clipboard_move_and_fabrication() {
@@ -341,19 +341,19 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication() {
     assert!(profile.contents.contains("G75*\n"));
     assert_eq!(profile.contents.lines().filter(|line| *line == "G02*").count(), 2);
 
-    // Board storage steps lazily to pcbcraft-board/62 and round-trips byte-identically.
+    // Board storage steps lazily to pcbcraft-board/69 and round-trips byte-identically.
     let after = encode_documents(s.snapshot().unwrap()).unwrap();
     let board_doc: Value = serde_json::from_slice(&after[&board_path]).unwrap();
-    assert_eq!(board_doc["format"], "pcbcraft-board/62");
+    assert_eq!(board_doc["format"], "pcbcraft-board/69");
     assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
 
-    // /59 with drawing arcs is refused; /62 without arcs or with explicit empty arcs is refused.
+    // /59 with drawing arcs is refused; /69 without arcs or with explicit empty arcs is refused.
     let mut downgrade = after.clone();
     let mut doc = board_doc.clone();
     doc["format"] = json!("pcbcraft-board/59");
     downgrade.insert(board_path.clone(), serde_json::to_vec(&doc).unwrap());
     let err = decode_documents(&downgrade).unwrap_err();
-    assert!(err.contains("pcbcraft-board/62"), "{err}");
+    assert!(err.contains("pcbcraft-board/69"), "{err}");
 
     let mut empty_arcs = after.clone();
     let mut doc = board_doc.clone();
@@ -364,12 +364,12 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication() {
 
     let mut no_arcs = before.clone();
     let mut doc: Value = serde_json::from_slice(&no_arcs[&board_path]).unwrap();
-    doc["format"] = json!("pcbcraft-board/62");
+    doc["format"] = json!("pcbcraft-board/69");
     no_arcs.insert(board_path.clone(), serde_json::to_vec(&doc).unwrap());
     let err = decode_documents(&no_arcs).unwrap_err();
-    assert!(err.contains("pcbcraft-board/62"), "{err}");
+    assert!(err.contains("pcbcraft-board/69"), "{err}");
 
-    // Board clipboard steps to pcbcraft-clipboard/13 and rotates arc centers on paste.
+    // Board clipboard steps to pcbcraft-clipboard/14 and rotates arc centers on paste.
     let fragment = crate::board::clipboard::BoardFragment::capture(
         s.project().unwrap(),
         &crate::board::clipboard::BoardSelection { drawings: [id].into(), ..Default::default() },
@@ -378,7 +378,7 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication() {
     .unwrap();
     let text = fragment.to_text().unwrap();
     let clip: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(clip["format"], "pcbcraft-clipboard/13");
+    assert_eq!(clip["format"], "pcbcraft-clipboard/14");
     assert_eq!(crate::board::clipboard::BoardFragment::from_text(&text).unwrap().to_text().unwrap(), text);
 
     let mut bad_clip = clip.clone();
@@ -655,4 +655,109 @@ fn selected_arcs_must_not_retrace_one_another() {
 fn edge_drawing(s: &Session) -> Uuid {
     let outline = edge(s);
     s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.layer == outline).unwrap().id
+}
+
+/// Selected-ID lookup returns only the addressed authored drawings, and nothing for empty or
+/// unknown selections.
+#[test]
+fn drawings_for_ids_returns_only_selected_drawings() {
+    let mut s = session(false, false);
+    let layer = edge(&s);
+    for closed in [false, true] {
+        s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points(),"closed":closed,"expected_revision":s.revision()})).unwrap();
+    }
+    let view = s.project().unwrap().boards().next().unwrap();
+    let all = view.drawings();
+    assert_eq!(all.len(), 2);
+    assert_eq!(view.drawings_for_ids(&BTreeSet::from([all[1].id, Uuid::from_u128(1)])), vec![all[1].clone()]);
+    assert!(view.drawings_for_ids(&BTreeSet::new()).is_empty());
+    assert!(view.drawings_for_ids(&BTreeSet::from([Uuid::from_u128(1)])).is_empty());
+
+    // A retained rectangle from an older file is found by its compatibility ID before any edit.
+    let mut legacy = s.project().unwrap().clone();
+    let board = std::sync::Arc::make_mut(&mut legacy.board);
+    board.drawings = None;
+    let corner = |at: i64| Point { x_nm: at, y_nm: at };
+    board.outline = Some(super::super::outline::Outline::rectangle(corner(-5_000_000), corner(5_000_000)).unwrap());
+    let view = legacy.boards().next().unwrap();
+    let outline = view.drawings();
+    assert_eq!(outline.len(), 1);
+    assert_eq!(view.drawings_for_ids(&BTreeSet::from([outline[0].id])), outline);
+}
+
+/// A concave polygon is dark material in the assigned Gerber and remains filled in native and clipboard data.
+#[test]
+fn filled_silkscreen_survives_storage_and_fabrication() {
+    use crate::board::clipboard::{BoardFragment, BoardSelection};
+    let mut s = session(true, false);
+    s.apply(ADD_DRAWING, &json!({"layer":edge(&s),"points":points(),"closed":true,"expected_revision":s.revision()})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let layer = view
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(super::super::setup::Side::Front))
+        .unwrap()
+        .id;
+    let before = view.fabrication_outputs().unwrap();
+    let polygon = [[0, 0], [3_000_000, 0], [3_000_000, 1_000_000], [1_000_000, 1_000_000], [1_000_000, 3_000_000], [0, 3_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let params = json!({"layer":layer,"points":polygon,"closed":true,"filled":true,"expected_revision":s.revision()});
+    for (key, value) in [("layer", json!(edge(&s))), ("closed", json!(false))] {
+        let mut invalid = params.clone();
+        invalid[key] = value;
+        assert!(s.apply(ADD_DRAWING, &invalid).is_err());
+    }
+    s.apply(ADD_DRAWING, &params).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let path = crate::persistence::test_board_path(&saved);
+    let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/62");
+    board["format"] = json!(crate::persistence::CURRENT_BOARD_FORMAT);
+    let mut old = saved.clone();
+    old.insert(path, serde_json::to_vec(&board).unwrap());
+    assert!(decode_documents(&old).unwrap_err().contains("filled drawings require format 62"));
+    let project = s.project().unwrap();
+    let view = project.boards().next().unwrap();
+    let artwork = view.drawings().into_iter().find(|drawing| drawing.filled).unwrap();
+    let copy =
+        BoardFragment::capture(project, &BoardSelection { drawings: [artwork.id].into(), ..Default::default() }, false).unwrap().to_text().unwrap();
+    assert!(copy.contains("pcbcraft-clipboard/12"));
+    assert_eq!(BoardFragment::from_text(&copy).unwrap().to_text().unwrap(), copy);
+    let after = view.fabrication_outputs().unwrap();
+    let changed: Vec<_> = before.iter().zip(after).filter(|(old, new)| old.contents != new.contents).map(|(_, new)| new).collect();
+    assert_eq!(changed.len(), 1);
+    assert!(changed[0].name.contains("Silkscreen_Top"));
+    assert!(changed[0].contents.contains("G36*"));
+}
+
+#[test]
+fn non_square_text_aligns_the_physical_stroke_with_its_anchor() {
+    use crate::schematic::TextAlign;
+    let anchor = Point { x_nm: 2_000_000, y_nm: 4_000_000 };
+    let radius = 75_000;
+    let mut drawing = Drawing {
+        id: Uuid::nil(),
+        layer: Uuid::nil(),
+        points: vec![anchor],
+        closed: false,
+        filled: false,
+        stroke_nm: Some(2 * radius),
+        text: Some(Text {
+            content: "Ω".into(),
+            height_nm: 1_000_000,
+            width_nm: 2_000_000,
+            rotation_mdeg: 0,
+            horizontal: TextAlign::Start,
+            vertical: VerticalAlign::Top,
+            mirrored: false,
+        }),
+        arcs: Vec::new(),
+    };
+    let ohm = drawing.text_paths();
+    assert_eq!(ohm.iter().flatten().map(|point| point.x_nm).min(), Some(anchor.x_nm + radius));
+    drawing.text.as_mut().unwrap().content = "?".into();
+    assert_ne!(ohm, drawing.text_paths());
+    drawing.text.as_mut().unwrap().horizontal = TextAlign::End;
+    assert_eq!(drawing.text_paths().iter().flatten().map(|point| point.x_nm).max(), Some(anchor.x_nm - radius));
 }

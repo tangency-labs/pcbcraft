@@ -1,4 +1,4 @@
-use egui::{Event, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
+use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
 use pcbcraft_chrome::{grid, theme};
 use pcbcraft_engine::{
     Project,
@@ -14,6 +14,10 @@ const MIN_ZOOM: f32 = 0.005;
 pub(super) const MAX_ZOOM: f32 = 1024.0;
 /// Whole-board automatic framing retains its useful overview scale.
 const BOARD_FIT_MAX_ZOOM: f32 = 8.0;
+/// Closest zoom Zoom to selection reaches, so one small or point-like object stays in context.
+const SELECTION_MAX_ZOOM: f32 = 8.0;
+/// Scale change of one Zoom in or Zoom out step.
+pub(crate) const ZOOM_STEP: f32 = 1.25;
 /// Start empty boards at 32 logical points/mm so ordinary copper widths are visible.
 const INITIAL_BOARD_ZOOM: f32 = 4.0;
 /// A wheel notch settles within this interval; live pinch gestures remain immediate.
@@ -24,16 +28,21 @@ const MIDDLE_DRAG_ZOOM_PER_POINT: f32 = 0.01;
 /// Get the active button's first release position in canvas coordinates. Later motion
 /// in the same frame must not change where an already-held gesture ends.
 pub(super) fn pointer_release(response: &Response, button: PointerButton) -> Option<Pos2> {
-    let position = response.ctx.input(|input| {
+    pointer_release_with_modifiers(response, button).map(|(position, _)| position)
+}
+
+/// Capture the active button's first release and the modifiers carried by that event.
+pub(super) fn pointer_release_with_modifiers(response: &Response, button: PointerButton) -> Option<(Pos2, Modifiers)> {
+    let (position, modifiers) = response.ctx.input(|input| {
         if !input.pointer.button_released(button) {
             return None;
         }
         input.events.iter().find_map(|event| match event {
-            Event::PointerButton { pos, button: released, pressed: false, .. } if *released == button => Some(*pos),
+            Event::PointerButton { pos, button: released, pressed: false, modifiers } if *released == button => Some((*pos, *modifiers)),
             _ => None,
         })
     })?;
-    Some(response.ctx.layer_transform_from_global(response.layer_id).map_or(position, |transform| transform * position))
+    Some((response.ctx.layer_transform_from_global(response.layer_id).map_or(position, |transform| transform * position), modifiers))
 }
 
 /// Transient wheel motion belongs to one camera and is never saved in an arrangement.
@@ -53,9 +62,37 @@ pub(super) struct CameraState {
     zoom: f32,
     center_nm: [f64; 2],
     snap_nm: i64,
+    /// Absent in arrangements saved before snapping could be turned off, and omitted while on,
+    /// so an arrangement with snapping on keeps its earlier bytes.
+    #[serde(default = "snap_on", skip_serializing_if = "is_on")]
+    snap_enabled: bool,
+    /// A PCB opened from disk can still be waiting for its first canvas.
+    #[serde(default, skip_serializing_if = "is_off")]
+    initial_fit: bool,
+}
+
+/// Whether an optional flag can be omitted from an arrangement.
+fn is_off(enabled: &bool) -> bool {
+    !enabled
+}
+
+/// Snapping is on unless a view turned it off.
+fn snap_on() -> bool {
+    true
+}
+
+/// Whether a saved snap setting is the default, which arrangements leave out.
+fn is_on(enabled: &bool) -> bool {
+    *enabled
 }
 
 impl CameraState {
+    /// Take a live camera's spacing and snapping, so a retained view restores the latest choice.
+    pub(super) fn keep_grid(&mut self, camera: &Camera) {
+        self.snap_nm = camera.snap_nm;
+        self.snap_enabled = camera.snap_enabled;
+    }
+
     /// Validate navigation against the shared editor range before restoring it.
     pub(super) fn valid(&self) -> bool {
         (MIN_ZOOM..=MAX_ZOOM).contains(&self.zoom)
@@ -64,10 +101,19 @@ impl CameraState {
     }
 }
 
+/// Initial framing survives a copy before first paint. Explicit Fit applies to the current view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FitRequest {
+    Initial,
+    Explicit,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum CenterRequest {
     NextLayout(Point),
     GeometryChange(Point),
+    /// Frame these opposite model-space corners once the canvas has settled its geometry.
+    Frame([Point; 2]),
 }
 
 /// Viewport and snapping state in egui points. Navigation and the snap grid stay outside the
@@ -85,7 +131,7 @@ pub(crate) struct Camera {
     #[cfg(feature = "performance-harness")]
     pub(super) performance_rect: Option<Rect>,
     offset: Vec2,
-    fit_requested: bool,
+    fit_requested: Option<FitRequest>,
     /// Deferred centering uses this canvas's own panel geometry.
     center_requested: Option<CenterRequest>,
     /// Usable canvas rectangle relative to its center, clear of floating cards.
@@ -93,6 +139,10 @@ pub(crate) struct Camera {
     /// Spacing of the points the pointer snaps to, in nanometres. It never changes the scale:
     /// drawing is always in [`GRID_NM`] units, so a new spacing leaves everything where it is.
     snap_nm: i64,
+    /// Whether placement and drags snap to the grid. Off places at the pointer's exact position
+    /// and keeps the spacing for when snapping is turned on again; contacts such as pins and pads
+    /// still attract. Like the spacing it is view state, never project data or history.
+    snap_enabled: bool,
     /// View the board from below: model X is drawn right-to-left. Only board views set this; it
     /// changes presentation and picking, never the model, and is not saved with the arrangement.
     mirrored: bool,
@@ -110,10 +160,11 @@ impl Default for Camera {
             #[cfg(feature = "performance-harness")]
             performance_rect: None,
             offset: Vec2::ZERO,
-            fit_requested: false,
+            fit_requested: None,
             center_requested: None,
             uncovered: None,
             snap_nm: grid::SCHEMATIC_SPACING_DEFAULT_NM,
+            snap_enabled: true,
             mirrored: false,
         }
     }
@@ -142,10 +193,10 @@ impl Camera {
     /// Whether the next paint still needs to apply a Fit or a deferred center request.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn navigation_pending(&self) -> bool {
-        self.fit_requested || self.center_requested.is_some()
+        self.fit_requested.is_some() || self.center_requested.is_some()
     }
 
-    /// Capture world-space navigation independently of pane size and transient fit requests.
+    /// Capture world-space navigation and any first-open framing independently of pane size.
     pub(super) fn saved_state(&self) -> CameraState {
         let scale = f64::from(self.unit_step()) / GRID_NM as f64;
         // The runtime offset is f32; rounding at the navigation boundary must not invalidate
@@ -153,25 +204,51 @@ impl Camera {
         let limit = (MAX_CENTER_NM + MAX_PIN_OFFSET_NM) as f64;
         let mut center_nm = [self.offset.x, self.offset.y].map(|offset| (-f64::from(offset) / scale).clamp(-limit, limit));
         center_nm[0] *= self.sign() as f64;
-        CameraState { zoom: self.zoom, center_nm, snap_nm: self.snap_nm }
+        CameraState {
+            zoom: self.zoom,
+            center_nm,
+            snap_nm: self.snap_nm,
+            snap_enabled: self.snap_enabled,
+            initial_fit: self.fit_requested == Some(FitRequest::Initial),
+        }
     }
 
-    /// Restore validated navigation with fresh host geometry and no deferred fit.
+    /// Restore validated navigation with fresh host geometry, including any first-open framing.
     pub(super) fn from_state(state: &CameraState) -> Self {
-        let mut camera = Self { zoom: state.zoom, snap_nm: state.snap_nm, ..Self::default() };
+        let mut camera = Self {
+            zoom: state.zoom,
+            snap_nm: state.snap_nm,
+            snap_enabled: state.snap_enabled,
+            fit_requested: state.initial_fit.then_some(FitRequest::Initial),
+            ..Self::default()
+        };
         let scale = f64::from(camera.unit_step()) / GRID_NM as f64;
         camera.offset = vec2((-state.center_nm[0] * scale) as f32, (-state.center_nm[1] * scale) as f32);
         camera
     }
 
     /// Seed another view from the currently displayed transform and grid, leaving its host
-    /// geometry unset. Splitting cancels wheel motion, Fit and centering requests so both
-    /// views start at the displayed zoom without inheriting pending movement.
+    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If the
+    /// document has yet to be framed, each copy fits to its own canvas on first paint.
     pub(crate) fn fork_navigation(&mut self) -> Self {
         self.cancel_zoom();
-        self.fit_requested = false;
+        self.fit_requested = self.fit_requested.filter(|fit| *fit == FitRequest::Initial);
         self.center_requested = None;
-        Self { zoom: self.zoom, offset: self.offset, snap_nm: self.snap_nm, mirrored: self.mirrored, ..Self::default() }
+        Self {
+            fit_requested: self.fit_requested,
+            zoom: self.zoom,
+            offset: self.offset,
+            snap_nm: self.snap_nm,
+            snap_enabled: self.snap_enabled,
+            mirrored: self.mirrored,
+            ..Self::default()
+        }
+    }
+
+    /// Take navigation forked from another view into this existing view, keeping this view's own
+    /// snapping; a new view takes the forked camera whole instead.
+    pub(crate) fn adopt_navigation(&mut self, forked: Self) {
+        *self = Self { snap_enabled: self.snap_enabled, ..forked };
     }
 
     /// Whether this view shows the board from below.
@@ -216,6 +293,22 @@ impl Camera {
         valid
     }
 
+    /// Whether placement and drags snap to the grid.
+    pub(crate) fn snap_enabled(&self) -> bool {
+        self.snap_enabled
+    }
+
+    /// Turn grid snapping on or off. Nothing moves and the spacing stays as it is.
+    pub(crate) fn set_snap_enabled(&mut self, enabled: bool) {
+        self.snap_enabled = enabled;
+    }
+
+    /// Take another camera's spacing and snapping, which survive rebuilding a view.
+    pub(crate) fn keep_grid(&mut self, from: &Self) {
+        self.snap_nm = from.snap_nm;
+        self.snap_enabled = from.snap_enabled;
+    }
+
     /// The on-screen distance between snap points, before the grid thins its dots out.
     pub(crate) fn snap_step(&self) -> f32 {
         (f64::from(self.unit_step()) * self.snap_nm as f64 / GRID_NM as f64) as f32
@@ -225,6 +318,74 @@ impl Camera {
     /// Zoom remains unchanged; oversized groups are centered even when they cannot fully fit.
     /// Empty selections, stale IDs and unavailable host geometry do not move the camera.
     pub(crate) fn reveal_selection(&mut self, project: &Project, selection: &Selection) {
+        self.reveal_bounds(self.selection_bounds(project, selection));
+    }
+
+    /// Zoom and pan so the selected board objects fill the usable canvas, including track and
+    /// graphic widths and via lands. Returns false and leaves the camera alone when nothing
+    /// selected is on this board or the canvas has no geometry yet.
+    pub(crate) fn zoom_to_board_selection(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        selection: &pcbcraft_engine::board::clipboard::BoardSelection,
+    ) -> bool {
+        self.frame_bounds(self.board_selection_bounds(board, selection))
+    }
+
+    /// Canvas-relative bounds of the selected board objects at the current zoom, including
+    /// track and graphic widths and via lands. Nothing when no selected object is on this board.
+    pub(crate) fn board_selection_bounds(
+        &self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        selection: &pcbcraft_engine::board::clipboard::BoardSelection,
+    ) -> Rect {
+        // Only the selected placements are resolved and only selected drawings are copied.
+        let footprints = board.footprints_for_ids(&selection.footprints).flat_map(board_extent);
+        let tracks = board
+            .tracks()
+            .iter()
+            .filter(|track| selection.tracks.contains(&track.id))
+            .flat_map(|track| [track.start, track.end].into_iter().flat_map(|end| extents(end, (track.width_nm + 1) / 2)));
+        let vias = board.vias().iter().filter(|via| selection.vias.contains(&via.id)).flat_map(|via| extents(via.at, (via.diameter_nm + 1) / 2));
+        let zones = board.zones().iter().filter(|zone| selection.zones.contains(&zone.id)).flat_map(|zone| zone.points.iter().copied());
+        let drawings = board.drawings_for_ids(&selection.drawings).into_iter().flat_map(|drawing| {
+            let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
+            drawing_extent(drawing).flat_map(move |point| extents(point, half))
+        });
+        footprints
+            .chain(tracks)
+            .chain(vias)
+            .chain(zones)
+            .chain(drawings)
+            .fold(Rect::NOTHING, |bounds, point| bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO))))
+    }
+
+    /// Zoom in (positive steps) or out (negative steps) about the middle of the usable canvas,
+    /// within the shared editor range. Cancels pending Fit and centering, as other explicit
+    /// navigation does.
+    pub(crate) fn zoom_step(&mut self, steps: i32) {
+        self.cancel_zoom();
+        self.center_requested = None;
+        self.fit_requested = None;
+        self.zoom_at(self.zoom * ZOOM_STEP.powi(steps), self.uncovered_center());
+    }
+
+    /// Apply a navigation bar step or Fit. Zoom to selection depends on the caller's selection,
+    /// so it leaves the camera alone here.
+    pub(crate) fn navigate_bar(&mut self, command: pcbcraft_chrome::canvas_navigation::Command) {
+        use pcbcraft_chrome::canvas_navigation::Command;
+        match command {
+            Command::ZoomIn => self.zoom_step(1),
+            Command::ZoomOut => self.zoom_step(-1),
+            Command::Fit => self.request_fit(),
+            Command::ZoomToSelection => {}
+        }
+    }
+
+    /// Canvas-relative bounds of the selected symbols, wire paths, named-net anchors, no-connect
+    /// markers and text notes at the current zoom. Nothing for an empty selection or stale IDs.
+    /// Label names need a painter to measure, so callers that frame them add those bounds.
+    pub(crate) fn selection_bounds(&self, project: &Project, selection: &Selection) -> Rect {
         let mut bounds = Rect::NOTHING;
         let rect = Rect::from_center_size(Pos2::ZERO, Vec2::ZERO);
         for symbol in project.symbols().iter().filter(|symbol| selection.symbols.contains(&symbol.id())) {
@@ -242,7 +403,39 @@ impl Camera {
             let radius = crate::no_connect::radius(self.unit_step());
             bounds = bounds.union(Rect::from_center_size(self.screen(at, rect), Vec2::splat(2. * radius)));
         }
-        self.reveal_bounds(bounds);
+        for label in project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id())) {
+            bounds = bounds.union(Rect::from_pos(self.screen(label.at, rect)));
+        }
+        for [min, max] in project.texts().iter().filter(|text| selection.texts.contains(&text.object_id())).map(crate::sheet_text::extent) {
+            bounds = bounds.union(Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)));
+        }
+        bounds
+    }
+
+    /// Zoom and pan so already projected bounds fill the usable canvas inside the Fit margin,
+    /// never closer than [`SELECTION_MAX_ZOOM`]. Returns false, leaving the camera alone, for
+    /// empty bounds or before the canvas has supplied its geometry. Cancels pending Fit and
+    /// centering, as other explicit navigation does.
+    pub(crate) fn frame_bounds(&mut self, bounds: Rect) -> bool {
+        let Some(uncovered) = self.uncovered.filter(|rect| rect.is_positive() && bounds.is_finite()) else {
+            return false;
+        };
+        self.cancel_zoom();
+        self.center_requested = None;
+        self.fit_requested = None;
+        let available = (uncovered.size() - Vec2::splat(2.0 * theme::SCHEMATIC_FIT_MARGIN)).max(Vec2::splat(1.0));
+        // A point-like selection has no extent, so the ratio is infinite and the limit applies.
+        let zoom = (self.zoom * (available.x / bounds.width()).min(available.y / bounds.height())).clamp(MIN_ZOOM, SELECTION_MAX_ZOOM);
+        let center = (bounds.center().to_vec2() - self.offset) / self.zoom;
+        self.zoom = zoom;
+        self.offset = uncovered.center().to_vec2() - center * zoom;
+        true
+    }
+
+    /// Whether canvas-relative bounds lie inside the usable region. False before the canvas
+    /// has geometry or for non-finite bounds.
+    pub(crate) fn shows(&self, bounds: Rect) -> bool {
+        self.uncovered.is_some_and(|uncovered| bounds.is_finite() && uncovered.contains_rect(bounds))
     }
 
     /// Center already projected bounds only when they are outside the usable region. Keep a
@@ -256,8 +449,38 @@ impl Camera {
             if !uncovered.shrink(margin).contains_rect(bounds) {
                 self.cancel_zoom();
                 self.offset += uncovered.center() - bounds.center();
-                self.fit_requested = false;
+                self.fit_requested = None;
             }
+        }
+    }
+
+    /// Bring the nearest probed segment into the usable area if the whole net is off-screen.
+    /// Point-like pads, labels and pins use degenerate segments. Preserve zoom and any view
+    /// already showing part of the net.
+    pub(super) fn reveal_net_segments(&mut self, segments: impl IntoIterator<Item = [Point; 2]>) {
+        let Some(uncovered) = self.uncovered.filter(|rect| rect.is_positive()) else { return };
+        let center = uncovered.center();
+        let mut closest = None;
+        for [from, to] in segments {
+            let [a, b] = [from, to].map(|point| self.screen(point, Rect::ZERO));
+            let direction = b - a;
+            if uncovered.contains(a)
+                || uncovered.contains(b)
+                || (a != b && uncovered.intersects(Rect::from_two_pos(a, b)) && {
+                    let unit = direction.normalized();
+                    uncovered.intersects_ray(a, unit) && uncovered.intersects_ray(b, -unit)
+                })
+            {
+                return;
+            }
+            let point = if a == b { a } else { a + direction * ((center - a).dot(direction) / direction.length_sq()).clamp(0., 1.) };
+            let distance = point.distance_sq(center);
+            if closest.is_none_or(|(_, best)| distance < best) {
+                closest = Some((point, distance));
+            }
+        }
+        if let Some((point, _)) = closest {
+            self.reveal_bounds(Rect::from_pos(point));
         }
     }
 
@@ -279,15 +502,37 @@ impl Camera {
     pub(crate) fn request_fit(&mut self) {
         self.cancel_zoom();
         self.center_requested = None;
-        self.fit_requested = true;
+        self.fit_requested = Some(FitRequest::Explicit);
+    }
+
+    /// Fit a freshly opened document when its canvas is shown, even after switching or splitting.
+    pub(super) fn request_initial_fit(&mut self) {
+        self.request_fit();
+        self.fit_requested = Some(FitRequest::Initial);
     }
 
     /// Center a Browser pick once the destination workspace has supplied its panel geometry.
     /// This supersedes Fit while retaining zoom, including for a newly created document view.
     pub(crate) fn request_center(&mut self, point: Point) {
         self.cancel_zoom();
-        self.fit_requested = false;
+        self.fit_requested = None;
         self.center_requested = Some(CenterRequest::NextLayout(point));
+    }
+
+    /// Frame canvas-relative bounds, projected at the current zoom, once the canvas has settled
+    /// its panel geometry, like a deferred Browser center. The bounds are kept in model space, so
+    /// a newly opened document or a resized pane frames them against its own new geometry.
+    /// Explicit navigation before then cancels the request. Returns false, requesting nothing,
+    /// for empty bounds.
+    pub(crate) fn request_frame(&mut self, bounds: Rect) -> bool {
+        if !bounds.is_finite() {
+            return false;
+        }
+        let corners = [bounds.min, bounds.max].map(|corner| self.unsnapped(corner, Rect::ZERO));
+        self.cancel_zoom();
+        self.fit_requested = None;
+        self.center_requested = Some(CenterRequest::Frame(corners));
+        true
     }
 
     /// Set the rectangle available to Fit and centering, relative to the full canvas. Opening
@@ -303,6 +548,15 @@ impl Camera {
                 CenterRequest::NextLayout(point) => point,
                 CenterRequest::GeometryChange(point) if !stable => point,
                 CenterRequest::GeometryChange(_) => return false,
+                CenterRequest::Frame(corners) => {
+                    // A canvas without usable area cannot frame yet; keep the request for the
+                    // first paint that has one, without requesting more frames.
+                    let [min, max] = corners.map(|corner| self.screen(corner, Rect::ZERO));
+                    if !self.frame_bounds(Rect::from_two_pos(min, max)) || !stable {
+                        self.center_requested = Some(request);
+                    }
+                    return !stable;
+                }
             };
             self.center_on(point);
             if !stable {
@@ -325,7 +579,7 @@ impl Camera {
         self.center_requested = None;
         let scale = self.unit_step() / GRID_NM as f32;
         self.offset = self.uncovered_center() - vec2(self.sign() * point.x_nm as f32, point.y_nm as f32) * scale;
-        self.fit_requested = false;
+        self.fit_requested = None;
     }
 
     /// The current zoom factor, where 1 shows one 50 mil drawing unit at its default size.
@@ -366,9 +620,10 @@ impl Camera {
 
     /// Snap the pointer to the nearest multiple of the snap spacing in schematic coordinates,
     /// even when the displayed grid is coarser. The division is in `f64`, so points far from
-    /// the origin still land exactly on the grid.
+    /// the origin still land exactly on the grid. With snapping off this is [`Self::unsnapped`],
+    /// so every placement and drag that snaps through here follows the view's setting.
     pub(crate) fn snap(&self, pointer: Pos2, rect: Rect) -> Point {
-        self.point_at_spacing(pointer, rect, self.snap_nm.max(1))
+        self.point_at_spacing(pointer, rect, if self.snap_enabled { self.snap_nm.max(1) } else { 1 })
     }
 
     /// Convert a pointer to integer nanometres without applying the view's placement grid.
@@ -390,7 +645,7 @@ impl Camera {
     /// scrolling pans, Ctrl or ⌘ with the wheel still zooms, and a pinch always zooms.
     pub(crate) fn navigate(&mut self, response: &Response, rect: Rect, project: &Project, enabled: bool, navigation: Navigation) {
         self.schematic_rect = Some(rect);
-        if std::mem::take(&mut self.fit_requested) {
+        if self.fit_requested.take().is_some() {
             self.fit(project, rect);
         }
         // After Fit, which resets the camera.
@@ -417,15 +672,30 @@ impl Camera {
         {
             self.performance_rect = Some(rect);
         }
-        if std::mem::take(&mut self.fit_requested) {
-            *self = Self { uncovered: self.uncovered, snap_nm: self.snap_nm, mirrored: self.mirrored, ..Self::default() };
+        if self.fit_requested.take().is_some() {
+            *self = Self {
+                uncovered: self.uncovered,
+                snap_nm: self.snap_nm,
+                snap_enabled: self.snap_enabled,
+                mirrored: self.mirrored,
+                ..Self::default()
+            };
             let copper = project.tracks().iter().flat_map(|track| [track.start, track.end]).chain(project.vias().iter().map(|via| via.at));
+            let arcs = project.arc_tracks().iter().filter_map(|arc| {
+                let geometry = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc).ok()?;
+                let [left, top, right, bottom] = geometry.bounds();
+                Some([Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }])
+            });
             let bounds = project
                 .footprints()
                 .flat_map(board_extent)
-                .chain(project.drawings().into_iter().flat_map(|drawing| drawing.points))
+                .chain(project.drawings().into_iter().flat_map(|drawing| {
+                    let half = if drawing.text.is_some() { (drawing.stroke_nm.unwrap_or(0) + 1) / 2 } else { 0 };
+                    drawing_extent(drawing).flat_map(move |point| extents(point, half))
+                }))
                 .chain(project.zones().iter().flat_map(|zone| zone.points.iter().copied()))
                 .chain(copper)
+                .chain(arcs.flatten())
                 .fold(Rect::NOTHING, |bounds, point| {
                     bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN))
                 });
@@ -457,8 +727,14 @@ impl Camera {
         navigation: Navigation,
     ) {
         self.schematic_rect = Some(rect);
-        if std::mem::take(&mut self.fit_requested) {
-            *self = Self { uncovered: self.uncovered, snap_nm: self.snap_nm, mirrored: self.mirrored, ..Self::default() };
+        if self.fit_requested.take().is_some() {
+            *self = Self {
+                uncovered: self.uncovered,
+                snap_nm: self.snap_nm,
+                snap_enabled: self.snap_enabled,
+                mirrored: self.mirrored,
+                ..Self::default()
+            };
             let bounds =
                 points.fold(Rect::NOTHING, |bounds, point| bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2())));
             self.fit_bounds(bounds, rect, MAX_ZOOM);
@@ -601,11 +877,13 @@ impl Camera {
         }
     }
 
-    /// Center the sheet's paper together with symbol and wire bounds, including free routes and a
-    /// margin for labels, in the part of the canvas left uncovered by all visible floating cards.
+    /// Center the sheet's paper together with symbol, wire and text-note bounds, including free
+    /// routes and a margin for labels, in the part of the canvas left uncovered by all visible
+    /// floating cards.
     /// Drawing that lies off the paper stays in view too.
     fn fit(&mut self, project: &Project, rect: Rect) {
-        *self = Self { uncovered: self.uncovered, snap_nm: self.snap_nm, mirrored: self.mirrored, ..Self::default() };
+        *self =
+            Self { uncovered: self.uncovered, snap_nm: self.snap_nm, snap_enabled: self.snap_enabled, mirrored: self.mirrored, ..Self::default() };
         let mut bounds = Rect::NOTHING;
         if let Some([min, max]) = project.page().map(|page| page.corners()) {
             bounds = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
@@ -629,6 +907,10 @@ impl Camera {
             }),
         ) {
             bounds = bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN));
+        }
+        for [min, max] in project.texts().iter().map(crate::sheet_text::extent) {
+            let lettering = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
+            bounds = bounds.union(lettering.expand(theme::SCHEMATIC_FIT_MARGIN));
         }
         self.fit_bounds(bounds, rect, 1.0);
     }
@@ -678,17 +960,29 @@ fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Whee
     out
 }
 
+/// Text's anchor locates the label, but the camera frames the visible glyph strokes.
+fn drawing_extent(drawing: pcbcraft_engine::board::drawing::Drawing) -> impl Iterator<Item = Point> {
+    let paths = drawing.text_paths();
+    let points = if drawing.text.is_none() { drawing.points } else { Vec::new() };
+    points.into_iter().chain(paths.into_iter().flatten())
+}
+
 /// Fit/reveal includes real copper, mechanical openings and technical extents.
 fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> impl Iterator<Item = Point> {
     footprint
         .pads
         .into_iter()
-        .flat_map(|pad| std::iter::once(pad.center).chain(pad.copper.into_iter().flatten()))
+        .flat_map(|pad| {
+            let default = pad.default_copper_land();
+            let overrides = pad.stack.into_iter().flat_map(|stack| stack.copper).filter_map(|(_, land)| land);
+            std::iter::once(pad.center).chain(default.into_iter().chain(overrides).flat_map(|land| land.bounds_points()))
+        })
         .chain(footprint.graphics.into_iter().flat_map(|g| {
             let half = (g.stroke_nm.unwrap_or(0) + 1) / 2;
             g.points.into_iter().flat_map(move |p| extents(p, half))
         }))
         .chain(footprint.non_plated_holes.into_iter().flat_map(|hole| extents(hole.center, (hole.diameter_nm + 1) / 2)))
+        .chain(footprint.mechanical_slots.into_iter().flat_map(|slot| slot.extents()))
 }
 
 /// Opposite corners of a square enclosing a round opening or stroke cap.
@@ -725,6 +1019,60 @@ mod tests {
         camera.reveal_bounds(outside);
         assert_eq!(camera.offset, before);
         assert_eq!(camera.zoom, 2.0);
+    }
+
+    /// Framing fills the uncovered region inside the Fit margin and keeps the bounds' center
+    /// there; a point-like target stops at the selection limit. Empty bounds or missing geometry
+    /// leave the camera alone. A zoom step scales about the same center and stays in range.
+    #[test]
+    fn framing_fills_the_uncovered_region_and_steps_keep_its_center() {
+        let mut camera = Camera { zoom: 2.0, offset: vec2(12.0, 30.0), ..Camera::default() };
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        camera.set_uncovered(canvas, Rect::from_min_size(pos2(300.0, 0.0), vec2(500.0, 600.0)));
+        let usable = camera.uncovered.unwrap();
+        // The model point under a canvas position is zoom-independent once divided out.
+        let model = |camera: &Camera, at: Pos2| (at.to_vec2() - camera.offset) / camera.zoom;
+        let bounds = Rect::from_center_size(pos2(-700.0, 900.0), vec2(800.0, 200.0));
+        let target = model(&camera, bounds.center());
+        assert!(camera.frame_bounds(bounds));
+        let margin = 2.0 * theme::SCHEMATIC_FIT_MARGIN;
+        assert!((camera.zoom - 2.0 * (usable.width() - margin) / 800.0).abs() < 1e-4, "{}", camera.zoom);
+        assert!((model(&camera, usable.center()) - target).length() < 1e-2);
+        assert!(camera.frame_bounds(Rect::from_pos(pos2(40.0, 40.0))));
+        assert_eq!(camera.zoom, SELECTION_MAX_ZOOM);
+        let center = model(&camera, usable.center());
+        camera.zoom_step(1);
+        assert_eq!(camera.zoom, SELECTION_MAX_ZOOM * ZOOM_STEP);
+        camera.zoom_step(-2);
+        assert!((camera.zoom - SELECTION_MAX_ZOOM / ZOOM_STEP).abs() < 1e-4);
+        assert!((model(&camera, usable.center()) - center).length() < 1e-2);
+        camera.zoom_step(1000);
+        assert_eq!(camera.zoom, MAX_ZOOM);
+        let before = (camera.zoom, camera.offset);
+        assert!(!camera.frame_bounds(Rect::NOTHING));
+        camera.uncovered = None;
+        assert!(!camera.frame_bounds(bounds));
+        assert_eq!((camera.zoom, camera.offset), before);
+    }
+
+    /// Finite spans crossing the viewport stay in place. Axis-parallel spans wholly
+    /// outside it must still be revealed even if their infinite lines span the same axes.
+    #[test]
+    fn net_reveal_distinguishes_crossing_and_offscreen_parallel_segments() {
+        for (crossing, outside) in [
+            ([pos2(-200., 0.), pos2(200., 0.)], [pos2(-200., 200.), pos2(200., 200.)]),
+            ([pos2(0., -200.), pos2(0., 200.)], [pos2(200., -200.), pos2(200., 200.)]),
+        ] {
+            let mut camera = Camera { uncovered: Some(Rect::from_min_max(pos2(-100., -100.), pos2(100., 100.))), ..Camera::default() };
+            let crossing = crossing.map(|point| camera.unsnapped(point, Rect::ZERO));
+            let outside = outside.map(|point| camera.unsnapped(point, Rect::ZERO));
+            let (offset, zoom) = (camera.offset, camera.zoom);
+            camera.reveal_net_segments([crossing]);
+            assert_eq!(camera.offset, offset);
+            camera.reveal_net_segments([outside]);
+            assert_ne!(camera.offset, offset);
+            assert_eq!(camera.zoom, zoom);
+        }
     }
 
     /// A second report reveal replaces the first even before the canvas geometry settles.
@@ -829,6 +1177,40 @@ mod tests {
         session.execute("project.new", &serde_json::json!({"name": "Grid"})).unwrap();
         camera.fit(&session.snapshot().unwrap(), rect);
         assert_eq!((camera.snap_nm(), camera.fork_navigation().snap_nm()), (30 * mil, 30 * mil));
+    }
+
+    /// With snapping off the pointer maps to its exact nanometre, in a mirrored view too, and
+    /// turning it back on restores the same spacing. Split, Fit and the saved state keep the
+    /// setting; an arrangement saved before it existed, or with snapping on, has no field for it.
+    #[test]
+    fn snapping_off_uses_the_exact_pointer_and_survives_split_fit_and_saving() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let mil = grid::NM_PER_MIL;
+        for mirrored in [false, true] {
+            let mut camera = Camera { zoom: 2.0, offset: vec2(-30.0, 14.0), mirrored, ..Camera::default() };
+            let pointer = camera.screen(Point { x_nm: 37 * mil, y_nm: -63 * mil }, rect);
+            assert_eq!(camera.snap(pointer, rect), Point { x_nm: 50 * mil, y_nm: -50 * mil });
+            camera.set_snap_enabled(false);
+            assert_eq!(camera.snap(pointer, rect), camera.unsnapped(pointer, rect));
+            assert_eq!(camera.snap_nm(), 50 * mil);
+            assert!(!camera.fork_navigation().snap_enabled());
+            assert!(!Camera::from_state(&camera.saved_state()).snap_enabled());
+            camera.set_snap_enabled(true);
+            assert_eq!(camera.snap(pointer, rect), Point { x_nm: 50 * mil, y_nm: -50 * mil });
+        }
+        let mut camera = Camera::default();
+        camera.set_snap_enabled(false);
+        let mut session = pcbcraft_engine::Session::default();
+        session.execute("project.new", &serde_json::json!({"name": "Snap"})).unwrap();
+        camera.fit(&session.snapshot().unwrap(), rect);
+        assert!(!camera.snap_enabled(), "Fit keeps the setting");
+        let off = serde_json::to_value(camera.saved_state()).unwrap();
+        assert_eq!(off["snap_enabled"], false);
+        camera.set_snap_enabled(true);
+        let on = serde_json::to_value(camera.saved_state()).unwrap();
+        assert!(on.get("snap_enabled").is_none(), "{on}");
+        let older: CameraState = serde_json::from_value(on).unwrap();
+        assert!(older.snap_enabled && older.valid());
     }
 
     /// Every sampled frame changes scale smoothly while keeping the anchor fixed. Motion
@@ -956,5 +1338,104 @@ mod tests {
         let before = camera.screen(target, canvas);
         assert!(!camera.set_uncovered(canvas, settled));
         assert_eq!(camera.screen(target, canvas), before);
+    }
+
+    /// A Browser frame request keeps its model-space extent, so it frames against the panel
+    /// geometry that settles after the request rather than the geometry it was made with, and
+    /// explicit navigation before then cancels it. Empty bounds request nothing.
+    #[test]
+    fn browser_frame_uses_settled_geometry_and_expires_after_navigation() {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(700., 800.));
+        let old = canvas.shrink2(vec2(20., 20.));
+        let settled = canvas.shrink2(vec2(220., 100.)).translate(vec2(120., 0.));
+        let corners = [Point { x_nm: 10_000_000, y_nm: -5_000_000 }, Point { x_nm: 20_000_000, y_nm: 5_000_000 }];
+        let projected = |camera: &Camera, rect| Rect::from_two_pos(camera.screen(corners[0], rect), camera.screen(corners[1], rect));
+        let mut camera = Camera::default();
+        camera.set_uncovered(canvas, old);
+        assert!(camera.request_frame(projected(&camera, Rect::ZERO)));
+        assert!(camera.set_uncovered(canvas, settled));
+        assert!(!camera.set_uncovered(canvas, settled));
+        let framed = projected(&camera, canvas);
+        assert!(settled.contains_rect(framed), "{framed:?} inside {settled:?}");
+        assert!(framed.width() > settled.width() / 2.0 || framed.height() > settled.height() / 2.0);
+
+        let mut camera = Camera::default();
+        camera.set_uncovered(canvas, settled);
+        assert!(camera.request_frame(projected(&camera, Rect::ZERO)));
+        let empty = Rect::from_center_size(settled.center(), Vec2::ZERO);
+        camera.set_uncovered(canvas, empty);
+        assert!(!camera.set_uncovered(canvas, empty));
+        assert!(camera.navigation_pending(), "a zero-area canvas keeps the request");
+        camera.zoom_step(1);
+        let (zoom, offset) = (camera.zoom, camera.offset);
+        assert!(!camera.set_uncovered(canvas, settled));
+        assert_eq!((camera.zoom, camera.offset), (zoom, offset));
+        assert!(!camera.request_frame(Rect::NOTHING));
+    }
+
+    #[test]
+    fn board_fit_includes_the_full_silkscreen_text_stroke() {
+        use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, Session, board::setup::LayerPurpose};
+        use serde_json::json;
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let layer = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == LayerPurpose::Silkscreen)
+            .unwrap()
+            .id;
+        let stroke_nm = 3_500_000;
+        for x_nm in [0, 55_000_000] {
+            session
+                .apply(
+                    ADD_DRAWING,
+                    &json!({
+                        "layer":layer,"points":[{"x_nm":x_nm,"y_nm":0}],"closed":false,"stroke_nm":stroke_nm,
+                        "text":{"content":"H","height_nm":7_000_000,"width_nm":7_000_000,
+                            "rotation_mdeg":0,"horizontal":"start","vertical":"top","mirrored":false},
+                        "expected_revision":session.revision()
+                    }),
+                )
+                .unwrap();
+        }
+        let board = session.project().unwrap().boards().next().unwrap();
+        let xs: Vec<_> = board.drawings().iter().flat_map(|drawing| drawing.text_paths().into_iter().flatten().map(|p| p.x_nm)).collect();
+        let ink_width = (xs.iter().max().unwrap() - xs.iter().min().unwrap() + stroke_nm) as f32;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let mut camera = Camera::default();
+        camera.request_fit();
+        let mut output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let response = ui.allocate_rect(rect, egui::Sense::hover());
+            camera.navigate_board(&response, rect, board, false, Navigation::default());
+        });
+        output.textures_delta.clear();
+        let margin = theme::SCHEMATIC_FIT_MARGIN * 2.;
+        let expected = (rect.width() - margin) / (ink_width * theme::SCHEMATIC_GRID_SPACING / GRID_NM as f32 + margin);
+        assert!((camera.zoom - expected).abs() < 0.0001, "zoom {} should frame the complete ink at {expected}", camera.zoom);
+    }
+
+    /// Fit brings a free text note that lies beyond the paper fully into view, lettering included.
+    #[test]
+    fn fit_includes_a_text_note_beyond_the_paper() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let mut session = pcbcraft_engine::Session::default();
+        session.execute("project.new", &serde_json::json!({"name": "Notes"})).unwrap();
+        let [_, max] = session.project().unwrap().page().unwrap().corners();
+        let x_nm = max.x_nm + 20 * pcbcraft_engine::schematic::GRID_NM;
+        let note = serde_json::json!({"text":"Beyond the paper","x_nm":x_nm,"y_nm":max.y_nm,"expected_revision":session.revision()});
+        session.execute(pcbcraft_engine::sheet_text::ADD, &note).unwrap();
+        let mut camera = Camera::default();
+        camera.fit(&session.snapshot().unwrap(), rect);
+        for corner in crate::sheet_text::extent(&session.project().unwrap().texts()[0]) {
+            assert!(rect.contains(camera.screen(corner, rect)), "{corner:?} stays outside {rect:?} after Fit");
+        }
     }
 }

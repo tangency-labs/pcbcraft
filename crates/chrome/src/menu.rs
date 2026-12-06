@@ -13,10 +13,8 @@ pub fn frame() -> Frame {
     Menu::frame()
 }
 
-/// Anchor a popup under its label and restore the caller's style after drawing it.
-fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    let t = Tokens::get();
-    let previous = ui.style().clone();
+/// Apply the shared popup frame to egui menu hosts that take their surface from style.
+fn popup_style(ui: &mut Ui) {
     let surface = frame();
     let style = ui.style_mut();
     style.spacing.menu_margin = surface.inner_margin;
@@ -24,6 +22,14 @@ fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::Inn
     style.visuals.popup_shadow = surface.shadow;
     style.visuals.window_fill = surface.fill;
     style.visuals.window_stroke = surface.stroke;
+}
+
+/// Anchor a popup under its label and restore the caller's style after drawing it.
+fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let t = Tokens::get();
+    let previous = ui.style().clone();
+    popup_style(ui);
+    let style = ui.style_mut();
     // Fills the bar's height, so an open menu starts below the bar rather than over it.
     style.spacing.button_padding = vec2(t.space_8, t.space_4);
     style.spacing.interact_size.y = t.control_height;
@@ -35,6 +41,34 @@ fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::Inn
     ui.set_style(previous);
     crate::automation::publish(ui, &response.response, format!("menu:{label}"));
     response
+}
+
+/// Draw a named dropdown with the shared menu surface and radio rows.
+pub fn named_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str, &str)], handle: &str) -> bool {
+    let before = *value;
+    let current = options.iter().find(|(option, _, _)| *option == before).map_or("", |(_, _, name)| *name);
+    solidcraft_ui_kit::named_control(ui, label, |ui| {
+        let previous = ui.style().clone();
+        popup_style(ui);
+        let mut picked = false;
+        let response = solidcraft_ui_kit::dropdown_menu(ui, label, solidcraft_ui_text::tr_label(current), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (option, key, name) in options {
+                if MenuItem::new(solidcraft_ui_text::tr_label(name)).named(&format!("{handle}:{key}")).choice(before == *option).show(ui) {
+                    *value = *option;
+                    picked = true;
+                }
+            }
+        });
+        ui.set_style(previous);
+        if picked {
+            response.request_focus();
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        }
+        crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
+    });
+    *value != before
 }
 
 /// Draw a quick action whose label is available to assistive technology.
@@ -108,6 +142,22 @@ pub fn context<R>(response: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option
     })
 }
 
+const AUTOMATION_SCOPE: &str = "pcbcraft_menu_automation_scope";
+
+/// Open a context menu whose actions can be addressed within its owning view and mode.
+pub fn named_context<R>(response: &Response, scope: String, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
+    context(response, |ui| with_automation_scope(ui, scope, add))
+}
+
+fn automation_scope(ui: &Ui) -> Option<&String> {
+    ui.stack().iter().find_map(|stack| stack.tags().get_downcast::<String>(AUTOMATION_SCOPE))
+}
+
+fn with_automation_scope<R>(ui: &mut Ui, scope: String, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // Egui uses menu kinds to find the popup that owns submenu state.
+    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(AUTOMATION_SCOPE, scope)), add).inner
+}
+
 /// Draw a divider across the popup without expanding its provisional sizing-pass width.
 /// Once content is measured, dividers fill the same width as the menu rows.
 pub fn separator(ui: &mut Ui) {
@@ -137,6 +187,7 @@ pub struct MenuItem<'a> {
     tool: Option<crate::workspace::ToolIcon>,
     /// `Some` for a row that displays a check mark when checked.
     checked: Option<(CheckKind, bool)>,
+    handle: Option<&'a str>,
 }
 
 impl<'a> MenuItem<'a> {
@@ -147,22 +198,24 @@ impl<'a> MenuItem<'a> {
         if !self.enabled || !ui.is_enabled() {
             return None;
         }
+        let scope = automation_scope(ui).map(|scope| format!("{scope}:{}", self.label));
         ui.scope(|ui| {
-            let surface = frame();
-            let style = ui.style_mut();
-            style.spacing.menu_margin = surface.inner_margin;
-            style.visuals.menu_corner_radius = surface.corner_radius;
-            style.visuals.popup_shadow = surface.shadow;
-            style.visuals.window_fill = surface.fill;
-            style.visuals.window_stroke = surface.stroke;
-            egui::containers::menu::SubMenu::default().show(ui, &response, add)
+            popup_style(ui);
+            egui::containers::menu::SubMenu::default()
+                .show(ui, &response, |ui| if let Some(scope) = scope { with_automation_scope(ui, scope, add) } else { add(ui) })
         })
         .inner
     }
 
     /// Start with an enabled text row. Use the builders to add a glyph or shortcut.
     pub fn new(label: &'a str) -> Self {
-        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None }
+        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None, handle: None }
+    }
+
+    /// Give this action an identity scoped to the object or menu that owns it.
+    pub fn named(mut self, handle: &'a str) -> Self {
+        self.handle = Some(handle);
+        self
     }
 
     /// Add a theme-aware glyph in the row's leading column.
@@ -223,13 +276,18 @@ impl<'a> MenuItem<'a> {
 
     /// Draw and size the shared row. Its check state takes precedence over a PCBcraft glyph.
     fn row(&self, ui: &mut Ui, submenu: bool) -> Response {
-        let mut item = solidcraft_ui_kit::MenuItem::new(self.label, self.label, "");
+        let mut item = solidcraft_ui_kit::MenuItem::new(self.handle.unwrap_or(self.label), self.label, "");
         item.enabled = self.enabled && ui.is_enabled();
         item.shortcut = self.shortcut;
         item.checked = self.checked.map(|(_, checked)| checked);
         item.submenu = submenu;
         let response = item.show(ui);
         crate::automation::publish_enabled(ui, &response, format!("menu:{}", self.label), self.enabled);
+        if let Some(handle) = self.handle {
+            crate::automation::publish_enabled(ui, &response, handle, self.enabled);
+        } else if let Some(scope) = automation_scope(ui) {
+            crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", self.label), self.enabled);
+        }
         response.widget_info(|| match self.checked {
             Some((CheckKind::Choice, selected)) => WidgetInfo::selected(Role::RadioButton, item.enabled, selected || response.clicked(), self.label),
             Some((CheckKind::Toggle, checked)) => WidgetInfo::selected(Role::CheckBox, item.enabled, checked ^ response.clicked(), self.label),

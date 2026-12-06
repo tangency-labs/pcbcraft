@@ -39,7 +39,7 @@ pub fn valid_root(root: &str) -> bool {
 }
 
 /// Derive a bounded ASCII slug without transliterating or assigning identity from a name.
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let mut slug = String::new();
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {

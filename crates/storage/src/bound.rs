@@ -15,6 +15,16 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: while set on this thread, [`Directory::open`] fails as it would with no
+    /// descriptors left.
+    pub(crate) static DENY_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam: while set on this thread, [`Directory::identity`] fails as an unreadable
+    /// identity would.
+    pub(crate) static DENY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Directory {
     file: Arc<File>,
@@ -28,6 +38,10 @@ pub(super) struct Directory {
 impl Directory {
     /// Capture a non-symlink project root. Its caller supplies the trusted host-selected prefix.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        if DENY_OPEN.with(std::cell::Cell::get) {
+            return Err(io::Error::other("Too many open files (test)"));
+        }
         #[cfg(unix)]
         let file = File::from(rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
         #[cfg(windows)]
@@ -46,20 +60,30 @@ impl Directory {
     /// Bind a confirmation token to one captured filesystem directory, independently of its
     /// spelling or a different folder containing identical native documents.
     pub(super) fn identity(&self) -> io::Result<String> {
+        #[cfg(test)]
+        if DENY_IDENTITY.with(std::cell::Cell::get) {
+            return Err(io::Error::other("identity unavailable (test)"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let metadata = self.file.metadata()?;
             Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (volume, index) = windows_identity(&self.file)?;
+            Ok(format!("{volume:x}:{index:x}"))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(io::Error::new(io::ErrorKind::Unsupported, "Stable directory identity is unavailable on this platform"))
         }
     }
     /// Refuse a moved/replaced root before passing a private recovery folder to system trash.
-    /// Unix compares the captured handle's device/inode; other hosts stay unavailable until
-    /// an equivalent stable identity check is implemented and qualified.
+    /// Unix compares the captured handle's device/inode; Windows compares the volume serial
+    /// number and file index of the captured handle with a fresh no-follow open of `path`.
+    /// Other hosts stay unavailable until an equivalent stable identity check is qualified.
     pub(super) fn matches_path(&self, path: &Path) -> io::Result<bool> {
         #[cfg(unix)]
         {
@@ -69,7 +93,12 @@ impl Directory {
             let after = current.file.metadata()?;
             Ok(before.dev() == after.dev() && before.ino() == after.ino())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let current = windows_directory(path)?;
+            Ok(windows_identity(&self.file)? == windows_identity(&current)?)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Err(io::Error::new(io::ErrorKind::Unsupported, "Safe per-part deletion is not available on this platform"))
@@ -99,14 +128,8 @@ impl Directory {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                #[cfg(unix)]
-                let created = rustix::fs::mkdirat(self.file.as_ref(), name, Mode::from_raw_mode(0o777)).map_err(io::Error::from);
-                #[cfg(not(unix))]
-                let created = fs::create_dir(self.path.join(name));
-                match created {
-                    Ok(()) => self.sync()?,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
+                if self.make_dir(name)? {
+                    self.sync()?;
                 }
                 open()?
             }
@@ -119,6 +142,23 @@ impl Directory {
             #[cfg(windows)]
             ancestors: self.ancestors.iter().cloned().chain(std::iter::once(self.file.clone())).collect(),
         }))
+    }
+
+    /// Create one directory entry through this parent. Returns `true` only when this call made
+    /// it, and `false` when the name already existed, whether a folder made by another process,
+    /// a file or a link; callers that remove what they created must record only `true`. Nothing
+    /// is opened or synced here, so the caller can record ownership before any later step fails.
+    pub(super) fn make_dir(&self, name: &str) -> io::Result<bool> {
+        component(name)?;
+        #[cfg(unix)]
+        let created = rustix::fs::mkdirat(self.file.as_ref(), name, Mode::from_raw_mode(0o777)).map_err(io::Error::from);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(self.path.join(name));
+        match created {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Open a regular leaf through this parent and reject symlinks, reparse points and special files.
@@ -202,6 +242,24 @@ impl Directory {
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
+        )
+        .map(File::from)
+        .map_err(io::Error::from);
+        #[cfg(not(unix))]
+        return fs::OpenOptions::new().write(true).create_new(true).open(self.path.join(name));
+    }
+
+    /// Create a new regular document through this captured folder, refusing an existing leaf
+    /// or link rather than replacing or following it. Unlike [`Self::create`], ordinary
+    /// permissions apply (subject to the process umask), so other tools can read the document.
+    pub(super) fn create_document(&self, name: &str) -> io::Result<File> {
+        component(name)?;
+        #[cfg(unix)]
+        return rustix::fs::openat(
+            self.file.as_ref(),
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
         )
         .map(File::from)
         .map_err(io::Error::from);
@@ -295,6 +353,59 @@ impl Directory {
     }
 }
 
+/// Identify the entry `name` inside `parent` without following it or opening it on Unix,
+/// in the same format as [`file_identity`] and [`Directory::identity`]. A missing entry is
+/// `NotFound`. Windows opens the entry briefly, allowing delete sharing, and closes it before
+/// returning, so a later removal is not blocked by this handle.
+pub(super) fn entry_identity(parent: &Directory, name: &str) -> io::Result<String> {
+    component(name)?;
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::statat(parent.file.as_ref(), name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(format!("{}:{}", stat.st_dev, stat.st_ino))
+    }
+    #[cfg(not(unix))]
+    return path_identity(&parent.path.join(name));
+}
+
+/// Identify an entry by path without following a final link, for platforms without a
+/// handle-relative stat. Windows opens the entry briefly with delete sharing.
+#[cfg(not(unix))]
+fn path_identity(path: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_READ_ATTRIBUTES; share read, write and delete; backup semantics; open reparse point.
+        let file = fs::OpenOptions::new().access_mode(0x80).share_mode(0x1 | 0x2 | 0x4).custom_flags(0x02000000 | 0x00200000).open(path)?;
+        let (volume, index) = windows_identity(&file)?;
+        Ok(format!("{volume:x}:{index:x}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Stable file identity is unavailable on this platform"))
+    }
+}
+
+/// Identify an open file in the same format as [`entry_identity`].
+pub(super) fn file_identity(file: &File) -> io::Result<String> {
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::fstat(file)?;
+        Ok(format!("{}:{}", stat.st_dev, stat.st_ino))
+    }
+    #[cfg(windows)]
+    {
+        let (volume, index) = windows_identity(file)?;
+        Ok(format!("{volume:x}:{index:x}"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Stable file identity is unavailable on this platform"))
+    }
+}
+
 /// Only one portable leaf is accepted by handle-relative operations, never traversal or a prefix.
 fn component(name: &str) -> io::Result<()> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
@@ -315,6 +426,20 @@ fn windows_directory(path: &Path) -> io::Result<File> {
         return Err(io::Error::other("Not a regular directory"));
     }
     Ok(file)
+}
+
+/// The volume serial number and file index that identify an open file or directory on
+/// Windows, read from the handle itself so a later rename or replacement of the path is seen.
+/// Fails when the file system reports the all-ones index (ReFS uses it for identifiers that
+/// do not fit in 64 bits), because every such file would then share one identity.
+#[cfg(windows)]
+fn windows_identity(file: &File) -> io::Result<(u64, u64)> {
+    let information = winapi_util::file::information(file)?;
+    let index = information.file_index();
+    if index == u64::MAX {
+        return Err(io::Error::other("This drive does not report a stable file identifier"));
+    }
+    Ok((information.volume_serial_number(), index))
 }
 
 #[cfg(test)]
@@ -342,6 +467,24 @@ mod tests {
         directory.rename("temporary", &directory, "board.json").unwrap();
         assert_eq!(std::fs::read(&outside).unwrap(), b"private");
         assert_eq!(directory.read("board.json", 100).unwrap().unwrap(), b"replacement");
+    }
+
+    /// A directory's identity is stable across opens and spellings and differs between
+    /// folders, so deletion tokens and moved-root checks work on Windows (#707).
+    #[cfg(windows)]
+    #[test]
+    fn windows_identity_binds_one_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let captured = Directory::open(&first).unwrap();
+        assert_eq!(captured.identity().unwrap(), Directory::open(&first).unwrap().identity().unwrap());
+        assert_ne!(captured.identity().unwrap(), Directory::open(&second).unwrap().identity().unwrap());
+        assert!(captured.matches_path(&first).unwrap());
+        assert!(captured.matches_path(&dir.path().join("second").join("..").join("first")).unwrap());
+        assert!(!captured.matches_path(&second).unwrap());
     }
 
     /// Windows denies ancestor renaming while a verified descendant binding is alive.

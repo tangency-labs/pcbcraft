@@ -28,6 +28,18 @@ impl Page {
     /// Preserve existing page identities while listing the shared rule pages last.
     const ALL: [Self; 7] = [Self::Layers, Self::Stackup, Self::Materials, Self::Silkscreen, Self::Profiles, Self::BoardDefaults, Self::NetClasses];
 
+    fn handle(self) -> &'static str {
+        match self {
+            Self::Layers => "board_setup:page:layers",
+            Self::Stackup => "board_setup:page:stackup",
+            Self::Materials => "board_setup:page:materials",
+            Self::Silkscreen => "board_setup:page:silkscreen",
+            Self::Profiles => "board_setup:page:profiles",
+            Self::BoardDefaults => "board_setup:page:board_defaults",
+            Self::NetClasses => "board_setup:page:net_classes",
+        }
+    }
+
     /// Name physical setup and rule pages consistently across wide and compact navigation.
     pub fn title(self) -> &'static str {
         match self {
@@ -69,7 +81,7 @@ pub fn pages(ui: &mut Ui, page: &mut Page, error: Option<&str>, rules_available:
                 if value == Page::BoardDefaults {
                     heading(nav, "Design rules");
                 }
-                if nav
+                let response = nav
                     .add_enabled_ui(rules_available || !matches!(value, Page::BoardDefaults | Page::NetClasses), |nav| {
                         nav.add_sized(vec2(nav.available_width(), t.control_height + t.space_8), |ui: &mut Ui| {
                             solidcraft_ui_kit::button(
@@ -80,9 +92,9 @@ pub fn pages(ui: &mut Ui, page: &mut Page, error: Option<&str>, rules_available:
                         })
                     })
                     .inner
-                    .on_disabled_hover_text("Create the board before editing design rules.")
-                    .clicked()
-                {
+                    .on_disabled_hover_text("Create the board before editing design rules.");
+                crate::automation::publish(nav, &response, value.handle());
+                if response.clicked() {
                     *page = value;
                 }
             }
@@ -91,7 +103,7 @@ pub fn pages(ui: &mut Ui, page: &mut Page, error: Option<&str>, rules_available:
     } else {
         let bar = Rect::from_min_size(body.min, vec2(body.width(), t.form_header_height));
         let mut nav = ui.new_child(UiBuilder::new().max_rect(bar.shrink2(vec2(t.space_16, t.space_6))));
-        crate::controls::Choice::from_id_salt("setup_page")
+        let trigger = crate::controls::Choice::from_id_salt("setup_page")
             .selected_text(page.title())
             .width(nav.available_width())
             .show_ui(&mut nav, |ui| {
@@ -100,15 +112,18 @@ pub fn pages(ui: &mut Ui, page: &mut Page, error: Option<&str>, rules_available:
                         ui.separator();
                         ui.label(crate::shell::dim("Design rules"));
                     }
-                    ui.add_enabled_ui(rules_available || !matches!(value, Page::BoardDefaults | Page::NetClasses), |ui| {
-                        ui.selectable_value(page, value, value.title());
-                    })
-                    .response
-                    .on_disabled_hover_text("Create the board before editing design rules.");
+                    let response = ui
+                        .add_enabled_ui(rules_available || !matches!(value, Page::BoardDefaults | Page::NetClasses), |ui| {
+                            ui.selectable_value(page, value, value.title())
+                        })
+                        .inner
+                        .on_disabled_hover_text("Create the board before editing design rules.");
+                    crate::automation::publish(ui, &response, value.handle());
                 }
             })
-            .response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Board setup page"));
+            .response;
+        trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Board setup page"));
+        crate::automation::publish(&nav, &trigger, "board_setup:page");
         body.min.y = bar.bottom();
     }
     if *page != previous {
@@ -156,12 +171,12 @@ pub fn silkscreen(ui: &mut Ui, values: [&mut String; 3]) {
     let [height, stroke, clearance] = values;
     crate::properties::section(ui, "Text and graphics");
     card(ui, |ui| {
-        text(ui, "Text height", height);
-        text(ui, "Stroke width", stroke);
+        named_text(ui, "Text height", height, "board_setup:silkscreen:text_height");
+        named_text(ui, "Stroke width", stroke, "board_setup:silkscreen:stroke_width");
     });
     crate::properties::section(ui, "Copper clearance");
     card(ui, |ui| {
-        text(ui, "Pad clearance", clearance);
+        named_text(ui, "Pad clearance", clearance, "board_setup:silkscreen:pad_clearance");
     });
 }
 
@@ -203,6 +218,13 @@ pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
     })
 }
 
+/// Name a text field with its physical or draft owner in the Board Setup form.
+pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>) -> egui::Response {
+    let response = text(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// A material's routine card gives its family and usage before optional technical records.
 pub fn material_heading(ui: &mut Ui, name: &str, family: Option<&str>, used: bool) {
     let t = Tokens::get();
@@ -218,13 +240,12 @@ pub fn material_heading(ui: &mut Ui, name: &str, family: Option<&str>, used: boo
 }
 
 /// A compact material choice exposes its family without a characterization form.
-pub fn material_choice(ui: &mut Ui, name: &str, assign: bool) -> bool {
+pub fn material_choice(ui: &mut Ui, name: &str, assign: bool) -> egui::Response {
     let t = Tokens::get();
     ui.add_sized(
         vec2(ui.available_width(), t.control_height + t.space_8),
         crate::catalog::button(&format!("{} {name}", if assign { "Use" } else { "Add" }), false),
     )
-    .clicked()
 }
 
 /// Align summary labels independently of their text width. Dropdowns use the available field

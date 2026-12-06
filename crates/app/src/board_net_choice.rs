@@ -7,7 +7,23 @@ pub(super) struct NetChoice {
     pub(super) label: String,
     pub(super) target: ClassTarget,
     pub(super) id: Option<uuid::Uuid>,
+    key: String,
 }
+impl NetChoice {
+    fn new(label: String, target: ClassTarget, id: Option<uuid::Uuid>) -> Option<Self> {
+        let key = match id {
+            Some(id) => id.to_string(),
+            None => serde_json::to_string(&target).ok()?,
+        };
+        Some(Self { label, target, id, key })
+    }
+
+    /// Use the registry identity when saved and the typed electrical anchor for a derived net.
+    pub(super) fn key(&self) -> &str {
+        &self.key
+    }
+}
+
 /// Build picker presentation once from an engine inspection; unnamed nets remain distinguishable.
 pub(super) fn net_choices(rows: &Value) -> Vec<NetChoice> {
     rows["nets"]
@@ -24,7 +40,7 @@ pub(super) fn net_choices(rows: &Value) -> Vec<NetChoice> {
             } else {
                 ClassTarget::Derived { anchor }
             };
-            Some(NetChoice { label, target, id })
+            NetChoice::new(label, target, id)
         })
         .collect()
 }
@@ -44,7 +60,7 @@ pub(super) fn trigger(ui: &mut egui::Ui, label: &str, current: &str) -> egui::Re
 
 use crate::{Dialog, PcbApp, editor_layout::HostId, editor_view::ViewInput};
 use pcbcraft_chrome::{
-    controls,
+    automation, controls,
     library_workspace::{self, ItemAction, TableEntry},
 };
 use std::collections::BTreeSet;
@@ -94,8 +110,11 @@ impl Edit {
     }
 
     /// Construct only one page of shared data rows; Automatic remains available during searches.
+    fn visible_matches(&self) -> impl Iterator<Item = &usize> {
+        self.matches.iter().skip(self.page * PAGE_SIZE).take(PAGE_SIZE)
+    }
+
     fn rows(&self) -> Vec<TableEntry> {
-        let start = self.page * PAGE_SIZE;
         let mut rows = vec![TableEntry {
             key: "Choose automatic net".into(),
             cells: vec!["Automatic".into()],
@@ -103,7 +122,7 @@ impl Edit {
             branch: None,
             nested: false,
         }];
-        rows.extend(self.matches.iter().skip(start).take(PAGE_SIZE).map(|i| {
+        rows.extend(self.visible_matches().map(|i| {
             let choice = &self.choices[*i];
             TableEntry {
                 key: format!("Choose net {}", choice.label),
@@ -236,6 +255,7 @@ impl PcbApp {
             edit.selected.is_some(),
             |ui| {
                 let search = controls::search(ui, ui.scope_id().with("net_search"), &mut edit.query, "Search nets", "Search nets");
+                automation::publish(ui, &search, "via_net:search");
                 if edit.focus {
                     search.request_focus();
                     edit.focus = false;
@@ -270,13 +290,16 @@ impl PcbApp {
                     }
                 });
                 let rows = edit.rows();
+                let handles = std::iter::once("via_net:automatic".into())
+                    .chain(edit.visible_matches().map(|i| format!("via_net:net:{}", edit.choices[*i].key())))
+                    .collect::<Vec<_>>();
                 let t = pcbcraft_chrome::Tokens::get();
                 let reserved = t.control_height * 5. + t.space_16 * 6. + t.form_footer_height;
                 let height = (ctx.content_rect().height() - reserved).clamp(t.control_height * 4., t.control_height * 12.);
                 let mut picked = None;
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.push_id(edit.page, |ui| {
-                        library_workspace::table_with_reveal(ui, &["Net"], &rows, std::mem::take(&mut edit.reveal), |action| {
+                        library_workspace::table_with_reveal(ui, &["Net"], &rows, std::mem::take(&mut edit.reveal), &handles, |action| {
                             if let ItemAction::Select(i) = action {
                                 picked = Some(i);
                             }
@@ -361,9 +384,17 @@ mod tests {
         let mut h = fixture();
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         let Dialog::ViaNet(edit) = &mut h.state_mut().dialog else { panic!() };
-        // This is a presentation fixture: all names retain the actual source target and are never committed.
-        let original = edit.choices[0].clone();
-        edit.choices = (0..4096).map(|i| NetChoice { label: format!("Signal {i:04}"), ..original.clone() }).collect();
+        // Give the presentation fixture distinct identities without committing any of them.
+        let (project, scope) = match &edit.choices[0].target {
+            ClassTarget::Persistent { project, scope, .. } => (*project, *scope),
+            ClassTarget::Derived { anchor } => (anchor.project, anchor.scope),
+        };
+        edit.choices = (0..4096)
+            .map(|i| {
+                let net = Uuid::from_u128(i + 1);
+                NetChoice::new(format!("Signal {i:04}"), ClassTarget::Persistent { project, scope, net }, Some(net)).unwrap()
+            })
+            .collect();
         edit.matches = (0..edit.choices.len()).collect();
         edit.selected = Some(PAGE_SIZE);
         assert_eq!(edit.rows().len(), PAGE_SIZE + 1);

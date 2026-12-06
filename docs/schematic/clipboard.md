@@ -7,7 +7,7 @@ the receiving project does not need the source library or source project open.
 The clipboard contains only the selected design fragment, with no source-folder
 paths or unrelated project objects.
 
-Select symbols, whole wire routes or net labels, then use **Ctrl+C**, **Ctrl+X**
+Select symbols, whole wire routes, net labels or text notes, then use **Ctrl+C**, **Ctrl+X**
 or **Ctrl+V** (**⌘** on macOS). These actions also appear in the canvas context menu and Capture → Modify.
 **Ctrl+D** duplicates the selection through the same placement path without
 changing the system clipboard. In text fields, these keys retain ordinary text
@@ -242,6 +242,9 @@ Both formats can carry the previously supported board content.
 Older readers do not support the newer envelopes. Via assignments are scoped to
 the source board; a foreign destination refuses the whole paste. See
 [via net assignments](../pcb/via-net-assignments.md).
+No board clipboard format carries [via protection](../pcb/via-protection.md):
+copies follow the destination's board default, and text that names one is refused.
+Cut refuses a via with its own protection rather than discard it.
 
 Placed-footprint flags are separate storage metadata. Copy, Cut and Duplicate
 refuse a selection containing an active footprint lock, and Paste refuses
@@ -310,10 +313,10 @@ Paste restores the holes as part of the pinned footprint and the ratings as
 part of the pinned device definition.
 
 When copied board drawings carry circular-arc edges, the board envelope uses
-`pcbcraft-clipboard/13` and transforms arc centers with paste position and
+`pcbcraft-clipboard/14` and transforms arc centers with paste position and
 rotation. This override retains any of the pinned definitions above. Without
 curved drawings the existing board envelope choices still apply; schematic
-formats are unchanged. Older readers refuse `/13`.
+formats are unchanged. Older readers refuse `/14`.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`

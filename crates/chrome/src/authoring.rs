@@ -45,8 +45,6 @@ pub const PIN_PICK_RADIUS: f32 = 8.0;
 pub const PAD_PICK_PADDING: f32 = 3.0;
 /// Text remains selectable at its anchor even while zoomed out.
 pub const TEXT_PICK_PADDING: f32 = 12.0;
-/// A quiet authoring grid leaves technical ink and copper dominant.
-pub const GRID_OPACITY: u8 = 15;
 /// Physical drawing strokes retain a readable screen-space minimum.
 pub const MIN_DRAWING_STROKE: f32 = 0.7;
 /// Definition graphics share the schematic ink palette and ordinary stroke weight.

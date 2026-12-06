@@ -5,7 +5,7 @@ use solidcraft_ui_kit::{self as kit, Container, Surface, Window};
 
 /// A shared explicit placement choice keeps compact and expanded catalogs in agreement.
 pub fn repeat_placement(ui: &mut Ui, repeat: &mut bool) -> egui::Response {
-    kit::checkbox(ui, "Repeat placement", repeat)
+    crate::controls::checkbox(ui, repeat, "Repeat placement")
 }
 
 /// Decisions from a form remain presentation events; callers own documents and validation.
@@ -22,6 +22,7 @@ pub struct FormAction {
 /// Open the expanded Parts Catalog at 70% of the viewport with a remembered resize corner. Dock switches
 /// presentation; Manage libraries remains available independently of placement validity.
 /// Inactive hosts paint disabled controls and cannot dispatch actions.
+/// Footer action rectangles and shared control responses expose named automation targets.
 pub fn parts_form(ctx: &egui::Context, enabled: bool, active: bool, repeat: &mut bool, add: impl FnOnce(&mut Ui)) -> FormAction {
     let t = Tokens::get();
     let id = egui::Id::unique("parts_catalog");
@@ -55,10 +56,9 @@ pub fn parts_form(ctx: &egui::Context, enabled: bool, active: bool, repeat: &mut
                         header.right_center() - vec2(t.space_24 + t.control_height / 2.0 + t.space_8 + t.space_24, 0.0),
                         vec2(t.space_24 * 2.0, t.control_height),
                     );
-                    compact = kit::button_at(ui, "dock_parts_catalog", dock, "Dock", kit::Button::Normal)
-                        .accessible_name("Dock Parts Catalog")
-                        .on_hover_text("Show compact catalog")
-                        .clicked();
+                    let dock = kit::button_at(ui, "dock_parts_catalog", dock, "Dock", kit::Button::Normal).accessible_name("Dock Parts Catalog");
+                    crate::automation::publish(ui, &dock, "catalog:dock");
+                    compact = dock.on_hover_text("Show compact catalog").clicked();
                     let footer_height = t.form_footer_height;
                     let height = (size.y - header.height() - footer_height).max(0.0);
                     let (body, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -71,6 +71,11 @@ pub fn parts_form(ctx: &egui::Context, enabled: bool, active: bool, repeat: &mut
                     ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                     let footer = Rect::from_min_size(ui.cursor().min, vec2(width, footer_height));
                     let action = kit::footer(ui, "Place", "Cancel", enabled, kit::Footer::default());
+                    for (handle, slot, enabled) in [("catalog:place", "dialog:ok", enabled), ("catalog:cancel", "dialog:cancel", true)] {
+                        if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+                            crate::automation::region(ui, handle, rect, enabled);
+                        }
+                    }
                     // The standalone footer has no public leading-content slot. Keep its
                     // surface/actions and compose shared controls in the unused leading band.
                     let place_width =
@@ -82,7 +87,9 @@ pub fn parts_form(ctx: &egui::Context, enabled: bool, active: bool, repeat: &mut
                     ui.scope_builder(
                         UiBuilder::new().id_salt("catalog_footer_options").max_rect(left).layout(Layout::left_to_right(Align::Center)),
                         |ui| {
-                            libraries = crate::controls::button(ui, "Manage libraries…").clicked();
+                            let response = crate::controls::button(ui, "Manage libraries…");
+                            crate::automation::publish(ui, &response, "catalog:libraries");
+                            libraries = response.clicked();
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 repeat_placement(ui, repeat);
                             });
@@ -124,13 +131,14 @@ pub fn property_form_enabled(
     add: impl FnOnce(&mut Ui),
 ) -> FormAction {
     let t = Tokens::get();
+    let scope = id;
     let id = egui::Id::unique(id);
     let window = Window::new(id, "settings", title).fields().actions(primary, "Cancel", None);
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
         ui.set_width(width.min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0)));
         let field_style = ui.style().clone();
-        window.content(
+        let result = window.content(
             ui,
             enabled,
             |ui| {
@@ -138,7 +146,10 @@ pub fn property_form_enabled(
                 add(ui);
             },
             |_| {},
-        )
+        );
+        publish_form_actions(ui, primary, enabled);
+        publish_scoped_actions(ui, scope, enabled);
+        result
     });
     let (closed, action) = modal.inner;
     // Let the modal route Escape so an open dropdown dismisses before the draft does.
@@ -169,7 +180,7 @@ pub fn footprint_form(ctx: &egui::Context, enabled: bool, place: Option<bool>, a
             content.set_style(field_style);
             add(&mut content);
             ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            kit::footer(
+            let result = kit::footer(
                 ui,
                 "Assign",
                 "Close",
@@ -181,7 +192,15 @@ pub fn footprint_form(ctx: &egui::Context, enabled: bool, place: Option<bool>, a
                     secondary_left: true,
                     ..Default::default()
                 },
-            )
+            );
+            for (slot, key, enabled) in
+                [("dialog:ok", "assign", Some(enabled)), ("dialog:cancel", "close", Some(true)), ("dialog:apply", "place", place)]
+            {
+                if let (Some(enabled), Some(rect)) = (enabled, solidcraft_ui_registry::rect_of(slot)) {
+                    crate::automation::region(ui, format!("footprint_assignment:{key}"), rect, enabled);
+                }
+            }
+            result
         })
     });
     let cancelled = modal.inner == kit::Action::Cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape));
@@ -212,13 +231,24 @@ pub(crate) fn form_header(ui: &mut Ui, title: &str) -> (Rect, bool) {
 
 /// Keep shared window actions fixed around a bounded page editor. Navigation, validation
 /// and page scrolling fit inside the body while the caller controls primary action availability.
-pub fn settings_form(ctx: &egui::Context, title: &str, primary: &str, enabled: bool, add: impl FnOnce(&mut Ui)) -> FormAction {
-    settings_form_width(ctx, title, Tokens::get().form_card_width * 4., primary, enabled, add)
+/// The footer buttons are live targets `{scope}:primary` and `{scope}:cancel`, beside their
+/// generic `button:<label>` names.
+pub fn settings_form(ctx: &egui::Context, scope: &str, title: &str, primary: &str, enabled: bool, add: impl FnOnce(&mut Ui)) -> FormAction {
+    settings_form_width(ctx, scope, title, Tokens::get().form_card_width * 4., primary, enabled, add)
 }
 
-/// Use shared settings chrome with a content-appropriate maximum width; the footer and
-/// resize-settling behavior remain identical to the ordinary board setup form.
-pub fn settings_form_width(ctx: &egui::Context, title: &str, width: f32, primary: &str, enabled: bool, add: impl FnOnce(&mut Ui)) -> FormAction {
+/// Use shared settings chrome with a content-appropriate maximum width; the footer, its
+/// `{scope}:primary`/`{scope}:cancel` targets and resize-settling behavior remain identical to
+/// the ordinary board setup form.
+pub fn settings_form_width(
+    ctx: &egui::Context,
+    scope: &str,
+    title: &str,
+    width: f32,
+    primary: &str,
+    enabled: bool,
+    add: impl FnOnce(&mut Ui),
+) -> FormAction {
     let t = Tokens::get();
     let id = egui::Id::unique("board_setup_form");
     // The backing Area positions using its previous size. Schedule one settling frame when
@@ -251,11 +281,33 @@ pub fn settings_form_width(ctx: &egui::Context, title: &str, width: f32, primary
             content.set_style(field_style);
             add(&mut content);
             ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            kit::footer(ui, primary, "Cancel", enabled, kit::Footer::default())
+            let action = kit::footer(ui, primary, "Cancel", enabled, kit::Footer::default());
+            publish_form_actions(ui, primary, enabled);
+            publish_scoped_actions(ui, scope, enabled);
+            action
         })
     });
     let cancelled = modal.inner == kit::Action::Cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape));
     FormAction { close: closed || cancelled || modal.should_close(), primary: modal.inner == kit::Action::Ok, ..Default::default() }
+}
+
+/// Name the buttons sized and drawn by the shared form footer.
+fn publish_form_actions(ui: &Ui, primary: &str, enabled: bool) {
+    for (label, slot, enabled) in [(primary, "dialog:ok", enabled), ("Cancel", "dialog:cancel", true)] {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+            crate::automation::region(ui, format!("button:{label}"), rect, enabled);
+        }
+    }
+}
+
+/// Name the shared footer's primary and Cancel buttons `{scope}:primary` and `{scope}:cancel`,
+/// so a host can address one form's actions when several forms share button labels.
+fn publish_scoped_actions(ui: &Ui, scope: &str, enabled: bool) {
+    for (slot, handle, enabled) in [("dialog:ok", "primary", enabled), ("dialog:cancel", "cancel", true)] {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+            crate::automation::region(ui, format!("{scope}:{handle}"), rect, enabled);
+        }
+    }
 }
 
 /// Consistent action surfaces match the library source manager and Preferences.
@@ -485,7 +537,7 @@ mod tests {
         let frame = |size| {
             let mut output =
                 ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() }, |ui| {
-                    settings_form(ui.ctx(), "Rules", "Save class", false, |ui| {
+                    settings_form(ui.ctx(), "dialog:rules", "Rules", "Save class", false, |ui| {
                         ui.label("Class name");
                     });
                 });

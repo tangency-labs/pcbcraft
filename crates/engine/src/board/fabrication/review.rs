@@ -2,7 +2,7 @@
 mod drill;
 mod gerber;
 
-use super::{Artifact, Manifest};
+use super::{Artifact, MACHINING_HEADER, Manifest, NPTH_MACHINING_SUFFIX, PTH_MACHINING_SUFFIX, via_schedule};
 use crate::schematic::Point;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,8 +43,14 @@ pub enum LayerRole {
     BottomMask,
     TopPaste,
     BottomPaste,
+    TopAdhesive,
+    BottomAdhesive,
     TopSilkscreen,
     BottomSilkscreen,
+    /// A Gerber X3 component layer, `Component,L1,Top`.
+    TopAssembly,
+    /// A Gerber X3 component layer, `Component,L<n>,Bot` for the last copper layer `n`.
+    BottomAssembly,
     Profile,
     PlatedDrill,
     NonPlatedDrill,
@@ -66,8 +72,12 @@ impl LayerRole {
             Self::BottomMask => "Bottom mask openings",
             Self::TopPaste => "Top paste",
             Self::BottomPaste => "Bottom paste",
+            Self::TopAdhesive => "Top adhesive",
+            Self::BottomAdhesive => "Bottom adhesive",
             Self::TopSilkscreen => "Top silkscreen",
             Self::BottomSilkscreen => "Bottom silkscreen",
+            Self::TopAssembly => "Top assembly",
+            Self::BottomAssembly => "Bottom assembly",
             Self::Profile => "Board outline",
             Self::PlatedDrill => "Plated drill",
             Self::NonPlatedDrill => "Non-plated drill",
@@ -137,6 +147,8 @@ pub enum Finding {
 #[derive(Clone, Debug)]
 pub struct Package {
     pub generator_version: String,
+    /// The package came from explicitly selected outputs, so the default file set is optional.
+    pub selected_outputs: bool,
     pub layers: Vec<Layer>,
     pub findings: Vec<Finding>,
     pub bounds: Option<[Point; 2]>,
@@ -188,6 +200,8 @@ impl Package {
         let mut expected: BTreeMap<_, _> = manifest.files.iter().map(|file| (file.name.as_str(), file)).collect();
         let mut layers = Vec::with_capacity(members.len());
         let mut frame = None;
+        let mut machining = BTreeMap::new();
+        let mut via_protection = None;
         let mut budget = MAX_MARKS;
         for (name, bytes) in members {
             let record = expected.remove(name.as_str()).ok_or_else(|| format!("{name}: missing manifest record"))?;
@@ -195,6 +209,24 @@ impl Package {
                 return Err(format!("{name}: size or SHA-256 differs from the fabrication manifest"));
             }
             let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name}: expected UTF-8 fabrication data"))?;
+            if let Some((stem, drill, role)) =
+                [(NPTH_MACHINING_SUFFIX, "-NPTH.drl", LayerRole::NonPlatedDrill), (PTH_MACHINING_SUFFIX, "-PTH.drl", LayerRole::PlatedDrill)]
+                    .into_iter()
+                    .find_map(|(suffix, drill, role)| Some((name.strip_suffix(suffix)?, drill, role)))
+            {
+                let hits = read_machining(text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
+                if machining.insert(drill, (format!("{stem}{drill}"), role, hits)).is_some() {
+                    return Err(format!("{name}: more than one schedule for this drill type."));
+                }
+                continue;
+            }
+            if let Some(stem) = name.strip_suffix(via_schedule::SUFFIX) {
+                let hits = read_via_protection(text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
+                if via_protection.replace((format!("{stem}-PTH.drl"), hits)).is_some() {
+                    return Err(format!("{name}: more than one via protection schedule."));
+                }
+                continue;
+            }
             let (layer, layer_frame) = match name.rsplit_once('.').map(|(_, extension)| extension) {
                 Some("gbr") => gerber::read(text, &mut budget),
                 Some("drl") => drill::read(text, &mut budget),
@@ -206,22 +238,122 @@ impl Package {
             }
             layers.push(Layer { name, ..layer });
         }
+        for (pilot_file, role, scheduled) in machining.into_values() {
+            let pilot_layer = layers
+                .iter()
+                .find(|layer| layer.name == pilot_file && layer.role == role)
+                .ok_or_else(|| format!("Machining schedule has no matching drill file {pilot_file}."))?;
+            let pilots: BTreeSet<_> = pilot_layer
+                .marks
+                .iter()
+                .filter_map(|mark| match mark {
+                    Mark::Stroke { ends: [a, b], diameter_nm } if a == b => Some((a.x_nm, a.y_nm, *diameter_nm)),
+                    _ => None,
+                })
+                .collect();
+            if scheduled.iter().any(|(pilot, _)| !pilots.contains(pilot)) {
+                return Err(format!("Machining schedule references a pilot absent from {pilot_file}."));
+            }
+        }
+        if let Some((drill_file, scheduled)) = via_protection {
+            let hits: BTreeSet<_> = layers
+                .iter()
+                .filter(|layer| layer.name == drill_file && layer.role == LayerRole::PlatedDrill)
+                .flat_map(|layer| &layer.marks)
+                .filter_map(|mark| match mark {
+                    Mark::Stroke { ends: [a, b], diameter_nm } if a == b => Some((a.x_nm, a.y_nm, *diameter_nm)),
+                    _ => None,
+                })
+                .collect();
+            if scheduled.iter().any(|hit| !hits.contains(hit)) {
+                return Err(format!("Via protection schedule references a via absent from {drill_file}."));
+            }
+        }
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
-        let findings = preflight(&layers);
-        Ok(Self { generator_version: manifest.generator_version, layers, findings, bounds })
+        let findings = preflight(&layers, manifest.selected_outputs);
+        Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
     }
+}
+
+/// Read the supplemental schedule without interpreting it as a through cut.
+type MachiningHits = BTreeSet<((i64, i64, i64), bool)>;
+
+/// Validate secondary machining rows and collect the pilot positions and diameters for the drill-file comparison.
+fn read_machining(text: &str, budget: &mut usize) -> Result<MachiningHits, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(MACHINING_HEADER) {
+        return Err("Invalid secondary machining schedule header.".into());
+    }
+    let mut hits = BTreeSet::new();
+    for row in lines {
+        *budget = budget.checked_sub(1).ok_or("Fabrication plot mark limit exceeded.")?;
+        let mut columns = row.split(',');
+        let [Some(x), Some(y), Some(face), Some(operation), Some(pilot), Some(opening), Some(depth), Some(angle), None] =
+            std::array::from_fn(|_| columns.next())
+        else {
+            return Err("Invalid secondary machining row.".into());
+        };
+        let bottom = match face {
+            "top" => false,
+            "bottom" => true,
+            _ => return Err("Invalid secondary machining face.".into()),
+        };
+        let diameter = decimal(pilot)?;
+        let opening = decimal(opening)?;
+        let valid_operation = match operation {
+            "counterbore" => angle.is_empty() && decimal(depth)? > 0,
+            "countersink" => depth.is_empty() && (1..180_000_000).contains(&decimal(angle)?),
+            _ => false,
+        };
+        if diameter <= 0 || opening <= diameter || !valid_operation || !hits.insert(((decimal(x)?, decimal(y)?, diameter), bottom)) {
+            return Err("Invalid or duplicate secondary machining operation.".into());
+        }
+    }
+    if hits.is_empty() {
+        return Err("secondary machining schedule is empty.".into());
+    }
+    Ok(hits)
+}
+
+/// Validate via protection rows and collect each via's position and drill for the plated drill
+/// comparison. Rows need a known protection with its matching IPC-4761 type, a positive drill
+/// no larger than the written via diameter (both are rounded to 0.001 mm), and a position listed once.
+fn read_via_protection(text: &str, budget: &mut usize) -> Result<BTreeSet<(i64, i64, i64)>, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(via_schedule::HEADER) {
+        return Err("Invalid via protection schedule header.".into());
+    }
+    let mut hits = BTreeSet::new();
+    let mut positions = BTreeSet::new();
+    for row in lines {
+        *budget = budget.checked_sub(1).ok_or("Fabrication plot mark limit exceeded.")?;
+        let mut columns = row.split(',');
+        let [Some(x), Some(y), Some(drill), Some(diameter), Some(protection), Some(ipc), None] = std::array::from_fn(|_| columns.next()) else {
+            return Err("Invalid via protection row.".into());
+        };
+        let protection = crate::board::via_protection::ViaProtection::parse(protection).ok_or("Unknown via protection.")?;
+        let (x, y, drill) = (decimal(x)?, decimal(y)?, decimal(drill)?);
+        if protection.ipc_4761() != ipc || drill <= 0 || decimal(diameter)? < drill || !positions.insert((x, y)) {
+            return Err("Invalid or duplicate via protection row.".into());
+        }
+        hits.insert((x, y, drill));
+    }
+    if hits.is_empty() {
+        return Err("via protection schedule is empty.".into());
+    }
+    Ok(hits)
 }
 
 /// Check the presence of essential layers and closure of exported outline centerlines.
 /// Coincident strokes contribute only one edge, independent of plot direction.
-fn preflight(layers: &[Layer]) -> Vec<Finding> {
+fn preflight(layers: &[Layer], selected_outputs: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (role, finding) in [
         (LayerRole::TopCopper, Finding::MissingTopCopper),
         (LayerRole::BottomCopper, Finding::MissingBottomCopper),
         (LayerRole::PlatedDrill, Finding::MissingPlatedDrill),
     ] {
-        if !layers.iter().any(|layer| layer.role == role) {
+        if !selected_outputs && !layers.iter().any(|layer| layer.role == role) {
             findings.push(finding);
         }
     }
@@ -239,7 +371,9 @@ fn preflight(layers: &[Layer]) -> Vec<Finding> {
         }
     }
     if profiles.is_empty() {
-        findings.push(Finding::MissingOutline);
+        if !selected_outputs {
+            findings.push(Finding::MissingOutline);
+        }
     } else if degrees.is_empty() {
         findings.push(Finding::EmptyOutline);
     } else {
@@ -285,8 +419,14 @@ fn xy(value: &str, parse: fn(&str) -> Result<i64, String>) -> Result<Point, Stri
 
 /// Charge every materialized mark against a shared package budget.
 fn add(marks: &mut Vec<Mark>, mark: Mark, budget: &mut usize) -> Result<(), String> {
-    *budget = budget.checked_sub(1).ok_or("Fabrication geometry exceeds the review limit")?;
+    charge(budget, 1)?;
     marks.push(mark);
+    Ok(())
+}
+
+/// Take `units` of work from the shared package budget, refusing the package once it runs out.
+fn charge(budget: &mut usize, units: usize) -> Result<(), String> {
+    *budget = budget.checked_sub(units).ok_or("Fabrication geometry exceeds the review limit")?;
     Ok(())
 }
 

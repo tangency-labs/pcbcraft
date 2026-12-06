@@ -247,17 +247,22 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `uniqueItems`: dropped or set false is compatible, otherwise breaking.
 /// - `pattern`, `format`, `const`, `multipleOf`: dropped is compatible; added or changed is
 ///   breaking.
-/// - `items`, `additionalProperties`: a schema or `true`/`false`; loosened (from `false`, or to
+/// - `items`, `additionalProperties`, `propertyNames`: a schema or `true`/`false`; loosened (from `false`, or to
 ///   accept anything) is compatible, tightened breaking, schemas compared in turn.
 /// - `anyOf`: alternatives appended is compatible, removed breaking; common ones are compared.
-/// - `oneOf`: any change is breaking, because a value that matched one alternative may then
-///   match two, and `oneOf` refuses it; common alternatives are still compared for the path.
+/// - `oneOf`: a change is breaking because a value that matched one alternative may then match
+///   two, except compatible loosenings inside equal-length object alternatives that are pairwise
+///   disjoint by a common required `const` property; common alternatives are still compared for the path.
 /// - `prefixItems`: compared item by item; a changed length is breaking.
 /// - `examples`: an annotation, so compatible.
 /// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
 ///   object schema if the guard requires a name excluded by the old closed schema or restricts
 ///   an old required enum property to new values. Other changes are breaking.
-/// - `not`, `allOf`, `$ref`, `patternProperties`, `dependentRequired`, `dependentSchemas`,
+/// - `allOf`: adding it is compatible when every entry is an `if`/`then` pair (no `else`) whose
+///   guard is disjoint from the old schema by the same rule as a top-level `if`/`then`, so an
+///   operation-specific condition can join a schema that already has one. Other changes are
+///   breaking.
+/// - `not`, `$ref`, `patternProperties`, `dependentRequired`, `dependentSchemas`,
 ///   `dependencies`: compared as a whole; any change is breaking.
 /// - any other keyword: any change is breaking, because the classifier cannot tell.
 ///
@@ -344,10 +349,11 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
     };
     let closed = old_object.get("additionalProperties") == Some(&Value::Bool(false)) && !old_object.contains_key("patternProperties");
     let compatible_if_then = is_disjoint_if_then(old_object, new_object, closed);
+    let compatible_all_of = is_disjoint_all_of(old_object, new_object, closed);
     for key in old_object.keys().chain(new_object.keys()).collect::<BTreeSet<_>>() {
         let (before, after) = (old_object.get(key), new_object.get(key));
         if before != after {
-            if compatible_if_then && matches!(key.as_str(), "if" | "then") {
+            if (compatible_if_then && matches!(key.as_str(), "if" | "then")) || (compatible_all_of && key == "allOf") {
                 walk.push(false, &format!("{path}.{key}"), format!("changed from {} to {}", shown(before), shown(after)));
             } else {
                 keyword(walk, &format!("{path}.{key}"), key, before, after, closed);
@@ -356,12 +362,17 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
     }
 }
 
-/// Whether two JSON values are equal under JSON Schema equality (where `1` and `1.0` are equal).
+/// Compare JSON values under JSON Schema equality, including numerically equal values nested
+/// within arrays and objects.
 fn json_schema_equal(a: &Value, b: &Value) -> bool {
-    if a.is_number() && b.is_number() {
-        return number_order(a, b) == Some(std::cmp::Ordering::Equal);
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => number_order(a, b) == Some(std::cmp::Ordering::Equal),
+        (Value::Array(left), Value::Array(right)) => left.len() == right.len() && left.iter().zip(right).all(|(a, b)| json_schema_equal(a, b)),
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len() && left.iter().all(|(key, value)| right.get(key).is_some_and(|other| json_schema_equal(value, other)))
+        }
+        _ => a == b,
     }
-    a == b
 }
 
 /// A new `if`/`then` without `else` is compatible when its object guard cannot
@@ -373,6 +384,29 @@ fn is_disjoint_if_then(old: &Map<String, Value>, new: &Map<String, Value>, close
     let (Some(Value::Object(if_obj)), Some(_)) = (new.get("if"), new.get("then")) else {
         return false;
     };
+    is_disjoint_guard(old, if_obj, closed)
+}
+
+/// A new `allOf` is compatible when the old schema had none and each entry is an `if`/`then`
+/// pair without `else` whose guard [`is_disjoint_guard`] cannot match any old input.
+fn is_disjoint_all_of(old: &Map<String, Value>, new: &Map<String, Value>, closed: bool) -> bool {
+    if old.contains_key("allOf") {
+        return false;
+    }
+    let Some(entries) = new.get("allOf").and_then(Value::as_array).filter(|entries| !entries.is_empty()) else {
+        return false;
+    };
+    entries.iter().all(|entry| {
+        let Some(entry) = entry.as_object() else { return false };
+        let Some(if_obj) = entry.get("if").and_then(Value::as_object) else { return false };
+        entry.len() == 2 && entry.contains_key("then") && is_disjoint_guard(old, if_obj, closed)
+    })
+}
+
+/// Whether the object guard `if_obj` cannot match any input the old object schema accepted:
+/// it requires a name the old closed schema refused, or restricts an old required enum property
+/// to values outside that enum.
+fn is_disjoint_guard(old: &Map<String, Value>, if_obj: &Map<String, Value>, closed: bool) -> bool {
     if old.get("type").and_then(Value::as_str) != Some("object") {
         return false;
     }
@@ -452,7 +486,7 @@ fn keyword(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, after
         restriction if RESTRICTIONS.contains(&restriction) => walk.push(after.is_some(), path, change),
         "default" => walk.push(true, path, change),
         "examples" => walk.push(false, path, change),
-        "items" | "additionalProperties" => match (before, after) {
+        "items" | "additionalProperties" | "propertyNames" => match (before, after) {
             (Some(old @ Value::Object(_)), Some(new @ Value::Object(_))) => schema(walk, path, old, new),
             _ => {
                 let loosened = before == Some(&Value::Bool(false)) || (accepts_all(after) && !before.is_some_and(has_default));
@@ -597,9 +631,10 @@ fn required(walk: &mut Walk, path: &str, before: Option<&Value>, after: Option<&
 
 /// Compare two lists of schemas under `anyOf`, `oneOf` or `prefixItems`. Common positions are
 /// compared as schemas. Under `anyOf` appended alternatives are compatible; under `oneOf` every
-/// difference is breaking, also a compatible one inside an alternative, since a value may then
-/// match two alternatives; under `prefixItems` a changed length is breaking. A list added or
-/// dropped is breaking.
+/// difference is breaking unless `old` and `new` have the same length and every alternative in
+/// `new` is an object schema disjoint by a common required `const` property (so a compatible
+/// loosening inside an alternative cannot make a value match two alternatives); under `prefixItems`
+/// a changed length is breaking. A list added or dropped is breaking.
 fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, after: Option<&Value>) {
     let (Some(old), Some(new)) = (before.and_then(Value::as_array), after.and_then(Value::as_array)) else {
         walk.push(true, path, format!("changed from {} to {}", shown(before), shown(after)));
@@ -615,13 +650,53 @@ fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, 
     } else if new.len() < old.len() {
         nested.push(true, path, format!("{} alternative(s) removed", old.len() - new.len()));
     }
+    let discriminated_one_of = key == "oneOf" && old.len() == new.len() && is_const_discriminated_one_of(new);
     for mut change in inner {
-        if key == "oneOf" && !change.breaking {
+        if key == "oneOf" && !discriminated_one_of && !change.breaking {
             change.breaking = true;
             change.what.push_str(" (inside oneOf, a value may now match two alternatives)");
         }
         walk.out.push(change);
     }
+}
+
+/// Whether a `oneOf` list of at least two object schemas is pairwise disjoint by a common required
+/// property carrying distinct `const` values under JSON Schema equality.
+fn is_const_discriminated_one_of(schemas: &[Value]) -> bool {
+    if schemas.len() < 2 {
+        return false;
+    }
+    let Some(first) = schemas[0].as_object() else { return false };
+    let Some(first_required) = first.get("required").and_then(Value::as_array) else { return false };
+    let Some(first_props) = first.get("properties").and_then(Value::as_object) else { return false };
+    first_required.iter().filter_map(Value::as_str).any(|prop| {
+        if !first_props.get(prop).and_then(Value::as_object).is_some_and(|schema| schema.contains_key("const")) {
+            return false;
+        }
+        let mut seen: Vec<&Value> = Vec::with_capacity(schemas.len());
+        for arm in schemas {
+            let Some(arm) = arm.as_object() else { return false };
+            if types(arm.get("type")).is_none_or(|allowed| allowed.len() != 1 || !allowed.contains("object")) {
+                return false;
+            }
+            let req = arm.get("required").and_then(Value::as_array).is_some_and(|req| req.iter().any(|name| name.as_str() == Some(prop)));
+            if !req {
+                return false;
+            }
+            let tag = arm
+                .get("properties")
+                .and_then(Value::as_object)
+                .and_then(|props| props.get(prop))
+                .and_then(Value::as_object)
+                .and_then(|schema| schema.get("const"));
+            let Some(tag) = tag else { return false };
+            if seen.iter().any(|prior| json_schema_equal(prior, tag)) {
+                return false;
+            }
+            seen.push(tag);
+        }
+        true
+    })
 }
 
 /// Why described commands do not match the committed snapshot.

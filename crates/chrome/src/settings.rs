@@ -114,7 +114,7 @@ pub fn paged_window<S>(
         let width = (t.form_card_width * 10.0 / 3.0).min(ui.ctx().content_rect().width() - 2.0 * t.space_16).max(0.0);
         ui.set_width(width);
         let page_style = ui.style().clone();
-        window.content(
+        let result = window.content(
             ui,
             true,
             |ui| {
@@ -123,10 +123,22 @@ pub fn paged_window<S>(
                 body(ui, id, state, pages, data);
             },
             |ui| {
-                defaults =
-                    kit::text_button(ui, "Restore page defaults", footer.defaults_enabled).on_hover_text("Reset the settings on this page").clicked();
+                let response =
+                    kit::text_button(ui, "Restore page defaults", footer.defaults_enabled).on_hover_text("Reset the settings on this page");
+                crate::automation::publish_enabled(ui, &response, "preferences:defaults", footer.defaults_enabled);
+                defaults = response.clicked();
             },
-        )
+        );
+        for (slot, handle, enabled) in [
+            ("dialog:ok", "preferences:ok", true),
+            ("dialog:cancel", "preferences:cancel", true),
+            ("dialog:apply", "preferences:apply", footer.apply_enabled),
+        ] {
+            if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+                crate::automation::region(ui, handle, rect, enabled);
+            }
+        }
+        result
     });
     let action = match modal.inner {
         (_, kit::Action::Ok) => Action::Ok,
@@ -205,7 +217,9 @@ fn body<S>(ui: &mut Ui, id: Id, state: &mut WindowState, pages: &[Page<S>], data
     egui::ScrollArea::vertical().id_salt("settings_pages").max_height(list.height().max(0.0)).show(&mut sidebar, |ui| {
         ui.spacing_mut().item_spacing.y = t.space_2;
         for (index, page) in pages.iter().enumerate() {
-            if nav_row(ui, page, index == state.page).clicked() {
+            let response = nav_row(ui, page, index == state.page);
+            crate::automation::publish(ui, &response, format!("preferences:page:{}", page.label));
+            if response.clicked() {
                 state.page = index;
                 state.query.clear();
             }
@@ -224,6 +238,7 @@ fn body<S>(ui: &mut Ui, id: Id, state: &mut WindowState, pages: &[Page<S>], data
     contents.set_clip_rect(contents.clip_rect().intersect(content));
     contents.scope(|ui| {
         let field = kit::preferences_search_field(ui, id.with("search"), &mut state.query, "Search settings", "preferences");
+        crate::automation::publish(ui, &field, "preferences:search");
         if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::F)) {
             field.request_focus();
         }
@@ -478,8 +493,28 @@ pub fn hint(ui: &mut Ui, text: &str) {
 /// The label supplies a stable accessible name; returns whether the value changed.
 pub fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str)]) -> bool {
     choose_option(value, options, |selected, labels| {
-        solidcraft_ui_kit::named_control(ui, label, |ui| solidcraft_ui_kit::dropdown(ui, label, selected, labels));
+        kit::named_control(ui, label, |ui| {
+            let response = kit::dropdown(ui, label, selected, labels);
+            crate::shell::keep_dropdown_above(ui, &response);
+        });
     })
+}
+
+/// Choose a typed value through the same settings row, naming each option by its supplied key.
+pub fn named_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str, &str)], handle: &str) -> bool {
+    let before = *value;
+    let current = options.iter().find(|(key, _, _)| *key == before).map_or("", |(_, _, name)| *name);
+    kit::named_control(ui, label, |ui| {
+        let response = kit::dropdown_menu(ui, label, solidcraft_ui_text::tr_label(current), |ui| {
+            for (option, key, name) in options {
+                let response = ui.selectable_value(value, *option, solidcraft_ui_text::tr_label(name));
+                crate::automation::publish(ui, &response, format!("{handle}:{key}"));
+            }
+        });
+        crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
+    });
+    *value != before
 }
 
 /// Choose one of `options` with the shared segments, which fall back to a dropdown in a narrow row.
@@ -513,6 +548,53 @@ pub fn color(ui: &mut Ui, name: &str, rgb: &mut [u8; 3]) -> Response {
     let response = solidcraft_ui_kit::color_field(ui, rgb);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), name));
     response
+}
+
+/// Register the swatch and the toolkit's popup controls on their respective layers.
+pub fn named_color(ui: &mut Ui, name: &str, rgb: &mut [u8; 3], scope: &str) -> Response {
+    let (response, controls) = solidcraft_ui_registry::isolated(|| {
+        let response = color(ui, name, rgb);
+        (response, color_picker_regions())
+    });
+    crate::automation::publish(ui, &response, scope);
+    if ui.is_visible() && !ui.is_sizing_pass() && response.enabled() {
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Popup::default_response_id(&response));
+        for (key, rect) in controls {
+            crate::automation::layer_region(ui.ctx(), layer, format!("{scope}:picker:{key}"), rect.intersect(ui.ctx().content_rect()), true);
+        }
+    }
+    response
+}
+
+/// Draw the same Craft picker inline, clipping targets to the enclosing scroll viewport.
+pub(crate) fn color_picker(ui: &mut Ui, rgb: &mut [u8; 3], scope: &str) {
+    let controls = solidcraft_ui_registry::isolated(|| {
+        kit::color_popover(ui, rgb);
+        color_picker_regions()
+    });
+    for (key, rect) in controls {
+        crate::automation::region(ui, format!("{scope}:picker:{key}"), rect, true);
+    }
+}
+
+/// Read interactive bounds published by this picker, including actual format segment rectangles.
+fn color_picker_regions() -> Vec<(String, Rect)> {
+    let mut controls = solidcraft_ui_registry::rects("color:")
+        .into_iter()
+        .filter_map(|(name, rect)| {
+            let key = name.strip_prefix("color:")?;
+            let interactive =
+                matches!(key, "copy" | "hex" | "sv" | "hue") || ["channel:", "spin:", "recent:"].iter().any(|prefix| key.starts_with(prefix));
+            interactive.then(|| (key.to_owned(), rect))
+        })
+        .collect::<Vec<_>>();
+    let options = solidcraft_ui_registry::rects("dialog:");
+    for (key, label) in [("rgb", "U8"), ("linear", "F"), ("hex", solidcraft_ui_text::tr("color.hex"))] {
+        if let Some((_, rect)) = options.iter().find(|(name, _)| name.strip_suffix(label).is_some_and(|prefix| prefix.ends_with(':'))) {
+            controls.push((format!("format:{key}"), *rect));
+        }
+    }
+    controls
 }
 
 /// A keyboard key or gesture as a bordered chip, for read-only shortcut lists.

@@ -1,9 +1,10 @@
 # UI automation
 
 The native live MCP connection can locate named controls and send pointer,
-keyboard and text input through the editor's ordinary egui event handling. This
-supports repeatable demonstrations and interaction tests. It does not move the
-operating system's pointer or record video. Headless sessions and the browser
+keyboard and text input through the editor's ordinary egui event handling, and
+can [take screenshots](#take-a-screenshot) of what the main window presents. This
+supports repeatable demonstrations, interaction tests and visual checks. It does
+not move the operating system's pointer or record video. Headless sessions and the browser
 build do not expose this native input endpoint.
 
 Input targets one native window by its ID: the original window (`window: 0`),
@@ -24,6 +25,19 @@ require the existing local connection token. Geometry is collected only after a
 UI query opts in; if the first call reports that geometry is not ready, wait for
 the window to paint and retry the query.
 
+When a document or window command is refused because a dialog is open, its error
+`details.dialog` and `inspect_editor`'s `dialog` give the dialog's `kind`, `window`
+and, for dialogs that publish one, a `dismiss` target. Click that target in that
+window to close the dialog without applying it, or locate the dialog's own controls
+with `ui.handles`, then retry the command. Every dialog has a dismiss target except
+the Add library action menu, which Escape (`ui.key` in its window) closes, and a KiCad
+import while it loads: UI input waits for the file job, so stop it with `file.abandon`
+and the reported `abandon_operation`. Simple dialogs scope their buttons
+by kind, such as `dialog:rename_project:ok` and `dialog:rename_project:cancel`, so
+`ui.handles` with prefix `dialog:<kind>:` lists them; dialogs bound to a view or
+document name their Cancel from that identity. See
+[the MCP guide](../mcp.md#live-mcp-in-the-desktop-editor) for the fields.
+
 ## Locate a control
 
 ```json
@@ -36,7 +50,8 @@ center coordinates and clipped rectangles. Responses identify the contract as
 published geometry or input destination changes. An optional matching `layout`
 on an input call rejects coordinates obtained from an older layout.
 
-Names currently cover ribbon actions (`toolbar:Connect:Wire`), ribbon tabs
+Names currently cover ribbon actions (`toolbar:Connect:Wire`), ribbon group
+menus (`toolbar:Connect:menu`), ribbon tabs
 (`tab:View`), menu triggers/rows (`menu:File`), common button and checkbox adapters
 (`button:OK`, `checkbox:…`), named search/property fields (`field:…`) and the
 uncovered region of each project canvas (`canvas:VIEW_ID`); use `ui.project` for
@@ -50,6 +65,229 @@ inspectable but cannot be selected by name.
 `ui.at` takes `window` and `handle`, returning the enabled target's `x`, `y` and
 `layout`. Missing or duplicate names produce errors. Identical names in separate
 windows are independent; duplicate names within one window are ambiguous.
+
+Selection filter handles use `selection_filter:VIEW_ID:KEY`. Use the view ID
+from `inspect_editor` and a key such as `tracks`, `symbols`, `all` or
+`reset`. Unavailable categories such as board `dimensions` are reported as
+disabled. Collapsing the card removes its controls from the target list.
+
+Each pane's navigation bar publishes `canvas_navigation:VIEW_ID:ACTION`, where
+`ACTION` is `zoom_out`, `zoom_in`, `fit` or `zoom_selection`; a button folded
+into **More** keeps its name and appears once **More**
+(`canvas_navigation:VIEW_ID:more`) is open. **Zoom to selection** exists only on
+schematic and PCB canvases and is reported as disabled while the view has no
+selection. A click acts on that view's camera without focusing its pane.
+
+In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
+`board_layer:VIEW_ID:LAYER_ID:visibility` toggles its visibility, and
+`board_layer:VIEW_ID:LAYER_ID:color` opens its color editor.
+Use the physical layer ID from board inspection, including when two layers
+have similar display names. The Layers card also publishes
+`board_layers:VIEW_ID:setup`, `net_names`, `net_colors`, `show_all`,
+`isolate_active`, and `ratsnest` when accepted connectivity is available.
+Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
+
+In Board Setup, use `board_setup:page:KEY` to open a page. Open
+`board_setup:page` first when the compact chooser is present. On Layers or
+Physical stackup, open `board_setup:copper_count` and choose a number with
+`board_setup:copper_count:4`, for example. Catalog rows use
+`board_setup:layer:LAYER_ID:name` and `board_setup:layer:LAYER_ID:use`.
+The footer exposes `button:Apply board setup` and `button:Cancel`. Other
+pages can have a different primary action, such as `button:Apply board defaults`.
+
+On Physical stackup, copper rows use
+`board_setup:stackup:copper:LAYER_ID` and dielectric rows use
+`board_setup:stackup:dielectric:STRATUM_ID`. Append `:select` to open row
+details or `:thickness` to edit the thickness. The selected row exposes
+its available detail fields. Layer memberships use
+`board_setup:stackup:group:GROUP_ID:member:LAYER_ID`. Silkscreen fields use
+`board_setup:silkscreen:text_height`, `stroke_width`, and `pad_clearance`.
+
+The technical layer form uses `board_setup:new_layer:name`, `purpose`,
+`side`, and `add` under the same prefix. Open the choosers for keys such as
+`purpose:mechanical` and `side:back`. Profiles publishes
+`board_setup:profiles:name`, `import`, and `export`. These handles reach
+the profile controls in PCBcraft. The file picker belongs to the OS.
+
+On Materials, use `board_setup:materials:add` or choose a named starter
+family such as `board_setup:materials:starter:fr4`. Saved material actions
+are scoped to `board_setup:materials:MATERIAL_ID:REVISION`, and a material
+draft uses `board_setup:materials:edit:MATERIAL_ID:REVISION`. Open
+`technical` and then `conditions` to discover their draft fields. Use
+`button:Save material to draft` before applying the board setup.
+
+Board Defaults fields use `board_rules:VIEW_ID:BOARD_ID:PROPERTY`, with
+the same property keys as the rule command, such as `clearance_nm`. The
+same prefix exposes `builtin` and `revert` when available. Built-in values
+remain visible as disabled fields.
+
+Net Classes pages use `net_classes:VIEW_ID:page:KEY`, with `classes`,
+`net`, and `voltage` as page keys. If the page chooser is used, open
+`net_classes:VIEW_ID:page` first. Class definitions are scoped to their
+class ID or `new` while drafting. Net and voltage choices use their
+electrical identities. Discover the exact handles with `ui.handles` after
+opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
+opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
+`pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`, and
+`discard`, with chooser rows keyed by pair or persistent net UUID.
+
+Routing sizes use `routing_size:VIEW_ID:width` and
+`routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
+`preset:WIDTH_NM` or `preset:PAD_NM:DRILL_NM` choices and the `custom` action.
+The custom form exposes `value` for width, or `pad` and `drill` for a via.
+It also exposes `save_preset`, `use`, and `cancel` under the same prefix.
+
+The via net picker opens from `field:Via placement net` while placing vias,
+or `field:Via net` for a selection. Use `via_net:search`,
+`via_net:automatic`, and the visible `via_net:net:NET_KEY` rows.
+A net key is its saved UUID or its JSON derived target. Choose
+`button:Use net` to confirm. With no choice selected, the action is disabled.
+
+New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
+`new_zone:rectangle`, and `button:Draw`. Selected zones use
+`zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
+`ui.handles`. Examples include `priority`, `layer`, `connection`, and
+`clearance_override`. Text edits follow the same commit and cancel rules
+as manual input.
+
+For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
+tab, or open `toolbar:Board:menu` and choose `toolbar:Board:menu:Pour copper`.
+Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows.
+Open `toolbar:workspace` to discover workspace rows by workspace ID,
+including beside and window actions where offered. Use `toolbar:commands`
+as the scroll target when a narrow ribbon clips the commands.
+
+Canvas context menus use `canvas_menu:VIEW_ID:CONTEXT:ACTION`. Open the
+menu with a right click on a projected point or the canvas. Contexts include
+`board`, `route`, `schematic`, and `schematic_tool`. Schematic symbol and wire
+menus include the object ID, and wire menus also include the segment index.
+Use `ui.handles` to discover the current menu actions and their availability.
+Net labels, text, and hierarchy objects expose the same view and object
+scoping. Split and detached view headers use `pane:VIEW_ID`, with
+`:close`, `:dock`, and context menu entries where available.
+
+In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
+fields for a symbol, text note, net label, or sheet. Sheet parameter fields
+include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
+under the sheet prefix.
+Shared workspace card headers have `panel:TITLE:collapse`,
+`:position`, and `:drag` targets. Open Position to discover its docking actions.
+Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
+by the typed net selection. Discover the current prefix with `ui.handles`
+after selecting the nets. Definition editors use
+`definition_browser:VIEW_ID:UNIT` for object selection and
+`definition_properties:VIEW_ID:UNIT:OBJECT` for fields. The root
+metadata uses `definition` as the object key.
+
+Review footers have `board_update:primary`, `board_update:close`,
+`annotation_review:primary`, and `annotation_review:close` targets.
+Update PCB report actions include the current report identity. Output Setup
+recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
+with `new` for the unsaved recipe.
+Footprint assignment exposes `footprint_assignment:assign`,
+`footprint_assignment:close`, and `footprint_assignment:place` when offered.
+Component fields include the view and component IDs, and result handles
+include the footprint's library, definition ID, and pinned revision.
+Terminal mapping options include the pad key. Layer and net color dialogs
+expose their Hex field and actions under `board_color:VIEW_ID:BOARD_ID`.
+The shared color picker publishes subcontrols under the active color
+target's `:picker:` prefix, including `format:hex`, `hex`, and `hue`.
+
+Use `menu:Library` in the definition editor to discover
+`definition_library:` actions. The Publish form's destination and mode
+use `library_publish:DOCUMENT_ID`. Pin-table and pin-remap fields use
+`pin_table:DOCUMENT_ID` and `pin_remap:DOCUMENT_ID`. A pin table's
+mapping options use the table's zero-based source column index.
+
+Open File with `menu:File`. Its actions include `file:project.rename`,
+`file:save_as`, and `file:close_project`. Open `file:layouts` to discover
+`file:layouts:LAYOUT_ID` entries. Open an entry to discover actions such as
+`file:layouts:LAYOUT_ID:activate` and `file:layouts:LAYOUT_ID:rename`.
+
+Project Browser rows use `browser:VIEW_ID:KEY`, with `:fold` appended
+to address a row’s disclosure arrow. Use `project`, `sheets`, and `boards` for
+the top groups. Sheet and board rows use `sheet:SHEET_ID` and `board:BOARD_ID`.
+The `symbols`, `nets`, and `footprints` groups also include their document ID.
+A selectable object uses its owning document and object ID, for example
+`browser:VIEW_ID:symbol:SHEET_ID:symbol-2`. A selectable net row uses the
+wire ID it selects. Pin and pad rows append the terminal or pad number
+to the owning symbol or footprint ID. Discover the exact names with
+`ui.handles` after expanding the relevant groups.
+
+To open a Browser context menu, send `ui.click` with `button: "right"`
+and the row handle. Actions add `:menu:KEY` to that row handle. A sheet
+exposes `rename_sheet`, `delete_sheet`, `paper`, and `frame`, among other
+actions. Open `paper` to discover choices such as `paper:a3` and
+`paper:portrait`. Frame choices use `frame:none` or
+`frame:LIBRARY:NAME:REVISION`. Symbol and footprint rows in the view's
+own workspace expose `zoom_to_selection`, as do net rows that select a wire
+on the sheet; a net without a wire there has no row actions. The actions are available while their
+menu is open, with disabled actions reported in discovery.
+
+The footprint Properties modal uses
+`footprint_properties:VIEW_ID:FOOTPRINT_ID:KEY`. Its keys include `x`, `y`,
+`rotation`, `side`, `apply`, and `cancel`. After opening `side`, choose
+`side:top` or `side:bottom`. The pad Properties modal uses
+`pad_properties:VIEW_ID:FOOTPRINT_ID:PAD_NUMBER` and the inline pad inspector
+uses `pad_inspector:VIEW_ID:FOOTPRINT_ID:PAD_NUMBER`. Both publish `apply`,
+default land dimensions such as `default:width`, and the `copper_layer`
+and `aperture` pickers. Layer-specific fields include the choice in the
+name, such as `copper:mounting:mode` or `opening:mounting_mask:width`.
+Custom dimensions appear after choosing Custom. The pad modal also exposes
+`cancel`. The inline footprint inspector uses
+`footprint_transform:VIEW_ID:FOOTPRINT_ID:KEY` for pose controls and
+`silkscreen`.
+
+Selected tracks and vias expose the editable fields under
+`copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
+key with `ui.handles` and keep it opaque. Fields include `width`,
+`via_pad`, `via_drill`, `via_net`, `via_protection` and `lock`. The lock
+choices use `lock:locked` and `lock:unlocked`. Open `via_protection` before
+clicking a choice: `via_protection:board_default` or
+`via_protection:VALUE` with a [via protection](../pcb/via-protection.md)
+value such as `via_protection:filled_capped`. After changing the selection,
+discover its handles again.
+
+In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
+`toolbar:Checks:Voltage Drop`. The trial publishes named controls under
+`voltage_drop:VIEW_ID`, including `source`, `add_load`, `rise`, `budget`,
+`conditions`, `run`, and `close`. Discover the current pad choices and result
+rows after opening the relevant chooser or running the trial. Their keys are
+opaque. For the semantic command path, see [DC voltage drop](../pcb/voltage-drop.md#commands).
+
+The Parts Catalog uses `catalog:search` in both presentations. A result
+uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after
+`KIND:` is a JSON array and `KIND` is `part` or `symbol`. For example,
+`catalog:item:part:["parts-demo","resistor",1]` selects that exact revision.
+Rows outside the visible results are absent.
+
+Open `catalog:package` or `catalog:manufacturer` before discovering their
+choices. Package rows use `catalog:package:JSON_KEY`, with the package key
+encoded as a JSON string. Manufacturer rows use
+`catalog:manufacturer:[LIBRARY,ID,REVISION]`. The respective default choices
+are `catalog:package:unassigned` and `catalog:manufacturer:generic`, when
+available. `catalog:place` arms placement, and `ui.project` locates the
+schematic point for the final click. The expanded catalog also exposes
+`catalog:dock`, `catalog:cancel`, and `catalog:libraries`.
+
+Choose the library filter with `catalog:library:all` or
+`catalog:library:library:LIBRARY_ID`. If the library list is shown as a dropdown,
+open `catalog:library` first. The docked panel exposes `catalog:collapse`,
+`catalog:expand`, `catalog:close`, and `catalog:position`. After opening
+Position, choose `catalog:position:float`, `left`, or `right` under that
+prefix. When density choices are visible, use `catalog:density:small`,
+`medium`, `large`, or `list`. Use `catalog:filters` for the filter form.
+Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
+`catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
+
+Open `catalog:filters` to edit placement rules in Preferences. Choose a
+category and parameter through the `catalog:filter:` handles. Comparison
+controls include the category revision and parameter key in their names.
+Use `preferences:apply` to keep the criteria or `preferences:cancel` to
+leave the form. Applied filters are personal settings.
+
+See the [editor-control coverage checklist](editor-control-coverage.md) for
+the areas tracked in [#413](https://github.com/tangency-labs/pcbcraft/issues/413).
 
 ## Project a model point
 
@@ -115,6 +353,59 @@ Until it settles, `ui.handles`, `ui.at`, `ui.project` and input report stale
 geometry; afterwards, look up targets again. Window position and screen recording
 are outside these commands.
 
+## Take a screenshot
+
+```json
+{"name":"execute","arguments":{"command":"ui.screenshot","params":{"window":0,"view":3,"max_side":1600}}}
+```
+
+`ui.screenshot` returns a PNG of what the main editor window (`window: 0`)
+presents ([#638](https://github.com/tangency-labs/pcbcraft/issues/638)). Without
+`view` it shows the whole window; with the ID of a view visible in it, from
+`inspect_editor`, it is cropped to that view's canvas, including panels and
+cards floating over it. Detached editor windows cannot be captured yet: the
+desktop framework paints them without running screenshot requests. Move the
+view into the main window to capture it. The
+picture's longest side is at most `max_side` pixels (64 to 4096, 2048 by default);
+a larger window or view is scaled down to fit. It is read-only: the project,
+Undo history, views, cameras and selection stay as they were.
+
+The window answers once its views have settled, a few frames after the request.
+A view that keeps moving is taken as it is after about half a second. A view
+that has not painted its canvas yet, for example while a Fit is still being
+applied, is waited for until the deadline. The picture and its geometry come
+from the same paint. Through MCP `execute` the
+PNG arrives as image content, followed by a text part and structured result
+that say what it shows:
+
+- `window`, the `layout` token of that paint and the display `scale`;
+- `rect`: the captured area in window-local logical points, `[x, y, width, height]`;
+- `width` and `height` of the picture in pixels;
+- `view` for a view picture: its `id`, `origin` (where model point `(0, 0)` lies
+  in the picture, in pixels), `nm_per_pixel` on each axis and `mirrored`. Model
+  point `(x_nm, y_nm)` lies at `origin.x ± x_nm / nm_per_pixel.x`,
+  `origin.y + y_nm / nm_per_pixel.y`, with `−` when the view is mirrored.
+
+A direct live connection receives the same fields with the PNG as `png_base64`
+and its `mime_type`.
+
+Requests are refused at once for an unknown or detached window, a minimized
+window, a view that is not visible in the window or has no model canvas (Parts
+Library browsing, a 3D render pane or a Manufacturing pane: capture the whole
+window instead), and a `max_side` out of range. Up to four screenshots can be
+in progress at once, counting pictures still being encoded for callers that have
+gone. A view that stops being shown before its picture is taken, for example
+because Home opens, is answered that it is no longer visible.
+
+A window that presents no frame within four seconds, for example because it is
+hidden, is answered with why. The copied local connection gives each request
+about two seconds, so there a screenshot that is not ready shortly before that
+limit is answered `unavailable` with the stage it reached: no frame yet (the
+window may be hidden or covered) or not yet encoded (a smaller `max_side`
+encodes sooner). Headless MCP sessions have no window and refuse the command;
+rendering a sheet, symbol or board without the editor remains open on
+[#638](https://github.com/tangency-labs/pcbcraft/issues/638).
+
 ## Perform input
 
 ```json
@@ -179,9 +470,11 @@ provenance per viewport, so coordinate clicks and keyboard activation follow the
 same consent rule as named clicks. Detached Assistant controls are not collected
 into an editor window's lookup.
 
-Enabling a local MCP connection and copying its credential-bearing configuration
-also require human input; automation can still disable a connection or close the
-dialog. Input admission refuses a held physical pointer button, including a
+In the editor dialog, enabling local MCP and copying its credential-bearing
+configuration require human input. Automation can disable a connection or close
+the dialog. Scripts launching their own editor can use the
+[explicit startup option](../mcp.md#start-a-local-connection-from-the-command-line).
+Input admission refuses a held physical pointer button, including a
 stationary press, and rechecks before injection. Idle cancellation leaves the
 person's editor gestures intact; cancellation clears previews only while
 automation owns the pointer gesture.

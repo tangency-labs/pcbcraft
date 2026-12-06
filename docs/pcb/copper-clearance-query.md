@@ -1,15 +1,13 @@
 # Snapshot copper queries
 
-The engine's `board::geometry::Contour` represents current supported copper as
-an integer convex core expanded by a floating radius. Rectangular and rounded
-rectangular pads retain their resolved cores; circles, ovals, round-ended tracks
-and through vias use point or segment cores. Connectivity, DRC copper separation,
-disposable query probes and DRC board-edge distances share this representation.
-[Exact circular copper records](circular-copper-records.md) can be saved, but
-query preparation explicitly refuses a board containing them. Circular contours,
-connectivity and query integration remain follow-up work in
-[#259](https://github.com/tangency-labs/pcbcraft/issues/259); arcs are never queried
-as straight endpoint chords.
+The engine's `board::geometry::Contour` represents convex copper as an integer
+core expanded by a floating radius. Rectangular and rounded rectangular pads
+retain their resolved cores. Circles, ovals, round-ended straight tracks and
+through vias use point or segment cores. [Native circular tracks](circular-copper-records.md)
+use their validated sweep and round ends. Shared queries and DRC evaluate that
+sweep analytically against the other copper, through holes and straight outline
+edges. A caller can build the same contour for a disposable probe with
+`Contour::circular` and supply its intended copper layers to the query.
 
 `Session::clearance_query(BoardTarget, clearance_nm)` captures an immutable
 project snapshot, explicit board, session identity, opening, revision and effective
@@ -25,7 +23,7 @@ apply at commit. No new worker, persisted membership graph or saved format is in
 engine API. [Assigned net classes](../formats/net-class-consumers.md) supply per-object
 requirements and inspectable provenance to pairs, probes, overlays and DRC.
 
-`objects()` supplies source copper in pad/track/via order with resolved copper
+`objects()` supplies source copper in pad/straight-track/via/arc order with resolved copper
 layers, contours, item references and intended membership. A mapped pad retains
 its own intended membership; routed copper inherits the sorted membership set of
 its connectivity island. Membership comes from the accepted board baseline when
@@ -53,6 +51,22 @@ predicate decides the result. DRC streams its candidates and skips its existing
 same-island and known same-net clearance exemptions before evaluating distances,
 so it does not allocate an intermediate all-pairs decision table.
 
+`DirtyRegion::between_geometry_edits` identifies a local geometry neighborhood,
+not a complete DRC recheck set. It includes added and modified objects and
+neighbors on common copper layers within the captured maximum clearance of an
+old or new footprint, and reports removed object labels. An edit to board rules,
+net classes or intended net membership requires separate invalidation or a full
+check. A copper edit that merges or splits physical islands can also change
+checks outside this neighborhood. An empty region does not prove that existing
+findings are still valid. The helper does not change the current DRC run path.
+
+An `EditDelta` is bound to the after query it was built from: the same snapshot,
+session, revision, prepared objects and rule capture. `DirtyRegion::from_delta`
+refuses any other query, even one at the same board and revision, such as a query
+from another session or one with a smaller diagnostic clearance. Build a new delta
+for a different query. Pad drill and plated slot edits that leave the land contour
+unchanged are not compared; only via drill sizes are.
+
 `probe()` replaces one source object when `intended_from` is given, or starts
 with unknown membership otherwise. It combines the intended memberships of all
 contacted obstacles before evaluating the result, so an initially unnamed probe
@@ -76,8 +90,9 @@ to query preparation rather than the first lookup. Current rules remain separate
 captured inputs, and the existing revision-checked command path owns publication.
 
 The [index comparison](../../tools/performance/baselines/issue244/README.md) records
-the selection evidence and its limits. Curve bounds in that simulation are
-synthetic; native curved copper and curve routing are not introduced here.
+the selection evidence and its limits. Native arcs use bounds that enclose the
+actual sweep, including the authored round end. The DRC candidate walk also
+uses the diagonal projections of the sweep.
 
 Copper contact includes exact tangency (`gap <= 0`), independently of a strict
 clearance violation (`gap < clearance`). Equality with required clearance passes.
@@ -85,8 +100,10 @@ Containment may return zero rather than penetration depth. Degenerate query
 segments represent round points; authored zero-length tracks remain rejected.
 Rotated pad cores retain their existing nearest-nanometer projection, while odd
 track widths and circle/via diameters retain half-nanometer radii. The existing
-floating distance and integer orientation predicates are retained without a new
-epsilon, exact-integer rewrite or coordinate restriction. DRC continues to report
+floating distance and integer orientation predicates still govern linear pairs.
+For pairs that include an arc, a difference within `1e-6` nm of tangency or
+the required clearance counts as equality, consistent with the arc contact
+tolerance. DRC continues to report
 conflicting intended nets per physical island independently of clearance, and
 its board-edge check distinguishes tangency from interior penetration.
 

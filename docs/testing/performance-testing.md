@@ -338,6 +338,28 @@ CPU cost or a machine latency baseline. Outputs are exclusively created, never
 replaced; a failed write may leave a partial new artifact or report. Live MCP transport, UI frames and rendering remain
 explicitly unmeasured by this runner.
 
+## Oversized schematic connectivity diagnostic
+
+To measure one synchronous connectivity-changing edit above the schematic wire
+and label caps, run this focused Engine test on the revision under review:
+
+```sh
+cargo test --locked --release -p pcbcraft-engine --lib \
+  schematic::capacity_tests::connectivity_timing::delete_wire_rebuilds_connectivity_on_an_oversized_sheet -- --exact --nocapture
+```
+
+The test creates a synthetic, in-memory sheet and times one ordinary
+`schematic.delete_wire` transaction per fresh session using the same starting
+snapshot. It verifies that the branch pin disconnects and the trunk stays
+connected. The starting fixture deliberately skips count admission; it cannot
+be opened from disk at the current caps. The deletion brings the wire count
+back to the cap, and the edit path and shipping limits are unchanged. The timer
+excludes fixture construction, session opening, and the post-edit checks. Keep
+the reported counts, five raw release samples and median, CPU model and core
+count, compiler/profile, and exact revision. This is command service time, not
+file-open, MCP transport, or rendered latency. CI checks correctness without a
+wall-clock cutoff.
+
 ## Record browser evidence
 
 The browser diagnostic is a separate opt-in WebAssembly example, without changing

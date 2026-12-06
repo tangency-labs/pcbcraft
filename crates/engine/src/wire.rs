@@ -12,6 +12,7 @@ use crate::{
     },
 };
 
+pub mod cleanup;
 mod heal;
 pub use heal::normalized_path;
 mod join;
@@ -83,6 +84,17 @@ impl Anchor {
             Self::Free(point) => json!(point),
             Self::Split { wire, at } => json!({"wire":format!("wire-{wire}"),"at":at}),
         }
+    }
+
+    /// Whether this target names a bus label on the addressed sheet. Bus labels stand for
+    /// several nets and cannot end a wire, so callers refuse them explicitly rather than
+    /// reporting a missing endpoint.
+    pub(crate) fn is_bus_label(self, project: &Project) -> bool {
+        matches!(
+            self,
+            Self::Existing(WireEndpoint::NetLabel(id))
+                if project.net_labels().iter().any(|label| label.id == id && label.style == crate::net_labels::Style::Bus)
+        )
     }
 
     /// Resolve a gesture target in its current project; missing identities are rejected.
@@ -243,9 +255,12 @@ fn interior(piece: &[Point]) -> Result<Vec<Point>, CommandError> {
 }
 
 /// Produce a wire's display path at supplied endpoints, including disposable symbol-move previews.
+/// A direct terminal connection at one point has no segment to draw.
 pub fn wire_path(wire: &Wire, from: Point, to: Point) -> Vec<Point> {
     if let Some(bends) = wire.bends() {
         crate::schematic::orthogonal_path(std::iter::once(from).chain(bends.iter().copied()).chain(std::iter::once(to)), true)
+    } else if from == to {
+        vec![from]
     } else if from.x_nm == to.x_nm || from.y_nm == to.y_nm {
         vec![from, to]
     } else {
@@ -260,7 +275,8 @@ const DETOUR_STEPS: i64 = 64;
 impl Project {
     /// Choose the bends of a new wire between two terminals, ordered as its endpoints. The
     /// derived route is kept (`None`) when it touches no pin, label or wire of another net;
-    /// otherwise the shortest clear one- or two-bend detour on the grid is returned. Healing
+    /// otherwise the shortest clear one- or two-bend detour on the grid is returned. Coincident
+    /// terminals need no route geometry. Healing
     /// joins collinear runs, so a route along another net's wire would later short the nets;
     /// when no detour within the bound is clear, the connection is refused instead. Only pins
     /// and wires reaching into the box around both ends and every detour's bends are checked.
@@ -268,6 +284,9 @@ impl Project {
         let [Some(a), Some(b)] = terminals.map(|terminal| self.terminal_position(terminal)) else {
             return Err(CommandError::NotFound("terminal does not exist".into()));
         };
+        if a == b {
+            return Ok(None);
+        }
         let snap = |value: i64| value.div_euclid(GRID_NM) * GRID_NM;
         let (x, y) = (snap((a.x_nm + b.x_nm) / 2), snap((a.y_nm + b.y_nm) / 2));
         let point = |x_nm, y_nm| Point { x_nm, y_nm };
@@ -336,6 +355,7 @@ impl Project {
         let markers: Vec<_> = self
             .net_labels()
             .iter()
+            .filter(|label| label.style.contact())
             .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at))
             .chain(self.power_terminals())
             .collect();
@@ -385,6 +405,9 @@ impl Session {
         }
         let parse = |key: &str| Anchor::parse(&params[key]).ok_or_else(|| CommandError::InvalidParams(format!("invalid {key} wire endpoint")));
         let anchors = [parse("from")?, parse("to")?];
+        if anchors.into_iter().any(|anchor| anchor.is_bus_label(project)) {
+            return Err(CommandError::InvalidParams(crate::net_labels::BUS_WIRE_ENDPOINT_REFUSAL.to_owned()));
+        }
         let positions = anchors.map(|anchor| anchor.position(project));
         let [Some(from), Some(to)] = positions else {
             return Err(CommandError::NotFound("wire endpoint does not exist".to_owned()));

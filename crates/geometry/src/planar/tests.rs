@@ -15,6 +15,37 @@ fn placing_a_rounded_profile_keeps_its_arc_clearance() {
     assert!(local.place_profile([MAX_LENGTH_NM - 500_000, 0]).is_none());
 }
 
+#[test]
+fn rigid_profile_transform_preserves_lines_curved_holes_and_winding() {
+    let stock = rectangle(0, 0, 8 * MM, 6 * MM);
+    let hole = Regions::circle([2 * MM, 3 * MM], 2 * MM + 1).unwrap();
+    let local = stock.boolean(&hole, Operation::Difference).unwrap();
+    let placed = local.transform_profile([12 * MM, 8 * MM], 30_000, true).unwrap();
+    area_is(&placed, 48. - std::f64::consts::PI * 1.000_000_5_f64.powi(2));
+    assert_eq!(placed.contains([15_232_051, 6_401_924]).unwrap(), Some(false));
+    assert_eq!(placed.contains([13_366_025, 7_633_975]).unwrap(), Some(true));
+
+    let boundaries = placed.boundaries().unwrap();
+    let boundary = &boundaries[0];
+    assert_eq!(boundary.outer.len(), 4);
+    assert!(boundary.outer.iter().all(|edge| matches!(edge, Edge::Line { .. })));
+    assert_eq!(boundary.holes.len(), 1);
+    let mut sweep = 0.0;
+    for edge in &boundary.holes[0] {
+        let Edge::Arc { center_nm, radius_nm, sweep_rad, .. } = *edge else { panic!("expected a circular boundary: {edge:?}") };
+        assert!((center_nm[0] - (13.5 + 3.0_f64.sqrt()) * MM as f64).abs() < 1e-6);
+        assert!((center_nm[1] - (9.0 - 1.5 * 3.0_f64.sqrt()) * MM as f64).abs() < 1e-6);
+        assert!((radius_nm - 1_000_000.5).abs() < 1e-6);
+        sweep += sweep_rad;
+    }
+    assert!((sweep + std::f64::consts::TAU).abs() < 1e-12);
+
+    let quarter_turn = local.transform_profile([12 * MM, 8 * MM], -270_000, false).unwrap();
+    assert_eq!(quarter_turn.contains([9 * MM, 10 * MM]).unwrap(), Some(false));
+    assert_eq!(quarter_turn.contains([11 * MM, 9 * MM]).unwrap(), Some(true));
+    assert!(local.transform_profile([MAX_LENGTH_NM, 0], 30_000, true).is_err());
+}
+
 const MM: i64 = 1_000_000;
 
 /// Original rectangular profiles in nanometres, independent of kernel-generated expectations.
@@ -43,6 +74,38 @@ fn circular_clearance_is_a_hole_with_exact_curved_area() {
     // A Boolean is immutable: making the void did not change either operand.
     area_is(&board, 100.);
     area_is(&land, std::f64::consts::PI);
+}
+
+/// Boundaries expose the exact stored lines and circle in nanometres, with no chords.
+#[test]
+fn boundaries_report_exact_lines_and_arcs_in_nanometres() {
+    let fill = rectangle(0, 0, 10 * MM, 10 * MM).boolean(&Regions::circle([4 * MM, 5 * MM], 2 * MM + 1).unwrap(), Operation::Difference).unwrap();
+    let boundaries = fill.boundaries().unwrap();
+    assert_eq!(boundaries.len(), 1);
+    let corners: Vec<_> = boundaries[0]
+        .outer
+        .iter()
+        .map(|edge| match *edge {
+            Edge::Line { start_nm } => start_nm.map(|v| v.round() as i64),
+            Edge::Arc { .. } => panic!("the outer loop is straight: {edge:?}"),
+        })
+        .collect();
+    assert_eq!(corners.len(), 4);
+    for corner in [[0, 0], [10 * MM, 0], [10 * MM, 10 * MM], [0, 10 * MM]] {
+        assert!(corners.contains(&corner), "{corner:?} in {corners:?}");
+    }
+    assert_eq!(boundaries[0].holes.len(), 1);
+    let mut sweep = 0.;
+    for edge in &boundaries[0].holes[0] {
+        let Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } = *edge else { panic!("the hole is circular: {edge:?}") };
+        assert!((center_nm[0] - 4e6).abs() < 1e-6 && (center_nm[1] - 5e6).abs() < 1e-6, "{center_nm:?}");
+        assert!((radius_nm - 1_000_000.5).abs() < 1e-6, "the half-nanometre radius is kept: {radius_nm}");
+        assert!(((start_nm[0] - center_nm[0]).hypot(start_nm[1] - center_nm[1]) - radius_nm).abs() < 1e-6);
+        assert!(sweep_rad < 0., "holes run clockwise: {sweep_rad}");
+        sweep += sweep_rad;
+    }
+    assert!((sweep + std::f64::consts::TAU).abs() < 1e-12, "the arcs close one full circle: {sweep}");
+    assert!(Regions::default().boundaries().unwrap().is_empty());
 }
 
 #[test]
@@ -296,6 +359,73 @@ fn intersection_within_kernel_zone_tolerance_of_an_arc_end_reads_back_closed() {
     assert_eq!(again.region_count(), 2);
 }
 
+/// A rectangular zone edge passing through the end-cap centres of foreign track clearances,
+/// so each clearance's line/arc junction lies exactly on the zone boundary, with a via
+/// clearance nearby, the shape reported in #856. Every subtraction route the fill takes must
+/// return the exact copper. The original failure has not been reproduced, so this covers the
+/// geometry rather than proving the cause.
+#[test]
+fn zone_edge_through_track_clearance_end_caps_subtracts_every_way() {
+    let r = 325_002.;
+    let stock = rectangle(0, 0, 28 * MM, 16 * MM);
+    let into_edge = Regions::rounded_core(&[[3_700_000, 2_275_000], [3_700_000, 0]], r).unwrap();
+    let out_of_edge = Regions::rounded_core(&[[8_000_000, 0], [8_000_000, 1_500_000]], r).unwrap();
+    let diagonal = Regions::rounded_core(&[[12_010_000, 600_000], [11_400_000, 0]], r).unwrap();
+    let via = Regions::circle([1_700_000, 1_300_000], 1_000_004).unwrap();
+    let cuts = [into_edge, out_of_edge, diagonal.clone(), via];
+
+    let rm = r / 1e6;
+    let half_cap = std::f64::consts::PI * rm * rm / 2.;
+    let straight = 28. * 16. - (2. * rm * 2.275 + half_cap) - (2. * rm * 1.5 + half_cap) - std::f64::consts::PI * 0.500_002_f64.powi(2);
+    let diagonal_mm2 = diagonal.area().unwrap().value_nm2 / 1e12;
+    let check = |copper: &Regions, route: &str| {
+        let area = copper.area().unwrap().value_nm2 / 1e12;
+        assert!(area > straight - diagonal_mm2 && area < straight - diagonal_mm2 / 2., "{route}: {area} mm²");
+        assert_eq!(copper.contains([3_700_000, 100_000]).unwrap(), Some(false), "{route}");
+        assert_eq!(copper.contains([8_000_000, 100_000]).unwrap(), Some(false), "{route}");
+        assert_eq!(copper.contains([3_700_000 + 400_000, 100_000]).unwrap(), Some(true), "{route}");
+        assert_eq!(copper.contains([14 * MM, 8 * MM]).unwrap(), Some(true), "{route}");
+    };
+
+    let united = Regions::union_all(&cuts).unwrap();
+    check(&stock.boolean(&united, Operation::Difference).unwrap(), "united cut");
+    let mut sequential = stock.clone();
+    for cut in cuts.iter().rev() {
+        sequential = sequential.boolean(cut, Operation::Difference).unwrap();
+    }
+    check(&sequential, "individual cuts");
+    if let Some(analytic) = stock.difference_many(&cuts) {
+        check(&analytic, "analytic arrangement");
+    }
+}
+
+/// The kernel reports a too-large profile, an empty loop and an open loop as one `Budget`
+/// refusal. A refused result names which of these applies, and where an open loop's
+/// widest gap is, instead of the kernel's variant name (#856).
+#[test]
+fn refused_results_say_what_was_wrong_instead_of_budget() {
+    use solidcore_record::Seg2;
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let open = Loop2 { segs: vec![line([0., 0.], [1., 0.]), line([1.000_1, 0.], [1., 1.]), line([1., 1.], [0., 0.])] };
+    let error = checked(vec![Region2 { outer: open, holes: Vec::new() }]).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(error.code(), ErrorCode::OperationFailed);
+    assert!(!message.contains("Budget"), "{message}");
+    assert!(message.contains("boundary loop that does not close: its ends are 100.0 nm apart at (1.000000, 0.000000) mm"), "{message}");
+
+    let many: Vec<_> = (0..9_000)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / 9_000.;
+            Vec2::new(angle.cos(), angle.sin())
+        })
+        .collect();
+    let message = checked(vec![Region2 { outer: Loop2::polygon(&many), holes: Vec::new() }]).unwrap_err().to_string();
+    assert!(message.contains("9000 boundary segments, more than the 8192 one profile may hold"), "{message}");
+
+    let message = checked(vec![Region2 { outer: Loop2 { segs: Vec::new() }, holes: Vec::new() }]).unwrap_err().to_string();
+    assert!(message.contains("boundary loop without edges"), "{message}");
+}
+
 /// Individually proven curved holes use one oriented face and retain the same material,
 /// winding, and visible voids as the general Boolean operation.
 #[test]
@@ -425,4 +555,82 @@ fn covered_holes_preserve_the_union_with_adjacent_cutters() {
     let actual = Regions::union_all(&[filled, partial_cover]).unwrap();
     assert!(actual.boolean(&expected, Operation::Difference).unwrap().is_empty());
     assert!(expected.boolean(&actual, Operation::Difference).unwrap().is_empty());
+}
+
+#[test]
+fn circular_ring_preserves_fractional_boundaries_and_fills_at_the_center() {
+    use std::f64::consts::{PI, TAU};
+
+    let center = [3 * MM, -2 * MM];
+    let ring = Regions::circular_ring(center, 2_000_000., 500_000.5).unwrap();
+    area_is(&ring, PI * (2.500_000_5_f64.powi(2) - 1.499_999_5_f64.powi(2)));
+    assert_eq!(ring.contains(center).unwrap(), Some(false));
+    assert_eq!(ring.contains([5 * MM, -2 * MM]).unwrap(), Some(true));
+    let boundary = &ring.boundaries().unwrap()[0];
+    assert_eq!(boundary.holes.len(), 1);
+    for (edges, radius, sweep) in [(&boundary.outer, 2_500_000.5, TAU), (&boundary.holes[0], 1_499_999.5, -TAU)] {
+        let mut total_sweep = 0.0;
+        for edge in edges {
+            let Edge::Arc { radius_nm, sweep_rad, .. } = *edge else { panic!("expected a circular boundary: {edge:?}") };
+            assert!((radius_nm - radius).abs() < 1e-6);
+            total_sweep += sweep_rad;
+        }
+        assert!((total_sweep - sweep).abs() < 1e-12);
+    }
+
+    for half_width in [2_000_000., 3_000_000.] {
+        let disk = Regions::circular_ring(center, 2_000_000., half_width).unwrap();
+        assert_eq!(disk.contains(center).unwrap(), Some(true));
+        assert!(disk.boundaries().unwrap()[0].holes.is_empty());
+        area_is(&disk, PI * ((2_000_000. + half_width) / MM as f64).powi(2));
+    }
+    assert!(Regions::circular_ring(center, f64::NAN, 500_000.).is_err());
+    assert!(Regions::circular_ring(center, 2_000_000., 0.0).is_err());
+    assert!(Regions::circular_ring([MAX_LENGTH_NM, 0], 2_000_000., 500_000.).is_err());
+}
+
+/// The circular side and round caps give the exact swept area for either traversal.
+#[test]
+fn circular_stroke_keeps_its_curve_and_caps() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    for (start, sweep) in [(0., FRAC_PI_2), (FRAC_PI_2, -FRAC_PI_2)] {
+        let copper = Regions::circular_stroke([0, 0], 5. * MM as f64, start, sweep, 0.5 * MM as f64).unwrap();
+        area_is(&copper, 5. * FRAC_PI_2 + PI * 0.25);
+        assert_eq!(copper.contains([3 * MM, 4 * MM]).unwrap(), Some(true));
+        assert_eq!(copper.contains([5 * MM, -400_000]).unwrap(), Some(true));
+        assert_eq!(copper.contains([2_500_000, 2_500_000]).unwrap(), Some(false));
+        let boundary = copper.boundaries().unwrap();
+        assert_eq!(boundary[0].outer.len(), 4);
+        assert!(boundary[0].outer.iter().all(|edge| matches!(edge, Edge::Arc { .. })));
+    }
+}
+
+/// Sweeps over half a turn and expansions reaching the circle center retain material.
+#[test]
+fn circular_stroke_supports_long_sweeps_and_large_expansion() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let copper = Regions::circular_stroke([0, 0], 5. * MM as f64, 0., 3. * FRAC_PI_2, 0.5 * MM as f64).unwrap();
+    area_is(&copper, 15. * FRAC_PI_2 + PI * 0.25);
+    assert_eq!(copper.contains([-5 * MM, 0]).unwrap(), Some(true));
+    assert_eq!(copper.contains([3 * MM, -4 * MM]).unwrap(), Some(false));
+
+    let wide = Regions::circular_stroke([0, 0], MM as f64, 0., FRAC_PI_2, 2. * MM as f64).unwrap();
+    assert_eq!(wide.contains([0, 0]).unwrap(), Some(true));
+    assert_eq!(wide.contains([2 * MM, 2 * MM]).unwrap(), Some(true));
+    assert_eq!(wide.contains([-2 * MM, -2 * MM]).unwrap(), Some(false));
+    assert!(Regions::circular_stroke([0, 0], MM as f64, 0., 2. * PI, MM as f64).is_err());
+}
+
+/// Payloads from the previous preparation contract must be refused before use.
+#[test]
+fn worker_rejects_a_stale_kernel_pin() {
+    let stock = rectangle(0, 0, MM, MM);
+    let bytes = stock.worker_bytes().unwrap();
+    let (version, pin, regions): (u32, String, serde_json::Value) = serde_json::from_slice(&bytes).unwrap();
+    assert!(include_str!("../../../../Cargo.toml").contains(&format!("rev = \"{pin}\"")));
+    let stale = serde_json::to_vec(&(version, "73bdb6cdd39efc3899fb54e7217289a630a89efe", regions)).unwrap();
+    assert!(Regions::from_worker_bytes(&stale).is_err());
+    assert_eq!(Regions::from_worker_bytes(&bytes).unwrap(), stock);
 }
