@@ -110,10 +110,10 @@ It returns the board address, source revision and matched native object UUIDs
 without changing selection, saved bytes, revision or undo. A track or circular
 arc occupies one copper layer; a through via matches each copper layer and
 appears at most once per result. After parsing and binding, a board with via
-teardrops or invalid circular copper geometry returns a geometry error instead
-of partial matches. The result has no paging or order guarantee.
-`Matches::is_current` rejects results from another session, an older revision
-or a replaced snapshot; a match is not authorization to edit.
+teardrops or unsupported circular copper or compound pad geometry returns a
+geometry error instead of partial matches. The result has no paging or order
+guarantee. `Matches::is_current` rejects results from another session, an older
+revision or a replaced snapshot; a match is not authorization to edit.
 
 Boolean expressions, `kind`, `layer` and `net` are supported. Values are
 case-sensitive. Layer names resolve to layer UUIDs. Net names and aliases resolve
@@ -175,9 +175,10 @@ edges (including integers beyond 2^53), byte/token/depth boundaries, malformed
 Unicode escapes and original-source spans.
 
 Board copper evaluation is tested in `board::query::tests` (hand-filtered track,
-native circular arc and via queries, shorted islands, invalid-arc refusals,
-read-only snapshot/history checks, zone-fill invariance, baseline and
-baseline-free net catalogs, unnamed-group isolation and 1,000-label scale),
+native circular arc and via queries, shorted islands, invalid-arc and
+invalid-compound-pad refusals, read-only snapshot/history checks, zone-fill
+invariance, baseline and baseline-free net catalogs, unnamed-group isolation
+and 1,000-label scale),
 `board::clearance::tests::board_net_query_omits_pad_contact_short_with_or_without_assigned_via`
 and `board::teardrop::edit::tests::command_adds_eight_reports_two_and_round_trips_intent`.
 These tests cover engine syntax and copper evaluation, not UI acceptance.

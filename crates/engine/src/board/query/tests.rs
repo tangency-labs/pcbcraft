@@ -70,6 +70,54 @@ fn board_query_refuses_invalid_arcs_without_returning_partial_matches() {
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
 
+/// Invalid compound pad geometry must fail closed across both net and non-net queries,
+/// whether or not routed copper is present, without altering session state.
+#[test]
+fn board_query_refuses_invalid_compound_pads_without_returning_partial_matches() {
+    let mut session = fixture();
+    let target = view(&session).target;
+    let layer = copper_layers(&session)[0];
+    assert!(!session.query_board_objects(target, "true").unwrap().objects.is_empty());
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    {
+        use super::super::{
+            compound_pad::{Anchor, CompoundPad},
+            definition::PadShape,
+        };
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.pads[0].shape = PadShape::Compound {
+            geometry: Arc::new(CompoundPad { anchor: Anchor::Rectangle, primitives: Vec::new() }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        };
+    }
+    session.open_snapshot(Arc::new(project.clone()));
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let layer_name = view(&session).layers().into_iter().find(|entry| entry.id == layer).unwrap().name;
+    let layer_query = format!("layer = {}", json!(layer_name));
+    let queries =
+        ["true", "false", "kind = \"track\"", "kind = \"arc\"", "kind = \"via\"", layer_query.as_str(), "net = \"ACCEPTED\"", "net != \"ACCEPTED\""];
+    for query in queries {
+        assert_eq!(session.query_board_objects(target, query).unwrap_err(), Error::UnsupportedGeometry, "{query}");
+    }
+    assert_eq!(session.query_board_objects(target, "net_class = \"X\"").unwrap_err(), Error::UnsupportedPredicate { offset: 0 });
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+
+    // Clearing all routed copper must still fail closed on the invalid compound pad.
+    let board = Arc::make_mut(&mut project.board);
+    board.tracks.clear();
+    board.arcs.clear();
+    board.vias.clear();
+    session.open_snapshot(Arc::new(project));
+    for query in ["true", "kind = \"track\"", "net = \"ACCEPTED\""] {
+        assert_eq!(session.query_board_objects(target, query).unwrap_err(), Error::UnsupportedGeometry, "{query}");
+    }
+}
+
 /// Create an authored label and return the endpoint token used by shared wiring commands.
 fn label(session: &mut Session, name: &str, x_nm: i64) -> String {
     edit(session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":x_nm,"y_nm":0}));

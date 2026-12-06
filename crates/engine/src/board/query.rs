@@ -2,6 +2,7 @@
 
 use super::{
     setup::LayerPurpose,
+    track::{Land, lands},
     via_nets::Memberships,
     view::{BoardTarget, BoardView},
 };
@@ -84,7 +85,7 @@ impl fmt::Display for Error {
             Self::UnknownValue { field, value, offset } => write!(f, "byte {offset}: unknown {field:?} value {value:?}"),
             Self::AmbiguousValue { field, value, offset } => write!(f, "byte {offset}: ambiguous {field:?} value {value:?}"),
             Self::UnsupportedPredicate { offset } => write!(f, "byte {offset}: predicate is not supported for routed copper"),
-            Self::UnsupportedGeometry => f.write_str("board contains unsupported or invalid circular copper geometry"),
+            Self::UnsupportedGeometry => f.write_str("board contains unsupported or invalid copper geometry"),
             Self::UnsupportedTeardrops => f.write_str(super::teardrop::UNSUPPORTED),
         }
     }
@@ -96,8 +97,8 @@ impl Session {
     /// Filter the addressed board's routed copper (straight tracks, circular arcs and through vias)
     /// without edits, selection changes or history. Accepts bounded query text rather than a
     /// caller-constructed tree. Unknown or ambiguous values and unsupported predicates refuse the
-    /// whole request, even on an empty board. A board with teardrops or invalid circular copper
-    /// refuses the request instead of returning partial rows.
+    /// whole request, even on an empty board. A board with teardrops or unsupported copper
+    /// geometry refuses the request instead of returning partial rows.
     pub fn query_board_objects(&self, target: BoardTarget, text: &str) -> Result<Matches, Error> {
         let syntax = query::parse(text).map_err(Error::Syntax)?;
         let snapshot = self.snapshot().ok_or(Error::UnknownBoard)?;
@@ -115,6 +116,7 @@ impl Session {
                 board.copper_query_memberships(&intent).map_err(|_| Error::UnsupportedGeometry)?
             }
             _ => {
+                lands(board).iter().try_for_each(Land::validate_material).map_err(|_| Error::UnsupportedGeometry)?;
                 for arc in board.arc_tracks() {
                     super::arc::geometry::ArcGeometry::from_track(arc).map_err(|_| Error::UnsupportedGeometry)?;
                 }
