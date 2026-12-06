@@ -490,14 +490,8 @@ fn relocated_label_anchors(project: &Project, plan: &MergePreview) -> BTreeMap<A
         .iter()
         .filter(|label| label.style.contact())
         .map(|label| {
-            let old = Anchor {
-                kind: AnchorKind::Label,
-                project: project.id,
-                scope,
-                occurrence: child_occ.id,
-                object: label.id,
-                terminal: String::new(),
-            };
+            let old =
+                Anchor { kind: AnchorKind::Label, project: project.id, scope, occurrence: child_occ.id, object: label.id, terminal: String::new() };
             let new = Anchor { occurrence: parent_occ.id, ..old.clone() };
             (old, new)
         })

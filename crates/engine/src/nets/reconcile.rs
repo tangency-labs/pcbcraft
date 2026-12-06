@@ -372,14 +372,7 @@ impl Project {
                 if !network.meaningful() {
                     return Vec::new();
                 }
-                network
-                    .anchors
-                    .iter()
-                    .filter_map(lookup)
-                    .filter(|i| after.networks[*i].meaningful())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect()
+                network.anchors.iter().filter_map(lookup).filter(|i| after.networks[*i].meaningful()).collect::<BTreeSet<_>>().into_iter().collect()
             })
             .collect();
         let mut sources = vec![Vec::new(); after.networks.len()];

@@ -1188,11 +1188,7 @@ fn merge_carries_authored_net_properties_across_relocated_label_without_terminal
 
     let label_end = text_label(&mut s, child, "LOCAL_ONLY", "local", Point { x_nm: 0, y_nm: 0 });
     let WireEndpoint::NetLabel(label_id) = label_end else { panic!("expected net label") };
-    apply(
-        &mut s,
-        DRAW_WIRE,
-        json!({"sheet":child.id(),"from":label_end.inspect(),"to":{"x_nm":10 * GRID_NM,"y_nm":0},"bends":[]}),
-    );
+    apply(&mut s, DRAW_WIRE, json!({"sheet":child.id(),"from":label_end.inspect(),"to":{"x_nm":10 * GRID_NM,"y_nm":0},"bends":[]}));
     let wire_id = s.project().unwrap().for_sheet(child).unwrap().wires()[0].id();
 
     apply(&mut s, net_classes::CREATE, json!({"name":"Signal","rules":{}}));
