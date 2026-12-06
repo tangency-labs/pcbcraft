@@ -98,9 +98,11 @@ pub fn is_read_command(id: &str) -> bool {
             | INSPECT_LAYER_GROUPS
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN

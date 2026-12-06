@@ -331,6 +331,36 @@ pub struct Source {
     pub locator: String,
 }
 
+impl Source {
+    /// UTF-8 byte limits of `kind`, `reference` and `locator`, shared by footprints and symbols.
+    pub const LIMITS: [(&'static str, usize); 3] = [("kind", 64), ("reference", 2048), ("locator", 1024)];
+
+    /// The three strings in [`Self::LIMITS`] order.
+    fn fields(&self) -> [&str; 3] {
+        [self.kind.as_str(), self.reference.as_str(), self.locator.as_str()]
+    }
+
+    /// Whether every string is nonempty, trimmed, free of control characters and within its
+    /// UTF-8 byte limit. The locator is descriptive; nothing is fetched.
+    pub(crate) fn valid(&self) -> bool {
+        self.fields().into_iter().zip(Self::LIMITS).all(|(value, (_, max))| text(value, max))
+    }
+
+    /// [`Self::valid`] with an error naming the first field that breaks the rules.
+    ///
+    /// # Errors
+    /// The first of `kind`, `reference` or `locator` that is empty, untrimmed, contains a
+    /// control character or exceeds its byte limit.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        for (value, (field, max)) in self.fields().into_iter().zip(Self::LIMITS) {
+            if !text(value, max) {
+                return Err(format!("source {field} must be 1 to {max} UTF-8 bytes, trimmed and on one line"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A circular, non-plated through hole in local footprint coordinates. It has no
 /// copper land, pad number or terminal. Its diameter is the finished opening.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1145,9 +1175,7 @@ impl FootprintDefinition {
         if !self.has_valid_identity()
             || !text(&self.name, 200)
             || !text(&self.license, 200)
-            || !text(&self.source.kind, 64)
-            || !text(&self.source.reference, 2048)
-            || !text(&self.source.locator, 1024)
+            || !self.source.valid()
             || (!draft
                 && self.pads.is_empty()
                 && self.non_plated_holes.is_empty()

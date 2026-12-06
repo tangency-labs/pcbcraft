@@ -193,6 +193,13 @@ pub(super) fn copper_properties(
             });
         }
         ui.end_row();
+        if let Some(action) = via_protection(ui, &vias, &handle, salt) {
+            // As with Net, a width committed earlier in this frame is published first.
+            return Some(match edit {
+                Some((command, params)) => CopperAction::Command(command, params),
+                None => action,
+            });
+        }
     }
     if let Some(first) = vias.first()
         && !vias.iter().all(|via| (via.diameter_nm, via.drill_nm) == (first.diameter_nm, first.drill_nm))
@@ -242,6 +249,49 @@ pub(super) fn copper_properties(
         ui.end_row();
     }
     edit.map(|(command, params)| CopperAction::Command(command, params))
+}
+
+/// Choose the protection of the selected vias: the board default or one IPC-4761 based value.
+/// Differing values show "Mixed". Choosing a value that every selected via already has submits
+/// nothing. Locked vias stay editable because protection changes no copper. Publishes
+/// `{handle}:via_protection` and one `{handle}:via_protection:{value}` target per choice, with
+/// `board_default` for following the board default.
+fn via_protection(
+    ui: &mut Ui,
+    vias: &[&pcbcraft_engine::board::track::Via],
+    handle: &str,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+) -> Option<CopperAction> {
+    use pcbcraft_engine::board::via_protection::ViaProtection;
+    let first = vias.first()?;
+    // `None` is a mixed selection; `Some(None)` follows the board default.
+    let mut protection = vias.iter().all(|via| via.protection == first.protection).then_some(first.protection);
+    let original = protection;
+    let shown = match protection {
+        None => "Mixed",
+        Some(None) => "Board default",
+        Some(Some(value)) => value.label(),
+    };
+    ui.label("Protection");
+    let response = pcbcraft_chrome::controls::Choice::from_id_salt(("via_protection", salt)).selected_text(shown).show_ui(ui, |ui| {
+        let option = ui.selectable_value(&mut protection, Some(None), "Board default");
+        automation::publish(ui, &option, format!("{handle}:via_protection:board_default"));
+        for value in ViaProtection::ALL {
+            let option = ui.selectable_value(&mut protection, Some(Some(value)), value.label());
+            automation::publish(ui, &option, format!("{handle}:via_protection:{}", value.as_str()));
+        }
+    });
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Via protection"));
+    automation::publish(ui, &response.response, format!("{handle}:via_protection"));
+    ui.end_row();
+    if protection == original {
+        return None;
+    }
+    let chosen = protection?;
+    Some(CopperAction::Command(
+        pcbcraft_engine::SET_VIA_PROTECTION,
+        serde_json::json!({"vias":vias.iter().map(|via| via.id).collect::<Vec<_>>(),"protection":chosen.map(ViaProtection::as_str)}),
+    ))
 }
 
 /// An in-progress length edit, tied to the model value, display unit and project revision it

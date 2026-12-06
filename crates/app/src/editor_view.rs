@@ -285,7 +285,8 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids } = board.copper_presentation(include_ids)?;
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, .. } =
+            board.copper_presentation(include_ids)?;
         let connectivity = Arc::new(crate::board_appearance::Connectivity {
             copper,
             nets: names,

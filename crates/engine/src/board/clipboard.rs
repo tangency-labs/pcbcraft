@@ -392,7 +392,8 @@ impl BoardFragment {
     /// Capture selected physical objects plus their exact placed packages and closed logical
     /// component scope. Circuit fragments retain source sheet identities; no flattening is implicit.
     /// Selections containing zones and boards with unsupported copper are refused in full.
-    /// Cut also refuses marked test points.
+    /// Cut also refuses marked test points and vias with their own protection, which no board
+    /// clipboard format carries; Copy drops via protection instead.
     pub fn capture(project: &Project, selection: &BoardSelection, cut: bool) -> Result<Self, CommandError> {
         if !selection.zones.is_empty() {
             return Err(invalid("Zone clipboard copying is not supported yet. Deselect zones before copying or cutting."));
@@ -404,7 +405,7 @@ impl BoardFragment {
             project.board.footprints().iter().filter(|f| selection.footprints.contains(&format!("footprint-{}", f.id))).cloned().collect();
         let drawings: Vec<_> = view.drawings().into_iter().filter(|d| selection.drawings.contains(&d.id)).collect();
         let tracks: Vec<_> = view.tracks().iter().filter(|t| selection.tracks.contains(&t.id)).cloned().collect();
-        let vias: Vec<_> = view.vias().iter().filter(|v| selection.vias.contains(&v.id)).cloned().collect();
+        let mut vias: Vec<_> = view.vias().iter().filter(|v| selection.vias.contains(&v.id)).cloned().collect();
         if selection.is_empty()
             || footprints.len() != selection.footprints.len()
             || drawings.len() != selection.drawings.len()
@@ -415,6 +416,14 @@ impl BoardFragment {
         }
         if cut && (footprints.iter().any(|footprint| !footprint.test_points.is_empty()) || vias.iter().any(|via| !via.test_points.is_empty())) {
             return Err(invalid("Cut would discard test-point marks. Use Move to relocate marked objects."));
+        }
+        if cut && vias.iter().any(|via| via.protection.is_some()) {
+            return Err(invalid("Cut would discard via protection. Use Move to relocate protected vias."));
+        }
+        // No board clipboard format carries via protection yet: copies follow the destination's
+        // board default rather than writing a field older readers would refuse.
+        for via in &mut vias {
+            via.protection = None;
         }
         let components: BTreeSet<_> = footprints.iter().filter_map(Footprint::schematic_owner).collect();
         if footprints.iter().any(|footprint| footprint.schematic_owner().is_none()) {
@@ -614,6 +623,9 @@ impl BoardFragment {
         }
         for via in &envelope.vias {
             via.validate().map_err(invalid)?;
+            if via.protection.is_some() {
+                return Err(invalid("via protection is not supported by the board clipboard format"));
+            }
             if !uuids.insert(via.id) {
                 return Err(invalid("duplicate copied via"));
             }

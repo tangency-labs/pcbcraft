@@ -85,12 +85,15 @@ middle of the gap between the nearest copper of its two objects, an `outside_boa
 finding's is a point of the copper that is off the board, and an `edge_clearance`
 finding's is the middle of the gap to the nearest board edge, or where the copper crosses
 it. Findings about a filled zone use the zone's first outline point, or the other
-object's reference point for a zone-to-object clearance. Saved board defaults apply unless a request supplies a
+object's reference point for a zone-to-object clearance. A `zone_fabrication`
+finding reports a Gerber conversion refusal in the placement origin's frame.
+The location is the offending feature when available or the centre of the
+island's bounds. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
-`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap` and
-`silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
+`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
+`zone_fabrication` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
 not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
@@ -162,6 +165,15 @@ including indirect footprint/segment transforms. No-op operations remain no-ops.
 Copy/paste preserve locks on new identities; Cut of protected copper is refused.
 On a board with relations, locking or unlocking tracks or vias is a metadata-only
 edit and is never refused as `affected_short`.
+
+`pcb.set_via_protection` requires an explicit `board` UUID, `expected_revision`,
+`protection` (`open`, `tented_top`, `tented_bottom`, `tented`, `plugged`, `filled`,
+`filled_capped` or `null`) and exactly one of `vias` (a unique UUID array) or
+`board_default: true`. It sets the vias, or the board default, in one undo step;
+`null` returns vias to the board default or removes the default. Locked vias accept
+it. `project.boards[].vias[]` report `protection` and `effective_protection`, and
+`project.boards[].via_protection.default` the default. See
+[via protection](../pcb/via-protection.md).
 
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs) and merges the listed unlocked segments that share a layer and width and lie on
@@ -358,9 +370,12 @@ session can run. The mark comes from the same check `execute` applies, and
 `catalog_revision` still covers the unmarked catalog. The result also includes
 the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
-Queries, data exports and transient previews remain available; project edits,
-Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return `out_of_scope`
-without changing the snapshot or writing a file. Startup does not recover an interrupted folder save;
+Queries, data exports and transient previews remain available, including
+`pcb.inspect_region` for one board rectangle
+([region inspection](board-commands.md#region-inspection)). Project edits,
+Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
+`out_of_scope` without changing the snapshot or writing a file. Startup does
+not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
 session can run it.

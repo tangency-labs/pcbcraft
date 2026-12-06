@@ -129,6 +129,16 @@ is a metadata-only edit and is never refused as `affected_short`.
 [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 
+## Via protection
+
+Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
+`protection` of `open`, `tented_top`, `tented_bottom`, `tented`, `plugged`,
+`filled`, `filled_capped` or `null`, and either `vias` or `board_default: true`.
+It is one undo step, a repeat does not advance the revision, and locked vias
+accept it. Like other `pcb.*` edits it is refused on boards with stored `arcs` or
+`teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
+the `-Via-Protection.csv` fabrication schedule and storage.
+
 ## Saved board defaults
 
 `pcb.set_rules` requires an explicit `board`, `expected_revision` and complete
@@ -269,6 +279,35 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
 
+## Resolved nets of routed copper
+
+Tracks carry no net of their own: their net follows from the copper they touch.
+Board inspection reports it on every record in `tracks`, `arcs` and `vias`,
+from the same copper islands that resolve via nets, computed once per board:
+
+- `net`: the island's display net name, or null.
+- `net_id`: the UUID of the active persistent net behind that same name, for
+  persistent targets and `nets.*` commands. It comes from the membership that
+  named `net`, and must have the same registry name. It is null when `net` is
+  null, when the net has no single active persistent identity (see
+  `net_registry`), and for board-local nets such as those from KiCad import,
+  which have none; it never names a different net.
+- `net_status`: `resolved` when `net` is set; `none` when the island reaches no
+  net (floating copper, or pads without a net); `conflict` when the island's pads,
+  board assignments or via targets name two or more nets (a short, which
+  `pcb.check_design` reports in full); `unresolved` when an explicit
+  [via net assignment](../pcb/via-net-assignments.md) on the island targets a
+  net that is not active; `geometry_error` when the board's copper cannot be
+  resolved yet, such as with saved teardrops, with the reason in `geometry_error`.
+  Only `resolved` sets `net`; the inspection never picks one net for a conflict.
+- `connected_to_pad`: whether the island reaches a pad, or null with a
+  `geometry_error`.
+
+These fields are derived and read-only. `pcb.set_arc_tracks` accepts and
+ignores `net`, `net_id`, `net_status`, `connected_to_pad` and `geometry_error`
+on its records, so inspected arcs can be sent back unchanged; any other unknown
+field is still refused. Saved records never contain them.
+
 ## Footprint moves and dragged tracks
 
 `pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
@@ -281,12 +320,16 @@ that moves them:
 {"revision": 12, "dragged_tracks": {
   "board": "<board uuid>", "count": 1, "truncated": false,
   "tracks": [{"id": "<track uuid>", "layer": "<layer uuid>", "width_nm": 250000, "locked": false,
-              "start": {"x_nm": 1000000, "y_nm": 1000000}, "end": {"x_nm": 0, "y_nm": 2000000}}]}}
+              "start": {"x_nm": 1000000, "y_nm": 1000000}, "end": {"x_nm": 0, "y_nm": 2000000},
+              "length_nm": 1414214}]}}
 ```
 
-Each entry has the shape of a track in the board inspection, with its committed
-ends, in track-ID order. Identity, layer and width never change; tracks carry no
-net of their own, so the net comes from board connectivity. `count` is the total
+Each entry gives the track's committed fields and its `length_nm` in track-ID
+order. Length is measured from start to end and rounded to the nanometre.
+Identity, layer and width stay the same. Read the board back for the
+[resolved net](#resolved-nets-of-routed-copper), or use
+[`pcb.measure_routes`](../pcb/route-length.md) for a net's routed length.
+`count` is the total
 number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.
@@ -315,3 +358,78 @@ when rerouting between fixed contacts. Highlight validates the requested geometr
 Walkaround can add detour legs, and Shove can also move eligible neighboring copper.
 On boards with enabled pours, connected drags support Highlight and both Shove modes. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
+
+## Region inspection
+
+`pcb.inspect_region` lists what lies in one rectangle of one board, so an agent
+planning or checking a local edit can read the copper there instead of the whole
+project inspection. It is a read: the revision, Undo history and saved files do
+not change. It works headless and in a live editor, is admitted by read-only
+sessions, and keeps its result with `inspect: false`.
+
+Send `bounds` as `{"min":{"x_nm":…,"y_nm":…},"max":{"x_nm":…,"y_nm":…}}` in
+integer nanometres, edges included; `min` may not exceed `max` on either axis.
+Optional parameters:
+
+- `board`: the board UUID. Omitting it uses the single-board compatibility
+  default, and an unknown ID is refused with `not_found`.
+- `layer`: one copper layer UUID of that board. Other layers are refused.
+  Tracks, arcs and zones must be on the layer and pads must have copper on it.
+  Through vias span every layer and are always included. A footprint is
+  included when the box around its pads' copper on that layer meets the
+  rectangle, so a region between two of its pads still lists it.
+- `kinds`: a nonempty list from `footprints`, `pads`, `tracks`, `arcs`, `vias`
+  and `zones`. Omit it for all of them.
+- `limit`: at most this many records per page, 1 to 1000, default 200.
+- `max_bytes`: at most this many bytes of serialized records per page, 16000 to
+  1000000, default 32000. A page always holds at least one record while any
+  remain, and the rest of the reply adds less than 1 KiB, so a default page stays
+  well below 50,000 characters and far below the live editor's 16 MiB reply
+  limit.
+- `offset` and `expected_revision`: continue from a previous page.
+
+The reply is `{"revision":…, "region":{…}}`. `region` carries `version` (1),
+`board`, the echoed `bounds`, `layer` and `kinds`, the `total` number of
+matching records, this page's `offset`, `returned`, `returned_by_kind` and
+`bytes`, the `objects`, and `next`. `next` is null on the last page. Otherwise
+it is `{"offset":…, "expected_revision":…}`: copy both fields into the request
+for the next page. A nonzero `offset` without `expected_revision` is refused
+with `invalid_params`. If the project has changed since the first page, the
+continuation is refused with `stale_revision` and the current revision; start
+again from offset 0.
+
+Records are ordered by kind (footprints, pads, tracks, arcs, vias, zones), then
+in board order: footprints in placement order, pads by footprint and pad, and
+tracks, arcs, vias and zones in their stored order. All pages read at one revision
+together give the full result once each. Every record has a `kind` and a
+`relation`: `inside` when its copper bounds lie wholly in the rectangle,
+otherwise `crossing`.
+
+- `footprint`: `id`, `component`, `reference`, `value`, `definition`,
+  `position`, `rotation`, `bottom`, `locked`, `pad_count` and `copper_bounds`.
+- `pad`: `footprint`, `reference`, `pad` (the pad number; with `footprint` it
+  is the pad address edit commands accept), `center`, `corners`, `size_nm`,
+  `shape`, `corner_radius_nm`, `layers`, `through_hole`, `drill_nm` and `net`.
+  With `layer`, the geometry is the pad's effective land on that layer. Without
+  it, the geometry is the default land, and a pad whose pad stack overrides
+  copper adds `copper_overrides`: one `{layer, land}` per overridden layer, with
+  `land` null where the override omits copper.
+- `track` and `arc`: the corresponding geometry and identity fields from
+  project inspection, plus the resolved `net`.
+- `via`: its ID, position, diameter, drill, lock state and resolved `net`.
+  The record includes authored net assignment, test-point markings and
+  protection when present. Full project inspection reports the effective
+  protection and pad connectivity.
+- `zone`: the stored zone with `net_state`, as in project inspection.
+
+Straight tracks and vias are selected only when their round-ended copper
+reaches the rectangle. Footprints, pads, arcs and zones are selected when their
+copper bounding box meets it, which can include an object that only comes near
+a corner. A pad's box covers its effective copper: the land on `layer`, or
+every land when no layer is given, including pad-stack overrides and pad-owned
+copper artwork joined to a land. A layer
+whose override omits copper contributes nothing, so the pad is not listed for
+that layer. A footprint's `copper_bounds` is the union of its pads' boxes.
+Net names are the snapshot-local connectivity labels that project inspection
+reports. Like the other copper reads, the command refuses a board with active
+teardrops with `unavailable` before listing anything.
