@@ -1,0 +1,151 @@
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::{CommandError, DRAW_WIRE, persistence, schematic::GRID_NM, schematic::Point};
+
+/// Build a model point in schematic grid units.
+fn p(x: i64, y: i64) -> Point {
+    Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }
+}
+
+/// Open an empty project through the production command path.
+fn session() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Locks"})).unwrap();
+    s
+}
+
+/// Draw a free-ended wire as authored and return its ID.
+fn draw(s: &mut Session, from: Point, bends: &[Point], to: Point) -> String {
+    s.apply(DRAW_WIRE, &json!({"from":from,"to":to,"bends":bends,"auto_heal":false,"expected_revision":s.revision()})).unwrap();
+    s.project().unwrap().wires().last().unwrap().id()
+}
+
+/// Lock or unlock the named wires at the current revision.
+fn set_locked(s: &mut Session, ids: &[&str], locked: bool) -> Result<u64, CommandError> {
+    s.apply(SET_WIRES_LOCKED, &json!({"items":{"symbols":[],"wires":ids},"locked":locked,"expected_revision":s.revision()}))
+}
+
+/// Whether the named wire is locked in the current snapshot.
+fn is_locked(s: &Session, id: &str) -> bool {
+    s.project().unwrap().wires().iter().find(|wire| wire.id() == id).unwrap().locked()
+}
+
+/// Locking is one undo step that inspection reports, repeating it is a no-op, and unlocking
+/// clears it again.
+#[test]
+fn lock_and_unlock_are_single_undo_steps() {
+    let mut s = session();
+    let first = draw(&mut s, p(0, 0), &[], p(10, 0));
+    let second = draw(&mut s, p(0, 4), &[], p(10, 4));
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+
+    set_locked(&mut s, &[&first, &second], true).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert!(is_locked(&s, &first) && is_locked(&s, &second));
+    let wires = s.inspect()["project"]["schematic"]["wires"].clone();
+    assert_eq!(wires[0]["locked"], true);
+    assert_eq!(s.project().unwrap().connectivity().nets, before.connectivity().nets);
+
+    set_locked(&mut s, &[&first], true).unwrap();
+    assert_eq!(s.revision(), revision + 1, "locking a locked wire changes nothing");
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    s.apply("edit.redo", &Value::Null).unwrap();
+    set_locked(&mut s, &[&first], false).unwrap();
+    assert!(!is_locked(&s, &first) && is_locked(&s, &second));
+    assert!(s.inspect()["project"]["schematic"]["wires"][0].get("locked").is_none(), "an unlocked wire omits the field");
+}
+
+/// Unknown IDs, an empty or mixed selection and a stale revision are refused without a change.
+#[test]
+fn unknown_or_mixed_selections_are_refused() {
+    let mut s = session();
+    let wire = draw(&mut s, p(0, 0), &[], p(10, 0));
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+
+    assert!(matches!(set_locked(&mut s, &[&wire, "wire-999"], true), Err(CommandError::NotFound(_))));
+    assert!(set_locked(&mut s, &[], true).is_err());
+    let mixed = json!({"items":{"symbols":["symbol-1"],"wires":[wire]},"locked":true,"expected_revision":revision});
+    assert!(s.apply(SET_WIRES_LOCKED, &mixed).is_err());
+    let stale = json!({"items":{"symbols":[],"wires":[wire]},"locked":true,"expected_revision":revision + 7});
+    assert!(matches!(s.apply(SET_WIRES_LOCKED, &stale), Err(CommandError::StaleRevision { .. })));
+    let missing = json!({"items":{"symbols":[],"wires":[wire]},"expected_revision":revision});
+    assert!(s.apply(SET_WIRES_LOCKED, &missing).is_err(), "locked is required");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// The lock survives save and reopen, a lock-only edit changes just that wire's line, and
+/// unlocking restores the earlier bytes exactly.
+#[test]
+fn lock_round_trips_and_unlocked_saves_keep_their_bytes() {
+    let mut s = session();
+    let first = draw(&mut s, p(0, 0), &[p(4, 0), p(4, 2)], p(10, 2));
+    draw(&mut s, p(0, 6), &[], p(10, 6));
+    let sheet = s.project().unwrap().sheet_target();
+    let path = format!("sheets/{}.json", sheet.id());
+    let unlocked = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+
+    set_locked(&mut s, &[&first], true).unwrap();
+    let locked = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(locked.iter().filter(|(k, v)| unlocked.get(*k) != Some(*v)).map(|(k, _)| k.as_str()).collect::<Vec<_>>(), vec![path.as_str()]);
+    let (before, after) = (String::from_utf8(unlocked[&path].clone()).unwrap(), String::from_utf8(locked[&path].clone()).unwrap());
+    assert_eq!(before.lines().count(), after.lines().count());
+    let changed: Vec<_> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).collect();
+    assert_eq!(changed.len(), 1, "only the locked wire's line changes: {changed:?}");
+    assert!(changed[0].1.contains("\"locked\":true") && changed[0].1.contains(&format!("\"id\":{}", &first["wire-".len()..])), "{changed:?}");
+    assert!(after.contains(persistence::CURRENT_SHEET_FORMAT), "the sheet format is unchanged");
+
+    let reopened = persistence::decode_documents(&locked).unwrap();
+    assert!(reopened.wires().iter().find(|wire| wire.id() == first).unwrap().locked());
+    assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), locked, "a no-op save keeps every byte");
+    let packed = persistence::encode_packed(reopened).unwrap();
+    assert_eq!(persistence::encode_documents(persistence::decode_packed(&packed).unwrap().project).unwrap(), locked);
+
+    set_locked(&mut s, &[&first], false).unwrap();
+    assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), unlocked, "unlocking restores the earlier bytes");
+}
+
+/// The reader accepts a lock only in the current sheet formats, and the legacy single
+/// document cannot save one.
+#[test]
+fn older_formats_refuse_wire_locks() {
+    let mut s = session();
+    let wire = draw(&mut s, p(0, 0), &[], p(10, 0));
+    set_locked(&mut s, &[&wire], true).unwrap();
+    let docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = format!("sheets/{}.json", s.project().unwrap().sheet_target().id());
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let mut bad = docs.clone();
+        let mut value: Value = serde_json::from_slice(&bad[&path]).unwrap();
+        change(&mut value);
+        bad.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+        persistence::decode_documents(&bad)
+    };
+    assert!(edit(&|_| {}).is_ok());
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/9")).unwrap_err().contains("wire locks"));
+    assert!(edit(&|v| v["wires"][0]["locked"] = json!("yes")).is_err());
+    assert!(edit(&|v| v["wires"][0]["locked"] = json!(null)).is_err());
+    assert!(persistence::encode_file(s.snapshot().unwrap(), persistence::Encoding::Json).unwrap_err().contains("wire locks"));
+}
+
+/// Copy and paste carry the lock to the pasted wire, which gets a new ID.
+#[test]
+fn pasted_copies_keep_the_lock() {
+    let mut s = session();
+    let wire = draw(&mut s, p(0, 0), &[p(4, 0), p(4, 2)], p(10, 2));
+    set_locked(&mut s, &[&wire], true).unwrap();
+    let items = json!({"symbols":[],"wires":[wire]});
+    let copied = s.execute("schematic.copy", &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap().to_owned();
+    s.apply("schematic.paste", &json!({"text":text,"x_nm":p(0, 10).x_nm,"y_nm":p(0, 10).y_nm,"expected_revision":s.revision()})).unwrap();
+    let pasted = s.project().unwrap().wires().last().unwrap().clone();
+    assert_ne!(pasted.id(), wire);
+    assert!(pasted.locked());
+}

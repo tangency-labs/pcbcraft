@@ -826,6 +826,14 @@ record in the existing `net_labels` array. This record is valid in sheet formats
 format the writer selects. Builds without bus-label support refuse
 the record rather than reading it as a different label style.
 
+A [locked wire](../schematic/wire-cleanup.md#locked-wires) adds `"locked": true`
+as the last member of its record in the `wires` array. The writer omits the field
+for unlocked wires, so a sheet without locks keeps its exact bytes and locking or
+unlocking one wire changes only that wire's line. The field is valid in sheet/10
+and sheet/11 and does not change which format the writer selects; older sheet
+formats and the diagnostic legacy single-file encoding refuse a locked wire. Builds
+that predate wire locks refuse the field as unknown.
+
 The first desktop Save or browser Download rewrites older sheets at the same
 paths even when their records are unchanged. Later unchanged saves preserve
 the exact bytes. Edits, Undo and Redo retain the header while the presence of

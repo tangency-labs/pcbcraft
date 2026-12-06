@@ -2119,14 +2119,24 @@ const CATALOG: &[Command] = &[
     Command {
         id: wire::cleanup::PREVIEW,
         title: "Preview Wire Cleanup",
-        summary: "Review rerouting the selected wires without editing: each rerouted wire with its route before and after, and the bend, crossing and length totals before and after. Endpoints, junctions and unselected wires stay fixed.",
+        summary: "Review rerouting the selected wires without editing: each rerouted wire with its route before and after, and the bend, crossing and length totals before and after, and the selected locked wires it skips. Endpoints, junctions, locked and unselected wires stay fixed. A selection of only locked wires is refused.",
         params: &[ITEMS, Param { required: false, ..EXPECTED_REVISION }],
     },
     Command {
         id: wire::cleanup::CLEAN_UP,
         title: "Clean Up Selected Wires",
-        summary: "Reroute the selected wires between their unchanged endpoints as the preview reports: clear of symbols, labels and other wires' contacts, then the lowest weighted cost of crossings, bends and length. The netlist and unselected wires are unchanged. Undoable.",
+        summary: "Reroute the selected wires between their unchanged endpoints as the preview reports: clear of symbols, labels and other wires' contacts, then the lowest weighted cost of crossings, bends and length. The netlist, locked and unselected wires are unchanged; the reply lists the skipped locked wires. Undoable.",
         params: &[ITEMS, EXPECTED_REVISION],
+    },
+    Command {
+        id: wire::lock::SET_WIRES_LOCKED,
+        title: "Set Wire Lock",
+        summary: "Lock or unlock the selected wires in one undo step. Clean Up Wires keeps locked wires exactly as drawn and reports them as skipped; other wire edits ignore the lock. Unknown wire IDs refuse the whole request.",
+        params: &[
+            Param { required: true, name: "items", summary: "Wire IDs from project inspection, and nothing else", kind: ParamKind::Selection },
+            Param { name: "locked", required: true, summary: "True locks the wires; false unlocks them", kind: ParamKind::Locked },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: ATTACH_JUNCTION,
@@ -4583,6 +4593,7 @@ impl Session {
             | sheet_split::SPLIT
             | wire::cleanup::PREVIEW
             | wire::cleanup::CLEAN_UP
+            | wire::lock::SET_WIRES_LOCKED
             | PLACE_FOOTPRINT
             | ASSIGN_FOOTPRINT
             | INITIALIZE_UPDATE_BASELINE
@@ -4998,6 +5009,11 @@ impl Session {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()));
         }
         self.apply(id, params)?;
+        if id == wire::cleanup::CLEAN_UP {
+            let mut result = self.inspect();
+            result["skipped_locked_wires"] = json!(self.skipped_locked_wires(params));
+            return Ok(result);
+        }
         if id == board::identity::CREATE_BOARD {
             let mut result = self.inspect();
             if let Some(next) = self.create_board_next() {
@@ -5025,9 +5041,14 @@ impl Session {
 
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
     /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
-    /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// `{"revision","dragged_tracks"}`; wire cleanup answers `{"revision","skipped_locked_wires"}`;
+    /// every other command answers `{"revision"}` from [`Self::apply`]. Scope and
+    /// stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == wire::cleanup::CLEAN_UP {
+            let revision = self.apply(id, params)?;
+            return Ok(json!({"revision":revision,"skipped_locked_wires":self.skipped_locked_wires(params)}));
+        }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
         }
@@ -5419,6 +5440,7 @@ impl Session {
                 | sheet_split::SPLIT
                 | wire::cleanup::PREVIEW
                 | wire::cleanup::CLEAN_UP
+                | wire::lock::SET_WIRES_LOCKED
                 | PLACE_FOOTPRINT
                 | ASSIGN_FOOTPRINT
                 | INITIALIZE_UPDATE_BASELINE
@@ -5669,6 +5691,7 @@ impl Session {
                 self.preview_wire_cleanup(params)?;
             }
             wire::cleanup::CLEAN_UP => self.clean_up_wires(params)?,
+            wire::lock::SET_WIRES_LOCKED => self.set_wires_locked(params)?,
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
@@ -6219,6 +6242,7 @@ impl Session {
             ordinal: self.next_object_id()?,
             endpoints: terminals.map(WireEndpoint::Terminal),
             bends,
+            locked: false,
         });
         project.sheet_mut().connectivity = Arc::default();
         self.change(project)?;

@@ -2351,6 +2351,53 @@ fn mcp_previews_and_applies_wire_cleanup() {
     assert_eq!(undone["project"], drawn["project"]);
 }
 
+/// MCP discovers the wire lock command, locks a wire in one undo step, and cleanup skips and
+/// reports it; an unknown wire ID refuses the lock without changing the project.
+#[test]
+fn mcp_locks_wires_and_cleanup_skips_them() {
+    let mut server = server();
+    let (lock, preview, clean) =
+        (pcbcraft_engine::wire::lock::SET_WIRES_LOCKED, pcbcraft_engine::wire::cleanup::PREVIEW, pcbcraft_engine::wire::cleanup::CLEAN_UP);
+    assert_eq!(
+        body(&call(&mut server, "describe_command", json!({"command":lock})))["params"]["required"],
+        json!(["items", "locked", "expected_revision"])
+    );
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"name":"Locks"}})));
+    let p = |x: i64, y: i64| json!({"x_nm":x*1_270_000,"y_nm":y*1_270_000});
+    let mut ids = Vec::new();
+    for y in [0, 6] {
+        let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+        let params = json!({"from":p(0,y),"to":p(10,y),"bends":[p(4,y),p(4,y+2),p(6,y+2),p(6,y)],"auto_heal":false,"expected_revision":revision});
+        let drawn = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::DRAW_WIRE,"params":params})));
+        ids.push(drawn["project"]["schematic"]["wires"].as_array().unwrap().last().unwrap()["id"].clone());
+    }
+    let start = body(&call(&mut server, "inspect_project", json!({})));
+    let unknown = call(
+        &mut server,
+        "execute",
+        json!({"command":lock,"params":{"items":{"symbols":[],"wires":[ids[0], "wire-999"]},"locked":true,"expected_revision":start["revision"]}}),
+    );
+    assert_eq!(unknown["isError"], true, "{unknown}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], start["project"]);
+    let locked = body(&call(
+        &mut server,
+        "execute",
+        json!({"command":lock,"params":{"items":{"symbols":[],"wires":[ids[1]]},"locked":true,"expected_revision":start["revision"]}}),
+    ));
+    assert_eq!(locked["project"]["schematic"]["wires"][1]["locked"], true);
+    let items = json!({"symbols":[],"wires":ids});
+    let report = body(&call(&mut server, "execute", json!({"command":preview,"params":{"items":items},"inspect":false})));
+    assert_eq!(report["wire_cleanup"]["skipped_locked_wires"], json!([ids[1]]));
+    let cleaned =
+        body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":locked["revision"]},"inspect":false})));
+    assert_eq!(cleaned["skipped_locked_wires"], json!([ids[1]]));
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["project"]["schematic"]["wires"][0]["bends"], json!([]));
+    assert_eq!(after["project"]["schematic"]["wires"][1], locked["project"]["schematic"]["wires"][1]);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"], locked["project"]);
+}
+
 /// MCP discovers the wire slice, break and segment deletion through the shared catalog and runs
 /// them: a slice keeps the route connected through a new junction, and deleting a leg leaves
 /// free ends.

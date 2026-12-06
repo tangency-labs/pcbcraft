@@ -2,8 +2,9 @@
 //!
 //! Cleanup only replaces the bends of selected wires. Endpoints, junctions, wire identities
 //! and every unselected wire stay as they are, and a rerouted wire still runs through exactly
-//! the named-net anchors it ran through before, so the netlist cannot change. The editor and
-//! MCP share [`Project::wire_cleanup`], which is deterministic for a given project.
+//! the named-net anchors it ran through before, so the netlist cannot change. Locked wires
+//! in the selection stay as drawn and are reported as skipped. The editor and MCP share
+//! [`Project::wire_cleanup`], which is deterministic for a given project.
 
 use std::collections::BTreeSet;
 
@@ -64,13 +65,25 @@ fn wire_id<S: serde::Serializer>(ordinal: &u64, serializer: S) -> Result<S::Ok, 
     serializer.serialize_str(&format!("wire-{ordinal}"))
 }
 
-/// The reviewed result of one cleanup: only rerouted wires are listed.
+/// Publish a list of wire ordinals as their `wire-N` identities.
+fn wire_ids<S: serde::Serializer>(ordinals: &[u64], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(ordinals.iter().map(|ordinal| format!("wire-{ordinal}")))
+}
+
+/// The reviewed result of one cleanup: only rerouted wires are listed. Totals cover the
+/// selected wires cleanup may redraw; skipped locked wires are listed but not counted.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Cleanup {
     pub before: Totals,
     pub after: Totals,
     pub wires: Vec<Reroute>,
+    /// Selected wires left exactly as drawn because they are locked, in ID order.
+    #[serde(rename = "skipped_locked_wires", serialize_with = "wire_ids")]
+    pub skipped_locked: Vec<u64>,
 }
+
+/// Why a cleanup of only locked wires has nothing to do.
+pub const ALL_LOCKED: &str = "Nothing to apply: all selected wires are locked. Unlock a wire to let cleanup redraw it.";
 
 /// An axis-aligned box a route must not enter; touching its edge is allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,7 +389,9 @@ impl Project {
     /// with no better route keeps its drawing. Unselected
     /// wires are fixed. The selection must name one to [`MAX_WIRES`] existing wires and
     /// nothing else; a selection in a region too dense to compare within the work bound is
-    /// refused as a whole.
+    /// refused as a whole. Selected locked wires are fixed like unselected ones and listed in
+    /// [`Cleanup::skipped_locked`]; a selection of only locked wires is refused with
+    /// [`ALL_LOCKED`].
     pub fn wire_cleanup(&self, items: &Selection) -> Result<Cleanup, CommandError> {
         if items.wires.is_empty() || items.len() != items.wires.len() {
             return Err(CommandError::InvalidParams("select one or more wires to clean up".into()));
@@ -385,10 +400,18 @@ impl Project {
             return Err(CommandError::CapExceeded(format!("clean up at most {MAX_WIRES} wires at once")));
         }
         let mut selected = BTreeSet::new();
+        let mut skipped_locked = BTreeSet::new();
         for id in &items.wires {
             let wire =
                 self.wires.iter().find(|wire| wire.id() == *id).ok_or_else(|| CommandError::NotFound("selected wire does not exist".into()))?;
-            selected.insert(wire.ordinal);
+            if wire.locked {
+                skipped_locked.insert(wire.ordinal);
+            } else {
+                selected.insert(wire.ordinal);
+            }
+        }
+        if selected.is_empty() {
+            return Err(CommandError::InvalidParams(ALL_LOCKED.into()));
         }
         let original: Vec<Vec<Point>> = self.wires.iter().map(|wire| self.wire_path(wire)).collect();
         let chosen: Vec<usize> = self.wires.iter().enumerate().filter(|(_, wire)| selected.contains(&wire.ordinal)).map(|(index, _)| index).collect();
@@ -483,12 +506,17 @@ impl Project {
             .filter(|&&index| routes[index] != original[index])
             .map(|&index| Reroute { wire: self.wires[index].ordinal, before: original[index].clone(), after: routes[index].clone() })
             .collect();
-        Ok(Cleanup { before: totals(&original, &frames)?, after: totals(&routes, &boxes)?, wires })
+        Ok(Cleanup {
+            before: totals(&original, &frames)?,
+            after: totals(&routes, &boxes)?,
+            wires,
+            skipped_locked: skipped_locked.into_iter().collect(),
+        })
     }
 
     /// Apply a cleanup planned on this same project: each listed wire takes its new bends.
     /// Endpoints, identities, junctions and connectivity are untouched. A wire the plan
-    /// names that no longer exists is refused.
+    /// names that no longer exists, or that is now locked, is refused.
     pub fn with_wire_cleanup(&self, cleanup: &Cleanup) -> Result<Project, CommandError> {
         let mut next = self.clone();
         let wires = std::sync::Arc::make_mut(&mut next.sheet_mut().wires);
@@ -497,6 +525,9 @@ impl Project {
                 .iter_mut()
                 .find(|wire| wire.ordinal == reroute.wire)
                 .ok_or_else(|| CommandError::NotFound("selected wire does not exist".into()))?;
+            if wire.locked {
+                return Err(CommandError::InvalidParams(format!("{} is locked; unlock it before cleaning it up", wire.id())));
+            }
             wire.bends = Some(interior(&reroute.after)?);
         }
         Ok(next)
@@ -526,6 +557,20 @@ impl Session {
         }
         let next = project.with_wire_cleanup(&cleanup)?;
         self.change(next)
+    }
+
+    /// The selected wires a cleanup at the current revision skips because they are locked, as
+    /// `wire-N` IDs in ID order. Cleanup never changes a lock, so after an apply this is the
+    /// list the applied plan skipped. An unresolvable sheet or selection gives an empty list;
+    /// the command itself has already refused those.
+    pub(crate) fn skipped_locked_wires(&self, params: &Value) -> Vec<String> {
+        let (Ok(project), Some(items)) = (self.open_project(), Selection::parse(&params["items"])) else {
+            return Vec::new();
+        };
+        let Some(view) = project.resolve_sheet(params.get("sheet").and_then(Value::as_str)).ok().and_then(|target| project.for_sheet(target)) else {
+            return Vec::new();
+        };
+        view.wires.iter().filter(|wire| wire.locked && items.wires.contains(&wire.id())).map(Wire::id).collect()
     }
 }
 

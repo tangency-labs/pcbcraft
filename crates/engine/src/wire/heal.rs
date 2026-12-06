@@ -375,7 +375,7 @@ impl Edit {
         }
         let ordinal = self.id()?;
         let bends = super::interior(path)?;
-        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends) });
+        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends), locked: false });
         self.touched.insert(ordinal);
         self.preferred.insert(ordinal);
         Ok(())
@@ -402,7 +402,7 @@ impl Edit {
         let wires = Arc::make_mut(&mut self.project.sheet_mut().wires);
         wires[index].endpoints[1] = node;
         wires[index].bends = Some(super::interior(&left)?);
-        wires.push(Wire { ordinal, endpoints: [node, wire.endpoints[1]], bends: Some(super::interior(&right)?) });
+        wires.push(Wire { ordinal, endpoints: [node, wire.endpoints[1]], bends: Some(super::interior(&right)?), locked: wire.locked });
         self.touched.extend([id, ordinal]);
         if self.preferred.contains(&id) {
             self.preferred.insert(ordinal);
