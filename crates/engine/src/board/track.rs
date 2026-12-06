@@ -1360,15 +1360,17 @@ fn short_for_edit(project: &Project, added: &BTreeSet<Uuid>, footprints: &BTreeS
     let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
     let ties = (!footprints.is_empty() || items.vias.iter().any(|v| v.net_assignment.is_some())).then(|| DirectPadTies::capture(view));
     let (_, members) = build_islands(items, ties.as_ref())?;
-    Ok(short_from_members(project, items, &members, added, footprints, pad, ties.as_ref()))
+    Ok(short_from_members(project, items, &members, added, footprints, pad, ties.as_ref(), &RouteIndex::new()))
 }
 
 /// Apply the short policy to completed contact groups across pads, tracks, vias and circular
-/// arcs, without recomputing islands. Of the shorted islands holding edited copper, the first
-/// whose join can be located is kept, so an island that was already shorted does not hide a
-/// new join elsewhere; when none can be located, the first one names its first two nets. `pad` narrows the edited lands of
+/// arcs, without recomputing islands. Of the shorted islands holding edited copper, the one
+/// whose located join comes first along `route` is kept (see [`NetJoin::first_reported`]), so
+/// an island that was already shorted does not hide the edit's own contact; when none can be
+/// located, the first one names its first two nets. `pad` narrows the edited lands of
 /// `footprints` to that pad number for the refusal. `pad_ties` is the direct pad policy the
 /// groups were built with, `None` when they include no direct pad contacts.
+#[allow(clippy::too_many_arguments)] // the edit's scope, tie policy and route order each narrow the check
 fn short_from_members(
     project: &Project,
     items: CopperItems<'_>,
@@ -1377,6 +1379,7 @@ fn short_from_members(
     footprints: &BTreeSet<String>,
     pad: Option<&str>,
     pad_ties: Option<&DirectPadTies>,
+    route: &RouteIndex,
 ) -> Option<NetJoin> {
     let (lands, tracks, vias, arcs) = (items.lands, items.tracks, items.vias, items.arcs);
     let is_added = |node: usize| {
@@ -1407,14 +1410,7 @@ fn short_from_members(
         let is_edited = |node: usize| is_added(node) && pad.is_none_or(|pad| lands.get(node).is_none_or(|land| land.key.1 == pad));
         Some(NetJoin::locate((name(first), name(second)), names, items, island, is_edited, &intrinsic, pad_ties))
     });
-    let mut first = None;
-    for join in shorted {
-        if join.is_located() {
-            return Some(join);
-        }
-        first.get_or_insert(join);
-    }
-    first
+    NetJoin::first_reported(shorted, route)
 }
 
 /// Name two different intrinsic nets on the same already-selected physical island.

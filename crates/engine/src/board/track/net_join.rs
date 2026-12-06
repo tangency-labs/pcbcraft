@@ -144,10 +144,27 @@ impl NetJoin {
         Self { nets, names, objects, group_nets, touches }
     }
 
-    /// Whether some touch of the edited copper joins two nets on its own, so [`Self::refuse`] can
-    /// name it. False for an island the edit only touches after it was already shorted.
-    pub(super) fn is_located(&self) -> bool {
-        self.joining_in(&RouteIndex::new()).is_some()
+    /// Of several shorted islands' joins in board order, the one [`Self::refuse`] reports first
+    /// along `route`: the located join whose edited object comes earliest on it, with objects
+    /// off the route after every route object and ties kept in board order. An island the edit
+    /// only touches after it was already shorted locates nothing; when no join is located, the
+    /// first one is kept so the refusal still names two nets.
+    pub(super) fn first_reported(joins: impl IntoIterator<Item = Self>, route: &RouteIndex) -> Option<Self> {
+        let (mut best, mut first) = (None::<(usize, Self)>, None);
+        for join in joins {
+            let Some(rank) = join.joining_in(route).map(|(touch, _)| route_rank(&join.objects[touch.from].0, route)) else {
+                first.get_or_insert(join);
+                continue;
+            };
+            if best.as_ref().is_none_or(|(earliest, _)| rank < *earliest) {
+                best = Some((rank, join));
+                // Without a route every located join ranks alike, so the first one wins.
+                if route.is_empty() {
+                    break;
+                }
+            }
+        }
+        best.map(|(_, join)| join).or(first)
     }
 
     /// The refusal for this join, with `message` built from the two joined nets for people, and as
@@ -183,9 +200,8 @@ impl NetJoin {
     /// predecessor on a route, so an obstacle is never blamed on the route itself. Copper that
     /// already joins two nets without the edit yields no touch on its own.
     fn joining_in(&self, route: &RouteIndex) -> Option<(&Touch, (String, String))> {
-        let rank = |item: &Item| item.uuid.and_then(|id| route.get(&id)).map_or(usize::MAX, |(kind, i)| 2 * i + usize::from(*kind == "segment"));
         let mut order: Vec<_> = (0..self.objects.len()).filter(|&i| self.objects[i].0.edited).collect();
-        order.sort_by_key(|&i| (rank(&self.objects[i].0), i));
+        order.sort_by_key(|&i| (route_rank(&self.objects[i].0, route), i));
         let mut parent: Vec<usize> = (0..self.group_nets.len()).collect();
         let mut nets = self.group_nets.clone();
         let mut added = vec![false; self.objects.len()];
@@ -301,6 +317,12 @@ fn along(ends: Option<([Point; 2], f64)>, obstacle: &CopperShape) -> f64 {
     long
 }
 
+/// An edited object's place on `route`: a via at vertex `i` before the segment leaving it, and
+/// objects off the route after all of them.
+fn route_rank(item: &Item, route: &RouteIndex) -> usize {
+    item.uuid.and_then(|id| route.get(&id)).map_or(usize::MAX, |(kind, i)| 2 * i + usize::from(*kind == "segment"))
+}
+
 /// The contour form of a contact shape, for locating the point where two shapes meet.
 fn contour(shape: &CopperShape) -> PadContour {
     match shape {
@@ -361,5 +383,39 @@ mod tests {
         let details = join.refuse(|a, b| format!("{a} and {b}"), &RouteIndex::new()).details();
         assert_eq!(details["edited"]["id"], tracks[399].id.to_string(), "{details}");
         assert_eq!(details["obstacle"]["id"], tracks[398].id.to_string(), "{details}");
+    }
+
+    /// Two shorted islands, the first in board order joined by copper off the route and the
+    /// second by the route's first segment: the route's contact is reported, and without a
+    /// route the first island is.
+    #[test]
+    fn the_island_reported_first_follows_the_route() {
+        let layer = Uuid::from_u128(1);
+        // Two chains of three touching tracks along x, 10 mm apart in y.
+        let tracks: Vec<_> = (0..6_i64)
+            .map(|k| super::super::Track {
+                id: Uuid::from_u128(100 + k as u128),
+                locked: false,
+                layer,
+                width_nm: 200_000,
+                start: Point { x_nm: (k % 3) * 2_000_000, y_nm: (k / 3) * 10_000_000 },
+                end: Point { x_nm: (k % 3 + 1) * 2_000_000, y_nm: (k / 3) * 10_000_000 },
+            })
+            .collect();
+        let items = CopperItems { lands: &[], tracks: &tracks, vias: &[], arcs: &[] };
+        // Each chain's ends carry nets A and B; its middle track is the edited one.
+        let intrinsic = [Some(0), None, Some(1), Some(0), None, Some(1)];
+        let names = BTreeMap::from([(0, "A".to_owned()), (1, "B".to_owned())]);
+        let joins = || {
+            [[0, 1, 2], [3, 4, 5]]
+                .map(|island| NetJoin::locate(("A".into(), "B".into()), names.clone(), items, &island, |node| node % 3 == 1, &intrinsic, None))
+        };
+        let edited = |route: &RouteIndex| {
+            let join = NetJoin::first_reported(joins(), route).unwrap();
+            join.refuse(|a, b| format!("{a} and {b}"), route).details()["edited"]["id"].clone()
+        };
+        let route = RouteIndex::from([(tracks[4].id, ("segment", 0))]);
+        assert_eq!(edited(&route), json!(tracks[4].id.to_string()), "the route's own contact");
+        assert_eq!(edited(&RouteIndex::new()), json!(tracks[1].id.to_string()), "board order without a route");
     }
 }
