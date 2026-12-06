@@ -2,7 +2,8 @@
 
 use super::{Error, Node, Point, point, required_word, unique};
 
-/// An outline primitive in board coordinates. Stroke width is presentation only.
+/// An outline centerline in the owner’s coordinates: board space for board records and
+/// footprint-local space for footprint records. Stroke width is presentation only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edge {
     Line(Point, Point),
@@ -18,12 +19,12 @@ pub(super) fn read(node: &Node<'_>, index: usize) -> Result<Edge, Error> {
     let bad = |reason| Error::InvalidRecord(format!("KiCad Edge.Cuts record {index} ({kind}): {reason}"));
     required_word(node, "layer").map_err(bad)?;
     let at = |key| unique(node, key)?.filter(|item| item.args().len() == 2).and_then(point).ok_or(key);
-    let edge = match kind {
-        "gr_line" => Edge::Line(at("start").map_err(bad)?, at("end").map_err(bad)?),
-        "gr_arc" => Edge::Arc(at("start").map_err(bad)?, at("mid").map_err(bad)?, at("end").map_err(bad)?),
-        "gr_rect" => Edge::Rectangle(at("start").map_err(bad)?, at("end").map_err(bad)?),
-        "gr_circle" => Edge::Circle(at("center").map_err(bad)?, at("end").map_err(bad)?),
-        "gr_poly" => {
+    let edge = match kind.strip_prefix("gr_").or_else(|| kind.strip_prefix("fp_")).unwrap_or_default() {
+        "line" => Edge::Line(at("start").map_err(bad)?, at("end").map_err(bad)?),
+        "arc" => Edge::Arc(at("start").map_err(bad)?, at("mid").map_err(bad)?, at("end").map_err(bad)?),
+        "rect" => Edge::Rectangle(at("start").map_err(bad)?, at("end").map_err(bad)?),
+        "circle" => Edge::Circle(at("center").map_err(bad)?, at("end").map_err(bad)?),
+        "poly" => {
             let vertices = unique(node, "pts").map_err(bad)?.ok_or_else(|| bad("missing polygon points"))?;
             if !(3..=256).contains(&vertices.args().len()) {
                 return Err(bad("polygon needs 3–256 points"));
