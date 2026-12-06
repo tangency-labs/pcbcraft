@@ -166,7 +166,7 @@ fn convert(
     // Drawn under the board seed, not taken from the schematic-derived project ID, so a
     // board-only edit that changes a saved definition also changes its library pin.
     let library = format!("kicad-{}", crate::fresh_id()?.simple());
-    // Filled silkscreen from owner-less footprints, in board coordinates, imported with the
+    // Filled silkscreen from board-only footprints, in board coordinates, imported with the
     // board's own silkscreen polygons.
     let mut footprint_silk = Vec::new();
     for footprint in &source.footprints {
@@ -410,7 +410,9 @@ fn convert(
         frame.rotation = rotation;
         frame.bottom = bottom;
         for artwork in &footprint.artwork {
-            if owner.is_none()
+            // Only board-only footprints: in a standalone import every footprint lacks an owner,
+            // and moving a part's filled silk to the board would detach it from the part.
+            if footprint.board_only
                 && let Some(polygon) = filled_silk_on_board(artwork, &frame, bottom)
             {
                 footprint_silk.push((footprint.reference.clone(), polygon));
@@ -2045,6 +2047,26 @@ mod tests {
             let expected = if copper.tracks[&track.id] == copper.vias[&via] { "joined" } else { "isolated" };
             assert_eq!(names[&track.id], expected);
         }
+    }
+
+    /// A standalone import has no schematic owners, but a part footprint's filled silkscreen
+    /// stays with the part rule: it is left out and reported, not moved to the board where it
+    /// would no longer follow the footprint.
+    #[test]
+    fn standalone_part_filled_silkscreen_is_left_out_not_detached() {
+        let source = ROUTED_BOARD.replace(
+            r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))"#,
+            r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))
+            (fp_poly (pts (xy -1 1) (xy 0 1) (xy -1 2)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))"#,
+        );
+        let imported = import_standalone("Board alone", &source, &mut |_| None).unwrap();
+        let notes: Vec<_> = imported.report.notes().collect();
+        assert!(notes.contains(&("footprint \"R1\": artwork on an unsupported layer or outside native drawing limits left out", 1)), "{notes:?}");
+        assert!(!notes.iter().any(|(note, _)| note.contains("imported as board silkscreen")), "{notes:?}");
+        let project = imported.project;
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        assert!(view.drawings().iter().all(|drawing| !drawing.filled));
+        assert_eq!(view.footprints().count(), 2);
     }
 
     /// A non-plated drill with a wildcard copper layer must still preserve or refuse its net.
