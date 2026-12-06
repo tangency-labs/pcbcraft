@@ -135,6 +135,21 @@ through vias, publishes through the existing prepared `pcb.add_tracks` transacti
 with one undo entry. Escape, focus/view release, hidden or changed active layers,
 size changes, shared edits and project replacement revoke pending adoption.
 
+When the current preview shows two or more unconfirmed sections, **Place next
+section** (**Space**, the status-bar button, or the routing context menu) fixes
+only the first previewed section—from the last placed vertex to the end of the
+first previewed leg—after running the same single-section plan and `pcb.add_tracks`
+preparation checks (clearance, shove displacements for that section alone, shorts
+and rule limits). Routing stays active at the end of that section and the preview
+recomputes from there to the cursor; left click remains unchanged and still places
+every previewed section. With exactly one previewed section, **Place next section**
+matches a click (including finishing on a contacted pad or track); with no valid
+preview it does nothing and reports the refusal in the status bar. **Backspace**
+undoes the single placed section in one step, and the finished route remains one
+shared Undo step. Because route previews plan one copper layer at a time and
+through vias are added only by explicit **V** / **PgUp** / **PgDn** actions,
+**Place next section** never inserts a via or layer change after the first section.
+
 Validation extends the fixed vertices with the current eligible plan and checks a
 pending via at the last adopted point. Returning to the fixed head can produce a
 one-point plan while an older, longer preview remains visible; that preview is

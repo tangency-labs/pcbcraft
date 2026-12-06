@@ -10,6 +10,8 @@ use pcbcraft_engine::{
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Vertex { finish: bool },
+    /// Commit only the first previewed section; with one section, match a click's finish rule.
+    NextSection { finish_if_single: bool },
     Via(String),
 }
 
@@ -170,8 +172,11 @@ impl Planning {
         self.submitted = false;
         self.error = None;
         self.retryable = false;
-        // Cold geometry stays on the worker. A warm query may advance a maximum of eight
-        // suspension units here; unfinished search state is handed off without replay.
+        self.start_inline();
+    }
+    /// Advance a warm cached query inline up to the bounded frame step limit; cold geometry stays
+    /// queued for the worker.
+    fn start_inline(&mut self) {
         if let (Some(context), Some(wanted)) = (&self.context, &self.wanted)
             && self.inline_source == Some(wanted.key.source)
             && context.source().target() == wanted.key.board
@@ -195,6 +200,44 @@ impl Planning {
             }
         }
     }
+    /// Latch a next-section action onto the current hover preview when the pointer has moved off
+    /// the canvas (for example to click the status-bar button). Returns false when no current
+    /// preview matches `draft`.
+    pub(super) fn request_next_section_on_current(
+        &mut self,
+        draft: &Draft,
+        sizes: (i64, i64, i64),
+        flipped: bool,
+        finish_if_single: bool,
+    ) -> bool {
+        if self.committing() {
+            return false;
+        }
+        let Ok(layer) = Uuid::parse_str(&draft.layer) else {
+            return false;
+        };
+        let Some(wanted) = &mut self.wanted else {
+            return false;
+        };
+        if wanted.key.source != draft.source
+            || wanted.key.prefix != draft.points
+            || wanted.key.changes != draft.changes
+            || wanted.key.sizes != sizes
+            || wanted.key.request.layer != layer
+            || wanted.key.request.flipped != flipped
+            || wanted.key.request.mode != draft.mode
+            || wanted.key.request.merge_same_net != draft.merge_same_net
+        {
+            return false;
+        }
+        if self.retryable {
+            self.error = None;
+            self.retryable = false;
+            self.submitted = false;
+        }
+        wanted.action = Some(Action::NextSection { finish_if_single });
+        true
+    }
     /// A final click owns its target; Escape and view invalidation still cancel it.
     pub(super) fn committing(&self) -> bool {
         self.wanted.as_ref().is_some_and(|w| w.action.is_some())
@@ -203,7 +246,7 @@ impl Planning {
     /// Via actions keep their separate layer-transition intent.
     pub(super) fn finish_pending_vertex(&mut self) {
         if let Some(wanted) = &mut self.wanted
-            && matches!(wanted.action, Some(Action::Vertex { .. }))
+            && matches!(wanted.action, Some(Action::Vertex { .. } | Action::NextSection { .. }))
         {
             wanted.finish_requested = true;
         }
@@ -344,7 +387,7 @@ impl Planning {
         validation: Option<Result<(), String>>,
     ) -> Option<Result<Adoption, String>> {
         self.poll_preview(session, source, layer, sizes);
-        let validation = validation.filter(|_| self.validation_current());
+        let mut validation = validation.filter(|_| self.validation_current());
         let wanted = self.wanted.as_mut()?;
         if let Some(error) = &self.error {
             return wanted.action.take().map(|_| Err(error.clone()));
@@ -353,37 +396,90 @@ impl Planning {
             && ready.key == wanted.key
         {
             wanted.action.as_ref()?;
-            let adjusted = ready.plan.adjusted_target.is_some() && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. }));
-            if ready.plan.outcome != Outcome::Reached && !adjusted {
+            let next_section = matches!(wanted.action.as_ref(), Some(Action::NextSection { .. }));
+            let adjusted = ready.plan.adjusted_target.is_some()
+                && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. } | Action::NextSection { .. }));
+            // In Highlight mode a multi-section preview can be blocked only on a later leg;
+            // allow re-targeting to the first section so its own legality decides.
+            let highlight_first_leg = next_section
+                && ready.key.request.mode == Mode::Highlight
+                && !ready.plan.start_blocked
+                && ready.plan.points.len() >= 3;
+            if ready.plan.outcome != Outcome::Reached && !adjusted && !highlight_first_leg {
                 wanted.action = None;
                 return Some(Err(self.status().unwrap_or_default()));
             }
-            let points = ready.points();
-            if points.len() > MAX_PATH_POINTS {
-                wanted.action = None;
-                return Some(Err("Route has too many vertices".into()));
-            }
-            if points.len() >= 2 {
-                match validation {
-                    None => return None,
-                    Some(Err(error)) => {
-                        wanted.action = None;
-                        return Some(Err(error));
-                    }
-                    Some(Ok(())) => {}
+            if next_section {
+                if ready.plan.points.len() < 2 {
+                    wanted.action = None;
+                    return Some(Err("No previewed section to place.".into()));
+                }
+                if ready.plan.points.len() >= 3 {
+                    // Re-plan and validate only the first previewed leg so later sections, their
+                    // displacements and any subsequent via/layer changes are never committed.
+                    let head = ready.plan.points[0];
+                    let next = ready.plan.points[1];
+                    let finish = wanted.finish_requested;
+                    let mut next_key = wanted.key.clone();
+                    next_key.request.target = next;
+                    next_key.request.previous = vec![head, next];
+                    self.queue.cancel();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.wanted = Some(Wanted {
+                        key: next_key,
+                        generation: self.generation,
+                        action: Some(Action::Vertex { finish }),
+                        finish_requested: finish,
+                    });
+                    self.prepared_generation = None;
+                    self.submitted = false;
+                    self.error = None;
+                    self.retryable = false;
+                    // Discard full-path validation so the single-section path validates on its own.
+                    validation = None;
+                    self.start_inline();
                 }
             }
-            let mut action = wanted.action.take()?;
-            if adjusted {
-                // The actual endpoint is clear of the contacted object, so this fixes a bend
-                // without automatically terminating on copper beneath the blocked cursor.
-                action = Action::Vertex { finish: wanted.finish_requested };
-            } else if wanted.finish_requested {
-                action = Action::Vertex { finish: true };
+            let wanted = self.wanted.as_mut()?;
+            if let Some(ready) = &self.ready
+                && ready.key == wanted.key
+            {
+                let adjusted = ready.plan.adjusted_target.is_some()
+                    && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. } | Action::NextSection { .. }));
+                if ready.plan.outcome != Outcome::Reached && !adjusted {
+                    wanted.action = None;
+                    return Some(Err(self.status().unwrap_or_default()));
+                }
+                let points = ready.points();
+                if points.len() > MAX_PATH_POINTS {
+                    wanted.action = None;
+                    return Some(Err("Route has too many vertices".into()));
+                }
+                if points.len() >= 2 {
+                    match validation {
+                        None => return None,
+                        Some(Err(error)) => {
+                            wanted.action = None;
+                            return Some(Err(error));
+                        }
+                        Some(Ok(())) => {}
+                    }
+                }
+                let mut action = wanted.action.take()?;
+                if let Action::NextSection { finish_if_single } = action {
+                    action = Action::Vertex { finish: if adjusted { wanted.finish_requested } else { wanted.finish_requested || finish_if_single } };
+                } else if adjusted {
+                    // The actual endpoint is clear of the contacted object, so this fixes a bend
+                    // without automatically terminating on copper beneath the blocked cursor.
+                    action = Action::Vertex { finish: wanted.finish_requested };
+                } else if wanted.finish_requested {
+                    action = Action::Vertex { finish: true };
+                }
+                self.wanted = None;
+                return Some(Ok(Adoption { points, replacements: ready.plan.replacements.clone(), via_moves: ready.plan.via_moves.clone(), action }));
             }
-            self.wanted = None;
-            return Some(Ok(Adoption { points, replacements: ready.plan.replacements.clone(), via_moves: ready.plan.via_moves.clone(), action }));
         }
+        let wanted = self.wanted.as_mut()?;
         if !self.submitted && !self.queue.busy() {
             let result = (|| {
                 if self.context.is_none() {

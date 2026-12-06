@@ -212,6 +212,9 @@ pub(super) struct State {
     merge_same_net: bool,
     pub(super) drag_policy: DragPolicy,
     preview_target: Option<(Point, bool)>,
+    /// Last hovered route preview target and whether it snapped to copper, kept across pointer
+    /// exit so clicking the status-bar Place next section button acts on that preview.
+    last_preview: Option<(Point, bool)>,
     snap: Option<(String, Point, RouteContact)>,
     snap_source: Option<ViewInput>,
     retry_route: Option<Draft>,
@@ -234,6 +237,7 @@ pub(super) struct State {
     pub(super) finish_requested: bool,
     pub(super) backspace_requested: bool,
     pub(super) posture_requested: bool,
+    pub(super) next_section_requested: bool,
     pub(super) via_requested: bool,
     /// PgUp/PgDn mid-route: drop a via and continue on that side's copper.
     pub(super) via_side_requested: Option<Side>,
@@ -264,6 +268,7 @@ impl Default for State {
             merge_same_net: false,
             drag_policy: DragPolicy::Route(Mode::Highlight),
             preview_target: None,
+            last_preview: None,
             snap: None,
             snap_source: None,
             retry_route: None,
@@ -284,6 +289,7 @@ impl Default for State {
             finish_requested: false,
             backspace_requested: false,
             posture_requested: false,
+            next_section_requested: false,
             via_requested: false,
             via_side_requested: None,
             move_requested: false,
@@ -316,6 +322,7 @@ pub(super) struct KeyRequests {
     posture: bool,
     backspace: bool,
     finish: bool,
+    next_section: bool,
     via: bool,
     via_side: Option<Side>,
     move_copper: bool,
@@ -331,6 +338,7 @@ impl State {
             posture: std::mem::take(&mut self.posture_requested),
             backspace: std::mem::take(&mut self.backspace_requested),
             finish: std::mem::take(&mut self.finish_requested),
+            next_section: std::mem::take(&mut self.next_section_requested),
             via: std::mem::take(&mut self.via_requested),
             via_side: self.via_side_requested.take(),
             move_copper: std::mem::take(&mut self.move_requested),
@@ -556,6 +564,7 @@ impl State {
     /// Drop the tool, any unfinished route and pending key requests. Selection and sizes remain.
     pub(super) fn cancel(&mut self) {
         self.snap = None;
+        self.last_preview = None;
         self.planning.cancel();
         self.preparation.cancel();
         self.retry_route = None;
@@ -575,6 +584,7 @@ impl State {
     /// Returns false when there was nothing to escape.
     pub(super) fn escape(&mut self) -> bool {
         self.snap = None;
+        self.last_preview = None;
         self.planning.cancel();
         if self.preparation.committing() {
             self.preparation.cancel();
@@ -603,6 +613,7 @@ impl State {
         self.draft = None;
         self.snap = None;
         self.preview_target = None;
+        self.last_preview = None;
         self.planning.cancel();
         self.preparation.cancel();
         self.retry_route = None;
@@ -618,6 +629,12 @@ impl State {
     #[cfg(test)]
     pub(crate) fn fixed_route_points(&self) -> Option<&[Point]> {
         self.draft.as_ref().map(|draft| draft.points.as_slice())
+    }
+
+    /// Current displayed route path (fixed prefix plus previewed tail) for interactive tests.
+    #[cfg(test)]
+    pub(crate) fn preview_route_points(&self) -> Option<Vec<Point>> {
+        self.draft.as_ref().map(|draft| self.planning.preview(draft, self.width_nm))
     }
 
     /// The contact at the start of the unfinished route, if it started on copper.
@@ -965,6 +982,7 @@ fn add(state: &mut State, draft: Draft) -> Option<Command> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteAction {
+    NextSection,
     Finish,
     Back,
     Via,
@@ -983,6 +1001,9 @@ fn route_menu(ui: &mut Ui, draft: Option<&Draft>, via: bool, mode: Mode, merge_s
     if ui.input_mut(|input| input.consume_key(keys, egui::Key::Escape)) {
         ui.close();
         return Some(RouteAction::Cancel);
+    }
+    if MenuItem::new("Place next section").tool_icon(ToolIcon::Track).shortcut("Space").enabled(draft.is_some()).show(ui) {
+        return Some(RouteAction::NextSection);
     }
     if MenuItem::new("Finish track").tool_icon(ToolIcon::Track).enabled(draft.is_some()).show(ui) {
         return Some(RouteAction::Finish);
@@ -1074,6 +1095,7 @@ pub(super) fn interact(
         state.planning.cancel();
         state.preparation.cancel();
         state.snap = None;
+        state.last_preview = None;
         state.draft = None;
         state.retry_route = None;
     }
@@ -1082,7 +1104,8 @@ pub(super) fn interact(
     }
     // Key requests apply to this frame only. Taking them before the disabled-input return keeps
     // a Delete pressed while another gesture owned input from deleting on a later frame.
-    let KeyRequests { delete, posture, backspace, finish, via, via_side, move_copper, select_connected, drag_segment } = state.take_key_requests();
+    let KeyRequests { delete, posture, backspace, finish, next_section, via, via_side, move_copper, select_connected, drag_segment } =
+        state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
         if finish || response.double_clicked() {
             state.planning.finish_pending_vertex();
@@ -1207,7 +1230,7 @@ pub(super) fn interact(
                 })
             })
             .flatten();
-        let pointer = if matches!(action, Some(RouteAction::Via | RouteAction::Finish)) {
+        let pointer = if matches!(action, Some(RouteAction::Via | RouteAction::Finish | RouteAction::NextSection)) {
             anchor
         } else if place {
             released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos())
@@ -1224,6 +1247,7 @@ pub(super) fn interact(
         {
             state.planning.cancel();
             state.preparation.cancel();
+            state.last_preview = None;
             draft.replacements.clear();
             draft.via_moves.clear();
             // Undo the most recent step: a via at the last vertex first, then the vertex itself.
@@ -1240,6 +1264,40 @@ pub(super) fn interact(
             if let Some(draft) = &mut state.draft {
                 draft.shove_prefix_dirty = draft.mode.shoves() && draft.points.len() >= 2;
             }
+        }
+        if (next_section || action == Some(RouteAction::NextSection))
+            && state.draft.is_some()
+        {
+            let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+            if let Some(pointer) = pointer {
+                let candidate = route_target(pointer, camera, rect, view, layer, snap_to_grid, false);
+                let (at, contact) = state.snap_target(candidate, pointer, camera, rect, layer);
+                state.preview_target = Some((at, contact.is_some()));
+                state.last_preview = Some((at, contact.is_some()));
+                if let Some(draft) = &state.draft {
+                    state.planning.request(
+                        draft,
+                        view.target,
+                        at,
+                        state.diagonal_first,
+                        sizes,
+                        Some(planning::Action::NextSection { finish_if_single: contact.is_some() }),
+                    );
+                    if finish {
+                        state.planning.finish_pending_vertex();
+                    }
+                }
+            } else if let Some(draft) = &state.draft {
+                let finish_if_single = state.last_preview.is_some_and(|(_, contacted)| contacted);
+                if state.planning.request_next_section_on_current(draft, sizes, state.diagonal_first, finish_if_single) {
+                    if finish {
+                        state.planning.finish_pending_vertex();
+                    }
+                } else {
+                    out.error = Some("No previewed section to place.".into());
+                }
+            }
+            return out;
         }
         if (via || via_side.is_some() || action == Some(RouteAction::Via))
             && let Some(pointer) = pointer
@@ -2005,6 +2063,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false);
         let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
         state.preview_target = Some((at, contact.is_some()));
+        state.last_preview = Some((at, contact.is_some()));
         if let Some(draft) = &state.draft {
             state.planning.request(draft, view.target, at, state.diagonal_first, (state.width_nm, state.via_diameter_nm, state.via_drill_nm), None);
         }

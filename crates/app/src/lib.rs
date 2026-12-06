@@ -1823,6 +1823,11 @@ impl PcbApp {
         };
         let mut cancel_pour = false;
         let mut reset_filters = false;
+        let mut place_next_section = false;
+        let route_action_view = (!self.home
+            && self.views.active.workspace == Workspace::Board
+            && self.views.active.board.tracks.routing())
+        .then_some((self.views.active.id(), !self.views.active.board.tracks.committing()));
         let grid_view = (!self.home && self.session.project().is_some()).then(|| self.views.active.id());
         let mut spacing = self.views.active.camera.snap_nm();
         let mut snap = self.views.active.camera.snap_enabled();
@@ -1922,6 +1927,13 @@ impl PcbApp {
                     }
                     if self.views.active.board.measure.tool {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
+                    }
+                    if self.views.active.board.tracks.tool {
+                        ui.label(dim(if self.views.active.board.tracks.routing() {
+                            "Route · Space next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
+                        } else {
+                            "Route · Click a start point · Esc cancel"
+                        }));
                     }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
@@ -2035,6 +2047,21 @@ impl PcbApp {
                     ui.label(dim("Local MCP enabled"));
                 }
                 // Laid out with the right end, so a long name or hint truncates before it rather than hide it.
+                if let Some((view_id, can_place)) = route_action_view {
+                    let response = ui
+                        .add_enabled_ui(can_place, |ui| {
+                            pcbcraft_chrome::controls::small_button(ui, "Place next section")
+                                .on_hover_text("Place only the first previewed section (Space)")
+                        })
+                        .inner;
+                    pcbcraft_chrome::automation::publish_enabled(
+                        ui,
+                        &response,
+                        format!("route:{}:place_next_section", view_id.0),
+                        can_place,
+                    );
+                    place_next_section = response.clicked();
+                }
                 if filter_hint.is_some() {
                     reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
                 }
@@ -2048,6 +2075,10 @@ impl PcbApp {
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
             self.cancel_copper_pour(ui.ctx(), target);
+        }
+        if place_next_section {
+            self.views.active.board.tracks.next_section_requested = true;
+            self.repaint_editors(ui.ctx());
         }
         if reset_filters {
             if let Err(error) = self.reset_selection_filters(self.views.active.id()) {
@@ -2738,6 +2769,7 @@ impl PcbApp {
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter));
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
+                tracks.next_section_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Space));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {
@@ -3632,6 +3664,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("PCB Layout", "Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()));
     list.push(("PCB Layout", "Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()));
     list.push(("PCB Layout", "Flip track posture", "/".to_owned()));
+    list.push(("PCB Layout", "Place next section", "Space".to_owned()));
     list.push(("PCB Layout", "Place via and switch layer while routing", "V".to_owned()));
     list.push(("PCB Layout", "Via to front or back copper while routing", "PgUp / PgDn".to_owned()));
     list.push(("PCB Layout", "Finish track", "Click a pad, double-click or Enter".to_owned()));

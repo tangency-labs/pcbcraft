@@ -5851,3 +5851,211 @@ fn filled_board_silkscreen_paints_and_obeys_layer_visibility() {
     h.run();
     assert!(!has_mesh(&h));
 }
+
+/// Stepping through a multi-section walkaround preview with Space or the status-bar button
+/// fixes only the first previewed section, keeps routing active from its end, recomputes the
+/// remaining preview, and undoes cleanly with Backspace and shared Undo.
+#[test]
+fn place_next_section_commits_one_section_and_continues_routing() {
+    let mut h = routable();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":4_000_000,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let revision = h.state().session.revision();
+    let target_board = h.state().session.project().unwrap().board_target().unwrap().board;
+    h.state_mut()
+        .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target_board,"vias":[via],"locked":true,"expected_revision":revision}));
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let goal = Point { x_nm: 7_620_000, y_nm: -5_080_000 };
+    h.key_press(Key::X);
+    h.run();
+    assert!(h.query_by_label("Place next section").is_none(), "button appears only while actively routing");
+    click_route(&mut h, start);
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    assert!(h.query_by_label_contains("Space next section").is_some(), "routing hint line lists Space");
+    assert!(h.query_by_label("Place next section").is_some(), "status-bar action button appears while routing");
+    let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(preview.len() >= 4, "expected at least 3 previewed sections around the via, got {preview:?}");
+    let first_end = preview[1];
+
+    // Keyboard shortcut places only the first previewed section and keeps routing active.
+    h.key_press(Key::Space);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing(), "routing stays active after placing one section");
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+    assert_eq!(h.state().session.revision(), revision, "mid-route section stays in the active draft until finished");
+
+    // Recomputed preview starts at the end of the placed section and continues to the cursor.
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    let next_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(&next_preview[..2], &[start, first_end]);
+    assert!(next_preview.len() >= 3, "remaining preview continues from first_end: {next_preview:?}");
+    let second_end = next_preview[2];
+
+    // Clicking the status-bar button uses the active preview even though the pointer left the canvas.
+    click(&mut h, "Place next section");
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end, second_end].as_slice()));
+
+    // Backspace undoes the single placed section in one step, consistent with active routing today.
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+
+    // Finishing commits only the one remaining section, and shared Undo restores the board.
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let laid = tracks(&h);
+    assert_eq!(laid.len(), 1, "expected exactly one committed track section: {laid:?}");
+    assert_eq!((laid[0].start, laid[0].end, laid[0].width_nm), (start, first_end, 250_000));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// With one previewed section, Space matches a click (mid-route or finishing on a pad); with no
+/// valid preview it refuses with a message; left click still places every previewed section.
+#[test]
+fn place_next_section_handles_single_section_refusals_and_keeps_left_click_unchanged() {
+    // 1) One previewed section in free space: fixes that section and keeps routing active.
+    let mut h = routable();
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let mid = Point { x_nm: 3_810_000, y_nm: -5_080_000 };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    // Zero previewed sections (cursor at head): refuses cleanly without changing the draft.
+    h.hover_at(at(&h, start));
+    h.run_steps(60);
+    h.key_press(Key::Space);
+    h.run_steps(60);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
+    assert!(h.state().message.is_some(), "0-section preview should report why nothing was placed");
+
+    h.hover_at(at(&h, mid));
+    h.run_steps(100);
+    let one = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(one, vec![start, mid], "straight horizontal preview has exactly one section");
+    h.key_press(Key::Space);
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, mid].as_slice()));
+
+    // 2) One previewed section onto a destination pad finishes the route, matching a click.
+    h.key_press(Key::Escape);
+    h.run();
+    let line = airwires(&h)[0].clone();
+    let (a, b) = (line.from.position, line.to.position);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    click_route(&mut h, a);
+    click_route(&mut h, Point { x_nm: a.x_nm, y_nm: -2_540_000 });
+    click_route(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
+    h.hover_at(at(&h, b));
+    h.run_steps(100);
+    let tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(tail_preview.len(), 4, "last leg to pad b is one straight section: {tail_preview:?}");
+    h.key_press(Key::Space);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.active.board.tracks.routing(), "finishing on the destination pad completes the draft");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(airwires(&h).is_empty());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // 3) Blocked preview refuses with the same message as a refused click and adds no vertex.
+    let mut blocked = routable();
+    classify_route(&mut blocked, "Tight escape", json!({"clearance_nm":700_000,"min_track_width_nm":400_000,"preferred_track_width_nm":500_000}));
+    let line = airwires(&blocked)[0].clone();
+    blocked.key_press(Key::X);
+    blocked.run();
+    click_route(&mut blocked, line.from.position);
+    blocked.hover_at(at(&blocked, Point { x_nm: line.from.position.x_nm, y_nm: -2_540_000 }));
+    blocked.run_steps(200);
+    blocked.key_press(Key::Space);
+    blocked.run_steps(100);
+    assert!(blocked.state().message.as_deref().is_some_and(|message| message.contains("blocked")));
+    assert_eq!(blocked.state().views.active.board.tracks.fixed_route_points(), Some([line.from.position].as_slice()));
+
+    // 4) Left click remains unchanged and still places all previewed sections at once.
+    let mut click_h = routable();
+    let revision = click_h.state().session.revision();
+    click_h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":4_000_000,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    click_h.run();
+    click_h.key_press(Key::X);
+    click_h.run();
+    click_route(&mut click_h, start);
+    let goal = Point { x_nm: 7_620_000, y_nm: -5_080_000 };
+    click_h.hover_at(at(&click_h, goal));
+    click_h.run_steps(200);
+    let full = click_h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(full.len() >= 4);
+    click_route(&mut click_h, goal);
+    assert_eq!(click_h.state().views.active.board.tracks.fixed_route_points(), Some(full.as_slice()));
+}
+
+/// The Place next section shortcut appears in Settings > Shortcuts, the routing hint line,
+/// and the routing context menu, and the context menu item places only the first section.
+#[test]
+fn place_next_section_shortcut_is_listed_and_context_menu_works() {
+    let ctx = egui::Context::default();
+    let listed = crate::shortcut_list(&ctx, crate::Navigation::default());
+    assert!(
+        listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Space"),
+        "expected Place next section (Space) in shortcut_list"
+    );
+
+    let mut h = routable();
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let elbow_goal = Point { x_nm: 6_350_000, y_nm: -2_540_000 };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    h.hover_at(at(&h, elbow_goal));
+    h.run_steps(100);
+    let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(preview.len(), 3, "diagonal + straight elbow has 2 previewed sections: {preview:?}");
+    let first_end = preview[1];
+
+    right_click_route(&mut h, elbow_goal);
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let menu_item = h
+        .query_all_by_label("Place next section")
+        .find(|node| canvas.contains(node.rect().center()))
+        .expect("route context menu should contain Place next section");
+    let menu_point = menu_item.rect().center();
+    click_canvas_at(&mut h, menu_point);
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+
+    // Preferences > Shortcuts lists Place next section and its Space key.
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    choose(&mut h, "Help", "Keyboard Shortcuts");
+    assert!(h.query_by_label("Place next section").is_some(), "Shortcuts page should list Place next section");
+}

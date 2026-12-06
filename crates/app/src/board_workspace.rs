@@ -831,7 +831,12 @@ impl PcbApp {
             || pick.track_edit.is_some()
             || pick.placement.is_some())
             && (enabled
-                || owner_enabled && (pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
+                || owner_enabled
+                    && (pick.properties.is_some()
+                        || pick.clipboard.is_some()
+                        || pick.track_edit.is_some()
+                        || pick.error.is_some()
+                        || pick.vertex_menu_edit))
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
             if let Some((source, error)) = pick.error
