@@ -859,7 +859,8 @@ mod native {
             }
             impl Work for Gated {
                 type Output = <CopperEditJob as Work>::Output;
-                fn source(&self) -> &CheckSource {
+                type Source = <CopperEditJob as Work>::Source;
+                fn source(&self) -> &Self::Source {
                     Work::source(&self.job)
                 }
                 fn progress(&self) -> CheckProgress {
