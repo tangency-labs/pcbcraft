@@ -59,6 +59,10 @@
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
   Properties choosers with bounded result pages, automatic contact inheritance, unresolved-target
   diagnostics and same-board clipboard preservation.
+- [Via protection](../pcb/via-protection.md) marks vias open, tented on one or both faces,
+  plugged, filled, or filled and capped (IPC-4761 types), per via in Properties or as a board
+  default through `pcb.set_via_protection`. Mask openings and a fabrication schedule follow it.
+  A via-in-pad design check and a board-default control are not included yet.
 - Box, U and click select tracks and vias in lighter copper colors matching pads. Picking favors
   active-layer tracks, and Shift+Space cycles through overlapping visible objects.
 - [Arrow nudges](../pcb/board-keyboard-shortcuts.md#selection-and-editing-keys) use the

@@ -61,6 +61,7 @@ pub use board::track::{
     UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
+pub use board::via_protection::SET_VIA_PROTECTION;
 pub use session_scope::{SessionScope, is_read_command};
 
 use board::{Board, FOOTPRINT_DEFINITION, Footprint, Pad};
@@ -253,6 +254,8 @@ enum ParamKind {
     PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
+    /// A via protection name, or null to follow the board default.
+    ViaProtection,
     /// An assembly profile UUID from inspection.
     AssemblyProfileId,
     /// Immutable assembly profile content, or null to retire the addressed profile.
@@ -477,6 +480,7 @@ impl ParamKind {
             Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
+            Self::ViaProtection => board::via_protection::schema(),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
             Self::OutputRecipeContent => board::output_recipe::schema(),
@@ -941,6 +945,8 @@ impl ParamKind {
             Self::TestPointPurpose => Err("must be assembly or fabrication"),
             Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
             Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::ViaProtection if value.is_null() || value.as_str().and_then(board::via_protection::ViaProtection::parse).is_some() => Ok(()),
+            Self::ViaProtection => Err("must be open, tented_top, tented_bottom, tented, plugged, filled, filled_capped or null"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
@@ -2880,6 +2886,28 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_VIA_PROTECTION,
+        title: "Set Via Protection",
+        summary: "Set addressed vias, or the board default, to open, tented, plugged or filled (IPC-4761 types) in one undo step; null follows the board default or clears it. Tented faces get no solder-mask opening; fabrication lists protected vias.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "vias", required: false, summary: "Unique existing via UUIDs; exclusive with board_default", kind: ParamKind::TrackIds },
+            Param {
+                name: "board_default",
+                required: false,
+                summary: "True sets the board default instead of addressed vias",
+                kind: ParamKind::Closed,
+            },
+            Param {
+                name: "protection",
+                required: true,
+                summary: "Protection name, or null to follow or clear the board default",
+                kind: ParamKind::ViaProtection,
+            },
+        ],
+    },
+    Command {
         id: SET_VIA_SIZE,
         title: "Set Via Size",
         summary: "Give addressed vias one pad diameter and drill, in one undo step. Refused if a larger pad would join two different nets.",
@@ -4506,6 +4534,7 @@ impl Session {
             | UNROUTE_CONNECTION
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
+            | SET_VIA_PROTECTION
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
@@ -4571,7 +4600,7 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -5188,6 +5217,7 @@ impl Session {
                 | UNROUTE_CONNECTION
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
+                | SET_VIA_PROTECTION
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
@@ -5597,6 +5627,7 @@ impl Session {
             }
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
+            SET_VIA_PROTECTION => self.set_via_protection(params)?,
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
             }

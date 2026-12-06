@@ -90,6 +90,9 @@ saved scopes are refused rather than silently reusing IDs; cross-project net
 remapping is not implemented. Native Undo/Redo and folder/archive codecs preserve
 authored intent, including unresolved historical targets.
 
+Whether a via is open, tented, plugged or filled is a separate property; see
+[via protection](via-protection.md).
+
 An anchored chooser for overlapping zones and a preview of the zone that will
 be used (#370), filled-zone connections (#232), plane defaults
 (#263), stitching arrays and advanced via constructions remain separate work.
