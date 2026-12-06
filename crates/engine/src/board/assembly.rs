@@ -90,8 +90,14 @@ fn unsynchronized(project: &Project) -> Result<(), CommandError> {
     }
     // An accepted but unplaced part has no footprint to compare; its baseline says what is pending.
     for (id, accepted) in project.board.baseline.iter().flat_map(|baseline| &baseline.components) {
-        if !project.board.by_component.contains_key(id) && !project.component_is_board_eligible(*id) {
+        if project.board.by_component.contains_key(id) {
+            continue;
+        }
+        if !project.component_is_board_eligible(*id) {
             removed.push(accepted.reference.as_str());
+        } else if accepted.package.is_some() && !assignments.contains_key(id) {
+            // A cleared choice has no assignment for the loop below to compare.
+            package.push(accepted.reference.as_str());
         }
     }
     for assignment in assignments.values() {
@@ -208,15 +214,14 @@ impl<'a> Tables<'a> {
     /// Value, Footprint, Manufacturer, MPN, then the named and custom field cells.
     fn bom_part(&self, part: &'a PartInstance) -> Part<'a> {
         let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
+        // Each custom name's first field, looked up once per column below.
+        let mut named = BTreeMap::new();
+        for (_, field) in part.metadata.fields.iter().filter(|(id, _)| is_custom(id)) {
+            named.entry(field.name.to_lowercase()).or_insert(field.value.as_str());
+        }
         let mut cells = vec![part.display_value().into_owned(), self.footprint(part)];
         cells.extend(ORDERING.iter().chain(NAMED.iter().map(|(id, _)| id)).map(|id| field(id)));
-        cells.extend(self.custom.keys().map(|name| {
-            part.metadata
-                .fields
-                .iter()
-                .find(|(id, field)| is_custom(id) && field.name.to_lowercase() == *name)
-                .map_or(String::new(), |(_, field)| field.value.clone())
-        }));
+        cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
         Part { part, cells }
     }
 

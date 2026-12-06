@@ -413,6 +413,15 @@ fn pending_package_or_mapping_change_refuses_the_export() {
     assert!(error.contains("R3 assigned a different package") && error.contains("Update PCB"), "{error}");
     update(&mut f.s);
     assert!(file(&export(&mut f.s).unwrap(), "-BOM.csv").contains("Resistor 0603"));
+
+    // Clearing the unplaced R3's accepted package is pending until Update PCB as well.
+    let mut f = valued();
+    let r3: u64 = component_of(&f.s, &f.symbols[4]).trim_start_matches("component-").parse().unwrap();
+    let mut project = f.s.project().unwrap().clone();
+    std::sync::Arc::make_mut(&mut project.board).assignments.remove(&r3);
+    f.s.open_snapshot(std::sync::Arc::new(project));
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R3 assigned a different package"), "{error}");
 }
 
 /// Export through execute or apply leaves the saved bytes, the revision and undo untouched.

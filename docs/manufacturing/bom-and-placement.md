@@ -69,12 +69,13 @@ coordinate `-5.0000` or `-.5`, keeps its sign and is not prefixed.
 
 ## When the export is refused
 
-The board must be up to date with the schematic. While Update PCB still has a
-part to remove because it was removed from the schematic or excluded from the board,
-placed or not, a placed
-part whose package or pad map was changed in the schematic, or an unplaced part
-assigned a package other than the one Update PCB last accepted, the export is refused
-with the references and nothing is saved. Apply **Update PCB**, then export again.
+The export checks these pending Update PCB changes and is refused, naming the
+references, while any is left: a part to remove because it was removed from the
+schematic or excluded from the board, placed or not; a placed part whose package or
+pad map was changed in the schematic; or an unplaced part whose package or pad map
+differs from the one Update PCB last accepted, or whose package was cleared. Nothing
+is saved. Other pending changes, such as net changes, are not checked. Apply
+**Update PCB**, then export again.
 
 ## MCP
 
