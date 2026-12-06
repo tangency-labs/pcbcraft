@@ -254,10 +254,13 @@ mod theme_list {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::Value;
 
+    /// Write the saved schemes as a list of scheme file values, each with its `id`.
     pub(super) fn serialize<S: Serializer>(themes: &[ThemeFile], serializer: S) -> Result<S::Ok, S::Error> {
         themes.iter().map(theme_files::export_file).collect::<Vec<_>>().serialize(serializer)
     }
 
+    /// Read the saved schemes, leaving out (and logging) any entry that no longer reads, so one
+    /// bad entry never costs the other preferences.
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<ThemeFile>, D::Error> {
         let saved = Value::deserialize(deserializer)?;
         let mut themes = Vec::new();
@@ -278,10 +281,13 @@ mod scheme_list {
     use serde::{Deserialize, Deserializer, Serializer};
     use serde_json::Value;
 
+    /// Write the saved schemes as a list of scheme file values, each with its `id`.
     pub(super) fn serialize<S: Serializer>(schemes: &[CanvasScheme], serializer: S) -> Result<S::Ok, S::Error> {
         serde::Serialize::serialize(&canvas_scheme::save_list(schemes), serializer)
     }
 
+    /// Read the saved schemes, leaving out (and logging) any entry that no longer reads, so one
+    /// bad entry never costs the other preferences.
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<CanvasScheme>, D::Error> {
         let (schemes, errors) = canvas_scheme::read_list(&Value::deserialize(deserializer)?);
         for e in errors {
@@ -1199,11 +1205,18 @@ fn pcb_colors(ui: &mut Ui, data: &mut PageData<'_>) {
         for (index, color) in scheme.copper_inner.iter().enumerate() {
             edit(ui, format!("{}.{}", canvas_scheme::INNER_KEY, index + 1), &format!("Inner {} copper", index + 1), *color);
         }
+        let inner = scheme.copper_inner.len();
+        let more = inner < canvas_scheme::MAX_INNER;
+        let add_inner = settings::row_with_keywords(ui, "More inner layers", &["inner", "copper", "layer", "add"], |ui| {
+            pcbcraft_chrome::controls::form_button(ui, more, "Add inner color", "preferences:canvas_scheme_add_inner").clicked() && more
+        }) == Some(true);
         for item in canvas_scheme::ITEMS.iter().filter(|item| item.group != "Canvas" && item.group != "Copper") {
             edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
         }
-        if scheme.copper_inner.len() > 1 {
-            settings::hint(ui, "Inner layers past the last inner color repeat the list from Inner 1.");
+        settings::hint(ui, "Inner layers past the last inner color repeat the list from Inner 1.");
+        if add_inner {
+            // The new row starts as the colour that layer already shows, so nothing repaints.
+            changes.push((format!("{}.{}", canvas_scheme::INNER_KEY, inner + 1), scheme.inner(inner)));
         }
         if !changes.is_empty()
             && let Err(e) = preferences.set_canvas_scheme_colors(&changes)
@@ -1675,6 +1688,8 @@ mod tests {
         let nord = apply(&preferences);
         assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
         assert_eq!(nord.canvas, plain.canvas, "the schematic canvas stays");
+        // As the frame does: the followed scheme comes from the theme's dark base.
+        pcbcraft_chrome::canvas_scheme::apply(preferences.active_canvas_scheme());
         assert_eq!(
             *pcbcraft_chrome::canvas_scheme::active(),
             *pcbcraft_chrome::canvas_scheme::classic(),
@@ -1835,7 +1850,7 @@ mod tests {
         let edited = preferences.clone();
         assert!(
             preferences
-                .set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE), ("copper.inner.9".into(), egui::Color32::WHITE)])
+                .set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE), ("copper.inner.31".into(), egui::Color32::WHITE)])
                 .is_err()
         );
         assert_eq!(preferences, edited, "an unknown key refuses the whole change");
@@ -1866,6 +1881,19 @@ mod tests {
         let text = serde_json::json!({"scale_percent":125,"canvas_scheme":"mine","custom_canvas_schemes":saved}).to_string();
         let preferences = Preferences::parse(&text);
         assert_eq!((preferences.canvas_scheme_id(), preferences.custom_canvas_schemes.len(), preferences.scale_percent), ("mine", 1, 125));
+    }
+
+    /// Saving or importing a name whose ID is taken by another name keeps both; the same name
+    /// replaces.
+    #[test]
+    fn schemes_with_colliding_ids_are_kept_side_by_side() {
+        let mut preferences = Preferences::default();
+        assert_eq!(preferences.import_canvas_scheme(MINE).as_deref(), Ok("mine"));
+        assert_eq!(preferences.import_canvas_scheme(&MINE.replace("\"Mine\"", "\"Mine!\"")).as_deref(), Ok("mine-2"));
+        assert_eq!(preferences.save_canvas_scheme("mine?", true).as_deref(), Ok("mine-3"));
+        assert_eq!(preferences.import_canvas_scheme(MINE).as_deref(), Ok("mine"));
+        let names: Vec<_> = preferences.custom_canvas_schemes.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Mine", "Mine!", "mine?"]);
     }
 
     /// A file kept after its Preferences window closed is not used, and one that would replace

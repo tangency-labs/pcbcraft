@@ -93,8 +93,6 @@ pub struct CanvasScheme {
     pub through_hole_pad: Color32,
     /// Selected items, editing handles and the selection box.
     pub selection: Color32,
-    /// Cross-probe and hover highlights.
-    pub highlight: Color32,
     /// The track, via and drawing being placed.
     pub route_preview: Color32,
     /// Copper that blocks the route being placed, and rule areas.
@@ -152,7 +150,6 @@ pub const ITEMS: &[Item] = &[
     item!("via", "Holes and pads", "Via", via),
     item!("pad.through_hole", "Holes and pads", "Through-hole pad", through_hole_pad),
     item!("selection", "Interaction", "Selection", selection),
-    item!("highlight", "Interaction", "Highlight", highlight),
     item!("route_preview", "Interaction", "Route preview", route_preview),
     item!("collision", "Interaction", "Blocking copper", collision),
     item!("ratsnest", "Connectivity", "Ratsnest", ratsnest),
@@ -166,8 +163,8 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// `color` scaled toward black by `k`, kept opaque: how the original palette derived its
-/// fabrication and courtyard ink from the label ink.
+/// `color` scaled toward black by `k`, kept opaque, for a fabrication ink derived from the label
+/// ink.
 fn dim(color: Color32, k: f32) -> Color32 {
     let c = color.gamma_multiply(k);
     rgb(c.r(), c.g(), c.b())
@@ -198,18 +195,20 @@ impl CanvasScheme {
         ITEMS.iter().find(|item| item.key == key).map(|item| (item.get)(self))
     }
 
-    /// Set the item with file key `key`, including a defined `copper.inner.<n>`. Returns whether
-    /// the key names an item; an unknown key changes nothing.
+    /// Set the item with file key `key`, including `copper.inner.<n>` for `n` up to
+    /// [`MAX_INNER`]. Setting an inner layer past the end of the list first extends the list with
+    /// the colours those layers showed, repeating it, so layers in between keep their look.
+    /// Returns whether the key names an item; an unknown key changes nothing.
     pub fn set(&mut self, key: &str, color: Color32) -> bool {
         let color = rgb(color.r(), color.g(), color.b());
         if let Some(n) = inner_number(key) {
-            return match self.copper_inner.get_mut(n - 1) {
-                Some(slot) => {
-                    *slot = color;
-                    true
-                }
-                None => false,
-            };
+            // What each new layer showed comes from the list before it grew.
+            let shown = self.clone();
+            while self.copper_inner.len() < n {
+                self.copper_inner.push(shown.inner(self.copper_inner.len()));
+            }
+            self.copper_inner[n - 1] = color;
+            return true;
         }
         match ITEMS.iter().find(|item| item.key == key) {
             Some(item) => {
@@ -233,7 +232,8 @@ fn inner_number(key: &str) -> Option<usize> {
     (1..=MAX_INNER).contains(&n).then_some(n)
 }
 
-/// The original canvas colours, chosen for a dark canvas.
+/// The board colours from before schemes, chosen for a dark canvas, with a brighter courtyard and
+/// the footprint editor's fabrication grey so both read well in the footprint editor.
 fn build_classic() -> CanvasScheme {
     let text = rgb(213, 221, 221);
     let background = rgb(0, 16, 32);
@@ -253,8 +253,8 @@ fn build_classic() -> CanvasScheme {
         mask: Sided::both(rgb(20, 103, 55)),
         paste: Sided::both(rgb(148, 155, 168)),
         adhesive: Sided::both(rgb(148, 155, 168)),
-        fabrication: Sided::both(dim(text, 0.55)),
-        courtyard: Sided::both(dim(text, 0.3)),
+        fabrication: Sided::both(rgb(148, 155, 168)),
+        courtyard: Sided::both(rgb(232, 120, 220)),
         outline: text,
         mechanical: text,
         user: text,
@@ -263,7 +263,6 @@ fn build_classic() -> CanvasScheme {
         via: rgb(224, 188, 50),
         through_hole_pad: rgb(224, 188, 50),
         selection: accent,
-        highlight: rgb(245, 195, 91),
         route_preview: accent,
         collision: rgb(83, 234, 153),
         ratsnest: text,
@@ -279,14 +278,14 @@ fn build_dark() -> CanvasScheme {
         id: "dark".into(),
         name: "Dark".into(),
         background,
-        grid: rgb(92, 94, 100),
+        grid: rgb(110, 112, 118),
         text,
         copper_front: rgb(240, 80, 70),
         copper_back: rgb(90, 140, 255),
         copper_inner: vec![rgb(200, 160, 235), rgb(120, 205, 145), rgb(235, 150, 90), rgb(90, 200, 210)],
         silkscreen: Sided { front: rgb(240, 240, 200), back: rgb(200, 210, 240) },
         fabrication: Sided::both(dim(text, 0.55)),
-        courtyard: Sided::both(dim(text, 0.35)),
+        courtyard: Sided::both(rgb(220, 130, 220)),
         outline: rgb(240, 220, 90),
         mechanical: text,
         user: text,
@@ -305,7 +304,7 @@ fn build_light() -> CanvasScheme {
         name: "Light".into(),
         dark: false,
         background,
-        grid: rgb(150, 158, 170),
+        grid: rgb(120, 128, 140),
         text: rgb(40, 44, 52),
         cursor: accent,
         copper_front: rgb(200, 36, 36),
@@ -316,7 +315,7 @@ fn build_light() -> CanvasScheme {
         paste: Sided::both(rgb(120, 124, 134)),
         adhesive: Sided::both(rgb(150, 110, 60)),
         fabrication: Sided::both(rgb(100, 106, 116)),
-        courtyard: Sided::both(rgb(150, 156, 164)),
+        courtyard: Sided::both(rgb(170, 50, 150)),
         outline: rgb(30, 32, 36),
         mechanical: rgb(80, 84, 92),
         user: rgb(100, 104, 112),
@@ -325,7 +324,6 @@ fn build_light() -> CanvasScheme {
         via: rgb(176, 132, 16),
         through_hole_pad: rgb(176, 132, 16),
         selection: accent,
-        highlight: rgb(205, 125, 0),
         route_preview: accent,
         collision: rgb(0, 150, 85),
         ratsnest: rgb(60, 64, 72),
@@ -341,7 +339,7 @@ fn build_realistic() -> CanvasScheme {
         id: "realistic".into(),
         name: "Realistic".into(),
         background,
-        grid: rgb(60, 100, 76),
+        grid: rgb(90, 140, 110),
         text: rgb(235, 235, 225),
         copper_front: rgb(200, 160, 70),
         copper_back: rgb(170, 135, 70),
@@ -384,7 +382,6 @@ fn build_colour_blind() -> CanvasScheme {
         via: rgb(213, 94, 0),
         through_hole_pad: rgb(213, 94, 0),
         selection: rgb(255, 255, 255),
-        highlight: rgb(240, 228, 66),
         route_preview: rgb(255, 255, 255),
         collision: rgb(213, 94, 0),
         ratsnest: rgb(200, 200, 200),
@@ -402,7 +399,7 @@ pub fn builtin() -> &'static [CanvasScheme] {
     &BUILTIN
 }
 
-/// The original canvas colours; the dark interface's default.
+/// The Classic scheme; the dark interface's default.
 pub fn classic() -> &'static CanvasScheme {
     &BUILTIN[0]
 }
@@ -548,19 +545,31 @@ pub fn export(scheme: &CanvasScheme) -> String {
     text
 }
 
-/// Keep `scheme` with the person's schemes and return its ID. A scheme with the ID of one already
-/// kept replaces it; one whose ID a built-in uses, or [`FOLLOW`], is kept as `custom-<id>`. When
-/// [`MAX_CUSTOM`] are kept a new one is refused and nothing changes.
+/// Keep `scheme` with the person's schemes and return its ID. A kept scheme with the same ID and
+/// the same name is replaced; one with the same ID but another name stays, and the new scheme
+/// takes the first free `<id>-2`, `<id>-3`… An ID a built-in uses, or [`FOLLOW`], becomes
+/// `custom-<id>`. When [`MAX_CUSTOM`] are kept a new one is refused and nothing changes.
 pub fn add(custom: &mut Vec<CanvasScheme>, mut scheme: CanvasScheme) -> Result<String, String> {
     if scheme.id == FOLLOW || builtin().iter().any(|s| s.id == scheme.id) {
         scheme.id = format!("custom-{}", scheme.id);
     }
-    let id = scheme.id.clone();
-    match custom.iter().position(|s| s.id == id) {
-        Some(index) => custom[index] = scheme,
-        None if custom.len() >= MAX_CUSTOM => return Err(format!("at most {MAX_CUSTOM} canvas schemes can be kept; remove one first")),
-        None => custom.push(scheme),
+    let base = scheme.id.clone();
+    for n in 2.. {
+        match custom.iter().position(|s| s.id == scheme.id) {
+            Some(index) if custom[index].name == scheme.name => {
+                let id = scheme.id.clone();
+                custom[index] = scheme;
+                return Ok(id);
+            }
+            Some(_) => scheme.id = format!("{base}-{n}"),
+            None => break,
+        }
     }
+    if custom.len() >= MAX_CUSTOM {
+        return Err(format!("at most {MAX_CUSTOM} canvas schemes can be kept; remove one first"));
+    }
+    let id = scheme.id.clone();
+    custom.push(scheme);
     Ok(id)
 }
 
@@ -610,10 +619,10 @@ pub fn read_list(saved: &Value) -> (Vec<CanvasScheme>, Vec<String>) {
 mod tests {
     use super::*;
 
-    /// Classic keeps the colours the canvas drew before schemes, so nothing changes for a person
-    /// on the default dark interface.
+    /// Classic keeps the board's copper, pad, silkscreen and mask colours from before schemes;
+    /// its fabrication and courtyard colours are brighter so they read in the footprint editor.
     #[test]
-    fn classic_keeps_the_original_canvas_colours() {
+    fn classic_keeps_the_board_layer_colours() {
         let s = classic();
         assert_eq!(s.background, rgb(0, 16, 32));
         assert_eq!((s.copper_front, s.copper_back), (rgb(255, 48, 48), rgb(64, 96, 255)));
@@ -621,7 +630,7 @@ mod tests {
         assert_eq!(s.through_hole_pad, rgb(224, 188, 50));
         assert_eq!(s.silkscreen.front, rgb(245, 235, 145));
         assert_eq!(s.mask.back, rgb(20, 103, 55));
-        assert_eq!(s.fabrication.front, rgb(117, 122, 122));
+        assert_eq!((s.fabrication.front, s.courtyard.front), (rgb(148, 155, 168), rgb(232, 120, 220)));
     }
 
     #[test]
@@ -649,9 +658,25 @@ mod tests {
         assert_eq!(s.inner(29), s.copper_inner[1]);
         assert_eq!(s.copper(None), s.copper_inner[0]);
         assert_eq!(s.get("copper.inner.2"), Some(s.copper_inner[1]));
-        assert_eq!(s.get("copper.inner.3"), None);
+        assert_eq!(s.get("copper.inner.3"), None, "only defined colours are read back");
         assert_eq!(s.get("copper.inner.0"), None);
         assert_eq!(s.get("no.such.item"), None);
+    }
+
+    /// WCAG contrast ratio of two opaque colours.
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        solidcraft_theme::contrast_ratio(a, b)
+    }
+
+    /// Built-in grids, courtyards and labels read on their own background. Only the built-in
+    /// schemes are checked; a person's own colours are theirs to choose.
+    #[test]
+    fn built_in_marks_read_on_their_background() {
+        for s in builtin() {
+            assert!(contrast(s.grid, s.background) >= 3.0, "{} grid", s.id);
+            assert!(contrast(s.courtyard.front, s.background) >= 3.0, "{} courtyard", s.id);
+            assert!(contrast(s.text, s.background) >= 4.5, "{} text", s.id);
+        }
     }
 
     /// Without a chosen scheme the canvas follows the interface base; a chosen one stays put.
@@ -744,6 +769,26 @@ mod tests {
         assert_eq!(kept, before);
     }
 
+    /// Names that slug to the same ID are kept side by side; only the same name replaces.
+    #[test]
+    fn colliding_ids_get_a_number_and_the_same_name_replaces() {
+        let mut kept = Vec::new();
+        let named = |name: &str| classic().renamed(name).unwrap();
+        assert_eq!(add(&mut kept, named("Bench!")), Ok("bench".into()));
+        assert_eq!(add(&mut kept, named("Bench?")), Ok("bench-2".into()));
+        assert_eq!(add(&mut kept, named("Bench.")), Ok("bench-3".into()));
+        let mut changed = named("Bench?");
+        changed.background = Color32::WHITE;
+        assert_eq!(add(&mut kept, changed), Ok("bench-2".into()));
+        assert_eq!(
+            kept.iter().map(|s| (s.id.as_str(), s.name.as_str())).collect::<Vec<_>>(),
+            [("bench", "Bench!"), ("bench-2", "Bench?"), ("bench-3", "Bench.")]
+        );
+        assert_eq!(kept[1].background, Color32::WHITE);
+        // Names without letters or digits share the fallback ID and still don't replace each other.
+        assert_ne!(add(&mut kept, named("☃")), add(&mut kept, named("✈")));
+    }
+
     #[test]
     fn set_names_items_by_key() {
         let mut s = classic().clone();
@@ -751,7 +796,13 @@ mod tests {
         assert_eq!(s.courtyard.back, Color32::RED);
         assert!(s.set("copper.inner.2", Color32::BLUE));
         assert_eq!(s.inner(1), Color32::BLUE);
-        assert!(!s.set("copper.inner.3", Color32::BLUE));
+        // Past the list, the layers in between keep the colours they showed.
+        assert!(s.set("copper.inner.5", Color32::GREEN));
+        let c = &classic().copper_inner;
+        assert_eq!(s.copper_inner, vec![c[0], Color32::BLUE, c[0], Color32::BLUE, Color32::GREEN]);
+        assert!(s.set(&format!("copper.inner.{MAX_INNER}"), Color32::RED));
+        assert_eq!(s.copper_inner.len(), MAX_INNER);
+        assert!(!s.set(&format!("copper.inner.{}", MAX_INNER + 1), Color32::BLUE));
         assert!(!s.set("nothing", Color32::BLUE));
         assert_eq!(s.get("courtyard.back"), Some(Color32::RED));
     }

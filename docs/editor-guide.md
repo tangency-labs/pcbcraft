@@ -259,28 +259,31 @@ fabrication review keep their own colours.
 
 To make your own scheme, choose the closest one, type a name under **Save as**
 and press **Save**. A saved scheme shows a colour row for each item, so you can
-change any of them. **Export…** writes the chosen scheme to a
-`pcbcraft-canvas-scheme/1` JSON file, and **Import color scheme…** reads one
-(at most 64 KiB). Items missing from a file take the colours of its light or
-dark base, and inner copper layers past the file's list repeat its colours. A
-file with unknown items or invalid colours is refused with the reason. A file
-whose picker finishes after you close that Preferences window is kept but not
-used. Saved and imported schemes are kept with your preferences. Right-click a
-saved card and choose **Remove** to drop it. **Cancel** undoes colour edits
-and the choice of scheme, but keeps new saves and imports; removing is not
-undone.
+change any of them; **Add inner color** gives the next inner copper layer its
+own colour. Inner layers past the last colour repeat the list. **Export…**
+writes the chosen scheme to a `pcbcraft-canvas-scheme/1` JSON file, and **Import
+color scheme…** reads one (at most 64 KiB). Items missing from a file take the
+colours of its light or dark base. A file with unknown items or invalid colours
+is refused with the reason. A file whose picker finishes after you close that
+Preferences window is kept but not used. Saved and imported schemes are kept
+with your preferences; one whose name differs from a kept scheme never replaces
+it, even if the names look alike. Right-click a saved card and choose **Remove**
+to drop it. **Cancel** undoes colour edits and the choice of scheme, but keeps
+new saves and imports; removing is not undone.
 
 Agents use `app.set_preferences`: `canvas_scheme` takes an ID from
-`inspect_editor` `preferences.canvas_schemes` or `follow`; `canvas_scheme_import`
-takes file text; `canvas_scheme_save` saves the scheme in use under a new name;
-`canvas_scheme_colors` changes items of the saved scheme in use, such as
-`{"background": "#101010", "copper.inner.1": "#c08040"}`, where
-`copper.inner.1` is the first inner layer; and
-`canvas_scheme_remove` removes one. `preferences.canvas_scheme_file` holds the
-file contents of the scheme in use, ready to export. The live targets are
-`preferences:canvas_scheme:<id>`, `preferences:canvas_scheme_import`,
-`preferences:canvas_scheme_name`, `preferences:canvas_scheme_save`,
-`preferences:canvas_scheme_export` and `preferences:canvas_color:<item>`.
+`inspect_editor` `preferences.canvas_schemes` or `follow`;
+`canvas_scheme_import` takes file text; `canvas_scheme_save` saves the scheme in
+use under a new name; `canvas_scheme_colors` changes items of the saved scheme
+in use, such as `{"background": "#101010", "copper.inner.1": "#c08040"}`, where
+`copper.inner.1` is the first inner layer and a number past the list adds inner
+colours; and `canvas_scheme_remove` removes one.
+`preferences.canvas_scheme_file` holds the file contents of the scheme in use,
+ready to export. The live targets are `preferences:canvas_scheme:<id>`,
+`preferences:canvas_scheme_import`, `preferences:canvas_scheme:<id>:remove` (in
+a saved card's menu), `preferences:canvas_scheme_name`,
+`preferences:canvas_scheme_save`, `preferences:canvas_scheme_export`,
+`preferences:canvas_scheme_add_inner` and `preferences:canvas_color:<item>`.
 
 ## Tools and parts
 

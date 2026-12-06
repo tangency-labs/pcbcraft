@@ -250,6 +250,8 @@ mod live {
         ThemeText,
         /// A canvas colour scheme ID from inspection, or `follow`.
         SchemeId,
+        /// The ID of a saved canvas colour scheme from inspection.
+        SavedSchemeId,
         /// The text of a `pcbcraft-canvas-scheme/1` file within its size cap.
         SchemeText,
         /// Canvas colour scheme item keys, each to an opaque #RRGGBB.
@@ -399,7 +401,7 @@ mod live {
                 Self::Color => json!({"oneOf":[{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},{"type":"null"}]}),
                 Self::ThemeId => json!({"oneOf":[{"type":"string","minLength":1,"maxLength":128},{"type":"null"}]}),
                 Self::ThemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::theme::theme_files::MAX_BYTES}),
-                Self::SchemeId => json!({"type":"string","minLength":1,"maxLength":128}),
+                Self::SchemeId | Self::SavedSchemeId => json!({"type":"string","minLength":1,"maxLength":128}),
                 Self::SchemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::canvas_scheme::MAX_BYTES}),
                 Self::SchemeColors => {
                     json!({"type":"object","minProperties":1,"maxProperties":128,"additionalProperties":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"}})
@@ -459,7 +461,7 @@ mod live {
                 Self::Color => value.is_null() || value.as_str().is_some_and(|text| crate::board_appearance::parse_color(text).is_ok()),
                 Self::ThemeId => value.is_null() || value.as_str().is_some_and(|id| (1..=128).contains(&id.len())),
                 Self::ThemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::theme::theme_files::MAX_BYTES).contains(&text.len())),
-                Self::SchemeId => value.as_str().is_some_and(|id| (1..=128).contains(&id.len())),
+                Self::SchemeId | Self::SavedSchemeId => value.as_str().is_some_and(|id| (1..=128).contains(&id.len())),
                 Self::SchemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::canvas_scheme::MAX_BYTES).contains(&text.len())),
                 Self::SchemeColors => scheme_colors(value).is_some(),
                 Self::Choice(values) => value.as_str().is_some_and(|value| values.contains(&value)),
@@ -502,6 +504,7 @@ mod live {
                 Self::ThemeId => "must be a theme ID from inspect_editor preferences.themes, or null".to_owned(),
                 Self::ThemeText => "must be the text of a theme file of at most 256 KiB".to_owned(),
                 Self::SchemeId => "must be a scheme ID from inspect_editor preferences.canvas_schemes, or follow".to_owned(),
+                Self::SavedSchemeId => "must be the ID of a saved scheme from inspect_editor preferences.canvas_schemes".to_owned(),
                 Self::SchemeText => "must be the text of a pcbcraft-canvas-scheme/1 file of at most 64 KiB".to_owned(),
                 Self::SchemeColors => "must map 1 to 128 scheme item keys to #RRGGBB colours".to_owned(),
                 Self::Choice(values) => format!("must be one of {}", values.join(", ")),
@@ -1519,11 +1522,11 @@ mod live {
                 setting(
                     "canvas_scheme_remove",
                     "Remove a saved scheme by ID; if it was in use the canvas follows the interface again",
-                    Kind::SchemeId,
+                    Kind::SavedSchemeId,
                 ),
                 setting(
                     "canvas_scheme_colors",
-                    "Set colours of the saved scheme in use by item key from preferences.canvas_scheme_file.colors, such as copper.front or copper.inner.2 (built-in schemes refuse)",
+                    "Set colours of the saved scheme in use by item key from preferences.canvas_scheme_file.colors, such as copper.front or copper.inner.2; copper.inner.N past the list (up to 30) adds inner colours (built-in schemes refuse)",
                     Kind::SchemeColors,
                 ),
                 setting("scale_percent", "The interface scale", Kind::Integer { min: 75, max: 200, step: 5 }),
@@ -3452,6 +3455,11 @@ mod live {
                 (scheme.id.as_str(), scheme.copper_front, scheme.inner(0)),
                 ("bench", egui::Color32::from_rgb(0x11, 0x22, 0x33), egui::Color32::from_rgb(0x44, 0x55, 0x66))
             );
+            // An inner colour past the list adds rows; the layers in between keep what they showed.
+            let more = updated_preferences(saved.clone(), &json!({"canvas_scheme_colors": {"copper.inner.4": "#abcdef"}})).unwrap();
+            let inner = &more.active_canvas_scheme().unwrap().copper_inner;
+            assert_eq!((inner.len(), inner[3]), (4, egui::Color32::from_rgb(0xab, 0xcd, 0xef)));
+            assert!(updated_preferences(saved.clone(), &json!({"canvas_scheme_colors": {"copper.inner.31": "#abcdef"}})).is_err());
             let inspected = inspect_preferences(&saved);
             assert_eq!(inspected["canvas_scheme_file"]["colors"]["copper.front"], "#112233");
             assert!(inspected["canvas_schemes"].as_array().unwrap().iter().any(|s| s["id"] == "bench" && s["saved"] == true));
