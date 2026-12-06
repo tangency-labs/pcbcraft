@@ -1752,7 +1752,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `076617f63e8d`.
+/// contracts to be optional ECO inputs and the ignored inspection-only arc record fields.
+/// The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1787,6 +1788,15 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
+            board::arc::SET_ARCS => {
+                // Inspection-only arc fields are accepted and ignored on replacement (#925). The
+                // list is spelled out so a new field in the implementation still shows as drift,
+                // and each must stay unconstrained so a copied row (`net_id: null`) is accepted.
+                let item = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
+                    assert_eq!(item.remove(field), Some(json!({})), "{field}");
+                }
+            }
             crate::library::check::CHECK => {
                 let rules = props["severity"]["properties"].as_object_mut().unwrap();
                 for rule in [
@@ -1799,12 +1809,6 @@ fn a_eco_compat_exact_base_command_contracts() {
                     "pad.silkscreen.overlap",
                 ] {
                     assert!(rules.remove(rule).is_some(), "missing optional rule {rule}");
-                }
-            }
-            crate::board::arc::SET_ARCS => {
-                let fields = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
-                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
-                    assert!(fields.remove(field).is_some(), "missing optional arc field {field}");
                 }
             }
             _ => {}
