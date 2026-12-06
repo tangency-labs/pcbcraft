@@ -318,12 +318,18 @@ fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, boo
 }
 
 /// Return whether two revisions of the same circular arc occupy identical copper geometry and layer.
+/// Reversed endpoints with a flipped sweep direction match only when both endpoints lie on the exact
+/// same circle (equal nonzero squared radii from `center`), because `ArcGeometry::from_track` derives
+/// the circle radius strictly from `(center, start)`.
 fn same_arc_geometry(a: &ArcTrack, b: &ArcTrack) -> bool {
     a.layer == b.layer
         && a.width_nm == b.width_nm
         && a.center == b.center
         && ((a.start == b.start && a.end == b.end && a.direction == b.direction)
-            || (a.start == b.end && a.end == b.start && a.direction == b.direction.flipped()))
+            || (a.start == b.end
+                && a.end == b.start
+                && a.direction == b.direction.flipped()
+                && matches!((a.radius_squared_nm2(), b.radius_squared_nm2()), (Ok(ra), Ok(rb)) if ra > 0 && ra == rb)))
 }
 
 /// Diff two circular-arc tables by `ArcTrack::id` in linear time when sorted, with a HashMap fallback.
@@ -663,5 +669,55 @@ mod tests {
         ] {
             assert!(!same_track_geometry(&track, &changed), "{changed:?}");
         }
+    }
+
+    /// Reversing an arc's endpoints with a flipped sweep keeps its copper only when both endpoints
+    /// have the same squared radius from `center`; a 1 nm off-circle arc changes derived radius and
+    /// `circular_end` when reversed, so it must be reported as changed copper.
+    #[test]
+    fn reversed_arc_endpoints_require_equal_squared_radii() {
+        use crate::board::arc::Direction;
+
+        let at = |x_nm, y_nm| Point { x_nm, y_nm };
+        let exact = ArcTrack {
+            id: Uuid::from_u128(10),
+            layer: Uuid::from_u128(2),
+            width_nm: 200_000,
+            center: at(0, 0),
+            start: at(1_000_000, 0),
+            end: at(0, 1_000_000),
+            direction: Direction::Clockwise,
+        };
+        let exact_reversed = ArcTrack { start: exact.end, end: exact.start, direction: exact.direction.flipped(), ..exact.clone() };
+        assert!(same_arc_geometry(&exact, &exact));
+        assert!(same_arc_geometry(&exact, &exact_reversed));
+        assert!(same_arc_geometry(&exact_reversed, &exact));
+        for changed in [
+            ArcTrack { direction: exact.direction, ..exact_reversed.clone() },
+            ArcTrack { width_nm: 250_000, ..exact_reversed.clone() },
+            ArcTrack { layer: Uuid::from_u128(3), ..exact_reversed.clone() },
+            ArcTrack { center: at(1, 0), ..exact_reversed.clone() },
+        ] {
+            assert!(!same_arc_geometry(&exact, &changed), "{changed:?}");
+        }
+
+        // Valid 1 nm off-circle arc: reversing start/end changes the radius derived from `start`.
+        let off_circle = ArcTrack { end: at(0, 1_000_001), ..exact.clone() };
+        let off_circle_reversed =
+            ArcTrack { start: off_circle.end, end: off_circle.start, direction: off_circle.direction.flipped(), ..off_circle.clone() };
+        assert!(off_circle.validate().is_ok());
+        assert!(off_circle_reversed.validate().is_ok());
+        assert!(same_arc_geometry(&off_circle, &off_circle));
+        assert!(!same_arc_geometry(&off_circle, &off_circle_reversed));
+        assert!(!same_arc_geometry(&off_circle_reversed, &off_circle));
+        let (changed, vanished, any_changed) = diff_arcs(&[off_circle], &[off_circle_reversed]);
+        assert_eq!(changed, vec![true]);
+        assert_eq!(vanished, vec![0]);
+        assert!(any_changed);
+
+        // Out-of-range coordinates fail closed when reversed.
+        let oob = ArcTrack { start: at(2_000_000_000, 0), end: at(0, 2_000_000_000), ..exact };
+        let oob_reversed = ArcTrack { start: oob.end, end: oob.start, direction: oob.direction.flipped(), ..oob.clone() };
+        assert!(!same_arc_geometry(&oob, &oob_reversed));
     }
 }

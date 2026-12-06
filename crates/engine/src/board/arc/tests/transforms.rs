@@ -1006,6 +1006,71 @@ fn relation_island_short_check_includes_surviving_arcs() {
     assert!(view(&s).tracks().iter().any(|t| t.id == spur_id));
 }
 
+/// On a relation-bearing board, reversing `start`/`end` with flipped direction on a 1 nm
+/// off-circle arc changes the circle radius derived from `(center, start)` and must not bypass
+/// `affected_short` via `same_arc_geometry`, whereas reversing an exact-circle arc keeps identical
+/// copper geometry.
+#[test]
+fn set_arc_tracks_reversing_off_circle_arc_checks_relation_island_short() {
+    use crate::board::relations::tests::{add, origin, pick, run};
+
+    let mut s = crate::board::track::tests::routed_fixture();
+    let layer = crate::board::track::tests::copper_layers(&s)[0];
+    let target = view(&s).target;
+    let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+    let fps: Vec<_> = view(&s).footprints().collect();
+    let pad_a = fps[0].pads.iter().find(|p| p.net_membership.is_some()).unwrap();
+    let pad_b = fps
+        .iter()
+        .flat_map(|f| f.pads.iter())
+        .find(|p| p.net_membership.is_some() && p.net_membership != pad_a.net_membership && p.center.y_nm == pad_a.center.y_nm)
+        .or_else(|| fps.iter().flat_map(|f| f.pads.iter()).find(|p| p.net_membership.is_some() && p.net_membership != pad_a.net_membership))
+        .unwrap();
+    let (pa, pb) = (pad_a.center, pad_b.center);
+
+    let fp0 = pick(&mut s, 0, "fp.origin", None);
+    add(&mut s, "horizontal", origin(), fp0);
+
+    let mid = pt((pa.x_nm + pb.x_nm) / 2, (pa.y_nm + pb.y_nm) / 2);
+    let end_exact = pt(2 * mid.x_nm - pa.x_nm, 2 * mid.y_nm - pa.y_nm);
+    let (dx, dy) = (end_exact.x_nm - mid.x_nm, end_exact.y_nm - mid.y_nm);
+    let end_off = if dx.abs() >= dy.abs() {
+        pt(end_exact.x_nm + dx.signum(), end_exact.y_nm)
+    } else {
+        pt(end_exact.x_nm, end_exact.y_nm + dy.signum())
+    };
+
+    // 1 nm off-circle arc bridging pad_a and pad_b: reversing start/end changes the derived radius
+    // and must trigger `affected_short` rather than hitting the unchanged-geometry fast path.
+    let off_arc =
+        ArcTrack { id: Uuid::from_u128(0xa402), layer, width_nm: 250_000, center: mid, start: pa, end: end_off, direction: Direction::Clockwise };
+    let off_reversed = ArcTrack { start: off_arc.end, end: off_arc.start, direction: off_arc.direction.flipped(), ..off_arc.clone() };
+    assert!(off_arc.validate().is_ok());
+    assert!(off_reversed.validate().is_ok());
+    assert_ne!(off_arc.radius_squared_nm2().unwrap(), off_reversed.radius_squared_nm2().unwrap());
+
+    let base_project = s.snapshot().unwrap();
+    let mut off_project = base_project.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut off_project).board).arcs.push(off_arc);
+    s.open_snapshot(off_project);
+    let before = s.snapshot().unwrap();
+    let err = run(&mut s, SET_ARCS, json!({"board": target.board, "arcs": [off_reversed]})).unwrap_err();
+    assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // Exact-circle counterpart: both endpoints have identical squared radius from `mid`, so
+    // reversing endpoints with flipped direction leaves copper geometry unchanged.
+    let exact_arc =
+        ArcTrack { id: Uuid::from_u128(0xa403), layer, width_nm: 250_000, center: mid, start: pa, end: end_exact, direction: Direction::Clockwise };
+    let exact_reversed = ArcTrack { start: exact_arc.end, end: exact_arc.start, direction: exact_arc.direction.flipped(), ..exact_arc.clone() };
+    assert_eq!(exact_arc.radius_squared_nm2().unwrap(), exact_reversed.radius_squared_nm2().unwrap());
+    let mut exact_project = base_project;
+    Arc::make_mut(&mut Arc::make_mut(&mut exact_project).board).arcs.push(exact_arc);
+    s.open_snapshot(exact_project);
+    run(&mut s, SET_ARCS, json!({"board": target.board, "arcs": [exact_reversed.clone()]})).unwrap();
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&exact_reversed));
+}
+
 /// `pcb.preview_relation` and `pcb.apply_relation_preview` admit arc-aware intents (`pcb.move_items`,
 /// `pcb.delete_items`, `pcb.cut`) on arc boards while still refusing non-arc-aware intents with
 /// `arc_board`, keeping the published preview schema and runtime guard consistent.
