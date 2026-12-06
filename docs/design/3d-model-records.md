@@ -132,7 +132,6 @@ nonempty and refer to terminals on the exact symbol under the existing rules.
   "kind": "library",
   "definition": { "library": "basic-components", "id": "sot-23", "revision": 1 },
   "alignment": {
-    "offset": { "x_nm": 0, "y_nm": 0, "z_nm": 0 },
     "rotation_mdeg": { "x": 0, "y": 0, "z": 90000 }
   }
 }

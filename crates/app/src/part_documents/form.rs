@@ -42,6 +42,7 @@ impl PcbApp {
         let mut browse = None;
         let mut clear_field = None;
         let mut applied = Vec::new();
+        let scope = format!("part_document:{id}");
         pcbcraft_chrome::part_form::document(ui, |ui, footer| {
             if footer {
                 let valid = record.validate(catalog);
@@ -87,6 +88,7 @@ impl PcbApp {
                             "Symbol",
                             &reference_name(catalog, part.symbol.as_ref(), Kind::Symbol),
                             part.symbol.is_some(),
+                            &format!("{scope}:symbol"),
                         ) {
                             pcbcraft_chrome::part_form::ReferenceAction::Browse => browse = Some(ReferenceField::Symbol),
                             pcbcraft_chrome::part_form::ReferenceAction::Clear => clear_field = Some(ReferenceField::Symbol),
@@ -104,6 +106,7 @@ impl PcbApp {
                             "Category",
                             &reference_name(catalog, part.category.as_ref().map(|c| &c.definition), Kind::Category),
                             part.category.is_some(),
+                            &format!("{scope}:category"),
                         ) {
                             pcbcraft_chrome::part_form::ReferenceAction::Browse => browse = Some(ReferenceField::Category),
                             pcbcraft_chrome::part_form::ReferenceAction::Clear => clear_field = Some(ReferenceField::Category),
@@ -113,7 +116,7 @@ impl PcbApp {
                         if let Some(category) = part.category.as_ref().and_then(|binding| catalog.category(&binding.definition).ok()) {
                             typed_fields(ui, &category, &mut part.fixed_parameters, &mut doc.pending, &mut doc.error, "Fixed parameters");
                         }
-                        package_form(ui, part, &mut doc, catalog, &mut browse, &mut applied);
+                        package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied);
                         properties::section(ui, "Orderable parts");
                         for orderable in catalog.manufacturers_for(&part.reference()) {
                             if controls::button(ui, format!("{} · {} · r{}", orderable.manufacturer, orderable.mpn, orderable.revision)).clicked() {
@@ -128,8 +131,13 @@ impl PcbApp {
                         properties::text(ui, "Name", &mut part.name);
                         properties::text(ui, "Manufacturer", &mut part.manufacturer);
                         properties::text(ui, "Part number", &mut part.mpn);
-                        if pcbcraft_chrome::part_form::reference(ui, "Generic part", &reference_name(catalog, Some(&part.part), Kind::Part), false)
-                            == pcbcraft_chrome::part_form::ReferenceAction::Browse
+                        if pcbcraft_chrome::part_form::reference(
+                            ui,
+                            "Generic part",
+                            &reference_name(catalog, Some(&part.part), Kind::Part),
+                            false,
+                            &format!("{scope}:generic_part"),
+                        ) == pcbcraft_chrome::part_form::ReferenceAction::Browse
                         {
                             browse = Some(ReferenceField::Part);
                         }
@@ -757,6 +765,7 @@ fn typed_fields(
 /// Retained assignments to removed pads remain visible until explicitly removed during review.
 fn package_form(
     ui: &mut egui::Ui,
+    scope: &str,
     part: &mut PartDefinition,
     doc: &mut Document,
     catalog: &Catalog,
@@ -795,14 +804,16 @@ fn package_form(
     let shown = format!("model/{chosen}/");
     doc.pending.retain(|key, _| !key.starts_with("model/") || key.starts_with(&shown));
     let Some(package) = part.packages.get_mut(&chosen) else { return };
-    if pcbcraft_chrome::part_form::reference(ui, "Footprint", &reference_name(catalog, Some(&package.footprint), Kind::Footprint), false)
+    let scope = format!("{scope}:package:{chosen}");
+    let footprint = reference_name(catalog, Some(&package.footprint), Kind::Footprint);
+    if pcbcraft_chrome::part_form::reference(ui, "Footprint", &footprint, false, &format!("{scope}:footprint"))
         == pcbcraft_chrome::part_form::ReferenceAction::Browse
     {
         *browse = Some(ReferenceField::Footprint { package: chosen.clone() });
     }
-    controls::collapsing(ui, "package_details", "Package details", false, None, |ui| {
+    controls::named_collapsing(ui, "package_details", "Package details", false, None, format!("{scope}:details"), |ui| {
         properties::text(ui, "Name", &mut package.name);
-        model_form(ui, &chosen, package, catalog, browse, &mut doc.pending, applied, &mut doc.error);
+        model_form(ui, &scope, &chosen, package, catalog, browse, &mut doc.pending, applied, &mut doc.error);
     });
     let Some(footprint) = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision) else { return };
     let Some(symbol) = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision)) else { return };
@@ -892,6 +903,7 @@ const ALIGNMENT_FIELDS: [(&str, &str); 6] = [
 #[allow(clippy::too_many_arguments)]
 fn model_form(
     ui: &mut egui::Ui,
+    scope: &str,
     id: &str,
     package: &mut Package,
     catalog: &Catalog,
@@ -901,18 +913,19 @@ fn model_form(
     error: &mut Option<String>,
 ) {
     let prefix = format!("model/{id}/");
+    let scope = format!("{scope}:model");
     let value = match &package.model {
         Some(ModelBinding::Library { definition, .. }) => reference_name(catalog, Some(definition), Kind::Model),
         Some(ModelBinding::NoBody {}) => "No body".into(),
         None => "Unbound".into(),
     };
-    match pcbcraft_chrome::part_form::reference(ui, "3D model", &value, package.model.is_some()) {
+    match pcbcraft_chrome::part_form::reference(ui, "3D model", &value, package.model.is_some(), &scope) {
         pcbcraft_chrome::part_form::ReferenceAction::Browse => *browse = Some(ReferenceField::Model { package: id.into() }),
         pcbcraft_chrome::part_form::ReferenceAction::Clear => package.model = None,
         _ => {}
     }
     if package.model != Some(ModelBinding::NoBody {}) {
-        let response = controls::button(ui, "No body");
+        let response = controls::named_button(ui, true, "No body", format!("{scope}:no_body"));
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Mark the package as having no 3D body"));
         if response.clicked() {
             package.model = Some(ModelBinding::NoBody {});
@@ -937,7 +950,7 @@ fn model_form(
     for ((label, field), current) in ALIGNMENT_FIELDS.iter().zip(stored) {
         let key = format!("{prefix}{field}");
         let mut text = pending.get(&key).cloned().unwrap_or_else(|| current.clone());
-        if properties::text(ui, label, &mut text).changed() {
+        if properties::named_text(ui, label, &mut text, format!("{scope}:{field}")).changed() {
             if text == current {
                 pending.remove(&key);
             } else {
@@ -950,7 +963,7 @@ fn model_form(
         return;
     }
     ui.horizontal(|ui| {
-        if controls::button(ui, "Apply alignment").clicked() {
+        if controls::named_button(ui, true, "Apply alignment", format!("{scope}:apply")).clicked() {
             match parse_alignment(&texts) {
                 Ok(parsed) => {
                     *alignment = parsed;
@@ -960,7 +973,7 @@ fn model_form(
                 Err(reason) => *error = Some(format!("3D model alignment: {reason}")),
             }
         }
-        if controls::button(ui, "Reset alignment").clicked() {
+        if controls::named_button(ui, true, "Reset alignment", format!("{scope}:reset")).clicked() {
             pending.retain(|key, _| !key.starts_with(&prefix));
             *error = None;
         }

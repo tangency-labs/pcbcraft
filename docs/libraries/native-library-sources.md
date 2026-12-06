@@ -816,8 +816,11 @@ that fixed requirement. Each package selects an exact footprint revision. When a
 explicitly assign every physical pad to a symbol terminal or to Unconnected.
 Several pads can belong to one terminal. Selecting a mapping row highlights its
 pad and corresponding terminal, including a terminal on another symbol unit.
-Units are read-only here and remain editable in the Symbol Editor. The model
-slot is reserved for future package-bound 3D support.
+Units are read-only here and remain editable in the Symbol Editor. Package
+details bind the package to an exact 3D model revision, mark it as having no
+body, or leave it unbound, and a bound model takes an alignment; see the
+[library workspace](library-workspace.md) for the form and the
+[model record contract](../design/3d-model-records.md) for the binding.
 
 The part document also carries **Description**, **Keywords** and **Links**
 fields: a one-line summary, a list of search tags and a list of label/URL
