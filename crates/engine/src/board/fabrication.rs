@@ -126,7 +126,7 @@ fn is_false(value: &bool) -> bool {
 
 impl Manifest {
     /// Describe the exact uncompressed bytes that are passed to the ZIP writer.
-    fn from_outputs(outputs: &[Output], selected_outputs: bool) -> Self {
+    pub(super) fn from_outputs(outputs: &[Output], selected_outputs: bool) -> Self {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             selected_outputs,
@@ -652,7 +652,7 @@ fn xy(frame: Frame, point: Point) -> String {
 /// Rounds in integers, with halves going up, so the rounding does not depend on where the
 /// origin is: shifting every point by a whole number of output units shifts every written
 /// value by exactly that amount. Zero is written without a sign.
-fn mm(nm: i64, decimals: usize) -> String {
+pub(super) fn mm(nm: i64, decimals: usize) -> String {
     let decimals = decimals.min(6) as u32;
     let unit = 10_i64.pow(6 - decimals);
     let scale = 10_u64.pow(decimals);
