@@ -182,20 +182,10 @@ fn placement_offset(project: &Project, parent_index: usize, child_index: usize) 
     let dx = snap_up_grid(parent_max_x.saturating_sub(child_min_x).saturating_add(4 * GRID_NM));
     let offset = Point { x_nm: dx, y_nm: 0 };
     let removed_child_wires = removed_child_wire_ordinals(child);
-    let wire_bends = child
-        .wires
-        .iter()
-        .filter(|wire| !removed_child_wires.contains(&wire.ordinal))
-        .filter_map(|wire| wire.bends.as_ref())
-        .flatten()
-        .copied();
-    let leg_bends = child
-        .generated_legs
-        .iter()
-        .filter(|leg| !removed_child_wires.contains(&leg.wire))
-        .filter_map(|leg| leg.bends.as_ref())
-        .flatten()
-        .copied();
+    let wire_bends =
+        child.wires.iter().filter(|wire| !removed_child_wires.contains(&wire.ordinal)).filter_map(|wire| wire.bends.as_ref()).flatten().copied();
+    let leg_bends =
+        child.generated_legs.iter().filter(|leg| !removed_child_wires.contains(&leg.wire)).filter_map(|leg| leg.bends.as_ref()).flatten().copied();
     // Verify every shifted coordinate on retained geometry (excluding discarded port wires and
     // their generated legs) stays inside sheet bounds.
     for pt in child_points.into_iter().chain(wire_bends).chain(leg_bends) {
