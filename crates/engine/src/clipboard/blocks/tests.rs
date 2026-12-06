@@ -915,14 +915,19 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
             assert_eq!((target.undo.len(), target.redo.len()), history, "{label} mutated history");
         }
     }
+
+    // Clipboard envelopes carrying unreferenced UTF-8 asset payloads are rejected too.
+    let copied = Fragment::capture(&base_project, &Selection::one_symbol(base_project.symbols()[0].id())).unwrap().to_text().unwrap();
+    let mut clipboard_env: Value = serde_json::from_str(&copied).unwrap();
+    let mut payloads = crate::persistence::assets::Payloads::new();
+    let (asset_path, _) = crate::persistence::assets::store(&mut payloads, b"clipboard utf8 asset".to_vec()).unwrap();
+    clipboard_env["documents"].as_object_mut().unwrap().insert(asset_path, Value::String("clipboard utf8 asset".into()));
+    let err = Fragment::from_text(&clipboard_env.to_string()).unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("binary project assets")), "{err:?}");
 }
 
-/// Minimal valid 1x1 binary PNG (non-UTF-8) for testing asset payload stripping and rejection.
-const TEST_PNG: &[u8] = &[
-    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
-    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
-];
+/// Minimal binary PNG header + IHDR bytes (non-UTF-8) for testing asset payload stripping and rejection.
+const TEST_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
 
 /// Build a valid two-pad footprint carrying one PNG reference image asset.
 fn footprint_with_png_asset(
@@ -1117,7 +1122,7 @@ fn capture_refuses_packaged_footprint_assets_on_captured_components_only() {
     part_source.apply("project.new", &json!({"name":"Part variant source","create_board":false})).unwrap();
     part_source.execute(crate::library::sources::LOAD, &json!({"source":"native-parts","documents":part_docs})).unwrap();
     let reference = crate::library::parts::Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
-    let resolved = part_source.libraries.resolve_part(&reference).unwrap();
+    let digest = crate::library::sources::part_digest(part_source.libraries.resolve_part(&reference).unwrap());
     apply(
         &mut part_source,
         crate::part_instances::PLACE_PART,
@@ -1125,7 +1130,7 @@ fn capture_refuses_packaged_footprint_assets_on_captured_components_only() {
             "library": "parts-demo",
             "definition": "resistor",
             "definition_revision": 1,
-            "definition_digest": crate::library::sources::part_digest(resolved),
+            "definition_digest": digest,
             "x_nm": 0,
             "y_nm": 0,
         }),
