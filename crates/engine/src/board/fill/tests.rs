@@ -1324,6 +1324,26 @@ fn minimum_width_keeps_a_neck_wider_than_the_width() {
     assert_eq!(island.contains([2_500_000, 1_070_000]).unwrap(), Some(true));
 }
 
+/// Copper exactly as wide as the minimum width survives the opening, as a thermal spoke as
+/// wide as the setting must; 2 nm narrower is cut. Odd widths keep exactly that width too.
+#[test]
+fn minimum_width_keeps_a_neck_exactly_as_wide_as_the_width() {
+    for width in [100_000, 100_001] {
+        let (islands, removed) = open_to_width(&dumbbell(width), width, None).unwrap();
+        assert!(removed.is_empty(), "{width}: {removed:?}");
+        let [island] = islands.as_slice() else { panic!("{width}: {} islands", islands.len()) };
+        assert_eq!(island.contains([2_500_000, 1_000_000]).unwrap(), Some(true), "{width}");
+    }
+    let (islands, _) = open_to_width(&dumbbell(100_000), 100_002, None).unwrap();
+    assert_eq!(islands.len(), 2);
+    let (islands, _) = open_to_width(&dumbbell(100_000), 100_001, None).unwrap();
+    assert_eq!(islands.len(), 2);
+    let strip = rectangle(0, 0, 3_000_000, 100_000);
+    let (islands, removed) = open_to_width(&strip, 100_000, None).unwrap();
+    assert!(removed.is_empty(), "{removed:?}");
+    assert_eq!(islands.len(), 1);
+}
+
 /// An island with no part as wide as the minimum width is removed and reported with its
 /// original area and bounds; the wide island beside it stays.
 #[test]

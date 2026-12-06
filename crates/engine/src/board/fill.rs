@@ -421,8 +421,10 @@ fn zone_fill(
 /// the result to the island so no copper moves toward an obstacle. Necks, slivers and spikes
 /// narrower than the width disappear, and convex corners become arcs of half the width; wider
 /// copper and concave corners are unchanged. A neck's removal can split an island in two.
-/// Islands with no part at least `width_nm` wide vanish and are returned as removed, with
-/// their area and bounds before the opening. A width of 0 returns the islands unchanged.
+/// Copper exactly `width_nm` wide, such as a thermal spoke as wide as the setting, is kept:
+/// the radius stops one nanometre short of half the width, so an even width also keeps a
+/// feature 1 nm narrower. Islands with no part that wide vanish and are returned as removed,
+/// with their area and bounds before the opening. A width of 0 returns the islands unchanged.
 ///
 /// # Errors
 /// Returns a kernel refusal or cancellation; no partially opened material is returned.
@@ -430,8 +432,10 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
     if width_nm == 0 {
         return Ok((material.islands().collect(), Vec::new()));
     }
-    // Round the radius up, so an odd width never keeps a feature one nanometre too narrow.
-    let radius = (width_nm + 1) / 2;
+    // Erosion by exactly half the width leaves no core for a feature exactly that wide, so the
+    // radius is the largest whole nanometre below half the width: a feature `width_nm` wide keeps
+    // a 1 or 2 nm core, and one 2 nm narrower (1 nm for an odd width) keeps none.
+    let radius = (width_nm - 1) / 2;
     let mut kept = Vec::new();
     let mut removed = Vec::new();
     for island in material.islands() {
