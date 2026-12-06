@@ -191,6 +191,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         return Err(super::locks::locked(kind, id));
     }
     let board = Board {
+        relations: source.relations.clone(),
         local_nets: source.local_nets.clone(),
         zones: copy_items(&source.zones).await,
         pour_keepouts: copy_items(&source.pour_keepouts).await,

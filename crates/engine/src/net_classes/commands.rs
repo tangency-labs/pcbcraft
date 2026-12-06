@@ -164,15 +164,14 @@ impl Session {
             // rebuilding the net graph; any other change validates the registry in full.
             candidate.net_registry.validate_after_catalog_edit(original, &candidate).map_err(CommandError::InvalidParams)?;
         }
-        let (candidate, highest) = self.prepare_change(candidate)?;
-        let candidate = self.retain_allocation_watermark(Arc::new(candidate));
+        let prepared = self.prepare_change(candidate)?;
         if command != REMOVE {
             // Net classes live in project.json, which the board-size preflight does not cover.
             // Check the native writer's exact limits before publishing so a saved project always
             // reopens, reusing the exact net-records proof refreshed above.
-            crate::persistence::check_documents_size(candidate.clone()).map_err(CommandError::InvalidParams)?;
+            crate::persistence::check_documents_size(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
         }
-        self.publish_change(candidate, highest);
+        self.publish(prepared);
         Ok(())
     }
 

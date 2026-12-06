@@ -165,6 +165,10 @@ jobs:
             "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64.zip" \
             "packages/pcbcraft-release-macos-aarch64/pcbcraft-$RELEASE_VERSION-macos-aarch64.dmg" \
             release/
+          # Unversioned copies keep the README's releases/latest/download links current.
+          for asset in release/pcbcraft-"$RELEASE_VERSION"-*; do
+            cp -- "$asset" "release/pcbcraft-${asset#release/pcbcraft-"$RELEASE_VERSION"-}"
+          done
           (cd release && sha256sum -- * > SHA256SUMS.txt)
       - name: Stage the draft for the built commit
         env:

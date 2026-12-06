@@ -63,7 +63,7 @@ impl Session {
             return Err(CommandError::InvalidParams("Stop drag exceeds the board coordinate range.".into()));
         }
         let params = json!({"board":context.source.target().board,"mode":"highlight","expected_revision":context.source.revision()});
-        let mut job = Self::copper_job(self.defer_net_reconciliation, context, RESHAPE_TRACKS, Arc::new(params));
+        let mut job = Self::copper_job(self.copper_job_policy(), context, RESHAPE_TRACKS, Arc::new(params));
         job.stop = Some(Box::new(Search {
             clear: cursor.previous_clear,
             candidate: cursor.previous_clear,
@@ -280,7 +280,7 @@ impl Search {
         );
         let spec = crate::command(RESHAPE_TRACKS).ok_or_else(|| CommandError::Unknown(RESHAPE_TRACKS.into()))?;
         crate::check_params(spec, &params)?;
-        self.current = Some(Session::copper_job(job.defer_net_reconciliation, &job.context, RESHAPE_TRACKS, Arc::new(params)));
+        self.current = Some(Session::copper_job(job.policy(), &job.context, RESHAPE_TRACKS, Arc::new(params)));
         Ok(false)
     }
 }
