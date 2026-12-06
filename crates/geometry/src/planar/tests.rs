@@ -705,6 +705,21 @@ fn touching_loops_are_welded_and_crossing_loops_fall_back_to_the_kernel() {
     assert!(display::mesh(&crossing, 500).is_none());
 }
 
+/// At a coarse chord, a small hole near its outline can flatten to points outside the flattened
+/// outline. The direct triangulation must refuse it rather than keep the hole as a speck of
+/// material, so the kernel's display mesher gets the region.
+#[test]
+fn a_hole_flattened_outside_its_outline_falls_back_to_the_kernel() {
+    // A 1 mm circle flattens to a diamond at a 1 mm chord. The point (0.6, 0.6) mm is inside
+    // the circle but outside the diamond.
+    let outline = Regions::circle([0, 0], 2 * MM).unwrap().regions[0].outer.clone();
+    let plain = vec![Region2 { outer: outline.clone(), holes: Vec::new() }];
+    assert!(display::mesh(&plain, 1_000_000).is_some(), "the outline alone is triangulated directly");
+    let hole = oriented_loop(&Regions::circle([600_000, 600_000], 100).unwrap().regions[0].outer, false).unwrap().unwrap();
+    let holed = vec![Region2 { outer: outline, holes: vec![hole] }];
+    assert!(display::mesh(&holed, 1_000_000).is_none());
+}
+
 fn area_is_within(value_mm2: f64, expected_mm2: f64, tolerance_mm2: f64) {
     assert!((value_mm2 - expected_mm2).abs() <= tolerance_mm2, "{value_mm2} mm², expected {expected_mm2} mm²");
 }

@@ -191,14 +191,17 @@ impl Regions {
     /// line or arc. Regions whose flattened loops do not cross are triangulated directly, loops
     /// that touch at a point included; anything else uses SolidCore's shared display mesher.
     /// Missing, lenient or over-budget faces are errors rather than a silently partial copper
-    /// picture.
+    /// picture, and an operand whose prepared body was interrupted is refused on either path.
     pub fn display_mesh(&self, chord_nm: i64) -> Result<DisplayMesh> {
         if !(1..=1_000_000).contains(&chord_nm) {
             return Err(invalid("display chord tolerance must be 1–1000000 nm"));
         }
-        guard("planar display mesh", || match display::mesh(&self.regions, chord_nm) {
-            Some(mesh) => Ok(mesh),
-            None => kernel::display_mesh(self, chord_nm),
+        guard("planar display mesh", || {
+            kernel::check_operand_health(self)?;
+            match display::mesh(&self.regions, chord_nm) {
+                Some(mesh) => Ok(mesh),
+                None => kernel::display_mesh(self, chord_nm),
+            }
         })
     }
     /// Construct an implicitly closed polygon from bounded, distinct integer-nanometre vertices.

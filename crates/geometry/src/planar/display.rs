@@ -24,41 +24,52 @@ const SAME_POINT_NM: f64 = 1e-3;
 /// has a segment other than a line or arc, or loops whose flattened form crosses, or a hole
 /// that is not inside the outline.
 pub(super) fn mesh(regions: &[Region2], chord_nm: i64) -> Option<DisplayMesh> {
+    mesh_within(regions, chord_nm, MAX_VERTICES)
+}
+
+/// [`mesh`] with at most `budget` flattened points over all regions. Flattening stops as soon
+/// as the next segment would pass the budget, before its points are allocated.
+fn mesh_within(regions: &[Region2], chord_nm: i64, mut budget: usize) -> Option<DisplayMesh> {
     let mut mesh = DisplayMesh::default();
     for region in regions {
-        let loops = region.loops().map(|lp| flatten(&lp.segs, chord_nm as f64)).collect::<Option<Vec<_>>>()?;
-        if mesh.vertices_nm.len() + loops.iter().map(Vec::len).sum::<usize>() > MAX_VERTICES {
-            return None;
+        let mut loops = Vec::new();
+        for lp in region.loops() {
+            let points = flatten(&lp.segs, chord_nm as f64, budget)?;
+            budget = budget.checked_sub(points.len())?;
+            loops.push(points);
         }
         triangulate(&loops, &mut mesh)?;
     }
     Some(mesh)
 }
 
-/// Flatten one closed loop to points in nanometres. Arc points lie on the arc and no chord
-/// departs from it by more than `chord_nm`; every arc keeps at least one point per quarter turn.
-fn flatten(segs: &[Seg2], chord_nm: f64) -> Option<Vec<[f64; 2]>> {
+/// Flatten one closed loop to at most `budget` points in nanometres. Arc points lie on the arc
+/// and no chord departs from it by more than `chord_nm`; every arc keeps at least one point per
+/// quarter turn.
+fn flatten(segs: &[Seg2], chord_nm: f64, budget: usize) -> Option<Vec<[f64; 2]>> {
     let nm = |v: solidcore_record::Vec2| [v.x * NM_PER_MM as f64, v.y * NM_PER_MM as f64];
-    let mut points: Vec<[f64; 2]> = Vec::new();
-    let mut push = |point: [f64; 2]| {
+    let push = |points: &mut Vec<[f64; 2]>, point: [f64; 2]| {
         if point.iter().all(|v| v.is_finite()) && points.last().is_none_or(|last| distance(*last, point) > SAME_POINT_NM) {
             points.push(point);
         }
     };
+    let mut points: Vec<[f64; 2]> = Vec::new();
     for segment in segs {
+        // Each segment adds at most its point count, so refusing before it keeps the budget.
+        let room = budget.saturating_sub(points.len());
         match *segment {
-            Seg2::Line { a, .. } => push(nm(a)),
+            Seg2::Line { a, .. } if room >= 1 => push(&mut points, nm(a)),
             Seg2::Arc { center, radius, start, sweep } if radius.is_finite() && radius > 0.0 && sweep.is_finite() && sweep != 0.0 => {
                 let radius_nm = radius * NM_PER_MM as f64;
                 let step = 2.0 * (1.0 - chord_nm / radius_nm).clamp(-1.0, 1.0).acos();
                 let count = (sweep.abs() / step).ceil().max((sweep.abs() / FRAC_PI_2).ceil()).max(1.0);
-                if count > MAX_VERTICES as f64 {
+                if count > room as f64 {
                     return None;
                 }
                 let center = nm(center);
                 for i in 0..count as usize {
                     let (sin, cos) = (start + sweep * i as f64 / count).sin_cos();
-                    push([center[0] + radius_nm * cos, center[1] + radius_nm * sin]);
+                    push(&mut points, [center[0] + radius_nm * cos, center[1] + radius_nm * sin]);
                 }
             }
             _ => return None,
@@ -73,7 +84,8 @@ fn flatten(segs: &[Seg2], chord_nm: f64) -> Option<Vec<[f64; 2]>> {
 /// Append one region's triangles. Loops that touch, at a shared point or where a vertex of one
 /// lies on an edge of another, are welded there first. The constraints must then be inserted
 /// without conflicts or merged points, the kept triangles must be bounded by exactly the loop
-/// edges, and their area must equal the outline's less its holes'.
+/// edges with the material on their left, and their area must equal the outline's less its
+/// holes'.
 fn triangulate(loops: &[Vec<[f64; 2]>], mesh: &mut DisplayMesh) -> Option<()> {
     let plain = Outline::new(loops);
     append(&plain, mesh).or_else(|| append(&plain.welded()?, mesh))
@@ -104,8 +116,18 @@ fn append(outline: &Outline, mesh: &mut DisplayMesh) -> Option<()> {
         area += twice.abs() * 0.5;
         triangles.push([a, b, c]);
     }
-    let undirected = |[a, b]: [usize; 2]| (a.min(b), a.max(b));
-    if sides.iter().map(|&(a, b)| undirected([a, b])).collect::<BTreeSet<_>>() != outline.constraints().into_iter().map(undirected).collect() {
+    // The counter-clockwise triangles leave the material on the left of each boundary edge, so
+    // the outline must run counter-clockwise and every hole clockwise. Comparing directed edges
+    // refuses a loop whose inside was kept as material, such as a hole flattened outside its
+    // outline at a coarse chord, which undirected edges and the area check could both miss.
+    let mut boundary = BTreeSet::new();
+    for (index, (lp, polygon)) in outline.loops.iter().zip(&polygons).enumerate() {
+        let forward = (signed_area(polygon) > 0.0) == (index == 0);
+        for (&a, &b) in lp.iter().zip(lp.iter().cycle().skip(1)) {
+            boundary.insert(if forward { (a, b) } else { (b, a) });
+        }
+    }
+    if sides != boundary {
         return None;
     }
     let [first, holes @ ..] = polygons.as_slice() else { return None };
@@ -279,4 +301,25 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 fn signed_area(polygon: &[[f64; 2]]) -> f64 {
     let Some(&[ox, oy]) = polygon.first() else { return 0.0 };
     polygon.iter().zip(polygon.iter().cycle().skip(1)).map(|(&[ax, ay], &[bx, by])| (ax - ox) * (by - oy) - (bx - ox) * (ay - oy)).sum::<f64>() * 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Loop2, Vec2};
+    use super::*;
+
+    /// One budget covers every loop of every region and is checked before a segment's points
+    /// are made, so a face too large for the direct mesher falls back without allocating them.
+    #[test]
+    fn flattening_stops_at_the_shared_vertex_budget() {
+        let circle = |x: f64| Loop2::circle(Vec2::new(x, 0.0), 1.0);
+        let points = flatten(&circle(0.0).segs, 1_000.0, usize::MAX).unwrap().len();
+        assert!(points > 4, "the chord sets the count, not the quarter-turn minimum");
+        assert_eq!(flatten(&circle(0.0).segs, 1_000.0, points).unwrap().len(), points);
+        assert!(flatten(&circle(0.0).segs, 1_000.0, points - 1).is_none());
+
+        let two = [circle(0.0), circle(5.0)].map(|outer| Region2 { outer, holes: Vec::new() });
+        assert!(mesh_within(&two, 1_000, 2 * points).is_some());
+        assert!(mesh_within(&two, 1_000, 2 * points - 1).is_none());
+    }
 }
