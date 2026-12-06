@@ -51,16 +51,22 @@ without changing it. Give a filename, not a directory path ending in a separator
 or `/.`. For a split project, choose a destination outside the project folder
 even when opening it through its `project.json` entry point. Snapshot retains
 the folder it read and checks the selected destination against that identity
-again before creating the PNG. Windows pins the destination ancestors. On Unix
-it checks the ancestry of the open destination directory, then creates the file
-relative to that directory. Each side may be 1 to 4096 pixels; the default is
-800 × 600.
+again before creating the PNG. Windows pins the destination ancestors against
+concurrent renames. On Unix, POSIX cannot prevent another process from moving an
+open directory across creation, so snapshot verifies the open destination's
+ancestry and path before creation, immediately after creation (before writing),
+and after writing, rolling back the created file by device/inode identity on a
+detected move (cleanup is best effort; a leaf replaced meanwhile is kept and
+reported). Each side may be 1 to 4096 pixels; the default is 800 × 600.
 
 In headless MCP (`pcbcraft-cli mcp`, including `--read-only`), the read-only
 `pcb.render_snapshot` command takes `view` plus optional `board`, `width` and
 `height` (1–4096, default 800 × 600) and returns MCP `image/png` content with
 structured metadata (`view`, `board`, `width`, `height`, `thickness_nm`,
-`nominal_thickness`). Live `ui.screenshot` continues to refuse 3D render panes.
+`nominal_thickness`). Use `--read-only` when startup must not take a writer lock
+or recover an interrupted split-project save; editable `pcbcraft-cli mcp --project`
+startup opens through the in-place reader first. Live `ui.screenshot` continues
+to refuse 3D render panes.
 
 ## Golden PNG regression tests
 

@@ -220,7 +220,10 @@
   `StandardView`.
 - `pcbcraft-cli snapshot` and headless MCP `pcb.render_snapshot` reuse the shared 3D render
   workspace scene and CPU software rasterizer to produce deterministic PNG snapshots of named views
-  without a window or lock; undeclared board thickness is labelled nominal.
+  without a window; undeclared board thickness is labelled nominal. `pcbcraft-cli snapshot` and
+  `pcbcraft-cli mcp --read-only` open the project without taking a writer lock or recovering an
+  interrupted save (editable `pcbcraft-cli mcp --project` startup still opens through the in-place
+  reader, which can acquire the writer lock and run recovery).
 
 ### Remaining scope
 

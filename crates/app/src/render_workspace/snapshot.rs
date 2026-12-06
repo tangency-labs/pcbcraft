@@ -212,6 +212,7 @@ pub fn render_board(board: BoardView<'_>, view: StandardView, size: [u32; 2]) ->
     let pixel_size = [size[0] as usize, size[1] as usize];
     let pixel_count = pixel_size[0].checked_mul(pixel_size[1]).ok_or("snapshot pixel count overflow")?;
     let budget = pixel_count.saturating_mul(64).max(MAX_RASTER_WORK);
+    let mut best_subpixel: Option<(f64, [usize; 2], Color32)> = None;
     let mut raster = Raster::new_sized(bounds(stock_points().map(|point| project(point - origin))), pixel_size, budget)?;
     let light = (right * -0.35 + up * 0.55 + back).normalized().unwrap_or(back);
     let visible_layers =
@@ -225,9 +226,26 @@ pub fn render_board(board: BoardView<'_>, view: StandardView, size: [u32; 2]) ->
         let [r, g, b, _] = material.rgba();
         let strength = 0.68 + 0.38 * normal.dot(light).max(0.0);
         let shade = |channel| (f64::from(channel) * strength).round().min(255.0) as u8;
-        raster.draw(points.map(project), Color32::from_rgb(shade(r), shade(g), shade(b)));
+        let color = Color32::from_rgb(shade(r), shade(g), shade(b));
+        let projected = points.map(project);
+        raster.draw(projected, color);
+        let centroid = (projected[0] + projected[1] + projected[2]) * (1.0 / 3.0);
+        if centroid.z.is_finite()
+            && let Some(pixel) = raster.nearest_pixel(centroid)
+            && best_subpixel.is_none_or(|(best_z, _, _)| centroid.z > best_z)
+        {
+            best_subpixel = Some((centroid.z, pixel, color));
+        }
     })?;
-    let image = raster.finish().map_err(str::to_owned)?;
+    let mut image = raster.finish_unchecked().map_err(str::to_owned)?;
+    if !image.pixels.iter().any(|&color| color != Color32::TRANSPARENT) {
+        let Some((_, [sx, sy], color)) = best_subpixel else {
+            return Err("board surface contains no visible pixels".to_owned());
+        };
+        if let Some(pixel) = image.pixels.get_mut(sy * pixel_size[0] + sx) {
+            *pixel = color;
+        }
+    }
     let rgba = image.pixels.iter().flat_map(|color| color.to_array()).collect();
     Ok(Snapshot { image: Image { width: size[0], height: size[1], rgba }, thickness })
 }
@@ -428,5 +446,26 @@ mod tests {
         image.set_pixel(2, 1, [250, 0, 7, 128]);
         assert_eq!(Image::from_png(&image.to_png().unwrap()).unwrap(), image);
         assert!(Image::from_png(b"not a png").is_err());
+    }
+
+    /// Tiny supported aspect ratios (such as `1x2` for a 50x30 mm board in Top view, where the
+    /// fitted board falls between pixel-center rows `0.5` and `1.5`) still render a valid PNG.
+    #[test]
+    fn tiny_subpixel_snapshot_sizes_render_png() {
+        let session = fixture(Some(1_600_000));
+        let board = board_view(&session);
+        for view in ALL_VIEWS {
+            for size in [[1, 1], [1, 2], [2, 1], [1, 8], [8, 1]] {
+                let snapshot = render_board(board, view, size).unwrap();
+                assert_eq!([snapshot.image.width(), snapshot.image.height()], size);
+                assert!(
+                    snapshot.image.rgba().as_chunks::<4>().0.iter().any(|px| *px != BACKGROUND),
+                    "expected visible board pixel for {} at {size:?}",
+                    view_name(view)
+                );
+                let png = snapshot.image.to_png().unwrap();
+                assert_eq!(Image::from_png(&png).unwrap(), snapshot.image);
+            }
+        }
     }
 }

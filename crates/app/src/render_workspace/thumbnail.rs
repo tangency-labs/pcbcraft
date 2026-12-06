@@ -265,15 +265,33 @@ impl Raster {
         }
     }
 
-    /// A completed image may be composited at any aspect ratio; incomplete data is discarded.
-    pub(super) fn finish(self) -> Result<ColorImage, &'static str> {
+    /// Nearest in-bounds pixel to a projected point, for subpixel snapshot coverage.
+    pub(super) fn nearest_pixel(&self, point: Vec3) -> Option<[usize; 2]> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let [width, height] = self.size.map(|dimension| dimension as f64);
+        let x = ((point.x - self.center.x) * self.pixels_per_mm + width * 0.5).floor().clamp(0.0, width - 1.0) as usize;
+        let y = ((point.y - self.center.y) * self.pixels_per_mm + height * 0.5).floor().clamp(0.0, height - 1.0) as usize;
+        Some([x, y])
+    }
+
+    /// Complete the rasterized image without rejecting empty subpixel coverage. Incomplete
+    /// budget-exhausted images are still discarded.
+    pub(super) fn finish_unchecked(self) -> Result<ColorImage, &'static str> {
         if self.budget.is_none() {
             return Err("board exceeds the preview raster work budget");
         }
-        if !self.colors.iter().any(|&color| color != Color32::TRANSPARENT) {
+        Ok(ColorImage::new(self.size, self.colors))
+    }
+
+    /// A completed image may be composited at any aspect ratio; incomplete data is discarded.
+    pub(super) fn finish(self) -> Result<ColorImage, &'static str> {
+        let image = self.finish_unchecked()?;
+        if !image.pixels.iter().any(|&color| color != Color32::TRANSPARENT) {
             return Err("board surface contains no visible pixels");
         }
-        Ok(ColorImage::new(self.size, self.colors))
+        Ok(image)
     }
 }
 

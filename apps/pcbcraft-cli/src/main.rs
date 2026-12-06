@@ -490,15 +490,19 @@ fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &P
     let board = opened.board_view(target).ok_or("the project has no addressed board")?;
     let snapshot = render_board(board, view, size)?;
     let png = snapshot.image.to_png()?;
-    let mut file = match destination {
-        Some(bound) => bound.create_new(),
-        None => fs::File::create_new(output),
+    match destination {
+        Some(bound) => bound.write_new(&png).map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => format!("snapshot output already exists: {}", output.display()),
+            _ => format!("could not write {}: {error}", output.display()),
+        })?,
+        None => {
+            let mut file = fs::File::create_new(output).map_err(|error| match error.kind() {
+                ErrorKind::AlreadyExists => format!("snapshot output already exists: {}", output.display()),
+                _ => format!("could not create {}: {error}", output.display()),
+            })?;
+            file.write_all(&png).map_err(|error| format!("could not write {}: {error}", output.display()))?;
+        }
     }
-    .map_err(|error| match error.kind() {
-        ErrorKind::AlreadyExists => format!("snapshot output already exists: {}", output.display()),
-        _ => format!("could not create {}: {error}", output.display()),
-    })?;
-    file.write_all(&png).map_err(|error| format!("could not write {}: {error}", output.display()))?;
     let nominal = if snapshot.thickness == Thickness::NominalFallback { " (thickness nominal)" } else { "" };
     println!("{} view written to {}{nominal}", board_snapshot::view_slug(view), output.display());
     Ok(())

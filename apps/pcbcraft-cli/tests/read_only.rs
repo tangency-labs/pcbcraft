@@ -195,14 +195,14 @@ fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<()
     {
         fs::rename(&selected, &moved)?;
         fs::create_dir(&selected)?;
-        assert!(bound.create_new().is_err());
+        assert!(bound.write_new(b"png").is_err());
         assert!(fs::read_dir(&moved)?.next().is_none());
         assert!(fs::read_dir(&selected)?.next().is_none());
     }
     #[cfg(windows)]
     {
         assert!(fs::rename(&selected, &moved).is_err());
-        drop(bound.create_new()?);
+        bound.write_new(b"png")?;
         assert!(selected.join("frame.png").is_file());
     }
     assert_eq!(inventory(&folder)?, split_before);
@@ -267,8 +267,8 @@ fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<()
     Ok(())
 }
 
-/// The CLI accepts the smallest size, 1 × 1, through the shared software rasterizer, and refuses
-/// a zero or 4097 side without creating the output.
+/// The CLI accepts the smallest sizes (`1 × 1` and subpixel `1 × 2`) through the shared software
+/// rasterizer, and refuses a zero or 4097 side without creating the output.
 #[test]
 fn snapshot_cli_enforces_size_bounds_and_renders_1x1() -> Result<(), Box<dyn std::error::Error>> {
     use pcbcraft_app::board_snapshot::{BACKGROUND, Image, StandardView, render_board};
@@ -276,20 +276,26 @@ fn snapshot_cli_enforces_size_bounds_and_renders_1x1() -> Result<(), Box<dyn std
 
     let dir = tempfile::tempdir()?;
     let project = synthetic_board_project()?;
-    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
-    let expected = render_board(board, StandardView::Top, [1, 1])?.image;
     let archive = dir.path().join("project.pc");
-    fs::write(&archive, persistence::encode_packed(project)?)?;
-
-    // 1x1 must succeed, match the shared renderer, and render board material (not transparent).
-    let tiny_out = dir.path().join("tiny.png");
-    let reply =
-        Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("snapshot").arg(&archive).arg("top").arg(&tiny_out).args(["--size", "1x1"]).output()?;
-    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
-    let decoded = Image::from_png(&fs::read(&tiny_out)?)?;
-    assert_eq!([decoded.width(), decoded.height()], [1, 1]);
-    assert_eq!(decoded, expected);
-    assert_ne!(decoded.pixel(0, 0).ok_or("missing 1x1 pixel")?, BACKGROUND);
+    fs::write(&archive, persistence::encode_packed(project.clone())?)?;
+    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
+    // 1x1 and subpixel 1x2 must succeed, match the shared renderer, and render board material.
+    for (label, size) in [("1x1", [1, 1]), ("1x2", [1, 2])] {
+        let expected = render_board(board, StandardView::Top, size)?.image;
+        let tiny_out = dir.path().join(format!("tiny-{label}.png"));
+        let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+            .arg("snapshot")
+            .arg(&archive)
+            .arg("top")
+            .arg(&tiny_out)
+            .args(["--size", label])
+            .output()?;
+        assert!(reply.status.success(), "{label}: {}", String::from_utf8_lossy(&reply.stderr));
+        let decoded = Image::from_png(&fs::read(&tiny_out)?)?;
+        assert_eq!([decoded.width(), decoded.height()], size);
+        assert_eq!(decoded, expected);
+        assert!(decoded.rgba().as_chunks::<4>().0.iter().any(|px| *px != BACKGROUND), "{label}: expected visible board pixel");
+    }
 
     // Out-of-range dimensions must fail without creating output files.
     for bad in ["0x10", "10x0", "4097x10", "10x4097"] {

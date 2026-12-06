@@ -17,6 +17,9 @@ use std::{
 };
 
 #[cfg(test)]
+type OutputCheckpoint = Box<dyn FnMut(&str) -> io::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
     /// Test seam: while set on this thread, [`Directory::open`] fails as it would with no
     /// descriptors left.
@@ -24,6 +27,14 @@ thread_local! {
     /// Test seam: while set on this thread, [`Directory::identity`] fails as an unreadable
     /// identity would.
     pub(crate) static DENY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam for [`ExternalOutput::write_new`]: tests may interleave filesystem changes at
+    /// `before_create` (after the pre-check, before creation) and `after_write`.
+    static OUTPUT_CHECKPOINT: std::cell::RefCell<Option<OutputCheckpoint>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn output_checkpoint(step: &str) -> io::Result<()> {
+    OUTPUT_CHECKPOINT.with(|hook| hook.borrow_mut().as_mut().map_or(Ok(()), |hook| hook(step)))
 }
 
 #[derive(Clone, Debug)]
@@ -355,6 +366,11 @@ impl Directory {
     /// Remove a leaf entry rather than following it. Missing entries are already removed.
     pub(super) fn remove_file(&self, name: &str) -> io::Result<()> {
         component(name)?;
+        self.remove_file_component(OsStr::new(name))
+    }
+
+    /// `name` must have already been validated as one ordinary native filename.
+    fn remove_file_component(&self, name: &OsStr) -> io::Result<()> {
         #[cfg(unix)]
         let removed = rustix::fs::unlinkat(self.file.as_ref(), name, AtFlags::empty()).map_err(io::Error::from);
         #[cfg(not(unix))]
@@ -462,16 +478,87 @@ impl ExternalOutput {
         Err(io::Error::other("snapshot output ancestry changed"))
     }
 
-    /// Verify the directory selection is still current, then create through the bound parent.
-    /// On Unix creation uses openat; on Windows the handles pin the whole ancestor chain.
-    pub fn create_new(self) -> io::Result<File> {
+    /// Verify the bound destination still sits at its selected path and outside the excluded
+    /// project folder. On Unix, check the upward `..` chain first so a move into the project
+    /// reports the exclusion error directly.
+    fn verify_location(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        self.check_parent_chain()?;
         let current = Self::walk(&self.resolved, Some(&self.excluded))?;
         if current.identity()? != self.parent.identity()? {
             return Err(io::Error::other("snapshot output directory changed"));
         }
+        Ok(())
+    }
+
+    /// Remove the file this call created only while the entry still holds `created_id`.
+    #[cfg(unix)]
+    fn rollback_created(&self, created_id: &str) -> io::Result<()> {
+        match entry_identity_component(&self.parent, &self.name) {
+            Ok(current) if current == created_id => self.parent.remove_file_component(&self.name),
+            Ok(_) => Err(io::Error::other("created snapshot output was replaced before rollback; left in place")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(unix)]
+    fn rollback_and_report(&self, error: io::Error, created_id: &str) -> io::Error {
+        match self.rollback_created(created_id) {
+            Ok(()) => error,
+            Err(rollback_error) => io::Error::other(format!("{error}; cleanup failed ({rollback_error})")),
+        }
+    }
+
+    /// Verify the directory selection is still outside the excluded project folder, create the
+    /// output exclusively through the bound parent, and write `bytes`.
+    ///
+    /// On Windows, open directory handles without `FILE_SHARE_DELETE` pin the entire ancestor
+    /// chain against concurrent renames. On Unix, POSIX cannot stop another process from moving
+    /// an open directory across `openat`, so location and exclusion are verified before creation,
+    /// immediately after creation (before writing bytes), and after writing; if a concurrent move
+    /// violates the exclusion or changes the path, the created file is unlinked only while its
+    /// device/inode identity still matches (best effort) and an error is returned.
+    pub fn write_new(self, bytes: &[u8]) -> io::Result<()> {
+        self.verify_location()?;
+        #[cfg(test)]
+        output_checkpoint("before_create")?;
+        let mut file = self.parent.create_component(&self.name)?;
         #[cfg(unix)]
-        self.check_parent_chain()?;
-        self.parent.create_component(&self.name)
+        let created_id = match file_identity(&file) {
+            Ok(id) => id,
+            Err(error) => {
+                drop(file);
+                return Err(error);
+            }
+        };
+        #[cfg(unix)]
+        if let Err(error) = self.verify_location() {
+            drop(file);
+            return Err(self.rollback_and_report(error, &created_id));
+        }
+        let write_result = io::Write::write_all(&mut file, bytes);
+        drop(file);
+        if let Err(error) = write_result {
+            #[cfg(unix)]
+            return Err(self.rollback_and_report(error, &created_id));
+            #[cfg(not(unix))]
+            {
+                let _ = self.parent.remove_file_component(&self.name);
+                return Err(error);
+            }
+        }
+        #[cfg(unix)]
+        {
+            #[cfg(test)]
+            if let Err(error) = output_checkpoint("after_write") {
+                return Err(self.rollback_and_report(error, &created_id));
+            }
+            if let Err(error) = self.verify_location() {
+                return Err(self.rollback_and_report(error, &created_id));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -496,6 +583,11 @@ fn ordinary_filename(name: &OsStr) -> bool {
 /// returning, so a later removal is not blocked by this handle.
 pub(super) fn entry_identity(parent: &Directory, name: &str) -> io::Result<String> {
     component(name)?;
+    entry_identity_component(parent, OsStr::new(name))
+}
+
+/// `name` must have already been validated as one ordinary native filename.
+fn entry_identity_component(parent: &Directory, name: &OsStr) -> io::Result<String> {
     #[cfg(unix)]
     {
         let stat = rustix::fs::statat(parent.file.as_ref(), name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -605,6 +697,85 @@ mod tests {
         directory.rename("temporary", &directory, "board.json").unwrap();
         assert_eq!(std::fs::read(&outside).unwrap(), b"private");
         assert_eq!(directory.read("board.json", 100).unwrap().unwrap(), b"replacement");
+    }
+
+    #[cfg(unix)]
+    struct OutputHookGuard;
+
+    #[cfg(unix)]
+    impl OutputHookGuard {
+        fn set(hook: impl FnMut(&str) -> io::Result<()> + 'static) -> Self {
+            OUTPUT_CHECKPOINT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Self
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for OutputHookGuard {
+        fn drop(&mut self) {
+            OUTPUT_CHECKPOINT.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Moving the output directory inside the excluded project folder after `bind`, between the
+    /// pre-check and `openat`, or after writing fails closed and leaves no created file inside the
+    /// project.
+    #[cfg(unix)]
+    #[test]
+    fn external_output_moved_into_project_after_check_rolls_back() {
+        for phase in ["after_bind", "before_create", "after_write"] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let export = dir.path().join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved = project.join("export");
+            if phase == "after_bind" {
+                std::fs::rename(&export, &moved).unwrap();
+            }
+            let (from, to) = (export.clone(), moved.clone());
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == phase {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            assert!(error.to_string().contains("outside the input project folder"), "{phase}: {error}");
+            assert!(!moved.join("image.png").exists(), "{phase}: created file leaked into project");
+            assert!(std::fs::read_dir(&moved).unwrap().next().is_none(), "{phase}: moved dir must be empty");
+        }
+    }
+
+    /// If another process replaces the created file before rollback runs, rollback keeps the
+    /// replacement rather than unlinking another process's file and reports the cleanup failure.
+    #[cfg(unix)]
+    #[test]
+    fn external_output_rollback_keeps_replaced_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let export = dir.path().join("export");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&export).unwrap();
+        let preview = PreviewFolder::open(&project).unwrap();
+        let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+        let moved = project.join("export");
+        let (from, to) = (export.clone(), moved.clone());
+        let _guard = OutputHookGuard::set(move |step| {
+            if step == "after_write" {
+                std::fs::rename(&from, &to)?;
+                std::fs::remove_file(to.join("image.png"))?;
+                std::fs::write(to.join("image.png"), b"other-process")?;
+            }
+            Ok(())
+        });
+        let error = bound.write_new(b"png-bytes").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("outside the input project folder"), "{message}");
+        assert!(message.contains("cleanup failed"), "{message}");
+        assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"other-process");
     }
 
     /// A directory's identity is stable across opens and spellings and differs between
