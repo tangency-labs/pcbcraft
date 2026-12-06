@@ -95,9 +95,9 @@ mod sheet_editing;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
+mod tabs;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
-mod tabs;
 mod unsaved;
 mod window_commands;
 mod wire_cleanup;
@@ -151,6 +151,7 @@ const COMMAND_O: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Ke
 const COMMAND_S: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const SAVE_AS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 const COMMAND_N: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+const COMMAND_SHIFT_N: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::N);
 const COMMAND_Q: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
 const ADD_NET_LABEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::L);
 const ADD_GLOBAL_LABEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
@@ -477,6 +478,9 @@ pub struct PcbApp {
     /// Opens started in the window (picker or recents) never set it.
     #[cfg(not(target_arch = "wasm32"))]
     startup_open_pending: bool,
+    /// One File menu action requested by the native launcher for this new window.
+    #[cfg(not(target_arch = "wasm32"))]
+    startup_action: Option<StartupAction>,
     /// Startup open failures printed to the launching terminal, kept for tests.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     startup_reports: Vec<String>,
@@ -515,6 +519,15 @@ pub struct PcbApp {
 const RIBBON_TABS: [&str; 5] = ["Capture", "Sheets", "Analyze", "Libraries", "View"];
 const BOARD_RIBBON_TABS: [&str; 6] = ["Layout", "Draw", "Analyze", "Manufacture", "Libraries", "View"];
 const VIEW_TAB: usize = 1;
+
+/// Native launcher action requested by a File menu command in a new application window.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupAction {
+    NewProject,
+    OpenProjectPicker,
+    ImportKiCadPicker,
+}
 
 /// Built-in workspace contributions. The picker handles presentation only; each document
 /// renderer and input handler retain their own state over the shared session.
@@ -671,6 +684,38 @@ impl PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_startup_live_mcp(&mut self, path: std::path::PathBuf) {
         self.startup_live_mcp = Some(path);
+    }
+
+    /// Run one File menu action in this newly launched native window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_startup_action(&mut self, action: StartupAction) {
+        self.startup_action = Some(action);
+    }
+
+    /// Launch this application with a project action in an independent native window.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn launch_project_window(&mut self, action: Option<&str>) {
+        let result = std::env::current_exe()
+            .and_then(|executable| {
+                let mut command = std::process::Command::new(executable);
+                if let Some(action) = action {
+                    command.arg(action);
+                }
+                command.spawn().map(|_| ())
+            })
+            .map_err(|error| format!("Could not open a new PCBCraft window: {error}"));
+        self.message = result.err();
+    }
+
+    /// Consume the launcher's one-time File menu action before polling project files.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_startup_action(&mut self, ctx: &egui::Context) {
+        match self.startup_action.take() {
+            Some(StartupAction::NewProject) => self.start_new_project(),
+            Some(StartupAction::OpenProjectPicker) => self.pick_project_file(ctx),
+            Some(StartupAction::ImportKiCadPicker) => self.pick_kicad_source(ctx),
+            None => {}
+        }
     }
 
     pub fn session(&self) -> &Session {
@@ -933,18 +978,27 @@ impl PcbApp {
     /// Download, while desktop Save As opens the encoding chooser. Preferences and Keyboard
     /// Shortcuts sit above Quit, as in SolidCraft.
     fn file_menu(&mut self, ui: &mut Ui) {
-        let new_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_N) };
-        if self.command_row(ui, "project.new", "", &new_shortcut, MenuIcon::New) {
+        if self.command_row(ui, "project.new", "", "", MenuIcon::New) {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.launch_project_window(Some("--new-project"));
+            #[cfg(target_arch = "wasm32")]
             self.new_project(ui.ctx());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if MenuItem::new("New Window").named("file:new_window").shortcut(&ui.ctx().format_shortcut(&COMMAND_SHIFT_N)).show(ui) {
+            self.launch_project_window(None);
         }
         let file_ready = !self.files.busy();
         let open_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_O) };
         if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.launch_project_window(Some("--open-project"));
+            #[cfg(target_arch = "wasm32")]
             self.open_project_file(ui.ctx());
         }
         #[cfg(not(target_arch = "wasm32"))]
         if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
-            self.request_kicad_import(ui.ctx());
+            self.launch_project_window(Some("--import-kicad"));
         }
 
         menu::separator(ui);
@@ -1272,7 +1326,7 @@ impl PcbApp {
         let project = self.project_title();
         let title = project.as_ref().map(|(name, dirty)| (name.as_str(), *dirty));
         let tab_views = self.tabs.bar_items(&self.session, &self.files);
-        let tab_selected = if self.home { None } else { self.tabs.active_index() };
+        let tab_selected = if self.home && self.session.project().is_some() { None } else { self.tabs.active_index() };
         let mut tab_actions = Vec::new();
         let mut picked = Utilities::default();
         let mut home = false;
@@ -2817,7 +2871,7 @@ impl PcbApp {
         if !IN_BROWSER {
             if !self.files.busy() {
                 if pressed(&COMMAND_O) {
-                    self.open_project_file(ctx);
+                    self.launch_project_window(Some("--open-project"));
                 }
                 if self.session.project().is_some() {
                     if pressed(&SAVE_AS) {
@@ -2827,8 +2881,10 @@ impl PcbApp {
                     }
                 }
             }
-            if pressed(&COMMAND_N) {
-                self.new_project(ctx);
+            if pressed(&COMMAND_SHIFT_N) {
+                self.launch_project_window(None);
+            } else if pressed(&COMMAND_N) {
+                self.open_new_tab(ctx);
             }
             if pressed(&COMMAND_Q) {
                 self.request_project_close(ctx);
@@ -3162,6 +3218,8 @@ impl PcbApp {
         self.poll_render(ctx);
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
+        self.begin_startup_action(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_open(ctx);
         let update = self.files.poll(&mut self.session, ctx);
         // A command-line startup open that failed also prints its error once to the launching
@@ -3443,7 +3501,8 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     let key = |shortcut: &KeyboardShortcut| ctx.format_shortcut(shortcut);
     let mut list = Vec::new();
     if !IN_BROWSER {
-        list.push(("Project", "New project", key(&COMMAND_N)));
+        list.push(("Project", "New tab", key(&COMMAND_N)));
+        list.push(("Project", "New window", key(&COMMAND_SHIFT_N)));
         list.push(("Project", "Open project", key(&COMMAND_O)));
         list.push(("Project", "Save project", key(&COMMAND_S)));
         list.push(("Project", "Save project as", key(&SAVE_AS)));

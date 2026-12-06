@@ -5,7 +5,7 @@
 use egui::Ui;
 use pcbcraft_chrome::{home, menu::MenuIcon};
 
-use super::{COMMAND_COMMA, COMMAND_N, COMMAND_O, COMMAND_S, Dialog, IN_BROWSER, PcbApp, SAVE_AS};
+use super::{COMMAND_COMMA, COMMAND_O, COMMAND_S, Dialog, IN_BROWSER, PcbApp, SAVE_AS};
 
 /// What a Home row or tile asked for, applied after the page is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +63,7 @@ impl PcbApp {
         let can_save = self.can_save_project();
         let mut rows = vec![
             ("home:start", "Start", String::new(), true, None),
-            ("home:new", "New Project", key(&COMMAND_N), self.session.available("project.new"), Some(Action::New)),
+            ("home:new", "New Project", String::new(), self.session.available("project.new"), Some(Action::New)),
             ("home:open", "Open…", key(&COMMAND_O), file_ready, Some(Action::Open)),
         ];
         if IN_BROWSER {

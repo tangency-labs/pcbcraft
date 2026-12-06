@@ -28,6 +28,7 @@ struct InactiveTab {
     session: Session,
     files: ProjectFiles,
     views: EditorViews,
+    home: bool,
 }
 
 /// Owned presentation snapshot for one tab in the top bar.
@@ -47,9 +48,6 @@ impl ProjectTabs {
         if has_project && self.items.is_empty() {
             self.items.push(TabEntry { inactive: None });
             self.active = 0;
-        } else if !has_project && self.items.len() == 1 && self.items[0].inactive.is_none() {
-            self.items.clear();
-            self.active = 0;
         }
     }
 
@@ -61,13 +59,17 @@ impl ProjectTabs {
             .map(|(index, entry)| {
                 if index == self.active {
                     TabView {
-                        name: active_session.project().map_or_else(|| "Untitled".to_owned(), |project| project.name.clone()),
+                        name: active_session.project().map_or_else(|| "Start".to_owned(), |project| project.name.clone()),
                         dirty: active_files.dirty(active_session),
                     }
                 } else {
                     let tab = entry.inactive.as_ref().expect("inactive tab state");
                     TabView {
-                        name: tab.session.project().map_or_else(|| "Untitled".to_owned(), |project| project.name.clone()),
+                        name: if tab.home {
+                            "Start".to_owned()
+                        } else {
+                            tab.session.project().map_or_else(|| "Untitled".to_owned(), |project| project.name.clone())
+                        },
                         dirty: tab.files.dirty(&tab.session),
                     }
                 }
@@ -139,15 +141,16 @@ impl PcbApp {
         }
     }
 
-    /// Open a brand-new project tab without prompting to save any already-open tabs.
+    /// Open a Start page tab without prompting to save any already-open tabs.
     pub(super) fn open_new_tab(&mut self, ctx: &egui::Context) {
         if self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return;
         }
         self.tabs.sync_active(self.session.project().is_some());
         if self.tabs.items.is_empty() {
-            self.start_new_project();
-            self.tabs.sync_active(self.session.project().is_some());
+            self.tabs.items.push(TabEntry { inactive: None });
+            self.tabs.active = 0;
+            self.show_home();
             self.repaint_editors(ctx);
             return;
         }
@@ -166,29 +169,24 @@ impl PcbApp {
         let old_files = mem::replace(&mut self.files, next_files);
         let old_views = mem::replace(&mut self.views, fresh_views);
         let old_active = self.tabs.active;
-        self.tabs.items[old_active].inactive = Some(Box::new(InactiveTab {
-            session: old_session,
-            files: old_files,
-            views: old_views,
-        }));
+        let was_home = self.home;
+        self.tabs.items[old_active].inactive =
+            Some(Box::new(InactiveTab { session: old_session, files: old_files, views: old_views, home: was_home }));
         self.tabs.items.push(TabEntry { inactive: None });
         self.tabs.active = self.tabs.items.len() - 1;
+        self.session = Session::default();
+        self.home = true;
         self.file_notice = None;
         self.message = None;
-        self.start_new_project();
         self.repaint_editors(ctx);
     }
 
-    /// Switch to an existing tab by index, preserving unsaved state in the previously active tab.
+    /// Switch tabs while preserving each project's unsaved state and whether its Start page is shown.
     pub(super) fn select_tab(&mut self, index: usize, ctx: &egui::Context) {
         if index >= self.tabs.items.len() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return;
         }
         if index == self.tabs.active {
-            if self.home {
-                self.home = false;
-                self.repaint_editors(ctx);
-            }
             return;
         }
         self.swap_to_tab(index);
@@ -212,7 +210,14 @@ impl PcbApp {
             }
             let _ = self.request_close_document(ctx);
         } else if index == self.tabs.active {
-            self.close_active_tab_now();
+            if self.session.project().is_none() && self.tabs.items.len() > 1 {
+                let old_active = self.tabs.active;
+                let next = if old_active + 1 < self.tabs.items.len() { old_active + 1 } else { old_active - 1 };
+                self.swap_to_tab(next);
+                self.tabs.remove_inactive(old_active);
+            } else {
+                self.close_active_tab_now();
+            }
             self.repaint_editors(ctx);
         } else {
             self.tabs.remove_inactive(index);
@@ -235,7 +240,7 @@ impl PcbApp {
         self.tabs.remove_inactive(old_active);
     }
 
-    /// Swap the live `(session, files, views)` on `PcbApp` with the inactive tab at `index`.
+    /// Swap the live project, views and Start-page state with the inactive tab at `index`.
     pub(super) fn swap_to_tab(&mut self, index: usize) {
         debug_assert!(index < self.tabs.items.len() && index != self.tabs.active);
         self.views.cancel_gestures();
@@ -243,6 +248,7 @@ impl PcbApp {
         self.arrangements.release_project();
 
         let mut next = self.tabs.items[index].inactive.take().expect("inactive tab state");
+        let next_home = next.home;
         #[cfg(not(target_arch = "wasm32"))]
         {
             mem::swap(&mut self.files.recent, &mut next.files.recent);
@@ -252,13 +258,10 @@ impl PcbApp {
         let old_files = mem::replace(&mut self.files, next.files);
         let old_views = mem::replace(&mut self.views, next.views);
         let old_active = self.tabs.active;
-        self.tabs.items[old_active].inactive = Some(Box::new(InactiveTab {
-            session: old_session,
-            files: old_files,
-            views: old_views,
-        }));
+        self.tabs.items[old_active].inactive =
+            Some(Box::new(InactiveTab { session: old_session, files: old_files, views: old_views, home: self.home }));
         self.tabs.active = index;
-        self.home = false;
+        self.home = next_home;
         self.file_notice = None;
         self.message = None;
         self.views.sync(&self.session);

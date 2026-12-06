@@ -108,6 +108,8 @@ Every workspace, including Home, the Parts Library and the symbol and footprint 
 same utilities in the same places: the version and **Report a bug** on wide windows, **Help** (except on the narrowest
 bars), **Preferences** and, on the desktop, the **Assistant** (**Ctrl+Shift+A**).
 
+The **+** in the project tab strip opens a **Start** tab. Choose **New Schematic**, **New PCB** or **Open Project** there; existing project tabs keep their current edits while you choose. Select a project tab to return to it. **Ctrl+N** opens a Start tab and **Ctrl+Shift+N** opens a new window at Start. On desktop, **File → New Project**, **Open…** and **Import…** open a separate PCBCraft window, leaving the current window and its project available. **File → New Window** opens a separate window at Start.
+
 **Report a bug**, **Help → Report an Issue…** and the report button in **About PCBCraft** open the same
 report form inside the app. Describe what happened, and optionally a summary, the steps to reproduce and the
 expected result. **Technical details** is filled in for you with the version, the desktop or browser host, the

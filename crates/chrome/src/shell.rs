@@ -1,6 +1,8 @@
 //! The parts of the window around the canvas: app bar, status bar, dialogs.
 
-use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Shape, Stroke, Ui, UiBuilder, vec2};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+};
 use solidcraft_ui_kit as kit;
 
 use crate::{fonts, theme::Tokens, titlebar};
@@ -76,21 +78,12 @@ fn app_bar_inner(
     utilities: impl FnOnce(&mut Ui, f32),
 ) {
     let t = Tokens::get();
-    let head_radius = if titlebar::is_maximized(ui) {
-        CornerRadius::ZERO
-    } else {
-        CornerRadius { nw: t.radius_md, ne: t.radius_md, sw: 0, se: 0 }
-    };
+    let head_radius = if titlebar::is_maximized(ui) { CornerRadius::ZERO } else { CornerRadius { nw: t.radius_md, ne: t.radius_md, sw: 0, se: 0 } };
     egui::Panel::top("chrome_app_bar")
         .exact_size(t.control_height + t.space_6)
         .resizable(false)
         .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(t.app_bar)
-                .corner_radius(head_radius)
-                .inner_margin(Margin::symmetric(t.space_8 as i8, t.space_2 as i8)),
-        )
+        .frame(Frame::new().fill(t.app_bar).corner_radius(head_radius).inner_margin(Margin::symmetric(t.space_8 as i8, t.space_2 as i8)))
         .show(ui, |ui| {
             egui::MenuBar::new()
                 .style(move |style: &mut egui::Style| {
@@ -143,12 +136,14 @@ fn app_bar_inner(
                             titlebar::drag_area(ui, title, "project");
                         }
                         ui.separator();
-                    } else if dirty && ((!show_title && compact) || (show_title && (compact || title_room <= t.space_24))) && title_room >= marker_room
+                    } else if dirty
+                        && ((!show_title && compact) || (show_title && (compact || title_room <= t.space_24)))
+                        && title_room >= marker_room
                     {
                         let (rect, _) = ui.allocate_exact_size(vec2(title_room.min(t.space_12), t.control_height), Sense::hover());
                         unsaved_marker(ui, rect, t);
                     }
-                    let mut tabs_area = ui.available_rect_before_wrap();
+                    let mut tabs_area = area;
                     tabs_area.max.x = (controls_left - drag_room).max(tabs_area.left());
                     let mut tabs_used_right = tabs_area.left();
                     if !compact && tabs_area.width() > t.space_24 {
@@ -159,7 +154,7 @@ fn app_bar_inner(
                         tabs_used_right = inner.response.rect.right().max(tabs_area.left());
                     }
                     if integrated {
-                        let mut gap = ui.available_rect_before_wrap();
+                        let mut gap = area;
                         gap.min.x = gap.min.x.max(tabs_used_right);
                         gap.max.x = controls_left;
                         titlebar::drag_area(ui, gap, "gap");
@@ -168,125 +163,244 @@ fn app_bar_inner(
         });
 }
 
-/// Draw the rounded project tab strip with `+` (new tab) and `×` (close tab) in the top bar.
+/// Draw the Chrome-style rounded-head project tab strip with `+` (new tab) and `×` (close tab).
+/// Tab widths scale dynamically with the available window width, and the rounded top-corner
+/// outline stays clearly visible in both light and dark themes.
 /// Publishes stable live MCP targets for each tab, close button, overflow list and new-tab button.
-pub fn project_tabs(ui: &mut Ui, tabs: &[ProjectTabItem<'_>], selected: Option<usize>, title_bar: bool) -> Vec<ProjectTabAction> {
-    use kit::app_bar::{self, DocTab, TabAction, TabHandles, TabStrip};
+pub fn project_tabs(ui: &mut Ui, tabs: &[ProjectTabItem<'_>], selected: Option<usize>, _title_bar: bool) -> Vec<ProjectTabAction> {
+    const MIN_TAB_W: f32 = 84.0;
+    const MAX_TAB_W: f32 = 240.0;
+    const PLUS_W: f32 = 28.0;
+    const MORE_W: f32 = 34.0;
+
     let t = Tokens::get();
-    let mut palette = solidcraft_theme::Tokens::get();
-    palette.app_bar_text = t.text;
-    palette.app_bar_tab_active = t.app_bar_tab;
-    palette.app_bar_hover = t.hover;
-    palette.app_bar_hover_strong = t.hover;
-    let _palette = solidcraft_theme::scoped_panel_tokens(palette);
     let rect = ui.available_rect_before_wrap();
     if !rect.is_positive() {
         return Vec::new();
     }
-    let mut strip = TabStrip {
-        tabs: tabs.iter().map(|tab| DocTab { name: tab.name, list_name: tab.name, dirty: tab.dirty, place: tab.place, ..Default::default() }).collect(),
-        selected: selected.unwrap_or(0),
-        shown_selected: selected,
-        pop_out: false,
-        title_bar,
-        double_click_renames: false,
-        rename: None,
-        menu: &[app_bar::TabMenuRow {
-            id: "close",
-            label: "Close",
-            key_on_selected: "",
-            needs_others: false,
-            needs_local_view: false,
-            needs_remote_view: false,
-            icon: "",
-            accent: None,
-            heading: false,
-            separator_before: false,
-            children: &[],
-            checked: false,
-            disabled_tip: None,
-        }],
-        close_name: "Close tab",
-        close_tip: "Close tab",
-        more_tip: "Open tabs",
-        new_tip: "New tab",
-        id: ui.make_persistent_id("project_tabs"),
-        handles: TabHandles {
-            tab: "project-tab:",
-            close: "project-close:",
-            more: "project-tabs-more",
-            new: "project-tab-new",
-            rename: "project-tab-rename",
-            menu_row: "project-tab-menu:",
-            more_row: "project-tab-more:",
-            view: "",
-            view_close: "",
-            view_new: "",
-            view_more: "",
-            view_collapse: "",
-            switcher: "",
-            file_drop: "",
-        },
-        views_as_tabs: false,
-        switcher_always: false,
-        clear_view_tabs: false,
-        view_text: app_bar::ViewText::default(),
-        view_menu: &[],
-        view_right_row: "",
-        view_rename_row: "",
-        view_rename: None,
-        plus_menu: &[],
-        layout_menu: &[],
-        view_layout: None,
-        layout_current: "",
-        layout_tip: "",
-        layout_fill: "",
-        layout_fill_heading: "",
-        switcher_menu: &[],
-        tear_off_below: 0.0,
+
+    let dark = t.app_bar.r() < 128;
+    let active_fill = if dark { t.app_bar_tab } else { t.panel };
+    let active_border = if dark { Color32::from_rgb(104, 114, 134) } else { Color32::from_rgb(172, 180, 196) };
+    let hover_border = t.border;
+    let head_radius = CornerRadius { nw: t.radius_md + 2, ne: t.radius_md + 2, sw: 0, se: 0 };
+
+    let n = tabs.len();
+    let avail = (rect.width() - PLUS_W).max(0.0);
+    let (first, shown, tab_w) = if n == 0 {
+        (0, 0, 0.0)
+    } else if (n as f32) * MIN_TAB_W <= avail {
+        (0, n, (avail / n as f32).clamp(MIN_TAB_W, MAX_TAB_W))
+    } else {
+        let tabs_avail = (avail - MORE_W).max(MIN_TAB_W);
+        let fit = (tabs_avail / MIN_TAB_W).floor().max(1.0) as usize;
+        let fit = fit.min(n);
+        let sel = selected.unwrap_or(0).min(n - 1);
+        let first = sel.saturating_sub(fit - 1).min(n - fit);
+        let w = (tabs_avail / fit as f32).clamp(MIN_TAB_W, MAX_TAB_W);
+        (first, fit, w)
     };
-    let events = app_bar::tabs(ui, &mut strip, rect, rect.left(), rect.right());
-    let mut used_right = rect.left();
-    for (index, tab) in tabs.iter().enumerate() {
-        if let Some(close_response) = ui.ctx().read_response(ui.scope_id().with(("doc_close", index))) {
-            crate::automation::publish(ui, &close_response, format!("project-close:{index}"));
+
+    let strip_id = ui.make_persistent_id("project_tabs");
+    let drag_id = strip_id.with("drag");
+    let menu_id = strip_id.with("menu");
+    let more_id = strip_id.with("more");
+
+    let (held_down, released, escape) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.key_pressed(egui::Key::Escape)));
+    let mut drag = ui.ctx().data(|d| d.get_temp::<(usize, f32)>(drag_id)).filter(|_| (held_down || released) && !escape);
+    let mut menu: Option<(usize, egui::Pos2)> = ui.ctx().data(|d| d.get_temp(menu_id));
+
+    let mut actions = Vec::new();
+    let tab_top = rect.top() + 3.0;
+    let tab_bottom = rect.bottom();
+    let x0 = rect.left() + 2.0;
+
+    for offset in 0..shown {
+        let i = first + offset;
+        let tab = &tabs[i];
+        let is_selected = selected == Some(i);
+        let left = x0 + (offset as f32) * tab_w;
+        let tr = egui::Rect::from_min_max(pos2(left, tab_top), pos2(left + tab_w - 2.0, tab_bottom));
+        let xr = egui::Rect::from_center_size(pos2(tr.right() - 13.0, tr.center().y), vec2(16.0, 16.0));
+        let over_close = ui.rect_contains_pointer(xr);
+
+        let resp = ui.interact(tr, ui.scope_id().with(("doc_tab", i)), Sense::click_and_drag());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, ui.is_enabled(), is_selected, tab.name));
+        crate::automation::publish(ui, &resp, format!("project-tab:{i}"));
+
+        if resp.drag_started_by(egui::PointerButton::Primary) && !over_close && n > 1 {
+            let grab = ui.ctx().pointer_latest_pos().map_or(0.0, |p| p.x - left);
+            drag = Some((i, grab));
         }
-        if let Some(response) = ui.ctx().read_response(ui.scope_id().with(("doc_tab", index))) {
-            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, ui.is_enabled(), selected == Some(index), tab.name));
-            crate::automation::publish(ui, &response, format!("project-tab:{index}"));
-            if selected == Some(index) && tab.dirty {
-                let marker_rect = egui::Rect::from_center_size(
-                    egui::pos2((response.rect.right() - 26.0).max(response.rect.left() + 4.0), response.rect.center().y),
-                    vec2(t.space_8, t.space_8),
-                );
+        if released
+            && let Some((from, _)) = drag
+            && from == i
+        {
+            if let Some(p) = ui.ctx().pointer_latest_pos() {
+                let target = (((p.x - x0) / tab_w).floor() as isize).clamp(0, (shown as isize) - 1) as usize + first;
+                if target != from {
+                    actions.push(ProjectTabAction::Reorder { from, to: target });
+                }
+            }
+            drag = None;
+        }
+
+        let lit = resp.hovered() || drag.is_some_and(|(from, _)| from == i);
+        let painter = ui.painter();
+        if is_selected {
+            painter.rect(tr, head_radius, active_fill, Stroke::new(1.25, active_border), StrokeKind::Inside);
+        } else if lit || resp.has_focus() {
+            painter.rect(tr, head_radius, t.hover, Stroke::new(1.0, hover_border), StrokeKind::Inside);
+        } else if offset + 1 < shown && selected != Some(i + 1) {
+            let div_x = tr.right() + 1.0;
+            painter.line_segment([pos2(div_x, tr.top() + 6.0), pos2(div_x, tr.bottom() - 6.0)], Stroke::new(1.0, t.border.gamma_multiply(0.7)));
+        }
+
+        let ink = if is_selected || lit { t.text } else { t.text_dim };
+        let font = if is_selected { fonts::semibold(t.font_button) } else { FontId::proportional(t.font_button) };
+        let mut text_left = tr.left() + 10.0;
+        if tab.dirty {
+            let dot_pos = pos2(text_left + 3.0, tr.center().y);
+            painter.circle_filled(dot_pos, 3.0, t.accent);
+            if is_selected {
+                let marker_rect = egui::Rect::from_center_size(dot_pos, vec2(t.space_8, t.space_8));
                 let marker = ui.interact(marker_rect, ui.scope_id().with("unsaved_project_tab"), Sense::hover());
                 marker.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Unsaved changes"));
                 marker.on_hover_text("Unsaved changes");
             }
-            used_right = used_right.max(response.rect.right());
+            text_left += 10.0;
+        }
+        let text_max_w = (xr.left() - 4.0 - text_left).max(8.0);
+        let galley = painter.layout_no_wrap(tab.name.to_owned(), font, ink);
+        let clip = egui::Rect::from_min_max(pos2(text_left, tr.top()), pos2(text_left + text_max_w, tr.bottom()));
+        painter.with_clip_rect(clip).galley(pos2(text_left, tr.center().y - galley.size().y / 2.0), galley, ink);
+
+        let show_close = is_selected || resp.hovered() || ui.rect_contains_pointer(tr);
+        let xresp = ui.interact(xr, ui.scope_id().with(("doc_close", i)), if show_close { Sense::click() } else { Sense::hover() });
+        xresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, show_close, "Close tab"));
+        crate::automation::publish(ui, &xresp, format!("project-close:{i}"));
+        if show_close {
+            if xresp.hovered() || xresp.has_focus() {
+                ui.painter().rect_filled(xr, t.radius_sm, t.hover);
+            }
+            let x_ink = if xresp.hovered() || xresp.has_focus() { t.text } else { t.text_dim };
+            let c = xr.center();
+            let s = Stroke::new(1.3, x_ink);
+            ui.painter().line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], s);
+            ui.painter().line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], s);
+        }
+
+        if resp.secondary_clicked() {
+            menu = Some((i, ui.ctx().pointer_interact_pos().unwrap_or(tr.left_bottom())));
+        }
+
+        let close_clicked = xresp.middle_clicked() || xresp.on_hover_text("Close tab").clicked() || resp.middle_clicked();
+        if close_clicked {
+            actions.push(ProjectTabAction::Close(i));
+        } else if resp.on_hover_text(tab.name).clicked() {
+            actions.push(ProjectTabAction::Select(i));
         }
     }
-    if let Some(new_response) = ui.ctx().read_response(ui.scope_id().with("doc_new")) {
-        new_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "New tab"));
-        crate::automation::publish(ui, &new_response, "project-tab-new");
-        used_right = used_right.max(new_response.rect.right() + t.space_4);
+
+    let mut x = x0 + (shown as f32) * tab_w;
+    if shown < n {
+        let mr = egui::Rect::from_center_size(pos2(x + 14.0, rect.center().y), vec2(24.0, 22.0));
+        let mresp = ui.interact(mr, ui.scope_id().with("doc_more"), Sense::click());
+        crate::automation::publish(ui, &mresp, "project-tabs-more");
+        if mresp.hovered() {
+            ui.painter().rect_filled(mr, t.radius_sm, t.hover);
+        }
+        ui.painter().text(mr.center(), Align2::CENTER_CENTER, format!("»{}", n - shown), FontId::proportional(t.font_small), t.text);
+        if mresp.clone().on_hover_text("Open tabs").clicked() {
+            let open = ui.ctx().data(|d| d.get_temp::<bool>(more_id).unwrap_or(false));
+            ui.ctx().data_mut(|d| d.insert_temp(more_id, !open));
+        }
+        if ui.ctx().data(|d| d.get_temp::<bool>(more_id).unwrap_or(false)) {
+            let mut picked = None;
+            let resp = kit::Container::new(ui.ctx(), kit::Surface::Popup)
+                .area(more_id.with("area"))
+                .fixed_pos(pos2(mr.left(), rect.bottom()))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    kit::menu::menu_frame(ui, |ui| {
+                        for (i, tab) in tabs.iter().enumerate() {
+                            let label = if tab.dirty { format!("{} •", tab.name) } else { tab.name.to_owned() };
+                            if kit::list_picker(ui, &format!("project-tab-more:{i}"), &label, selected == Some(i)).clicked() {
+                                picked = Some(i);
+                            }
+                        }
+                    });
+                });
+            let outside = ui.ctx().input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer() && !mresp.contains_pointer();
+            if picked.is_some() || outside {
+                ui.ctx().data_mut(|d| d.insert_temp(more_id, false));
+            }
+            if let Some(i) = picked {
+                actions.push(ProjectTabAction::Select(i));
+            }
+        }
+        x += MORE_W;
     }
-    if used_right > rect.left() {
-        let used = egui::Rect::from_min_max(rect.min, egui::pos2(used_right.min(rect.right()), rect.max.y));
-        ui.allocate_rect(used, Sense::hover());
-    }
-    let mut actions = Vec::new();
-    for action in events {
-        match action {
-            TabAction::Select(index) => actions.push(ProjectTabAction::Select(index)),
-            TabAction::Close(index) => actions.push(ProjectTabAction::Close(index)),
-            TabAction::Menu { tab, id } if id == "close" => actions.push(ProjectTabAction::Close(tab)),
-            TabAction::Reorder { from, to } => actions.push(ProjectTabAction::Reorder { from, to }),
-            TabAction::New => actions.push(ProjectTabAction::New),
-            TabAction::Maximize => actions.push(ProjectTabAction::Maximize),
-            _ => {}
+
+    if let Some((i, at)) = menu.filter(|(i, _)| *i < n) {
+        let mut close_chosen = false;
+        let resp = kit::Container::new(ui.ctx(), kit::Surface::Popup).area(menu_id.with("area")).fixed_pos(at).order(egui::Order::Foreground).show(
+            ui.ctx(),
+            |ui| {
+                kit::menu::menu_frame(ui, |ui| {
+                    if crate::MenuItem::new("Close").named("project-tab-menu:close").show(ui) {
+                        close_chosen = true;
+                    }
+                });
+            },
+        );
+        if close_chosen {
+            actions.push(ProjectTabAction::Close(i));
+        }
+        let outside = ui.ctx().input(|x| x.pointer.any_pressed()) && !resp.response.contains_pointer();
+        if close_chosen || outside || ui.ctx().input(|x| x.key_pressed(egui::Key::Escape)) {
+            menu = None;
         }
     }
+
+    ui.ctx().data_mut(|d| {
+        match drag {
+            Some(v) => {
+                d.insert_temp(drag_id, v);
+            }
+            None => {
+                d.remove::<(usize, f32)>(drag_id);
+            }
+        }
+        match menu {
+            Some(m) => {
+                d.insert_temp(menu_id, m);
+            }
+            None => {
+                d.remove::<(usize, egui::Pos2)>(menu_id);
+            }
+        }
+    });
+
+    let pr = egui::Rect::from_center_size(pos2(x + 14.0, rect.center().y), vec2(24.0, 24.0));
+    let presp = ui.interact(pr, ui.scope_id().with("doc_new"), Sense::click());
+    presp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "New tab"));
+    crate::automation::publish(ui, &presp, "project-tab-new");
+    if presp.hovered() || presp.has_focus() {
+        ui.painter().rect_filled(pr, t.radius_sm, t.hover);
+    }
+    let p_ink = if presp.hovered() || presp.has_focus() { t.text } else { t.text_dim };
+    let pc = pr.center();
+    let ps = Stroke::new(1.5, p_ink);
+    ui.painter().line_segment([pc + vec2(-5.0, 0.0), pc + vec2(5.0, 0.0)], ps);
+    ui.painter().line_segment([pc + vec2(0.0, -5.0), pc + vec2(0.0, 5.0)], ps);
+    if presp.on_hover_text("New tab").clicked() {
+        actions.push(ProjectTabAction::New);
+    }
+
+    let used_right = (pr.right() + t.space_4).min(rect.right());
+    let used = egui::Rect::from_min_max(rect.min, pos2(used_right.max(rect.left()), rect.max.y));
+    ui.allocate_rect(used, Sense::hover());
     actions
 }
 

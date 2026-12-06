@@ -58,8 +58,9 @@ consumes its editing keys in `library_editors/canvas.rs`. Consequences:
 
 ## Parts Library shortcuts
 
-On desktop, Parts Library uses the project File shortcuts. **Ctrl+N** starts a
-new project, **Ctrl+O** opens the project picker, and **Ctrl+Q** requests Quit.
+On desktop, Parts Library uses the project shortcuts. **Ctrl+N** opens a Start
+tab, **Ctrl+Shift+N** opens a new window at Start, **Ctrl+O** opens the project
+picker in a new window, and **Ctrl+Q** requests Quit.
 With a project open, **Ctrl+S** saves it and **Ctrl+Shift+S** opens Save As.
 **Ctrl+,** opens Preferences on desktop and in the browser.
 
