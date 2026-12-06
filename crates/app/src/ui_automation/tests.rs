@@ -269,7 +269,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
-    ("no_connect_check", |h| h.state_mut().inspect_no_connects()),
+    ("no_connect_check", |h| h.state_mut().run_erc()),
     ("sheet", |h| {
         let app = h.state_mut();
         app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
