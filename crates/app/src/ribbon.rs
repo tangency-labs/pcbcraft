@@ -65,7 +65,6 @@ enum Action {
     Subsheet,
     Wire,
     NoConnect,
-    NoConnectCheck,
     Bus,
     Label,
     Move,
@@ -180,11 +179,11 @@ const ANALYZE: &[Group] = &[
     Group {
         title: "Electrical",
         tools: &[
-            tool(Action::Erc, "ERC", Icon::Erc, "Electrical rule checking is not available yet.", None),
+            tool(Action::Erc, "ERC", Icon::Erc, "Run electrical rules check", None),
             tool(Action::Rules, "Rules", Icon::Rules, "Edit net classes, assignments and board defaults.", None),
             tool(Action::Annotate, "Annotate", Icon::Annotate, "Annotate schematic references", None),
         ],
-        extras: &[tool(Action::NoConnectCheck, "No-connect check", Icon::Erc, "Inspect unused pins, wire ends and marker conflicts", None)],
+        extras: &[],
     },
     Group {
         title: "Reports",
@@ -228,7 +227,7 @@ impl Action {
         matches!(
             self,
             Self::NoConnect
-                | Self::NoConnectCheck
+                | Self::Erc
                 | Self::Components
                 | Self::Rules
                 | Self::Ground
@@ -464,7 +463,7 @@ impl PcbApp {
             }
             Action::Wire => self.begin_wire(),
             Action::NoConnect => self.begin_no_connect(),
-            Action::NoConnectCheck => self.inspect_no_connects(),
+            Action::Erc => self.run_erc(),
             Action::Components => self.open_component_table(),
             Action::Move | Action::Rotate => {
                 if action == Action::Move
