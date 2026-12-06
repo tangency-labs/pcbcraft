@@ -575,381 +575,402 @@ impl PcbApp {
         let can_generate = can_stage && draft.generation_error.is_none();
 
         let dismissed = shell::scrolling_dialog_width(ctx, "library_pin_table", "Pin table preview", DIALOG_WIDTH, |ui| {
-            ui.label(shell::dim(
-                "Paste a CSV or TSV pin table or load a UTF-8 file to check it. Staging keeps the validated plan with this open symbol and creates no pins. Generate symbol replaces the symbol's units with one unit per table unit, as one undoable edit.",
-            ));
-            ui.add_space(tokens.space_8);
+            let outer_height = (ctx.content_rect().height() - tokens.form_header_height - 4.0 * tokens.space_16).max(0.0);
+            let footer_id = ui.make_persistent_id("pin_table_footer_height");
+            let reserved_footer = ui.data(|data| data.get_temp::<f32>(footer_id)).unwrap_or(tokens.form_footer_height + tokens.space_24);
+            let body_max_height = (outer_height - reserved_footer - tokens.space_16).max(80.0);
 
-            // Source table
-            library_workspace::heading(ui, "Source table");
-            ui.horizontal_wrapped(|ui| {
-                let load_label = if loading { "Loading file…" } else { "Load file…" };
-                if controls::form_button(ui, !loading && !IN_BROWSER, load_label, format!("{scope}:load")).clicked() {
-                    load_file = true;
-                }
-                if controls::form_button(ui, !draft.raw_text.is_empty() && !loading, "Clear", format!("{scope}:clear")).clicked() {
-                    clear_text = true;
-                }
-                ui.add_space(tokens.space_8);
-                // Auto names the detected delimiter only while it is the active choice; with an
-                // explicit delimiter selected it stays "Auto", so the option that restores detection
-                // remains recognisable.
-                let auto_label = if draft.delimiter == Delimiter::Auto && !is_empty {
-                    format!("Auto ({})", draft.preview.delimiter.label())
-                } else {
-                    Delimiter::Auto.label().to_owned()
-                };
-                let mut value = draft.delimiter.as_str().to_owned();
-                let options: Vec<(&str, String)> = Delimiter::ALL
-                    .iter()
-                    .map(|mode| (mode.as_str(), if *mode == Delimiter::Auto { auto_label.clone() } else { mode.label().to_owned() }))
-                    .collect();
-                ui.allocate_ui(egui::vec2(DELIMITER_WIDTH, tokens.control_height), |ui| {
-                    pcbcraft_chrome::properties::named_choice(
-                        ui,
-                        "Delimiter",
-                        "pin_table_delimiter",
-                        &mut value,
-                        &options,
-                        &format!("{scope}:delimiter"),
-                    );
-                });
-                if let Some(mode) = Delimiter::parse(&value).filter(|mode| *mode != draft.delimiter) {
-                    draft.delimiter = mode;
-                    changed = true;
-                }
-                if controls::named_checkbox(ui, &mut draft.has_header, "First row is header", format!("{scope}:header")).changed() {
-                    changed = true;
-                }
-            });
-            if IN_BROWSER {
-                ui.label(shell::dim("File loading is unavailable in the browser; paste CSV or TSV text below."));
-            } else if let Some(name) = &draft.source_name {
-                ui.label(shell::dim(format!("Loaded file: {name}")));
-            }
-            if let Some(io_error) = &draft.io_error {
-                ui.label(shell::error(io_error));
-            }
-            ui.add_space(tokens.space_4);
-            let source_label = ui.label(shell::dim(format!("Pin table text (CSV or TSV, up to {} KiB):", MAX_BYTES / 1024)));
-            // A visible field outline, like the app's other text fields; the multiline editor itself
-            // stays native for its hint, monospace text and Escape handling.
-            let field = egui::Frame::new()
-                .fill(tokens.field)
-                .stroke(egui::Stroke::new(1.0, tokens.border))
-                .corner_radius(tokens.control_radius)
-                .inner_margin(tokens.space_4);
-            field.show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("pin_table_source_scroll").max_height(132.0).show(ui, |ui| {
-                    let editor = egui::TextEdit::multiline(&mut draft.raw_text)
-                        .frame(egui::Frame::NONE)
-                        .id(source_id)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(5)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Paste CSV or TSV text here")
-                        .show(ui);
-                    // egui 0.37 wraps the text field's response in a WidgetAtomResponse; take the owned
-                    // inner Response, because `labelled_by` consumes it.
-                    let response = editor.response.response.labelled_by(source_label.id);
-                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:text"));
-                    if response.changed() {
-                        draft.source_name = None;
-                        draft.io_error = None;
-                        changed = true;
-                    }
-                })
-            });
-            if is_empty {
-                // An empty field shows the expected columns as a table, as import dialogs do.
-                ui.label(shell::dim("Expected columns, for example:"));
-                ui.allocate_ui(egui::vec2(ui.available_width(), EXAMPLE_HEIGHT), |ui| {
-                    ui.push_id("pin_table_example", |ui| {
-                        library_workspace::table(ui, &["Number", "Name", "Type", "Unit", "Side"], &example_rows(), |_| {});
-                    });
-                });
-            }
-
-            ui.add_space(tokens.space_12);
-
-            // Column mapping
-            ui.horizontal(|ui| {
-                library_workspace::heading(ui, "Column mapping");
-                ui.add_space(tokens.space_8);
-                if controls::form_button(ui, draft.preview.column_count > 0, "Auto-map columns", format!("{scope}:auto_map")).clicked() {
-                    auto_map = true;
-                }
-            });
-            if draft.preview.column_count == 0 {
-                ui.label(shell::dim("Paste or load a table to map its columns to pin fields."));
-            } else {
-                // `Choice::from_label` lays out each label and trigger in a nested `ui.horizontal`,
-                // which does not wrap inside `ui.horizontal_wrapped`. Split the five selectors into
-                // two explicit rows sized to the dialog width so the modal never widens past the
-                // viewport and clips left-aligned controls off the left edge.
-                let dropdown_width = ((ui.available_width() - 280.0) / 3.0).clamp(120.0, 168.0);
-                ui.horizontal(|ui| {
-                    if column_selector(ui, ColumnRole::Number, &draft.preview, &mut draft.mapping.number, true, dropdown_width, &scope) {
-                        draft.manual_mapping = true;
-                        changed = true;
-                    }
-                    if column_selector(ui, ColumnRole::Name, &draft.preview, &mut draft.mapping.name, false, dropdown_width, &scope) {
-                        draft.manual_mapping = true;
-                        changed = true;
-                    }
-                    if column_selector(
-                        ui,
-                        ColumnRole::ElectricalType,
-                        &draft.preview,
-                        &mut draft.mapping.electrical_type,
-                        false,
-                        dropdown_width,
-                        &scope,
-                    ) {
-                        draft.manual_mapping = true;
-                        changed = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if column_selector(ui, ColumnRole::Unit, &draft.preview, &mut draft.mapping.unit, false, dropdown_width, &scope) {
-                        draft.manual_mapping = true;
-                        changed = true;
-                    }
-                    if column_selector(ui, ColumnRole::Side, &draft.preview, &mut draft.mapping.side, false, dropdown_width, &scope) {
-                        draft.manual_mapping = true;
-                        changed = true;
-                    }
-                });
-            }
-
-            ui.add_space(tokens.space_12);
-
-            // Live preview
-            library_workspace::heading(ui, "Live preview");
-            let total_rows = draft.preview.rows.len();
-            let finding_count = draft.preview.findings.len();
-            let unit_count = draft.preview.units.len();
-            if is_empty {
-                ui.label(shell::dim("Paste or load a pin table to preview."));
-            } else {
-                let table_findings = draft.preview.table_finding_count();
-                let row_issue_count = draft.preview.rows_with_findings_count();
-                let ready_rows = if table_findings > 0 { 0 } else { draft.preview.valid_row_count };
-                ui.label(format!(
-                    "{total_rows} {} parsed · {ready_rows} ready · {finding_count} {} · {unit_count} {}",
-                    plural(total_rows, "row", "rows"),
-                    plural(finding_count, "finding", "findings"),
-                    plural(unit_count, "unit", "units"),
+            egui::ScrollArea::vertical().id_salt("pin_table_body").max_height(body_max_height).auto_shrink([false, true]).show(ui, |ui| {
+                pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
+                ui.label(shell::dim(
+                    "Paste a CSV or TSV pin table or load a UTF-8 file to check it. Staging keeps the validated plan with this open symbol and creates no pins. Generate symbol replaces the symbol's units with one unit per table unit, as one undoable edit.",
                 ));
+                ui.add_space(tokens.space_8);
 
-                if table_findings > 0 {
-                    ui.add_space(tokens.space_4);
-                    ui.label(shell::error(format!(
-                        "Table {} ({table_findings}) — fix before staging:",
-                        plural(table_findings, "finding", "findings"),
-                    )));
-                    for finding in draft.preview.findings.iter().filter(|finding| finding.row.is_none()) {
-                        ui.label(shell::error(format!("• {}", finding.message)));
+                // Source table
+                library_workspace::heading(ui, "Source table");
+                ui.horizontal_wrapped(|ui| {
+                    let load_label = if loading { "Loading file…" } else { "Load file…" };
+                    if controls::form_button(ui, !loading && !IN_BROWSER, load_label, format!("{scope}:load")).clicked() {
+                        load_file = true;
                     }
-                }
-
-                if !draft.preview.units.is_empty() {
-                    let unit_line = draft
-                        .preview
-                        .units
+                    if controls::form_button(ui, !draft.raw_text.is_empty() && !loading, "Clear", format!("{scope}:clear")).clicked() {
+                        clear_text = true;
+                    }
+                    ui.add_space(tokens.space_8);
+                    // Auto names the detected delimiter only while it is the active choice; with an
+                    // explicit delimiter selected it stays "Auto", so the option that restores detection
+                    // remains recognisable.
+                    let auto_label = if draft.delimiter == Delimiter::Auto && !is_empty {
+                        format!("Auto ({})", draft.preview.delimiter.label())
+                    } else {
+                        Delimiter::Auto.label().to_owned()
+                    };
+                    let mut value = draft.delimiter.as_str().to_owned();
+                    let options: Vec<(&str, String)> = Delimiter::ALL
                         .iter()
-                        .take(6)
-                        .map(|unit| {
-                            format!(
-                                "{} ({} {}, {} × {})",
-                                unit.unit,
-                                unit.pin_count,
-                                plural(unit.pin_count, "pin", "pins"),
-                                format_mm(unit.estimated_width_nm),
-                                format_mm(unit.estimated_height_nm),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    let suffix = if draft.preview.units.len() > 6 { format!(" · +{} more", draft.preview.units.len() - 6) } else { String::new() };
-                    ui.label(shell::dim(format!("Units: {unit_line}{suffix}")));
+                        .map(|mode| (mode.as_str(), if *mode == Delimiter::Auto { auto_label.clone() } else { mode.label().to_owned() }))
+                        .collect();
+                    ui.allocate_ui(egui::vec2(DELIMITER_WIDTH, tokens.control_height), |ui| {
+                        pcbcraft_chrome::properties::named_choice(
+                            ui,
+                            "Delimiter",
+                            "pin_table_delimiter",
+                            &mut value,
+                            &options,
+                            &format!("{scope}:delimiter"),
+                        );
+                    });
+                    if let Some(mode) = Delimiter::parse(&value).filter(|mode| *mode != draft.delimiter) {
+                        draft.delimiter = mode;
+                        changed = true;
+                    }
+                    if controls::named_checkbox(ui, &mut draft.has_header, "First row is header", format!("{scope}:header")).changed() {
+                        changed = true;
+                    }
+                });
+                if IN_BROWSER {
+                    ui.label(shell::dim("File loading is unavailable in the browser; paste CSV or TSV text below."));
+                } else if let Some(name) = &draft.source_name {
+                    ui.label(shell::dim(format!("Loaded file: {name}")));
+                }
+                if let Some(io_error) = &draft.io_error {
+                    ui.label(shell::error(io_error));
+                }
+                ui.add_space(tokens.space_4);
+                let source_label = ui.label(shell::dim(format!("Pin table text (CSV or TSV, up to {} KiB):", MAX_BYTES / 1024)));
+                // A visible field outline, like the app's other text fields; the multiline editor itself
+                // stays native for its hint, monospace text and Escape handling.
+                let field = egui::Frame::new()
+                    .fill(tokens.field)
+                    .stroke(egui::Stroke::new(1.0, tokens.border))
+                    .corner_radius(tokens.control_radius)
+                    .inner_margin(tokens.space_4);
+                field.show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("pin_table_source_scroll").max_height(132.0).show(ui, |ui| {
+                        let editor = egui::TextEdit::multiline(&mut draft.raw_text)
+                            .frame(egui::Frame::NONE)
+                            .id(source_id)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(5)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Paste CSV or TSV text here")
+                            .show(ui);
+                        // egui 0.37 wraps the text field's response in a WidgetAtomResponse; take the owned
+                        // inner Response, because `labelled_by` consumes it.
+                        let response = editor.response.response.labelled_by(source_label.id);
+                        pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:text"));
+                        if response.changed() {
+                            draft.source_name = None;
+                            draft.io_error = None;
+                            changed = true;
+                        }
+                    })
+                });
+                if is_empty {
+                    // An empty field shows the expected columns as a table, as import dialogs do.
+                    ui.label(shell::dim("Expected columns, for example:"));
+                    ui.allocate_ui(egui::vec2(ui.available_width(), EXAMPLE_HEIGHT), |ui| {
+                        ui.push_id("pin_table_example", |ui| {
+                            library_workspace::table(ui, &["Number", "Name", "Type", "Unit", "Side"], &example_rows(), |_| {});
+                        });
+                    });
                 }
 
-                let visible_count = draft.visible_row_count();
-                let pages = visible_count.div_ceil(ROWS_PER_PAGE).max(1);
-                draft.page = draft.page.min(pages.saturating_sub(1));
+                ui.add_space(tokens.space_12);
 
-                if total_rows > 0 {
-                    ui.horizontal_wrapped(|ui| {
-                        let filter_label = format!("Show findings only ({row_issue_count})");
-                        ui.add_enabled_ui(row_issue_count > 0, |ui| {
-                            if controls::named_checkbox(ui, &mut draft.findings_only, &filter_label, format!("{scope}:findings_only")).changed() {
-                                draft.page = 0;
-                            }
-                        });
-                        ui.add_space(tokens.space_8);
-                        if controls::form_button(ui, draft.page > 0, "Previous", format!("{scope}:previous")).clicked() {
-                            draft.page = draft.page.saturating_sub(1);
+                // Column mapping
+                ui.horizontal(|ui| {
+                    library_workspace::heading(ui, "Column mapping");
+                    ui.add_space(tokens.space_8);
+                    if controls::form_button(ui, draft.preview.column_count > 0, "Auto-map columns", format!("{scope}:auto_map")).clicked() {
+                        auto_map = true;
+                    }
+                });
+                if draft.preview.column_count == 0 {
+                    ui.label(shell::dim("Paste or load a table to map its columns to pin fields."));
+                } else {
+                    // `Choice::from_label` lays out each label and trigger in a nested `ui.horizontal`,
+                    // which does not wrap inside `ui.horizontal_wrapped`. Split the five selectors into
+                    // two explicit rows sized to the dialog width so the modal never widens past the
+                    // viewport and clips left-aligned controls off the left edge.
+                    let dropdown_width = ((ui.available_width() - 280.0) / 3.0).clamp(120.0, 168.0);
+                    ui.horizontal(|ui| {
+                        if column_selector(ui, ColumnRole::Number, &draft.preview, &mut draft.mapping.number, true, dropdown_width, &scope) {
+                            draft.manual_mapping = true;
+                            changed = true;
                         }
-                        ui.label(shell::dim(format!("Page {} of {} · {} shown", draft.page + 1, pages, visible_count)));
-                        if controls::form_button(ui, draft.page + 1 < pages, "Next", format!("{scope}:next")).clicked() {
-                            draft.page = draft.page.saturating_add(1);
+                        if column_selector(ui, ColumnRole::Name, &draft.preview, &mut draft.mapping.name, false, dropdown_width, &scope) {
+                            draft.manual_mapping = true;
+                            changed = true;
+                        }
+                        if column_selector(
+                            ui,
+                            ColumnRole::ElectricalType,
+                            &draft.preview,
+                            &mut draft.mapping.electrical_type,
+                            false,
+                            dropdown_width,
+                            &scope,
+                        ) {
+                            draft.manual_mapping = true;
+                            changed = true;
                         }
                     });
-
-                    let page_rows = visible_page_rows(&draft.preview, draft.findings_only, draft.page);
-                    let table_rows = preview_table_entries(&draft.preview, &page_rows);
-                    ui.allocate_ui(egui::vec2(ui.available_width(), 240.0), |ui| {
-                        ui.push_id(("pin_table_preview_rows", draft.findings_only, draft.page), |ui| {
-                            library_workspace::table(
-                                ui,
-                                &["Pin name", "Row", "Number", "Electrical type", "Unit", "Side", "Status"],
-                                &table_rows,
-                                |_| {},
-                            );
-                        });
+                    ui.horizontal(|ui| {
+                        if column_selector(ui, ColumnRole::Unit, &draft.preview, &mut draft.mapping.unit, false, dropdown_width, &scope) {
+                            draft.manual_mapping = true;
+                            changed = true;
+                        }
+                        if column_selector(ui, ColumnRole::Side, &draft.preview, &mut draft.mapping.side, false, dropdown_width, &scope) {
+                            draft.manual_mapping = true;
+                            changed = true;
+                        }
                     });
+                }
 
-                    let page_findings: Vec<_> =
-                        page_rows.iter().flat_map(|row| row.finding_indices.iter().filter_map(|&idx| draft.preview.findings.get(idx))).collect();
-                    if !page_findings.is_empty() {
+                ui.add_space(tokens.space_12);
+
+                // Live preview
+                library_workspace::heading(ui, "Live preview");
+                let total_rows = draft.preview.rows.len();
+                let finding_count = draft.preview.findings.len();
+                let unit_count = draft.preview.units.len();
+                if is_empty {
+                    ui.label(shell::dim("Paste or load a pin table to preview."));
+                } else {
+                    let table_findings = draft.preview.table_finding_count();
+                    let row_issue_count = draft.preview.rows_with_findings_count();
+                    let ready_rows = if table_findings > 0 { 0 } else { draft.preview.valid_row_count };
+                    ui.label(format!(
+                        "{total_rows} {} parsed · {ready_rows} ready · {finding_count} {} · {unit_count} {}",
+                        plural(total_rows, "row", "rows"),
+                        plural(finding_count, "finding", "findings"),
+                        plural(unit_count, "unit", "units"),
+                    ));
+
+                    if table_findings > 0 {
                         ui.add_space(tokens.space_4);
                         ui.label(shell::error(format!(
-                            "Row {} on this page ({} of {} total):",
-                            plural(page_findings.len(), "finding", "findings"),
-                            page_findings.len(),
-                            finding_count.saturating_sub(table_findings),
+                            "Table {} ({table_findings}) — fix before staging:",
+                            plural(table_findings, "finding", "findings"),
                         )));
-                        for finding in page_findings {
+                        for finding in draft.preview.findings.iter().filter(|finding| finding.row.is_none()) {
                             ui.label(shell::error(format!("• {}", finding.message)));
                         }
                     }
-                }
-            }
 
-            if let Some(diff) = &draft.diff {
-                ui.add_space(tokens.space_12);
-                library_workspace::heading(ui, "Changes against current symbol");
-                if diff.is_empty() {
-                    ui.label(shell::dim(format!("No pin changes against the current symbol ({} unchanged).", diff.unchanged_count)));
-                } else {
-                    let total_changes = diff.changes.len();
-                    ui.label(format!(
-                        "{total_changes} {} against the current symbol · {} modified · {} added · {} removed · {} unchanged",
-                        plural(total_changes, "change", "changes"),
-                        diff.modified_count,
-                        diff.added_count,
-                        diff.removed_count,
-                        diff.unchanged_count,
-                    ));
-                    if !diff.added_units.is_empty() || !diff.removed_units.is_empty() {
-                        let mut unit_parts = Vec::new();
-                        if !diff.added_units.is_empty() {
-                            unit_parts.push(format!("Added units: {}", diff.added_units.join(", ")));
-                        }
-                        if !diff.removed_units.is_empty() {
-                            unit_parts.push(format!("Removed units: {}", diff.removed_units.join(", ")));
-                        }
-                        ui.label(shell::dim(unit_parts.join(" · ")));
+                    if !draft.preview.units.is_empty() {
+                        let unit_line = draft
+                            .preview
+                            .units
+                            .iter()
+                            .take(6)
+                            .map(|unit| {
+                                format!(
+                                    "{} ({} {}, {} × {})",
+                                    unit.unit,
+                                    unit.pin_count,
+                                    plural(unit.pin_count, "pin", "pins"),
+                                    format_mm(unit.estimated_width_nm),
+                                    format_mm(unit.estimated_height_nm),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let suffix = if draft.preview.units.len() > 6 {
+                            format!(" · +{} more", draft.preview.units.len() - 6)
+                        } else {
+                            String::new()
+                        };
+                        ui.label(shell::dim(format!("Units: {unit_line}{suffix}")));
                     }
-                    if diff.has_terminal_number_changes {
-                        ui.label(shell::dim(
-                            "Terminal numbers changed (added or removed). Use Remap pins if renumbering existing terminals for placed copies.",
-                        ));
-                    }
-                    if !diff.changes.is_empty() {
-                        let diff_rows = diff_table_entries(diff);
-                        let table_height = ((diff_rows.len() as f32) * 24.0 + 36.0).min(156.0);
-                        ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
-                            ui.push_id("pin_table_diff_rows", |ui| {
-                                library_workspace::table(ui, &["Details", "Pin", "Change"], &diff_rows, |_| {});
+
+                    let visible_count = draft.visible_row_count();
+                    let pages = visible_count.div_ceil(ROWS_PER_PAGE).max(1);
+                    draft.page = draft.page.min(pages.saturating_sub(1));
+
+                    if total_rows > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            let filter_label = format!("Show findings only ({row_issue_count})");
+                            ui.add_enabled_ui(row_issue_count > 0, |ui| {
+                                if controls::named_checkbox(ui, &mut draft.findings_only, &filter_label, format!("{scope}:findings_only")).changed() {
+                                    draft.page = 0;
+                                }
+                            });
+                            ui.add_space(tokens.space_8);
+                            if controls::form_button(ui, draft.page > 0, "Previous", format!("{scope}:previous")).clicked() {
+                                draft.page = draft.page.saturating_sub(1);
+                            }
+                            ui.label(shell::dim(format!("Page {} of {} · {} shown", draft.page + 1, pages, visible_count)));
+                            if controls::form_button(ui, draft.page + 1 < pages, "Next", format!("{scope}:next")).clicked() {
+                                draft.page = draft.page.saturating_add(1);
+                            }
+                        });
+
+                        let page_rows = visible_page_rows(&draft.preview, draft.findings_only, draft.page);
+                        let table_rows = preview_table_entries(&draft.preview, &page_rows);
+                        ui.allocate_ui(egui::vec2(ui.available_width(), 240.0), |ui| {
+                            ui.push_id(("pin_table_preview_rows", draft.findings_only, draft.page), |ui| {
+                                library_workspace::table(
+                                    ui,
+                                    &["Pin name", "Row", "Number", "Electrical type", "Unit", "Side", "Status"],
+                                    &table_rows,
+                                    |_| {},
+                                );
                             });
                         });
-                        if diff.changes.len() > DIFF_PREVIEW_LIMIT {
-                            let remaining = diff.changes.len() - DIFF_PREVIEW_LIMIT;
-                            ui.label(shell::dim(format!("+{remaining} more {} not shown in this preview.", plural(remaining, "change", "changes"))));
+
+                        let page_findings: Vec<_> =
+                            page_rows.iter().flat_map(|row| row.finding_indices.iter().filter_map(|&idx| draft.preview.findings.get(idx))).collect();
+                        if !page_findings.is_empty() {
+                            ui.add_space(tokens.space_4);
+                            ui.label(shell::error(format!(
+                                "Row {} on this page ({} of {} total):",
+                                plural(page_findings.len(), "finding", "findings"),
+                                page_findings.len(),
+                                finding_count.saturating_sub(table_findings),
+                            )));
+                            for finding in page_findings {
+                                ui.label(shell::error(format!("• {}", finding.message)));
+                            }
                         }
                     }
                 }
-            }
 
-            ui.add_space(tokens.space_12);
-            ui.separator();
-
-            if let Some(confirm_error) = &draft.confirm_error {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(shell::error(confirm_error));
-                    if draft.revision_stale && controls::form_button(ui, true, "Refresh revision", format!("{scope}:refresh")).clicked() {
-                        refresh_revision = true;
+                if let Some(diff) = &draft.diff {
+                    ui.add_space(tokens.space_12);
+                    library_workspace::heading(ui, "Changes against current symbol");
+                    if diff.is_empty() {
+                        ui.label(shell::dim(format!("No pin changes against the current symbol ({} unchanged).", diff.unchanged_count)));
+                    } else {
+                        let total_changes = diff.changes.len();
+                        ui.label(format!(
+                            "{total_changes} {} against the current symbol · {} modified · {} added · {} removed · {} unchanged",
+                            plural(total_changes, "change", "changes"),
+                            diff.modified_count,
+                            diff.added_count,
+                            diff.removed_count,
+                            diff.unchanged_count,
+                        ));
+                        if !diff.added_units.is_empty() || !diff.removed_units.is_empty() {
+                            let mut unit_parts = Vec::new();
+                            if !diff.added_units.is_empty() {
+                                unit_parts.push(format!("Added units: {}", diff.added_units.join(", ")));
+                            }
+                            if !diff.removed_units.is_empty() {
+                                unit_parts.push(format!("Removed units: {}", diff.removed_units.join(", ")));
+                            }
+                            ui.label(shell::dim(unit_parts.join(" · ")));
+                        }
+                        if diff.has_terminal_number_changes {
+                            ui.label(shell::dim(
+                                "Terminal numbers changed (added or removed). Use Remap pins if renumbering existing terminals for placed copies.",
+                            ));
+                        }
+                        if !diff.changes.is_empty() {
+                            let diff_rows = diff_table_entries(diff);
+                            let table_height = ((diff_rows.len() as f32) * 38.0 + 56.0).min(212.0);
+                            ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
+                                ui.push_id("pin_table_diff_rows", |ui| {
+                                    library_workspace::table(ui, &["Details", "Pin", "Change"], &diff_rows, |_| {});
+                                });
+                            });
+                            if diff.changes.len() > DIFF_PREVIEW_LIMIT {
+                                let remaining = diff.changes.len() - DIFF_PREVIEW_LIMIT;
+                                ui.label(shell::dim(format!(
+                                    "+{remaining} more {} not shown in this preview.",
+                                    plural(remaining, "change", "changes"),
+                                )));
+                            }
+                        }
                     }
-                });
-                ui.add_space(tokens.space_4);
-            }
-
-            if draft.discard_prompt != DiscardPrompt::Hidden {
-                // The footer becomes the decision, so the question sits where the actions were.
-                let question = if has_staged {
-                    "Close without staging? Your pin-table edits will be lost. The previously staged plan stays on this symbol."
-                } else {
-                    "Close without staging? Your pin-table edits will be lost."
-                };
-                let prompt = ui.label(question);
-                ui.add_space(tokens.space_4);
-                ui.horizontal(|ui| {
-                    let keep = controls::form_button(ui, true, "Keep editing", format!("{scope}:keep"));
-                    if controls::form_button(ui, !loading, "Discard pin-table edits", format!("{scope}:discard")).clicked() {
-                        discard = true;
-                    }
-                    if draft.discard_prompt == DiscardPrompt::Opening {
-                        // Focus the safe answer so Enter or Space keeps the edits.
-                        keep.request_focus();
-                        prompt.scroll_to_me(Some(egui::Align::Center));
-                        draft.discard_prompt = DiscardPrompt::Shown;
-                    }
-                    if keep.clicked() {
-                        keep_editing = true;
-                    }
-                });
-            } else {
-                let readiness = if loading {
-                    "Loading pin-table file…".to_owned()
-                } else if can_stage {
-                    format!(
-                        "Ready to stage {total_rows} {} across {unit_count} {}.",
-                        plural(total_rows, "pin", "pins"),
-                        plural(unit_count, "unit", "units"),
-                    )
-                } else if is_empty {
-                    "Nothing to stage yet.".to_owned()
-                } else {
-                    format!("Resolve {finding_count} {} before staging.", plural(finding_count, "finding", "findings"))
-                };
-                ui.label(shell::dim(readiness));
-                if can_stage && let Some(error) = &draft.generation_error {
-                    ui.label(shell::dim(format!("Generate symbol is unavailable: {error}")));
                 }
-                ui.add_space(tokens.space_4);
-                // Footer order as in the shared form footer: the primary action at the right edge.
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), tokens.control_height),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        let stage_response = ui.add_enabled(can_stage, controls::action("Stage pin table", true));
-                        pcbcraft_chrome::automation::publish(ui, &stage_response, format!("{scope}:stage"));
-                        if stage_response.clicked() {
-                            stage = true;
+            });
+
+            let footer_height = ui.scope(|ui| {
+                ui.add_space(tokens.space_8);
+                ui.separator();
+
+                if let Some(confirm_error) = &draft.confirm_error {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(shell::error(confirm_error));
+                        if draft.revision_stale && controls::form_button(ui, true, "Refresh revision", format!("{scope}:refresh")).clicked() {
+                            refresh_revision = true;
                         }
-                        if controls::form_button(ui, can_generate, "Generate symbol", format!("{scope}:generate")).clicked() {
-                            generate = true;
+                    });
+                    ui.add_space(tokens.space_4);
+                }
+
+                if draft.discard_prompt != DiscardPrompt::Hidden {
+                    // The footer becomes the decision, so the question sits where the actions were.
+                    let question = if has_staged {
+                        "Close without staging? Your pin-table edits will be lost. The previously staged plan stays on this symbol."
+                    } else {
+                        "Close without staging? Your pin-table edits will be lost."
+                    };
+                    let prompt = ui.label(question);
+                    ui.add_space(tokens.space_4);
+                    ui.horizontal(|ui| {
+                        let keep = controls::form_button(ui, true, "Keep editing", format!("{scope}:keep"));
+                        if controls::form_button(ui, !loading, "Discard pin-table edits", format!("{scope}:discard")).clicked() {
+                            discard = true;
                         }
-                        if controls::form_button(ui, !loading, "Cancel", format!("{scope}:cancel")).clicked() {
-                            cancel = true;
+                        if draft.discard_prompt == DiscardPrompt::Opening {
+                            // Focus the safe answer so Enter or Space keeps the edits.
+                            keep.request_focus();
+                            prompt.scroll_to_me(Some(egui::Align::Center));
+                            draft.discard_prompt = DiscardPrompt::Shown;
                         }
-                        if has_staged && controls::form_button(ui, !loading, "Clear staged plan", format!("{scope}:clear_staged")).clicked() {
-                            clear_staged = true;
+                        if keep.clicked() {
+                            keep_editing = true;
                         }
-                    },
-                );
+                    });
+                } else {
+                    let readiness = if loading {
+                        "Loading pin-table file…".to_owned()
+                    } else if can_stage {
+                        format!(
+                            "Ready to stage {total_rows} {} across {unit_count} {}.",
+                            plural(total_rows, "pin", "pins"),
+                            plural(unit_count, "unit", "units"),
+                        )
+                    } else if is_empty {
+                        "Nothing to stage yet.".to_owned()
+                    } else {
+                        format!("Resolve {finding_count} {} before staging.", plural(finding_count, "finding", "findings"))
+                    };
+                    ui.label(shell::dim(readiness));
+                    if can_stage && let Some(error) = &draft.generation_error {
+                        ui.label(shell::dim(format!("Generate symbol is unavailable: {error}")));
+                    }
+                    ui.add_space(tokens.space_4);
+                    // Footer order as in the shared form footer: the primary action at the right edge.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), tokens.control_height),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let stage_response = ui.add_enabled(can_stage, controls::action("Stage pin table", true));
+                            pcbcraft_chrome::automation::publish(ui, &stage_response, format!("{scope}:stage"));
+                            if stage_response.clicked() {
+                                stage = true;
+                            }
+                            if controls::form_button(ui, can_generate, "Generate symbol", format!("{scope}:generate")).clicked() {
+                                generate = true;
+                            }
+                            if controls::form_button(ui, !loading, "Cancel", format!("{scope}:cancel")).clicked() {
+                                cancel = true;
+                            }
+                            if has_staged && controls::form_button(ui, !loading, "Clear staged plan", format!("{scope}:clear_staged")).clicked() {
+                                clear_staged = true;
+                            }
+                        },
+                    );
+                }
+            }).response.rect.height();
+            if (footer_height - reserved_footer).abs() >= 1.0 {
+                ui.data_mut(|data| data.insert_temp(footer_id, footer_height));
+                ui.ctx().request_repaint();
             }
 
             // The centred modal is placed from its previous frame's size and repaints by itself
@@ -1648,7 +1669,7 @@ mod tests {
         let side = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Side").rect();
         assert!(pin_number.min.x >= viewport.min.x && pin_number.max.x <= viewport.max.x);
         assert!(side.min.x >= viewport.min.x && side.max.x <= viewport.max.x);
-        assert_ne!(cancel, empty_cancel);
+        assert!(viewport.contains_rect(empty_cancel));
         h.run_steps(3);
         assert_eq!(h.get_by_label("Cancel").rect(), cancel);
     }
