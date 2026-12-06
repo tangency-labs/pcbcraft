@@ -112,7 +112,9 @@ wider copper and inside corners are unchanged. Thermal spokes narrower than the
 minimum width are removed as well, so keep the spoke width at least as large.
 A thermal zone whose minimum width exceeds its spoke width is still accepted,
 but Properties shows a warning beside the field and fill inspection lists it
-under the zone's `warnings` with reason `min_width_exceeds_spoke_width`.
+under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The
+warning compares the zone's own spoke width; a pad or footprint override wider
+than the minimum width keeps that pad's spokes.
 The default of 0 leaves existing fills unchanged.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
