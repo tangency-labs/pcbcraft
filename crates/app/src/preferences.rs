@@ -423,18 +423,31 @@ impl Preferences {
     /// themes (replacing one with the same ID) and use it. Returns the ID it is kept under; a file
     /// that does not read changes nothing.
     pub fn import_theme(&mut self, text: &str) -> Result<String, String> {
-        let theme = pcbcraft_chrome::theme::theme_files::parse(text)?;
-        let id = pcbcraft_chrome::theme::theme_files::add(&mut self.custom_themes, theme)?;
+        let id = self.keep_theme(text)?;
         self.select_theme(&id)?;
         Ok(id)
     }
 
-    /// Remove an imported theme. When it is in use, its base takes over.
+    /// Read a theme file's text as [`Self::import_theme`] does and keep it with the imported
+    /// themes without using it. Returns the ID it is kept under; a file that does not read
+    /// changes nothing.
+    pub fn keep_theme(&mut self, text: &str) -> Result<String, String> {
+        let theme = pcbcraft_chrome::theme::theme_files::parse(text)?;
+        pcbcraft_chrome::theme::theme_files::add(&mut self.custom_themes, theme)
+    }
+
+    /// Remove an imported theme. When it is in use, its file's dark or light base takes over,
+    /// even if [`Self::theme`] still names another base; removing one not in use changes nothing
+    /// else.
     pub fn remove_theme(&mut self, id: &str) -> Result<(), String> {
         let index = self.custom_themes.iter().position(|t| t.id == id).ok_or_else(|| format!("no imported theme `{id}`"))?;
+        let active_base = self.active_theme_file().filter(|file| file.id == id).map(|file| file.base.is_dark());
         self.custom_themes.remove(index);
         if self.theme_file.as_deref() == Some(id) {
             self.theme_file = None;
+        }
+        if let Some(dark) = active_base {
+            self.theme = if dark { ThemeChoice::Dark } else { ThemeChoice::Light };
         }
         Ok(())
     }
@@ -1272,6 +1285,31 @@ mod tests {
         assert_eq!((preferences.theme, preferences.theme_id()), (ThemeChoice::Dark, "dark"));
         assert!(preferences.remove_theme("nord").is_err(), "built-in themes cannot be removed");
         assert!(preferences.select_theme("no-such-theme").is_err());
+    }
+
+    /// Removing the imported theme in use hands over to that file's base, even when a Cancel
+    /// left `theme` naming the other base; removing one not in use leaves the theme alone.
+    #[test]
+    fn removing_the_theme_in_use_keeps_its_files_base() {
+        pcbcraft_chrome::theme::install_themes();
+        let dark_bench = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"dark","colors":{"panel":"#202020"}}"##;
+        let mut preferences = Preferences::default();
+        preferences.import_theme(BENCH).unwrap();
+        let kept = preferences.clone();
+        // A dark-based file replaces Bench, then Cancel restores `theme` but keeps the file.
+        preferences.import_theme(dark_bench).unwrap();
+        cancel(&kept, &mut preferences);
+        assert_eq!((preferences.theme, preferences.theme_id()), (ThemeChoice::Light, "bench"));
+        assert!(preferences.is_dark(None), "the replacement's dark base is in use");
+        preferences.remove_theme("bench").unwrap();
+        assert_eq!(preferences.theme_id(), "dark");
+
+        let other = r##"{"format":"solidcraft-theme/1","name":"Other","base":"light"}"##;
+        let mut preferences = Preferences { theme: ThemeChoice::System, ..Preferences::default() };
+        assert_eq!(preferences.keep_theme(other), Ok("other".into()));
+        assert_eq!(preferences.theme_id(), "system", "keeping a file does not use it");
+        preferences.remove_theme("other").unwrap();
+        assert_eq!((preferences.theme, preferences.custom_themes.len()), (ThemeChoice::System, 0));
     }
 
     /// Choosing a theme changes the interface palette at once. Cancel puts the previous choice

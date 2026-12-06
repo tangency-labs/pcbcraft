@@ -169,8 +169,10 @@ with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON 
 (at most 256 KiB) and uses it; a file that does not read is refused with the
 reason and changes nothing. Imported themes are kept with your
 preferences, so they also work in the browser, and stay imported when you
-cancel. Right-click an imported card and choose **Remove** to drop it; if it was
-in use, its light or dark base takes over.
+cancel. A file whose picker finishes after you close Preferences is kept but not
+used. Right-click an imported card and choose **Remove** to drop it; if it was
+in use, its light or dark base takes over. Removing is not undone by **Cancel**:
+to use that theme again, import its file again.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
 dialogs. The schematic, PCB, layer and stackup material colours keep PCBCraft's

@@ -420,6 +420,13 @@ impl Tokens {
         }
     }
 
+    /// PCBcraft's own Dark or Light palette for the current base, whatever theme file is applied.
+    /// The schematic canvas draws with it, so field text, wires, highlights and selection keep
+    /// colours chosen for that canvas rather than a theme's interface text and accent.
+    pub fn plain() -> Self {
+        if is_dark() { Self::dark() } else { Self::light() }
+    }
+
     /// PCBcraft's palette for `dark` with a shared theme's interface colours: panels, text,
     /// accents, fields, the Home page and paged windows take the theme's tokens. The schematic,
     /// board, stackup material and icon colours stay PCBcraft's own for that base, so layer
@@ -669,6 +676,8 @@ mod tests {
         assert_eq!(Tokens::get().panel, resolved.panel);
         assert_eq!(solidcraft_theme::Tokens::get().panel, resolved.panel);
         assert_eq!(ctx.global_style().visuals.panel_fill, resolved.panel);
+        assert_eq!(Tokens::plain(), Tokens::dark(), "the canvas keeps the plain palette of the base");
+        assert_ne!(Tokens::get().panel, Tokens::plain().panel);
         apply(&ctx, true);
         assert_eq!(Tokens::get(), Tokens::dark());
         assert_eq!(solidcraft_theme::custom(), None);

@@ -435,18 +435,27 @@ pub fn row_with_keywords<R>(ui: &mut Ui, label: &str, keywords: &[&str], control
             controls(ui)
         })
     };
-    let rect = inner.response.rect.expand2(vec2(t.space_6, t.space_2));
-    if cursor || reveal {
-        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.5, t.form_primary), StrokeKind::Outside);
-        if reveal {
-            ui.scroll_to_rect(rect, Some(Align::Center));
-            ui.ctx().request_repaint();
-        }
-        if cursor {
-            ui.scroll_to_rect(rect, None);
-        }
-    }
+    outline_hit(ui, inner.response.rect, cursor, reveal);
     Some(inner.inner)
+}
+
+/// Outline a row the search cursor is on or that a search result opened, and scroll it into
+/// view: a revealed row is centred and repainted until its moment passes, the cursor's row is
+/// only brought into view.
+fn outline_hit(ui: &Ui, row: Rect, cursor: bool, reveal: bool) {
+    if !(cursor || reveal) {
+        return;
+    }
+    let t = Tokens::get();
+    let rect = row.expand2(vec2(t.space_6, t.space_2));
+    ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.5, t.form_primary), StrokeKind::Outside);
+    if reveal {
+        ui.scroll_to_rect(rect, Some(Align::Center));
+        ui.ctx().request_repaint();
+    }
+    if cursor {
+        ui.scroll_to_rect(rect, None);
+    }
 }
 
 /// Count a searchable row and say whether to draw it: whether it is shown, whether this is a real
@@ -474,9 +483,10 @@ fn search_row(ui: &Ui, label: &str, keywords: &[&str]) -> (bool, bool, bool, boo
 
 /// A searchable label with a control below it across the whole form width, for a control too
 /// large for the label column, such as the theme browser. Search treats it as [`row_with_keywords`]
-/// does: during a probe or when it does not match, nothing is drawn and `None` is returned.
+/// does: during a probe or when it does not match, nothing is drawn and `None` is returned, and an
+/// opened search result is outlined and scrolled into view.
 pub fn wide_row<R>(ui: &mut Ui, label: &str, keywords: &[&str], control: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    let (show, real, cursor, _) = search_row(ui, label, keywords);
+    let (show, real, cursor, reveal) = search_row(ui, label, keywords);
     if !show || !real {
         return None;
     }
@@ -485,15 +495,7 @@ pub fn wide_row<R>(ui: &mut Ui, label: &str, keywords: &[&str], control: impl Fn
         ui.label(RichText::new(label).size(t.font_label).color(t.text));
         control(ui)
     });
-    if cursor {
-        ui.painter().rect_stroke(
-            inner.response.rect.expand2(vec2(t.space_6, t.space_2)),
-            t.radius_sm,
-            Stroke::new(1.5, t.form_primary),
-            StrokeKind::Outside,
-        );
-        ui.scroll_to_rect(inner.response.rect, None);
-    }
+    outline_hit(ui, inner.response.rect, cursor, reveal);
     Some(inner.inner)
 }
 

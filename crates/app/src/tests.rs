@@ -1032,6 +1032,64 @@ fn narrow_preferences_keep_theme_choices_available() {
     assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
 }
 
+/// An imported theme is used while Preferences is open, and re-importing it with new colours
+/// repaints the interface at once. A picker that finishes after Cancel only keeps its file.
+#[test]
+fn theme_imports_apply_while_open_and_are_only_kept_after_cancel() {
+    use pcbcraft_chrome::theme::theme_files;
+    let file =
+        |name: &str, panel: &str| format!(r##"{{"format":"solidcraft-theme/1","name":"{name}","base":"light","colors":{{"panel":"{panel}"}}}}"##);
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    let resolved_panel = |h: &Harness<'_, PcbApp>| theme_files::resolve(h.state().preferences().active_theme_file().unwrap()).panel;
+
+    h.state_mut().theme_import.stand_in().send(Ok(Some(file("Bench", "#f4efe2")))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().theme_id(), "bench");
+    let first = resolved_panel(&h);
+    assert_eq!(Tokens::get().panel, first);
+
+    // The same ID with new colours replaces the file and the interface follows.
+    h.state_mut().theme_import.stand_in().send(Ok(Some(file("Bench", "#d8e8f0")))).unwrap();
+    h.run();
+    let second = resolved_panel(&h);
+    assert_ne!(second, first);
+    assert_eq!(Tokens::get().panel, second);
+
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+    assert_eq!(Tokens::get(), Tokens::dark());
+
+    // A picker opened before Cancel that reports afterwards keeps the file without using it.
+    h.state_mut().theme_import.stand_in().send(Ok(Some(file("Late", "#e8e0f0")))).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+    let kept: Vec<_> = h.state().preferences().custom_themes.iter().map(|theme| theme.id.as_str()).collect();
+    assert_eq!(kept, ["bench", "late"]);
+}
+
+/// Opening the Theme search result from further down the page scrolls the theme picker back
+/// into view, as ordinary rows are.
+#[test]
+fn opening_the_theme_search_result_scrolls_the_picker_into_view() {
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    let card = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "System").rect();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Language").scroll_to_me();
+    h.run();
+    let search = h.get_by_label("Search settings").rect();
+    assert!(card(&h).bottom() < search.bottom(), "the picker scrolled out of view above the page: {:?}", card(&h));
+    h.get_by_label("Search settings").click();
+    h.run();
+    h.get_by_label("Search settings").type_text("palette");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    let shown = card(&h);
+    assert!(shown.top() >= search.bottom() && shown.bottom() <= 700.0, "the System card is in view: {shown:?}");
+}
+
 /// A click over the editor outside Preferences dismisses its draft and never reaches the editor.
 #[test]
 fn preferences_backdrop_cancels_without_activating_home() {

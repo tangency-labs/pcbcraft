@@ -540,8 +540,9 @@ pub struct PcbApp {
     /// Whether the browser's leave-page warning is on, once it has been set.
     #[cfg(target_arch = "wasm32")]
     leave_warning: Option<bool>,
-    /// The palette, theme file ID and zoom last applied, so they are set only when they change.
-    applied: Option<(bool, Option<String>, f32)>,
+    /// The palette, theme file and zoom last applied, so they are set only when they change. The
+    /// whole file is kept, so a re-imported theme with the same ID but new colours is applied.
+    applied: Option<(bool, Option<pcbcraft_chrome::theme::ThemeFile>, f32)>,
     /// The theme file picker Preferences › Appearance opened, until it reports.
     theme_import: theme_import::ThemeImport,
     /// Recovery snapshots of unsaved work and the opt-in timed save to the project.
@@ -3152,14 +3153,16 @@ impl PcbApp {
         self.preferences.panel_style.publish(ctx);
         let dark = self.preferences.is_dark(ctx.system_theme());
         let file = self.preferences.active_theme_file();
-        let applied = (dark, file.map(|f| f.id.clone()), self.preferences.zoom());
+        let zoom = self.preferences.zoom();
         if self.applied.is_none() {
             pcbcraft_chrome::install(ctx);
         }
-        if self.applied.as_ref() != Some(&applied) {
+        let same =
+            self.applied.as_ref().is_some_and(|(was_dark, was_file, was_zoom)| *was_dark == dark && was_file.as_ref() == file && *was_zoom == zoom);
+        if !same {
             theme::apply_theme(ctx, dark, file);
-            ctx.set_zoom_factor(applied.2);
-            self.applied = Some(applied);
+            ctx.set_zoom_factor(zoom);
+            self.applied = Some((dark, file.cloned(), zoom));
         }
     }
 
@@ -3170,12 +3173,21 @@ impl PcbApp {
         }
     }
 
-    /// Read a picked theme file into the preferences and use it, or say why it was refused.
-    /// A cancelled picker changes nothing.
+    /// Read a picked theme file into the preferences, or say why it was refused. It is used only
+    /// while Preferences is still open; once it has closed the file is just kept with the imported
+    /// themes. A cancelled picker changes nothing.
     fn poll_theme_import(&mut self) {
         match self.theme_import.poll() {
             Some(Ok(Some(text))) => {
-                if let Err(e) = self.preferences.import_theme(&text) {
+                // While Preferences is open the theme is used as a draft that Cancel can undo.
+                // After OK or Cancel the file is only kept, so a late picker never changes a
+                // theme the person already confirmed or cancelled.
+                let imported = if matches!(self.dialog, Dialog::Preferences(_)) {
+                    self.preferences.import_theme(&text)
+                } else {
+                    self.preferences.keep_theme(&text)
+                };
+                if let Err(e) = imported {
                     self.message = Some(format!("Theme import: {e}"));
                 }
             }
