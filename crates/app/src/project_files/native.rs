@@ -313,13 +313,8 @@ fn save_target(
     // Only archives can lack a manifest, and their save always adds it.
     let added_manifest = target.baseline.needs_manifest();
     let (snapshot, baseline, witness) = target.baseline.save_with_witness(snapshot, previous, checkpoint)?;
-    let target = Target {
-        baseline,
-        shown: target.shown,
-        added_manifest,
-        archive_cleanup: target.archive_cleanup,
-        published_archive: witness.map(Arc::new),
-    };
+    let target =
+        Target { baseline, shown: target.shown, added_manifest, archive_cleanup: target.archive_cleanup, published_archive: witness.map(Arc::new) };
     Ok(Outcome::Saved(Saved { snapshot, opened: None, upgrades: Upgrades::default(), target }, original))
 }
 
