@@ -255,8 +255,10 @@ fn contact_point(a: &CopperShape, b: &CopperShape) -> Option<Point> {
 }
 
 /// How far along a track (`ends`: centerline and half width) it first meets `obstacle`, as a
-/// fraction of its length; zero for objects that are not tracks. Where the exact interval is
-/// unavailable (arcs, resolved pads), the obstacle's nearest bounds corner along the track.
+/// fraction of its length in `[0, 1]`; zero for objects that are not tracks. Where the exact
+/// interval is unavailable (arcs, resolved pads), a point where both touch, projected onto the
+/// track. Bounds corners are only the last resort: a large obstacle's box can reach behind
+/// the track's start and would otherwise sort ahead of the copper the track starts on.
 fn along(ends: Option<([Point; 2], f64)>, obstacle: &CopperShape) -> f64 {
     let Some(([start, end], half_width)) = ends else { return 0. };
     if let CopperShape::Linear(contour) = obstacle
@@ -265,11 +267,13 @@ fn along(ends: Option<([Point; 2], f64)>, obstacle: &CopperShape) -> f64 {
         return first;
     }
     let (dx, dy) = ((end.x_nm - start.x_nm) as f64, (end.y_nm - start.y_nm) as f64);
+    let fraction = |x: f64, y: f64| (((x - start.x_nm as f64) * dx + (y - start.y_nm as f64) * dy) / (dx * dx + dy * dy).max(1.)).clamp(0., 1.);
+    let track = CopperShape::Linear(PadContour::capsule(start, end, half_width));
+    if let Some(point) = contact_point(&track, obstacle) {
+        return fraction(point.x_nm as f64, point.y_nm as f64);
+    }
     let [x0, y0, x1, y1] = obstacle.bounds();
-    [(x0, y0), (x0, y1), (x1, y0), (x1, y1)]
-        .map(|(x, y)| ((x - start.x_nm as f64) * dx + (y - start.y_nm as f64) * dy) / (dx * dx + dy * dy).max(1.))
-        .into_iter()
-        .fold(f64::INFINITY, f64::min)
+    [(x0, y0), (x0, y1), (x1, y0), (x1, y1)].map(|(x, y)| fraction(x, y)).into_iter().fold(f64::INFINITY, f64::min)
 }
 
 /// The contour form of a contact shape, for locating the point where two shapes meet.
@@ -277,5 +281,32 @@ fn contour(shape: &CopperShape) -> PadContour {
     match shape {
         CopperShape::Linear(contour) => contour.clone(),
         CopperShape::Arc(arc) => PadContour::from_arc(*arc),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::arc::{ArcTrack, Direction};
+
+    /// An arc whose box reaches behind the track's start but which touches the track only near
+    /// its middle sorts by that contact, not by its box.
+    #[test]
+    fn an_obstacle_reaching_behind_the_start_sorts_by_its_contact() {
+        let mm = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+        // A 7 mm radius arc over the top of (5, 7) mm meets the y = 0 track only near x = 5 mm.
+        let arc = ArcTrack {
+            id: Uuid::from_u128(1),
+            layer: Uuid::from_u128(2),
+            width_nm: 200_000,
+            center: mm(5, 7),
+            start: mm(-2, 7),
+            end: mm(12, 7),
+            direction: Direction::Clockwise,
+        };
+        let obstacle = CopperShape::Arc(ArcGeometry::from_track(&arc).unwrap());
+        assert!(obstacle.bounds()[0] < 0., "the arc's box reaches behind the track's start");
+        let t = along(Some(([mm(0, 0), mm(8, 0)], 100_000.)), &obstacle);
+        assert!((0.4..0.85).contains(&t), "sorted by the contact near x = 5 mm, got {t}");
     }
 }
