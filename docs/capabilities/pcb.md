@@ -279,6 +279,11 @@ a second connectivity graph. [Differential pair records](../formats/net-registry
 retain explicit positive and negative net UUIDs and stored review intent.
 [Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
 edit and remove them, with one Undo per change. Pairs do not affect routing yet.
+[Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
+persistent nets with an optional reference member and an absolute or reference-relative
+tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
+named refusals. They are saved in `board.json` without a format change and are not yet
+evaluated against routed lengths, checked by DRC or used by the router.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance

@@ -678,6 +678,24 @@ refuses marked objects; Move retains their marks. The diagnostic single-file
 encoder refuses test-point marks rather than dropping them. See
 [Test-point marks](../automation/board-commands.md#test-point-marks).
 
+### Matching groups
+
+Boards with authored [length-matching groups](matching-groups.md) store them
+in an optional `matching_groups` array, one group per line in UUID order. Each
+group has an `id`, a `name`, canonical `members` of the form
+`{"kind":"net","net":"<persistent net UUID>"}`, an optional `reference` member
+and a `tolerance` of kind `absolute` or `relative_to_reference` with a positive
+`length_nm`. Members must be nets of the board's net registry; a retired or
+ambiguous member keeps its UUID. The array is never stored empty, and removing
+the last group omits it, so a board without groups keeps its exact bytes.
+
+The array has no format number of its own and does not select a board format.
+Every current board header, `pcbcraft-board/59` to `pcbcraft-board/68`,
+accepts it as an optional member, following the optional lifecycle document
+under `pcbcraft-project/68`. Older headers, including 43 and 42, refuse it with
+an error naming the field, and builds that predate it refuse it as an unknown
+field rather than dropping it.
+
 ## Document ownership
 
 Plated slots and assembly label settings change the pinned footprint document,
