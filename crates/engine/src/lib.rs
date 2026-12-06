@@ -57,8 +57,8 @@ pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
-    UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH,
+    SET_VIA_SIZE, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -2899,6 +2899,45 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: REPLACE_TRACK_PATH,
+        title: "Replace Track Path",
+        summary: "Replace one connected run of track segments with a new path between the same two free ends, in one undo step. Refused with the board unchanged if the tracks are not one unbranched run on one layer, a segment is locked, the path does not start and end exactly at the run's free ends, or the new copper would join two different nets or enter a footprint rule area that forbids tracks. Returns the removed and added track IDs; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "tracks",
+                required: true,
+                summary: "Unique track segment UUIDs of one connected run; consecutive segments share an end point",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "points",
+                required: true,
+                summary: "Ordered path vertices in integer nanometers; the first and last must be the run's two free ends, in either order",
+                kind: ParamKind::TrackPath,
+            },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Copper layer UUID for the new path; omitted keeps the run's layer",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "width_nm",
+                required: false,
+                summary: "Track width in integer nanometers; omitted keeps the run's width, and a run of mixed widths needs it",
+                kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and report the replacement without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: MERGE_TRACKS,
         title: "Merge Tracks",
         summary: "Merge addressed collinear segments that share a free end, and stacked duplicates, on the same layer and width, in one undo step. The lowest UUID survives with the merged ends. Locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
@@ -4631,6 +4670,7 @@ impl Session {
             | ADD_VIA
             | MOVE_TRACKS
             | RESHAPE_TRACKS
+            | REPLACE_TRACK_PATH
             | MERGE_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
@@ -4988,6 +5028,9 @@ impl Session {
         if id == MERGE_TRACKS {
             return self.merge_tracks(params);
         }
+        if id == REPLACE_TRACK_PATH {
+            return self.replace_track_path(params);
+        }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
@@ -5328,6 +5371,7 @@ impl Session {
                 | ADD_VIA
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
+                | REPLACE_TRACK_PATH
                 | MERGE_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
@@ -5755,6 +5799,9 @@ impl Session {
             SET_VIA_PROTECTION => self.set_via_protection(params)?,
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
+            }
+            REPLACE_TRACK_PATH => {
+                self.replace_track_path(params)?;
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;

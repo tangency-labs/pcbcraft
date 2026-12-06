@@ -78,6 +78,8 @@ pub(crate) mod chains;
 mod locks;
 mod merge;
 pub mod preparation;
+mod replace_path;
+pub use replace_path::REPLACE_TRACK_PATH;
 pub mod replacements;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1782,6 +1784,10 @@ struct CandidateEdit {
     candidate: Option<Project>,
     added: BTreeSet<Uuid>,
     replacements: Option<BTreeMap<Uuid, Uuid>>,
+    /// The command's own reply, for commands that answer with one instead of the inspection.
+    report: Option<Value>,
+    /// A path replacement's contact check, run later in the copper job's budgeted phases.
+    contact_check: Option<replace_path::ContactCheck>,
 }
 
 /// Count-checked route input, still without sizes or allocated board item identities.
@@ -1900,6 +1906,9 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut tracks = project.board.tracks.clone();
     let mut vias = project.board.vias.clone();
     let mut added = BTreeSet::new();
+    let mut report = None;
+    let mut fragments = None;
+    let mut contact_check = None;
     let mut bent_drags = BTreeSet::new();
     if let Some(RouteAddition { mut layer, points, changes }) = route {
         let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
@@ -2002,12 +2011,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             assigned.insert(via.id);
         }
         if assigned.is_empty() {
-            return Ok(CandidateEdit { candidate: None, added: assigned, replacements: None });
+            return Ok(CandidateEdit { candidate: None, added: assigned, replacements: None, report: None, contact_check: None });
         }
         let mut next = next;
         std::sync::Arc::make_mut(&mut next.board).vias = vias;
         protect_locked(original, &next)?;
-        return Ok(CandidateEdit { candidate: Some(next), added: assigned, replacements: None });
+        return Ok(CandidateEdit { candidate: Some(next), added: assigned, replacements: None, report: None, contact_check: None });
     } else if command == MOVE_TRACKS {
         let moved_tracks = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         let moved_vias = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
@@ -2044,6 +2053,11 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             }
         }
         added.extend(unique);
+    } else if command == REPLACE_TRACK_PATH {
+        let replaced = replace_path::replace(project, &mut tracks, params, &mut added)?;
+        report = Some(replaced.report);
+        fragments = replaced.origins;
+        contact_check = Some(replaced.contacts);
     } else if command == SET_TRACK_WIDTH {
         let changed = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         if changed.is_empty() {
@@ -2092,13 +2106,13 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     };
     validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
     if tracks == project.board.tracks && vias == project.board.vias {
-        return Ok(CandidateEdit { candidate: None, added, replacements });
+        return Ok(CandidateEdit { candidate: None, added, replacements, report, contact_check });
     }
     let mut next = project.clone();
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
-    if let Some(origins) = &replacements
+    if let Some(origins) = replacements.as_ref().or(fragments.as_ref())
         && let Some(nets) = board.local_nets.with_track_fragments(origins)
     {
         board.local_nets = std::sync::Arc::new(nets);
@@ -2112,7 +2126,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         size_from_zone_net(&mut next, via, address, params)?;
     }
     protect_locked(project, &next)?;
-    Ok(CandidateEdit { candidate: Some(next), added, replacements })
+    Ok(CandidateEdit { candidate: Some(next), added, replacements, report, contact_check })
 }
 
 /// Give a via that took a zone's net the default dimensions of that net's class policy, as an
