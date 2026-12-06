@@ -299,7 +299,7 @@ mod tests {
         let (mut s, board, footprint) = session_with_definition(definition, 2);
         // Inject an unrepresentable relative paste ratio on the polygon pad directly into the snapshot.
         let mut snapshot = s.snapshot().unwrap();
-        let b = Arc::make_mut(&mut snapshot.board);
+        let b = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
         for def in b.definitions.values_mut() {
             let def = Arc::make_mut(def);
             def.pads[0].process = Some(Process { paste_ratio_ppm: Some(-100_000), ..Process::default() });
@@ -348,8 +348,8 @@ mod tests {
         smd.process = Some(Process { paste_margin_nm: Some(-300_000), ..Process::default() });
         definition.pads.push(smd);
 
-        let (s, board, footprint) = session_with_definition(definition, 2);
-        let inspect = |pad: &str, side: &str| {
+        let (mut s, board, footprint) = session_with_definition(definition, 2);
+        let mut inspect = |pad: &str, side: &str| {
             s.execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":pad},"side":side})).unwrap()["openings"]
                 .clone()
         };

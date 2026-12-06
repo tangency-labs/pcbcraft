@@ -3635,7 +3635,7 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
         SessionScope,
         authoring::{Item, Kind},
         board::{
-            definition::{CopperBinding, PadShape, RectPad, WINDOWED_PASTE_FORMAT},
+            definition::{CopperBinding, PadShape, RectPad},
             pad_process::Process,
             padstack::{LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
         },
@@ -3643,7 +3643,7 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
     };
 
     let mut definition = Item::new(Kind::Footprint)?.footprint()?;
-    definition.format = WINDOWED_PASTE_FORMAT.into();
+    definition.format = "pcbcraft-footprint/15".into();
     definition.library = "opening-fixture".into();
     definition.id = "openings-all".into();
     definition.process = Some(Process { mask_margin_nm: Some(50_000), paste_ratio_ppm: Some(-100_000), ..Process::default() });
