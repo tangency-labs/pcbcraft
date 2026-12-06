@@ -220,6 +220,28 @@ colour, library-editor and Assistant configuration dialogs inherit this host.
 Long bodies scroll within the viewport below the fixed title. Each caller
 retains its validation, focus, actions and document or connection lifecycle.
 
+### Moving dialogs
+
+Every dialog drawn through these chrome adapters can be moved by dragging its
+title bar (#1031). The title bar is the card's top `kit::header_height()` band,
+which each shared header fills. A press that starts on a header control, such as
+the close button, does not move the card, and fields and buttons in the body keep
+their own presses. The card stays inside the window, including after the window
+shrinks; a card larger than the window on one axis keeps the host's leading-edge
+placement there. The position is kept per dialog for the session and is not
+saved, so a reopened dialog returns where it was left.
+
+The pinned `ModalHost` anchors egui's modal area at the viewport centre and
+exposes neither the area nor a position, and the toolkit's movable `Window` is
+not modal. `crates/chrome/src/movable_modal.rs` therefore gives the host a
+frameless body and draws the dialog's frame inside it at the dragged offset, with
+transparent padding on the opposite side so the host's centred area still
+contains the card. The host keeps drawing the backdrop and owns focus, Escape and
+input shielding. A click in the padding beside a moved card is reported as a
+backdrop click. Widgets keep their real screen positions, so `ui.handles` targets
+stay correct after a move. A position option on `ModalHost` upstream would let
+the adapter drop the padding.
+
 Ordinary command buttons and checkboxes use the shared toolkit through the
 chrome control adapter, including Assistant permissions/configuration, library
 authoring, Board Setup and clipboard options. Enabled and sized action layouts

@@ -1,7 +1,7 @@
 //! Craft catalog and property forms share the source manager's header, body and footer rhythm.
 use crate::{Tokens, fonts};
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use solidcraft_ui_kit::{self as kit, Container, Surface, Window};
+use solidcraft_ui_kit::{self as kit, Window};
 
 /// A shared explicit placement choice keeps compact and expanded catalogs in agreement.
 pub fn repeat_placement(ui: &mut Ui, repeat: &mut bool) -> egui::Response {
@@ -30,7 +30,7 @@ pub fn parts_form(ctx: &egui::Context, enabled: bool, active: bool, repeat: &mut
     let mut closed = false;
     let mut compact = false;
     let mut libraries = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         if !active {
             ui.disable();
         }
@@ -135,7 +135,7 @@ pub fn property_form_enabled(
     let id = egui::Id::unique(id);
     let window = Window::new(id, "settings", title).fields().actions(primary, "Cancel", None);
     let frame = kit::navigation_popup_frame().inner_margin(0);
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         ui.set_width(width.min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0)));
         let field_style = ui.style().clone();
         let result = window.content(
@@ -164,7 +164,7 @@ pub fn footprint_form(ctx: &egui::Context, enabled: bool, place: Option<bool>, a
     let id = egui::Id::unique("footprint_assignment");
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let mut closed = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         let width = 1160.0_f32.min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
         ui.set_width(width);
         let field_style = ui.style().clone();
@@ -266,7 +266,7 @@ pub fn settings_form_width(
     }
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let mut closed = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         let width = width.max(0.).min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
         ui.set_width(width);
         let field_style = ui.style().clone();

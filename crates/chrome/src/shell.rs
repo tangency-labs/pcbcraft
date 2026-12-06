@@ -246,12 +246,12 @@ fn modal_width<T>(
     add: impl FnOnce(&mut Ui, &mut T),
     footer: Option<impl FnOnce(&mut Ui, &mut T)>,
 ) -> bool {
-    use solidcraft_ui_kit::{self as kit, Container, Surface};
+    use solidcraft_ui_kit as kit;
     let t = Tokens::get();
     let backdrop_closes = footer.is_none();
     let mut closed = false;
     let frame = kit::navigation_popup_frame().inner_margin(0);
-    let modal = Container::new(ctx, Surface::Window).modal(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, egui::Id::unique(id), frame, |ui| {
         let width = (width + 2.0 * t.space_16).min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
         ui.set_width(width);
         let field_style = ui.style().clone();
@@ -336,10 +336,10 @@ pub enum SaveDecision {
 /// available. An unowned Enter never approves a choice.
 pub fn save_changes(ctx: &egui::Context, title: &str, message: &str, offer_save: bool, save_enabled: bool) -> Option<SaveDecision> {
     let t = Tokens::get();
-    use solidcraft_ui_kit::{self as kit, Container, Surface};
+    use solidcraft_ui_kit as kit;
     let mut closed = false;
     let frame = kit::navigation_popup_frame().inner_margin(0);
-    let modal = Container::new(ctx, Surface::Window).modal(egui::Id::unique("save_changes")).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, egui::Id::unique("save_changes"), frame, |ui| {
         let width = (t.form_card_width * 1.75).min((ctx.content_rect().width() - 2. * t.space_16).max(0.));
         ui.set_width(width);
         kit::scope(ui, |ui| {
