@@ -65,6 +65,8 @@ impl Session {
 /// cleanup previews cache no proposal, and zone fill inspection starts no pour. The symbol
 /// overlap check only measures drawings in the open snapshot.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
+/// Relation listing and the reference feature catalog only resolve the open board's relations and native
+/// features; relation previews, Apply and Cancel stay edit-only because they hold or spend a review token.
 /// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
 /// sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut mutate state.
 /// MCP also returns these read commands' own replies when a caller suppresses inspection.
@@ -127,6 +129,8 @@ pub fn is_read_command(id: &str) -> bool {
             | check::CHECK
             | sources::lifecycle::LOOKUP
             | sources::lifecycle::INSPECT
+            | board::relations::commands::LIST
+            | board::relations::commands::FEATURES
     )
 }
 

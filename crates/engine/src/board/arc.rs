@@ -337,9 +337,9 @@ impl Session {
         let diff =
             json!({"board":target.board,"before":before,"after":arcs,"changed":changed,"dry_run":dry_run,"geometry_supported":arcs.is_empty()});
         if changed {
-            let (next, highest) = self.prepare_change(crate::clipboard::validate_candidate(next)?)?;
+            let prepared = self.prepare_change(crate::clipboard::validate_candidate(next)?)?;
             if !dry_run {
-                self.publish_prepared_change(next, highest);
+                self.publish(prepared);
             }
         }
         Ok(json!({"revision":self.revision(),"arc_tracks":diff}))

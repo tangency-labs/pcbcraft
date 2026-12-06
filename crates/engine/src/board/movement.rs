@@ -236,7 +236,10 @@ impl Session {
             board.vias = vias;
         }
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs(next)
+        self.change_with_checked_arcs_and_poses(
+            next,
+            plan.items.footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")),
+        )
     }
 }
 
