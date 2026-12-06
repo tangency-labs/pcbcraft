@@ -1014,7 +1014,9 @@ impl CopperEditJob {
                     let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
                     let members = builder.members();
                     let items = CopperItems { lands, tracks, vias, arcs: &[] };
-                    if !allow_overlap && let Some(join) = short_from_members(candidate, items, &members, &self.added, &BTreeSet::new(), None, None) {
+                    if !allow_overlap
+                        && let Some(join) = short_from_members(candidate, items, &members, &self.added, &BTreeSet::new(), None, None, &self.route)
+                    {
                         let error = join.refuse(|a, b| format!("this track would connect nets {a} and {b}"), &self.route);
                         reject_short(defer_short, &mut self.deferred_short, error)?;
                     }
@@ -1063,7 +1065,7 @@ impl CopperEditJob {
                     let mut members = builder.finish_members();
                     let items = CopperItems { lands, tracks, vias, arcs: &[] };
                     if let Some(join) =
-                        short_from_members(candidate, items, &members, &self.added, &self.moved_footprints, None, self.pad_ties.as_ref())
+                        short_from_members(candidate, items, &members, &self.added, &self.moved_footprints, None, self.pad_ties.as_ref(), &self.route)
                     {
                         return Err(join.refuse(|a, b| format!("this move would connect nets {a} and {b}"), &self.route));
                     }
@@ -1154,7 +1156,8 @@ impl CopperEditJob {
                     let merged = builder.finish_members();
                     let items = CopperItems { lands, tracks: view.tracks(), vias: view.vias(), arcs: &[] };
                     if !allow_overlap
-                        && let Some(join) = short_from_members(project, items, &merged, &self.added, &BTreeSet::new(), None, self.pad_ties.as_ref())
+                        && let Some(join) =
+                            short_from_members(project, items, &merged, &self.added, &BTreeSet::new(), None, self.pad_ties.as_ref(), &self.route)
                     {
                         let error = join.refuse(|a, b| format!("This copper would connect nets {a} and {b}."), &self.route);
                         reject_short(defer_short, &mut self.deferred_short, error)?;
