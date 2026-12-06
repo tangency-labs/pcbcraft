@@ -445,25 +445,26 @@ pub(super) fn default_color(view: BoardView<'_>, layer: &Layer) -> egui::Color32
     match layer.side {
         Some(Side::Front) => scheme.copper_front,
         Some(Side::Back) => scheme.copper_back,
-        None => {
-            let inner = view
-                .setup()
-                .map(|setup| {
-                    setup
-                        .stackup()
-                        .strata
-                        .iter()
-                        .filter_map(|stratum| {
-                            let pcbcraft_engine::board::setup::Stratum::Copper { layer, .. } = stratum else { return None };
-                            setup.layers().iter().find(|item| item.id == *layer && item.side.is_none()).map(|item| item.id)
-                        })
-                        .position(|id| id == layer.id)
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0);
-            scheme.inner(inner)
-        }
+        None => scheme.inner(inner_position(view, layer)),
     }
+}
+
+/// Where an inner copper layer sits among the inner layers, from 0 for Inner 1 below the front.
+/// A layer missing from the stackup, or a board without one, counts as Inner 1.
+pub(crate) fn inner_position(view: BoardView<'_>, layer: &Layer) -> usize {
+    view.setup()
+        .and_then(|setup| {
+            setup
+                .stackup()
+                .strata
+                .iter()
+                .filter_map(|stratum| {
+                    let pcbcraft_engine::board::setup::Stratum::Copper { layer, .. } = stratum else { return None };
+                    setup.layers().iter().find(|item| item.id == *layer && item.side.is_none()).map(|item| item.id)
+                })
+                .position(|id| id == layer.id)
+        })
+        .unwrap_or(0)
 }
 
 /// Canonical opaque sRGB input shared by the dialog and live presentation command.

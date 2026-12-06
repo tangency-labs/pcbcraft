@@ -46,7 +46,7 @@ fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
             egui::Shape::LineSegment { points, stroke }
                 if shape.clip_rect == canvas
                     && stroke.width == 1.
-                    && stroke.color == pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.55) =>
+                    && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest.gamma_multiply(0.55) =>
             {
                 Some(*points)
             }
@@ -292,7 +292,7 @@ fn ratsnest_projects_accepted_pad_centers_and_recomputes_after_move_and_undo() {
     let mut h = board(true);
     assert_eq!(airwires(&h).len(), 1);
     h.get_by_label("Board Outline · 1 airwire");
-    let wire_index = h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.width == 1. && stroke.color == pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.55))).unwrap();
+    let wire_index = h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.width == 1. && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest.gamma_multiply(0.55))).unwrap();
     let pad_index = h
         .output()
         .shapes

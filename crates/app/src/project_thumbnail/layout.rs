@@ -20,9 +20,11 @@ const OPENING_POINTS: usize = 34;
 /// Explicit layer roles, resolved to the active board palette at paint time.
 #[derive(Clone, Copy, Debug)]
 enum Ink {
-    Copper(Option<Side>),
+    /// Copper on a side, or (`None`) on the inner layer at this position from 0 for Inner 1.
+    Copper(Option<Side>, usize),
     Through,
-    Technical(board::GraphicStyle),
+    /// A technical layer on the front (`true`) or back.
+    Technical(board::GraphicStyle, bool),
     Outline,
 }
 
@@ -30,9 +32,17 @@ impl Ink {
     /// Resolve the saved layer role in the current canvas scheme.
     fn color(self) -> Color32 {
         match self {
-            Self::Copper(side) => board::copper_color(side.map(|side| side == Side::Front)),
+            Self::Copper(Some(side), _) => board::copper_color(Some(side == Side::Front)),
+            Self::Copper(None, inner) => pcbcraft_chrome::canvas_scheme::active().inner(inner),
             Self::Through => pcbcraft_chrome::canvas_scheme::active().through_hole_pad,
-            Self::Technical(style) => board::graphic_color(style),
+            Self::Technical(style, front) => {
+                let s = pcbcraft_chrome::canvas_scheme::active();
+                match style {
+                    board::GraphicStyle::Silkscreen => s.silkscreen.side(front),
+                    board::GraphicStyle::Fabrication => s.fabrication.side(front),
+                    board::GraphicStyle::Courtyard => s.courtyard.side(front),
+                }
+            }
             Self::Outline => pcbcraft_chrome::canvas_scheme::active().outline,
         }
     }
@@ -68,7 +78,7 @@ impl Path {
             }
         }
         if let Some(width) = self.width {
-            let minimum = if matches!(self.ink, Ink::Copper(_)) { 0.7 } else { 0.5 };
+            let minimum = if matches!(self.ink, Ink::Copper(..)) { 0.7 } else { 0.5 };
             board::physical_stroke(p, &points, self.closed, (width * scale).max(minimum), color);
         } else if self.fill.is_none() {
             board::drawing(p, points, self.closed, None, false, false, color);
@@ -131,11 +141,14 @@ impl Thumbnail {
         let mut thumb = Self { bounds: Rect::NOTHING, paths: Vec::new(), openings: Vec::new(), markers: Vec::new(), points: 0 };
         let layers = view.layers();
         let layer = |id| layers.iter().find(|layer| layer.id == id);
+        let copper =
+            |id| layer(id).map_or(Ink::Copper(None, 0), |layer| Ink::Copper(layer.side, crate::board_appearance::inner_position(view, layer)));
+        let front = |layer: &pcbcraft_engine::board::setup::Layer| layer.side != Some(Side::Back);
         for drawing in view.drawings().into_iter().filter(|drawing| drawing.text.is_none()) {
             let Some(layer) = layer(drawing.layer) else { continue };
             let ink = match layer.purpose {
                 LayerPurpose::Outline => Ink::Outline,
-                LayerPurpose::Silkscreen => Ink::Technical(board::GraphicStyle::Silkscreen),
+                LayerPurpose::Silkscreen => Ink::Technical(board::GraphicStyle::Silkscreen, front(layer)),
                 _ => continue,
             };
             let fill = if drawing.filled {
@@ -159,17 +172,11 @@ impl Thumbnail {
                 closed: false,
                 width: Some(length_mm(track.width_nm)),
                 fill: None,
-                ink: Ink::Copper(layer(track.layer).and_then(|layer| layer.side)),
+                ink: copper(track.layer),
             })?;
         }
         for arc in view.arc_tracks() {
-            thumb.push(Path {
-                points: arc_points(arc)?,
-                closed: false,
-                width: Some(length_mm(arc.width_nm)),
-                fill: None,
-                ink: Ink::Copper(layer(arc.layer).and_then(|layer| layer.side)),
-            })?;
+            thumb.push(Path { points: arc_points(arc)?, closed: false, width: Some(length_mm(arc.width_nm)), fill: None, ink: copper(arc.layer) })?;
         }
         for footprint in view.footprints() {
             let start = thumb.points;
@@ -184,15 +191,15 @@ impl Thumbnail {
                     closed: graphic.closed,
                     width: graphic.stroke_nm.map(length_mm),
                     fill: None,
-                    ink: Ink::Technical(style),
+                    ink: Ink::Technical(style, graphic.side == Side::Front),
                 })?;
             }
             for graphic in footprint.user_graphics {
                 let Some(layer) = layer(graphic.layer) else { continue };
                 let ink = match layer.purpose {
                     LayerPurpose::Outline => Ink::Outline,
-                    LayerPurpose::Silkscreen => Ink::Technical(board::GraphicStyle::Silkscreen),
-                    LayerPurpose::Copper => Ink::Copper(layer.side),
+                    LayerPurpose::Silkscreen => Ink::Technical(board::GraphicStyle::Silkscreen, front(layer)),
+                    LayerPurpose::Copper => copper(layer.id),
                     _ => continue,
                 };
                 thumb.push(Path {
@@ -208,9 +215,9 @@ impl Thumbnail {
                 let (land, ink) = match &pad.copper_layers {
                     Some(CopperLayers::Resolved { layers, .. }) => layers
                         .iter()
-                        .find_map(|&id| Some((pad.copper_land_on(id)?, Ink::Copper(layer(id).and_then(|layer| layer.side)))))
-                        .map_or((None, Ink::Copper(Some(side))), |(land, ink)| (Some(land), ink)),
-                    _ => (pad.default_copper_land(), if pad.through_hole { Ink::Through } else { Ink::Copper(Some(side)) }),
+                        .find_map(|&id| Some((pad.copper_land_on(id)?, copper(id))))
+                        .map_or((None, Ink::Copper(Some(side), 0)), |(land, ink)| (Some(land), ink)),
+                    _ => (pad.default_copper_land(), if pad.through_hole { Ink::Through } else { Ink::Copper(Some(side), 0) }),
                 };
                 if let Some(land) = land {
                     thumb.push(pad_path(&land, ink)?)?;
@@ -228,7 +235,7 @@ impl Thumbnail {
                 thumb.open(Opening { ends: slot.cap_centres().map(mm), radius: length_mm(slot.width_nm()) / 2.0, via_radius: None })?;
             }
             if thumb.points == start {
-                thumb.mark(mm(footprint.position), Ink::Copper(Some(side)))?;
+                thumb.mark(mm(footprint.position), Ink::Copper(Some(side), 0))?;
             }
         }
         for via in view.vias() {
