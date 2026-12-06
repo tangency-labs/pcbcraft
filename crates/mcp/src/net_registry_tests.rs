@@ -1643,11 +1643,7 @@ fn live_bulk_assignments_require_host_authorization_and_preserve_history() {
     let mut editor = OpenEditor { session, blocked: false };
 
     for (command, effectful_params, noop_params) in [
-        (
-            nets::SET_CLASSES_BULK,
-            json!({"targets":[{"target":target,"classes":[class]}]}),
-            json!({"targets":[{"target":target,"classes":[]}]}),
-        ),
+        (nets::SET_CLASSES_BULK, json!({"targets":[{"target":target,"classes":[class]}]}), json!({"targets":[{"target":target,"classes":[]}]})),
         (
             groups::SET_GROUPS_BULK,
             json!({"part_instances":[{"part_instance":part,"groups":[group]}]}),

@@ -263,9 +263,11 @@ fn prepare_net_class_assignments_on_snapshot(
         }
         let resolved = (|| {
             let entry = entry?;
-            if entry.classes.iter().any(|class| {
-                !known_classes.as_ref().map_or_else(|| original.net_classes.get(*class).is_some(), |known| known.contains(class))
-            }) {
+            if entry
+                .classes
+                .iter()
+                .any(|class| !known_classes.as_ref().map_or_else(|| original.net_classes.get(*class).is_some(), |known| known.contains(class)))
+            {
                 return Err(CommandError::NotFound("Unknown net class.".into()));
             }
             let (existing, network) = targets.resolve(&entry.target)?;

@@ -149,10 +149,7 @@ fn prepare_part_group_assignments_on_snapshot(
             }
         }
         vec![Ok(Assignment {
-            part_instance: params["part_instance"]
-                .as_str()
-                .ok_or_else(|| CommandError::InvalidParams("Expected a part-instance ID.".into()))?
-                .into(),
+            part_instance: params["part_instance"].as_str().ok_or_else(|| CommandError::InvalidParams("Expected a part-instance ID.".into()))?.into(),
             groups: crate::net_classes::parse_set(&params["groups"])?,
         })]
     };

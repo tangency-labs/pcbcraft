@@ -6441,10 +6441,7 @@ impl Session {
     }
 
     /// Run the same transaction preparation on an immutable source, including on a worker.
-    pub(crate) fn prepare_snapshot_change(
-        source: &package_completion::ProjectEditSource,
-        project: Project,
-    ) -> Result<(Project, u64), CommandError> {
+    pub(crate) fn prepare_snapshot_change(source: &package_completion::ProjectEditSource, project: Project) -> Result<(Project, u64), CommandError> {
         Self::prepare_change_from_snapshot(
             Some(&source.snapshot),
             source.revision(),
