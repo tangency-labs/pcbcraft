@@ -10,15 +10,21 @@ fn target(h: &Harness<'_, PcbApp>, name: &str) -> Option<automation::Target> {
     automation::targets(&h.ctx).into_iter().find(|target| target.name == name)
 }
 
-/// Click the center of a published automation target and advance frames to settle input.
+/// Click the center of a published automation target and advance frames to settle input and any
+/// newly opened floating area.
 fn click_target(h: &mut Harness<'_, PcbApp>, name: &str) {
     let at = target(h, name).unwrap_or_else(|| panic!("missing automation target {name}")).rect.center();
     h.hover_at(at);
-    h.run_steps(2);
-    for pressed in [true, false] {
-        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.run_steps(2);
-    }
+    h.run_steps(1);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(3);
+}
+
+/// Click a visible labeled button without waiting for `Harness::run()` to drain long idle timers.
+fn click_button(h: &mut Harness<'_, PcbApp>, label: &str) {
+    h.get_by_label(label).click();
+    h.run_steps(3);
 }
 
 /// Enabling the FPS counter publishes `viewport:frame_rate` on Home and Editor, clicking toggles
@@ -50,9 +56,9 @@ fn frame_rate_readout_publishes_on_home_and_editor_and_toggles_details() {
     assert!(!h.state().preferences.frame_rate_details);
     assert!(target(&h, "viewport:frame_details").is_none(), "second click hides details popover");
 
-    // Enter Editor (Schematic) and verify the readout and click-toggle work there too.
-    new_project(&mut h);
-    h.run_steps(3);
+    // Enter Editor (Schematic) from Home and verify the readout and click-toggle work there too.
+    new_project_tile(&h).click();
+    h.run_steps(4);
     assert!(!h.state().home);
     assert!(target(&h, "viewport:frame_rate").is_some(), "readout must publish on Editor");
     assert!(target(&h, "viewport:frame_details").is_none());
@@ -105,15 +111,20 @@ fn preferences_appearance_controls_cancel_and_defaults_for_frame_rate() {
     h.state_mut().open_preferences();
     h.run_steps(2);
 
-    // Scroll the Performance section into view inside Appearance.
+    // Scroll the Performance section into view inside Appearance and check both handles.
     h.get_by_role_and_label(egui::Role::CheckBox, "Show frame rate").scroll_to_me();
     h.run_steps(2);
     let show = target(&h, "prefs:show_frame_rate").expect("prefs:show_frame_rate published");
     assert!(show.enabled);
+
+    h.get_by_role_and_label(egui::Role::CheckBox, "Frame rate details").scroll_to_me();
+    h.run_steps(2);
     let details = target(&h, "prefs:frame_rate_details").expect("prefs:frame_rate_details published");
     assert!(!details.enabled, "details checkbox stays disabled until show_frame_rate is on");
 
     // Toggle both on, then verify Cancel restores both to false.
+    h.get_by_role_and_label(egui::Role::CheckBox, "Show frame rate").scroll_to_me();
+    h.run_steps(2);
     click_target(&mut h, "prefs:show_frame_rate");
     assert!(h.state().preferences.show_frame_rate);
     h.get_by_role_and_label(egui::Role::CheckBox, "Frame rate details").scroll_to_me();
@@ -123,7 +134,7 @@ fn preferences_appearance_controls_cancel_and_defaults_for_frame_rate() {
     click_target(&mut h, "prefs:frame_rate_details");
     assert!(h.state().preferences.frame_rate_details);
 
-    click(&mut h, "Cancel");
+    click_button(&mut h, "Cancel");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(!h.state().preferences.show_frame_rate, "Cancel restores show_frame_rate");
     assert!(!h.state().preferences.frame_rate_details, "Cancel restores frame_rate_details");
@@ -137,10 +148,10 @@ fn preferences_appearance_controls_cancel_and_defaults_for_frame_rate() {
     h.get_by_role_and_label(egui::Role::CheckBox, "Frame rate details").scroll_to_me();
     h.run_steps(2);
     click_target(&mut h, "prefs:frame_rate_details");
-    click(&mut h, "Apply");
+    click_button(&mut h, "Apply");
     assert!(h.state().preferences.show_frame_rate && h.state().preferences.frame_rate_details);
 
-    click(&mut h, "Restore page defaults");
+    click_button(&mut h, "Restore page defaults");
     assert!(!h.state().preferences.show_frame_rate);
     assert!(!h.state().preferences.frame_rate_details);
 }
