@@ -411,9 +411,11 @@ pub struct EditTable<'a> {
     /// Actions of the row context menu that a secondary click anywhere on a row opens, in
     /// order. An empty list gives the rows no menu.
     pub row_menu: &'a [RowMenuItem<'a>],
-    /// Display index of a row to build even when it is off screen and to scroll into view, such
-    /// as the row whose cell editor opens this frame, so the editor exists and takes the keyboard.
-    pub reveal: Option<usize>,
+    /// Display index of the row holding the host's cell editor. It is built even when scrolled
+    /// off screen, so the editor keeps its keyboard focus.
+    pub edited: Option<usize>,
+    /// Scroll the [`Self::edited`] row into view this frame, as when its editor opens.
+    pub reveal: bool,
 }
 
 /// One action in an [`edit_table`]'s row context menu, drawn as a shared [`crate::MenuItem`].
@@ -456,7 +458,7 @@ pub fn edit_table(
     rows: &[String],
     mut cell: impl FnMut(&mut Ui, usize, usize),
 ) -> EditTableOutput {
-    let EditTable { id, headers, height, add_label, handle, row_menu, reveal } = layout;
+    let EditTable { id, headers, height, add_label, handle, row_menu, edited, reveal } = layout;
     let mut columns: Vec<_> = headers.iter().map(|(label, min)| kit::Column::new(label, *min).flex().min_content_width(*min)).collect();
     columns.push(kit::Column::new("", Tokens::get().control_height).min_content_width(Tokens::get().control_height).icon_only());
     let mut output = EditTableOutput::default();
@@ -475,7 +477,7 @@ pub fn edit_table(
                 true
             });
             for (index, key) in rows.iter().enumerate() {
-                let force = reveal == Some(index);
+                let force = edited == Some(index);
                 let response = table.row_visible(ui, key, false, force, |row| {
                     for column in 0..headers.len() {
                         row.cell(|ui| cell(ui, index, column));
@@ -488,7 +490,7 @@ pub fn edit_table(
                         }
                     });
                 });
-                if force {
+                if force && reveal {
                     table.reveal_row(response.rect);
                 }
                 if let Some(action) = row_context_menu(ui, &response, handle, key, row_menu) {
@@ -505,7 +507,7 @@ pub fn edit_table(
 
 /// The popup ID of the context menu of [`edit_table`] row `key` in the table named `handle`.
 fn row_menu_id(handle: &str, key: &str) -> egui::Id {
-    egui::Id::new((handle, key, "row_menu"))
+    egui::Id::unique((handle, key, "row_menu"))
 }
 
 /// Close the open context menu of any of the [`edit_table`] rows `keys` in the table named

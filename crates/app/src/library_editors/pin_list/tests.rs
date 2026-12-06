@@ -414,7 +414,7 @@ fn pin_table_escape_closes_the_row_menu_before_the_edit() {
     draft_of(&mut h).begin_edit(key, 2);
     h.run();
     type_text(&mut h, "CLK");
-    h.get_by_role(egui::Role::TextInput).click_secondary();
+    h.get(egui_kittest::kittest::By::new().role(egui::Role::TextInput).value("CLK")).click_secondary();
     h.run();
     assert!(h.query_by_label("Insert pin below").is_some(), "the row menu opened");
     assert_eq!(draft_of(&mut h).editing, Some((key, 2)), "a right-click in the editor keeps the edit");

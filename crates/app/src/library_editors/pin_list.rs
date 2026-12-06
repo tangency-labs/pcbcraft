@@ -1027,9 +1027,9 @@ impl PcbApp {
             let keys: Vec<String> = shown.iter().map(|&index| format!("pin-{}", draft.rows[index].key)).collect();
             let editing = draft.editing;
             let opened = std::mem::take(&mut draft.opened);
-            // The row whose editor opens is built and scrolled into view, so a keyboard move to
-            // an off-screen row still gives its editor the keyboard.
-            let reveal = editing.filter(|_| opened).and_then(|(key, _)| shown.iter().position(|&index| draft.rows[index].key == key));
+            // The edited row is always built, so its editor keeps the keyboard while scrolled off
+            // screen, and it scrolls into view when its editor opens, as after a keyboard move.
+            let edited = editing.and_then(|(key, _)| shown.iter().position(|&index| draft.rows[index].key == key));
             let mut started = None;
             let mut ended = None;
             let rows = &mut draft.rows;
@@ -1042,7 +1042,8 @@ impl PcbApp {
                     add_label: "Add pin",
                     handle: HANDLE,
                     row_menu: &ROW_MENU,
-                    reveal,
+                    edited,
+                    reveal: opened,
                 },
                 &mut draft.sort,
                 &keys,
