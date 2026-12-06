@@ -416,36 +416,45 @@ fn zone_fill(
     Ok(result)
 }
 
+/// How much smaller each retry of a degenerate opening in [`open_to_width`] makes the radius.
+const OPENING_RETRY_STEP_NM: i64 = 1_000;
+/// How many smaller radii [`open_to_width`] tries before reporting the kernel's refusal.
+const OPENING_RETRIES: i64 = 3;
+
 /// Remove every part of the fill narrower than `width_nm` by a morphological opening of each
 /// island: erode by half the width, dilate the remainder back by the same distance, and clip
 /// the result to the island so no copper moves toward an obstacle. Necks, slivers and spikes
 /// narrower than the width disappear, and convex corners become arcs of half the width; wider
 /// copper and concave corners are unchanged. A neck's removal can split an island in two.
-/// Copper exactly `width_nm` wide, such as a thermal spoke as wide as the setting, is kept:
-/// the radius stops one nanometre short of half the width, so an even width also keeps a
-/// feature 1 nm narrower. Islands with no part that wide vanish and are returned as removed,
-/// with their area and bounds before the opening. A width of 0 returns the islands unchanged.
+/// Islands with no part that wide vanish and are returned as removed, with their area and
+/// bounds before the opening. A width of 0 returns the islands unchanged.
+///
+/// Copper exactly `width_nm` wide, such as a thermal spoke as wide as the setting, is kept.
+/// Eroding such a feature leaves a core only nanometres wide, which the planar kernel can
+/// refuse to build; when it refuses an island's opening, that island is opened again with a
+/// radius [`OPENING_RETRY_STEP_NM`] smaller, up to [`OPENING_RETRIES`] times. A retried island
+/// therefore also keeps copper up to twice the reduction narrower than the width.
 ///
 /// # Errors
-/// Returns a kernel refusal or cancellation; no partially opened material is returned.
+/// Returns cancellation, or the kernel's refusal when every retry of an island also fails; no
+/// partially opened material is returned.
 fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
     if width_nm == 0 {
         return Ok((material.islands().collect(), Vec::new()));
     }
-    // Erosion by exactly half the width leaves no core for a feature exactly that wide, so the
-    // radius is the largest whole nanometre below half the width: a feature `width_nm` wide keeps
-    // a 1 or 2 nm core, and one 2 nm narrower (1 nm for an odd width) keeps none.
+    // The largest whole nanometre below half the width, so a feature exactly `width_nm` wide
+    // keeps a core rather than vanishing at the boundary.
     let radius = (width_nm - 1) / 2;
     let mut kept = Vec::new();
     let mut removed = Vec::new();
     for island in material.islands() {
-        check_cancel(canceled)?;
-        let core = island.offset_line_arc(-radius).map_err(|e| e.to_string())?;
-        let opened = if core.is_empty() {
-            core
-        } else {
-            check_cancel(canceled)?;
-            clip(&core.offset_line_arc(radius).map_err(|e| e.to_string())?, &island, Operation::Intersection)?
+        let mut attempt = 0;
+        let opened = loop {
+            match open_island(&island, radius - attempt * OPENING_RETRY_STEP_NM, canceled) {
+                Ok(opened) => break opened,
+                Err(error) if error.retry && attempt < OPENING_RETRIES => attempt += 1,
+                Err(error) => return Err(error.message),
+            }
         };
         if opened.is_empty() {
             let area_nm2 = island.area().map_err(|e| e.to_string())?.value_nm2;
@@ -456,6 +465,30 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
         }
     }
     Ok((kept, removed))
+}
+
+/// Why [`open_island`] failed: cancellation is never retried, a kernel refusal may be.
+struct OpeningError {
+    message: String,
+    retry: bool,
+}
+
+/// Open one island at `radius`: erode, dilate the core back and clip it to the island. An
+/// empty result means no part of the island survives.
+///
+/// # Errors
+/// Returns cancellation, or a kernel refusal marked as retryable.
+fn open_island(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> Result<Regions, OpeningError> {
+    let cancel = |message: String| OpeningError { message, retry: false };
+    let kernel = |message: String| OpeningError { message, retry: true };
+    check_cancel(canceled).map_err(cancel)?;
+    let core = island.offset_line_arc(-radius).map_err(|e| kernel(e.to_string()))?;
+    if core.is_empty() {
+        return Ok(core);
+    }
+    check_cancel(canceled).map_err(cancel)?;
+    let grown = core.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
+    clip(&grown, island, Operation::Intersection).map_err(kernel)
 }
 
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;

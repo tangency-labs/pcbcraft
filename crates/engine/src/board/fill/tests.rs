@@ -1325,7 +1325,8 @@ fn minimum_width_keeps_a_neck_wider_than_the_width() {
 }
 
 /// Copper exactly as wide as the minimum width survives the opening, as a thermal spoke as
-/// wide as the setting must; 2 nm narrower is cut. Odd widths keep exactly that width too.
+/// wide as the setting must, for even and odd widths, without a kernel refusal; copper 10 µm
+/// narrower, well beyond the retry tolerance, is still cut.
 #[test]
 fn minimum_width_keeps_a_neck_exactly_as_wide_as_the_width() {
     for width in [100_000, 100_001] {
@@ -1333,11 +1334,10 @@ fn minimum_width_keeps_a_neck_exactly_as_wide_as_the_width() {
         assert!(removed.is_empty(), "{width}: {removed:?}");
         let [island] = islands.as_slice() else { panic!("{width}: {} islands", islands.len()) };
         assert_eq!(island.contains([2_500_000, 1_000_000]).unwrap(), Some(true), "{width}");
+        let (islands, removed) = open_to_width(&dumbbell(width - 10_000), width, None).unwrap();
+        assert!(removed.is_empty(), "{width}: {removed:?}");
+        assert_eq!(islands.len(), 2, "{width}");
     }
-    let (islands, _) = open_to_width(&dumbbell(100_000), 100_002, None).unwrap();
-    assert_eq!(islands.len(), 2);
-    let (islands, _) = open_to_width(&dumbbell(100_000), 100_001, None).unwrap();
-    assert_eq!(islands.len(), 2);
     let strip = rectangle(0, 0, 3_000_000, 100_000);
     let (islands, removed) = open_to_width(&strip, 100_000, None).unwrap();
     assert!(removed.is_empty(), "{removed:?}");
