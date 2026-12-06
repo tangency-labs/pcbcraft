@@ -393,7 +393,7 @@ impl Keymap {
             .iter()
             .filter(|spec| {
                 let effective = self.keys_slice(spec);
-                effective.iter().any(|k| *k == key)
+                effective.contains(&key)
             })
             .map(|spec| spec.id)
             .collect()

@@ -762,6 +762,7 @@ impl Document {
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
     /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn canvas(
         &mut self,
         ui: &mut Ui,

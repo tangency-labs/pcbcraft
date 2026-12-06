@@ -760,6 +760,7 @@ impl Document {
     }
     /// Compose cards and canvas from shared chrome while retaining a document-local camera.
     /// `grid` is the opacity and style the canvas paints its grid with.
+    #[allow(clippy::too_many_arguments)]
     fn show(
         &mut self,
         ui: &mut Ui,
