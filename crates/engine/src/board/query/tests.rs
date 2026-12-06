@@ -390,6 +390,69 @@ fn unnamed_baseline_free_groups_do_not_pollute_unconnected_selector() {
     assert_net(&session, "Unconnected", &expected);
 }
 
+/// Unnamed legacy baseline nets (without stored display names) must not synthesize
+/// reference-and-terminal selectors such as `"R1.1"` or collide with authored nets of that name.
+#[test]
+fn unnamed_legacy_baseline_nets_do_not_synthesize_terminal_selectors() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (named, unnamed, named_pad, unnamed_pad) = {
+        let board = view(&session);
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        let named = baseline.nets.iter().position(|net| net.names.iter().any(|name| name == "ACCEPTED")).unwrap();
+        let unnamed = baseline.nets.iter().position(|net| net.names.is_empty()).unwrap();
+        let pad_center = |net: usize| board.footprints().flat_map(|f| f.pads).find(|p| p.net_membership == Some(net)).unwrap().center;
+        (named, unnamed, pad_center(named), pad_center(unnamed))
+    };
+    let stub = |center: Point| [center, Point { x_nm: center.x_nm, y_nm: center.y_nm + 1_000_000 }];
+    route(&mut session, layer, &stub(named_pad)).unwrap();
+    route(&mut session, layer, &stub(unnamed_pad)).unwrap();
+    let named_track = view(&session).tracks().iter().find(|track| track.start == named_pad).unwrap().id;
+    let unnamed_track = view(&session).tracks().iter().find(|track| track.start == unnamed_pad).unwrap().id;
+
+    let mut legacy = session.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut legacy.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        baseline.format = super::super::update::QUANTITY_FORMAT.into();
+        for net in &mut baseline.nets {
+            net.display_name = None;
+            net.origin = None;
+        }
+        baseline.validate().unwrap();
+    }
+    session.open_snapshot(Arc::new(legacy));
+
+    let fallback = {
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        let fallback = baseline.net_name(unnamed).unwrap();
+        assert!(fallback.contains('.') && fallback != "Unresolved net", "expected terminal fallback, got {fallback}");
+        assert_eq!(baseline.resolved_net_name(unnamed), None);
+        assert_eq!(baseline.resolved_net_name(named).as_deref(), Some("ACCEPTED"));
+        fallback
+    };
+
+    let target = view(&session).target;
+    assert_eq!(
+        session.query_board_objects(target, &format!("net = {}", json!(fallback))).unwrap_err(),
+        Error::UnknownValue { field: TextField::Net, value: fallback.clone(), offset: 0 }
+    );
+    assert_net(&session, "ACCEPTED", &BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: named_track }]));
+    let complement: BTreeSet<_> = session.query_board_objects(target, "net != \"ACCEPTED\"").unwrap().objects.into_iter().collect();
+    assert_eq!(complement, BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: unnamed_track }]));
+
+    // An authored net literally carrying the terminal-fallback text still resolves unambiguously.
+    let mut authored = session.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut authored.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        baseline.nets[named].names = vec![fallback.clone()];
+        baseline.validate().unwrap();
+    }
+    session.open_snapshot(Arc::new(authored));
+    assert_net(&session, &fallback, &BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: named_track }]));
+}
+
 /// Baseline-free label-only nets resolve via the indexed overview lookup at 1,000-label scale.
 #[test]
 fn baseline_free_label_only_nets_resolve_at_scale() {

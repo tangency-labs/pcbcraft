@@ -581,19 +581,13 @@ impl Baseline {
     }
 
     /// Resolve frozen selector name by accepted-net index without synthetic fallback text.
-    /// Unnamed pad-only or fallback nets carrying display `"Unconnected"` have no selector name.
+    /// Unnamed pad-only, legacy or fallback nets have no selector name.
     pub(crate) fn resolved_net_name(&self, index: usize) -> Option<String> {
         let net = self.nets.get(index)?;
         if let Some(display) = &net.display_name {
-            return (display != "Unconnected" || !net.names.is_empty()).then(|| display.clone());
+            return (!matches!(display.as_str(), "Unconnected" | "Unresolved net") || !net.names.is_empty()).then(|| display.clone());
         }
-        net.names.iter().min().cloned().or_else(|| {
-            net.terminals.iter().min_by_key(|key| (key.component, key.terminal.len(), &key.terminal)).and_then(|key| {
-                self.components
-                    .get(&key.component)
-                    .map(|part| format!("{}.{}", crate::nets::display::token(&part.reference), crate::nets::display::token(&key.terminal)))
-            })
-        })
+        net.names.iter().min().cloned()
     }
 
     /// Resolve frozen presentation by accepted-net index. Older baselines use their smallest
