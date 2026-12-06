@@ -1006,7 +1006,14 @@ enum RouteAction {
 }
 
 /// Present the route's existing commands. Escape cancels the same step as the canvas shortcut.
-fn route_menu(ui: &mut Ui, draft: Option<&Draft>, via: bool, mode: Mode, merge_same_net: bool, next_section_hovered: &mut bool) -> Option<RouteAction> {
+fn route_menu(
+    ui: &mut Ui,
+    draft: Option<&Draft>,
+    via: bool,
+    mode: Mode,
+    merge_same_net: bool,
+    next_section_hovered: &mut bool,
+) -> Option<RouteAction> {
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
     if ui.input_mut(|input| input.consume_key(keys, egui::Key::Escape)) {
         ui.close();
@@ -2533,13 +2540,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         pcbcraft_chrome::install(&ctx);
-        let path = [
-            egui::pos2(10.0, 10.0),
-            egui::pos2(40.0, 10.0),
-            egui::pos2(70.0, 10.0),
-            egui::pos2(100.0, 40.0),
-            egui::pos2(140.0, 40.0),
-        ];
+        let path = [egui::pos2(10.0, 10.0), egui::pos2(40.0, 10.0), egui::pos2(70.0, 10.0), egui::pos2(100.0, 40.0), egui::pos2(140.0, 40.0)];
         let layers = segment_layers("top", &changes, path.len());
         let color = pcbcraft_chrome::Tokens::get().board_front;
         let full_track = pcbcraft_chrome::board::copper_emphasis(color, Some(true));
@@ -2576,9 +2577,7 @@ mod tests {
 
         let has_via_clearance = |center: Pos2, expected: egui::Color32| {
             output.shapes.iter().any(|s| match &s.shape {
-                egui::Shape::Circle(circle) if circle.center.distance(center) < 0.01 && (circle.radius - 9.0).abs() < 0.01 => {
-                    circle.fill == expected
-                }
+                egui::Shape::Circle(circle) if circle.center.distance(center) < 0.01 && (circle.radius - 9.0).abs() < 0.01 => circle.fill == expected,
                 _ => false,
             })
         };

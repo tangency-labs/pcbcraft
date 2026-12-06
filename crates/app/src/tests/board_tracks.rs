@@ -6210,7 +6210,7 @@ fn shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid() {
     h.hover_at(at(&h, goal));
     h.run_steps(200);
     let remaining = h.state().views.active.board.tracks.preview_route_points().unwrap();
-    assert!(remaining.len() >= 4, "expected remaining multi-section preview to goal, got {remaining:?}");
+    assert!(remaining.len() >= 5, "expected remaining multi-section preview to goal, got {remaining:?}");
     for leg in remaining.windows(2) {
         let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
         assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
@@ -6241,7 +6241,10 @@ fn shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid() {
     assert_eq!(unsnapped_preview.len(), 3, "off-grid diagonal + straight elbow has 2 previewed sections: {unsnapped_preview:?}");
     assert_eq!(unsnapped_preview[2], unsnapped, "Ctrl+Shift preview bypasses the routing grid");
     let off_grid_first = unsnapped_preview[1];
-    assert!(off_grid_first.x_nm % spacing != 0 || off_grid_first.y_nm % spacing != 0, "first section end reflects off-grid target: {off_grid_first:?}");
+    assert!(
+        off_grid_first.x_nm % spacing != 0 || off_grid_first.y_nm % spacing != 0,
+        "first section end reflects off-grid target: {off_grid_first:?}"
+    );
     assert_eq!(painted_segment_color(&h, at(&h, unsnapped_preview[0]), at(&h, unsnapped_preview[1])), Some(full_track));
     assert_eq!(painted_segment_color(&h, at(&h, unsnapped_preview[1]), at(&h, unsnapped_preview[2])), Some(dim_track));
 
