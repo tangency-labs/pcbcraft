@@ -365,6 +365,14 @@ same historical records.
 
 ### Current board records
 
+Boards with a zone that sets a fill
+[minimum width](../pcb/copper-zone-outlines.md#shared-commands) use
+`pcbcraft-board/68` and store `min_width_nm` in that zone's options. Format 68
+also accepts every format 67 record. The field is omitted when the width is 0,
+so boards that do not use it keep their earlier format and bytes. An older
+header that carries the field, a stored 0, and format 68 without a minimum
+width are refused.
+
 Boards with a board-local pad override that lists
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
 use `pcbcraft-board/67`. The override's `pad_stack` carries

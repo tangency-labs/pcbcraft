@@ -1275,3 +1275,121 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     assert!(arc_zone_clearance(report), "{report:#}");
     assert_eq!(json!(job.take_report().unwrap()), *report);
 }
+
+/// A square of side `side` nm with its lower-left corner at (`x`, `y`).
+fn square(x: i64, y: i64, side: i64) -> Regions {
+    rectangle(x, y, side, side)
+}
+
+/// An axis-aligned rectangle with its lower-left corner at (`x`, `y`).
+fn rectangle(x: i64, y: i64, width: i64, height: i64) -> Regions {
+    Regions::polygon(&[[x, y], [x + width, y], [x + width, y + height], [x, y + height]]).unwrap()
+}
+
+/// Two 2 mm squares joined by a 1 mm long bridge of the given width, centred on y = 1 mm.
+fn dumbbell(bridge_nm: i64) -> Regions {
+    let pair = square(0, 0, 2_000_000).boolean(&square(3_000_000, 0, 2_000_000), Operation::Union).unwrap();
+    pair.boolean(&rectangle(1_000_000, 1_000_000 - bridge_nm / 2, 3_000_000, bridge_nm), Operation::Union).unwrap()
+}
+
+/// A neck narrower than the minimum width is cut, splitting the island in two; each half keeps
+/// its interior and loses its convex corners and the neck.
+#[test]
+fn minimum_width_cuts_a_neck_narrower_than_the_width() {
+    let (islands, removed) = open_to_width(&dumbbell(50_000), 100_000, None).unwrap();
+    assert!(removed.is_empty());
+    assert_eq!(islands.len(), 2);
+    for island in &islands {
+        assert_eq!(island.contains([2_500_000, 1_000_000]).unwrap(), Some(false));
+        // Each square loses its four convex corners, r²(1 − π/4) each with r = 50 µm. Where the
+        // neck met the square, a disc of radius r still fits and leaves a cap at most
+        // r − √(r² − (w_neck/2)²) ≈ 6.7 µm long; nothing else of the neck remains.
+        let area = island.area().unwrap().value_nm2;
+        let corners = 4. * 50_000f64.powi(2) * (1. - std::f64::consts::FRAC_PI_4);
+        assert!(area > 4e12 - corners && area < 4e12 - corners + 6_700. * 50_000., "{area}");
+        let [x0, _, x1, _] = island.bounds_nm().unwrap();
+        assert!(x1 - x0 < 2_007_000., "{x0}..{x1}");
+    }
+    assert!(islands.iter().any(|island| island.contains([1_000_000, 1_000_000]).unwrap() == Some(true)));
+    assert!(islands.iter().any(|island| island.contains([4_000_000, 1_000_000]).unwrap() == Some(true)));
+}
+
+/// A neck at least as wide as the minimum width stays, and the island stays whole.
+#[test]
+fn minimum_width_keeps_a_neck_wider_than_the_width() {
+    let (islands, removed) = open_to_width(&dumbbell(150_000), 100_000, None).unwrap();
+    assert!(removed.is_empty());
+    let [island] = islands.as_slice() else { panic!("{} islands", islands.len()) };
+    assert_eq!(island.contains([2_500_000, 1_000_000]).unwrap(), Some(true));
+    assert_eq!(island.contains([2_500_000, 1_070_000]).unwrap(), Some(true));
+}
+
+/// An island with no part as wide as the minimum width is removed and reported with its
+/// original area and bounds; the wide island beside it stays.
+#[test]
+fn minimum_width_drops_an_island_that_vanishes() {
+    let strip = rectangle(3_000_000, 0, 3_000_000, 50_000);
+    let material = square(0, 0, 2_000_000).boolean(&strip, Operation::Union).unwrap();
+    let (islands, removed) = open_to_width(&material, 100_000, None).unwrap();
+    assert_eq!(islands.len(), 1);
+    assert_eq!(islands[0].contains([1_000_000, 1_000_000]).unwrap(), Some(true));
+    let [gone] = removed.as_slice() else { panic!("{removed:?}") };
+    assert_eq!(gone.reason, RemovalReason::MinimumWidth);
+    assert!((gone.area_nm2 - 1.5e11).abs() < 1.0, "{gone:?}");
+    assert_eq!(gone.bounds_nm, [3_000_000., 0., 6_000_000., 50_000.]);
+}
+
+/// A width of 0 returns the islands exactly as filled, so the default changes no fill.
+#[test]
+fn minimum_width_of_zero_changes_nothing() {
+    let material = dumbbell(50_000).boolean(&rectangle(3_000_000, 3_000_000, 3_000_000, 50_000), Operation::Union).unwrap();
+    let (islands, removed) = open_to_width(&material, 0, None).unwrap();
+    assert!(removed.is_empty());
+    assert_eq!(islands, material.islands().collect::<Vec<_>>());
+}
+
+/// A minimum width is stored only when set, in board format 68; a board without one keeps
+/// format 59 and its bytes. Older headers, a stored 0 and an unused format 68 are refused,
+/// and the command refuses a width outside the shared dimension bounds.
+#[test]
+fn minimum_width_storage_round_trips_and_is_refused_in_other_formats() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let mut s = two_islands(false);
+    let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&plain);
+    let plain_board: serde_json::Value = serde_json::from_slice(&plain[&path]).unwrap();
+    assert_eq!(plain_board["format"], "pcbcraft-board/59");
+    assert!(plain_board["zones"][0]["options"].get("min_width_nm").is_none());
+
+    let zone = view(&s).zones()[0].clone();
+    for refused in [1, 9_999, 10_000_001, -10_000] {
+        let options = Options { min_width_nm: refused, ..zone.options.clone() };
+        assert!(s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).is_err());
+    }
+    let options = Options { min_width_nm: 150_000, ..zone.options.clone() };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/68");
+    assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_width_nm, 150_000);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let with = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut changed = board.clone();
+        edit(&mut changed);
+        let mut documents = saved.clone();
+        documents.insert(path.clone(), serde_json::to_vec(&changed).unwrap());
+        decode_documents(&documents)
+    };
+    assert!(with(&|b| b["format"] = json!("pcbcraft-board/59")).unwrap_err().contains("minimum width requires board format 68"));
+    assert!(with(&|b| b["zones"][0]["options"]["min_width_nm"] = json!(0)).unwrap_err().contains("omitted when 0"));
+    let unused = with(&|b| {
+        b["zones"][0]["options"].as_object_mut().unwrap().remove("min_width_nm");
+    });
+    assert!(unused.unwrap_err().contains("format 68 requires a zone minimum width"));
+
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":zone.options,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
+}

@@ -19,6 +19,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
     let mut session = Session::default();
     session.open_snapshot(decode_packed(&bytes)?.project);
+    // Optional measurement of the zone minimum width: set it on every zone through the shared
+    // command before timing. Unset, the fixture's zones keep their saved options.
+    if let Some(width) = std::env::var_os("ZONE_MIN_WIDTH_NM") {
+        let width: i64 = width.to_str().ok_or("ZONE_MIN_WIDTH_NM is not text")?.parse()?;
+        let target = session.project().and_then(|p| p.board_target()).ok_or("missing board")?;
+        let zones = session.project().and_then(|p| p.board_view(target)).ok_or("missing view")?.zones().to_vec();
+        for zone in zones {
+            let options = pcbcraft_engine::board::zones::Options { min_width_nm: width, ..zone.options };
+            let params = json!({"zone":zone.id,"options":options,"expected_revision":session.revision()});
+            session.apply(pcbcraft_engine::board::zones::SET_ZONE, &params)?;
+        }
+    }
     let native = encode_documents(session.snapshot().ok_or("missing project")?)?;
     let revision = session.revision();
     let target = session.project().and_then(|p| p.board_target()).ok_or("missing board")?;

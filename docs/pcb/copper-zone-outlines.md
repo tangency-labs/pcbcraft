@@ -96,9 +96,21 @@ reach the remaining material. Solid connects pads directly; None leaves gaps.
 Minimum-area removal reports affected pad islands in DRC. **Remove unconnected
 islands** in zone Properties also removes any island that touches no pad, via or
 track of the zone's net, whatever its size; it is off by default. Fill inspection
-lists every removed island with its reason (`minimum_area` or `unconnected`),
-area and bounds. Retired or ambiguous
+lists every removed island with its reason (`minimum_area`, `unconnected` or
+`minimum_width`), area and bounds. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
+
+**Minimum width** in zone Properties (`min_width_nm`, 0 by default) removes
+every part of the fill narrower than that width. Each island is shrunk by half
+the width, grown back by the same distance and clipped to the island, so copper
+never moves toward an obstacle. Necks, slivers and spikes narrower than the
+width disappear, which also removes the narrow strips and near-folded corners
+that fabrication export refuses (see below). A removed neck can split an island
+in two; an island with no part that wide is removed with reason
+`minimum_width`. Convex corners of the fill become arcs of half the width;
+wider copper and inside corners are unchanged. Thermal spokes narrower than the
+minimum width are removed as well, so keep the spoke width at least as large.
+The default of 0 leaves existing fills unchanged.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
 one zone do not become electrically joined merely by sharing its UUID. DRC uses
@@ -207,9 +219,10 @@ snapshot and history unchanged.
 
 Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
-`min_island_area_nm2` and optional `remove_unconnected_islands`. Omitted options
-on creation use priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal
-connections, zero minimum area and no unconnected island removal.
+`min_island_area_nm2`, optional `remove_unconnected_islands` and optional
+`min_width_nm` (0, or 10000–10000000 nm). Omitted options on creation use
+priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal connections,
+zero minimum area, no unconnected island removal and no minimum width.
 An omitted `clearance_nm` within a replacement options object restores inherited
 clearance. Explicit stored null is not an alternate encoding.
 

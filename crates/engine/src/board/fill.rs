@@ -83,6 +83,8 @@ pub enum RemovalReason {
     MinimumArea,
     /// Touches no pad, via or track of the zone's net.
     Unconnected,
+    /// No part of the island is as wide as the zone's minimum width.
+    MinimumWidth,
 }
 
 /// One island a zone policy removed, reported so the removal can be reviewed.
@@ -368,7 +370,10 @@ fn zone_fill(
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
         ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
-    for island in material.islands() {
+    let (islands, narrow) = open_to_width(&material, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;
+    result.dropped += narrow.len();
+    result.removed.extend(narrow);
+    for island in islands {
         check_cancel(canceled)?;
         let mut contacts = Vec::new();
         let bounds = island.bounds_nm().ok_or("Retained island has no bounds.")?;
@@ -406,6 +411,44 @@ fn zone_fill(
         }
     }
     Ok(result)
+}
+
+/// Remove every part of the fill narrower than `width_nm` by a morphological opening of each
+/// island: erode by half the width, dilate the remainder back by the same distance, and clip
+/// the result to the island so no copper moves toward an obstacle. Necks, slivers and spikes
+/// narrower than the width disappear, and convex corners become arcs of half the width; wider
+/// copper and concave corners are unchanged. A neck's removal can split an island in two.
+/// Islands with no part at least `width_nm` wide vanish and are returned as removed, with
+/// their area and bounds before the opening. A width of 0 returns the islands unchanged.
+///
+/// # Errors
+/// Returns a kernel refusal or cancellation; no partially opened material is returned.
+fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
+    if width_nm == 0 {
+        return Ok((material.islands().collect(), Vec::new()));
+    }
+    // Round the radius up, so an odd width never keeps a feature one nanometre too narrow.
+    let radius = (width_nm + 1) / 2;
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    for island in material.islands() {
+        check_cancel(canceled)?;
+        let core = island.offset_line_arc(-radius).map_err(|e| e.to_string())?;
+        let opened = if core.is_empty() {
+            core
+        } else {
+            check_cancel(canceled)?;
+            clip(&core.offset_line_arc(radius).map_err(|e| e.to_string())?, &island, Operation::Intersection)?
+        };
+        if opened.is_empty() {
+            let area_nm2 = island.area().map_err(|e| e.to_string())?.value_nm2;
+            let bounds_nm = island.bounds_nm().ok_or("Removed island has no bounds.")?;
+            removed.push(RemovedIsland { reason: RemovalReason::MinimumWidth, area_nm2, bounds_nm });
+        } else {
+            kept.extend(opened.islands());
+        }
+    }
+    Ok((kept, removed))
 }
 
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;
