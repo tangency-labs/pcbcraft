@@ -162,10 +162,17 @@ impl Project {
         &self,
         synthetic: impl FnMut(uuid::Uuid, usize, Option<&str>, &BTreeSet<String>),
     ) -> crate::board::via_nets::Memberships {
-        if self.board.local_nets.is_empty() && !self.board.vias.iter().any(|v| v.net_assignment.is_some()) {
+        if !self.board_intent_is_accepted() {
             return crate::board::via_nets::Memberships::default();
         }
         self.accepted_net_memberships_with_aliases(synthetic)
+    }
+
+    /// Whether [`Self::board_intent_memberships`] returns the accepted persistent memberships:
+    /// only boards with board-local nets or explicit via assignments need them. Otherwise
+    /// board intent is empty and copper is named by raw baseline or schematic net indices.
+    pub(crate) fn board_intent_is_accepted(&self) -> bool {
+        !self.board.local_nets.is_empty() || self.board.vias.iter().any(|v| v.net_assignment.is_some())
     }
 
     /// Resolve active persistent net identities even on boards without authored via assignments.
