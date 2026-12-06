@@ -981,13 +981,19 @@ the grid while pads, track ends and vias still snap to their exact positions; wi
 Click to start a route or fix the current target. The preview uses clearance-aware
 45° walkaround around fixed copper, with a wider release radius for magnetic contacts.
 Clicked targets wait for full-path validation; blocked or incomplete searches fix no
-new vertex. When the preview shows multiple sections, press **Space** or click
-**Place next section** in the status bar (or the routing context menu) to place only
-the first previewed section and keep routing from its end; with one previewed section
-it matches a click, and left-clicking still places all previewed sections. Because
-route previews stay on the active copper layer and vias are added only on **V** /
-**PgUp** / **PgDn**, **Place next section** never places a via or layer change after
-the first section. Use **/**
+new vertex. When the preview shows multiple sections, **Shift+Left Click**, press
+**Space**, or click **Place next section** in the status bar (or the routing context
+menu) to place only the first previewed section and keep routing from its end; hold
+**Ctrl+Shift+Click** to bypass the routing grid while placing only the first section.
+While **Shift** is held (or while hovering **Place next section**), sections after the
+first—along with their clearance bands and any trailing previewed via—dim to ~32%
+opacity so you can see immediately what will and will not be placed; keeping **Shift**
+held after clicking immediately highlights the new first section and keeps the
+remaining tail dimmed. With one previewed section it matches a click, and a normal
+left-click without **Shift** still places all previewed sections. Because route
+previews stay on the active copper layer and vias are added only on **V** / **PgUp** /
+**PgDn**, **Place next section** never places a via or layer change after the first
+section. Use **/**
 to flip whether the diagonal comes first. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
 
@@ -1002,7 +1008,7 @@ width field sets the pad diameter and drill (0.6 mm and 0.3 mm by default).
 **Backspace** removes the last via, returning to the previous layer, or else the
 last vertex. Right-click a point on the board and choose **Finish track** to
 validate and finish the route at that target. The menu also offers Place next
-section (**Space**), Remove last vertex, Place through via, Flip track posture, and Cancel. **Esc** or **Cancel**
+section (**Shift+Click / Space**), Remove last vertex, Place through via, Flip track posture, and Cancel. **Esc** or **Cancel**
 drops the unfinished route, and a second **Esc** exits the tool. The whole route
 is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect

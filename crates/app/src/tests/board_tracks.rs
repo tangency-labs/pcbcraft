@@ -5880,7 +5880,7 @@ fn place_next_section_commits_one_section_and_continues_routing() {
     h.hover_at(at(&h, goal));
     h.run_steps(200);
     assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
-    assert!(h.query_by_label_contains("Space next section").is_some(), "routing hint line lists Space");
+    assert!(h.query_by_label_contains("Shift+Click / Space next section").is_some(), "routing hint line lists Shift+Click and Space");
     assert!(h.query_by_label("Place next section").is_some(), "status-bar action button appears while routing");
     let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
     assert!(preview.len() >= 4, "expected at least 3 previewed sections around the via, got {preview:?}");
@@ -6042,8 +6042,8 @@ fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     let ctx = egui::Context::default();
     let listed = crate::shortcut_list(&ctx, crate::Navigation::default());
     assert!(
-        listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Space"),
-        "expected Place next section (Space) in shortcut_list"
+        listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Shift+Click or Space"),
+        "expected Place next section (Shift+Click or Space) in shortcut_list"
     );
 
     let mut h = routable();
@@ -6071,11 +6071,190 @@ fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     assert!(h.state().views.active.board.tracks.routing());
     assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
 
-    // Preferences > Shortcuts lists Place next section and its Space key.
+    // Preferences > Shortcuts lists Place next section and its Shift+Click or Space binding.
     h.key_press(Key::Escape);
     h.run();
     h.key_press(Key::Escape);
     h.run();
     choose(&mut h, "Help", "Keyboard Shortcuts");
     assert!(h.query_by_label("Place next section").is_some(), "Shortcuts page should list Place next section");
+    assert!(h.query_by_label("Shift+Click or Space").is_some(), "Shortcuts page should list Shift+Click or Space");
+}
+
+/// Find the painted copper color of a draft track segment matching screen endpoints `[a, b]`.
+fn painted_segment_color(h: &Harness<'_, PcbApp>, a: egui::Pos2, b: egui::Pos2) -> Option<egui::Color32> {
+    h.output().shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::LineSegment { points, stroke } if points[0].distance(a) < 0.05 && points[1].distance(b) < 0.05 => Some(stroke.color),
+        _ => None,
+    })
+}
+
+/// Find the painted clearance capsule fill color centered on the midpoint of `[a, b]`.
+fn painted_clearance_color(h: &Harness<'_, PcbApp>, a: egui::Pos2, b: egui::Pos2) -> Option<egui::Color32> {
+    let midpoint = a.lerp(b, 0.5);
+    h.output().shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Path(path) if path.closed && path.points.len() == 26 => {
+            let sum = path.points.iter().fold(egui::Vec2::ZERO, |acc, point| acc + point.to_vec2());
+            let centroid = (sum / path.points.len() as f32).to_pos2();
+            (centroid.distance(midpoint) < 0.1).then_some(path.fill)
+        }
+        _ => None,
+    })
+}
+
+/// Shift+Left Click steps through a multi-section preview one section at a time while dimming
+/// deferred tail sections and their clearance bands (~32% opacity), hovering the status-bar
+/// Place next section button shows the same dimmed-tail preview off-canvas, releasing Shift
+/// returns to normal all-sections click, and Ctrl+Shift+Click bypasses the routing grid.
+#[test]
+fn shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid() {
+    let mut h = routable();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":4_000_000,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let revision = h.state().session.revision();
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    h.state_mut()
+        .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via],"locked":true,"expected_revision":revision}));
+    h.run();
+
+    let copper = pcbcraft_chrome::Tokens::get().board_front;
+    let full_track = pcbcraft_chrome::board::copper_emphasis(copper, Some(true));
+    let dim_track = full_track.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+    let full_clearance = pcbcraft_chrome::Tokens::get().board_ink.gamma_multiply(0.19);
+    let dim_clearance = full_clearance.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+    assert!((76..=90).contains(&dim_track.a()), "deferred tail opacity should sit in ~30-35% (got alpha {})", dim_track.a());
+
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let goal = Point { x_nm: 7_620_000, y_nm: -5_080_000 };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(preview.len() >= 4, "expected at least 3 previewed sections around the via, got {preview:?}");
+    let first_end = preview[1];
+
+    // Without Shift, every previewed section and clearance band renders at full preview visibility.
+    for leg in preview.windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
+        assert_eq!(painted_clearance_color(&h, a, b), Some(full_clearance));
+    }
+
+    // Hovering the off-canvas status-bar button keeps the draft visible and dims tail sections 2+.
+    let button_center = h.get_by_label("Place next section").rect().center();
+    h.hover_at(button_center);
+    h.run();
+    assert_eq!(painted_segment_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_track), "section 1 stays full while hovering button");
+    assert_eq!(painted_clearance_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_clearance));
+    for leg in preview[1..].windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(dim_track), "tail section dims while hovering button");
+        assert_eq!(painted_clearance_color(&h, a, b), Some(dim_clearance), "tail clearance dims while hovering button");
+    }
+
+    // Returning to the canvas without Shift restores full visibility.
+    h.hover_at(at(&h, goal));
+    h.run();
+    for leg in preview.windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
+    }
+
+    // Holding Shift dims sections 2, 3, ... and their clearance bands while keeping section 1 full.
+    h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+    h.run();
+    assert_eq!(painted_segment_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_track));
+    assert_eq!(painted_clearance_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_clearance));
+    for leg in preview[1..].windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(dim_track));
+        assert_eq!(painted_clearance_color(&h, a, b), Some(dim_clearance));
+    }
+
+    // Shift + Left Click places ONLY section 1 and keeps routing active; keeping Shift held
+    // immediately highlights the new section 1 while dimming the remaining tail.
+    click_route_with_modifiers(&mut h, goal, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+    let next_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(&next_preview[..2], &[start, first_end]);
+    assert!(next_preview.len() >= 4, "expected remaining multi-section preview after first click, got {next_preview:?}");
+    let second_end = next_preview[2];
+    // Fixed segment + new section 1 are full visibility; remaining tail sections are dimmed.
+    assert_eq!(painted_segment_color(&h, at(&h, next_preview[0]), at(&h, next_preview[1])), Some(full_track), "fixed segment stays full");
+    assert_eq!(painted_segment_color(&h, at(&h, next_preview[1]), at(&h, next_preview[2])), Some(full_track), "promoted section 1 stays full");
+    assert_eq!(painted_clearance_color(&h, at(&h, next_preview[1]), at(&h, next_preview[2])), Some(full_clearance));
+    for leg in next_preview[2..].windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(dim_track), "remaining tail stays dimmed while Shift held");
+        assert_eq!(painted_clearance_color(&h, a, b), Some(dim_clearance));
+    }
+
+    // A second consecutive Shift + Left Click places ONLY the promoted section 1 (no double-click finish).
+    click_route_with_modifiers(&mut h, goal, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing(), "consecutive Shift+Click keeps routing active");
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end, second_end].as_slice()));
+
+    // Releasing Shift returns to normal all-sections preview and normal all-sections click.
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    let remaining = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(remaining.len() >= 4, "expected remaining multi-section preview to goal, got {remaining:?}");
+    for leg in remaining.windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
+    }
+    click_route(&mut h, goal);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(remaining.as_slice()));
+    assert!(h.state().views.active.board.tracks.routing());
+
+    // Ctrl + Shift + Click disables grid snap while placing only the first previewed section.
+    h.key_press(Key::Escape);
+    h.run();
+    let rect = h.get_by_label("PCB canvas").rect();
+    let grid_goal = Point { x_nm: 6_350_000, y_nm: -2_540_000 };
+    let off_grid_screen = at(&h, grid_goal) + egui::vec2(5.0, 4.0);
+    let camera = &h.state().views.active.camera;
+    let spacing = camera.snap_nm();
+    let unsnapped = camera.unsnapped(off_grid_screen, rect);
+    assert_eq!(camera.snap(off_grid_screen, rect), grid_goal, "pointer sits inside grid snap radius");
+    assert_ne!(unsnapped.x_nm % spacing, 0);
+    assert_ne!(unsnapped.y_nm % spacing, 0);
+
+    click_route(&mut h, start);
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+    h.event(egui::Event::ModifiersChanged(ctrl_shift));
+    h.hover_at(off_grid_screen);
+    h.run_steps(200);
+    let unsnapped_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(unsnapped_preview.len(), 3, "off-grid diagonal + straight elbow has 2 previewed sections: {unsnapped_preview:?}");
+    assert_eq!(unsnapped_preview[2], unsnapped, "Ctrl+Shift preview bypasses the routing grid");
+    let off_grid_first = unsnapped_preview[1];
+    assert!(off_grid_first.x_nm % spacing != 0 || off_grid_first.y_nm % spacing != 0, "first section end reflects off-grid target: {off_grid_first:?}");
+    assert_eq!(painted_segment_color(&h, at(&h, unsnapped_preview[0]), at(&h, unsnapped_preview[1])), Some(full_track));
+    assert_eq!(painted_segment_color(&h, at(&h, unsnapped_preview[1]), at(&h, unsnapped_preview[2])), Some(dim_track));
+
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: off_grid_screen, button: egui::PointerButton::Primary, pressed, modifiers: ctrl_shift });
+        h.step();
+    }
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing(), "Ctrl+Shift+Click keeps routing active");
+    assert_eq!(
+        h.state().views.active.board.tracks.fixed_route_points(),
+        Some([start, off_grid_first].as_slice()),
+        "Ctrl+Shift+Click places only section 1 at the unsnapped preview vertex"
+    );
 }

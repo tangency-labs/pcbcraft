@@ -136,19 +136,27 @@ with one undo entry. Escape, focus/view release, hidden or changed active layers
 size changes, shared edits and project replacement revoke pending adoption.
 
 When the current preview shows two or more unconfirmed sections, **Place next
-section** (**Space**, the status-bar button, or the routing context menu) fixes
-only the first previewed section—from the last placed vertex to the end of the
-first previewed leg—after running the same single-section plan and `pcb.add_tracks`
-preparation checks (clearance, shove displacements for that section alone, shorts
-and rule limits). Routing stays active at the end of that section and the preview
-recomputes from there to the cursor; left click remains unchanged and still places
-every previewed section. With exactly one previewed section, **Place next section**
-matches a click (including finishing on a contacted pad or track); with no valid
-preview it does nothing and reports the refusal in the status bar. **Backspace**
-undoes the single placed section in one step, and the finished route remains one
-shared Undo step. Because route previews plan one copper layer at a time and
-through vias are added only by explicit **V** / **PgUp** / **PgDn** actions,
-**Place next section** never inserts a via or layer change after the first section.
+section** (**Shift+Left Click**, **Space**, the status-bar button, or the routing
+context menu) fixes only the first previewed section—from the last placed vertex
+to the end of the first previewed leg—after running the same single-section plan
+and `pcb.add_tracks` preparation checks (clearance, shove displacements for that
+section alone, shorts and rule limits). Routing stays active at the end of that
+section and the preview recomputes from there to the cursor; holding **Shift**
+while clicking repeatedly steps section by section without double-click finish,
+**Ctrl+Shift+Click** bypasses the routing grid while placing only the first
+section, and releasing **Shift** returns normal left click to placing every
+previewed section at once. While **Shift** is held during active routing—or while
+hovering the **Place next section** button—the unconfirmed tail sections after
+section 1, their clearance bands, and any trailing previewed via after section 1
+drop to reduced opacity (~32%) while already-placed segments and section 1 stay
+at full preview visibility. With exactly one previewed section, **Place next
+section** matches a click (including finishing on a contacted pad or track); with
+no valid preview it does nothing and reports the refusal in the status bar.
+**Backspace** undoes the single placed section in one step, and the finished route
+remains one shared Undo step. Because route previews plan one copper layer at a
+time and through vias are added only by explicit **V** / **PgUp** / **PgDn**
+actions, **Place next section** never inserts a via or layer change after the
+first section.
 
 Validation extends the fixed vertices with the current eligible plan and checks a
 pending via at the last adopted point. Returning to the fixed head can produce a

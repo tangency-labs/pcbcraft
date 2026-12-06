@@ -1824,6 +1824,7 @@ impl PcbApp {
         let mut cancel_pour = false;
         let mut reset_filters = false;
         let mut place_next_section = false;
+        let mut next_section_hovered = false;
         let route_action_view = (!self.home && self.views.active.workspace == Workspace::Board && self.views.active.board.tracks.routing())
             .then_some((self.views.active.id(), !self.views.active.board.tracks.committing()));
         let grid_view = (!self.home && self.session.project().is_some()).then(|| self.views.active.id());
@@ -1928,7 +1929,7 @@ impl PcbApp {
                     }
                     if self.views.active.board.tracks.tool {
                         ui.label(dim(if self.views.active.board.tracks.routing() {
-                            "Route · Space next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
+                            "Route · Shift+Click / Space next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
                         } else {
                             "Route · Click a start point · Esc cancel"
                         }));
@@ -2041,11 +2042,12 @@ impl PcbApp {
                     let response = ui
                         .add_enabled_ui(can_place, |ui| {
                             pcbcraft_chrome::controls::small_button(ui, "Place next section")
-                                .on_hover_text("Place only the first previewed section (Space)")
+                                .on_hover_text("Place only the first previewed section (Shift+Click or Space)")
                         })
                         .inner;
                     pcbcraft_chrome::automation::publish_enabled(ui, &response, format!("route:{}:place_next_section", view_id.0), can_place);
                     place_next_section = response.clicked();
+                    next_section_hovered = can_place && response.hovered();
                 }
                 if let Some(point) = pointer {
                     let text = format!("X {}  Y {}", units::readout(point.x_nm, unit), units::readout(point.y_nm, unit));
@@ -2069,6 +2071,10 @@ impl PcbApp {
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
             self.cancel_copper_pour(ui.ctx(), target);
+        }
+        if self.views.active.board.tracks.next_section_hovered != next_section_hovered {
+            self.views.active.board.tracks.next_section_hovered = next_section_hovered;
+            self.repaint_editors(ui.ctx());
         }
         if place_next_section {
             self.views.active.board.tracks.next_section_requested = true;
@@ -3658,7 +3664,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("PCB Layout", "Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()));
     list.push(("PCB Layout", "Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()));
     list.push(("PCB Layout", "Flip track posture", "/".to_owned()));
-    list.push(("PCB Layout", "Place next section", "Space".to_owned()));
+    list.push(("PCB Layout", "Place next section", "Shift+Click or Space".to_owned()));
     list.push(("PCB Layout", "Place via and switch layer while routing", "V".to_owned()));
     list.push(("PCB Layout", "Via to front or back copper while routing", "PgUp / PgDn".to_owned()));
     list.push(("PCB Layout", "Finish track", "Click a pad, double-click or Enter".to_owned()));
