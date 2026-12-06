@@ -110,7 +110,7 @@ Groups are stored as the optional `matching_groups` array in the board's
 `board.json`, one group per line in UUID order. A board without groups writes
 no field, so its bytes are unchanged, and removing the last group removes the
 field. There is no new board format number: the array is accepted under every
-current board header (`pcbcraft-board/59` to `/67`) and refused, with a message
+current board header (`pcbcraft-board/59` to `/68`) and refused, with a message
 naming the field and format, under older headers. Builds from before this
 change refuse a board that has the field as an unknown field rather than
 dropping it. The reader applies the same rules as the commands, apart from
