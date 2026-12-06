@@ -396,9 +396,7 @@ impl ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn needs_upgrade(&self, session: &Session) -> bool {
         session.snapshot().is_some_and(|project| {
-            self.saved
-                .as_ref()
-                .is_some_and(|saved| saved.snapshot.same_document(&project) && (saved.upgrades.any() || saved.target.needs_upgrade()))
+            self.saved.as_ref().is_some_and(|saved| saved.snapshot.same_document(&project) && (saved.upgrades.any() || saved.target.needs_upgrade()))
         })
     }
 

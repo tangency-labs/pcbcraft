@@ -377,10 +377,7 @@ fn recovery_preserves_monotonic_revision_and_save_as_after_undo_to_empty() {
     let rev_after_undo = body(&replies[5])["revision"].as_u64().unwrap();
     let recovered = body(&replies[6]);
     let recovered_rev = recovered["revision"].as_u64().unwrap();
-    assert!(
-        recovered_rev > rev_after_undo,
-        "recovered revision ({recovered_rev}) must stay strictly above pre-recovery revision ({rev_after_undo})"
-    );
+    assert!(recovered_rev > rev_after_undo, "recovered revision ({recovered_rev}) must stay strictly above pre-recovery revision ({rev_after_undo})");
     assert_eq!(replies[7]["result"]["isError"], true, "{}", replies[7]);
     assert_eq!(replies[7]["result"]["structuredContent"]["error"]["code"], "stale_revision", "{}", replies[7]);
     assert!(replies[8]["result"]["isError"].is_null(), "{}", replies[8]);
