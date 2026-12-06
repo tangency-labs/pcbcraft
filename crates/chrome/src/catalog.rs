@@ -229,6 +229,12 @@ pub(crate) fn form_header(ui: &mut Ui, title: &str) -> (Rect, bool) {
     (header, closed)
 }
 
+/// The modal identity of the settings form for `scope`. Each scope keeps its own remembered
+/// placement, so moving one settings dialog never moves another.
+fn settings_form_id(scope: &str) -> egui::Id {
+    egui::Id::unique("board_setup_form").with(scope)
+}
+
 /// Keep shared window actions fixed around a bounded page editor. Navigation, validation
 /// and page scrolling fit inside the body while the caller controls primary action availability.
 /// The footer buttons are live targets `{scope}:primary` and `{scope}:cancel`, beside their
@@ -250,7 +256,7 @@ pub fn settings_form_width(
     add: impl FnOnce(&mut Ui),
 ) -> FormAction {
     let t = Tokens::get();
-    let id = egui::Id::unique("board_setup_form");
+    let id = settings_form_id(scope);
     // The backing Area positions using its previous size. Schedule one settling frame when
     // viewport bounds or requested form width change, keeping transitions between forms centered.
     let width = width.max(0.);
@@ -550,9 +556,11 @@ mod tests {
         let output = frame(vec2(760., 640.));
         assert_eq!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay, std::time::Duration::ZERO);
         let _ = frame(vec2(760., 640.));
-        let rect = crate::movable_modal::card_rect(&ctx, egui::Id::unique("board_setup_form")).unwrap();
+        let rect = crate::movable_modal::card_rect(&ctx, settings_form_id("dialog:rules")).unwrap();
         assert!(rect.left() >= 0. && rect.right() <= 760., "{rect:?}");
         assert!((rect.center().x - 380.).abs() < 2., "{rect:?}");
+        // Placement belongs to the scope: another settings dialog has none of its own yet.
+        assert!(crate::movable_modal::card_rect(&ctx, settings_form_id("dialog:board_setup")).is_none());
     }
 
     /// Twenty thousand results still prepare only visible, single-line table rows.
