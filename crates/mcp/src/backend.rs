@@ -459,6 +459,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::part_groups::INSPECT_GROUPS
                         | pcbcraft_engine::PREVIEW_UPDATE
                         | pcbcraft_engine::annotation::PREVIEW
+                        | pcbcraft_engine::PREVIEW_REFERENCE_RENAME
                         | pcbcraft_engine::sheet_split::PREVIEW
                         | pcbcraft_engine::wire::cleanup::PREVIEW
                         | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE

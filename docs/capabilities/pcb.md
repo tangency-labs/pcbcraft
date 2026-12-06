@@ -96,6 +96,10 @@
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
   editor-only label that grows with zoom up to a fixed size.
+- [Preview one proposed shared reference from a placed footprint](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
+  in PCB Properties or live/headless MCP, without changing the schematic or printed text.
+  Selectable Apply, positional renumbering, other fields and board-driven pin or gate swapping
+  remain outside this preview's scope ([#148](https://github.com/tangency-labs/pcbcraft/issues/148)).
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
