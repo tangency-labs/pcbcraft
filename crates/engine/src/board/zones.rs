@@ -118,9 +118,11 @@ impl Options {
     }
 
     /// Non-blocking advice about valid settings that probably do not do what the user wants.
-    /// A thermal zone whose minimum width exceeds its spoke width loses every spoke to the
-    /// width trim at fabrication export, so its thermal pads end up unconnected on the board. Valid settings are still
-    /// accepted and filled as authored; an empty list means nothing to report.
+    /// A thermal zone whose minimum width exceeds its default spoke width loses every spoke
+    /// that uses that default to the width trim at fabrication export, so those thermal pads end
+    /// up unconnected on the board. Pad and footprint spoke-width overrides are not consulted.
+    /// Valid settings are still accepted and filled as authored; an empty list means nothing to
+    /// report.
     pub fn warnings(&self) -> Vec<SettingWarning> {
         let mut found = Vec::new();
         if self.connection == Connection::Thermal && self.min_width_nm > self.spoke_width_nm {
@@ -134,8 +136,8 @@ impl Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingWarning {
-    /// The minimum width is larger than the thermal spoke width, so fabrication export removes
-    /// every spoke.
+    /// The minimum width is larger than the zone's default thermal spoke width, so fabrication
+    /// export removes every spoke that uses it; a wider pad or footprint override keeps its spokes.
     MinWidthExceedsSpokeWidth,
 }
 
@@ -143,7 +145,9 @@ impl SettingWarning {
     /// A short, human-readable explanation shown beside the setting and in fill inspection.
     pub fn message(self) -> &'static str {
         match self {
-            Self::MinWidthExceedsSpokeWidth => "Minimum width is larger than the spoke width, so fabrication export removes every thermal spoke.",
+            Self::MinWidthExceedsSpokeWidth => {
+                "Minimum width is larger than the zone's spoke width, so fabrication export removes every thermal spoke without a wider pad or footprint override."
+            }
         }
     }
 }

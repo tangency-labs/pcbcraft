@@ -129,7 +129,9 @@ Thermal spokes narrower than the minimum width are not written either, so keep
 the spoke width at least as large. A thermal zone whose minimum width exceeds
 its spoke width is still accepted, but Properties shows a warning beside the
 field and fill inspection lists it under the zone's `warnings` with reason
-`min_width_exceeds_spoke_width`. The width is set per zone; fabrication
+`min_width_exceeds_spoke_width`. The warning compares the zone's own spoke
+width; a pad or footprint override wider than the minimum width keeps that
+pad's spokes. The width is set per zone; fabrication
 settings have no board-wide default. The default of 0 writes the fill exactly
 as shown.
 
