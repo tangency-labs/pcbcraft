@@ -1332,7 +1332,7 @@ impl Document {
             })
             .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true)))
             .collect();
-        paint_shown_primitives(&painter, &shown, &self.camera, area);
+        paint_shown_primitives(&painter, &shown, &self.camera, area, item.kind == Kind::Footprint);
         let scale = self.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
         for path in self.user_artwork_paths.iter().flat_map(|(_, paths)| paths) {
             let points: Vec<_> = path.points.iter().map(|&point| self.camera.screen(point, area)).collect();
@@ -1456,9 +1456,17 @@ impl Document {
                     }
                 })
                 .count();
-            pcbcraft_chrome::selection::marquee(&painter, rect, crossing, count);
+            if item.kind == Kind::Footprint {
+                pcbcraft_chrome::selection::board_marquee(&painter, rect, crossing, count);
+            } else {
+                pcbcraft_chrome::selection::marquee(&painter, rect, crossing, count);
+            }
         }
-        authoring::origin(&painter, origin);
+        if item.kind == Kind::Footprint {
+            authoring::board_origin(&painter, origin);
+        } else {
+            authoring::origin(&painter, origin);
+        }
     }
 }
 /// Build the usual artwork draft from the shared polyline gesture.
@@ -1526,7 +1534,16 @@ fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Re
 }
 /// Paint visible fills in order, then the ordinary geometry and lettering, and finally
 /// courtyard artwork. Move and placement previews participate in the same fill order.
-fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
+/// Paint `shown` primitives in layer order: filled graphics, then outlines, then courtyards, then
+/// previews. `footprint` draws selection boxes in the canvas scheme rather than the interface
+/// palette.
+fn paint_shown_primitives(
+    painter: &egui::Painter,
+    shown: &[(Option<u64>, &Primitive, bool)],
+    camera: &crate::canvas_camera::Camera,
+    area: Rect,
+    footprint: bool,
+) {
     let fills = LetteringFills::new(shown.iter().filter_map(|(_, primitive, _)| match primitive {
         Primitive::Graphic { graphic } => Some(graphic),
         _ => None,
@@ -1540,7 +1557,7 @@ fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primi
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && courtyard(primitive)))
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_none() && !filled(primitive)))
     {
-        paint(painter, primitive, camera, area, *selected, &fills);
+        paint(painter, primitive, camera, area, *selected, &fills, footprint);
     }
 }
 
@@ -1581,6 +1598,7 @@ fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primit
 /// Render symbol ink, numbered copper/drills and technical layers with existing chrome colors.
 /// A symbol's Background fill uses the shared symbol-body colour. Lettering anchored on one of
 /// the drawing's Solid fills uses canvas-coloured ink where needed for contrast.
+/// `footprint` draws the selection box in the canvas scheme's selection colour.
 fn paint(
     painter: &egui::Painter,
     primitive: &Primitive,
@@ -1588,6 +1606,7 @@ fn paint(
     area: Rect,
     selected: bool,
     fills: &LetteringFills<'_>,
+    footprint: bool,
 ) {
     let t = Tokens::plain();
     let at = |point| camera.screen(point, area);
@@ -1749,7 +1768,7 @@ fn paint(
         painter.rect_stroke(
             bounds(primitive, camera, area).expand(authoring::PICK_PADDING),
             0,
-            authoring::selection_stroke(),
+            if footprint { authoring::board_selection_stroke() } else { authoring::selection_stroke() },
             egui::StrokeKind::Outside,
         );
     }
@@ -1863,7 +1882,7 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Tokens::get();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area, false);
         });
         output.textures_delta.clear();
         let labels: Vec<_> = output
@@ -1902,7 +1921,7 @@ mod tests {
         let t = Tokens::get();
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area, false);
         });
         output.textures_delta.clear();
         let fill =
@@ -1914,7 +1933,7 @@ mod tests {
             .unwrap();
         assert!(fill < lettering);
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area, false);
         });
         output.textures_delta.clear();
         assert!(

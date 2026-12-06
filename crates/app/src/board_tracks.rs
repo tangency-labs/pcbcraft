@@ -1911,7 +1911,8 @@ pub(super) fn paint(
                     &painter,
                     [camera.screen(*a, rect), camera.screen(*b, rect)],
                     width_px(camera, rect, committed.width_nm),
-                    pcbcraft_chrome::canvas_scheme::active().route_preview,
+                    // Sent but not yet drawn by the engine: a muted label colour, as before schemes.
+                    pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.6),
                     false,
                     true,
                 );

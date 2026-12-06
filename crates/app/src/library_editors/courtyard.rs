@@ -203,7 +203,7 @@ pub(super) fn paint_handles(
 /// Paint a live preview while drawing a new closed courtyard outline point-by-point.
 pub(super) fn paint_draw_preview(painter: &Painter, points: &[Point], cursor: Point, camera: &crate::canvas_camera::Camera, area: Rect) {
     let s = pcbcraft_chrome::canvas_scheme::active();
-    let stroke = Stroke::new(1.5, s.route_preview);
+    let stroke = Stroke::new(1.5, s.courtyard.front);
     let mut screen_pts: Vec<Pos2> = points.iter().map(|p| camera.screen(*p, area)).collect();
     let cursor_pos = camera.screen(cursor, area);
     if points.last() != Some(&cursor) {
@@ -215,7 +215,7 @@ pub(super) fn paint_draw_preview(painter: &Painter, points: &[Point], cursor: Po
     if screen_pts.len() >= 3
         && let (Some(&first), Some(&last)) = (screen_pts.first(), screen_pts.last())
     {
-        painter.line_segment([last, first], Stroke::new(1.0, s.route_preview.gamma_multiply(0.55)));
+        painter.line_segment([last, first], Stroke::new(1.0, s.courtyard.front.gamma_multiply(0.55)));
     }
     for (index, &pos) in screen_pts.iter().enumerate() {
         let closing = index == 0 && points.len() >= courtyard::MIN_VERTICES && points.first() == Some(&cursor);

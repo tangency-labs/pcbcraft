@@ -59,8 +59,21 @@ pub fn selection_stroke() -> egui::Stroke {
 pub fn pin_label_offset() -> egui::Vec2 {
     egui::vec2(6.0, -6.0)
 }
+/// The selection box of a footprint primitive: the canvas scheme's selection colour, so it reads
+/// on the scheme's background whatever the interface theme.
+pub fn board_selection_stroke() -> egui::Stroke {
+    egui::Stroke::new(1.0, crate::canvas_scheme::active().selection)
+}
 /// The fixed local origin is a screen-space cross, independent of zoom.
 pub fn origin(painter: &egui::Painter, at: egui::Pos2) {
-    painter.line_segment([at - egui::vec2(6.0, 0.0), at + egui::vec2(6.0, 0.0)], selection_stroke());
-    painter.line_segment([at - egui::vec2(0.0, 6.0), at + egui::vec2(0.0, 6.0)], selection_stroke());
+    cross(painter, at, selection_stroke());
+}
+/// [`origin`] on a footprint's canvas, in the canvas scheme's label colour.
+pub fn board_origin(painter: &egui::Painter, at: egui::Pos2) {
+    cross(painter, at, egui::Stroke::new(1.0, crate::canvas_scheme::active().text));
+}
+/// A 12-point screen-space cross centred on `at`.
+fn cross(painter: &egui::Painter, at: egui::Pos2, stroke: egui::Stroke) {
+    painter.line_segment([at - egui::vec2(6.0, 0.0), at + egui::vec2(6.0, 0.0)], stroke);
+    painter.line_segment([at - egui::vec2(0.0, 6.0), at + egui::vec2(0.0, 6.0)], stroke);
 }

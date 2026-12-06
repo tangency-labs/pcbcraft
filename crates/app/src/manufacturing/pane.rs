@@ -15,7 +15,7 @@ impl PcbApp {
         let (name, blocked) = (self.canvas_name(id, "Fabrication canvas"), self.navigation_blocked());
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) else { return };
         let tokens = Tokens::get();
-        let scheme = pcbcraft_chrome::canvas_scheme::active();
+        let scheme = review_scheme();
         let reading = self.manufacturing_files.reading(id, &state.binding);
         let Some(opened) = state.opened.as_ref() else {
             ui.painter().rect_filled(ui.max_rect(), 0, scheme.background);
@@ -78,7 +78,7 @@ impl PcbApp {
                         for (index, (layer, visible)) in opened.package.layers.iter().zip(&mut state.visible).enumerate() {
                             ui.push_id(index, |ui| {
                                 ui.horizontal(|ui| {
-                                    board::layer_swatch(ui, layer_color(layer.role, &scheme));
+                                    board::layer_swatch(ui, layer_color(layer.role, scheme));
                                     let label = if layer.role == LayerRole::InnerCopper { layer.name.as_str() } else { layer.role.label() };
                                     controls::checkbox(ui, visible, label).on_hover_text(&layer.name);
                                 });
@@ -131,7 +131,7 @@ fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation
     let visible = &state.visible;
     let rect = response.rect;
     let painter = ui.painter_at(rect);
-    let scheme = pcbcraft_chrome::canvas_scheme::active();
+    let scheme = review_scheme();
     painter.rect_filled(rect, 0, scheme.background);
     let bounds = opened.package.bounds.into_iter().flatten().map(view_point);
     camera.navigate_definition(&response, rect, bounds, ui.is_enabled(), navigation);
@@ -139,17 +139,17 @@ fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation
     let points_per_nm = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for drill in [false, true] {
         for (layer, _) in opened.package.layers.iter().zip(visible).filter(|(layer, shown)| **shown && layer.role.is_drill() == drill) {
-            let color = layer_color(layer.role, &scheme);
+            let color = layer_color(layer.role, scheme);
             for mark in &layer.marks {
                 let [a, b] = mark.bounds();
                 if Rect::from_two_pos(screen(a), screen(b)).intersects(rect) {
-                    paint_mark(&painter, mark, screen, points_per_nm, color, drill.then_some(scheme.plated_hole));
+                    paint_mark(&painter, mark, screen, points_per_nm, color, drill.then_some(scheme.background));
                 }
             }
         }
     }
     if let Some(point) = state.highlighted {
-        painter.circle_stroke(screen(point), 6.0, Stroke::new(2.0, scheme.highlight));
+        painter.circle_stroke(screen(point), 6.0, Stroke::new(2.0, HIGHLIGHT));
     }
 }
 
@@ -197,12 +197,22 @@ fn paint_mark(p: &Painter, mark: &Mark, screen: impl Fn(Point) -> Pos2, scale: f
     }
 }
 
+/// The ring around the mark a review finding points to.
+const HIGHLIGHT: Color32 = Color32::from_rgb(245, 195, 91);
+
+/// The fabrication review's own colours: always the Classic canvas scheme, whatever scheme the
+/// PCB canvas uses, so its fixed mask, paste, assembly and drill colours stay legible on its
+/// dark background.
+fn review_scheme() -> &'static pcbcraft_chrome::canvas_scheme::CanvasScheme {
+    pcbcraft_chrome::canvas_scheme::classic()
+}
+
 fn view_point(point: Point) -> Point {
     Point { y_nm: -point.y_nm, ..point }
 }
 
-/// Copper, front silkscreen, adhesive and the profile take the canvas scheme's colours; the other
-/// review layers keep fixed colours chosen to stay apart from one another.
+/// Review layer colours: copper, front silkscreen, adhesive and the profile from
+/// [`review_scheme`], the other layers fixed colours chosen to stay apart from one another.
 fn layer_color(role: LayerRole, scheme: &pcbcraft_chrome::canvas_scheme::CanvasScheme) -> Color32 {
     match role {
         LayerRole::TopCopper => scheme.copper_front,
