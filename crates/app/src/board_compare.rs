@@ -85,7 +85,7 @@ impl State {
                     if controls::button(ui, "Compare another pair").clicked() {
                         self.result = None;
                     }
-                    close = controls::button(ui, "Close comparison").clicked();
+                    close = controls::named_button(ui, true, "Close comparison", crate::dialog_target!("compare_boards", "close")).clicked();
                 });
             } else {
                 ui.label("Enter two saved packed project paths (.pc). Neither project will be opened for editing.");
@@ -107,7 +107,7 @@ impl State {
                 if let Some(Err(error)) = &self.result {
                     ui.label(shell::error(error.as_str()));
                 }
-                close = controls::button(ui, "Close comparison").clicked();
+                close = controls::named_button(ui, true, "Close comparison", crate::dialog_target!("compare_boards", "close")).clicked();
             }
         });
         dismissed || close
