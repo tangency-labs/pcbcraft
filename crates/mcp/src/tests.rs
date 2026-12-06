@@ -1020,6 +1020,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.read_symbol",
         "library.remove_source",
         "library.resolve_part",
+        "library.review_package_map",
         "library.search",
         "library.where_used",
     ] {
@@ -1044,6 +1045,110 @@ fn native_source_search_and_placement_share_the_mcp_session() {
     let placed = body(&placed);
     assert_ne!(call(&mut s, "execute", json!({"command":"library.remove_source","params":{"source":"workshop-source"}}))["isError"], true);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), placed);
+}
+
+/// MCP `library.review_package_map` inspects a 1,024-pad BGA footprint with 3 unmapped pads and 1
+/// pad mapped to two terminals, returning all 1,024 pads naturally sorted and exactly 4 findings.
+#[test]
+fn mcp_review_package_map_inspects_1024_pad_bga_and_bounded_findings() {
+    use pcbcraft_engine::authoring::{Action, ArrayNumbering, Item, Kind as AuthoringKind, Session as AuthoringSession};
+    use pcbcraft_engine::schematic::Point;
+
+    let mut authoring = AuthoringSession::new(Item::new(AuthoringKind::Footprint).unwrap(), false).unwrap();
+    authoring.execute(0, Action::Delete { objects: vec![2, 3] }).unwrap();
+    authoring
+        .execute(
+            1,
+            Action::Array {
+                objects: vec![1],
+                columns: 32,
+                rows: 32,
+                column_step: Point { x_nm: 800_000, y_nm: 0 },
+                row_step: Point { x_nm: 0, y_nm: 800_000 },
+                numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
+            },
+        )
+        .unwrap();
+    let mut native_fp = authoring.snapshot().export_native().unwrap();
+    native_fp["library"] = json!("bga-mcp");
+    native_fp["id"] = json!("bga-1024");
+    native_fp["revision"] = json!(1);
+    let all_pads: Vec<String> = native_fp["pads"].as_array().unwrap().iter().map(|p| p["number"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(all_pads.len(), 1024);
+
+    let omitted = ["A2", "A10", "AA1"];
+    let sym_names: Vec<String> = all_pads.iter().filter(|name| !omitted.contains(&name.as_str())).cloned().collect();
+    let units: Vec<_> = sym_names
+        .chunks(128)
+        .enumerate()
+        .map(|(unit, chunk)| {
+            let pins: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(index, name)| json!({"terminal":name,"at_nm":[(index as i64 % 16 - 8) * 1_270_000,(index as i64 / 16 - 4) * 1_270_000]}))
+                .collect();
+            json!({"id":format!("u{}", unit + 1),"drawing":[{"type":"rect","min_nm":[-11_430_000,-6_350_000],"max_nm":[10_160_000,5_080_000]}],"pins":pins})
+        })
+        .collect();
+    let terminals: Vec<_> = sym_names.iter().map(|name| json!({"id":name,"electrical_type":"passive"})).collect();
+    let symbol_json = json!({"format":"pcbcraft-symbol/4","id":"bga-1024","revision":1,"name":"BGA 32x32","reference_prefix":"U",
+        "default_value":"BGA1024","terminals":terminals,"units":units});
+
+    let mut mapping = serde_json::Map::new();
+    for name in &sym_names {
+        if name == "A1" {
+            mapping.insert(name.clone(), json!(["A1", "A3"]));
+        } else {
+            mapping.insert(name.clone(), json!([name]));
+        }
+    }
+    let part = json!({
+        "format": "pcbcraft-part/2",
+        "library": "bga-mcp",
+        "id": "bga-1024-part",
+        "revision": 1,
+        "name": "BGA 1024",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Synthetic BGA MCP fixture", "locator": "bga-1024"},
+        "symbol": {"library": "bga-mcp", "id": "bga-1024", "revision": 1},
+        "packages": {
+            "bga": {
+                "name": "BGA-1024",
+                "footprint": {"library": "bga-mcp", "id": "bga-1024", "revision": 1},
+                "mapping": mapping
+            }
+        }
+    });
+
+    let mut s = server();
+    let loaded = call(
+        &mut s,
+        "execute",
+        json!({"command":"library.load_source","params":{"source":"bga-mcp","documents":{
+            "library.json": r#"{"format":"pcbcraft-library/1","id":"bga-mcp","name":"BGA MCP","license":"MIT OR Apache-2.0"}"#,
+            "symbols/bga-1024.json": serde_json::to_string_pretty(&symbol_json).unwrap(),
+            "footprints/bga-1024.json": serde_json::to_string_pretty(&native_fp).unwrap(),
+        }}}),
+    );
+    assert_ne!(loaded["isError"], true, "{loaded}");
+
+    let reviewed = call(&mut s, "execute", json!({"command":"library.review_package_map","inspect":false,"params":{"record":part,"package":"bga"}}));
+    assert_ne!(reviewed["isError"], true, "{reviewed}");
+    let body = body(&reviewed);
+    let pkg = &body["packages"][0];
+    assert_eq!(pkg["pad_count"], 1024);
+    assert_eq!(pkg["pads"].as_array().unwrap().len(), 1024);
+    assert_eq!(pkg["terminal_count"], 1021);
+    assert_eq!(pkg["terminals"].as_array().unwrap().len(), 1021);
+    assert_eq!(pkg["review"]["total_findings"], 4);
+    assert_eq!(pkg["review"]["truncated_count"], 0);
+    let findings = pkg["review"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 4);
+    assert_eq!(findings[0]["pad"], "A2");
+    assert_eq!(findings[1]["pad"], "A3");
+    assert_eq!(findings[1]["kind"], "pad_mapped_twice");
+    assert_eq!(findings[2]["pad"], "A10");
+    assert_eq!(findings[3]["pad"], "AA1");
 }
 
 /// Setup reviews return the same data through the native live adapter and headless MCP,

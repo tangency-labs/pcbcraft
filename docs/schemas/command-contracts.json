@@ -903,6 +903,38 @@
         "type": "object"
       }
     },
+    "library.review_package_map": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "definition_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "package": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "record": {
+            "type": "object"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "library.search": {
       "params": {
         "additionalProperties": false,

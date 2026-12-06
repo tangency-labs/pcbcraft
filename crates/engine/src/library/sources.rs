@@ -56,6 +56,8 @@ pub const WHERE_USED: &str = "library.where_used";
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
+/// Review package terminal-to-pad maps and inspect all pads and terminals in natural order.
+pub const REVIEW_PACKAGE_MAP: &str = "library.review_package_map";
 /// Read one symbol definition's pins, drawings and default fields from a loaded library record
 /// or a placed symbol's pinned definition, without editing the project.
 pub const READ_SYMBOL: &str = "library.read_symbol";
@@ -101,7 +103,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 17] = [
+pub(crate) const COMMANDS: [Command; 18] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -208,6 +210,43 @@ pub(crate) const COMMANDS: [Command; 17] = [
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
+        id: REVIEW_PACKAGE_MAP,
+        title: "Review part package map",
+        summary: "Review package terminal-to-pad maps for a loaded part or draft and inspect every pad and terminal in natural order with one bounded findings list. Read-only; no project edit or undo step.",
+        params: &[
+            Param {
+                name: "library",
+                summary: "Exact library identity when reviewing a loaded catalog part",
+                required: false,
+                kind: ParamKind::LibrarySource,
+            },
+            Param {
+                name: "definition",
+                summary: "Exact native part identity when reviewing a loaded catalog part",
+                required: false,
+                kind: ParamKind::LibrarySource,
+            },
+            Param {
+                name: "definition_revision",
+                summary: "Pinned part revision when reviewing a loaded catalog part",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param {
+                name: "record",
+                summary: "Captured native generic part draft to review against loaded symbol and footprint definitions",
+                required: false,
+                kind: ParamKind::PartDraft,
+            },
+            Param {
+                name: "package",
+                summary: "Optional package variant ID; omit to review every package on the part",
+                required: false,
+                kind: ParamKind::LibrarySource,
+            },
         ],
     },
     Command {
@@ -934,6 +973,99 @@ impl Catalog {
         }
         super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints }, self)
     }
+    /// Review package terminal-to-pad maps for a part and return naturally sorted pad/terminal
+    /// inventories alongside one bounded list of findings per package.
+    pub fn review_part_packages(&self, part: &PartDefinition, package_filter: Option<&str>) -> Result<Value, CommandError> {
+        let symbol = part
+            .symbol
+            .as_ref()
+            .map(|reference| self.exact(reference, Kind::Symbol).and_then(|item| item.symbol().ok_or_else(|| "Expected a symbol record.".to_owned())))
+            .transpose()
+            .map_err(CommandError::InvalidParams)?;
+        let selected: Vec<(&String, &super::parts::Package)> = if let Some(pkg_id) = package_filter {
+            let (id, package) = part.packages.get_key_value(pkg_id).ok_or_else(|| CommandError::NotFound(format!("Unknown package {pkg_id}.")))?;
+            vec![(id, package)]
+        } else {
+            part.packages.iter().collect()
+        };
+        let mut reviewed = Vec::with_capacity(selected.len());
+        for (pkg_id, package) in selected {
+            let footprint = self
+                .exact(&package.footprint, Kind::Footprint)
+                .and_then(|item| item.footprint().ok_or_else(|| "Expected a footprint record.".to_owned()))
+                .map_err(CommandError::InvalidParams)?;
+            let review = if let Some(symbol) = &symbol { package.review_definitions(symbol, &footprint) } else { package.review_without_symbol() };
+            let mut pad_claims: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            let mut raw_claim_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for (terminal, pad_list) in &package.mapping {
+                for pad in pad_list {
+                    pad_claims.entry(pad.as_str()).or_default().push(terminal.as_str());
+                    *raw_claim_counts.entry(pad.as_str()).or_default() += 1;
+                }
+            }
+            for claiming in pad_claims.values_mut() {
+                claiming.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+                claiming.dedup();
+            }
+            let mut unconnected_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for pad in &package.unconnected_pads {
+                *unconnected_counts.entry(pad.as_str()).or_default() += 1;
+            }
+            let mut pad_numbers: Vec<&str> = footprint.pads.iter().map(|pad| pad.number.as_str()).collect();
+            pad_numbers.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+            let pads: Vec<Value> = pad_numbers
+                .into_iter()
+                .map(|pad| {
+                    let claiming = pad_claims.get(pad).cloned().unwrap_or_default();
+                    let raw_claims = raw_claim_counts.get(pad).copied().unwrap_or(0);
+                    let unconnected_count = unconnected_counts.get(pad).copied().unwrap_or(0);
+                    let status = if raw_claims > 1 || unconnected_count > 1 || (raw_claims > 0 && unconnected_count > 0) {
+                        "duplicate"
+                    } else if raw_claims == 1 {
+                        "mapped"
+                    } else if unconnected_count == 1 {
+                        "unconnected"
+                    } else {
+                        "unmapped"
+                    };
+                    json!({"pad": pad, "status": status, "terminals": claiming})
+                })
+                .collect();
+            let terminals: Vec<Value> = if let Some(symbol) = &symbol {
+                let mut term_numbers: Vec<&str> = symbol.pins.iter().map(|pin| pin.number.as_str()).collect();
+                term_numbers.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+                term_numbers
+                    .into_iter()
+                    .map(|terminal| {
+                        let mut mapped_pads: Vec<&str> =
+                            package.mapping.get(terminal).map(|list| list.iter().map(String::as_str).collect()).unwrap_or_default();
+                        mapped_pads.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+                        let status = if mapped_pads.is_empty() { "unmapped" } else { "mapped" };
+                        json!({"terminal": terminal, "status": status, "pads": mapped_pads})
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let review_json = serde_json::to_value(&review).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+            reviewed.push(json!({
+                "package": pkg_id,
+                "name": package.name,
+                "footprint": package.footprint,
+                "pad_count": pads.len(),
+                "terminal_count": terminals.len(),
+                "pads": pads,
+                "terminals": terminals,
+                "review": review_json,
+            }));
+        }
+        Ok(json!({
+            "part": part.reference(),
+            "symbol": part.symbol,
+            "packages": reviewed,
+        }))
+    }
+
     /// Install read-only embedded registrations through the ordinary validator and conflict index.
     /// Broken bundled manifests remain visible as unavailable registrations rather than hiding
     /// another library. This adapter has no project or history ownership.
@@ -1474,6 +1606,43 @@ impl Session {
                         .ok_or_else(|| CommandError::InvalidParams("Invalid part revision.".into()))?,
                 };
                 self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
+            }
+            REVIEW_PACKAGE_MAP => {
+                let has_record = params.get("record").is_some();
+                let has_ref_any =
+                    params.get("library").is_some() || params.get("definition").is_some() || params.get("definition_revision").is_some();
+                if has_record == has_ref_any {
+                    return Err(CommandError::InvalidParams("Provide either `record` or `library` + `definition` + `definition_revision`.".into()));
+                }
+                let package_filter = params.get("package").and_then(Value::as_str);
+                let part = if let Some(record_value) = params.get("record") {
+                    let record: crate::part_authoring::Record =
+                        serde_json::from_value(record_value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+                    match record {
+                        crate::part_authoring::Record::Part(part) => Arc::new(part),
+                        crate::part_authoring::Record::Orderable(_) => {
+                            return Err(CommandError::InvalidParams("Expected a generic part record, not an orderable manufacturer part.".into()));
+                        }
+                    }
+                } else {
+                    let library =
+                        params.get("library").and_then(Value::as_str).ok_or_else(|| CommandError::InvalidParams("Missing `library`.".into()))?;
+                    let definition = params
+                        .get("definition")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| CommandError::InvalidParams("Missing `definition`.".into()))?;
+                    let revision = params
+                        .get("definition_revision")
+                        .and_then(Value::as_u64)
+                        .and_then(|revision| u32::try_from(revision).ok())
+                        .ok_or_else(|| CommandError::InvalidParams("Missing or invalid `definition_revision`.".into()))?;
+                    let reference = Reference { library: library.into(), id: definition.into(), revision };
+                    self.libraries
+                        .exact(&reference, Kind::Part)
+                        .and_then(|item| item.part().ok_or_else(|| "Expected a part record.".to_owned()))
+                        .map_err(CommandError::InvalidParams)?
+                };
+                self.libraries.review_part_packages(&part, package_filter)
             }
             READ_SYMBOL => self.read_symbol(params),
             SEARCH => {

@@ -4,7 +4,6 @@ use pcbcraft_engine::library::parts::{
     Category, FieldType, MAX_DESCRIPTION_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_LINK_LABEL_CHARS, MAX_LINKS, PartDefinition, PartLink,
     Value as TypedValue,
 };
-use std::{collections::BTreeSet, sync::Arc};
 
 impl Document {
     /// Whether pending text still needs applying. Focused metadata fields can retain raw text
@@ -766,6 +765,7 @@ fn package_form(ui: &mut egui::Ui, part: &mut PartDefinition, doc: &mut Document
                 part.packages.remove(&id);
             }
             doc.selected_pad = None;
+            doc.package_map_cache = None;
         }
     });
     if doc.package.as_ref().is_none_or(|id| !part.packages.contains_key(id)) {
@@ -785,10 +785,13 @@ fn package_form(ui: &mut egui::Ui, part: &mut PartDefinition, doc: &mut Document
     if pcbcraft_chrome::part_form::reference(ui, "Footprint", &reference_name(catalog, Some(&package.footprint), Kind::Footprint), false)
         == pcbcraft_chrome::part_form::ReferenceAction::Browse
     {
-        *browse = Some(ReferenceField::Footprint { package: chosen });
+        *browse = Some(ReferenceField::Footprint { package: chosen.clone() });
     }
+    let mut name_edited = false;
     controls::collapsing(ui, "package_details", "Package details", false, None, |ui| {
-        properties::text(ui, "Name", &mut package.name);
+        if properties::text(ui, "Name", &mut package.name).changed() {
+            name_edited = true;
+        }
         properties::field(ui, "3D model", |ui| {
             ui.add_enabled(false, egui::Label::new("None"));
         });
@@ -796,16 +799,33 @@ fn package_form(ui: &mut egui::Ui, part: &mut PartDefinition, doc: &mut Document
     let Some(footprint) = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision) else { return };
     let Some(symbol) = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision)) else { return };
     properties::section(ui, "Pin mapping");
-    let mut pads: Vec<_> = footprint.pads.iter().map(|pad| pad.number.clone()).collect();
-    let removed: std::collections::BTreeSet<_> =
-        package.mapping.values().flatten().chain(&package.unconnected_pads).filter(|pad| !pads.contains(pad)).cloned().collect();
-    pads.extend(removed.iter().cloned());
-    pcbcraft_engine::authoring::natural_sort(&mut pads);
-    if doc.selected_pad.as_ref().is_some_and(|pad| !pads.contains(pad)) {
+    if name_edited {
+        doc.package_map_cache = None;
+    }
+    let session_revision = doc.session.revision();
+    let cache = match doc.package_map_cache.take() {
+        Some(cache) if cache.matches(session_revision, &chosen, &symbol, &footprint) => cache,
+        _ => PackageMapCache::build(session_revision, &chosen, &symbol, &footprint, package),
+    };
+    if !cache.review.is_clean() {
+        let summary =
+            format!("Map review ({} {})", cache.review.total_findings, if cache.review.total_findings == 1 { "finding" } else { "findings" });
+        controls::collapsing(ui, "package_map_review", &summary, true, None, |ui| {
+            let error_color = pcbcraft_chrome::Tokens::get().error;
+            for finding in &cache.review.findings {
+                ui.colored_label(error_color, &finding.message);
+            }
+            if let Some(notice) = cache.review.truncated_notice.as_deref() {
+                ui.colored_label(error_color, notice);
+            }
+        });
+    }
+    if doc.selected_pad.as_ref().is_some_and(|pad| !cache.footprint_pad_set.contains(pad) && !cache.removed.contains(pad)) {
         doc.selected_pad = None;
     }
-    pcbcraft_chrome::part_form::mapping(ui, &pads, &mut doc.selected_pad, |ui, pad| {
-        if removed.contains(pad) {
+    let mut edited = name_edited;
+    pcbcraft_chrome::part_form::mapping(ui, &cache.pads, &mut doc.selected_pad, |ui, pad| {
+        if cache.removed.contains(pad) {
             ui.horizontal(|ui| {
                 ui.label("Removed pad");
                 let response = controls::button(ui, "Remove assignment");
@@ -816,32 +836,21 @@ fn package_form(ui: &mut egui::Ui, part: &mut PartDefinition, doc: &mut Document
                     }
                     package.mapping.retain(|_, pads| !pads.is_empty());
                     package.unconnected_pads.retain(|p| p != pad);
+                    edited = true;
                 }
             });
             return;
         }
-        let mut terminal = package
-            .mapping
-            .iter()
-            .find(|(_, pads)| pads.iter().any(|p| p == pad))
-            .map(|(id, _)| id.clone())
-            .unwrap_or_else(|| if package.unconnected_pads.iter().any(|p| p == pad) { "__nc".into() } else { String::new() });
+        let mut terminal = cache.pad_terminal.get(pad).cloned().unwrap_or_default();
         let before = terminal.clone();
-        let mut options = vec![("", "Unassigned".into()), ("__nc", "Unconnected".into())];
-        options.extend(
-            symbol.pins().iter().map(|pin| {
-                (pin.number.as_str(), format!("{}{}", pin.number, pin.name.as_ref().map(|name| format!(" · {name}")).unwrap_or_default()))
-            }),
-        );
-        options[2..].sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(a.0, b.0));
-        let selected = options.iter().find(|(id, _)| *id == terminal).map(|(_, name)| name.as_str()).unwrap_or("Unassigned");
+        let selected = cache.option_labels.get(terminal.as_str()).map(String::as_str).unwrap_or("Unassigned");
         let response = controls::Choice::from_id_salt(ui.scope_id().with(pad))
             .selected_text(selected)
             .width(ui.available_width())
             .show_ui(ui, |ui| {
-                for (id, name) in &options {
-                    if pcbcraft_chrome::MenuItem::new(name).choice(*id == terminal).show(ui) {
-                        terminal = (*id).into();
+                for (id, name) in &cache.options {
+                    if pcbcraft_chrome::MenuItem::new(name).choice(id.as_str() == terminal).show(ui) {
+                        terminal = id.clone();
                     }
                 }
             })
@@ -861,6 +870,10 @@ fn package_form(ui: &mut egui::Ui, part: &mut PartDefinition, doc: &mut Document
                 pads.push(pad.into());
                 pads.sort();
             }
+            edited = true;
         }
     });
+    if !edited {
+        doc.package_map_cache = Some(cache);
+    }
 }

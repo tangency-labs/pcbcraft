@@ -200,6 +200,15 @@ and alphanumeric names. Names, positions and package size codes never establish
 a map. Parts support at most 64 packages; a package maps at most 1,024
 terminals and 1,024 pads, matching the symbol and footprint limits.
 
+For large package maps, `library.review_package_map` (read-only in both the
+engine and MCP) and the part editor's package-map review collect every
+unmapped pad, duplicate pad assignment, unmapped terminal, unknown pad or
+terminal, and footprint mismatch in natural identifier order (`A2` before
+`A10`, `Y32` before `AA1`), capped at 200 findings with an explicit
+`truncated_count` and `truncated_notice` (`"and N more"`) rather than stopping at the first
+error. Save-time validation continues to enforce the complete mapping contract
+without changing its existing error messages.
+
 Physical assignments preserve a single-pad string or a multi-pad array per
 terminal, plus optional `unconnected_pads`. Multi-pad/NC assignments require
 board format 17 and accepted baseline format 2, or project format 15 for a
