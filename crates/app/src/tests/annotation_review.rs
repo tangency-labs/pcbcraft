@@ -278,6 +278,18 @@ fn annotate_current_sheet_names_every_sheet_of_a_shared_multi_unit_reference() {
     assert_eq!(after, [("Main".to_owned(), vec!["U1".to_owned()]), ("Second".to_owned(), vec!["U1".to_owned()])]);
 }
 
+/// Focus a text field inside the scrolling review, replace its contents and settle the UI.
+fn set_field(h: &mut Harness<'_, PcbApp>, label: &str, text: &str) {
+    h.get_by_role_and_label(egui::Role::TextInput, label).scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, label).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.key_press(Key::Backspace);
+    h.get_by_role_and_label(egui::Role::TextInput, label).type_text(text);
+    h.run();
+}
+
 /// Ordering, renumbering and per-sheet numbering options run through the shared preview command:
 /// editing sheet numbering text disables Annotate until Preview again, and Apply publishes all
 /// renames as one undo step.
@@ -291,19 +303,11 @@ fn annotate_options_renumber_and_sheet_numbering_apply_as_one_undo_step() {
     click(&mut h, "Sheet numbering");
     let start_label = format!("Start number for {}", sheets.other);
     let suffix_label = format!("Designator suffix for {}", sheets.other);
-    h.get_by_label(&start_label).click();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num3);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
-    h.run();
+    set_field(&mut h, &start_label, "300");
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     h.get_by_label("Settings changed. Preview again before annotating.");
 
-    h.get_by_label(&suffix_label).click();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::B);
-    h.run();
+    set_field(&mut h, &suffix_label, "B");
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 
     click(&mut h, "Preview again");
@@ -329,20 +333,13 @@ fn annotate_invalid_start_and_start_collision_block_apply() {
     open(&mut h);
     click(&mut h, "Sheet numbering");
     let start_label = format!("Start number for {}", sheets.shown);
-    h.get_by_label(&start_label).click();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num0);
-    h.run();
+    set_field(&mut h, &start_label, "0");
     click(&mut h, "Preview again");
     h.get_by_label(&format!("Enter a positive whole-number start for {}.", sheets.shown));
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 
     // Replacing 0 with 1 collides with kept R1 on the shown sheet while renumber is off.
-    h.get_by_label(&start_label).click();
-    h.run();
-    h.key_press(Key::Backspace);
-    h.key_press_modifiers(egui::Modifiers::NONE, Key::Num1);
-    h.run();
+    set_field(&mut h, &start_label, "1");
     click(&mut h, "Preview again");
     h.get_by_label(&format!("{}: the requested start would use R1, which is already reserved.", sheets.shown));
     h.get_by_label("Fix the errors listed below before annotating.");
