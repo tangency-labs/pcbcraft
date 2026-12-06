@@ -219,14 +219,14 @@ fn the_contact_check_yields_within_the_budget() {
         let mut tracks = project.board.tracks.clone();
         let params = json!({"tracks":[middle],"points":[a, b],"width_nm":width_nm});
         let mut check = super::replace(&project, &mut tracks, &params, &mut BTreeSet::new()).unwrap().contacts;
-        for steps in 1.. {
+        let mut steps = 1;
+        loop {
             match check.step(board, &lands, budget) {
                 Ok(true) => return (Ok(()), steps),
-                Ok(false) => {}
+                Ok(false) => steps += 1,
                 Err(error) => return (Err(error.to_string()), steps),
             }
         }
-        unreachable!()
     };
     let items = board.tracks().len() + board.vias().len() + lands.len();
     let (kept, steps) = check(DEFAULT_WIDTH_NM, 1);

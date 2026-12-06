@@ -1785,7 +1785,8 @@ struct CandidateEdit {
     added: BTreeSet<Uuid>,
     replacements: Option<BTreeMap<Uuid, Uuid>>,
     /// The command's own reply, for commands that answer with one instead of the inspection.
-    report: Option<Value>,    /// A path replacement's contact check, run later in the copper job's budgeted phases.
+    report: Option<Value>,
+    /// A path replacement's contact check, run later in the copper job's budgeted phases.
     contact_check: Option<replace_path::ContactCheck>,
 }
 
