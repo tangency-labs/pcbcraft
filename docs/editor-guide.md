@@ -429,7 +429,10 @@ A segment target creates a branch automatically. Ambiguous contacts are refused.
 Moving or placing a part onto a wire connects its touching pins; placing a two-pin part
 across one straight run removes the span between its pins, inserting it without a short.
 Drawing a wire through a placed pin connects that pin too, splitting the new wire there, so
-the result does not depend on which came first. A pin under a power symbol or a named label
+the result does not depend on which came first. A straight wire drawn through both pins of a
+two-pin part is cut between them, as placing the part on the wire does, so the part is not
+shorted. Drawing through two unjoined pins stacked at one point is refused, as dropping a
+wire end there is. A pin under a power symbol or a named label
 already connects through that name, so the drawn wire is not split there. Pin ends that merely touch stay apart until
 joined; a zero-length wire joins them, as KiCad import does, and moving a part away with
 **disconnect** removes that contact.
