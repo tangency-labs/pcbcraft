@@ -274,6 +274,31 @@ unavailable states at a captured revision; see [pin/pad correspondence](../forma
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
 
+### Save a headless copy
+
+An editable headless session started by `pcbcraft-cli mcp` can keep its result
+with `file.save_as`, using the live command's `path` and `format` parameters:
+
+```json
+{"command":"file.save_as","params":{"path":"/absolute/path/board-copy","format":"archive"}}
+```
+
+`path` must be absolute. `format` is `folder` for a new project folder or
+`archive` for a `.pc` file; an archive name without `.pc` gains it. The session's
+current snapshot is written through the same storage path as
+`pcbcraft-cli import-kicad`, so opening the copy and saving it unchanged rewrites
+nothing. The reply gives the written `path`, its `format` and the session
+`revision` that was written; the session, its revision and Undo history are
+unchanged. An existing file or folder, a destination inside the project folder
+the session opened (including one under folders that don't exist yet), or a
+missing or relative path returns `invalid_params` and writes nothing. Other write
+failures, such as a missing parent folder elsewhere, return `unavailable`. The opened project is never written.
+
+The session keeps no saved location: `file.save` and every other `file.`
+command still return `needs_live_editor`. `list_commands` and `describe_command`
+list `file.save_as` with the session's scope; a `--read-only` session refuses it
+with `out_of_scope`.
+
 To give a reviewer only command-level read access, start a separate headless process:
 
 ```sh
@@ -293,8 +318,8 @@ session can run. The mark comes from the same check `execute` applies, and
 the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available; project edits,
-Undo/Redo, Cut and library-source changes return `out_of_scope` without changing
-the snapshot or the file. Startup does not recover an interrupted folder save;
+Undo/Redo, Cut, library-source changes and `file.save_as` return `out_of_scope`
+without changing the snapshot or writing a file. Startup does not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
 session can run it.
