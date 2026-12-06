@@ -197,7 +197,7 @@ fn merge_name_participants<'a>(sheet: &'a Project, keep_ports: bool, graph: &Con
     for label in sheet.hierarchical_labels().iter().filter(|_| keep_ports) {
         add(&label.name, format!("label-{}", label.id), WireEndpoint::Label(label.id));
     }
-    for label in sheet.net_labels() {
+    for label in sheet.net_labels().iter().filter(|label| label.style.contact()) {
         add(&label.name, label.object_id(), WireEndpoint::NetLabel(label.id));
     }
     for (end, name, _) in sheet.power_terminals() {
@@ -465,6 +465,30 @@ fn same_merged_netlist(
         })
 }
 
+/// Pick a valid in-bounds coordinate for a synthetic unmarked hub junction that avoids
+/// every coordinate in `blocked` (marked wire ends, marked pins, and previously allocated hubs).
+fn unmarked_hub_point(anchor: Point, blocked: &BTreeSet<(i64, i64)>) -> Option<Point> {
+    let free = |pt: Point| in_bounds(pt) && !blocked.contains(&(pt.x_nm, pt.y_nm));
+    if free(anchor) {
+        return Some(anchor);
+    }
+    for radius in 1_i64..=100 {
+        let span = radius * GRID_NM;
+        for step in -radius..=radius {
+            let along = step * GRID_NM;
+            for (dx, dy) in [(span, along), (-span, along), (along, span), (along, -span)] {
+                let Some(x_nm) = anchor.x_nm.checked_add(dx) else { continue };
+                let Some(y_nm) = anchor.y_nm.checked_add(dy) else { continue };
+                let pt = Point { x_nm, y_nm };
+                if free(pt) {
+                    return Some(pt);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Apply `plan` to `project` and return the edited project with `child` folded into `parent`.
 fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Project, CommandError> {
     if !plan.designator_clashes.is_empty() {
@@ -504,6 +528,17 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
             .or_else(|| before_graph.overview_net_index(WireEndpoint::SheetPin(label.id)))
         {
             removed_ports_by_net.entry(net).or_default().insert(label.name.clone());
+        }
+    }
+    let mut removed_pin_pos_by_net: BTreeMap<usize, Point> = BTreeMap::new();
+    if let Some(block) = parent_before.subsheets.iter().find(|block| block.id == plan.block_id) {
+        for pin in project.sheet_pins(block) {
+            if let Some(net) = before_graph
+                .overview_net_index(WireEndpoint::SheetPin(pin.label.id))
+                .or_else(|| before_graph.overview_net_index(WireEndpoint::Label(pin.label.id)))
+            {
+                removed_pin_pos_by_net.entry(net).or_insert(pin.at);
+            }
         }
     }
 
@@ -663,17 +698,55 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     let partial = next.electrical_connectivity();
     let partial_nets = EndpointNets::new(&partial);
     let parent_ends = SheetEndpoints::new(&next, new_parent_index);
+    let marked_ends = next.sheets.get(new_parent_index).map(|sheet| sheet.no_connect_ends.as_ref().clone()).unwrap_or_default();
+    let is_marked = |end: WireEndpoint| matches!(end, WireEndpoint::Junction(id) if marked_ends.contains(&id));
+    let mut blocked_hub_points: BTreeSet<(i64, i64)> = next.no_connect_appearances().map(|(_, pt)| (pt.x_nm, pt.y_nm)).collect();
+    let mut new_hubs = Vec::new();
     let mut joins = Vec::new();
-    for (ends, _) in rejoin_by_net.values() {
-        let Some(&hub) = ends.iter().find(|end| parent_ends.contains(**end)) else {
+    for (&net, (ends, _)) in &rejoin_by_net {
+        let on_sheet: Vec<_> = ends.iter().copied().filter(|end| parent_ends.contains(*end)).collect();
+        if on_sheet.len() < 2 {
             continue;
-        };
-        // The hub never needs a wire to itself: when every wire it had ran to a removed port it
-        // is on no net yet, and `unreached` would otherwise return it as its own group.
-        let members: Vec<_> = ends.iter().copied().filter(|end| *end != hub).collect();
-        for end in unreached(&parent_ends, &partial_nets, hub, &members) {
-            joins.push((hub, end));
         }
+        let unmarked: Vec<_> = on_sheet.iter().copied().filter(|end| !is_marked(*end)).collect();
+        let marked: Vec<_> = on_sheet.iter().copied().filter(|end| is_marked(*end)).collect();
+        if let Some((&hub, rest_unmarked)) = unmarked.split_first() {
+            // Prefer an unmarked hub and visit unmarked members before marked ones so marked
+            // dangling ends remain degree-1 leaves and never become multi-branch hubs.
+            let members: Vec<_> = rest_unmarked.iter().copied().chain(marked).collect();
+            for end in unreached(&parent_ends, &partial_nets, hub, &members) {
+                joins.push((hub, end));
+            }
+        } else if let Some((&first, rest_marked)) = marked.split_first() {
+            let targets = unreached(&parent_ends, &partial_nets, first, rest_marked);
+            match targets.as_slice() {
+                [] => {}
+                [other] => joins.push((first, *other)),
+                _ => {
+                    // Three or more branches of only marked ends would turn any existing endpoint
+                    // into a multi-branch hub (`no_connect_not_dangling`), so bridge them through
+                    // a fresh unmarked junction instead.
+                    let fallback = match first {
+                        WireEndpoint::Junction(id) => next.sheets.get(new_parent_index).and_then(|sheet| sheet.junctions.get(&id).copied()),
+                        _ => None,
+                    };
+                    let anchor = removed_pin_pos_by_net.get(&net).copied().or(fallback).unwrap_or(Point { x_nm: 0, y_nm: 0 });
+                    let at = unmarked_hub_point(anchor, &blocked_hub_points)
+                        .ok_or_else(|| CommandError::InvalidParams("no in-bounds position available for merge hub".into()))?;
+                    let hub_id = allocate(cursor)?;
+                    blocked_hub_points.insert((at.x_nm, at.y_nm));
+                    new_hubs.push((hub_id, at));
+                    let hub = WireEndpoint::Junction(hub_id);
+                    joins.push((hub, first));
+                    for end in targets {
+                        joins.push((hub, end));
+                    }
+                }
+            }
+        }
+    }
+    if !new_hubs.is_empty() {
+        Arc::make_mut(&mut next.sheet_mut().junctions).extend(new_hubs);
     }
     if !joins.is_empty() {
         let wires = Arc::make_mut(&mut next.sheet_mut().wires);

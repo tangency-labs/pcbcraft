@@ -817,6 +817,121 @@ fn merge_preview_prunes_port_stub_wire_end_no_connect_and_keeps_pin_marker() {
     assert!(report.wire_markers.is_empty());
 }
 
+/// Bus labels are not electrical contacts, so matching unwired bus labels on parent and
+/// child sheets never trigger a false sheet-local name conflict or block merging.
+#[test]
+fn merge_excludes_bus_labels_from_local_name_conflicts() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let parent = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, parent, "Child");
+
+    text_label(&mut s, parent, "D[0..7]", "bus", Point { x_nm: 0, y_nm: 4 * GRID_NM });
+    text_label(&mut s, child, "D[0..7]", "bus", Point { x_nm: 40 * GRID_NM, y_nm: 4 * GRID_NM });
+
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    let body = &preview["merge_preview"];
+    assert_eq!(body["can_merge"], json!(true));
+    assert_eq!(body["local_label_conflicts"], json!([]));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    assert_eq!(merged.sheets().len(), 1);
+    let buses: Vec<_> = merged.net_labels().iter().filter(|label| label.name == "D[0..7]" && label.style == net_labels::Style::Bus).collect();
+    assert_eq!(buses.len(), 2);
+}
+
+/// When a marked free stub and a terminal both wire to the same parent sheet pin (with the
+/// stub wire first) and the child port wires to another terminal, merge chooses an unmarked
+/// endpoint as the hub so the marked junction stays a degree-1 leaf with no
+/// `no_connect_not_dangling` error.
+#[test]
+fn merge_keeps_marked_dangling_stub_as_leaf_instead_of_multi_branch_hub() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let parent = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, parent, "Child");
+    let parent_r = resistor(&mut s, parent, 0, 0);
+    let child_r = resistor(&mut s, child, 40 * GRID_NM, 0);
+
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":10 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    let pin_at = s.project().unwrap().for_sheet(parent).unwrap().endpoint_position(WireEndpoint::SheetPin(port_id)).unwrap();
+    let stub_at = Point { x_nm: pin_at.x_nm - 4 * GRID_NM, y_nm: pin_at.y_nm };
+    // Wire the stub to the parent sheet pin first so it precedes the terminal in rejoin order.
+    apply(&mut s, DRAW_WIRE, json!({"sheet":parent.id(),"from":WireEndpoint::SheetPin(port_id).inspect(),"to":stub_at,"bends":[]}));
+    let stub_junction = *s.project().unwrap().for_sheet(parent).unwrap().junctions.keys().next().unwrap();
+    apply(&mut s, crate::no_connect::SET, json!({"target":{"junction":format!("junction-{stub_junction}")},"marked":true}));
+    draw_fixture_wire(&mut s, parent, terminal(&parent_r, "2"), WireEndpoint::SheetPin(port_id));
+    draw_fixture_wire(&mut s, child, WireEndpoint::Label(port_id), terminal(&child_r, "1"));
+
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    assert_eq!(preview["merge_preview"]["can_merge"], json!(true));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    let graph = merged.electrical_connectivity();
+    assert_eq!(graph.net_index_for_endpoint(terminal(&parent_r, "2")), graph.net_index_for_endpoint(terminal(&child_r, "1")));
+    assert!(merged.no_connect_ends.contains(&stub_junction));
+    assert_eq!(merged.wire_end_degree(stub_junction), 1);
+
+    let report = merged.check_no_connects(s.revision());
+    assert_eq!(report.wire_markers.len(), 1);
+    assert!(report.wire_markers[0].issues.is_empty(), "{:?}", report.wire_markers);
+    assert!(report.wire_findings.is_empty(), "{:?}", report.wire_findings);
+}
+
+/// When three or more marked free stubs meet at a removed port with no unmarked endpoint to
+/// serve as a hub, merge inserts a fresh unmarked junction so every marked end stays a leaf.
+#[test]
+fn merge_bridges_three_marked_stubs_through_unmarked_junction() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let parent = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, parent, "Child");
+
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"STUBS","direction":"input","x_nm":10 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    let pin_at = s.project().unwrap().for_sheet(parent).unwrap().endpoint_position(WireEndpoint::SheetPin(port_id)).unwrap();
+
+    let mut stub_ids = Vec::new();
+    for (sheet, from, to, bends) in [
+        (parent, WireEndpoint::SheetPin(port_id), Point { x_nm: pin_at.x_nm - 4 * GRID_NM, y_nm: pin_at.y_nm }, Vec::new()),
+        (
+            parent,
+            WireEndpoint::SheetPin(port_id),
+            Point { x_nm: pin_at.x_nm - 4 * GRID_NM, y_nm: pin_at.y_nm - 4 * GRID_NM },
+            vec![Point { x_nm: pin_at.x_nm, y_nm: pin_at.y_nm - 4 * GRID_NM }],
+        ),
+        (child, WireEndpoint::Label(port_id), Point { x_nm: 14 * GRID_NM, y_nm: 0 }, Vec::new()),
+    ] {
+        let before: BTreeSet<u64> = s.project().unwrap().for_sheet(sheet).unwrap().junctions.keys().copied().collect();
+        apply(&mut s, DRAW_WIRE, json!({"sheet":sheet.id(),"from":from.inspect(),"to":to,"bends":bends}));
+        let jid = *s.project().unwrap().for_sheet(sheet).unwrap().junctions.keys().find(|id| !before.contains(id)).unwrap();
+        apply(&mut s, crate::no_connect::SET, json!({"target":{"junction":format!("junction-{jid}")},"marked":true}));
+        stub_ids.push(jid);
+    }
+
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    assert_eq!(preview["merge_preview"]["can_merge"], json!(true));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    assert_eq!(merged.no_connect_ends.len(), 3);
+    for &jid in &stub_ids {
+        assert!(merged.no_connect_ends.contains(&jid));
+        assert_eq!(merged.wire_end_degree(jid), 1);
+    }
+    let unmarked_hubs: Vec<u64> = merged.junctions.keys().copied().filter(|id| !merged.no_connect_ends.contains(id)).collect();
+    assert_eq!(unmarked_hubs.len(), 1);
+    assert_eq!(merged.wire_end_degree(unmarked_hubs[0]), 3);
+
+    let report = merged.check_no_connects(s.revision());
+    assert_eq!(report.wire_markers.len(), 3);
+    assert!(report.wire_markers.iter().all(|marker| marker.issues.is_empty()), "{:?}", report.wire_markers);
+    assert!(report.wire_findings.is_empty(), "{:?}", report.wire_findings);
+}
+
 /// Merging when combined net labels or combined wires would exceed per-sheet caps returns
 /// `CapExceeded` on apply and `can_merge: false` with a refusal on preview, leaving snapshot
 /// and revision unchanged.

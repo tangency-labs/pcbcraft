@@ -590,3 +590,50 @@ fn merge_form_shows_no_connect_markers_and_omits_pruned_port_end() {
     assert_eq!(report.markers.len(), 1);
     assert!(report.wire_markers.is_empty());
 }
+
+/// Merging from a detached window clears selection in that window's destination view while
+/// leaving the main window's schematic selection untouched.
+#[test]
+fn merge_from_detached_window_clears_destination_selection_and_preserves_main_selection() {
+    let mut h = split_harness();
+    open(&mut h);
+    click(&mut h, "Move to Sheet");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    let project = h.state().session.project().unwrap();
+    let parent = project.sheets().next().unwrap().target;
+    let child = project.sheets().find(|sheet| sheet.name == "Sheet 2").unwrap().target;
+    let parent_symbol = project.for_sheet(parent).unwrap().symbols()[0].id();
+
+    let root = h.state().views.active.id();
+    h.state_mut().select(Selection::one_symbol(parent_symbol.clone()));
+    assert_eq!(h.state().views.view(root).unwrap().schematic.selection.single_symbol(), Some(parent_symbol.as_str()));
+
+    let detached_host = h.state_mut().views.open_window(root).unwrap();
+    let detached_parent = h.state().views.hosts[&detached_host].focused;
+    h.state_mut().views.bind(detached_parent);
+    h.state_mut().select(Selection::one_symbol(parent_symbol.clone()));
+    let detached_child = {
+        let app = h.state_mut();
+        app.views.open_document(detached_parent, DocumentTarget::Sheet(child), &app.session).unwrap()
+    };
+    assert_eq!(h.state().views.active.id(), root);
+    assert_eq!(h.state().views.view(detached_parent).unwrap().schematic.selection.single_symbol(), Some(parent_symbol.as_str()));
+
+    h.state_mut().views.bind(detached_child);
+    h.state_mut().begin_merge_sheet();
+    h.state_mut().views.bind(root);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::MergeSheet(_)));
+
+    click(&mut h, "Merge Sheet");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    let destination = h.state().views.hosts[&detached_host].focused;
+    assert_eq!(destination, detached_parent);
+    assert_eq!(h.state().views.view(destination).unwrap().target(), Some(DocumentTarget::Sheet(parent)));
+    assert!(h.state().views.view(destination).unwrap().schematic.selection.is_empty());
+    assert_eq!(h.state().views.view(root).unwrap().schematic.selection.single_symbol(), Some(parent_symbol.as_str()));
+}

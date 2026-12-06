@@ -373,8 +373,12 @@ impl PcbApp {
             match self.session.apply(MERGE, &params) {
                 Ok(_) => {
                     self.views.sync(&self.session);
-                    self.views.open_document(edit.source.view(), DocumentTarget::Sheet(edit.parent), &self.session);
-                    self.select(Selection::default());
+                    if let Some(destination) = self.views.open_document(edit.source.view(), DocumentTarget::Sheet(edit.parent), &self.session) {
+                        let previous = self.views.active.id();
+                        self.views.bind(destination);
+                        self.select(Selection::default());
+                        self.views.bind(previous);
+                    }
                     self.message = None;
                     self.file_notice = None;
                     self.repaint_editors(ctx);
