@@ -192,7 +192,7 @@ impl CheckJob {
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
-                        self.report = Some(view.unsupported_geometry(&self.source.effective, self.found.page, message));
+                        self.report = Some(view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message));
                         self.phase = 11;
                         return true;
                     }
@@ -372,9 +372,7 @@ impl CheckJob {
                 self.silk_check = None;
             }
             10 => {
-                let mut report = std::mem::take(&mut self.found).finish(rules, self.source.effective.sources.clone());
-                report.class_rules = self.class_rules.take();
-                self.report = Some(report);
+                self.report = Some(std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take()));
             }
             _ => {}
         }
@@ -407,8 +405,28 @@ mod tests {
         let before = session.snapshot().unwrap();
         let bytes = encode_documents(before.clone()).unwrap();
         let revision = session.revision();
+        // Field names, order and option omission of the exact pre-advisory typed envelope,
+        // including the page fields.
+        #[derive(Serialize)]
+        struct NativeEnvelope<'a> {
+            rules: Rules,
+            sources: &'a BTreeMap<String, crate::board::rules::Source>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            class_rules: Option<&'a crate::board::class_rules::Context>,
+            violations: &'a [Violation],
+            counts: &'a BTreeMap<Kind, usize>,
+            total: usize,
+            offset: usize,
+            limit: usize,
+            next_offset: Option<usize>,
+            next: Option<&'a Cursor>,
+            fingerprint: Fingerprint,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            stale: Option<bool>,
+        }
         for params in [json!({"board":board.board}), json!({"board":board.board,"clearance_nm":300_000})] {
             let expected = session.check_design(&params).unwrap();
+            let envelope = session.execute(CHECK_DESIGN, &params).unwrap();
             for budget in [1, 7, 256, 4096] {
                 let mut job = session.design_check_job(&params).unwrap();
                 assert!(!job.step(0));
@@ -419,7 +437,25 @@ mod tests {
                     assert!(steps < 100_000);
                     assert!(job.take_report().is_none());
                 }
-                assert_eq!(json!(job.take_report().unwrap()), expected, "budget={budget}");
+                let report = job.take_report().unwrap();
+                let native = NativeEnvelope {
+                    rules: report.rules,
+                    sources: &report.sources,
+                    class_rules: report.class_rules.as_ref(),
+                    violations: &report.violations,
+                    counts: &report.counts,
+                    total: report.total,
+                    offset: report.offset,
+                    limit: report.limit,
+                    next_offset: report.next_offset,
+                    next: report.next.as_ref(),
+                    fingerprint: report.fingerprint,
+                    stale: report.stale,
+                };
+                assert!(report.relations.is_none());
+                assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&native).unwrap());
+                assert_eq!(serde_json::to_vec(&json!(&native)).unwrap(), serde_json::to_vec(&expected).unwrap(), "budget={budget}");
+                assert_eq!(serde_json::to_vec(&json!({"revision":revision,"design_check":&native})).unwrap(), serde_json::to_vec(&envelope).unwrap());
                 assert!(job.take_report().is_none());
                 assert!(job.step(1));
                 assert!(job.source().is_current(&session));
@@ -534,7 +570,9 @@ mod tests {
             });
             assert!(findings.listed.len() <= MAX_LISTED);
         }
-        let report = findings.finish(Rules::default(), BTreeMap::new());
+        let s = routed_fixture();
+        let view = view(&s);
+        let report = findings.finish(view, view.effective_rules(), None);
         assert_eq!(report.total, 10_000);
         assert_eq!(report.counts[&Kind::Clearance], 10_000);
         assert_eq!(report.violations.len(), MAX_LISTED);
@@ -544,8 +582,11 @@ mod tests {
     }
 
     /// Stream `count` findings whose positions repeat, so equal keys fall back to discovery
-    /// order, and return the requested page. Messages carry the discovery index.
-    fn page_of(count: usize, page: Page) -> Report {
+    /// order, and return the requested page. Messages carry the discovery index. Retained detail
+    /// never exceeds the page's own bound, and a cursor page never retains more than `limit`.
+    fn page_of(view: BoardView<'_>, count: usize, page: Page) -> Report {
+        let bound = if page.after.is_some() { page.limit } else { page.offset + page.limit };
+        assert!(bound <= MAX_RETAINED);
         let mut findings = Findings::new(page);
         for index in (0..count).rev() {
             findings.push(Violation {
@@ -555,35 +596,78 @@ mod tests {
                 items: Vec::new(),
                 nets: Vec::new(),
             });
-            assert!(findings.listed.len() <= page.offset + page.limit);
+            assert!(findings.listed.len() <= bound);
         }
-        findings.finish(Rules::default(), BTreeMap::new())
+        findings.finish(view, view.effective_rules(), None)
     }
 
-    /// Walking `next_offset` lists every counted finding exactly once in canonical order, past
-    /// the first 1,000; each page keeps the full total and counts, and an offset at or past the
-    /// end is an empty last page.
+    /// The canonical discovery indices of `count` streamed findings.
+    fn canonical(count: usize) -> Vec<usize> {
+        let mut expected: Vec<usize> = (0..count).rev().collect();
+        expected.sort_by_key(|index| index % 7);
+        expected
+    }
+
+    /// Walking `next` cursors lists every counted finding exactly once in canonical order, well
+    /// past what an offset page may retain, while each page retains at most `limit` findings;
+    /// the reported offsets agree with the positions listed. Walking `next_offset` partitions
+    /// the order too while it stays within the offset bound. Each page keeps the full total and
+    /// counts, and a page at or past the end is an empty last page.
     #[test]
     fn findings_pages_partition_the_canonical_order_past_the_listing_cap() {
-        for (count, limit) in [(2_500, MAX_LISTED), (2_500, 999), (23, 1), (23, 2), (23, 7)] {
-            let mut expected: Vec<usize> = (0..count).rev().collect();
-            expected.sort_by_key(|index| index % 7);
+        let s = routed_fixture();
+        let view = view(&s);
+        for (count, limit) in [(MAX_RETAINED * 2 + 500, MAX_LISTED), (2_500, 999), (23, 1), (23, 2), (23, 7)] {
+            let mut listed = Vec::new();
+            let mut after = None;
+            loop {
+                let report = page_of(view, count, Page { after: after.take(), limit, ..Page::default() });
+                assert_eq!((report.total, report.counts[&Kind::Clearance]), (count, count));
+                assert_eq!((report.offset, report.limit), (listed.len(), limit));
+                assert_eq!(report.violations.len(), limit.min(count - listed.len()));
+                listed.extend(report.violations.iter().map(|violation| violation.message.parse::<usize>().unwrap()));
+                assert_eq!(report.next_offset, (listed.len() < count).then_some(listed.len()));
+                let Some(next) = report.next else { break };
+                after = Some(Cursor::parse(json!(next).as_str().unwrap()).unwrap());
+            }
+            assert_eq!(listed, canonical(count), "count={count} limit={limit}");
+        }
+        for (count, limit) in [(2_500, MAX_LISTED), (23, 7)] {
             let mut listed = Vec::new();
             let mut offset = Some(0);
             while let Some(at) = offset {
-                let report = page_of(count, Page { offset: at, limit, fingerprint: None });
-                assert_eq!((report.total, report.counts[&Kind::Clearance]), (count, count));
-                assert_eq!((report.offset, report.limit), (at, limit));
-                assert_eq!(report.violations.len(), limit.min(count - at));
+                let report = page_of(view, count, Page { offset: at, limit, ..Page::default() });
+                assert_eq!((report.offset, report.limit, report.total), (at, limit, count));
                 listed.extend(report.violations.iter().map(|violation| violation.message.parse::<usize>().unwrap()));
                 offset = report.next_offset;
             }
-            assert_eq!(listed, expected, "count={count} limit={limit}");
+            assert_eq!(listed, canonical(count), "count={count} limit={limit}");
         }
         for offset in [2_500, 2_501, MAX_PAGE_OFFSET as usize] {
-            let report = page_of(2_500, Page { offset, limit: MAX_LISTED, fingerprint: None });
+            let report = page_of(view, 2_500, Page { offset, ..Page::default() });
             assert!(report.violations.is_empty());
-            assert_eq!((report.total, report.next_offset), (2_500, None));
+            assert_eq!((report.total, report.next_offset, report.next), (2_500, None, None));
         }
+    }
+
+    /// A late page and a page past the end retain at most `limit` findings however many
+    /// precede them: the cursor of the second-to-last finding lists only the last one, and the
+    /// last finding's cursor lists nothing while still counting every finding.
+    #[test]
+    fn late_cursor_pages_retain_only_their_limit() {
+        let s = routed_fixture();
+        let view = view(&s);
+        let count = MAX_RETAINED * 3;
+        let order = canonical(count);
+        let key = |position: usize| {
+            let index = order[position];
+            Cursor((Kind::Clearance, (index % 7) as i64, 0, Vec::new(), count - 1 - index))
+        };
+        let late = page_of(view, count, Page { after: Some(key(count - 2)), limit: MAX_LISTED, ..Page::default() });
+        assert_eq!(late.violations.iter().map(|violation| violation.message.parse::<usize>().unwrap()).collect::<Vec<_>>(), [order[count - 1]]);
+        assert_eq!((late.offset, late.total, late.next_offset, late.next), (count - 1, count, None, None));
+        let past = page_of(view, count, Page { after: Some(key(count - 1)), limit: MAX_LISTED, ..Page::default() });
+        assert!(past.violations.is_empty());
+        assert_eq!((past.offset, past.total, past.counts[&Kind::Clearance], past.next), (count, count, count, None));
     }
 }

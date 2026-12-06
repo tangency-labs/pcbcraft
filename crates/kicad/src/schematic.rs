@@ -70,6 +70,8 @@ pub struct Schematic {
     pub sheets: Vec<SheetSymbol>,
     /// Free text on the sheet.
     pub texts: Vec<Text>,
+    /// Text boxes on the sheet.
+    pub text_boxes: Vec<TextBox>,
     /// Drawings on the sheet.
     pub graphics: Vec<Graphic>,
     /// What was left out that doesn't change connections (drawings, text, appearance), and how
@@ -296,6 +298,15 @@ pub struct Property {
     pub justify: Justify,
 }
 
+/// A text's vertical anchoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VJustify {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
+
 /// A text's horizontal anchoring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Justify {
@@ -393,8 +404,18 @@ pub struct Text {
     /// The character height.
     pub size_nm: i64,
     pub justify: Justify,
+    pub vjustify: VJustify,
     /// Whether the text is hidden.
     pub hidden: bool,
+}
+
+/// A text box on a sheet: its text, anchored at the box's first corner and turned with it, and
+/// the box's size and inner margins, as left, top, right and bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextBox {
+    pub text: Text,
+    pub size: Point,
+    pub margins_nm: [i64; 4],
 }
 
 /// A drawing on a sheet or in a symbol.
@@ -582,7 +603,13 @@ impl State {
             "symbol" => self.placed_symbol(node)?,
             "sheet" => self.sheet(node)?,
             "symbol_instances" => self.legacy_instances(node),
-            "text_box" => self.schematic.notes.add("text box left out"),
+            "text_box" => match text_box(node) {
+                Some(text_box) => {
+                    self.count(1)?;
+                    self.schematic.text_boxes.push(text_box);
+                }
+                None => self.schematic.notes.add("text box that is blank or out of range left out"),
+            },
             "image" => self.schematic.notes.add("image left out"),
             "bus_alias" => self.schematic.notes.add("bus alias left out"),
             "netclass_flag" | "directive_label" => self.schematic.notes.add("net class directive left out"),
@@ -1144,6 +1171,14 @@ fn justify(node: &Node) -> Justify {
     }
 }
 
+fn vjustify(node: &Node) -> VJustify {
+    match node.child("effects").and_then(|e| e.child("justify")) {
+        Some(j) if j.flag("top") => VJustify::Top,
+        Some(j) if j.flag("bottom") => VJustify::Bottom,
+        _ => VJustify::Center,
+    }
+}
+
 /// A drawing; `None` when a point or size is missing or out of range, or its point list holds
 /// anything but points.
 fn graphic(node: &Node, kind: &str) -> Option<Graphic> {
@@ -1172,11 +1207,15 @@ fn graphic(node: &Node, kind: &str) -> Option<Graphic> {
 /// published format says ("Symbol `text` ANGLEs are stored in tenth's of a degree. All other
 /// ANGLEs are stored in degrees.").
 fn text(node: &Node, in_symbol: bool) -> Option<Text> {
+    text_at(node, node.child("at")?, in_symbol)
+}
+
+/// [`text`] anchored at `at`, a node holding the anchor and an optional angle.
+fn text_at(node: &Node, at: &Node, in_symbol: bool) -> Option<Text> {
     let words = node.text(0)?;
     if words.trim().is_empty() {
         return None;
     }
-    let at = node.child("at")?;
     let raw = at.number(2).unwrap_or(0.0);
     let degrees = if in_symbol { raw / 10.0 } else { raw };
     Some(Text {
@@ -1185,6 +1224,31 @@ fn text(node: &Node, in_symbol: bool) -> Option<Text> {
         rotation_mdeg: millidegrees(degrees),
         size_nm: text_size(node),
         justify: justify(node),
+        vjustify: vjustify(node),
         hidden: hidden(node),
     })
+}
+
+/// A text box; `None` when it is blank or its corner, size or margins can't be read.
+fn text_box(node: &Node) -> Option<TextBox> {
+    let (text, size) = match node.child("at") {
+        Some(at) => (text_at(node, at, false)?, xy(node.child("size")?, 0)?),
+        // The legacy corner form, as in version 20231120: KiCad 10.0.6 upgrades
+        // `(start x1 y1) (end x2 y2)` to `(at x1 y1 0) (size x2-x1 y2-y1)`, signed.
+        None => {
+            let (text, end) = (text_at(node, node.child("start")?, false)?, xy(node.child("end")?, 0)?);
+            let size = Point { x_nm: end.x_nm - text.at.x_nm, y_nm: end.y_nm - text.at.y_nm };
+            (text, size)
+        }
+    };
+    let margins_nm = match node.child("margins") {
+        Some(margins) => [nm(margins.number(0)?)?, nm(margins.number(1)?)?, nm(margins.number(2)?)?, nm(margins.number(3)?)?],
+        // KiCad's default margin: half the border's stroke width as written (negative for no
+        // border) plus three quarters of the letter height (KiCad 10.0.6, measured as a black box).
+        None => {
+            let stroke = nm(node.child("stroke").and_then(|s| s.child("width")).and_then(|w| w.number(0)).unwrap_or(0.0))?;
+            [stroke / 2 + text.size_nm * 3 / 4; 4]
+        }
+    };
+    Some(TextBox { text, size, margins_nm })
 }

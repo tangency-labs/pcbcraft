@@ -27,7 +27,9 @@ so recent projects are desktop-only. Home does not automatically reopen a projec
 
 **Example projects** shows the bundled demos, the sensor node and the dual LED
 flasher described in [`examples/`](../examples/README.md), with a schematic
-preview and a one-line description. They are built into the app, so they open
+preview and a one-line description. Home previews prefer a 3D board view when
+available, then a populated PCB layout, then the schematic. Desktop 3D thumbnails
+are cached on disk for later launches and regenerate when the project changes. They are built into the app, so they open
 offline on desktop and in the browser. Clicking a card opens a fresh, unsaved
 copy, after the usual unsaved-changes question if the open project has edits.
 Opening it starts clean, so browsing or closing it requires no save. After an
@@ -182,6 +184,11 @@ files or Undo.
 In PCB layout, wheel and pinch zoom go up to 64× for close inspection of copper
 and clearances. **Fit board** returns to the whole board.
 
+In desktop builds, the left end of the status bar names the open project and, for a saved
+project, its folder or archive path; hovering the name shows the full path. Two copies of the
+same project in different folders are therefore distinguishable without leaving the editor.
+An untitled project shows only its name, and the browser build always shows only its name.
+
 The right end of the bottom status bar shows the grid point under the pointer (**X**, **Y**,
 with Y increasing down), the **Grid** button and the display unit. Click the unit, or press
 **Ctrl+U** (**⌘U** on macOS), to switch between **mil** and **mm**; the Appearance page
@@ -333,7 +340,7 @@ connection is refused while the mark remains. Q/Capture clears the previous
 selection and highlights. These edits support Undo/Redo and travel with copied
 parts and wires. Normal marks use dedicated blue theme ink; conflicts remain red.
 
-**Analyze → Electrical menu → No-connect check** lists intentional no-connects,
+**Analyze → ERC** runs the electrical rules check and lists intentional no-connects,
 unmarked unconnected pins and open wire ends, plus connected, missing or
 type-changed marker targets. Use **Show** to navigate to a target. Error ink
 identifies conflicting intent. A marker suppresses only its own unconnected-pin
@@ -341,8 +348,11 @@ or dangling-end warning; it never removes wires, changes the netlist or clears
 physical DRC violations. New wires and endpoint attachments at an X are blocked,
 including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
-This focused check does not implement the remaining type-conflict and power-driver
-ERC rules. See the [identity and storage contract](schematic/no-connect-markers.md).
+The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
+dialog hides its rows and says the schematic changed until you choose **Run again**.
+MCP reads the same report. The no-connect rule is the only ERC rule so far; it
+does not implement type-conflict or power-driver checks.
+See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
 
@@ -1033,11 +1043,13 @@ as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (liv
 targets `board_drc:{view}:page:previous` and `:next`). The buttons are disabled at
 the first and last page, while a check runs and once the result is out of date. A
 page runs the same read-only check again for the current board and lists the requested
-part of the same finding order, so the totals stay the same; an out-of-date result
-does not page, and **Run again** checks the edited board from its first page. The
-rows and page buttons take keyboard focus with **Tab** and activate with **Enter** or
-**Space**, and the paging row wraps in a narrow pane. `pcb.check_design` reads the same
-pages with `offset` and `limit` (see [Headless MCP](automation/headless-mcp.md)).
+part of the same finding order, continuing after the last finding of the page before it,
+so the totals stay the same and late pages need no more memory than early ones; an
+out-of-date result does not page, and **Run again** checks the edited board from its
+first page. The rows and page buttons take keyboard focus with **Tab** and activate with
+**Enter** or **Space**, and the paging row wraps in a narrow pane. `pcb.check_design`
+reads the same pages with `limit` and either `offset` or the `after` cursor (see
+[Headless MCP](automation/headless-mcp.md)).
 These rule values are fixed defaults until net classes and board rules arrive (#77);
 zones, hole spacing, silkscreen and solder mask are not checked, so a clean result is
 not a manufacturing sign-off.
@@ -1309,4 +1321,6 @@ hard bounds. Apply creates one undo step; Cancel leaves the board untouched, and
 **Use built-in defaults** removes the saved record. DRC reports the effective rules
 and any violations in existing copper. Rule edits make previous checks and route
 drafts out of date. See [board-rules.md](pcb/board-rules.md) for units, local size
-choices, provenance and file compatibility.
+choices, provenance and file compatibility. **Analyze → Rules → Differential pairs…**
+[authors pair intent](pcb/net-class-editor.md#differential-pairs) independently of board
+rules and does not change routing.

@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{CommandError, Session, schematic::Point};
 use pcbcraft_geometry::planar::Regions;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -36,20 +36,29 @@ pub const DEFAULT_MIN_ANNULAR_RING_NM: i64 = 100_000;
 /// Most violations one report page lists, and the default page size; the counts and `total`
 /// still cover every finding.
 pub const MAX_LISTED: usize = 1000;
-/// Largest accepted page `offset`, kept within 32 bits so the address is portable to browser
-/// builds. An offset at or past `total` lists an empty page.
-pub const MAX_PAGE_OFFSET: u64 = u32::MAX as u64;
+/// Most findings one check retains for listing, whatever the board's finding count or the
+/// requested page: an offset page keeps `offset + limit`, a cursor page keeps `limit`.
+pub const MAX_RETAINED: usize = 10 * MAX_LISTED;
+/// Largest accepted page `offset`, so an offset page retains at most [`MAX_RETAINED`]
+/// findings. Later findings are read with the `after` cursor. An offset at or past `total`
+/// lists an empty page.
+pub const MAX_PAGE_OFFSET: u64 = (MAX_RETAINED - MAX_LISTED) as u64;
+/// Longest accepted `after` cursor text, bounding what one request can make the check compare.
+pub const MAX_CURSOR_LEN: usize = 16 * 1024;
 
 /// Which window of the canonical finding order (kind, position, items, discovery order) one
-/// report lists. The same board, rules, copper pour state and page always list the same
-/// findings, so consecutive pages neither overlap nor skip. Removing or refilling pours keeps
-/// the revision but can change the findings, so every report carries a [`Fingerprint`] of its
-/// complete finding set; a page request that names the first page's fingerprint learns through
-/// [`Report::stale`] whether its findings still partition the same set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// report lists: `limit` findings from canonical position `offset`, or the `limit` findings
+/// after an earlier report's `next` cursor. The same board, rules, copper pour state and page
+/// always list the same findings, so consecutive pages neither overlap nor skip. Removing or
+/// refilling pours keeps the revision but can change the findings, so every report carries a
+/// [`Fingerprint`] of its complete finding set; a page request that names the first page's
+/// fingerprint learns through [`Report::stale`] whether its findings still partition the same set.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
-    /// Findings skipped from the start of the canonical order.
+    /// Findings skipped from the start of the canonical order; 0 when `after` is given.
     pub offset: usize,
+    /// List only findings after this canonical key, retaining at most `limit` while checking.
+    pub after: Option<Cursor>,
     /// Most findings listed, from 1 to [`MAX_LISTED`].
     pub limit: usize,
     /// The fingerprint of the report this page continues, when the caller names one.
@@ -59,7 +68,35 @@ pub struct Page {
 impl Default for Page {
     /// The first [`MAX_LISTED`] findings, the report's historical listing.
     fn default() -> Self {
-        Self { offset: 0, limit: MAX_LISTED, fingerprint: None }
+        Self { offset: 0, after: None, limit: MAX_LISTED, fingerprint: None }
+    }
+}
+
+/// An opaque position in the canonical finding order: the key of the last finding a page
+/// listed. Serialized as unpadded URL-safe base64 of the key's JSON, so clients pass it back
+/// unchanged; a cursor stays meaningful as a position even when the findings changed, and
+/// [`Report::stale`] tells the caller whether they did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor(Key);
+
+impl Cursor {
+    /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
+    /// base64, or a payload that is not a canonical key is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        use base64::Engine as _;
+        if text.is_empty() || text.len() > MAX_CURSOR_LEN {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()?;
+        serde_json::from_slice(&bytes).ok().map(Self)
+    }
+}
+
+impl Serialize for Cursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        let json = serde_json::to_vec(&self.0).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
     }
 }
 
@@ -102,10 +139,11 @@ impl Serialize for Fingerprint {
 }
 
 impl Page {
-    /// Read the optional `offset` (0 to [`MAX_PAGE_OFFSET`], default 0), `limit` (1 to
-    /// [`MAX_LISTED`], default [`MAX_LISTED`]) and `fingerprint` (an earlier report's 32 hex
-    /// digits) request fields. Null, negative, fractional, string or out-of-range numbers and a
-    /// malformed fingerprint are `invalid_params`; other fields are ignored here.
+    /// Read the optional `offset` (0 to [`MAX_PAGE_OFFSET`], default 0), `after` (an earlier
+    /// report's `next` cursor), `limit` (1 to [`MAX_LISTED`], default [`MAX_LISTED`]) and
+    /// `fingerprint` (an earlier report's 32 hex digits) request fields. Null, negative,
+    /// fractional, string or out-of-range numbers, a malformed cursor or fingerprint, and
+    /// `offset` together with `after` are `invalid_params`; other fields are ignored here.
     pub fn from_params(params: &Value) -> Result<Self, CommandError> {
         let read = |name: &str, min: u64, max: u64| -> Result<Option<usize>, CommandError> {
             let Some(value) = params.get(name) else {
@@ -127,25 +165,46 @@ impl Page {
                 })
             })
             .transpose()?;
+        let after = params
+            .get("after")
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(Cursor::parse)
+                    .ok_or_else(|| CommandError::InvalidParams("after must be the next cursor of an earlier report".into()))
+            })
+            .transpose()?;
+        if after.is_some() && params.get("offset").is_some() {
+            return Err(CommandError::InvalidParams("give either offset or after, not both".into()));
+        }
+        // An offset page retains its whole prefix, so later findings are read by cursor.
+        let offset = read("offset", 0, MAX_PAGE_OFFSET).map_err(|_| {
+            CommandError::InvalidParams(format!(
+                "offset must be an integer from 0 to {MAX_PAGE_OFFSET}; read later findings with after set to the report's next cursor"
+            ))
+        })?;
         Ok(Self {
-            offset: read("offset", 0, MAX_PAGE_OFFSET)?.unwrap_or(defaults.offset),
+            offset: offset.unwrap_or(defaults.offset),
+            after,
             limit: read("limit", 1, MAX_LISTED as u64)?.unwrap_or(defaults.limit),
             fingerprint,
         })
     }
 
-    /// Findings retained while streaming: every canonical position before this page's end.
-    /// Memory is therefore bounded by `offset + limit` and by the board's actual finding count.
-    fn retained(self) -> usize {
-        self.offset.saturating_add(self.limit)
+    /// Findings retained while streaming: `limit` after a cursor, otherwise every canonical
+    /// position before this page's end. Either way at most [`MAX_RETAINED`].
+    fn retained(&self) -> usize {
+        if self.after.is_some() { self.limit } else { self.offset.saturating_add(self.limit) }
     }
 }
+
+pub use super::relations::advisory::RelationAdvisory;
 
 /// The shared effective board defaults; hard limits and preferences have distinct fields.
 pub use super::rules::Values as Rules;
 
 /// What a violation is about. The serialized names are stable for MCP clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// An authored zone refers to a retired or unresolved persistent net.
@@ -233,29 +292,44 @@ pub struct Report {
     pub counts: BTreeMap<Kind, usize>,
     /// Every finding, listed or not.
     pub total: usize,
-    /// Canonical position of the first listed violation, as requested.
+    /// Canonical position of the first listed violation: the requested `offset`, or the number
+    /// of findings at or before the requested `after` cursor.
     pub offset: usize,
     /// Most violations this page could list, as requested.
     pub limit: usize,
-    /// Offset of the next page, or null when this page reaches the last finding.
+    /// Offset of the next page, or null when this page reaches the last finding. Offsets past
+    /// [`MAX_PAGE_OFFSET`] are refused; `next` reads any page with bounded memory.
     pub next_offset: Option<usize>,
+    /// Cursor naming this page's last listed finding, for the next request's `after`, or null
+    /// when this page reaches the last finding.
+    pub next: Option<Cursor>,
     /// Digest of every finding of this check; equal on every page of the same finding set.
     pub fingerprint: Fingerprint,
     /// Present when the request named a `fingerprint`: true when this check's findings differ
     /// from that report's (after removing or refilling pours, say), so this page does not
-    /// continue it and the caller should read again from offset 0.
+    /// continue it and the caller should read again from the first page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<bool>,
+    /// Read-only results from the same checked snapshot. Never included in native counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relations: Option<RelationAdvisory>,
 }
 
-/// Count every finding while retaining only the canonical positions up to the requested page's
-/// end. The sequence breaks equal-key ties in discovery order, matching the synchronous stable sort.
+/// Canonical finding order: kind, position, items, then discovery order, which makes every key
+/// unique and matches the synchronous stable sort.
+type Key = (Kind, i64, i64, Vec<String>, usize);
+
+/// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
+/// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
+/// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
 #[derive(Default)]
 struct Findings {
-    listed: BTreeMap<(Kind, i64, i64, Vec<String>, usize), Violation>,
+    listed: BTreeMap<Key, Violation>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
+    /// Findings at or before the page's `after` cursor; zero in offset mode.
+    before: usize,
     fingerprint: Fingerprint,
     page: Page,
 }
@@ -266,7 +340,8 @@ impl Findings {
         Self { page, ..Self::default() }
     }
 
-    /// Retain bounded detail without losing totals; board-level outline findings are reported once.
+    /// Retain bounded detail without losing totals; board-level outline findings are reported
+    /// once. A finding at or before the page's cursor is counted but never retained.
     fn push(&mut self, violation: Violation) {
         if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
             return;
@@ -278,6 +353,10 @@ impl Findings {
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
+        if self.page.after.as_ref().is_some_and(|after| key <= after.0) {
+            self.before += 1;
+            return;
+        }
         let retained = self.page.retained();
         if self.listed.len() < retained || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
             self.listed.insert(key, violation);
@@ -286,27 +365,34 @@ impl Findings {
             }
         }
     }
-    /// Produce the deterministic page after every phase has completed: skip `offset` canonical
-    /// findings, list at most `limit`, and name the next page's offset while findings remain.
-    /// An offset at or past `total` lists nothing and has no next page. A page that names a
-    /// fingerprint is marked stale when this check's fingerprint differs.
-    fn finish(self, rules: Rules, sources: BTreeMap<String, super::rules::Source>) -> Report {
-        let Page { offset, limit, fingerprint: requested } = self.page;
-        let violations: Vec<_> = self.listed.into_values().skip(offset).take(limit).collect();
-        let end = offset.saturating_add(violations.len());
-        let next_offset = (end < self.total).then_some(end);
+
+    /// Finish either checker with the advisory from its exact board snapshot. Both sections
+    /// are bounded independently; the advisory cannot change native findings or authored state.
+    /// The page lists at most `limit` retained findings, after skipping `offset` of them in
+    /// offset mode, and names the next page's offset and cursor while findings remain. A page
+    /// at or past the end lists nothing and has no next page. A page that names a fingerprint
+    /// is marked stale when this check's fingerprint differs.
+    fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        let Page { offset, after, limit, fingerprint: requested } = self.page;
+        let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
+        let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
+        let end = offset.saturating_add(listed.len());
+        let more = end < self.total;
+        let next = listed.last().filter(|_| more).map(|(key, _)| Cursor(key.clone()));
         Report {
-            rules,
-            sources,
-            class_rules: None,
-            violations,
+            rules: effective.values,
+            sources: effective.sources,
+            class_rules,
+            violations: listed.into_iter().map(|(_, violation)| violation).collect(),
             counts: self.counts,
             total: self.total,
             offset,
             limit,
-            next_offset,
+            next_offset: more.then_some(end),
+            next,
             fingerprint: self.fingerprint,
             stale: requested.map(|requested| requested != self.fingerprint),
+            relations: RelationAdvisory::capture(view.project()),
         }
     }
 }
@@ -346,18 +432,18 @@ fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation 
     }
 }
 
-/// Ray-casting point-in-polygon for a closed outline; boundary points count as outside.
+/// A point is inside if a ray to its right crosses an odd number of edges. Count crossings
+/// strictly to the right, over each edge's half-open y range `[min_y, max_y)`.
+/// For an axis-aligned rectangle this includes the minimum x and y sides but excludes the maxima.
 fn in_polygon(point: Point, polygon: &[Point]) -> bool {
+    polygon_edges(polygon).fold(false, |inside, (a, b)| inside ^ ray_crosses(point, a, b))
+}
+
+/// The half-open horizontal ray test shared by eager and stepped outline containment.
+fn ray_crosses(point: Point, a: Point, b: Point) -> bool {
     let (x, y) = (point.x_nm as f64, point.y_nm as f64);
-    let mut inside = false;
-    for (i, a) in polygon.iter().enumerate() {
-        let b = polygon[(i + 1) % polygon.len()];
-        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
-        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
-            inside = !inside;
-        }
-    }
-    inside
+    let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+    (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay)
 }
 
 /// The midpoint of two points, as a violation marker.
@@ -501,14 +587,14 @@ impl BoardView<'_> {
                 .collect(),
             nets: Vec::new(),
         });
-        found.finish(effective.values, effective.sources.clone())
+        found.finish(self, effective.clone(), None)
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
     fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         let rules = effective.values;
-        let mut found = Findings::new(page);
+        let mut found = Findings::new(page.clone());
         let geometry = match self
             .require_post_machining_support()
             .and_then(|()| self.require_pad_group_drc_support())
@@ -561,9 +647,7 @@ impl BoardView<'_> {
         let mut silk = silk.finish(self, &mut found);
         while !silk.step(4096, &mut found) {}
 
-        let mut report = found.finish(rules, effective.sources);
-        report.class_rules = class_rules;
-        report
+        found.finish(self, effective, class_rules)
     }
 
     fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
@@ -676,9 +760,10 @@ impl BoardView<'_> {
     /// Reports one [`Kind::Short`] violation per copper island that joins distinct intended nets,
     /// including direct pad contacts and arcs touching foreign copper. Listed violations are
     /// capped at [`MAX_LISTED`] (1,000); `report.next_offset` is set when findings were not
-    /// listed. Only `violations`, `counts` and `total` carry meaning on the returned
-    /// [`Report`] (`rules` is default and `sources` is empty). Does not run clearance, dimension,
-    /// outline or courtyard DRC checks. Requires a complete unbroken conductor projection.
+    /// listed. The report carries the board's effective defaults and their sources, but
+    /// physical shorts do not consult class-specific rules, so `class_rules` is absent. Does not
+    /// run clearance, dimension, outline or courtyard DRC checks; refuses teardrop boards.
+    /// Requires a complete unbroken conductor projection.
     pub fn copper_shorts(self) -> Result<Report, String> {
         self.require_pad_group_support()?;
         self.require_no_teardrops()?;
@@ -717,7 +802,7 @@ impl BoardView<'_> {
             },
             &mut found,
         );
-        Ok(found.finish(Rules::default(), BTreeMap::new()))
+        Ok(found.finish(self, self.effective_rules(), None))
     }
 
     /// Report one short per physical island containing pads from distinct intended nets.
@@ -945,6 +1030,7 @@ impl BoardView<'_> {
 /// cut-out is board again, as for the 3D board substrate. Each multi-polygon component is
 /// recorded in `ambiguous` so DRC reports that nesting among those meeting drawings could not
 /// be resolved.
+#[derive(Default)]
 pub(super) struct Outline {
     /// Whether any outline drawing exists, even one that is not closed.
     pub(super) drawn: bool,
@@ -1195,10 +1281,7 @@ impl Outline {
                 let (gap, crosses) = edge.measure(contour);
                 (edge.drawing, gap, crosses)
             })
-            .min_by(|a, b| {
-                let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
-                crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
-            })
+            .min_by(|a, b| edge_order(outside, a, b))
     }
 }
 
@@ -1290,7 +1373,7 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "limit", "fingerprint"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint"] {
                 fields.remove(name);
             }
         }
@@ -1310,6 +1393,20 @@ pub(crate) mod short_tests;
 
 mod courtyard;
 mod silkscreen;
+/// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
+fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
+    let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
+    crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
+}
+
+mod move_edge;
+#[cfg(test)]
+pub(super) use move_edge::EDGE_VISITS;
+pub(super) use move_edge::MoveEdge;
+mod move_outline;
+pub(super) use move_outline::MoveOutline;
+#[cfg(test)]
+pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_OUTLINE_STEPS};
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};

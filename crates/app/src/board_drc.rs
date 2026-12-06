@@ -6,7 +6,7 @@ use pcbcraft_chrome::{automation, properties, shell, units, workspace};
 use pcbcraft_engine::{
     board::{
         clipboard::BoardSelection,
-        drc::{CheckSource, Kind, Report},
+        drc::{CheckSource, Cursor, Kind, Report},
         view::{BoardTarget, BoardView},
     },
     schematic::Point,
@@ -20,6 +20,8 @@ struct Ran {
     source: CheckSource,
     outdated: bool,
     report: Report,
+    /// The `next` cursors that led from the first page to this one; empty on the first page.
+    trail: Vec<Cursor>,
 }
 
 /// Shown when paging or focusing is refused because the displayed result no longer describes
@@ -39,6 +41,8 @@ pub(super) struct Drc {
     generation: u64,
     waiting: bool,
     notice: Option<String>,
+    /// The cursor trail of the outstanding request, kept with its result when it completes.
+    requested: Vec<Cursor>,
 }
 
 impl Default for Drc {
@@ -54,6 +58,7 @@ impl Default for Drc {
             generation: 0,
             waiting: false,
             notice: None,
+            requested: Vec::new(),
         }
     }
 }
@@ -70,9 +75,10 @@ pub(super) enum Action {
         index: usize,
     },
     Rerun,
-    /// List the page of the displayed result that starts at this global finding position.
+    /// List the page of the displayed result after the last cursor of this trail, or the first
+    /// page when the trail is empty.
     Page {
-        offset: usize,
+        trail: Vec<Cursor>,
     },
 }
 
@@ -108,26 +114,34 @@ impl Drc {
     /// Capture read-only checker work for the first page without preparing geometry on the
     /// interactive path.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
-        self.request(session, target, 0)
+        self.request(session, target, Vec::new())
     }
 
-    /// List another page of the displayed result by running the same check job from `offset`.
-    /// The result must still describe `target` at the session's current revision, so the new
-    /// page comes from the same board and rules and keeps the same totals; an out-of-date or
-    /// missing result is refused with [`OUT_OF_DATE`] and nothing is queued. A board edit while
-    /// the page is checked discards it like any other check.
-    pub(super) fn turn_page(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, offset: usize) -> Result<(), String> {
+    /// List another page of the displayed result by running the same check job after the last
+    /// cursor of `trail` (the first page when it is empty). A cursor page retains at most one
+    /// page of findings, so late pages cost no more memory than early ones. The result must still
+    /// describe `target` at the session's current revision, so the new page comes from the same
+    /// board and rules and keeps the same totals; an out-of-date or missing result is refused
+    /// with [`OUT_OF_DATE`] and nothing is queued. A board edit while the page is checked
+    /// discards it like any other check.
+    pub(super) fn turn_page(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>) -> Result<(), String> {
         let current = self.result.as_ref().is_some_and(|ran| !ran.outdated && ran.source.target() == target && ran.source.is_current(session));
         if !current {
             return Err(OUT_OF_DATE.into());
         }
-        self.request(session, target, offset)
+        self.request(session, target, trail)
     }
 
-    /// Queue a check of `target` listing the page at `offset`, replacing any outstanding request
-    /// for this view. The displayed result stays until the new one completes.
-    fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, offset: usize) -> Result<(), String> {
-        let job = session.design_check_job(&serde_json::json!({"board":target.board,"offset":offset})).map_err(|e| e.to_string())?;
+    /// Queue a check of `target` listing the page after the last cursor of `trail`, replacing
+    /// any outstanding request for this view. The displayed result stays until the new one
+    /// completes.
+    fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>) -> Result<(), String> {
+        let mut params = serde_json::json!({"board":target.board});
+        if let Some(after) = trail.last() {
+            params["after"] = serde_json::to_value(after).map_err(|e| e.to_string())?;
+        }
+        let job = session.design_check_job(&params).map_err(|e| e.to_string())?;
+        self.requested = trail;
         self.generation = self.generation.wrapping_add(1);
         self.queue.submit(jobs::Request { id: self.generation, job });
         self.waiting = true;
@@ -168,7 +182,8 @@ impl Drc {
             } else {
                 match completion.report {
                     Ok(Some(report)) => {
-                        self.result = Some(Ran { source: completion.source, outdated: false, report });
+                        let trail = std::mem::take(&mut self.requested);
+                        self.result = Some(Ran { source: completion.source, outdated: false, report, trail });
                         self.notice = None;
                     }
                     Ok(None) => self.notice = Some("Check canceled".into()),
@@ -305,23 +320,25 @@ impl Drc {
                     ui.label(page_range(report));
                     let previous = pcbcraft_chrome::controls::named_button(
                         ui,
-                        pageable && report.offset > 0,
+                        pageable && !ran.trail.is_empty(),
                         "Previous page",
                         format!("board_drc:{}:page:previous", view.0),
                     );
                     if previous.clicked() {
-                        action = Action::Page { offset: report.offset.saturating_sub(report.limit) };
+                        let mut trail = ran.trail.clone();
+                        trail.pop();
+                        action = Action::Page { trail };
                     }
                     let next = pcbcraft_chrome::controls::named_button(
                         ui,
-                        pageable && report.next_offset.is_some(),
+                        pageable && report.next.is_some(),
                         "Next page",
                         format!("board_drc:{}:page:next", view.0),
                     );
                     if next.clicked()
-                        && let Some(offset) = report.next_offset
+                        && let Some(cursor) = &report.next
                     {
-                        action = Action::Page { offset };
+                        action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
                     }
                 });
             }

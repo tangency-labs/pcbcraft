@@ -602,8 +602,8 @@ fn copper_starting_on_the_outline_is_marked_off_the_board() {
     }
 }
 
-/// Pages of the shared command partition the canonical order: walking `next_offset` with
-/// limits 1 and 2 lists every finding of the default report once, in order, with the full
+/// Pages of the shared command partition the canonical order: walking `next_offset` or the
+/// `next` cursor with limits 1 and 2 lists every finding of the default report once, in order, with the full
 /// total on each page. The resumable job lists the same page, and an offset past the end
 /// lists nothing while still counting every finding.
 #[test]
@@ -630,6 +630,17 @@ fn paged_reports_list_every_counted_finding_once_in_canonical_order() {
             assert_eq!(offset, (at + limit < total).then_some(at + limit));
         }
         assert_eq!(&listed, full["violations"].as_array().unwrap(), "limit={limit}");
+
+        let mut listed = Vec::new();
+        let mut params = json!({"limit":limit});
+        loop {
+            let page = s.check_design(&params).unwrap();
+            assert_eq!((page["total"].clone(), page["offset"].clone()), (full["total"].clone(), json!(listed.len())));
+            listed.extend(page["violations"].as_array().unwrap().iter().cloned());
+            let Some(next) = page["next"].as_str() else { break };
+            params = json!({"limit":limit,"after":next});
+        }
+        assert_eq!(&listed, full["violations"].as_array().unwrap(), "cursor limit={limit}");
     }
 
     let params = json!({"offset":1,"limit":2});
@@ -685,11 +696,14 @@ fn a_page_read_after_the_fill_changed_is_marked_stale() {
     assert!(matches!(s.execute(CHECK_DESIGN, &json!({"fingerprint":7})), Err(CommandError::InvalidParams(_))));
 }
 
-/// Page fields outside their integer ranges are refused by the shared command path and by a
+/// Page fields outside their integer ranges, malformed cursors and an offset given with a
+/// cursor are refused by the shared command path and by a
 /// direct check, before any checking work; rule overrides still combine with a valid page.
 #[test]
 fn invalid_report_pages_are_refused_as_invalid_params() {
     let mut s = routed_fixture();
+    let next = s.check_design(&json!({"limit":1})).unwrap()["next"].clone();
+    assert!(next.is_string(), "the fixture needs a second page");
     for params in [
         json!({"limit":0}),
         json!({"limit":MAX_LISTED + 1}),
@@ -700,6 +714,11 @@ fn invalid_report_pages_are_refused_as_invalid_params() {
         json!({"offset":0.5}),
         json!({"offset":MAX_PAGE_OFFSET + 1}),
         json!({"offset":"1"}),
+        json!({"after":"!!"}),
+        json!({"after":""}),
+        json!({"after":7}),
+        json!({"after":"W10"}),
+        json!({"offset":0,"after":next}),
     ] {
         assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))), "{params}");
         assert!(matches!(s.check_design(&params), Err(CommandError::InvalidParams(_))), "{params}");
