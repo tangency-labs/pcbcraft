@@ -53,6 +53,7 @@ pub mod padstack;
 mod pair_index;
 pub mod post_machining;
 pub mod power;
+pub mod query;
 pub mod ratsnest;
 pub mod reference;
 pub mod region;
