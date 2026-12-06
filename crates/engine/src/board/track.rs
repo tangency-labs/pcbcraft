@@ -574,9 +574,10 @@ impl<'a> BoardView<'a> {
 
     /// Resolve query memberships from authored copper, including circular arcs and direct pad
     /// contacts. Never read zone fill: caching a completed fill must not change query results.
-    /// Fails closed if any circular arc fails geometric validation.
+    /// Fails closed if any circular arc or analytic pad material fails geometric validation.
     pub(super) fn copper_query_memberships(self, intent: &super::via_nets::Memberships) -> Result<BTreeMap<Uuid, usize>, String> {
         let lands = lands(self);
+        lands.iter().try_for_each(Land::validate_material)?;
         let items = CopperItems { lands: &lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };
         let (copper, members) = islands_with_arcs(items)?;
         let members = with_logical_pad_contacts(items.lands, &copper, members, &DirectPadTies::capture(self));

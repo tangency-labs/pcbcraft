@@ -578,6 +578,13 @@ impl CopperEditJob {
         self.candidate = candidate.map(Arc::new);
         self.added = added;
         self.report = Some(report);
+        if let Some(candidate) = &self.candidate
+            && !self.added.is_empty()
+            && has_placed_net_ties(candidate)
+        {
+            let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+            view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
+        }
         if self.candidate.is_none() || self.added.is_empty() {
             self.finish_prepared()?;
             return Ok(true);
@@ -1489,6 +1496,63 @@ mod tests {
         assert!(projection.step(1).err().unwrap().to_string().contains("disconnected pads"));
         assert!(projection.cached().err().unwrap().to_string().contains("disconnected pads"));
         assert!(s.apply(ADD_TRACKS, &params(&s)).unwrap_err().to_string().contains("disconnected pads"));
+    }
+
+    /// Effectful `pcb.set_property` edits (by `ids` or `query`) enforce the same placed net-tie
+    /// DRC support guard as `pcb.set_track_width`, refusing malformed ties without mutating
+    /// snapshot, revision or history while keeping `changed == 0` no-ops unchanged.
+    #[test]
+    fn property_edit_checks_placed_net_tie_support_like_track_width() {
+        let mut s = tie_bridge_fixture();
+        s.apply(ADD_TRACKS, &params(&s)).unwrap();
+        let track = view(&s).tracks()[0].id;
+        let current_width = view(&s).tracks()[0].width_nm;
+        let board_id = view(&s).target.board;
+
+        let mut malformed = s.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut malformed).board);
+        let key = board.footprints()[0].key().unwrap();
+        Arc::make_mut(board.definitions.get_mut(&key).unwrap()).layer_artwork.clear();
+        s.open_snapshot(malformed);
+
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        let history = (s.undo.len(), s.redo.len());
+        let assert_unchanged = |s: &Session| {
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+            assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (revision, history.0, history.1));
+        };
+
+        let width_params = json!({"tracks":[track],"width_nm":current_width + 50_000,"expected_revision":revision});
+        let expected = s.apply(SET_TRACK_WIDTH, &width_params).unwrap_err();
+        assert!(matches!(&expected, CommandError::Unavailable(message) if message.contains("disconnected pads")), "{expected:?}");
+        assert_unchanged(&s);
+
+        for property_params in [
+            json!({"board":board_id,"ids":[track],"property":"width_nm","value":current_width + 50_000,"expected_revision":revision}),
+            json!({"board":board_id,"query":"kind = \"track\"","property":"width_nm","value":current_width + 50_000,"expected_revision":revision}),
+        ] {
+            let mut job = s.prepare_copper_edit(SET_PROPERTY, &property_params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(job.take_result().err(), Some(expected.clone()));
+            assert_eq!(s.execute_set_property(&property_params, false).err(), Some(expected.clone()));
+            assert_eq!(s.apply(SET_PROPERTY, &property_params).err(), Some(expected.clone()));
+            assert_unchanged(&s);
+        }
+
+        // No-op edits match `pcb.set_track_width`: unchanged copper does not fail on malformed ties.
+        let noop_width = json!({"tracks":[track],"width_nm":current_width,"expected_revision":revision});
+        assert_eq!(s.apply(SET_TRACK_WIDTH, &noop_width).unwrap(), revision);
+        assert_unchanged(&s);
+        for noop_property in [
+            json!({"board":board_id,"ids":[track],"property":"width_nm","value":current_width,"expected_revision":revision}),
+            json!({"board":board_id,"query":"kind = \"track\"","property":"width_nm","value":current_width,"expected_revision":revision}),
+        ] {
+            let reply = s.execute_set_property(&noop_property, false).unwrap();
+            assert_eq!(reply["revision"], json!(revision));
+            assert_eq!(reply["property_edit"], json!({"matched":1,"changed":0,"already_ok":1,"refused":0}));
+            assert_unchanged(&s);
+        }
     }
 
     /// An active teardrop sends copper edits through the regeneration branch, which applies the

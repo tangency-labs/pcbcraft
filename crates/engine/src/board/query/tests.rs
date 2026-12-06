@@ -574,3 +574,48 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     assert!(on_net(&session).contains(&via(joined)));
     assert_eq!(rows(&session), before);
 }
+
+/// Unplaceable analytic pad material must fail closed in both `query_board_objects` and
+/// `pcb.set_property` with a `net` query (even on `changed == 0` no-ops) instead of falling back
+/// to the pad's bounding rectangle.
+#[test]
+fn net_query_and_property_edit_fail_closed_on_unplaceable_analytic_pad_material() {
+    use crate::board::definition::PadShape;
+
+    let mut session = fixture();
+    let target = view(&session).target;
+    let current_width = view(&session).tracks()[0].width_nm;
+
+    let mut broken = session.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut broken).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.pads[0].shape = PadShape::Trapezoid { delta_nm: [0, 0], offset_nm: i64::MAX };
+    session.open_snapshot(broken);
+
+    let copper_err = view(&session).copper().unwrap_err();
+    assert!(copper_err.contains("could not be placed in the board coordinate range"), "{copper_err}");
+
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+
+    assert_eq!(session.query_board_objects(target, "net = \"ACCEPTED\"").unwrap_err(), Error::UnsupportedGeometry);
+    assert_eq!(session.query_board_objects(target, "kind = \"track\" and net = \"ACCEPTED\"").unwrap_err(), Error::UnsupportedGeometry);
+
+    for width_nm in [current_width, current_width + 50_000] {
+        let params = json!({
+            "board": target.board,
+            "query": "kind = \"track\" and net = \"ACCEPTED\"",
+            "property": "width_nm",
+            "value": width_nm,
+            "expected_revision": revision,
+        });
+        let mut job = session.prepare_copper_edit(crate::SET_PROPERTY, &params).unwrap();
+        while !job.step(1) {}
+        assert!(matches!(job.take_result().err(), Some(crate::CommandError::Unavailable(ref message)) if message == &copper_err));
+        assert_eq!(session.execute_set_property(&params, false).err(), Some(crate::CommandError::Unavailable(copper_err.clone())));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
+    }
+}
