@@ -554,11 +554,12 @@ impl ParamKind {
             Self::TextHeight => json!({"type":"integer","minimum":sheet_text::HEIGHT_RANGE_NM.start(),"maximum":sheet_text::HEIGHT_RANGE_NM.end()}),
             Self::TextAlign => json!({"type":"string","enum":["start","middle","end"]}),
             Self::Name | Self::Text => json!({"type": "string"}),
+            // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
             Self::GlobPattern => json!({
                 "type": "string",
                 "minLength": 1,
                 "maxLength": glob::MAX_PATTERN_CHARS,
-                "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+                "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
             }),
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
