@@ -147,7 +147,7 @@ mod tests {
         let definition = documents
             .values()
             .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-            .find(|record| record["format"] == "pcbcraft-footprint/14")
+            .find(|record| record["format"] == "pcbcraft-footprint/21")
             .unwrap();
         let assets = definition["assets"].as_array().unwrap();
         assert_eq!(assets.len(), 1);
@@ -189,7 +189,7 @@ mod tests {
                 .unwrap()
                 .values()
                 .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-                .find(|record| record["format"] == "pcbcraft-footprint/14")
+                .find(|record| record["format"] == "pcbcraft-footprint/21")
                 .map(|definition| definition["library"].clone())
                 .unwrap();
             (pin, archive)
