@@ -534,7 +534,8 @@ with `inspect: false`; see [Route length](pcb/route-length.md).
 `group`, against routed lengths: each member net's routed length between its
 two pads, a path member's length through its series parts, or a differential
 pair member's mean side length with its intra-pair skew, the target (the longest member, or the reference), each member's
-deviation and whether it is within tolerance, and the group's `pass`, `fail` or
+deviation and whether it is within tolerance, each pair's skew against the
+group's optional `max_pair_skew_nm`, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
 The read-only report is identical headless and live for the same board and
 zone fill state, and kept with `inspect: false`. Zone contacts come from the

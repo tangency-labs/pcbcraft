@@ -161,6 +161,9 @@ fn invalid_matching_groups_are_refused_by_name_without_changes() {
         ("tolerance", json!({"kind":"absolute","length_nm":0}), "non_positive_tolerance"),
         ("tolerance", json!({"kind":"absolute","length_nm":-1}), "non_positive_tolerance"),
         ("tolerance", json!({"kind":"absolute","length_nm":1_000_000_001}), "tolerance_too_large"),
+        ("max_pair_skew_nm", json!(0), "non_positive_pair_skew"),
+        ("max_pair_skew_nm", json!(-1), "non_positive_pair_skew"),
+        ("max_pair_skew_nm", json!(1_000_000_001), "pair_skew_too_large"),
     ];
     for (field, value, expected) in cases {
         let mut args = group(&session, &nets);
@@ -185,6 +188,11 @@ fn invalid_matching_groups_are_refused_by_name_without_changes() {
     let mut positional = group(&session, &nets);
     positional["tolerance"] = json!(["absolute", 5]);
     assert!(matches!(session.execute(CREATE, &positional), Err(CommandError::InvalidParams(_))));
+    for shape in [json!(1.5), json!("5"), json!({"length_nm":5})] {
+        let mut args = group(&session, &nets);
+        args["max_pair_skew_nm"] = shape.clone();
+        assert!(matches!(session.execute(CREATE, &args), Err(CommandError::InvalidParams(_))), "{shape}");
+    }
     let mut missing = group(&session, &nets);
     missing["group"] = json!(unknown);
     assert!(matches!(session.execute(UPDATE, &missing), Err(CommandError::NotFound(_))));
@@ -718,6 +726,7 @@ fn historical_members_use_canonical_lookup_on_a_large_registry() {
             members: members.clone(),
             reference: None,
             tolerance: Tolerance::Absolute { length_nm: 1_000 },
+            max_pair_skew_nm: None,
         };
         assert_eq!(inspect(&group, &registry)["historical_members"], json!(linear), "group {index}");
     }
@@ -951,4 +960,51 @@ fn pair_members_are_refused_by_name() {
     args["group"] = id;
     args["members"] = json!([pair_member(pair), member(nets[2]), member(nets[0])]);
     assert_eq!(session.execute(UPDATE, &args).unwrap_err().details()["reason"], json!("pair_net_in_group"));
+}
+
+/// A group's optional pair skew limit saves after its tolerance, reopens byte for byte and is
+/// one Undo step; clearing it with null writes the group without the field. The reader refuses
+/// a saved limit that is null, zero or not an integer.
+#[test]
+fn pair_skew_limit_round_trips_and_is_omitted_when_unset() {
+    let (mut session, nets, _) = board_with_nets(3);
+    let pair = make_pair(&mut session, nets[0], nets[1]);
+    let mut args = group(&session, &nets[2..]);
+    args["members"] = json!([pair_member(pair), member(nets[2])]);
+    let plain = session.execute(CREATE, &args).unwrap()["matching_group"].clone();
+    assert!(plain.get("max_pair_skew_nm").is_none(), "an unset limit is omitted: {plain}");
+    let unlimited = save(&session);
+    assert!(!board_text(&unlimited).contains("max_pair_skew_nm"));
+
+    let mut update = args.clone();
+    update["expected_revision"] = json!(session.revision());
+    update["group"] = plain["id"].clone();
+    update["max_pair_skew_nm"] = json!(150_000);
+    let updated = session.execute(UPDATE, &update).unwrap()["matching_group"].clone();
+    assert_eq!(updated["max_pair_skew_nm"], 150_000);
+    let saved = save(&session);
+    assert!(board_text(&saved).contains("\"length_nm\":1000000},\"max_pair_skew_nm\":150000}"), "{}", board_text(&saved));
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(reopened.project().unwrap().board.matching_groups, session.project().unwrap().board.matching_groups);
+    assert_eq!(save(&reopened), saved, "a reopened limit saves byte for byte");
+    assert_eq!(save(&session), saved, "an unchanged save is identical");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(save(&session), unlimited);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(save(&session), saved);
+
+    update["expected_revision"] = json!(session.revision());
+    update["max_pair_skew_nm"] = Value::Null;
+    session.execute(UPDATE, &update).unwrap();
+    assert_eq!(save(&session), unlimited, "clearing the limit restores the bytes without it");
+
+    let path = test_board_path(&saved);
+    for replacement in ["null", "0", "1.5", "\"150000\""] {
+        let mut documents = saved.clone();
+        let text = board_text(&saved).replacen("\"max_pair_skew_nm\":150000", &format!("\"max_pair_skew_nm\":{replacement}"), 1);
+        documents.insert(path.clone(), text.into_bytes());
+        assert!(decode_documents(&documents).is_err(), "{replacement}");
+    }
 }

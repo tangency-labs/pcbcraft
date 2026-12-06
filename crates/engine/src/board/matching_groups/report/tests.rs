@@ -276,6 +276,7 @@ fn absolute_mismatch_is_proven_without_every_member() {
         members: nets.iter().map(|net| Member::Net { net: *net }).collect(),
         reference: None,
         tolerance: Tolerance::Absolute { length_nm: 100 },
+        max_pair_skew_nm: None,
     };
     let lengths = |second: i64| {
         BTreeMap::from([
@@ -491,7 +492,7 @@ fn pair_member_without_both_sides_is_not_measured() {
         .execute(
             CREATE,
             &json!({"expected_revision":session.revision(),"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
-            "tolerance":{"kind":"absolute","length_nm":500_000}}),
+            "tolerance":{"kind":"absolute","length_nm":500_000},"max_pair_skew_nm":100_000}),
         )
         .unwrap();
     let group = reply["matching_group"]["id"].clone();
@@ -501,6 +502,8 @@ fn pair_member_without_both_sides_is_not_measured() {
     assert_eq!(row["status"], "not_connected", "{row:#}");
     assert_eq!(row["length_nm"], Value::Null);
     assert_eq!(row["pair"]["skew_nm"], Value::Null);
+    assert_eq!(row["pair_skew"], json!({"limit_nm":100_000,"skew_nm":null,"within_limit":null}), "an unknown skew is not passed");
+    assert_eq!(row["failures"], json!([]));
     assert_eq!(row["pair"]["positive"]["status"], "measured");
     assert!(row["reasons"].as_array().unwrap().iter().all(|reason| reason.as_str().unwrap().starts_with("negative: ")), "{row:#}");
     assert_eq!(evaluated["status"], "incomplete");
@@ -511,4 +514,47 @@ fn pair_member_without_both_sides_is_not_measured() {
     assert_eq!(row["status"], "unavailable", "{row:#}");
     let inspected = session.execute(crate::board::matching_groups::INSPECT, &json!({"group":group})).unwrap();
     assert_eq!(inspected["matching_group"]["historical_members"], json!([pair_member]));
+}
+
+/// A group's pair skew limit fails a pair whose |skew| exceeds it, with `pair_skew` named apart
+/// from the length check, and passes one within it; without a limit the same skew passes.
+#[test]
+fn pair_skew_limit_fails_a_skewed_pair() {
+    let (mut session, nets) = pad_nets(3);
+    let positive = route(&mut session, &nets[0], 3_000_000);
+    let negative = route(&mut session, &nets[1], 3_300_000);
+    let single = route(&mut session, &nets[2], 3_150_000);
+    assert_eq!(negative - positive, 600_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let params = |session: &Session, limit: Value| {
+        json!({"expected_revision":session.revision(),"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "reference":{"kind":"net","net":nets[2].net},"tolerance":{"kind":"relative_to_reference","length_nm":100_000},
+            "max_pair_skew_nm":limit})
+    };
+    let group = session.execute(CREATE, &params(&session, Value::Null)).unwrap()["matching_group"]["id"].clone();
+    let report = |session: &mut Session| session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0].clone();
+    let pair_row = |evaluated: &Value| evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
+
+    let unlimited = report(&mut session);
+    assert_eq!((positive + negative) / 2 - single, 0, "the mean matches the reference");
+    assert_eq!(unlimited["status"], "pass", "{unlimited:#}");
+    assert_eq!(unlimited["max_pair_skew_nm"], Value::Null);
+    assert_eq!(pair_row(&unlimited)["pair_skew"], Value::Null);
+    assert_eq!(pair_row(&unlimited)["failures"], json!([]));
+
+    for (limit, within, status) in [(600_000, true, "pass"), (700_000, true, "pass"), (599_999, false, "fail"), (500_000, false, "fail")] {
+        let mut update = params(&session, json!(limit));
+        update["group"] = group.clone();
+        session.execute(crate::board::matching_groups::UPDATE, &update).unwrap();
+        let evaluated = report(&mut session);
+        let row = pair_row(&evaluated);
+        assert_eq!(evaluated["status"], status, "{limit}: {evaluated:#}");
+        assert_eq!(evaluated["max_pair_skew_nm"], limit);
+        assert_eq!(row["within_tolerance"], true, "the length check is separate");
+        assert_eq!(row["pair_skew"], json!({"limit_nm":limit,"skew_nm":positive - negative,"within_limit":within}));
+        assert_eq!(row["failures"], if within { json!([]) } else { json!(["pair_skew"]) }, "{limit}");
+        let net_row = evaluated["members"].as_array().unwrap().iter().find(|row| row["member"]["kind"] == "net").unwrap().clone();
+        assert_eq!(net_row["pair_skew"], Value::Null, "net members have no skew check");
+    }
 }

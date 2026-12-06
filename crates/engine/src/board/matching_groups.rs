@@ -40,6 +40,8 @@ pub const MAX_MEMBERS: usize = 128;
 pub const MAX_NAME_CHARS: usize = 200;
 /// One metre, far above any board dimension.
 pub const MAX_TOLERANCE_NM: i64 = 1_000_000_000;
+/// The largest intra-pair skew limit, the same one-metre bound as the tolerance.
+pub const MAX_PAIR_SKEW_NM: i64 = MAX_TOLERANCE_NM;
 
 /// One length to compare: a whole net between its two pads, a signal path from one pad to
 /// another through two-terminal series parts, or a differential pair measured as one line.
@@ -184,6 +186,11 @@ pub struct MatchingGroup {
     /// The allowed length difference.
     #[serde(deserialize_with = "named")]
     pub tolerance: Tolerance,
+    /// Optional largest intra-pair skew, positive side minus negative side in absolute value,
+    /// that each pair member may have; omitted when unset, so groups without it save as before.
+    /// Net and path members ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub max_pair_skew_nm: Option<i64>,
 }
 
 /// A validation failure with a stable name that clients can branch on. Commands report it as
@@ -222,6 +229,10 @@ pub enum Refusal {
     NonPositiveTolerance,
     /// The tolerance exceeds [`MAX_TOLERANCE_NM`].
     ToleranceTooLarge,
+    /// The pair skew limit is zero or negative.
+    NonPositivePairSkew,
+    /// The pair skew limit exceeds [`MAX_PAIR_SKEW_NM`].
+    PairSkewTooLarge,
 }
 
 impl Refusal {
@@ -244,6 +255,8 @@ impl Refusal {
             Self::ReferenceRequired => "reference_required",
             Self::NonPositiveTolerance => "non_positive_tolerance",
             Self::ToleranceTooLarge => "tolerance_too_large",
+            Self::NonPositivePairSkew => "non_positive_pair_skew",
+            Self::PairSkewTooLarge => "pair_skew_too_large",
         }
     }
 
@@ -266,6 +279,8 @@ impl Refusal {
             Self::ReferenceRequired => "A tolerance relative to the reference needs a reference member.",
             Self::NonPositiveTolerance => "A matching tolerance must be greater than zero.",
             Self::ToleranceTooLarge => "A matching tolerance can be at most 1 m (1000000000 nm).",
+            Self::NonPositivePairSkew => "A pair skew limit must be greater than zero.",
+            Self::PairSkewTooLarge => "A pair skew limit can be at most 1 m (1000000000 nm).",
         }
     }
 }
@@ -320,6 +335,11 @@ fn named_present<'de, D: de::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> R
     named(de).map(Some)
 }
 
+/// Decode a scalar field present only when set; an explicit null is refused.
+fn present<'de, D: de::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
 /// Decode a saved group list: present only when nonempty, each group an object.
 pub(crate) fn stored_groups<'de, D: de::Deserializer<'de>>(de: D) -> Result<Option<Vec<MatchingGroup>>, D::Error> {
     let groups: Vec<MatchingGroup> = named_list(de)?;
@@ -366,8 +386,13 @@ fn check_group(group: &MatchingGroup, registry: &Registry) -> Result<(), Refusal
         return Err(Refusal::ReferenceRequired);
     }
     match group.tolerance.length_nm() {
-        length if length <= 0 => Err(Refusal::NonPositiveTolerance),
-        length if length > MAX_TOLERANCE_NM => Err(Refusal::ToleranceTooLarge),
+        length if length <= 0 => return Err(Refusal::NonPositiveTolerance),
+        length if length > MAX_TOLERANCE_NM => return Err(Refusal::ToleranceTooLarge),
+        _ => {}
+    }
+    match group.max_pair_skew_nm {
+        Some(limit) if limit <= 0 => Err(Refusal::NonPositivePairSkew),
+        Some(limit) if limit > MAX_PAIR_SKEW_NM => Err(Refusal::PairSkewTooLarge),
         _ => Ok(()),
     }
 }
@@ -511,7 +536,9 @@ fn param<T: serde::de::DeserializeOwned>(params: &Value, field: &str) -> Result<
 }
 
 /// Build the complete authored group from command parameters, with members sorted. An omitted
-/// or null reference means none.
+/// or null reference means none, and so does an omitted or null `max_pair_skew_nm`; a skew
+/// limit that is not an integer is `invalid_params`, and its sign and bound are
+/// [`check_group`]'s.
 fn parse_group(id: Uuid, params: &Value) -> Result<MatchingGroup, CommandError> {
     let name = params["name"].as_str().ok_or_else(|| CommandError::InvalidParams("Missing matching group name.".into()))?.to_owned();
     let mut members: Vec<Member> =
@@ -521,7 +548,13 @@ fn parse_group(id: Uuid, params: &Value) -> Result<MatchingGroup, CommandError> 
         None | Some(Value::Null) => None,
         Some(_) => Some(param(params, "reference")?),
     };
-    Ok(MatchingGroup { id, name, members, reference, tolerance: param(params, "tolerance")? })
+    let max_pair_skew_nm = match params.get("max_pair_skew_nm") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            Some(value.as_i64().ok_or_else(|| CommandError::InvalidParams("`max_pair_skew_nm` must be an integer number of nanometres.".into()))?)
+        }
+    };
+    Ok(MatchingGroup { id, name, members, reference, tolerance: param(params, "tolerance")?, max_pair_skew_nm })
 }
 
 /// Validate the member list shape for catalog checks; counts and references are the command's.
@@ -584,6 +617,17 @@ pub(crate) fn tolerance_schema() -> Value {
         {"type":"object","additionalProperties":false,"required":["kind","length_nm"],"properties":{"kind":{"const":"absolute"},"length_nm":length}},
         {"type":"object","additionalProperties":false,"required":["kind","length_nm"],"properties":{"kind":{"const":"relative_to_reference"},"length_nm":length}},
     ]})
+}
+
+/// Schema of the optional `max_pair_skew_nm` parameter.
+pub(crate) fn pair_skew_schema() -> Value {
+    json!({"oneOf":[{"type":"integer","minimum":1,"maximum":MAX_PAIR_SKEW_NM},{"type":"null"}]})
+}
+
+/// Validate the optional skew limit's shape for catalog checks: null or an integer; its sign and
+/// bound are the command's, so they are refused with a stable reason.
+pub(crate) fn validate_pair_skew_param(value: &Value) -> Result<(), &'static str> {
+    if value.is_null() || value.as_i64().is_some() { Ok(()) } else { Err("must be null or an integer number of nanometres") }
 }
 
 /// Parse the addressed group UUID.

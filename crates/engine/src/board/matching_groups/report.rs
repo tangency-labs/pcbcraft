@@ -41,9 +41,16 @@ fn verdict(deviation: i64, tolerance: i64, certain: bool) -> Option<bool> {
 /// so it is zero or negative; a member is proven out when it is further than the tolerance
 /// from a measured member, and proven within only when every member is measured. With
 /// `relative_to_reference` the target is the reference member's length and a deviation is
-/// signed; without a measured reference no member is judged. The group is `fail` when any
-/// member is proven out, `incomplete` when a member is unmeasured or unjudged, and `pass`
-/// otherwise. Lengths compared are routed track and arc lengths, without via barrels.
+/// signed; without a measured reference no member is judged.
+///
+/// With a `max_pair_skew_nm` limit, each pair member's |skew| is also checked: over the limit
+/// fails the member, at or under it passes, and an unknown skew (an unmeasured side or a
+/// removed pair) leaves it unjudged. Each row's `failures` names the checks it fails
+/// (`length`, `pair_skew`). Without a limit, `pair_skew` is null and nothing changes.
+///
+/// The group is `fail` when any member is proven out, `incomplete` when a member is unmeasured
+/// or unjudged, and `pass` otherwise. Lengths compared are routed track and arc lengths, without
+/// via barrels.
 pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberLength>) -> Value {
     let length = |member: &Member| lengths.get(member).and_then(|length| length.length_nm);
     let measured: Vec<i64> = group.members.iter().filter_map(length).collect();
@@ -67,8 +74,17 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
                 Tolerance::Absolute { .. } => verdict(deviation, tolerance, all_measured),
                 Tolerance::RelativeToReference { .. } => verdict(deviation, tolerance, true),
             });
-            proven_out |= within == Some(false);
-            unknown |= within.is_none();
+            let skew_check = pair_skew_check(member, measurement, group.max_pair_skew_nm);
+            let skew_within = skew_check.as_ref().map(|check| check["within_limit"].as_bool());
+            let mut failures = Vec::new();
+            if within == Some(false) {
+                failures.push("length");
+            }
+            if skew_within == Some(Some(false)) {
+                failures.push("pair_skew");
+            }
+            proven_out |= !failures.is_empty();
+            unknown |= within.is_none() || skew_within == Some(None);
             json!({
                 "member": member,
                 "reference": group.reference.as_ref() == Some(member),
@@ -82,7 +98,9 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
                 "series_parts": measurement.map_or_else(Vec::new, |length| length.series_parts.clone()),
                 "pair": measurement.and_then(|length| length.pair.clone()),
                 "deviation_nm": deviation,
-                "within_tolerance": within
+                "within_tolerance": within,
+                "pair_skew": skew_check,
+                "failures": failures
             })
         })
         .collect();
@@ -98,12 +116,22 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
         "name": group.name,
         "tolerance": group.tolerance,
         "reference": group.reference,
+        "max_pair_skew_nm": group.max_pair_skew_nm,
         "status": status,
         "target": {"basis": basis, "length_nm": target},
         "spread_nm": spread,
         "unmeasured": group.members.len() - measured.len(),
         "members": members
     })
+}
+
+/// The skew check of one row: `None` unless the member is a pair and the group sets a limit;
+/// otherwise the limit, the measured skew and `within_limit`, which is null when the skew is
+/// unknown because a side is unmeasured or the pair was removed.
+fn pair_skew_check(member: &Member, measurement: Option<&MemberLength>, limit: Option<i64>) -> Option<Value> {
+    let limit = limit.filter(|_| matches!(member, Member::Pair { .. }))?;
+    let skew = measurement.and_then(|length| length.pair.as_ref()).and_then(|pair| pair["skew_nm"].as_i64());
+    Some(json!({"limit_nm": limit, "skew_nm": skew, "within_limit": skew.map(|skew| skew.abs() <= limit)}))
 }
 
 /// Combine a differential pair's two side measurements into one member length.
@@ -183,7 +211,8 @@ fn conventions() -> Value {
     json!({
         "member_length": "a net member is the routed path between the net's only two pads, measured as pcb.measure_routes measures path; other pad counts are unsupported",
         "path_length": "a path member is measured as pcb.measure_signal_path measures it without through: each net crossed between its pads plus each series part's pad-centre span",
-        "pair_length": "a pair member is the mean of its two sides, each measured as a net member, rounded down to a whole nm; pair.skew_nm is the positive side minus the negative side and is reported, not compared",
+        "pair_length": "a pair member is the mean of its two sides, each measured as a net member, rounded down to a whole nm; pair.skew_nm is the positive side minus the negative side",
+        "pair_skew": "with the group's max_pair_skew_nm set, a pair member whose |pair.skew_nm| exceeds it fails with pair_skew in failures; an unknown skew leaves the group incomplete; without a limit the skew is reported, not compared",
         "compared_length": "routed track and arc length_nm; via barrels are reported in with_vias_nm but not compared",
         "absolute": "target is the longest measured member; deviation_nm is the member minus the target",
         "relative_to_reference": "target is the reference member's length; deviation_nm is the member minus the reference",
