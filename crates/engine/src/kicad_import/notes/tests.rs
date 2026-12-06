@@ -247,17 +247,22 @@ fn a_text_box_with_a_negative_size_is_laid_out_from_its_top_left_corner() {
     assert!(wrapped.len() > 1 && wrapped.iter().all(|n| width(&n.text, n.height_nm) <= 16_000_000), "{wrapped:?}");
 }
 
+/// The legacy and upgraded forms import identically with either LF or Windows CRLF text.
 #[test]
 fn a_legacy_corner_text_box_imports_as_kicad_upgrades_it() {
-    // The file as KiCad 8 wrote it, not upgraded first; KiCad 10.0.6 upgrades its two boxes to
-    // these `at` and `size` forms.
-    let legacy = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/text-box-corners-kicad8.kicad_sch"));
+    // Keep the hand-written legacy fixture in its corner form. The recorded black-box
+    // KiCad 10.0.6 upgrade uses these `at` and `size` forms.
+    let legacy =
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/text-box-corners-kicad8.kicad_sch")).replace("\r\n", "\n");
     let upgraded = legacy
         .replace("(start 20 20)\n\t\t(end 50 30)", "(at 20 20 0)\n\t\t(size 30 10)")
         .replace("(start 50 60)\n\t\t(end 20 50)", "(at 50 60 0)\n\t\t(size -30 -10)");
     assert_ne!(legacy, upgraded);
     let texts = |source: &str| super::super::import(source, "Corners").unwrap().project.texts().to_vec();
-    let imported = texts(legacy);
+    let imported = texts(&legacy);
     assert_eq!(imported.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["Corners in order", "Corners reversed"]);
-    assert_eq!(imported, texts(&upgraded));
+    for source in [&legacy, &upgraded] {
+        assert_eq!(imported, texts(source));
+        assert_eq!(imported, texts(&source.replace('\n', "\r\n")));
+    }
 }
