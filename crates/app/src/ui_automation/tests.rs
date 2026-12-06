@@ -269,7 +269,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
-    ("erc_report", |h| h.state_mut().run_erc()),
+    ("no_connect_check", |h| h.state_mut().run_erc()),
     ("sheet", |h| {
         let app = h.state_mut();
         app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
@@ -1182,6 +1182,166 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
     assert_eq!(finish(h)["state"], "completed");
     h.run();
+}
+
+/// A DRC finding row is a live target scoped to its view. A named click selects and frames the
+/// reported track as a pointer click does, without editing the project; once an edit makes the
+/// result out of date the row stays listed but its target is disabled.
+#[test]
+fn named_drc_finding_selects_and_frames_its_track() {
+    use pcbcraft_engine::schematic::Point;
+    let mut h = ready();
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+    h.state_mut().browser.open = false;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let top = {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id.to_string()
+    };
+    let ends = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    let revision = h.state().session.revision();
+    // Narrower than the default minimum track width, so the check reports this one track.
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":ends,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let track = h.state().session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.state_mut().run_drc();
+    for _ in 0..1000 {
+        h.step();
+        if !h.state().views.active.board.drc.pending() {
+            break;
+        }
+    }
+    h.run();
+    assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
+    let board = h.state().views.active.board.target.unwrap().board;
+    let report = h.state().session.check_design(&json!({"board":board})).unwrap();
+    let index = report["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|finding| finding["kind"] == "track_width" && finding["items"] == json!([track.to_string()]))
+        .expect("a track width finding for the narrow track");
+    let shown = |h: &Harness<'_, PcbApp>, at: Point| {
+        let camera = &h.state().views.active.camera;
+        camera.shows(egui::Rect::from_pos(camera.screen(at, egui::Rect::ZERO)))
+    };
+    assert!(!ends.iter().any(|&end| shown(&h, end)), "the track starts outside the view");
+
+    let handle = format!("board_drc:{view}:finding:{index}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == true), "{handles}");
+    let before = h.state().session.inspect();
+    click_handle(&mut h, &handle);
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([track]));
+    assert!(ends.iter().all(|&end| shown(&h, end)), "the track is framed");
+    assert_eq!(h.state().session.inspect(), before, "selecting a finding edits nothing");
+
+    let revision = h.state().session.revision();
+    let moved = [Point { x_nm: 40_000_000, y_nm: 35_000_000 }, Point { x_nm: 45_000_000, y_nm: 35_000_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":moved,"expected_revision":revision}));
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == false), "{handles}");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap_err().contains("disabled"));
+}
+
+/// A finding over two overlapping Board Outline drawings frames both and focuses its marker
+/// whatever the selection filters say, but only an enabled Graphics filter puts the outlines in
+/// the editable selection. With Graphics off, Delete removes nothing and the status bar names
+/// the excluded filter, as a click on a filtered object does.
+#[test]
+fn named_drc_finding_honours_selection_filters_for_editing() {
+    use pcbcraft_engine::schematic::Point;
+    for graphics in [false, true] {
+        let mut h = ready();
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+        let ctx = h.ctx.clone();
+        let view = h.state().views.active.id().0;
+        h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+        h.state_mut().browser.open = false;
+        h.run();
+        let view = h.state().views.active.id().0;
+        let outline = {
+            let project = h.state().session.project().unwrap();
+            let layers = project.boards().next().unwrap().layers();
+            layers.into_iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id.to_string()
+        };
+        let square = |x: i64, y: i64| {
+            let mm = 1_000_000;
+            [(x, y), (x + 20, y), (x + 20, y + 20), (x, y + 20)].map(|(x, y)| Point { x_nm: x * mm, y_nm: y * mm })
+        };
+        let squares = [square(40, 30), square(50, 40)];
+        for points in &squares {
+            let revision = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::ADD_DRAWING, &json!({"layer":outline,"closed":true,"points":points,"expected_revision":revision}));
+            assert_eq!(h.state().message, None);
+        }
+        let drawings: std::collections::BTreeSet<_> =
+            h.state().session.project().unwrap().boards().next().unwrap().drawings().iter().map(|drawing| drawing.id).collect();
+        assert_eq!(drawings.len(), 2);
+        h.state_mut().views.active.filters.graphics = graphics;
+        h.state_mut().views.active.camera.center_on(Point { x_nm: -500_000_000, y_nm: -500_000_000 });
+        h.state_mut().run_drc();
+        for _ in 0..1000 {
+            h.step();
+            if !h.state().views.active.board.drc.pending() {
+                break;
+            }
+        }
+        h.run();
+        assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
+        let board = h.state().views.active.board.target.unwrap();
+        let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+        let mut ids: Vec<String> = drawings.iter().map(ToString::to_string).collect();
+        ids.sort();
+        let index = report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|finding| {
+                let mut items: Vec<String> = serde_json::from_value(finding["items"].clone()).unwrap_or_default();
+                items.sort();
+                finding["kind"] == "ambiguous_outline" && items == ids
+            })
+            .expect("an ambiguous outline finding naming both drawings");
+        let corners = || squares.iter().flatten().copied();
+        let shown = |h: &Harness<'_, PcbApp>, at: Point| {
+            let camera = &h.state().views.active.camera;
+            camera.shows(egui::Rect::from_pos(camera.screen(at, egui::Rect::ZERO)))
+        };
+        assert!(!corners().any(|at| shown(&h, at)), "the outlines start outside the view");
+
+        let before = h.state().session.inspect();
+        click_handle(&mut h, &format!("board_drc:{view}:finding:{index}"));
+        assert!(corners().all(|at| shown(&h, at)), "both outlines are framed");
+        let markers = h.state().views.active.board.drc.markers(Some(board));
+        assert_eq!(markers.iter().filter(|(_, focused)| *focused).count(), 1, "the finding stays highlighted");
+        assert!(markers[index].1);
+        let selected = h.state().views.active.board.drawing.selection();
+        let hint = h.state().views.active.board.filter_hint.clone();
+        if graphics {
+            assert_eq!(selected, drawings);
+            assert_eq!(hint, None);
+        } else {
+            assert!(selected.is_empty(), "{selected:?}");
+            assert_eq!(hint.as_deref(), Some("Selection filters exclude graphics"));
+        }
+        assert_eq!(h.state().session.inspect(), before, "selecting a finding edits nothing");
+
+        h.state_mut().delete_board_items();
+        h.run();
+        let left = h.state().session.project().unwrap().boards().next().unwrap().drawings().len();
+        assert_eq!(left, if graphics { 0 } else { 2 }, "Delete removes only the editable selection");
+    }
 }
 
 /// A symbol row's named Zoom to Selection action selects and frames the symbol for live
@@ -2206,6 +2366,58 @@ fn named_copper_properties_follow_the_current_selection() {
     }
 }
 
+/// Via protection is chosen through named Properties targets in both themes, reaches the
+/// engine as one undo step through `pcb.set_via_protection`, and stays editable on locked vias.
+#[test]
+fn named_via_protection_choice_sets_and_restores_the_board_default() {
+    use pcbcraft_engine::{ADD_VIA, INITIALIZE_BOARD_SETUP, board::via_protection::ViaProtection};
+
+    /// The authored protection of the single test board's first via.
+    fn protection(h: &Harness<'_, PcbApp>) -> Option<ViaProtection> {
+        h.state().session.project().unwrap().boards().next().unwrap().vias()[0].protection
+    }
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let session = &mut h.state_mut().session;
+        session
+            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+            .unwrap();
+        session.apply(ADD_VIA, &json!({"at":{"x_nm":2_540_000,"y_nm":20_000_000},"expected_revision":session.revision()})).unwrap();
+        let via = session.project().unwrap().boards().next().unwrap().vias()[0].id;
+        let view = h.state().views.active.id().0;
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.tracks.selected = [via].into();
+        h.run();
+        let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("copper_properties:{view}:")})).unwrap();
+        let choice = targets["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|target| target["name"].as_str())
+            .find(|name| name.ends_with(":via_protection"))
+            .unwrap()
+            .to_owned();
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &choice);
+        click_handle(&mut h, &format!("{choice}:filled_capped"));
+        assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+        assert_eq!(h.state().session.revision(), revision + 1);
+
+        let scope = choice.strip_suffix(":via_protection").unwrap();
+        click_handle(&mut h, &format!("{scope}:lock"));
+        click_handle(&mut h, &format!("{scope}:lock:locked"));
+        click_handle(&mut h, &choice);
+        click_handle(&mut h, &format!("{choice}:board_default"));
+        assert_eq!(protection(&h), None);
+        assert_eq!(h.state().session.revision(), revision + 3);
+        h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+    }
+}
+
 /// Pad fields follow the selected aperture and keep changes in the draft until Apply.
 #[test]
 fn named_pad_properties_keep_layer_fields_scoped_until_apply() {
@@ -2432,83 +2644,6 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     assert!(h.state().automation.job.is_none());
     click_handle(&mut h, "catalog:cancel");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
-}
-
-/// The Analyze ribbon ERC button and Electrical rules check dialog publish stable revision-scoped
-/// handles so live MCP automation can inspect, navigate, remove markers, rerun and close the check.
-#[test]
-fn named_erc_ribbon_and_dialog_workflow() {
-    use pcbcraft_engine::{PLACE_SYMBOL, erc, no_connect};
-
-    let mut h = ready();
-    let revision = h.state().session.revision();
-    h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_160_000,"y_nm":0,"expected_revision":revision})).unwrap();
-    let parts: Vec<String> = h.state().session.project().unwrap().components().map(|part| part.id().to_owned()).collect();
-    assert_eq!(parts.len(), 2);
-    for part in &parts {
-        let revision = h.state().session.revision();
-        h.state_mut()
-            .session
-            .apply(no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":revision}))
-            .unwrap();
-    }
-    h.run();
-
-    let rev0 = h.state().session.revision();
-    click_handle(&mut h, "tab:Analyze");
-    let ribbon = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Electrical:ERC"})).unwrap();
-    assert!(
-        ribbon["handles"].as_array().unwrap().iter().any(|target| target["name"] == "toolbar:Electrical:ERC" && target["enabled"] == true),
-        "{ribbon}"
-    );
-    click_handle(&mut h, "toolbar:Electrical:ERC");
-    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
-
-    let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
-    assert_eq!(live_read["status"], "current");
-    assert_eq!(live_read["revision"], rev0);
-
-    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:"})).unwrap();
-    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
-    for expected in [
-        format!("erc_report:report:{rev0}:row:0:show"),
-        format!("erc_report:report:{rev0}:row:1:show"),
-        format!("erc_report:report:{rev0}:row:2:show"),
-        format!("erc_report:report:{rev0}:row:2:remove"),
-        format!("erc_report:report:{rev0}:row:3:show"),
-        format!("erc_report:report:{rev0}:row:3:remove"),
-        "erc_report:run_again".into(),
-        "erc_report:close".into(),
-    ] {
-        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
-        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
-    }
-
-    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:0:show"));
-    assert!(matches!(h.state().dialog, crate::Dialog::None));
-    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
-
-    click_handle(&mut h, "toolbar:Electrical:ERC");
-    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
-    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:2:remove"));
-    assert!(matches!(h.state().dialog, crate::Dialog::None));
-    let rev1 = h.state().session.revision();
-    assert_eq!(rev1, rev0 + 1);
-    assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "stale");
-
-    let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = crate::Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
-    h.run();
-    let stale_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
-    assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
-    click_handle(&mut h, "erc_report:run_again");
-    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
-    assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:0:show")})).is_err());
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:0:show")})).is_ok());
-
-    click_handle(&mut h, "erc_report:close");
-    assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
 /// Each pane's navigation bar is reachable by name: Zoom in steps that view's camera through a

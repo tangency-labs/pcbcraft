@@ -181,11 +181,7 @@ metadata uses `definition` as the object key.
 
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.
-Update PCB report actions include the current report identity. The
-Electrical rules check dialog opens from `toolbar:Electrical:ERC` on the
-Analyze tab and exposes `erc_report:run_again`, `erc_report:close`, and
-revision-scoped row targets `erc_report:report:REVISION:row:INDEX:show`
-and `erc_report:report:REVISION:row:INDEX:remove`. Output Setup
+Update PCB report actions include the current report identity. Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,
@@ -245,9 +241,12 @@ Custom dimensions appear after choosing Custom. The pad modal also exposes
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
 key with `ui.handles` and keep it opaque. Fields include `width`,
-`via_pad`, `via_drill`, `via_net`, and `lock`. The lock choices use
-`lock:locked` and `lock:unlocked`. After changing the selection, discover
-its handles again.
+`via_pad`, `via_drill`, `via_net`, `via_protection` and `lock`. The lock
+choices use `lock:locked` and `lock:unlocked`. Open `via_protection` before
+clicking a choice: `via_protection:board_default` or
+`via_protection:VALUE` with a [via protection](../pcb/via-protection.md)
+value such as `via_protection:filled_capped`. After changing the selection,
+discover its handles again.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
 `toolbar:Checks:Voltage Drop`. The trial publishes named controls under
