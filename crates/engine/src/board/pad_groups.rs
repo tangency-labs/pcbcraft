@@ -466,8 +466,7 @@ impl BoardView<'_> {
             .collect();
         let placed: BTreeMap<_, _> = self.footprints_for_ids(&ids).map(|view| (view.id.clone(), view)).collect();
         for footprint in board.footprints() {
-            let Some(definition) =
-                board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty() || has_pad_copper(definition))
+            let Some(definition) = board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty() || has_pad_copper(definition))
             else {
                 continue;
             };
