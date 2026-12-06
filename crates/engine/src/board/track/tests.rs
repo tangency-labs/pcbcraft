@@ -861,3 +861,46 @@ fn reshaping_moves_segment_ends_in_one_checked_edit() {
     assert!(error.contains("would connect nets"), "{error}");
     assert_eq!(s.revision(), revision);
 }
+
+/// A pad edit whose footprint's other pad already sits in a shorted island still names the
+/// edited pad's new contact, rather than giving up on the older short it did not cause.
+#[test]
+fn a_pad_edit_beside_an_existing_short_names_its_own_contact() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    // Pads sit on y = 2 mm: footprint-11 at x = -0.525 (Net-0002) and 0.525 (ACCEPTED) mm,
+    // footprint-8 at x = 7.475 (Net-0002) and 8.525 (ACCEPTED) mm.
+    let pad = |footprint: &str, number: &str| {
+        view(&s).footprints().find(|f| f.id == footprint).unwrap().pads.into_iter().find(|p| p.number == number).unwrap()
+    };
+    let (p8_1, p8_2, p11_1, p11_2) = (pad("footprint-8", "1"), pad("footprint-8", "2"), pad("footprint-11", "1"), pad("footprint-11", "2"));
+    assert!(p8_1.net != p8_2.net && p11_1.net == p8_1.net && p11_2.net == p8_2.net, "fixture nets");
+    let mm = |x: f64, y: f64| Point { x_nm: (x * 1e6) as i64, y_nm: (y * 1e6) as i64 };
+    let path = |points: &[Point], first: u128| -> Vec<Track> {
+        points
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| Track { id: Uuid::from_u128(first + i as u128), locked: false, layer: front, width_nm: 200_000, start: w[0], end: w[1] })
+            .collect()
+    };
+    let mut next = s.project().unwrap().clone();
+    let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
+    // An older board's short: footprint-8 pad 1 runs below the row to footprint-11 pad 2.
+    tracks.extend(path(&[p8_1.center, mm(7.475, 6.), mm(0.525, 6.), p11_2.center], 0x900));
+    // Footprint-11 pad 1 runs above the row and stops 1.4 mm above footprint-8 pad 2.
+    let stub = [p11_1.center, mm(-0.525, -3.), mm(8.525, -3.), mm(8.525, 0.2)];
+    tracks.extend(path(&stub, 0x910));
+    s.change(next).unwrap();
+
+    let mut properties = view(&s).pad_properties("footprint-8", "2").unwrap().effective.clone();
+    properties.height_nm = 4_000_000;
+    let error = s
+        .apply(
+            crate::board::padstack::SET_PAD_PROPERTIES,
+            &json!({"footprint":"footprint-8","pad":"2","properties":properties,"expected_revision":s.revision()}),
+        )
+        .unwrap_err();
+    let details = error.details();
+    assert_eq!(details["edited"], json!({"id": "footprint-8:2", "kind": "pad"}), "{details}");
+    assert_eq!(details["obstacle"], json!({"id": Uuid::from_u128(0x912).to_string(), "kind": "track"}), "{details}");
+}
