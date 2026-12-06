@@ -3108,6 +3108,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "winit",
+ "zip",
 ]
 
 [[package]]
@@ -3173,6 +3174,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
+ "web-time",
  "zip",
 ]
 

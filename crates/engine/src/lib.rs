@@ -3375,7 +3375,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber X2 and Excellon drill files from the supplied configuration or the default set, plus the Gerber X3 assembly layers the configuration selects. Returns each file's name and text without editing the project.",
+        summary: "Generate Gerber X2 and Excellon drill files from the supplied configuration, a saved output recipe, or the default set, plus any Gerber X3 assembly layers the configuration or recipe selects. Returns each file's name and text without editing the project.",
         params: &[
             BOARD,
             Param {
@@ -3383,6 +3383,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional output recipe content selecting Gerber layers, drill, assembly layers, filename stem and origin for this run",
                 kind: ParamKind::OutputRecipeContent,
+            },
+            Param {
+                name: "recipe",
+                required: false,
+                summary: "Optional saved output recipe UUID for a captured run (cannot be combined with configuration)",
+                kind: ParamKind::OutputRecipeId,
             },
         ],
     },
