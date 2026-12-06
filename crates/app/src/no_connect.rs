@@ -388,7 +388,8 @@ impl PcbApp {
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, report) {
                 (Some((ran, _)), Some(report)) => {
-                    ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
+                    let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+                    ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
                     ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
                     if let Some(conflicts) = conflicts {
                         ui.label(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));

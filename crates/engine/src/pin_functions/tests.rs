@@ -121,7 +121,7 @@ fn pin_conflicts_follow_the_selected_function() {
     let to = symbols[1].terminals().into_iter().find(|p| p.number() == "OUT").unwrap();
     session.apply(crate::CONNECT_PINS, &json!({"from":from.inspect(),"to":to.inspect(),"expected_revision":session.revision()})).unwrap();
     let mut table = ConflictTable::defaults();
-    table.set(Pin(ElectricalType::Output), Pin(ElectricalType::Bidirectional), ConflictSeverity::Ok);
+    assert_eq!(table.get(Pin(ElectricalType::Output), Pin(ElectricalType::Bidirectional)), ConflictSeverity::Ok);
     table.set(Pin(ElectricalType::Output), Pin(ElectricalType::Input), ConflictSeverity::Error);
     let report = |s: &Session| s.project().unwrap().check_pin_conflicts_with_table(s.revision(), &table);
     assert_eq!(report(&session).total_findings, 0);

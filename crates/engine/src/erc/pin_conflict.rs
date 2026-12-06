@@ -7,10 +7,13 @@
 //! table lookups (`passive:passive` and `passive:output`), never enumerating pin pairs.
 //!
 //! Whole-project nets evaluate all `pin x pin` cells across sheets (deduplicating logical
-//! terminals drawn across multiple units of one part). Hierarchical interface cells
-//! (`pin x interface` and `interface x interface`) use sheet-local electrical membership and
-//! [`ConnectionKind::from_sheet_pin`] on parent sheets or [`ConnectionKind::from_hierarchical_label`]
-//! on child sheets. A connection made only through another sheet cannot join local groups.
+//! terminals drawn across multiple units of one part). Power-behavior terminals
+//! (`symbol.definition.power_terminal()`, such as bundled `GND` and `+3V3` symbols) act as net
+//! labels rather than component `power_in` pins and are skipped from pin buckets. Hierarchical
+//! interface cells (`pin x interface` and `interface x interface`) use sheet-local electrical
+//! membership and [`ConnectionKind::from_sheet_pin`] on parent sheets or
+//! [`ConnectionKind::from_hierarchical_label`] on child sheets. A connection made only through
+//! another sheet cannot join local groups.
 
 use super::conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind};
 use crate::no_connect::Appearance;
@@ -212,7 +215,12 @@ impl Project {
                 let Some(part) = self.components.get(&symbol.component) else {
                     continue;
                 };
+                // Ordinary power symbols (`GND`, `+3V3`, ...) act as net labels, not `power_in` component pins.
+                let power_terminal = symbol.definition.power_terminal();
                 for (terminal, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
+                    if power_terminal == Some(terminal.number()) {
+                        continue;
+                    }
                     let Some(net_index) = electrical.net_index_for(terminal) else {
                         continue;
                     };
