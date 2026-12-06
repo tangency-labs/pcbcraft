@@ -299,7 +299,7 @@ impl Session {
                 return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
             }
             project.sheet_index = 0;
-            self.change(project)?;
+            self.change_with_relocated_anchors(project, transaction.relocated_net_anchors)?;
         }
         Ok(self.revision)
     }

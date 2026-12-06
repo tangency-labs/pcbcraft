@@ -4142,6 +4142,9 @@ pub struct Session {
     annotation_preview: Option<annotation::ReviewedPreview>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
+    /// Old-to-new anchor relocations captured during an isolated sheet transaction for
+    /// deferred net reconciliation when committing back to the canonical project.
+    relocated_net_anchors: BTreeMap<nets::Anchor, nets::Anchor>,
     /// Told about each new history root and committed edit; never part of the project.
     observer: Option<Arc<dyn edits::EditObserver>>,
 }
@@ -4167,6 +4170,7 @@ impl Default for Session {
             setup_preview: None,
             annotation_preview: None,
             defer_net_reconciliation: false,
+            relocated_net_anchors: BTreeMap::new(),
             observer: None,
         }
     }
@@ -6429,12 +6433,23 @@ impl Session {
         self.change_with_native_poses(project, [])
     }
 
-    /// Publish or capture a candidate using a custom net reconciliation rule.
-    pub(crate) fn change_with_reconcile(
+    /// Publish or capture a candidate while carrying caller-supplied old-to-new anchor
+    /// relocations into net reconciliation. Inside a deferred sheet transaction, stash the
+    /// relocations so `apply_to_sheet` applies them when reconciling against the canonical project.
+    pub(crate) fn change_with_relocated_anchors(
         &mut self,
         project: Project,
-        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+        relocated: BTreeMap<nets::Anchor, nets::Anchor>,
     ) -> Result<(), CommandError> {
+        if self.defer_net_reconciliation {
+            self.change(project)?;
+            self.relocated_net_anchors = relocated;
+            return Ok(());
+        }
+        if relocated.is_empty() {
+            return self.change(project);
+        }
+        let reconcile = |candidate: &mut Project, before: Option<&Project>| candidate.reconcile_nets_with_anchors(before, &relocated);
         if let Some((input, prior)) = self.relation_capture.take() {
             if prior.is_some() {
                 return Err(CommandError::InvalidParams("preview intent attempted more than one publication".into()));

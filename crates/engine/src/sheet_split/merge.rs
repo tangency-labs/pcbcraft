@@ -872,6 +872,6 @@ impl Session {
         let relocated = relocated_label_anchors(project, &plan);
         let mut cursor = self.next_object_id()?;
         let next = merge(project, &plan, &mut cursor)?;
-        self.change_with_reconcile(next, |candidate, before| candidate.reconcile_nets_with_anchors(before, &relocated))
+        self.change_with_relocated_anchors(next, relocated)
     }
 }
