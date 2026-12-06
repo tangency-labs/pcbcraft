@@ -374,9 +374,10 @@ fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
 }
 
 /// Collect the display names of currently hidden layers containing any resolved object from a
-/// finding's reported addresses, in the board's layer catalog order. Tracks, arc tracks, zones
-/// and drawings check their own layer; pads (`owner:pad`) check [`crate::board_canvas::pad_visible`];
-/// vias count as hidden only when every copper layer on the board is hidden.
+/// finding's reported addresses, in the Layers panel's deterministic stackup and group order.
+/// Tracks, arc tracks, zones and drawings check their own layer; pads (`owner:pad`) check
+/// [`crate::board_canvas::pad_visible`]; vias count as hidden only when every copper layer on
+/// the board is hidden.
 fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeSet<String>) -> Vec<String> {
     if hidden.is_empty() || items.is_empty() {
         return Vec::new();
@@ -401,7 +402,7 @@ fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeS
             ids.insert(id);
         }
     }
-    let layers = board.layers();
+    let layers = crate::board_panels::ordered_layers(board);
     let copper_layers: Vec<Uuid> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
     let all_copper_hidden = !copper_layers.is_empty() && copper_layers.iter().all(|id| hidden.contains(&id.to_string()));
     let mut hidden_ids = BTreeSet::new();
