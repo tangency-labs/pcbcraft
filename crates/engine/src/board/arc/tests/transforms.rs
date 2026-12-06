@@ -1034,11 +1034,8 @@ fn set_arc_tracks_reversing_off_circle_arc_checks_relation_island_short() {
     let mid = pt((pa.x_nm + pb.x_nm) / 2, (pa.y_nm + pb.y_nm) / 2);
     let end_exact = pt(2 * mid.x_nm - pa.x_nm, 2 * mid.y_nm - pa.y_nm);
     let (dx, dy) = (end_exact.x_nm - mid.x_nm, end_exact.y_nm - mid.y_nm);
-    let end_off = if dx.abs() >= dy.abs() {
-        pt(end_exact.x_nm + dx.signum(), end_exact.y_nm)
-    } else {
-        pt(end_exact.x_nm, end_exact.y_nm + dy.signum())
-    };
+    let end_off =
+        if dx.abs() >= dy.abs() { pt(end_exact.x_nm + dx.signum(), end_exact.y_nm) } else { pt(end_exact.x_nm, end_exact.y_nm + dy.signum()) };
 
     // 1 nm off-circle arc bridging pad_a and pad_b: reversing start/end changes the derived radius
     // and must trigger `affected_short` rather than hitting the unchanged-geometry fast path.
