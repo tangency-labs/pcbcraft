@@ -691,11 +691,10 @@ fn clipboard_14_coexists_with_13_standalone_board_text() {
     let text_id = s.project().unwrap().boards().next().unwrap().drawings()[0].id;
 
     // Text alone uses pcbcraft-clipboard/13 and round-trips cleanly.
-    let text_only =
-        BoardFragment::capture(s.project().unwrap(), &BoardSelection { drawings: [text_id].into(), ..Default::default() }, false)
-            .unwrap()
-            .to_text()
-            .unwrap();
+    let text_only = BoardFragment::capture(s.project().unwrap(), &BoardSelection { drawings: [text_id].into(), ..Default::default() }, false)
+        .unwrap()
+        .to_text()
+        .unwrap();
     let text_clip: Value = serde_json::from_str(&text_only).unwrap();
     assert_eq!(text_clip["format"], "pcbcraft-clipboard/13");
     assert_eq!(BoardFragment::from_text(&text_only).unwrap().to_text().unwrap(), text_only);
@@ -717,14 +716,11 @@ fn clipboard_14_coexists_with_13_standalone_board_text() {
     .unwrap();
     let curved_id = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.id != text_id).unwrap().id;
 
-    let combined = BoardFragment::capture(
-        s.project().unwrap(),
-        &BoardSelection { drawings: [text_id, curved_id].into(), ..Default::default() },
-        false,
-    )
-    .unwrap()
-    .to_text()
-    .unwrap();
+    let combined =
+        BoardFragment::capture(s.project().unwrap(), &BoardSelection { drawings: [text_id, curved_id].into(), ..Default::default() }, false)
+            .unwrap()
+            .to_text()
+            .unwrap();
     let combined_clip: Value = serde_json::from_str(&combined).unwrap();
     assert_eq!(combined_clip["format"], "pcbcraft-clipboard/14");
     assert_eq!(BoardFragment::from_text(&combined).unwrap().to_text().unwrap(), combined);
