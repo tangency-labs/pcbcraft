@@ -2429,7 +2429,7 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     let ends = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
     // Add enough narrow tracks so the expanded DRC card fills the column height below Properties.
     // Give the target track a distinct width so its row label is unique in the list.
-    for row in 0..20_i64 {
+    for row in 0..24_i64 {
         let y = ends[0].y_nm + row * 2_000_000;
         let width_nm = if row == 0 { 50_000 } else { 60_000 };
         let points = [Point { x_nm: ends[0].x_nm, y_nm: y }, Point { x_nm: ends[1].x_nm, y_nm: y }];
@@ -2470,8 +2470,8 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     let label = format!("Track width · {msg}");
 
     // Narrow the window so the right-hand Properties + DRC column completely covers the rightmost
-    // PCB column while keeping the 300 pt DRC card visible and interactive.
-    h.set_size(egui::vec2(660., 340.));
+    // PCB column while keeping the 300 pt DRC card tall enough for its finding rows to be clicked.
+    h.set_size(egui::vec2(960., 460.));
     h.run();
     let origin = Point { x_nm: 0, y_nm: 0 };
     h.state_mut().views.active.camera.set_zoom(1.0);
@@ -2495,7 +2495,13 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     h.run();
     h.get_by_label(&label).click();
     h.run();
-    assert!(h.state().views.active.camera.has_pending_frame(), "narrow pane queues request_frame");
+    assert!(
+        h.state().views.active.camera.has_pending_frame(),
+        "narrow pane queues request_frame (pane={pcb_rect:?}, drc={:?}, cards={:?}, selected={:?})",
+        h.state().views.active.board.drc.rect,
+        h.state().views.active.canvas_cards,
+        h.state().views.active.board.tracks.selected,
+    );
     assert_eq!(h.state().views.active.camera.center(), origin, "narrow pane does not fall back to point-only centering");
     assert!(h.query_by_label_contains("Narrow view: collapse or move panels to frame the finding.").is_some());
 
