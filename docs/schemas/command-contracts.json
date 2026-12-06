@@ -5145,6 +5145,16 @@
             "minimum": 0,
             "type": "integer"
           },
+          "hole_to_copper_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hole_to_hole_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "max_via_diameter_nm": {
             "maximum": 987300000,
             "minimum": 0,
@@ -14803,6 +14813,22 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "hole_spacing": {
+            "additionalProperties": false,
+            "properties": {
+              "hole_to_copper_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "hole_to_hole_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
           },
           "rules": {
             "oneOf": [
