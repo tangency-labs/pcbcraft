@@ -2509,6 +2509,59 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     assert!(h.query_by_label_contains("Narrow view:").is_none(), "narrow-view hint clears after widening");
 }
 
+/// Focusing a bare-footprint courtyard overlap finding on hidden Bottom copper and Back courtyard
+/// frames the footprints, shows the read-only hidden-layer cue in stackup/group order, and leaves
+/// layer visibility and project state untouched.
+#[test]
+fn drc_bare_footprint_courtyard_overlap_shows_read_only_hidden_layer_cue() {
+    let mut h = routable();
+    let footprints: Vec<_> = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.footprints().map(|fp| fp.id).collect()
+    };
+    assert_eq!(footprints.len(), 2);
+    for (index, id) in footprints.iter().enumerate() {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":id,"x_nm":(index as i64) * 200_000,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    let bottom = layer_named(&h, "Bottom");
+    let back_courtyard = layer_named(&h, "Back courtyard");
+    h.state_mut().views.active.board.hidden_layers.insert(back_courtyard);
+    h.state_mut().views.active.board.hidden_layers.insert(bottom);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: -150_000_000, y_nm: -150_000_000 });
+    h.run();
+    let hidden_before = h.state().views.active.board.hidden_layers.clone();
+    let state = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (
+            app.session.revision(),
+            app.files.dirty(&app.session),
+            app.session.available("edit.undo"),
+            encode_documents(app.session.snapshot().unwrap()).unwrap(),
+        )
+    };
+    let before = state(&h);
+
+    h.get_all_by_label_contains("Courtyard overlap ·").next().unwrap().click();
+    h.run();
+    assert!(camera_shows(&h.state().views.active.camera, Point { x_nm: 0, y_nm: 0 }), "bare footprint finding is framed");
+    assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "focus never auto-unhides layers");
+    assert_eq!(state(&h), before, "focus edits nothing");
+    assert!(
+        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom, Back courtyard.").is_some(),
+        "bare footprint cue lists hidden copper and courtyard layers in stackup/group order"
+    );
+}
+
 /// Vias of different sizes show their sizes as "Mixed" and offer no field that would overwrite
 /// the other dimension; vias of one size stay editable.
 #[test]

@@ -1097,24 +1097,18 @@ fn extend_footprint_target_points(footprint: &pcbcraft_engine::board::view::Foot
     }
 }
 
-/// Emit physical framing points for one resolved pad: default copper land, per-layer copper
-/// override lands, plated slot caps, finished drill opening, or `pad.center` when none exists.
+/// Emit physical framing points for one resolved pad: effective copper lands across layers
+/// (omitting a fully overridden default), plated slot caps, finished drill opening, or
+/// `pad.center` when none exists.
 fn extend_pad_points(pad: &pcbcraft_engine::board::view::PadView, push: &mut impl FnMut(Point)) {
     let mut any = false;
     let mut add = |point| {
         any = true;
         push(point);
     };
-    if let Some(land) = pad.default_copper_land() {
+    for land in pad.copper_lands() {
         for point in land.bounds_points() {
             add(point);
-        }
-    }
-    for (_, land) in pad.copper_overrides() {
-        if let Some(land) = land {
-            for point in land.bounds_points() {
-                add(point);
-            }
         }
     }
     if let Some(slot) = pad.plated_slot {

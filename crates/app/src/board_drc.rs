@@ -6,9 +6,10 @@ use pcbcraft_chrome::{automation, properties, shell, units, workspace};
 use pcbcraft_engine::{
     board::{
         clipboard::BoardSelection,
+        definition::GraphicPurpose,
         drc::{CheckSource, Kind, Report},
-        setup::LayerPurpose,
-        view::{BoardTarget, BoardView, CopperLayers},
+        setup::{Layer, LayerPurpose, Side},
+        view::{BoardTarget, BoardView, CopperLayers, PadView},
     },
     schematic::Point,
 };
@@ -373,16 +374,58 @@ fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
     selection
 }
 
+/// Record hidden copper layer IDs for one pad when [`crate::board_canvas::pad_visible`] reports
+/// that the pad has no visible copper.
+fn record_hidden_pad(
+    pad: &PadView,
+    board: BoardView<'_>,
+    hidden: &BTreeSet<String>,
+    copper_layers: &[Uuid],
+    all_copper_hidden: bool,
+    hidden_ids: &mut BTreeSet<Uuid>,
+) {
+    if !crate::board_canvas::pad_visible(pad, board, hidden) {
+        match &pad.copper_layers {
+            Some(CopperLayers::Resolved { layers: pad_layers, .. }) => {
+                hidden_ids.extend(pad_layers.iter().copied().filter(|id| hidden.contains(&id.to_string())));
+            }
+            Some(CopperLayers::Unconfigured { .. }) => {}
+            None if all_copper_hidden => hidden_ids.extend(copper_layers.iter().copied()),
+            None => {}
+        }
+    }
+}
+
+/// Record hidden technical layer IDs for one footprint graphic/courtyard item when every matching
+/// board layer for its `(purpose, side)` is currently hidden.
+fn record_hidden_technical(purpose: GraphicPurpose, side: Side, layers: &[Layer], hidden: &BTreeSet<String>, hidden_ids: &mut BTreeSet<Uuid>) {
+    let target = match purpose {
+        GraphicPurpose::Fabrication => LayerPurpose::Fabrication,
+        GraphicPurpose::Silkscreen => LayerPurpose::Silkscreen,
+        GraphicPurpose::Courtyard => LayerPurpose::Courtyard,
+    };
+    let matching: Vec<Uuid> = layers
+        .iter()
+        .filter(|layer| layer.purpose == target && (layer.side == Some(side) || layer.side.is_none()))
+        .map(|layer| layer.id)
+        .collect();
+    if !matching.is_empty() && matching.iter().all(|id| hidden.contains(&id.to_string())) {
+        hidden_ids.extend(matching);
+    }
+}
+
 /// Collect the display names of currently hidden layers containing any resolved object from a
 /// finding's reported addresses, in the Layers panel's deterministic stackup and group order.
 /// Tracks, arc tracks, zones and drawings check their own layer; pads (`owner:pad`) check
-/// [`crate::board_canvas::pad_visible`]; vias count as hidden only when every copper layer on
-/// the board is hidden.
+/// [`crate::board_canvas::pad_visible`]; bare footprint IDs check every pad, technical/courtyard
+/// graphic and user graphic on the footprint; vias count as hidden only when every copper layer
+/// on the board is hidden.
 fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeSet<String>) -> Vec<String> {
     if hidden.is_empty() || items.is_empty() {
         return Vec::new();
     }
     let mut owner_ids = BTreeSet::new();
+    let mut whole_owners = BTreeSet::new();
     let mut owner_pads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut ids = BTreeSet::new();
     for item in items {
@@ -396,9 +439,10 @@ fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeS
                 owner_ids.insert(owner.to_owned());
                 owner_pads.entry(owner).or_default().push(suffix);
             }
-        } else if board.footprint_locked(item).is_none()
-            && let Ok(id) = Uuid::parse_str(item)
-        {
+        } else if board.footprint_locked(item).is_some() {
+            owner_ids.insert(item.clone());
+            whole_owners.insert(item.as_str());
+        } else if let Ok(id) = Uuid::parse_str(item) {
             ids.insert(id);
         }
     }
@@ -407,18 +451,26 @@ fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeS
     let all_copper_hidden = !copper_layers.is_empty() && copper_layers.iter().all(|id| hidden.contains(&id.to_string()));
     let mut hidden_ids = BTreeSet::new();
     if !owner_ids.is_empty() {
+        let configured = board.setup().is_some();
         for footprint in board.footprints_for_ids(&owner_ids) {
-            for pad_number in owner_pads.get(footprint.id.as_str()).into_iter().flatten() {
-                for pad in footprint.pads.iter().filter(|pad| pad.number == *pad_number) {
-                    if !crate::board_canvas::pad_visible(pad, board, hidden) {
-                        match &pad.copper_layers {
-                            Some(CopperLayers::Resolved { layers: pad_layers, .. }) => {
-                                hidden_ids.extend(pad_layers.iter().copied().filter(|id| hidden.contains(&id.to_string())));
-                            }
-                            Some(CopperLayers::Unconfigured { .. }) => {}
-                            None if all_copper_hidden => hidden_ids.extend(copper_layers.iter().copied()),
-                            None => {}
-                        }
+            if whole_owners.contains(footprint.id.as_str()) {
+                for pad in &footprint.pads {
+                    record_hidden_pad(pad, board, hidden, &copper_layers, all_copper_hidden, &mut hidden_ids);
+                }
+                if configured {
+                    for graphic in &footprint.graphics {
+                        record_hidden_technical(graphic.purpose, graphic.side, &layers, hidden, &mut hidden_ids);
+                    }
+                }
+                for graphic in &footprint.user_graphics {
+                    if hidden.contains(&graphic.layer.to_string()) {
+                        hidden_ids.insert(graphic.layer);
+                    }
+                }
+            } else {
+                for pad_number in owner_pads.get(footprint.id.as_str()).into_iter().flatten() {
+                    for pad in footprint.pads.iter().filter(|pad| pad.number == *pad_number) {
+                        record_hidden_pad(pad, board, hidden, &copper_layers, all_copper_hidden, &mut hidden_ids);
                     }
                 }
             }
@@ -699,5 +751,179 @@ mod tests {
         let hidden_outline = BTreeSet::from([outline.to_string()]);
         assert_eq!(finding_hidden_layers(&[drawing_id], board, &hidden_outline), vec!["Board Outline"]);
         assert!(finding_hidden_layers(&[track_id], board, &BTreeSet::new()).is_empty());
+    }
+
+    /// Bare footprint IDs (such as courtyard overlap items) report hidden pad copper, technical
+    /// graphic and courtyard layers in stackup/group order without altering qualified-pad checks.
+    #[test]
+    fn finding_hidden_layers_covers_bare_footprint_pads_graphics_and_courtyard() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/resistor-0603.json".into(), include_str!("../../../examples/native-parts/footprints/resistor-0603.json").into()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"resistor-0603","documents":documents})).unwrap();
+        for x_nm in [0_i64, 10_000_000] {
+            session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+            let component = session.project().unwrap().components().last().unwrap().id();
+            session
+                .apply(
+                    pcbcraft_engine::ASSIGN_FOOTPRINT,
+                    &json!({
+                        "component":component,"library":"parts-demo","definition":"resistor-0603","definition_revision":1,
+                        "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
+                    }),
+                )
+                .unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({"component":component,"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        session
+            .apply(
+                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let (front_fp, back_fp) = {
+            let board = session.project().unwrap().board_view(target).unwrap();
+            let mut ids = board.footprint_ids();
+            (ids.next().unwrap(), ids.next().unwrap())
+        };
+        session
+            .apply(
+                pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+                &json!({"footprint":back_fp,"x_nm":10_000_000,"y_nm":0,"rotation":0,"side":"back","expected_revision":session.revision()}),
+            )
+            .unwrap();
+
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let layers = board.layers();
+        let layer_id = |purpose: LayerPurpose, side: Option<Side>| {
+            layers.iter().find(|layer| layer.purpose == purpose && layer.side == side).unwrap().id.to_string()
+        };
+        let bottom = layer_id(LayerPurpose::Copper, Some(Side::Back));
+        let back_courtyard = layer_id(LayerPurpose::Courtyard, Some(Side::Back));
+        let back_fab = layer_id(LayerPurpose::Fabrication, Some(Side::Back));
+        let back_silk = layer_id(LayerPurpose::Silkscreen, Some(Side::Back));
+
+        let hide_courtyard = BTreeSet::from([back_courtyard.clone()]);
+        assert_eq!(finding_hidden_layers(std::slice::from_ref(&back_fp), board, &hide_courtyard), vec!["Back courtyard"]);
+        assert!(finding_hidden_layers(std::slice::from_ref(&front_fp), board, &hide_courtyard).is_empty());
+        assert!(
+            finding_hidden_layers(&[format!("{back_fp}:1")], board, &hide_courtyard).is_empty(),
+            "qualified pad addresses still check only pad copper"
+        );
+
+        let hide_bottom = BTreeSet::from([bottom.clone()]);
+        assert_eq!(finding_hidden_layers(std::slice::from_ref(&back_fp), board, &hide_bottom), vec!["Bottom"]);
+        assert_eq!(finding_hidden_layers(&[format!("{back_fp}:1")], board, &hide_bottom), vec!["Bottom"]);
+        assert!(finding_hidden_layers(std::slice::from_ref(&front_fp), board, &hide_bottom).is_empty());
+
+        let hide_all_back = BTreeSet::from([back_silk, bottom, back_courtyard, back_fab]);
+        assert_eq!(
+            finding_hidden_layers(std::slice::from_ref(&back_fp), board, &hide_all_back),
+            vec!["Bottom", "Back courtyard", "Back fabrication", "Back silkscreen"]
+        );
+    }
+
+    /// Pad framing uses `pad.copper_lands()` so a fully overridden default land is excluded while
+    /// an inherited default land on another copper layer, drills and center fallbacks stay intact.
+    #[test]
+    fn board_finding_bounds_excludes_fully_overridden_default_pad_land() {
+        use pcbcraft_engine::board::{
+            definition::{CopperBinding, PadShape},
+            padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+        };
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().next().unwrap().id();
+        session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({
+                    "component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let fp = session.project().unwrap().board_view(target).unwrap().footprint_ids().next().unwrap();
+
+        let rect_land = |size_nm| LayerFeature::Shape {
+            land: OffsetLand {
+                geometry: LandGeometry { width_nm: size_nm, height_nm: size_nm, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+                offset: Point { x_nm: 0, y_nm: 0 },
+            },
+        };
+
+        // Pad 1: SMD with a 10 mm default land completely replaced by a 0.5 mm mounting land.
+        let mut pad1 = session.project().unwrap().board_view(target).unwrap().pad_properties(&fp, "1").unwrap().effective.clone();
+        pad1.width_nm = 10_000_000;
+        pad1.height_nm = 10_000_000;
+        pad1.corner_radius_nm = 0;
+        pad1.shape = PadShape::Rectangle;
+        pad1.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: rect_land(500_000) }],
+            ..PadStack::default()
+        }));
+        session.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":pad1,"expected_revision":session.revision()})).unwrap();
+
+        // Pad 2: Through-hole with a 4 mm default land inherited on Bottom and a 0.5 mm Top override.
+        let mut pad2 = session.project().unwrap().board_view(target).unwrap().pad_properties(&fp, "2").unwrap().effective.clone();
+        pad2.copper = CopperBinding::AllCopper;
+        pad2.drill_nm = Some(300_000);
+        pad2.width_nm = 4_000_000;
+        pad2.height_nm = 4_000_000;
+        pad2.corner_radius_nm = 0;
+        pad2.shape = PadShape::Rectangle;
+        pad2.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: rect_land(500_000) }],
+            ..PadStack::default()
+        }));
+        session.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"2","properties":pad2,"expected_revision":session.revision()})).unwrap();
+
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let camera = crate::canvas_camera::Camera::board();
+        let footprint = board.footprint(&fp).unwrap();
+        let pad1_center = footprint.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+        let pad2_center = footprint.pads.iter().find(|pad| pad.number == "2").unwrap().center;
+
+        let pad1_bounds = camera.board_finding_bounds(board, &[format!("{fp}:1")]);
+        assert!(pad1_bounds.contains(camera.screen(Point { x_nm: pad1_center.x_nm + 200_000, y_nm: pad1_center.y_nm }, Rect::ZERO)));
+        assert!(
+            !pad1_bounds.contains(camera.screen(Point { x_nm: pad1_center.x_nm + 1_000_000, y_nm: pad1_center.y_nm }, Rect::ZERO)),
+            "fully overridden 10 mm default land must not inflate 0.5 mm pad bounds"
+        );
+
+        let pad2_bounds = camera.board_finding_bounds(board, &[format!("{fp}:2")]);
+        assert!(
+            pad2_bounds.contains(camera.screen(Point { x_nm: pad2_center.x_nm + 1_900_000, y_nm: pad2_center.y_nm }, Rect::ZERO)),
+            "through-hole pad still frames its inherited 4 mm opposite-layer default land"
+        );
+
+        // Omitting mounting copper on the SMD pad falls back to pad.center (not the 10 mm default).
+        pad1.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            mounting_mask: Some(rect_land(500_000)),
+            ..PadStack::default()
+        }));
+        session.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":pad1,"expected_revision":session.revision()})).unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let omitted_bounds = camera.board_finding_bounds(board, &[format!("{fp}:1")]);
+        assert_eq!(omitted_bounds, Rect::from_pos(camera.screen(pad1_center, Rect::ZERO)));
     }
 }
