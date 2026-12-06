@@ -1131,7 +1131,9 @@ impl BoardView<'_> {
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true)?.files);
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files, drill_chart, outline: outline_view, trimmed_islands: pours.trimmed })
+        // Report only islands left out of a copper file this export writes.
+        let trimmed_islands = pours.trimmed.into_iter().filter(|island| selection.layer(island.layer)).collect();
+        Ok(Fabrication { origin, files, drill_chart, outline: outline_view, trimmed_islands })
     }
 
     /// Group via hits, plated pad drills and finished plated slots by tool diameter.

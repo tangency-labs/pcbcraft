@@ -730,6 +730,9 @@ impl FillCheck {
     /// budget does no work.
     pub(super) fn step(&mut self, view: BoardView<'_>, geometry: &BoardGeometry, budget: usize) -> bool {
         let mut checked = 0;
+        // A trimmed island ends the call, so the connection check, the next unit, also starts a
+        // call of its own after the final island.
+        let mut yielded = false;
         while self.failure.is_none() && self.next < self.units.len() && checked < budget {
             let (zone, island) = self.units[self.next];
             self.next += 1;
@@ -740,13 +743,14 @@ impl FillCheck {
                     let trimmed = pieces.is_some();
                     self.trimmed[zone][island] = pieces;
                     if trimmed {
+                        yielded = true;
                         break;
                     }
                 }
                 Err(message) => self.failure = Some(message),
             }
         }
-        if self.failure.is_none() && self.next == self.units.len() && checked < budget {
+        if !yielded && self.failure.is_none() && self.next == self.units.len() && checked < budget {
             self.next += 1;
             match disconnect_problems(view, geometry, &self.fill, &self.trimmed) {
                 Ok(problems) => self.problems.extend(problems),
@@ -920,7 +924,8 @@ fn disconnect_problems(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TrimDisconnect {
     /// Index in the fill's zones of the zone to blame: the first trimmed zone whose island
-    /// touches the contact.
+    /// touches the contact, or else the first trimmed zone whose pour joined the contact's
+    /// group before the trim, such as a contactless pour bridging two others.
     pub(super) zone: usize,
     /// The contact's copper address, as design-check findings name it: a pad's
     /// `footprint:number`, or a via's or track's UUID.
@@ -931,11 +936,16 @@ pub(super) struct TrimDisconnect {
     pub(super) at: Point,
 }
 
+/// The connected copper a contact belongs to without any pour: its logical island in
+/// `geometry.members`, which joins routed copper and direct pad contact but not approved
+/// cross-net ties, or the contact alone when no member group lists it.
+type ContactRoot = (bool, usize);
+
 /// The contacts the fabrication trim disconnects, decided per net over the pours of every
 /// zone of that net on every layer together. `trimmed[zone][island]` holds the pieces export
 /// writes for that island, or `None` when it writes the island as stored.
 ///
-/// For each net with a trimmed island, the contacts' physical roots from `geometry` (so
+/// For each net with a trimmed island, the contacts' logical islands from `geometry` (so
 /// tracks, vias, through-hole pads and direct pad contact keep their joins, across layers)
 /// are grouped with the pours twice: once with the stored islands, once with the written
 /// pieces. Each pour joins every contact of its island that touches it, and pours of
@@ -949,14 +959,27 @@ pub(super) struct TrimDisconnect {
 /// `geometry`.
 pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>], geometry: &BoardGeometry) -> Result<Vec<TrimDisconnect>, String> {
     let item = |node: usize| geometry.items.get(node).ok_or_else(|| format!("Zone contact {node} is not in the checked copper."));
+    let mut logical = vec![None; geometry.items.len()];
+    for (group, nodes) in geometry.members.iter().enumerate() {
+        for &node in nodes {
+            if let Some(slot) = logical.get_mut(node) {
+                *slot = Some(group);
+            }
+        }
+    }
+    let root = |node: usize| -> Result<ContactRoot, String> {
+        item(node)?;
+        Ok(logical[node].map_or((false, node), |group| (true, group)))
+    };
     let is_trimmed = |zone: usize, island: usize| trimmed.get(zone).and_then(|islands| islands.get(island)).is_some_and(Option::is_some);
     let nets: BTreeSet<Uuid> =
         fill.zones.iter().enumerate().filter(|(z, zone)| (0..zone.islands.len()).any(|i| is_trimmed(*z, i))).map(|(_, zone)| zone.net).collect();
     let mut lost = Vec::new();
     for net in nets {
         let zones: Vec<usize> = (0..fill.zones.len()).filter(|&z| fill.zones[z].net == net).collect();
-        // Each contact once, blamed on the first trimmed island that touches it.
-        let mut contacts = BTreeMap::<usize, usize>::new();
+        // Each contact once, with the first trimmed island that touches it, else the first
+        // island; `true` marks a trimmed island.
+        let mut contacts = BTreeMap::<usize, (usize, bool)>::new();
         let mut order = Vec::new();
         for pass_trimmed in [true, false] {
             for &z in &zones {
@@ -966,33 +989,42 @@ pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>
                     }
                     for &node in &island.contacts {
                         if let std::collections::btree_map::Entry::Vacant(entry) = contacts.entry(node) {
-                            entry.insert(z);
+                            entry.insert((z, pass_trimmed));
                             order.push(node);
                         }
                     }
                 }
             }
         }
-        let before = net_groups(fill, &zones, geometry, |_, _| None)?;
-        let after = net_groups(fill, &zones, geometry, |z, i| trimmed.get(z).and_then(|islands| islands.get(i)).and_then(Option::as_deref))?;
+        let (before, before_pours) = net_groups(fill, &zones, geometry, &root, |_, _| None)?;
+        let (after, _) =
+            net_groups(fill, &zones, geometry, &root, |z, i| trimmed.get(z).and_then(|islands| islands.get(i)).and_then(Option::as_deref))?;
+        // The first trimmed zone whose stored pour is in each group before the trim.
+        let mut trimmed_zone_of = BTreeMap::<usize, usize>::new();
+        for &(z, i, group) in &before_pours {
+            if is_trimmed(z, i) {
+                trimmed_zone_of.entry(group).and_modify(|zone| *zone = (*zone).min(z)).or_insert(z);
+            }
+        }
         let mut by_before = BTreeMap::<usize, Vec<(usize, usize)>>::new();
         for &node in &order {
-            let root = item(node)?.island;
-            by_before.entry(before[&root]).or_default().push((node, after[&root]));
+            let key = root(node)?;
+            by_before.entry(before[&key]).or_default().push((node, after[&key]));
         }
-        for members in by_before.values() {
+        for (group, members) in &by_before {
             let mut sizes = BTreeMap::<usize, usize>::new();
-            for (_, group) in members {
-                *sizes.entry(*group).or_default() += 1;
+            for (_, after_group) in members {
+                *sizes.entry(*after_group).or_default() += 1;
             }
             let largest = sizes.values().copied().max().unwrap_or_default();
-            let Some(kept) = members.iter().map(|(_, group)| *group).find(|group| sizes[group] == largest) else {
+            let Some(kept) = members.iter().map(|(_, after_group)| *after_group).find(|after_group| sizes[after_group] == largest) else {
                 continue;
             };
-            for &(node, _) in members.iter().filter(|(_, group)| *group != kept) {
+            for &(node, _) in members.iter().filter(|(_, after_group)| *after_group != kept) {
                 let object = item(node)?;
+                let (touching, direct) = contacts[&node];
                 lost.push(TrimDisconnect {
-                    zone: contacts[&node],
+                    zone: if direct { touching } else { trimmed_zone_of.get(group).copied().unwrap_or(touching) },
                     name: object.name.clone(),
                     kind: match object.kind {
                         ObjectKind::Pad => "pad",
@@ -1009,19 +1041,20 @@ pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>
     Ok(lost)
 }
 
-/// Group the physical roots of the contacts of `zones` (one net) through their pours: each
+/// Group the contacts of `zones` (one net), keyed by `root`, through their pours: each
 /// island, or its pieces when `pieces` returns some, joins the contacts of that island it
 /// touches, and pours of different zones on one layer join where they overlap. Returns each
-/// contact root's group.
+/// contact root's group, and each pour's zone, island and group.
 ///
 /// # Errors
-/// Returns a kernel refusal or a contact missing from `geometry`.
+/// Returns a kernel refusal, or the error of `root` for a contact missing from `geometry`.
 fn net_groups<'a>(
     fill: &'a Fill,
     zones: &[usize],
     geometry: &BoardGeometry,
+    root: &impl Fn(usize) -> Result<ContactRoot, String>,
     pieces: impl Fn(usize, usize) -> Option<&'a [Regions]>,
-) -> Result<BTreeMap<usize, usize>, String> {
+) -> Result<(BTreeMap<ContactRoot, usize>, Vec<(usize, usize, usize)>), String> {
     /// Union-find with path compression; disposable per call.
     fn find(parent: &mut [usize], i: usize) -> usize {
         if parent[i] != i {
@@ -1029,19 +1062,18 @@ fn net_groups<'a>(
         }
         parent[i]
     }
-    let mut roots = BTreeMap::<usize, usize>::new();
-    // Pour pieces: zone, island, region and whether it is the stored island itself.
-    let mut pours = Vec::<(usize, &Island, &Regions, bool)>::new();
+    let mut roots = BTreeMap::<ContactRoot, usize>::new();
+    // Pour pieces: zone, island index, island, region and whether it is the stored island.
+    let mut pours = Vec::<(usize, usize, &Island, &Regions, bool)>::new();
     for &z in zones {
         for (i, island) in fill.zones[z].islands.iter().enumerate() {
             for &node in &island.contacts {
-                let root = geometry.items.get(node).ok_or_else(|| format!("Zone contact {node} is not in the checked copper."))?.island;
                 let next = roots.len();
-                roots.entry(root).or_insert(next);
+                roots.entry(root(node)?).or_insert(next);
             }
             match pieces(z, i) {
-                Some(written) => pours.extend(written.iter().map(|piece| (z, island, piece, false))),
-                None => pours.push((z, island, &island.region, true)),
+                Some(written) => pours.extend(written.iter().map(|piece| (z, i, island, piece, false))),
+                None => pours.push((z, i, island, &island.region, true)),
             }
         }
     }
@@ -1052,18 +1084,17 @@ fn net_groups<'a>(
         let (a, b) = (find(parent, a), find(parent, b));
         parent[b] = a;
     }
-    for (index, (_, island, region, stored)) in pours.iter().enumerate() {
+    for (index, (_, _, island, region, stored)) in pours.iter().enumerate() {
         for &node in &island.contacts {
-            let object = &geometry.items[node];
             // A stored island touches all of its contacts by construction.
-            if *stored || island_contacts_copper(region, object)? {
-                join(&mut parent, base + index, roots[&object.island]);
+            if *stored || island_contacts_copper(region, &geometry.items[node])? {
+                join(&mut parent, base + index, roots[&root(node)?]);
             }
         }
     }
     for i in 0..pours.len() {
         for j in i + 1..pours.len() {
-            let ((zi, _, a, _), (zj, _, b, _)) = (&pours[i], &pours[j]);
+            let ((zi, _, _, a, _), (zj, _, _, b, _)) = (&pours[i], &pours[j]);
             if zi == zj || fill.zones[*zi].layer != fill.zones[*zj].layer {
                 continue;
             }
@@ -1076,7 +1107,9 @@ fn net_groups<'a>(
             }
         }
     }
-    Ok(roots.iter().map(|(&root, &index)| (root, find(&mut parent, index))).collect())
+    let groups = roots.iter().map(|(&root, &index)| (root, find(&mut parent, index))).collect();
+    let pour_groups = (0..pours.len()).map(|index| (pours[index].0, pours[index].1, find(&mut parent, base + index))).collect();
+    Ok((groups, pour_groups))
 }
 
 /// Associate a valid-source calculation failure with authored zone intent, without inventing copper.

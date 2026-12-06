@@ -1003,6 +1003,13 @@ fn export_reports_an_island_the_minimum_width_leaves_out() {
     let files = report["fabrication"]["files"].as_array().unwrap();
     let bottom = files.iter().find(|file| file["name"].as_str().unwrap().ends_with("-Bottom.gbr")).unwrap();
     assert!(!bottom["contents"].as_str().unwrap().contains("G36*"), "the island is not written");
+
+    // An export that writes no bottom copper file reports nothing left out of one.
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let front = copper_layers(&s)[0];
+    let configuration = json!({"board": board, "name": "Top only", "file_stem": "top", "units": "mm", "gerber_layers": [front], "drill": false});
+    let report = s.execute(EXPORT_FABRICATION, &json!({"board": board, "configuration": configuration})).unwrap();
+    assert!(report["fabrication"].get("trimmed_islands").is_none(), "{:?}", report["fabrication"]["trimmed_islands"]);
 }
 
 /// A board with no zones but an outline, whose two leftmost `ACCEPTED` pads (about 8 mm apart,
@@ -1149,7 +1156,8 @@ fn a_split_already_in_the_stored_fill_is_not_reported() {
 
 /// The zone export check of a board with several pour islands and a minimum width runs one
 /// trimmed island per step. Dropping the job between islands publishes no report and leaves
-/// the document, revision and stored fill as they were; a new job then completes normally.
+/// the document, revision and stored fill as they were; a new job then completes normally,
+/// yielding once more between the last island and the connection check.
 #[test]
 fn the_design_check_yields_between_trimmed_islands_and_can_be_dropped() {
     let mut s = pour_board(Connection::Solid);
@@ -1180,7 +1188,13 @@ fn the_design_check_yields_between_trimmed_islands_and_can_be_dropped() {
     assert_eq!(current_generation, generation);
     assert!(std::sync::Arc::ptr_eq(&current_fill, &fill));
 
+    // The connection check starts a step of its own after the last trimmed island.
     let mut next = s.design_check_job(&json!({})).unwrap();
-    while !next.step(256) {}
+    let mut after_last_island = false;
+    while !next.step(256) {
+        let progress = next.progress();
+        after_last_island |= progress.stage == "Dimensions and shorts" && (progress.completed, progress.total) == (islands, islands + 1);
+    }
+    assert!(after_last_island, "the job yielded between the last trimmed island and the connection check");
     assert_eq!(json!(next.take_report().unwrap()), s.check_design(&json!({})).unwrap());
 }
