@@ -760,7 +760,71 @@ impl Keymap {
         let page_matched = searching && settings::page_matched(ui);
         let local_query = self.filter.trim().to_lowercase();
 
-        // Collect matching commands grouped by section in catalog order.
+        // Probe passes only count search hits and must never mutate capture state or eat input.
+        if !probing {
+            // Focusing the global Preferences search box cancels any active recording.
+            if settings::search_focused(ui) && self.capturing.is_some() {
+                self.stop_capture();
+                ctx.request_repaint();
+            }
+            // Advance the recorder and swallow key/text/paste events while capturing so nothing
+            // leaks into the canvas, filter field, or modal buttons.
+            if let Some(id) = self.capturing.clone() {
+                match ctx.input(|input| self.recorder.update(input)) {
+                    Recording::Waiting => {
+                        if self.recorder.key.is_some() {
+                            let remaining = ctx.input(|input| RECORD_SETTLE_SECONDS - (input.time - self.recorder.changed_at));
+                            if remaining > 0.0
+                                && let Ok(delay) = std::time::Duration::try_from_secs_f64(remaining)
+                            {
+                                ctx.request_repaint_after(delay);
+                            }
+                        }
+                    }
+                    Recording::Cancelled => {
+                        self.capturing = None;
+                        self.recorder.start();
+                        ctx.request_repaint();
+                        // Escape cancels recording without also closing Preferences.
+                        ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Escape, .. })));
+                    }
+                    Recording::MultipleKeys => {
+                        self.capturing = None;
+                        self.recorder.start();
+                        self.conflict = None;
+                        self.message = Some("Press one key with optional modifiers at a time.".to_owned());
+                        ctx.request_repaint();
+                    }
+                    Recording::Complete(name) => {
+                        self.capturing = None;
+                        self.recorder.start();
+                        ctx.request_repaint();
+                        let slot = self.slot;
+                        match self.bind_at(&id, Some(slot), &name, false) {
+                            Ok(()) => {
+                                self.conflict = None;
+                                self.message = None;
+                            }
+                            Err(BindError::Conflict { key, holders }) => {
+                                let message = BindError::Conflict { key: key.clone(), holders: holders.clone() }.to_string();
+                                self.conflict = Some((id, key, slot, holders));
+                                self.message = Some(message);
+                            }
+                            Err(error) => {
+                                self.conflict = None;
+                                self.message = Some(error.to_string());
+                            }
+                        }
+                    }
+                }
+                ctx.input_mut(|input| {
+                    input.events.retain(|event| !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)));
+                });
+            }
+        }
+
+        // Collect matching commands grouped by section in catalog order after any capture commit
+        // so the commit frame itself renders up-to-date keycaps, hints, and row actions.
         let mut groups = Vec::new();
         for &section in SECTIONS {
             let mut rows = Vec::new();
@@ -777,66 +841,7 @@ impl Keymap {
                 groups.push((section, rows));
             }
         }
-        // Probe passes only count search hits and must never mutate capture state or eat input.
-        if probing {
-            return;
-        }
-        // Focusing the global Preferences search box cancels any active recording.
-        if settings::search_focused(ui) && self.capturing.is_some() {
-            self.stop_capture();
-        }
-        // Advance the recorder and swallow key/text/paste events while capturing so nothing
-        // leaks into the canvas, filter field, or modal buttons.
-        if let Some(id) = self.capturing.clone() {
-            match ctx.input(|input| self.recorder.update(input)) {
-                Recording::Waiting => {
-                    if self.recorder.key.is_some() {
-                        let remaining = ctx.input(|input| RECORD_SETTLE_SECONDS - (input.time - self.recorder.changed_at));
-                        if remaining > 0.0
-                            && let Ok(delay) = std::time::Duration::try_from_secs_f64(remaining)
-                        {
-                            ctx.request_repaint_after(delay);
-                        }
-                    }
-                }
-                Recording::Cancelled => {
-                    self.capturing = None;
-                    self.recorder.start();
-                    // Escape cancels recording without also closing Preferences.
-                    ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Escape, .. })));
-                }
-                Recording::MultipleKeys => {
-                    self.capturing = None;
-                    self.recorder.start();
-                    self.conflict = None;
-                    self.message = Some("Press one key with optional modifiers at a time.".to_owned());
-                }
-                Recording::Complete(name) => {
-                    self.capturing = None;
-                    self.recorder.start();
-                    let slot = self.slot;
-                    match self.bind_at(&id, Some(slot), &name, false) {
-                        Ok(()) => {
-                            self.conflict = None;
-                            self.message = None;
-                        }
-                        Err(BindError::Conflict { key, holders }) => {
-                            let message = BindError::Conflict { key: key.clone(), holders: holders.clone() }.to_string();
-                            self.conflict = Some((id, key, slot, holders));
-                            self.message = Some(message);
-                        }
-                        Err(error) => {
-                            self.conflict = None;
-                            self.message = Some(error.to_string());
-                        }
-                    }
-                }
-            }
-            ctx.input_mut(|input| {
-                input.events.retain(|event| !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)));
-            });
-        }
-        if searching && groups.is_empty() {
+        if probing || (searching && groups.is_empty()) {
             return;
         }
 

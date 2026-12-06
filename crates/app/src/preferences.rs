@@ -465,7 +465,7 @@ impl PreferencesWindow {
         catalog: &pcbcraft_engine::library::sources::Catalog,
         #[cfg(not(target_arch = "wasm32"))] assistant: &mut crate::assistant::Assistant,
     ) -> Outcome {
-        let libraries = self.libraries.get_or_insert_with(|| crate::placement_filters::Editor::new(library_preferences.clone(), catalog));
+        self.libraries.get_or_insert_with(|| crate::placement_filters::Editor::new(library_preferences.clone(), catalog));
         #[cfg_attr(target_arch = "wasm32", expect(unused_mut))]
         let mut pages: Vec<Page<PageData<'_>>> = vec![
             Page { icon: MenuIcon::Appearance, label: "Appearance", draw: appearance },
@@ -483,6 +483,126 @@ impl PreferencesWindow {
         if crate::desktop_update::PACKAGED {
             pages.push(Page { icon: MenuIcon::Download, label: "Updates", draw: updates });
         }
+        let previous_page = self.state.page;
+        let was_searching = settings::searching(&self.state.query);
+        let footer = self.footer_state(preferences, keymap);
+        let (action, outcome) = {
+            let libraries = self.libraries.get_or_insert_with(|| crate::placement_filters::Editor::new(library_preferences.clone(), catalog));
+            let mut data = PageData {
+                preferences,
+                libraries,
+                keymap,
+                shortcuts_shown: false,
+                pending_scale: &mut self.pending_scale,
+                #[cfg(not(target_arch = "wasm32"))]
+                saving: &mut self.saving,
+                #[cfg(not(target_arch = "wasm32"))]
+                assistant,
+                #[cfg(not(target_arch = "wasm32"))]
+                request: None,
+            };
+            let action = settings::paged_window(ctx, "preferences_window", "Preferences", &mut self.state, &pages, &mut data, footer);
+            let is_searching = settings::searching(&self.state.query);
+            if action != settings::Action::None
+                || self.state.page != previous_page
+                || (was_searching && !is_searching)
+                || (!is_searching && self.state.page != SHORTCUTS)
+                || !data.shortcuts_shown
+            {
+                if data.keymap.capturing() {
+                    ctx.request_repaint();
+                }
+                data.keymap.stop_capture();
+            }
+            if was_searching && !is_searching && self.state.page == SHORTCUTS {
+                data.keymap.clear_filter();
+            }
+            // Discard an interrupted drag even when search or a page switch hid the slider.
+            if action != settings::Action::None || !ctx.input(|input| input.focused && input.pointer.primary_down()) {
+                *data.pending_scale = None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(crate::assistant::SettingsRequest::Add(form)) = data.request.take()
+                && action == settings::Action::None
+            {
+                data.keymap.stop_capture();
+                return Outcome::AddAgent(form);
+            }
+            let mut validation_failed = false;
+            if matches!(action, settings::Action::Apply | settings::Action::Ok) {
+                match data.libraries.value() {
+                    Ok(value) => {
+                        *library_preferences = value.clone();
+                        data.libraries.applied(value);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some((snapshots, project)) = data.saving.take() {
+                            data.preferences.autosave_minutes = snapshots;
+                            data.preferences.save_to_project_minutes = project;
+                        }
+                    }
+                    Err(error) => {
+                        data.libraries.error = Some(error);
+                        validation_failed = true;
+                    }
+                }
+            }
+            let outcome = if validation_failed {
+                Outcome::Open
+            } else {
+                match action {
+                    settings::Action::None => Outcome::Open,
+                    settings::Action::Ok => Outcome::Closed,
+                    settings::Action::Apply => {
+                        self.kept = *data.preferences;
+                        self.kept_keymap = data.keymap.custom.clone();
+                        Outcome::Open
+                    }
+                    settings::Action::Cancel => {
+                        data.keymap.custom = self.kept_keymap.clone();
+                        // Explicit live preference changes must survive Cancel, too.
+                        *data.preferences = Preferences {
+                            autosave_minutes: data.preferences.autosave_minutes,
+                            save_to_project_minutes: data.preferences.save_to_project_minutes,
+                            ..self.kept
+                        };
+                        Outcome::Closed
+                    }
+                    settings::Action::Defaults => {
+                        if self.state.page == SHORTCUTS {
+                            data.keymap.reset_all();
+                        } else if self.state.page == LIBRARIES {
+                            data.libraries.defaults();
+                        } else {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if self.state.page == SAVING {
+                                let mut defaults = *data.preferences;
+                                restore_page_defaults(&mut defaults, SAVING);
+                                *data.saving = Some((defaults.autosave_minutes, defaults.save_to_project_minutes));
+                            } else {
+                                restore_page_defaults(data.preferences, self.state.page);
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            restore_page_defaults(data.preferences, self.state.page);
+                        }
+                        Outcome::Open
+                    }
+                }
+            };
+            (action, outcome)
+        };
+        if matches!(outcome, Outcome::Open) {
+            let after = self.footer_state(preferences, keymap);
+            // Repaint immediately when the page body or Apply/Defaults mutated footer state
+            // after `settings::paged_window` drew this frame's footer.
+            if matches!(action, settings::Action::Apply | settings::Action::Defaults) || footer_changed(footer, after) {
+                ctx.request_repaint();
+            }
+        }
+        outcome
+    }
+
+    /// Compute the Preferences footer button and key-capture state from the current window/page data.
+    fn footer_state(&self, preferences: &Preferences, keymap: &crate::keymap::Keymap) -> Footer {
         #[cfg(not(target_arch = "wasm32"))]
         let native_page_defaults = matches!(self.state.page, SAVING | UPDATES);
         #[cfg(target_arch = "wasm32")]
@@ -495,108 +615,17 @@ impl PreferencesWindow {
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
         #[cfg(target_arch = "wasm32")]
         let saving_dirty = false;
-        let previous_page = self.state.page;
-        let was_searching = settings::searching(&self.state.query);
-        let footer = Footer {
-            apply_enabled: *preferences != self.kept || keymap.custom != self.kept_keymap || libraries.dirty() || saving_dirty,
+        let libraries_dirty = self.libraries.as_ref().is_some_and(crate::placement_filters::Editor::dirty);
+        Footer {
+            apply_enabled: *preferences != self.kept || keymap.custom != self.kept_keymap || libraries_dirty || saving_dirty,
             defaults_enabled,
             keys_captured: keymap.capturing(),
-        };
-        let mut data = PageData {
-            preferences,
-            libraries,
-            keymap,
-            shortcuts_shown: false,
-            pending_scale: &mut self.pending_scale,
-            #[cfg(not(target_arch = "wasm32"))]
-            saving: &mut self.saving,
-            #[cfg(not(target_arch = "wasm32"))]
-            assistant,
-            #[cfg(not(target_arch = "wasm32"))]
-            request: None,
-        };
-        let action = settings::paged_window(ctx, "preferences_window", "Preferences", &mut self.state, &pages, &mut data, footer);
-        let is_searching = settings::searching(&self.state.query);
-        if action != settings::Action::None
-            || self.state.page != previous_page
-            || (was_searching && !is_searching)
-            || (!is_searching && self.state.page != SHORTCUTS)
-            || !data.shortcuts_shown
-        {
-            if data.keymap.capturing() {
-                ctx.request_repaint();
-            }
-            data.keymap.stop_capture();
-        }
-        if was_searching && !is_searching && self.state.page == SHORTCUTS {
-            data.keymap.clear_filter();
-        }
-        // Discard an interrupted drag even when search or a page switch hid the slider.
-        if action != settings::Action::None || !ctx.input(|input| input.focused && input.pointer.primary_down()) {
-            *data.pending_scale = None;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(crate::assistant::SettingsRequest::Add(form)) = data.request.take()
-            && action == settings::Action::None
-        {
-            data.keymap.stop_capture();
-            return Outcome::AddAgent(form);
-        }
-        if matches!(action, settings::Action::Apply | settings::Action::Ok) {
-            match data.libraries.value() {
-                Ok(value) => {
-                    *library_preferences = value.clone();
-                    data.libraries.applied(value);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Some((snapshots, project)) = data.saving.take() {
-                        data.preferences.autosave_minutes = snapshots;
-                        data.preferences.save_to_project_minutes = project;
-                    }
-                }
-                Err(error) => {
-                    data.libraries.error = Some(error);
-                    return Outcome::Open;
-                }
-            }
-        }
-        match action {
-            settings::Action::None => Outcome::Open,
-            settings::Action::Ok => Outcome::Closed,
-            settings::Action::Apply => {
-                self.kept = *data.preferences;
-                self.kept_keymap = data.keymap.custom.clone();
-                Outcome::Open
-            }
-            settings::Action::Cancel => {
-                data.keymap.custom = self.kept_keymap.clone();
-                // Explicit live preference changes must survive Cancel, too.
-                *data.preferences = Preferences {
-                    autosave_minutes: data.preferences.autosave_minutes,
-                    save_to_project_minutes: data.preferences.save_to_project_minutes,
-                    ..self.kept
-                };
-                Outcome::Closed
-            }
-            settings::Action::Defaults => {
-                if self.state.page == SHORTCUTS {
-                    data.keymap.reset_all();
-                    return Outcome::Open;
-                }
-                if self.state.page == LIBRARIES {
-                    data.libraries.defaults();
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.state.page == SAVING {
-                    let mut defaults = *data.preferences;
-                    restore_page_defaults(&mut defaults, SAVING);
-                    *data.saving = Some((defaults.autosave_minutes, defaults.save_to_project_minutes));
-                    return Outcome::Open;
-                }
-                restore_page_defaults(data.preferences, self.state.page);
-                Outcome::Open
-            }
         }
     }
+}
+
+fn footer_changed(before: Footer, after: Footer) -> bool {
+    (before.apply_enabled, before.defaults_enabled, before.keys_captured) != (after.apply_enabled, after.defaults_enabled, after.keys_captured)
 }
 
 /// Reset the settings on one page and leave the others as they are.
