@@ -157,13 +157,16 @@ pub(crate) fn resize_edit(
 }
 
 /// Whether dragging the rectangle handle naming sides `x`/`y` to `at` carries a moving side past
-/// the opposite one of `original`, read with its corners in either order. Any other primitive
-/// never crosses.
+/// the opposite one of `original`. As in [`handles`] and [`resized`], `-1` moves the stored first
+/// corner and `1` the second, so a rectangle stored with reversed corners is judged by the side
+/// its handle actually moves. Any other primitive never crosses.
 fn crosses(original: &Primitive, x: i8, y: i8, at: Point) -> bool {
     let Some((a, b)) = rectangle_resize::corners(original) else { return false };
-    let past = |side: i8, to: i64, a: i64, b: i64| match side {
-        -1 => to > a.max(b),
-        1 => to < a.min(b),
+    // The moving coordinate ends on the other side of the fixed one than it started.
+    let flips = |moving: i64, fixed: i64, to: i64| to != fixed && (moving < fixed) != (to < fixed);
+    let past = |side: i8, to: i64, first: i64, second: i64| match side {
+        -1 => flips(first, second, to),
+        1 => flips(second, first, to),
         _ => false,
     };
     past(x, at.x_nm, a.x_nm, b.x_nm) || past(y, at.y_nm, a.y_nm, b.y_nm)
@@ -234,6 +237,17 @@ mod tests {
         assert_eq!(changes[&2].anchor(), p(-4 * S, 0));
         let (action, changes) = resize_edit(&item, 1, &body, left, p(3 * S, 0), false).unwrap();
         assert!(matches!(action, Action::ResizeRectangle { shape_only: true, .. }));
+        assert_eq!(changes.keys().copied().collect::<Vec<_>>(), vec![1], "no pin follows a crossing drag");
+
+        // Stored with reversed corners, the `-1` handle sits on the right side at 2S.
+        let reversed = Primitive::Rectangle { min: p(2 * S, 2 * S), max: p(-2 * S, -2 * S) };
+        item.objects.insert(1, reversed.clone());
+        let (action, changes) = resize_edit(&item, 1, &reversed, left, p(3 * S, 0), false).unwrap();
+        assert!(matches!(action, Action::ResizeRectangle { shape_only: false, .. }), "outward drag does not cross");
+        assert_eq!(changes[&3].anchor(), p(4 * S, 0), "the right pin follows its side");
+        assert!(!changes.contains_key(&2), "the left pin stays");
+        let (action, changes) = resize_edit(&item, 1, &reversed, left, p(-3 * S, 0), false).unwrap();
+        assert!(matches!(action, Action::ResizeRectangle { shape_only: true, .. }), "drag past the left side crosses");
         assert_eq!(changes.keys().copied().collect::<Vec<_>>(), vec![1], "no pin follows a crossing drag");
     }
 
