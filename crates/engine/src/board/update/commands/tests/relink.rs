@@ -108,7 +108,7 @@ fn relink_recovers_every_stripped_id_without_additions_or_removals() {
     let after = encode_documents(next).unwrap();
     assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
     assert_eq!(plan(&mut session)["changes"]["components"], json!([]));
-    edit(&mut session, "edit.undo", json!({}));
+    session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
@@ -323,7 +323,7 @@ fn relink_preserves_locked_board_only_footprint() {
     let mut session = initialized();
     let mut snapshot = session.project().unwrap().clone();
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
-    let board_only_id = snapshot.board.footprints().iter().map(|footprint| footprint.id).max().unwrap_or(0) + 1;
+    let board_only_id = snapshot.allocation_high_water() + 1;
     let mut board_only = crate::board::Footprint::new(board_only_id, 0, 1, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 });
     board_only.board_reference = Some("H1".into());
     board_only.library = Some(package.library.clone());
@@ -338,6 +338,7 @@ fn relink_preserves_locked_board_only_footprint() {
         board.definitions.insert(package.key(), package);
         board.append_saved(board_only).unwrap();
     }
+    snapshot.numeric_id_high_water = Some(board_only_id);
     let bytes = encode_documents(Arc::new(snapshot)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
 

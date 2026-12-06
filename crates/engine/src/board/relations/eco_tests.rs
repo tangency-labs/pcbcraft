@@ -88,7 +88,7 @@ fn a_eco_lazy_large_preview_rereview_cancel_first_apply() {
     assert!(ops.is_empty());
     assert!(observer.0.lock().unwrap().is_empty());
     assert_eq!(bytes(&s), before);
-    for decision_fields in [json!({}), json!({"accept_loss":[],"confirm_remaps":[],"board":board})] {
+    for decision_fields in [json!({"confirm_removals":true}), json!({"accept_loss":[],"confirm_remaps":[],"confirm_removals":true,"board":board})] {
         let live = preview(&mut s, json!({}), &SOURCE);
         let mut args = decision_fields;
         args["plan_token"] = live["plan_token"].clone();
