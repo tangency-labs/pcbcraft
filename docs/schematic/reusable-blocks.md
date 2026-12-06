@@ -17,11 +17,14 @@ bounded to 8 MiB) containing:
 - `documents`: native schematic-only project documents, including pinned symbol,
   part, footprint and package-assignment definitions needed offline
 
-No source file path or board state is embedded. A destination project can insert
-the `.pcblock` document without having the source library loaded, and saving and
-reopening preserves the existing schematic alongside every newly inserted part,
-wire, label, free text note, no-connect marker, designator lock and package
-choice.
+No source file path, board state, or project binary assets (`assets/<sha256>`)
+are embedded. Capturing strips project asset payloads (such as pinned
+library-relative reference images or unrelated board assets), and `.pcblock`
+decoding rejects embedded `assets/<sha256>` documents. A destination project can
+insert the `.pcblock` document without having the source library loaded, and
+saving and reopening preserves the existing schematic alongside every newly
+inserted part, wire, label, free text note, no-connect marker, designator lock
+and package choice.
 
 ## Capture rules
 
@@ -33,6 +36,10 @@ choice.
   identities.
 - Capturing a partial subset of a multi-unit component is refused: all placed
   units of each captured part must be included.
+- Capturing a component whose assigned footprint or selected native part
+  references a project-owned packaged footprint asset (`storage: "packaged"`) is
+  refused because `.pcblock` is a standalone UTF-8 JSON document without binary
+  asset payloads.
 - Capturing never mutates the source project, revision or undo history, and is
   available in `--read-only` headless sessions.
 
