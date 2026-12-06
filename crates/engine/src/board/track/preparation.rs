@@ -1961,6 +1961,7 @@ mod tests {
                 at,
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
+                protection: None,
                 test_points: Default::default(),
             }];
             board_data.tracks = vec![Track {
