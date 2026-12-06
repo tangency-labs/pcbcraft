@@ -56,7 +56,7 @@ impl Session {
                 if replacement == id || catalog.get(replacement).is_none() {
                     return Err(CommandError::InvalidParams("Choose a different existing replacement class.".into()));
                 }
-                for record in &mut registry.records {
+                for record in Arc::make_mut(&mut registry.records) {
                     for binding in &mut record.class_bindings {
                         if binding.class == id {
                             binding.class = replacement;
@@ -101,7 +101,9 @@ impl Session {
             candidate.net_registry = Arc::new(registry);
         }
         if candidate.net_registry.has_class_bindings() {
-            candidate.net_registry.validate(&candidate).map_err(CommandError::InvalidParams)?;
+            // A catalog-only edit re-verifies the bindings against the new catalog without
+            // rebuilding the net graph; any other change validates the registry in full.
+            candidate.net_registry.validate_after_catalog_edit(original, &candidate).map_err(CommandError::InvalidParams)?;
         }
         self.change(candidate)
     }
