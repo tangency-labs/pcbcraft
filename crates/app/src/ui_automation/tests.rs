@@ -264,7 +264,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
     ("preferences", |h| {
         let app = h.state_mut();
-        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences));
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences, &app.keymap));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),

@@ -43,12 +43,14 @@ pub struct WindowState {
     pub query: String,
 }
 
-/// The footer's state: whether Apply has anything to keep and whether the open page has
-/// defaults to restore.
+/// The footer's state: whether Apply has anything to keep, whether the open page has
+/// defaults to restore, and whether an active page control (such as the shortcut recorder)
+/// currently owns keyboard input.
 #[derive(Clone, Copy, Debug)]
 pub struct Footer {
     pub apply_enabled: bool,
     pub defaults_enabled: bool,
+    pub keys_captured: bool,
 }
 
 /// One row found by the last search pass, for the keyboard cursor.
@@ -63,6 +65,10 @@ struct Hit {
 struct Search {
     /// The folded query, or empty when not searching.
     query: String,
+    /// The un-folded search query while searching, for pages that filter their own rows.
+    raw_query: String,
+    /// The search input's widget ID, so active key capture can stop when the user focuses it.
+    search_field_id: Option<Id>,
     page: usize,
     page_hit: bool,
     section_hit: bool,
@@ -109,6 +115,7 @@ pub fn paged_window<S>(
     let id = Id::unique(id);
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let window = Window::new(id, "settings", title).fields().actions("OK", "Cancel", Some("Apply")).apply_enabled(footer.apply_enabled);
+    let window = if footer.keys_captured { window.keep_open_on_escape() } else { window };
     let mut defaults = false;
     let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
         let width = (t.form_card_width * 10.0 / 3.0).min(ui.ctx().content_rect().width() - 2.0 * t.space_16).max(0.0);
@@ -120,7 +127,7 @@ pub fn paged_window<S>(
             |ui| {
                 // Page controls still use the host's field styling, including slider tracks.
                 ui.set_style(page_style);
-                body(ui, id, state, pages, data);
+                body(ui, id, state, pages, data, footer.keys_captured);
             },
             |ui| {
                 let response =
@@ -140,10 +147,13 @@ pub fn paged_window<S>(
         }
         result
     });
+    // While key capture is active, Escape cancels recording instead of dismissing the modal;
+    // clicking the backdrop still cancels Preferences.
+    let dismissed = if footer.keys_captured { modal.backdrop_response.clicked() } else { modal.should_close() };
     let action = match modal.inner {
         (_, kit::Action::Ok) => Action::Ok,
         (_, kit::Action::Apply) => Action::Apply,
-        (closed, action) if closed || action == kit::Action::Cancel || modal.should_close() => Action::Cancel,
+        (closed, action) if closed || action == kit::Action::Cancel || dismissed => Action::Cancel,
         _ if defaults => Action::Defaults,
         _ => Action::None,
     };
@@ -198,7 +208,7 @@ pub fn searching(query: &str) -> bool {
 }
 
 /// The sidebar of pages and the scrolling page body, or every page's matching rows while searching.
-fn body<S>(ui: &mut Ui, id: Id, state: &mut WindowState, pages: &[Page<S>], data: &mut S) {
+fn body<S>(ui: &mut Ui, id: Id, state: &mut WindowState, pages: &[Page<S>], data: &mut S, keys_captured: bool) {
     let t = Tokens::get();
     let width = ui.available_width();
     // The shared window adds 12 points of padding around this body. Keep the page scroll
@@ -237,25 +247,33 @@ fn body<S>(ui: &mut Ui, id: Id, state: &mut WindowState, pages: &[Page<S>], data
     let mut contents = ui.new_child(UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
     contents.set_clip_rect(contents.clip_rect().intersect(content));
     contents.scope(|ui| {
-        let field = kit::preferences_search_field(ui, id.with("search"), &mut state.query, "Search settings", "preferences");
+        let field_id = id.with("search");
+        let field = kit::preferences_search_field(ui, field_id, &mut state.query, "Search settings", "preferences");
         crate::automation::publish(ui, &field, "preferences:search");
-        if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::F)) {
-            field.request_focus();
-        }
-        if let Some(hit) = keyboard(ui, state, &field) {
-            state.page = hit.page;
-            state.query.clear();
-            let until = ui.input(|i| i.time) + REVEAL_SECONDS;
-            with_search(ui, |search| search.reveal = Some((hit, until)));
-            ui.ctx().request_repaint();
+        // While a page control captures keyboard input (such as the shortcut recorder), leave
+        // Ctrl+F, Escape, arrows and Enter to the recorder instead of focusing or clearing search.
+        if !keys_captured {
+            if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+                field.request_focus();
+            }
+            if let Some(hit) = keyboard(ui, state, &field) {
+                state.page = hit.page;
+                state.query.clear();
+                let until = ui.input(|i| i.time) + REVEAL_SECONDS;
+                with_search(ui, |search| search.reveal = Some((hit, until)));
+                ui.ctx().request_repaint();
+            }
         }
         let query = fold(state.query.trim());
         let active = searching(&state.query);
+        let raw_query = if active { state.query.clone() } else { String::new() };
         // Read the clock before taking the memory lock.
         let now = ui.input(|i| i.time);
         with_search(ui, |search| {
             search.last_found = std::mem::take(&mut search.found);
             search.query = if active { query } else { String::new() };
+            search.raw_query = raw_query;
+            search.search_field_id = Some(field_id);
             search.probing = 0;
             search.hits = 0;
             if search.reveal.as_ref().is_some_and(|(_, until)| now > *until) {
@@ -345,6 +363,48 @@ fn probe(ui: &mut Ui, salt: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui)) -> b
 /// [`row`]s uses this to offer a searchable row in their place.
 pub fn is_searching(ui: &Ui) -> bool {
     with_search(ui, |search| !search.query.is_empty())
+}
+
+/// Read-only copy of the active Preferences search query when [`is_searching`] is true,
+/// or an empty string otherwise.
+pub fn search_query(ui: &Ui) -> String {
+    with_search(ui, |search| if search.query.is_empty() { String::new() } else { search.raw_query.clone() })
+}
+
+/// Whether the Preferences search box currently holds keyboard focus.
+pub fn search_focused(ui: &Ui) -> bool {
+    let field_id = with_search(ui, |search| search.search_field_id);
+    field_id.is_some_and(|id| ui.ctx().memory(|memory| memory.has_focus(id)))
+}
+
+/// Whether the current page draw is an invisible hit-counting probe pass.
+pub fn is_probing(ui: &Ui) -> bool {
+    with_search(ui, |search| search.probing > 0)
+}
+
+/// Whether the active Preferences search matched the current page's own title.
+pub fn page_matched(ui: &Ui) -> bool {
+    with_search(ui, |search| search.page_hit)
+}
+
+/// Register a custom-drawn row as a Preferences search hit so probe passes include the page
+/// and pressing Enter jumps to it.
+pub fn record_search_hit(ui: &Ui, label: &str) {
+    with_search(ui, |search| {
+        if search.query.is_empty() {
+            return;
+        }
+        search.hits += 1;
+        if search.probing == 0 {
+            search.found.push(Hit { page: search.page, label: label.to_owned() });
+        }
+    });
+}
+
+/// Whether `text` matches a Preferences search `query` using the same folded prefix/word-start/
+/// three-character-substring rules as [`row_with_keywords`].
+pub fn matches_query(query: &str, text: &str) -> bool {
+    matches(&fold(query.trim()), text)
 }
 
 /// A page's title and the line under it. Hidden while searching, where results are grouped by page.

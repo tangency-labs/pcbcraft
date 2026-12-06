@@ -1957,7 +1957,7 @@ impl PcbApp {
         if let Some(pick) = self.parts.show(ui, area, self.browser.rect(), source, self.session.libraries(), self.session.project()) {
             match pick {
                 crate::parts_browser::Pick::Filters => {
-                    self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences));
+                    self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences, &self.keymap));
                 }
                 crate::parts_browser::Pick::Place(placement) => self.begin_template(placement),
                 crate::parts_browser::Pick::Unit { definition, component, unit, value } => {

@@ -2,6 +2,8 @@
 //! file on the desktop, local storage in the browser. Changes apply as they are made; Cancel
 //! puts back what was there when the window opened or at the last Apply.
 
+use std::collections::BTreeMap;
+
 use egui::Ui;
 use pcbcraft_chrome::{
     grid,
@@ -356,6 +358,8 @@ pub(crate) struct PreferencesWindow {
     state: WindowState,
     /// What Cancel restores: the settings when the window opened, or at the last Apply.
     kept: Preferences,
+    /// What Cancel restores for keyboard shortcuts: `keymap.custom` on open or at the last Apply.
+    kept_keymap: BTreeMap<String, Vec<String>>,
     /// Saving values are inert until Apply or OK; a close can replace this dialog.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) saving: Option<(u8, u8)>,
@@ -391,11 +395,11 @@ const AI: usize = 7;
 #[cfg(not(target_arch = "wasm32"))]
 const UPDATES: usize = 8;
 
-/// The settings a page draws, and the keymap shown on the read-only Shortcuts page.
+/// The settings a page draws, and the mutable keymap edited on the Shortcuts page.
 pub(crate) struct PageData<'a> {
     pub preferences: &'a mut Preferences,
     libraries: &'a mut crate::placement_filters::Editor,
-    pub keymap: &'a crate::keymap::Keymap,
+    pub keymap: &'a mut crate::keymap::Keymap,
     pending_scale: &'a mut Option<u16>,
     #[cfg(not(target_arch = "wasm32"))]
     saving: &'a mut Option<(u8, u8)>,
@@ -407,11 +411,12 @@ pub(crate) struct PageData<'a> {
 }
 
 impl PreferencesWindow {
-    /// Open on Appearance, remembering the current settings for Cancel.
-    pub(crate) fn new(preferences: Preferences) -> Self {
+    /// Open on Appearance, remembering the current settings and shortcuts for Cancel.
+    pub(crate) fn new(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
         Self {
             state: WindowState::default(),
             kept: preferences,
+            kept_keymap: keymap.custom.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             saving: None,
             pending_scale: None,
@@ -420,36 +425,41 @@ impl PreferencesWindow {
         }
     }
 
+    /// Snapshot of shortcut overrides to persist until Apply or OK confirms new edits.
+    pub(crate) fn kept_keymap(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.kept_keymap
+    }
+
     /// Open placement discovery settings while retaining the originating catalog's browsing state.
-    pub(crate) fn at_libraries(preferences: Preferences) -> Self {
-        Self { state: WindowState { page: LIBRARIES, query: String::new() }, return_to_catalog: true, ..Self::new(preferences) }
+    pub(crate) fn at_libraries(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: WindowState { page: LIBRARIES, query: String::new() }, return_to_catalog: true, ..Self::new(preferences, keymap) }
     }
     /// Open on Views from the View ribbon, with the same Apply and Cancel behavior.
-    pub(crate) fn at_views(preferences: Preferences) -> Self {
-        Self { state: WindowState { page: VIEWS, query: String::new() }, ..Self::new(preferences) }
+    pub(crate) fn at_views(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: WindowState { page: VIEWS, query: String::new() }, ..Self::new(preferences, keymap) }
     }
 
     /// Open on the Shortcuts page, for Help › Keyboard Shortcuts.
-    pub(crate) fn at_shortcuts(preferences: Preferences) -> Self {
-        Self { state: WindowState { page: SHORTCUTS, query: String::new() }, ..Self::new(preferences) }
+    pub(crate) fn at_shortcuts(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: WindowState { page: SHORTCUTS, query: String::new() }, ..Self::new(preferences, keymap) }
     }
 
     /// Open on the AI page, for the Assistant's own Settings button.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn at_ai(preferences: Preferences) -> Self {
-        Self { state: WindowState { page: AI, query: String::new() }, ..Self::new(preferences) }
+    pub(crate) fn at_ai(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: WindowState { page: AI, query: String::new() }, ..Self::new(preferences, keymap) }
     }
 
-    /// Draw the window. OK keeps the changes; Cancel, Esc and × restore the kept settings;
-    /// Apply keeps them and stays open; Restore page defaults resets the open page only.
-    /// `keymap` drives the read-only Shortcuts page. The AI page saves its
-    /// own settings as they change, so Cancel doesn't undo them, and asking to add an agent
-    /// returns [`Outcome::AddAgent`] with this window left as it was.
+    /// Draw the window. OK keeps the changes; Cancel, Esc and × restore the kept settings and
+    /// shortcuts; Apply keeps them and stays open; Restore page defaults resets the open page only.
+    /// `keymap` drives the interactive Shortcuts page. The AI page saves its own settings as they
+    /// change, so Cancel doesn't undo them, and asking to add an agent returns
+    /// [`Outcome::AddAgent`] with this window left as it was.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
         preferences: &mut Preferences,
-        keymap: &crate::keymap::Keymap,
+        keymap: &mut crate::keymap::Keymap,
         library_preferences: &mut crate::placement_filters::Settings,
         catalog: &pcbcraft_engine::library::sources::Catalog,
         #[cfg(not(target_arch = "wasm32"))] assistant: &mut crate::assistant::Assistant,
@@ -476,14 +486,23 @@ impl PreferencesWindow {
         let native_page_defaults = matches!(self.state.page, SAVING | UPDATES);
         #[cfg(target_arch = "wasm32")]
         let native_page_defaults = false;
+        let shortcuts_defaults = self.state.page == SHORTCUTS && !keymap.custom.is_empty();
         // Search results span pages, so there is no single page whose defaults to restore.
-        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || native_page_defaults)
+        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES)
+            || shortcuts_defaults
+            || native_page_defaults)
             && !settings::searching(&self.state.query);
         #[cfg(not(target_arch = "wasm32"))]
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
         #[cfg(target_arch = "wasm32")]
         let saving_dirty = false;
-        let footer = Footer { apply_enabled: *preferences != self.kept || libraries.dirty() || saving_dirty, defaults_enabled };
+        let previous_page = self.state.page;
+        let was_searching = settings::searching(&self.state.query);
+        let footer = Footer {
+            apply_enabled: *preferences != self.kept || keymap.custom != self.kept_keymap || libraries.dirty() || saving_dirty,
+            defaults_enabled,
+            keys_captured: keymap.capturing(),
+        };
         let mut data = PageData {
             preferences,
             libraries,
@@ -497,6 +516,12 @@ impl PreferencesWindow {
             request: None,
         };
         let action = settings::paged_window(ctx, "preferences_window", "Preferences", &mut self.state, &pages, &mut data, footer);
+        if self.state.page != previous_page {
+            data.keymap.stop_capture();
+        }
+        if was_searching && !settings::searching(&self.state.query) && self.state.page == SHORTCUTS {
+            data.keymap.clear_filter();
+        }
         // Discard an interrupted drag even when search or a page switch hid the slider.
         if action != settings::Action::None || !ctx.input(|input| input.focused && input.pointer.primary_down()) {
             *data.pending_scale = None;
@@ -505,6 +530,7 @@ impl PreferencesWindow {
         if let Some(crate::assistant::SettingsRequest::Add(form)) = data.request.take()
             && action == settings::Action::None
         {
+            data.keymap.stop_capture();
             return Outcome::AddAgent(form);
         }
         if matches!(action, settings::Action::Apply | settings::Action::Ok) {
@@ -526,12 +552,19 @@ impl PreferencesWindow {
         }
         match action {
             settings::Action::None => Outcome::Open,
-            settings::Action::Ok => Outcome::Closed,
+            settings::Action::Ok => {
+                data.keymap.stop_capture();
+                Outcome::Closed
+            }
             settings::Action::Apply => {
+                data.keymap.stop_capture();
                 self.kept = *data.preferences;
+                self.kept_keymap = data.keymap.custom.clone();
                 Outcome::Open
             }
             settings::Action::Cancel => {
+                data.keymap.stop_capture();
+                data.keymap.custom = self.kept_keymap.clone();
                 // Explicit live preference changes must survive Cancel, too.
                 *data.preferences = Preferences {
                     autosave_minutes: data.preferences.autosave_minutes,
@@ -541,6 +574,11 @@ impl PreferencesWindow {
                 Outcome::Closed
             }
             settings::Action::Defaults => {
+                data.keymap.stop_capture();
+                if self.state.page == SHORTCUTS {
+                    data.keymap.reset_all();
+                    return Outcome::Open;
+                }
                 if self.state.page == LIBRARIES {
                     data.libraries.defaults();
                 }
@@ -857,8 +895,8 @@ fn ai_page(ui: &mut Ui, data: &mut PageData<'_>) {
     data.request = data.assistant.settings_page(ui);
 }
 
-/// Mouse-wheel and pointer gesture hints derived from the current navigation preferences,
-/// shown in the View section of Preferences → Shortcuts.
+/// Mouse-wheel and pointer gesture hints derived from the current navigation preferences.
+#[cfg(test)]
 pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let wheel_pans = navigation.scroll == ScrollAction::Pan;
@@ -886,43 +924,14 @@ pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigati
     rows
 }
 
-/// The keys PCBCraft answers to, driven directly from [`crate::keymap::Keymap`]. Read-only in
-/// Part 1; interactive rebinding lands in Part 2.
+/// Interactive keyboard shortcuts editor driven by [`crate::keymap::Keymap::page`].
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
-    settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. They can't be changed yet.");
-    let nav_rows = navigation_shortcut_rows(ui.ctx(), data.preferences.navigation);
-    for &section in crate::keymap::SECTIONS {
-        let entries: Vec<_> = crate::keymap::entries_in_section(section).collect();
-        if entries.is_empty() && section != "View" {
-            continue;
-        }
-        settings::section(ui, section, |ui| {
-            for spec in &entries {
-                let chords = data.keymap.display_all_for(spec.id);
-                let mut keywords: Vec<&str> = Vec::with_capacity(chords.len() + 1);
-                keywords.push(spec.id);
-                for chord in &chords {
-                    keywords.push(chord.as_str());
-                }
-                settings::row_with_keywords(ui, spec.label, &keywords, |ui| {
-                    if chords.is_empty() {
-                        settings::key_chip(ui, "Unassigned");
-                    } else {
-                        for chord in &chords {
-                            settings::key_chip(ui, chord);
-                        }
-                    }
-                });
-            }
-            if section == "View" {
-                for (action, keys) in &nav_rows {
-                    settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
-                        settings::key_chip(ui, keys);
-                    });
-                }
-            }
-        });
+    let searching = settings::is_searching(ui);
+    let query = settings::search_query(ui);
+    if !searching {
+        settings::heading(ui, "Shortcuts", "Click a shortcut to rebind it. Esc cancels recording.");
     }
+    data.keymap.page(ui, searching, &query);
 }
 
 /// Personal discovery controls apply only after the shared Preferences footer confirms them.

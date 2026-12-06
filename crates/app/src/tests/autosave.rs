@@ -578,7 +578,7 @@ fn interrupted_preferences_do_not_enable_timed_save() {
     h.state_mut().files.open_path_for_test(&root.join("project.json"), rev);
     run_at(&mut h, 1.0);
     place(&mut h, 0);
-    let mut preferences = crate::preferences::PreferencesWindow::new(h.state().preferences);
+    let mut preferences = crate::preferences::PreferencesWindow::new(h.state().preferences, &h.state().keymap);
     preferences.saving = Some((5, 1));
     h.state_mut().dialog = Dialog::Preferences(preferences);
     let ctx = h.ctx.clone();

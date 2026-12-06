@@ -41,6 +41,7 @@ pub mod selection;
 pub mod selection_filters;
 pub mod settings;
 pub mod shell;
+pub mod shortcuts;
 pub mod theme;
 mod titlebar;
 pub mod units;

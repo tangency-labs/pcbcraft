@@ -697,6 +697,22 @@ impl PcbApp {
         &mut self.keymap
     }
 
+    /// Enable or disable named automation target publication during frames (for headless tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_automation_observing(&mut self, observing: bool) {
+        self.automation.observing = observing;
+    }
+
+    /// Keymap overrides to persist: while Preferences is open, hold the last applied snapshot
+    /// so unapplied edits are written only when confirmed with Apply or OK.
+    fn persisted_keymap(&self) -> std::borrow::Cow<'_, keymap::Keymap> {
+        if let Dialog::Preferences(window) = &self.dialog {
+            std::borrow::Cow::Owned(keymap::Keymap::from_custom(window.kept_keymap().clone()))
+        } else {
+            std::borrow::Cow::Borrowed(&self.keymap)
+        }
+    }
+
     /// Shortcut hint for the ribbon's Search commands control on desktop; `None` in the browser.
     pub(crate) fn command_search_shortcut(&self) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1031,7 +1047,7 @@ impl PcbApp {
             self.open_preferences();
         }
         if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
-            self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences));
+            self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences, &self.keymap));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1238,14 +1254,14 @@ impl PcbApp {
 
     /// Open Preferences on its first page, remembering the current settings for Cancel.
     fn open_preferences(&mut self) {
-        self.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(self.preferences));
+        self.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(self.preferences, &self.keymap));
     }
 
     /// Run a Help row: a dialog, Preferences on its Shortcuts page, or the local report draft.
     fn help_action(&mut self, pick: Help) {
         match pick {
             Help::About => self.dialog = Dialog::About,
-            Help::Shortcuts => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences)),
+            Help::Shortcuts => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences, &self.keymap)),
             Help::Report => self.open_report(),
             #[cfg(not(target_arch = "wasm32"))]
             Help::CheckUpdates => {
@@ -1418,7 +1434,7 @@ impl PcbApp {
     fn open_assistant_settings(&mut self, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
         self.dialog = match request {
-            assistant::SettingsRequest::Settings => Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences)),
+            assistant::SettingsRequest::Settings => Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences, &self.keymap)),
             assistant::SettingsRequest::Add(form) => Dialog::Agent { form, return_to: None },
         };
     }
@@ -1657,7 +1673,7 @@ impl PcbApp {
         }
         match workspace::ribbon_group(ui, "Editors", &editors) {
             Some(0) => self.split_editors(ui.ctx(), !self.views.is_split()),
-            Some(1) => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_views(self.preferences)),
+            Some(1) => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_views(self.preferences, &self.keymap)),
             Some(2) => self.toggle_editor_window(ui.ctx()),
             Some(3) => self.open_editor_window(ui.ctx()),
             _ => {}
@@ -3085,13 +3101,13 @@ impl PcbApp {
                 let outcome = window.show(
                     ctx,
                     &mut self.preferences,
-                    &self.keymap,
+                    &mut self.keymap,
                     &mut self.library_preferences,
                     self.session.libraries(),
                     &mut self.assistant,
                 );
                 #[cfg(target_arch = "wasm32")]
-                let outcome = window.show(ctx, &mut self.preferences, &self.keymap, &mut self.library_preferences, self.session.libraries());
+                let outcome = window.show(ctx, &mut self.preferences, &mut self.keymap, &mut self.library_preferences, self.session.libraries());
                 match outcome {
                     preferences::Outcome::Open => self.dialog = Dialog::Preferences(window),
                     preferences::Outcome::Closed => {
@@ -3605,7 +3621,7 @@ impl eframe::App for PcbApp {
     /// flush changed presentation settings and desktop history without an electrical edit or save.
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
         let before = self.preferences;
-        let previous_keymap = self.keymap.clone();
+        let previous_keymap = self.persisted_keymap().into_owned();
         let previous_libraries = self.library_preferences.clone();
         self.frame_inner(ui, !IN_BROWSER);
         #[cfg(not(target_arch = "wasm32"))]
@@ -3614,7 +3630,7 @@ impl eframe::App for PcbApp {
             frame.retire_root_window();
         }
         let changed = self.preferences != before
-            || self.keymap != previous_keymap
+            || *self.persisted_keymap() != previous_keymap
             || self.library_preferences != previous_libraries
             || self.board_appearance.dirty
             || self.routing_presets.dirty;
@@ -3643,7 +3659,7 @@ impl eframe::App for PcbApp {
             storage.set_string(arrangements::STORAGE_KEY, text);
         }
         storage.set_string(PREFERENCES_KEY, self.preferences.to_text());
-        storage.set_string(keymap::STORAGE_KEY, self.keymap.to_text());
+        storage.set_string(keymap::STORAGE_KEY, self.persisted_keymap().to_text());
         storage.set_string(placement_filters::STORAGE_KEY, serde_json::to_string(&self.library_preferences).unwrap_or_default());
         if let Some(text) = self.routing_presets.storage_text() {
             storage.set_string(board_presets::STORAGE_KEY, text);
