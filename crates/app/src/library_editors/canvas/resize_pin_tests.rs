@@ -130,14 +130,15 @@ fn alt_drag_resizes_only_the_shape() {
     }
 }
 
-/// Every point of the line, path and circle shapes painted in the last frame.
+/// Every vertex of the line and path shapes painted in the last frame, where pin leads and body
+/// edges are drawn. Circles are left out: the canvas grid paints a dot at every snap point, so
+/// any grid point would otherwise count as painted.
 fn painted_points(h: &Harness) -> Vec<egui::Pos2> {
     fn walk(shape: &egui::Shape, out: &mut Vec<egui::Pos2>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
             egui::Shape::LineSegment { points, .. } => out.extend(points),
             egui::Shape::Path(path) => out.extend(&path.points),
-            egui::Shape::Circle(circle) => out.push(circle.center),
             _ => {}
         }
     }
