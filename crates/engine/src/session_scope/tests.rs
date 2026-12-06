@@ -162,6 +162,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
+            | erc::RUN
+            | erc::REPORT
             | crate::schematic::overlaps::CHECK
             | sheets::page::LIST_TEMPLATES
             | netlist::EXPORT_NETLIST
@@ -176,6 +178,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | sources::LIST
             | sources::AVAILABLE_REVISIONS
             | sources::lifecycle::INSPECT
+            | board::relations::commands::LIST
+            | board::relations::commands::FEATURES
             | EXPORT_FABRICATION => json!({}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
@@ -332,6 +336,13 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         }
         if id == sources::WHERE_USED {
             assert_eq!(actual["instances"].as_array().map(Vec::len), Some(1));
+        }
+        if id == board::relations::commands::LIST {
+            assert_eq!(actual["relations"], json!([]));
+        }
+        if id == board::relations::commands::FEATURES {
+            // The closed outline drawing supplies the native board datum.
+            assert_eq!(actual["features"].as_array().map(Vec::len), Some(1), "{actual}");
         }
         // Assembly profile preview returns its data only via execute, including in MCP.
         if id != PREVIEW_ASSEMBLY_PROFILE {
