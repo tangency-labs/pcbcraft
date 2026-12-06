@@ -2830,7 +2830,13 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "remove_loops",
                 required: false,
-                summary: "Remove redundant old loop segments in the same undo step; keep wider paths, locked copper, and paths with internal vias that have an explicit net assignment or a test-point mark",
+                summary: "Remove redundant old loop spans (splitting straight segments at interior contact points when needed) in the same undo step; keep wider paths, locked copper, displaced copper, and paths with internal vias that have an explicit net assignment or a test-point mark",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "remove_vias",
+                required: false,
+                summary: "When remove_loops is true, also remove redundant internal old vias along replaced loop spans (default true); when false, preserve loop chains that contain an internal old via",
                 kind: ParamKind::Flag,
             },
             Param {

@@ -21,6 +21,15 @@ use std::{
 /// Work items processed between cooperative yields during budgeted loop removal.
 const WORK_CHUNK: usize = 64;
 
+/// One old straight track physically split by loop removal, keeping its non-redundant outer tail(s).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SplitTrack {
+    /// Original track UUID removed from the board.
+    pub original: Uuid,
+    /// Fresh UUID(s) of the surviving tail segment(s), in UUID order.
+    pub kept_tracks: Vec<Uuid>,
+}
+
 /// Result of loop removal for one `pcb.add_tracks` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoopRemovalReport {
@@ -28,14 +37,18 @@ pub struct LoopRemovalReport {
     pub added_tracks: Vec<Uuid>,
     /// Vias added by this route, in UUID order.
     pub added_vias: Vec<Uuid>,
-    /// Redundant old track segments removed, in UUID order.
+    /// Redundant old track segments removed (including originals replaced by split tails), in UUID order.
     pub removed_tracks: Vec<Uuid>,
     /// Redundant old vias removed along with their loops, in UUID order.
     pub removed_vias: Vec<Uuid>,
+    /// Old straight tracks physically split at interior loop contacts, sorted by original UUID.
+    pub split_tracks: Vec<SplitTrack>,
     /// Old loop track segments kept because the new route is narrower, in UUID order.
     pub kept_narrower: Vec<Uuid>,
     /// Old loop copper kept by locks or authored via assignments or test-point marks, in UUID order.
     pub kept_locked: Vec<Uuid>,
+    /// Internal old vias kept because `remove_vias` was false, in UUID order.
+    pub kept_vias: Vec<Uuid>,
 }
 
 impl LoopRemovalReport {
@@ -52,29 +65,44 @@ impl LoopRemovalReport {
             "added_vias": self.added_vias,
             "removed_tracks": self.removed_tracks,
             "removed_vias": self.removed_vias,
+            "split_tracks": self.split_tracks,
             "kept_narrower": self.kept_narrower,
             "kept_locked": self.kept_locked,
+            "kept_vias": self.kept_vias,
             "changed": self.changed(),
             "dry_run": dry_run,
         })
     }
 }
 
+/// Boxed cooperative future resolving to a pruned candidate project and loop-removal report.
+type LoopRemovalFuture = Pin<Box<dyn Future<Output = Result<(Arc<Project>, LoopRemovalReport), CommandError>> + Send>>;
+
 /// Own candidate inputs while native or browser work queues advance loop removal in
 /// bounded units. Dropping the planner cancels all remaining work without mutating state.
 pub(super) struct Planner {
-    work: Pin<Box<dyn Future<Output = (Arc<Project>, LoopRemovalReport)> + Send>>,
+    work: LoopRemovalFuture,
     completed: usize,
 }
 
 impl Planner {
     /// Capture owned candidate state; the first planning unit runs when polled.
-    pub(super) fn new(candidate: Arc<Project>, lands: Arc<Vec<Land>>, members: Vec<Vec<usize>>, added: BTreeSet<Uuid>) -> Self {
-        Self { work: Box::pin(async move { remove_redundant_loops_async(candidate, lands, members, added).await }), completed: 0 }
+    pub(super) fn new(
+        candidate: Arc<Project>,
+        lands: Arc<Vec<Land>>,
+        members: Vec<Vec<usize>>,
+        added: BTreeSet<Uuid>,
+        displaced: BTreeSet<Uuid>,
+        remove_vias: bool,
+    ) -> Self {
+        Self {
+            work: Box::pin(async move { remove_redundant_loops_async(candidate, lands, members, added, displaced, remove_vias).await }),
+            completed: 0,
+        }
     }
 
     /// Consume at most `budget` units, retaining loop-removal state between polls.
-    pub(super) fn step(&mut self, budget: usize) -> Option<(Arc<Project>, LoopRemovalReport)> {
+    pub(super) fn step(&mut self, budget: usize) -> Option<Result<(Arc<Project>, LoopRemovalReport), CommandError>> {
         let mut context = Context::from_waker(Waker::noop());
         for _ in 0..budget {
             match self.work.as_mut().poll(&mut context) {
@@ -98,26 +126,32 @@ async fn remove_redundant_loops_async(
     lands: Arc<Vec<Land>>,
     members: Vec<Vec<usize>>,
     added: BTreeSet<Uuid>,
-) -> (Arc<Project>, LoopRemovalReport) {
+    displaced: BTreeSet<Uuid>,
+    remove_vias: bool,
+) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
     let mut added_tracks = BTreeSet::new();
-    let mut new_width_nm = None;
+    let mut displaced_tracks = BTreeSet::new();
+    let mut new_width_nm: Option<i64> = None;
     for (step, track) in candidate.board.tracks.iter().enumerate() {
         if step > 0 && step.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        if added.contains(&track.id) {
-            if new_width_nm.is_none() {
-                new_width_nm = Some(track.width_nm);
-            }
+        if displaced.contains(&track.id) {
+            displaced_tracks.insert(track.id);
+        } else if added.contains(&track.id) {
+            new_width_nm = Some(new_width_nm.map_or(track.width_nm, |w| w.min(track.width_nm)));
             added_tracks.insert(track.id);
         }
     }
     let mut added_vias = BTreeSet::new();
+    let mut displaced_vias = BTreeSet::new();
     for (step, via) in candidate.board.vias.iter().enumerate() {
         if step > 0 && step.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        if added.contains(&via.id) {
+        if displaced.contains(&via.id) {
+            displaced_vias.insert(via.id);
+        } else if added.contains(&via.id) {
             added_vias.insert(via.id);
         }
     }
@@ -127,7 +161,7 @@ async fn remove_redundant_loops_async(
         ..LoopRemovalReport::default()
     };
     if added_tracks.is_empty() {
-        return (candidate, report);
+        return Ok((candidate, report));
     }
     let new_width_nm = new_width_nm.unwrap_or(0);
     yield_unit().await;
@@ -136,8 +170,10 @@ async fn remove_redundant_loops_async(
     let n_tracks = candidate.board.tracks.len();
     let mut removed_tracks = BTreeSet::new();
     let mut removed_vias = BTreeSet::new();
+    let mut planned_splits: Vec<PlannedSplit> = Vec::new();
     let mut kept_narrower = BTreeSet::new();
     let mut kept_locked = BTreeSet::new();
+    let mut kept_vias = BTreeSet::new();
     let mut member_steps = 0usize;
 
     for island in &members {
@@ -163,7 +199,7 @@ async fn remove_redundant_loops_async(
                     island_tracks.push(ti);
                     if added_tracks.contains(&track.id) {
                         has_added = true;
-                    } else {
+                    } else if !displaced_tracks.contains(&track.id) {
                         has_old_track = true;
                     }
                 } else if let Some(vi) = ti.checked_sub(n_tracks)
@@ -190,13 +226,56 @@ async fn remove_redundant_loops_async(
             island_vias: &island_vias,
             added_tracks: &added_tracks,
             added_vias: &added_vias,
+            displaced_tracks: &displaced_tracks,
+            displaced_vias: &displaced_vias,
             new_width_nm,
+            remove_vias,
         };
         let outcome = ctx.solve_async().await;
         extend_set_async(&mut removed_tracks, outcome.removed_tracks).await;
         extend_set_async(&mut removed_vias, outcome.removed_vias).await;
+        extend_vec_async(&mut planned_splits, outcome.planned_splits).await;
         extend_set_async(&mut kept_narrower, outcome.kept_narrower).await;
         extend_set_async(&mut kept_locked, outcome.kept_locked).await;
+        extend_set_async(&mut kept_vias, outcome.kept_vias).await;
+    }
+
+    let mut projected_track_count = candidate.board.tracks.len().saturating_sub(removed_tracks.len());
+    let mut added_split_tracks: Vec<Track> = Vec::new();
+    let mut split_tracks_map: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    let mut split_origins: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+    let mut materialize_steps = 0usize;
+    for split in planned_splits {
+        materialize_steps = materialize_steps.saturating_add(1);
+        if materialize_steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let extra = split.tail_spans.len().saturating_sub(1);
+        if projected_track_count.saturating_add(extra) > MAX_TRACKS {
+            continue;
+        }
+        let mut kept_ids = Vec::with_capacity(split.tail_spans.len());
+        for (start, end) in split.tail_spans {
+            materialize_steps = materialize_steps.saturating_add(1);
+            if materialize_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let id = crate::fresh_id()?;
+            kept_ids.push(id);
+            split_origins.insert(id, split.original.id);
+            added_split_tracks.push(Track {
+                id,
+                locked: split.original.locked,
+                layer: split.original.layer,
+                width_nm: split.original.width_nm,
+                start,
+                end,
+            });
+        }
+        sort_uuids_async(&mut kept_ids, &mut materialize_steps).await;
+        removed_tracks.insert(split.original.id);
+        split_tracks_map.insert(split.original.id, kept_ids);
+        projected_track_count = projected_track_count.saturating_add(extra);
     }
 
     let mut project = Arc::unwrap_or_clone(candidate);
@@ -205,6 +284,12 @@ async fn remove_redundant_loops_async(
         if !removed_tracks.is_empty() {
             retain_vec_async(&mut board.tracks, |track| !removed_tracks.contains(&track.id)).await;
         }
+        if !added_split_tracks.is_empty() {
+            merge_sorted_tracks_async(&mut board.tracks, added_split_tracks).await;
+            if let Some(nets) = board.local_nets.with_track_fragments(&split_origins) {
+                board.local_nets = Arc::new(nets);
+            }
+        }
         if !removed_vias.is_empty() {
             retain_vec_async(&mut board.vias, |via| !removed_vias.contains(&via.id)).await;
         }
@@ -212,22 +297,35 @@ async fn remove_redundant_loops_async(
 
     let removed_tracks_len = removed_tracks.len();
     let removed_vias_len = removed_vias.len();
+    let split_tracks_len = split_tracks_map.len();
     let kept_narrower_len = kept_narrower.len();
     let kept_locked_len = kept_locked.len();
+    let kept_vias_len = kept_vias.len();
     report.removed_tracks = into_vec_async(removed_tracks, removed_tracks_len).await;
     report.removed_vias = into_vec_async(removed_vias, removed_vias_len).await;
+    report.split_tracks =
+        into_vec_async(split_tracks_map.into_iter().map(|(original, kept_tracks)| SplitTrack { original, kept_tracks }), split_tracks_len).await;
     report.kept_narrower = into_vec_async(kept_narrower, kept_narrower_len).await;
     report.kept_locked = into_vec_async(kept_locked, kept_locked_len).await;
-    (Arc::new(project), report)
+    report.kept_vias = into_vec_async(kept_vias, kept_vias_len).await;
+    Ok((Arc::new(project), report))
 }
 
-/// Per-island loop removal result before applying deletions to the board.
+/// One straight track with a strict subset of its sub-edges removed, ready to materialize kept tails.
+struct PlannedSplit {
+    original: Track,
+    tail_spans: Vec<(Point, Point)>,
+}
+
+/// Per-island loop removal result before applying deletions and splits to the board.
 #[derive(Default)]
 struct IslandOutcome {
     removed_tracks: BTreeSet<Uuid>,
     removed_vias: BTreeSet<Uuid>,
+    planned_splits: Vec<PlannedSplit>,
     kept_narrower: BTreeSet<Uuid>,
     kept_locked: BTreeSet<Uuid>,
+    kept_vias: BTreeSet<Uuid>,
 }
 
 /// One topological junction vertex after merging touching ports.
@@ -235,6 +333,7 @@ struct IslandOutcome {
 struct Vertex {
     has_pad: bool,
     has_added: bool,
+    has_displaced: bool,
     old_vias: Vec<usize>,
 }
 
@@ -243,7 +342,10 @@ struct Edge {
     u: usize,
     v: usize,
     track_local: usize,
+    sub_index: usize,
+    length_nm: u128,
     is_added: bool,
+    is_displaced: bool,
 }
 
 /// One edge in the compressed block graph: either an `is_added` edge or a maximal chain of
@@ -257,15 +359,18 @@ struct CompEdge {
     rep_base_edge: usize,
     /// Set once `HdtConnectivity` proves this chain is a bridge of the current block.
     known_bridge: bool,
-    /// Map from local track index to the count of sub-edges of that track in this chain.
-    track_counts: BTreeMap<usize, usize>,
-    /// Number of tracks in `track_counts` missing at least one sub-edge (`count != sub_edge_count`).
+    /// Map from local track index to the set of sub-edge indices of that track in this chain.
+    track_sub_edges: BTreeMap<usize, BTreeSet<usize>>,
+    /// Total number of sub-edges across `track_sub_edges` for small-to-large merging.
+    sub_edge_total: usize,
+    /// Number of non-splittable tracks in `track_sub_edges` missing at least one sub-edge.
     incomplete_tracks: usize,
     via_locals: BTreeSet<usize>,
     max_width_nm: i64,
     length_nm: u128,
     min_id: Uuid,
     locked_ids: Vec<Uuid>,
+    has_displaced: bool,
     atomic: bool,
     all_old_bridges: bool,
     eligible: bool,
@@ -281,13 +386,15 @@ impl CompEdge {
             removed: true,
             rep_base_edge: usize::MAX,
             known_bridge: false,
-            track_counts: BTreeMap::new(),
+            track_sub_edges: BTreeMap::new(),
+            sub_edge_total: 0,
             incomplete_tracks: 0,
             via_locals: BTreeSet::new(),
             max_width_nm: 0,
             length_nm: 0,
             min_id: Uuid::from_u128(u128::MAX),
             locked_ids: Vec::new(),
+            has_displaced: false,
             atomic: false,
             all_old_bridges: false,
             eligible: false,
@@ -371,7 +478,10 @@ struct IslandContext<'a> {
     island_vias: &'a [usize],
     added_tracks: &'a BTreeSet<Uuid>,
     added_vias: &'a BTreeSet<Uuid>,
+    displaced_tracks: &'a BTreeSet<Uuid>,
+    displaced_vias: &'a BTreeSet<Uuid>,
     new_width_nm: i64,
+    remove_vias: bool,
 }
 
 impl IslandContext<'_> {
@@ -386,6 +496,8 @@ impl IslandContext<'_> {
         let island_vias = self.island_vias;
         let added_tracks = self.added_tracks;
         let added_vias = self.added_vias;
+        let displaced_tracks = self.displaced_tracks;
+        let displaced_vias = self.displaced_vias;
         let n_pads = island_lands.len();
         let n_vias = island_vias.len();
         let n_tracks = island_tracks.len();
@@ -599,6 +711,8 @@ impl IslandContext<'_> {
             if let (Some(vert), Some(via)) = (verts.get_mut(v), vias.get(vi)) {
                 if added_vias.contains(&via.id) {
                     vert.has_added = true;
+                } else if displaced_vias.contains(&via.id) {
+                    vert.has_displaced = true;
                 } else {
                     vert.old_vias.push(local_vi);
                 }
@@ -609,6 +723,7 @@ impl IslandContext<'_> {
                 yield_unit().await;
             }
             let is_added = tracks.get(ti).is_some_and(|t| added_tracks.contains(&t.id));
+            let is_displaced = tracks.get(ti).is_some_and(|t| displaced_tracks.contains(&t.id));
             let vs = vert_of(track_port_base + 2 * local_ti, &mut uf, &mut verts);
             let ve = vert_of(track_port_base + 2 * local_ti + 1, &mut uf, &mut verts);
             if is_added {
@@ -618,25 +733,36 @@ impl IslandContext<'_> {
                 if let Some(vert) = verts.get_mut(ve) {
                     vert.has_added = true;
                 }
+            } else if is_displaced {
+                if let Some(vert) = verts.get_mut(vs) {
+                    vert.has_displaced = true;
+                }
+                if let Some(vert) = verts.get_mut(ve) {
+                    vert.has_displaced = true;
+                }
             }
         }
 
-        // Build edges (splitting a track logically if interior contacts exist).
+        // Build edges (splitting a track along its centerline wherever interior contacts exist).
         let mut edges: Vec<Edge> = Vec::new();
         let mut sub_edge_count: Vec<usize> = vec![0; n_tracks];
+        let mut splittable: Vec<bool> = vec![false; n_tracks];
+        let mut track_sub_edges: Vec<Vec<(Point, Point)>> = vec![Vec::new(); n_tracks];
         let mut split_steps = 0usize;
         for (local_ti, &ti) in island_tracks.iter().enumerate() {
             split_steps = split_steps.saturating_add(1);
             if split_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            let is_added = tracks.get(ti).is_some_and(|t| added_tracks.contains(&t.id));
+            let Some(track) = tracks.get(ti) else { continue };
+            let is_added = added_tracks.contains(&track.id);
+            let is_displaced = displaced_tracks.contains(&track.id);
             let vs = vert_of(track_port_base + 2 * local_ti, &mut uf, &mut verts);
             let ve = vert_of(track_port_base + 2 * local_ti + 1, &mut uf, &mut verts);
-            let mut seq = vec![vs];
+            let mut seq: Vec<(usize, Point)> = vec![(vs, track.start)];
             if let Some(slot) = interior.get_mut(local_ti) {
                 sort_interior_async(slot, &mut split_steps).await;
-                for &(_, port) in slot.iter() {
+                for &(s, port) in slot.iter() {
                     split_steps = split_steps.saturating_add(1);
                     if split_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
@@ -644,32 +770,50 @@ impl IslandContext<'_> {
                     let vm = vert_of(port, &mut uf, &mut verts);
                     if is_added && let Some(vert) = verts.get_mut(vm) {
                         vert.has_added = true;
+                    } else if is_displaced && let Some(vert) = verts.get_mut(vm) {
+                        vert.has_displaced = true;
                     }
-                    if seq.last().copied() != Some(vm) {
-                        seq.push(vm);
+                    if seq.last().map(|&(v, _)| v) != Some(vm) {
+                        seq.push((vm, point_on_track(track, s)));
                     }
                 }
             }
-            if seq.last().copied() != Some(ve) {
-                seq.push(ve);
+            if seq.last().map(|&(v, _)| v) != Some(ve) {
+                seq.push((ve, track.end));
+            } else if let Some((_, last_pt)) = seq.last_mut() {
+                *last_pt = track.end;
             }
             let mut emitted = 0usize;
+            let mut all_nonzero = true;
+            let mut sub_pts = Vec::with_capacity(seq.len().saturating_sub(1));
             for pair in seq.windows(2) {
                 split_steps = split_steps.saturating_add(1);
                 if split_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if let [u, v] = *pair {
-                    edges.push(Edge { u, v, track_local: local_ti, is_added });
+                if let [(u, start_pt), (v, end_pt)] = *pair {
+                    if start_pt == end_pt {
+                        all_nonzero = false;
+                    }
+                    let length_nm = segment_length_nm(start_pt, end_pt);
+                    edges.push(Edge { u, v, track_local: local_ti, sub_index: emitted, length_nm, is_added, is_displaced });
+                    sub_pts.push((start_pt, end_pt));
                     emitted += 1;
                 }
             }
             if let Some(count) = sub_edge_count.get_mut(local_ti) {
                 *count = emitted;
             }
+            if let Some(slot) = splittable.get_mut(local_ti) {
+                *slot = emitted > 0 && all_nonzero && !is_displaced;
+            }
+            if let Some(slot) = track_sub_edges.get_mut(local_ti) {
+                *slot = sub_pts;
+            }
         }
 
         let mut outcome = IslandOutcome::default();
+        let mut removed_sub_edges: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
 
         // Connectivity before this route: an old edge that already belonged to a multi-edge
         // biconnected block was part of a pre-existing ring, not copper the new route replaced,
@@ -713,7 +857,62 @@ impl IslandContext<'_> {
             if !has_added {
                 continue;
             }
-            self.solve_block_async(&block, &verts, &edges, &adj, &sub_edge_count, &is_old_bridge, &mut outcome).await;
+            self.solve_block_async(&block, &verts, &edges, &adj, &sub_edge_count, &splittable, &is_old_bridge, &mut outcome, &mut removed_sub_edges)
+                .await;
+        }
+
+        // Resolve removed sub-edges into whole-track deletions vs physical mid-segment splits.
+        let mut finalize_steps = 0usize;
+        for (local_ti, removed_subs) in removed_sub_edges {
+            finalize_steps = finalize_steps.saturating_add(1);
+            if finalize_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let Some(track) = island_tracks.get(local_ti).and_then(|&ti| tracks.get(ti)) else {
+                continue;
+            };
+            let Some(sub_pts) = track_sub_edges.get(local_ti) else {
+                continue;
+            };
+            let total = sub_pts.len();
+            if total == 0 || removed_subs.is_empty() {
+                continue;
+            }
+            if removed_subs.len() >= total {
+                outcome.removed_tracks.insert(track.id);
+                continue;
+            }
+            let mut tail_spans: Vec<(Point, Point)> = Vec::new();
+            let mut run_start: Option<Point> = None;
+            let mut run_end: Option<Point> = None;
+            for (sub_idx, &(p_start, p_end)) in sub_pts.iter().enumerate() {
+                finalize_steps = finalize_steps.saturating_add(1);
+                if finalize_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if removed_subs.contains(&sub_idx) {
+                    if let (Some(rs), Some(re)) = (run_start.take(), run_end.take())
+                        && rs != re
+                    {
+                        tail_spans.push((rs, re));
+                    }
+                } else {
+                    if run_start.is_none() {
+                        run_start = Some(p_start);
+                    }
+                    run_end = Some(p_end);
+                }
+            }
+            if let (Some(rs), Some(re)) = (run_start, run_end)
+                && rs != re
+            {
+                tail_spans.push((rs, re));
+            }
+            if tail_spans.is_empty() {
+                outcome.removed_tracks.insert(track.id);
+            } else {
+                outcome.planned_splits.push(PlannedSplit { original: track.clone(), tail_spans });
+            }
         }
 
         outcome
@@ -729,8 +928,10 @@ impl IslandContext<'_> {
         edges: &[Edge],
         adj: &[Vec<(usize, usize)>],
         sub_edge_count: &[usize],
+        splittable: &[bool],
         is_old_bridge: &[bool],
         outcome: &mut IslandOutcome,
+        removed_sub_edges: &mut BTreeMap<usize, BTreeSet<usize>>,
     ) {
         let mut block_deg: BTreeMap<usize, usize> = BTreeMap::new();
         let mut block_set: BTreeSet<usize> = BTreeSet::new();
@@ -747,7 +948,7 @@ impl IslandContext<'_> {
 
         let is_pinned_orig = |v: usize| -> bool {
             let outside = adj.get(v).map_or(0, Vec::len) > block_deg.get(&v).copied().unwrap_or(0);
-            outside || verts.get(v).is_some_and(|vert| vert.has_pad || vert.has_added)
+            outside || verts.get(v).is_some_and(|vert| vert.has_pad || vert.has_added || vert.has_displaced)
         };
         let is_internal_orig = |v: usize| -> bool { !is_pinned_orig(v) && block_deg.get(&v).copied() == Some(2) };
 
@@ -787,13 +988,15 @@ impl IslandContext<'_> {
                     removed: false,
                     rep_base_edge: usize::MAX,
                     known_bridge: false,
-                    track_counts: BTreeMap::new(),
+                    track_sub_edges: BTreeMap::new(),
+                    sub_edge_total: 0,
                     incomplete_tracks: 0,
                     via_locals: BTreeSet::new(),
                     max_width_nm: 0,
                     length_nm: 0,
                     min_id: Uuid::from_u128(u128::MAX),
                     locked_ids: Vec::new(),
+                    has_displaced: false,
                     atomic: false,
                     all_old_bridges: false,
                     eligible: false,
@@ -847,7 +1050,8 @@ impl IslandContext<'_> {
             }
             let u = cv_of(end_u, &mut orig_to_cv, &mut orig_v, &mut cv_pinned);
             let v = cv_of(end_v, &mut orig_to_cv, &mut orig_v, &mut cv_pinned);
-            comp_edges.push(self.build_comp_edge_async(u, v, &chain_edges, &internal_verts, verts, edges, sub_edge_count, is_old_bridge).await);
+            comp_edges
+                .push(self.build_comp_edge_async(u, v, &chain_edges, &internal_verts, verts, edges, sub_edge_count, splittable, is_old_bridge).await);
         }
 
         let n_cv = orig_v.len();
@@ -892,7 +1096,7 @@ impl IslandContext<'_> {
                 }
             }
             if needs_merge {
-                self.merge_deg2_comp_edges(&mut comp_edges, &cadj, &cv_pinned, &orig_v, verts, sub_edge_count).await;
+                self.merge_deg2_comp_edges(&mut comp_edges, &cadj, &cv_pinned, &orig_v, verts, sub_edge_count, splittable).await;
                 retain_vec_async(&mut comp_edges, |ce| !ce.removed).await;
                 for (cv, list) in cadj.iter_mut().enumerate() {
                     if cv > 0 && cv.is_multiple_of(WORK_CHUNK) {
@@ -986,6 +1190,7 @@ impl IslandContext<'_> {
             let mut any_removed = false;
             let mut blocked_locked: Vec<Uuid> = Vec::new();
             let mut blocked_narrower: Vec<Uuid> = Vec::new();
+            let mut blocked_vias: Vec<Uuid> = Vec::new();
             let mut added_block_steps = 0usize;
 
             for cblock in added_blocks {
@@ -1092,7 +1297,7 @@ impl IslandContext<'_> {
                                 if added_block_steps.is_multiple_of(WORK_CHUNK) {
                                     yield_unit().await;
                                 }
-                                if self.is_protected_via(lv) {
+                                if !self.remove_vias || self.is_protected_via(lv) {
                                     can_remove_all = false;
                                     break 'check_all;
                                 }
@@ -1116,7 +1321,7 @@ impl IslandContext<'_> {
                             false
                         };
                         if remove && let Some(ce) = comp_edges.get(ci) {
-                            self.record_removed_edge_async(ce, outcome).await;
+                            self.record_removed_edge_async(ce, outcome, removed_sub_edges).await;
                         }
                     }
                     for (l_idx, &cv) in local_verts.iter().enumerate() {
@@ -1160,11 +1365,23 @@ impl IslandContext<'_> {
                         yield_unit().await;
                     }
                     let base_idx = base_edges.len();
-                    let Some((u, v, is_added, eligible, atomic, all_old_bridges, max_width_nm, key)) = comp_edges.get_mut(ci).map(|ce| {
-                        ce.rep_base_edge = base_idx;
-                        ce.known_bridge = false;
-                        (ce.u, ce.v, ce.is_added, ce.eligible, ce.atomic, ce.all_old_bridges, ce.max_width_nm, RemoveKey::of(ci, ce))
-                    }) else {
+                    let Some((u, v, is_added, eligible, atomic, all_old_bridges, has_displaced, max_width_nm, key)) =
+                        comp_edges.get_mut(ci).map(|ce| {
+                            ce.rep_base_edge = base_idx;
+                            ce.known_bridge = false;
+                            (
+                                ce.u,
+                                ce.v,
+                                ce.is_added,
+                                ce.eligible,
+                                ce.atomic,
+                                ce.all_old_bridges,
+                                ce.has_displaced,
+                                ce.max_width_nm,
+                                RemoveKey::of(ci, ce),
+                            )
+                        })
+                    else {
                         continue;
                     };
                     let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, u), local_idx(&cv_to_local, v)) else {
@@ -1178,7 +1395,7 @@ impl IslandContext<'_> {
                         elig_heap.push(key);
                         continue;
                     }
-                    if !atomic || u == v || !all_old_bridges {
+                    if !atomic || u == v || !all_old_bridges || has_displaced {
                         continue;
                     }
                     if let Some(ce) = comp_edges.get(ci) {
@@ -1190,8 +1407,18 @@ impl IslandContext<'_> {
                                 }
                                 blocked_locked.push(id);
                             }
+                        } else if !self.remove_vias && !ce.via_locals.is_empty() {
+                            for &lv in &ce.via_locals {
+                                added_block_steps = added_block_steps.saturating_add(1);
+                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
+                                if let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi)) {
+                                    blocked_vias.push(via.id);
+                                }
+                            }
                         } else if self.new_width_nm < max_width_nm {
-                            for &lt in ce.track_counts.keys() {
+                            for &lt in ce.track_sub_edges.keys() {
                                 added_block_steps = added_block_steps.saturating_add(1);
                                 if added_block_steps.is_multiple_of(WORK_CHUNK) {
                                     yield_unit().await;
@@ -1237,7 +1464,7 @@ impl IslandContext<'_> {
                         ce.removed = true;
                     }
                     if let Some(ce) = comp_edges.get(remove_ci) {
-                        self.record_removed_edge_async(ce, outcome).await;
+                        self.record_removed_edge_async(ce, outcome, removed_sub_edges).await;
                     }
                     any_removed = true;
 
@@ -1306,7 +1533,7 @@ impl IslandContext<'_> {
                         let a = comp_edges.get_mut(c1).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
                         let b = comp_edges.get_mut(c2).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
                         let mid_ov = orig_v.get(w_cv).copied().unwrap_or(usize::MAX);
-                        let merged = self.merge_two_comp_edges_async(a, b, x_cv, y_cv, mid_ov, verts, sub_edge_count).await;
+                        let merged = self.merge_two_comp_edges_async(a, b, x_cv, y_cv, mid_ov, verts, sub_edge_count, splittable).await;
 
                         let new_ci = comp_edges.len();
                         if let Some(d) = local_deg.get_mut(lw) {
@@ -1337,6 +1564,7 @@ impl IslandContext<'_> {
             if !any_removed {
                 extend_set_async(&mut outcome.kept_locked, blocked_locked).await;
                 extend_set_async(&mut outcome.kept_narrower, blocked_narrower).await;
+                extend_set_async(&mut outcome.kept_vias, blocked_vias).await;
                 break;
             }
         }
@@ -1353,6 +1581,7 @@ impl IslandContext<'_> {
         orig_v: &[usize],
         verts: &[Vertex],
         sub_edge_count: &[usize],
+        splittable: &[bool],
     ) {
         let mut internal_cv = vec![false; cadj.len()];
         for cv in 0..cadj.len() {
@@ -1455,7 +1684,7 @@ impl IslandContext<'_> {
                 }
                 let next_ce = comp_edges.get_mut(next_ci).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
                 let mid_ov = cv_iter.next().and_then(|cv| orig_v.get(cv).copied()).unwrap_or(usize::MAX);
-                acc = self.merge_two_comp_edges_async(acc, next_ce, end_u, end_v, mid_ov, verts, sub_edge_count).await;
+                acc = self.merge_two_comp_edges_async(acc, next_ce, end_u, end_v, mid_ov, verts, sub_edge_count, splittable).await;
             }
             for (via_step, cv) in cv_iter.enumerate() {
                 if via_step > 0 && via_step.is_multiple_of(WORK_CHUNK) {
@@ -1467,7 +1696,7 @@ impl IslandContext<'_> {
             }
             acc.u = end_u;
             acc.v = end_v;
-            acc.eligible = acc.atomic && end_u != end_v && acc.all_old_bridges && acc.locked_ids.is_empty() && self.new_width_nm >= acc.max_width_nm;
+            acc.eligible = self.is_chain_eligible(&acc);
             merged_additions.push(acc);
         }
 
@@ -1491,25 +1720,31 @@ impl IslandContext<'_> {
         mid_ov: usize,
         verts: &[Vertex],
         sub_edge_count: &[usize],
+        splittable: &[bool],
     ) -> CompEdge {
-        let (mut dst, src) = if a.track_counts.len() + a.via_locals.len() >= b.track_counts.len() + b.via_locals.len() { (a, b) } else { (b, a) };
+        let (mut dst, src) = if a.sub_edge_total + a.via_locals.len() >= b.sub_edge_total + b.via_locals.len() { (a, b) } else { (b, a) };
+
+        dst.length_nm = dst.length_nm.saturating_add(src.length_nm);
+        dst.has_displaced = dst.has_displaced || src.has_displaced;
 
         let mut steps = 0usize;
-        for (lt, cnt) in src.track_counts {
+        for (lt, src_subs) in src.track_sub_edges {
             steps += 1;
             if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             let total_sub = sub_edge_count.get(lt).copied().unwrap_or(0);
-            match dst.track_counts.entry(lt) {
+            let can_split = splittable.get(lt).copied().unwrap_or(false);
+            match dst.track_sub_edges.entry(lt) {
                 Entry::Vacant(entry) => {
-                    entry.insert(cnt);
-                    if cnt != total_sub {
+                    let cnt = src_subs.len();
+                    dst.sub_edge_total = dst.sub_edge_total.saturating_add(cnt);
+                    entry.insert(src_subs);
+                    if !can_split && cnt != total_sub {
                         dst.incomplete_tracks += 1;
                     }
                     if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
                         dst.max_width_nm = dst.max_width_nm.max(track.width_nm);
-                        dst.length_nm = dst.length_nm.saturating_add(track_length_nm(track));
                         dst.min_id = dst.min_id.min(track.id);
                         if track.locked {
                             dst.locked_ids.push(track.id);
@@ -1517,13 +1752,21 @@ impl IslandContext<'_> {
                     }
                 }
                 Entry::Occupied(mut entry) => {
-                    let old_cnt = *entry.get();
-                    if old_cnt != total_sub {
+                    let old_cnt = entry.get().len();
+                    if !can_split && old_cnt != total_sub {
                         dst.incomplete_tracks = dst.incomplete_tracks.saturating_sub(1);
                     }
-                    let new_cnt = old_cnt.saturating_add(cnt);
-                    *entry.get_mut() = new_cnt;
-                    if new_cnt != total_sub {
+                    for sub in src_subs {
+                        steps += 1;
+                        if steps.is_multiple_of(WORK_CHUNK) {
+                            yield_unit().await;
+                        }
+                        if entry.get_mut().insert(sub) {
+                            dst.sub_edge_total = dst.sub_edge_total.saturating_add(1);
+                        }
+                    }
+                    let new_cnt = entry.get().len();
+                    if !can_split && new_cnt != total_sub {
                         dst.incomplete_tracks += 1;
                     }
                 }
@@ -1556,7 +1799,7 @@ impl IslandContext<'_> {
         dst.known_bridge = dst.known_bridge || src.known_bridge;
         dst.atomic = dst.incomplete_tracks == 0;
         dst.all_old_bridges = dst.all_old_bridges && src.all_old_bridges;
-        dst.eligible = dst.atomic && new_u != new_v && dst.all_old_bridges && dst.locked_ids.is_empty() && self.new_width_nm >= dst.max_width_nm;
+        dst.eligible = self.is_chain_eligible(&dst);
         dst
     }
 
@@ -1588,10 +1831,14 @@ impl IslandContext<'_> {
         verts: &[Vertex],
         edges: &[Edge],
         sub_edge_count: &[usize],
+        splittable: &[bool],
         is_old_bridge: &[bool],
     ) -> CompEdge {
-        let mut track_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut track_sub_edges: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let mut sub_edge_total = 0usize;
+        let mut length_nm = 0u128;
         let mut all_old_bridges = true;
+        let mut has_displaced = false;
         for (step, &ei) in edge_indices.iter().enumerate() {
             if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
@@ -1600,25 +1847,30 @@ impl IslandContext<'_> {
                 all_old_bridges = false;
             }
             if let Some(edge) = edges.get(ei) {
-                *track_counts.entry(edge.track_local).or_default() += 1;
+                if edge.is_displaced {
+                    has_displaced = true;
+                }
+                if track_sub_edges.entry(edge.track_local).or_default().insert(edge.sub_index) {
+                    sub_edge_total = sub_edge_total.saturating_add(1);
+                    length_nm = length_nm.saturating_add(edge.length_nm);
+                }
             }
         }
 
         let mut incomplete_tracks = 0usize;
         let mut max_width_nm = 0i64;
-        let mut length_nm = 0u128;
         let mut min_id = Uuid::from_u128(u128::MAX);
         let mut locked_ids = Vec::new();
-        for (step, (&lt, &count)) in track_counts.iter().enumerate() {
+        for (step, (&lt, subs)) in track_sub_edges.iter().enumerate() {
             if step > 0 && step.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            if sub_edge_count.get(lt).copied() != Some(count) {
+            let can_split = splittable.get(lt).copied().unwrap_or(false);
+            if !can_split && sub_edge_count.get(lt).copied() != Some(subs.len()) {
                 incomplete_tracks += 1;
             }
             if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
                 max_width_nm = max_width_nm.max(track.width_nm);
-                length_nm = length_nm.saturating_add(track_length_nm(track));
                 min_id = min_id.min(track.id);
                 if track.locked {
                     locked_ids.push(track.id);
@@ -1650,25 +1902,39 @@ impl IslandContext<'_> {
         }
 
         let atomic = incomplete_tracks == 0;
-        let eligible = atomic && u != v && all_old_bridges && locked_ids.is_empty() && self.new_width_nm >= max_width_nm;
-        CompEdge {
+        let mut ce = CompEdge {
             u,
             v,
             is_added: false,
             removed: false,
             rep_base_edge: usize::MAX,
             known_bridge: false,
-            track_counts,
+            track_sub_edges,
+            sub_edge_total,
             incomplete_tracks,
             via_locals,
             max_width_nm,
             length_nm,
             min_id,
             locked_ids,
+            has_displaced,
             atomic,
             all_old_bridges,
-            eligible,
-        }
+            eligible: false,
+        };
+        ce.eligible = self.is_chain_eligible(&ce);
+        ce
+    }
+
+    /// Whether an old compressed chain is eligible for removal under current rules.
+    fn is_chain_eligible(&self, ce: &CompEdge) -> bool {
+        ce.atomic
+            && ce.u != ce.v
+            && ce.all_old_bridges
+            && !ce.has_displaced
+            && ce.locked_ids.is_empty()
+            && (self.remove_vias || ce.via_locals.is_empty())
+            && self.new_width_nm >= ce.max_width_nm
     }
 
     /// Whether an old via carries a lock, explicit net assignment or test-point mark.
@@ -1679,18 +1945,22 @@ impl IslandContext<'_> {
             .is_some_and(|via| via.locked || via.net_assignment.is_some() || !via.test_points.is_empty())
     }
 
-    /// Record all tracks and internal vias of one removed old chain in `outcome`.
-    async fn record_removed_edge_async(&self, ce: &CompEdge, outcome: &mut IslandOutcome) {
-        for (step, &lt) in ce.track_counts.keys().enumerate() {
-            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
-                yield_unit().await;
-            }
-            if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
-                outcome.removed_tracks.insert(track.id);
+    /// Record all removed track sub-edges and internal vias of one removed old chain.
+    async fn record_removed_edge_async(&self, ce: &CompEdge, outcome: &mut IslandOutcome, removed_sub_edges: &mut BTreeMap<usize, BTreeSet<usize>>) {
+        let mut steps = 0usize;
+        for (&lt, subs) in &ce.track_sub_edges {
+            let slot = removed_sub_edges.entry(lt).or_default();
+            for &sub in subs {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                slot.insert(sub);
             }
         }
-        for (step, &lv) in ce.via_locals.iter().enumerate() {
-            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+        for &lv in &ce.via_locals {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi)) {
@@ -1723,6 +1993,224 @@ async fn live_two_edges_async(lv: usize, local_adj: &mut [Vec<usize>], comp_edge
     retain_vec_async(list, |&ci| comp_edges.get(ci).is_some_and(|ce| !ce.removed)).await;
     let (&c1, &c2) = list.first().zip(list.get(1))?;
     Some((c1, c2))
+}
+
+/// Cooperatively extend a `Vec` from an iterator, yielding every `WORK_CHUNK` insertions.
+async fn extend_vec_async<T>(dst: &mut Vec<T>, src: impl IntoIterator<Item = T>) {
+    for (step, item) in src.into_iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        dst.push(item);
+    }
+}
+
+/// Cooperatively sort a slice of UUIDs in ascending order, yielding every `WORK_CHUNK` steps.
+async fn sort_uuids_async(items: &mut [Uuid], steps: &mut usize) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    if n <= WORK_CHUNK {
+        items.sort_unstable();
+        return;
+    }
+    let mut scratch = vec![Uuid::nil(); n];
+    let mut width = 1usize;
+    while width < n {
+        let mut left = 0usize;
+        while left < n {
+            let mid = left.saturating_add(width).min(n);
+            let right = left.saturating_add(width.saturating_mul(2)).min(n);
+            let mut i = left;
+            let mut j = mid;
+            let mut k = left;
+            while i < mid && j < right {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let (Some(&a), Some(&b)) = (items.get(i), items.get(j)) else { break };
+                if a <= b {
+                    if let Some(slot) = scratch.get_mut(k) {
+                        *slot = a;
+                    }
+                    i += 1;
+                } else {
+                    if let Some(slot) = scratch.get_mut(k) {
+                        *slot = b;
+                    }
+                    j += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let (Some(&a), Some(slot)) = (items.get(i), scratch.get_mut(k)) {
+                    *slot = a;
+                }
+                i += 1;
+                k += 1;
+            }
+            while j < right {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let (Some(&b), Some(slot)) = (items.get(j), scratch.get_mut(k)) {
+                    *slot = b;
+                }
+                j += 1;
+                k += 1;
+            }
+            for idx in left..right {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let (Some(&val), Some(slot)) = (scratch.get(idx), items.get_mut(idx)) {
+                    *slot = val;
+                }
+            }
+            left = right;
+        }
+        width = width.saturating_mul(2);
+    }
+}
+
+/// Cooperatively sort `added` tracks by UUID and merge them into an already-sorted `existing` list.
+async fn merge_sorted_tracks_async(existing: &mut Vec<Track>, mut added: Vec<Track>) {
+    let n = added.len();
+    let mut steps = 0usize;
+    if n > 1 {
+        if n <= WORK_CHUNK {
+            added.sort_by_key(|track| track.id);
+        } else {
+            let mut src: Vec<Option<Track>> = Vec::with_capacity(n);
+            for item in added {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                src.push(Some(item));
+            }
+            let mut dst: Vec<Option<Track>> = Vec::with_capacity(n);
+            for _ in 0..n {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                dst.push(None);
+            }
+            let mut width = 1usize;
+            while width < n {
+                let mut left = 0usize;
+                while left < n {
+                    let mid = left.saturating_add(width).min(n);
+                    let right = left.saturating_add(width.saturating_mul(2)).min(n);
+                    let mut i = left;
+                    let mut j = mid;
+                    let mut k = left;
+                    while i < mid && j < right {
+                        steps = steps.saturating_add(1);
+                        if steps.is_multiple_of(WORK_CHUNK) {
+                            yield_unit().await;
+                        }
+                        let take_left = match (src.get(i).and_then(Option::as_ref), src.get(j).and_then(Option::as_ref)) {
+                            (Some(a), Some(b)) => a.id <= b.id,
+                            _ => true,
+                        };
+                        let item = if take_left {
+                            let v = src.get_mut(i).and_then(Option::take);
+                            i += 1;
+                            v
+                        } else {
+                            let v = src.get_mut(j).and_then(Option::take);
+                            j += 1;
+                            v
+                        };
+                        if let Some(slot) = dst.get_mut(k) {
+                            *slot = item;
+                        }
+                        k += 1;
+                    }
+                    while i < mid {
+                        steps = steps.saturating_add(1);
+                        if steps.is_multiple_of(WORK_CHUNK) {
+                            yield_unit().await;
+                        }
+                        if let Some(slot) = dst.get_mut(k) {
+                            *slot = src.get_mut(i).and_then(Option::take);
+                        }
+                        i += 1;
+                        k += 1;
+                    }
+                    while j < right {
+                        steps = steps.saturating_add(1);
+                        if steps.is_multiple_of(WORK_CHUNK) {
+                            yield_unit().await;
+                        }
+                        if let Some(slot) = dst.get_mut(k) {
+                            *slot = src.get_mut(j).and_then(Option::take);
+                        }
+                        j += 1;
+                        k += 1;
+                    }
+                    left = right;
+                }
+                std::mem::swap(&mut src, &mut dst);
+                width = width.saturating_mul(2);
+            }
+            let mut sorted = Vec::with_capacity(n);
+            for slot in src {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let Some(item) = slot {
+                    sorted.push(item);
+                }
+            }
+            added = sorted;
+        }
+    }
+
+    let old = std::mem::take(existing);
+    let mut merged = Vec::with_capacity(old.len() + added.len());
+    let mut a_iter = old.into_iter().peekable();
+    let mut b_iter = added.into_iter().peekable();
+    loop {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        match (a_iter.peek(), b_iter.peek()) {
+            (Some(a), Some(b)) => {
+                if a.id <= b.id {
+                    if let Some(item) = a_iter.next() {
+                        merged.push(item);
+                    }
+                } else if let Some(item) = b_iter.next() {
+                    merged.push(item);
+                }
+            }
+            (Some(_), None) => {
+                if let Some(item) = a_iter.next() {
+                    merged.push(item);
+                }
+            }
+            (None, Some(_)) => {
+                if let Some(item) = b_iter.next() {
+                    merged.push(item);
+                }
+            }
+            (None, None) => break,
+        }
+    }
+    *existing = merged;
 }
 
 /// Cooperatively extend a `BTreeSet` from an iterator, yielding every `WORK_CHUNK` insertions.
@@ -2542,10 +3030,18 @@ fn crossing_params(a: &Track, b: &Track) -> (f64, f64) {
     (0.5, 0.5)
 }
 
-/// Rounded Euclidean segment length in nanometers for deterministic chain comparison.
-fn track_length_nm(track: &Track) -> u128 {
+/// Point along `track`'s centerline at normalized parameter `s` in `[0, 1]`, rounded to nanometres.
+fn point_on_track(track: &Track, s: f64) -> Point {
+    let s = s.clamp(0., 1.);
     let dx = (track.end.x_nm - track.start.x_nm) as f64;
     let dy = (track.end.y_nm - track.start.y_nm) as f64;
+    Point { x_nm: track.start.x_nm + (s * dx).round() as i64, y_nm: track.start.y_nm + (s * dy).round() as i64 }
+}
+
+/// Rounded Euclidean segment length in nanometers for deterministic chain comparison.
+fn segment_length_nm(start: Point, end: Point) -> u128 {
+    let dx = (end.x_nm - start.x_nm) as f64;
+    let dy = (end.y_nm - start.y_nm) as f64;
     dx.hypot(dy).round() as u128
 }
 

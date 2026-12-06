@@ -1226,13 +1226,18 @@ end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments (and any now-redundant
-internal vias) of the cycle closed by the new route in the same undo step,
-leaving pad connectivity and copper outside the cycle unchanged; a ring that
-already had two old paths keeps both. Loop removal keeps and reports old paths
-that are wider than the new route, contain locked copper, or contain an internal
-via with an explicit net assignment or a test-point mark. The `loop_removal`
-diff is also available with `dry_run: true`, without changing the board.
+`remove_loops: true` deletes the redundant old span (and any now-redundant
+internal vias unless `remove_vias: false` is set) of the cycle closed by the new
+route in the same undo step, splitting straight segments at interior contact
+points so surviving outer tails stay intact while pad connectivity and copper
+outside the cycle remain unchanged; a ring that already had two old paths keeps
+both. Loop removal works alongside `replacements` and `via_moves` (excluding
+displaced copper from loop removal) and keeps and reports old paths that are
+wider than the new route, contain locked copper, contain an internal via with an
+explicit net assignment or a test-point mark, or (when `remove_vias: false`)
+contain an internal old via. The `loop_removal` diff (including `split_tracks`
+and `kept_vias`) is also available with `dry_run: true`, without changing the
+board.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind

@@ -217,6 +217,7 @@ pub struct CopperEditJob {
     phase: u8,
     candidate: Option<Arc<Project>>,
     added: BTreeSet<Uuid>,
+    displaced: BTreeSet<Uuid>,
     moved_footprints: BTreeSet<String>,
     carry: Option<CarryPass>,
     pitch_next: usize,
@@ -398,6 +399,7 @@ impl Session {
             phase: 0,
             candidate: None,
             added: BTreeSet::new(),
+            displaced: BTreeSet::new(),
             moved_footprints: BTreeSet::new(),
             carry: None,
             pitch_next: 0,
@@ -741,13 +743,25 @@ impl CopperEditJob {
     /// Take the loop-removal report (or synthesize the empty/added-only report when
     /// `remove_loops` or `dry_run` was requested without running the planner).
     fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, bool) {
-        let (remove_loops, dry_run) = add_tracks_loop_flags(self.command, &self.params);
+        let (remove_loops, dry_run, _) = add_tracks_loop_flags(self.command, &self.params);
         let loop_removal = self.loop_removal.take().or_else(|| {
             if remove_loops || dry_run {
                 Some(match candidate {
                     Some(project) => {
-                        let added_tracks = project.board.tracks.iter().filter(|t| self.added.contains(&t.id)).map(|t| t.id).collect();
-                        let added_vias = project.board.vias.iter().filter(|v| self.added.contains(&v.id)).map(|v| v.id).collect();
+                        let added_tracks = project
+                            .board
+                            .tracks
+                            .iter()
+                            .filter(|t| self.added.contains(&t.id) && !self.displaced.contains(&t.id))
+                            .map(|t| t.id)
+                            .collect();
+                        let added_vias = project
+                            .board
+                            .vias
+                            .iter()
+                            .filter(|v| self.added.contains(&v.id) && !self.displaced.contains(&v.id))
+                            .map(|v| v.id)
+                            .collect();
                         LoopRemovalReport { added_tracks, added_vias, ..LoopRemovalReport::default() }
                     }
                     None => LoopRemovalReport::default(),
@@ -816,7 +830,7 @@ impl CopperEditJob {
     /// Initialize the resumable loop-removal planner when `pcb.add_tracks` runs with
     /// `remove_loops: true`; returns `false` when no loop removal is requested.
     fn start_loop_removal(&mut self) -> bool {
-        let (remove_loops, _) = add_tracks_loop_flags(self.command, &self.params);
+        let (remove_loops, _, remove_vias) = add_tracks_loop_flags(self.command, &self.params);
         if !remove_loops || self.loop_removal.is_some() {
             return false;
         }
@@ -824,7 +838,7 @@ impl CopperEditJob {
             return false;
         };
         let members = self.loop_members.take().unwrap_or_default();
-        self.loop_planner = Some(loops::Planner::new(candidate, lands, members, self.added.clone()));
+        self.loop_planner = Some(loops::Planner::new(candidate, lands, members, self.added.clone(), self.displaced.clone(), remove_vias));
         true
     }
     /// Advance loop removal in bounded units; dropping the job cancels unfinished work cleanly.
@@ -835,10 +849,11 @@ impl CopperEditJob {
         };
         let prepared = planner.step(budget);
         self.work = planner.completed();
-        let Some((candidate, report)) = prepared else {
+        let Some(prepared) = prepared else {
             return Ok(false);
         };
         self.loop_planner = None;
+        let (candidate, report) = prepared?;
         let needs_revalidation = !candidate.board.teardrops.is_empty()
             || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
         if needs_revalidation && let Some(lands) = &self.lands {
@@ -931,12 +946,12 @@ impl CopperEditJob {
             }
             0 => {
                 if self.command == ADD_TRACKS {
-                    refuse_loop_flags_with_displacements(self.command, &self.params)?;
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements } =
+                let CandidateEdit { candidate, added, displaced, replacements } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.added = added;
+                self.displaced = displaced;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
                 if matches!(self.command, ADD_TRACKS | ADD_VIA)
@@ -1211,7 +1226,7 @@ impl CopperEditJob {
                         self.relation_groups = Some(merged.clone());
                     }
                     if let Some((copper, members)) = self.class_islands.take() {
-                        if view.teardrops().is_empty() {
+                        if view.teardrops().is_empty() || (needs_loop_removal && self.replacement_origins.is_some()) {
                             if needs_loop_removal {
                                 self.loop_members = Some(merged.clone());
                             }
@@ -1318,6 +1333,11 @@ impl CopperEditJob {
                     self.work = 0;
                     return Ok(false);
                 }
+                if add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none() && self.start_loop_removal() {
+                    self.phase = PHASE_LOOP_REMOVAL;
+                    self.work = 0;
+                    return Ok(false);
+                }
                 self.finish_prepared()?;
                 return Ok(true);
             }
@@ -1417,25 +1437,18 @@ impl CopperEditJob {
     }
 }
 
-/// Loop removal treats every copper item the route did not add as old copper, so it would
-/// remove or report the tracks and vias this same command displaces. Refuse the combination
-/// until loop removal can tell displaced copper apart.
-fn refuse_loop_flags_with_displacements(command: &'static str, params: &Value) -> Result<(), CommandError> {
-    let (remove_loops, dry_run) = add_tracks_loop_flags(command, params);
-    if (remove_loops || dry_run) && (params.get("replacements").is_some() || params.get("via_moves").is_some()) {
-        return Err(CommandError::InvalidParams(
-            "remove_loops and dry_run cannot be combined with replacements or via_moves; the displaced copper would be treated as old copper.".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Read the optional `remove_loops` and `dry_run` flags for `pcb.add_tracks` edits.
-fn add_tracks_loop_flags(command: &'static str, params: &Value) -> (bool, bool) {
+/// Read the optional `remove_loops`, `dry_run` and `remove_vias` flags for `pcb.add_tracks` edits.
+/// `remove_vias` defaults to `true` when omitted so loop removal removes redundant internal vias
+/// unless the caller opts out with `remove_vias: false`.
+fn add_tracks_loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
     if command != ADD_TRACKS {
-        return (false, false);
+        return (false, false, true);
     }
-    (params.get("remove_loops").and_then(Value::as_bool) == Some(true), params.get("dry_run").and_then(Value::as_bool) == Some(true))
+    (
+        params.get("remove_loops").and_then(Value::as_bool) == Some(true),
+        params.get("dry_run").and_then(Value::as_bool) == Some(true),
+        params.get("remove_vias").and_then(Value::as_bool) != Some(false),
+    )
 }
 
 #[cfg(test)]
@@ -2344,10 +2357,11 @@ mod tests {
     #[test]
     fn phase0_loop_flags_follow_add_tracks_only() {
         let both = json!({"remove_loops": true, "dry_run": true});
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &both), (true, true));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"remove_loops": true})), (true, false));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"dry_run": true})), (false, true));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({})), (false, false));
-        assert_eq!(add_tracks_loop_flags(MOVE_TRACKS, &both), (false, false));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &both), (true, true, true));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"remove_loops": true})), (true, false, true));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"remove_loops": true, "remove_vias": false})), (true, false, false));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"dry_run": true})), (false, true, true));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({})), (false, false, true));
+        assert_eq!(add_tracks_loop_flags(MOVE_TRACKS, &both), (false, false, true));
     }
 }

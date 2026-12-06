@@ -197,20 +197,29 @@ that holds a relation's footprint is shorted, the merge is refused with
 lost reference would be refused with `remap_required` or `would_lose` and
 `details.rows`.
 
-`pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
+`pcb.add_tracks` also accepts optional `remove_loops`, `remove_vias` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
-copper on the same island removes the redundant old segments (and redundant
-internal vias) in the same undo step while keeping pad connectivity and copper
-outside the cycle unchanged. A ring that already had two old paths before the
-route keeps both and is not listed as kept. Old paths wider than the new route are kept and
-listed in `kept_narrower`. Locked copper and vias with an explicit net assignment
-or a test-point mark protect the old path and are listed in `kept_locked`.
+copper on the same island removes the redundant old span (and redundant
+internal vias when `remove_vias` is true or omitted) in the same undo step while
+keeping pad connectivity and copper outside the cycle unchanged. When the new
+route starts or ends at an interior point on an existing straight segment, that
+segment is split at the contact point(s): only the redundant sub-span is removed
+and the surviving outer tail(s) keep their layer, width and net with fresh UUIDs.
+A ring that already had two old paths before the route keeps both and is not
+listed as kept. Old paths wider than the new route are kept and listed in
+`kept_narrower`. Locked copper and vias with an explicit net assignment or a
+test-point mark protect the old path and are listed in `kept_locked`. When
+`remove_vias` is false, old loop chains that would require deleting an internal
+old via are kept and those internal via IDs are listed in `kept_vias`.
 When `remove_loops` or `dry_run` is true, the response is `revision` plus
 `loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
-`removed_vias`, `kept_narrower`, `kept_locked`, `changed`, `dry_run`). With
+`removed_vias`, `split_tracks`, `kept_narrower`, `kept_locked`, `kept_vias`,
+`changed`, `dry_run`). `removed_tracks` includes the original UUID of any split
+old track, while `split_tracks` lists `{original, kept_tracks}` for each split
+track and `added_tracks` / `added_vias` list only the newly routed copper. With
 `dry_run` true, revision and history stay unchanged. `remove_loops` and `dry_run`
-are refused with `replacements` or `via_moves`, because loop removal would treat
-the copper the same command displaces as old copper.
+also work alongside `replacements` and `via_moves`: displaced neighbor tracks and
+moved vias are excluded from old-loop removal and from `added_tracks` / `added_vias`.
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
