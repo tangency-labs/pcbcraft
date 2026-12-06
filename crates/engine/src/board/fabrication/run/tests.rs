@@ -322,16 +322,10 @@ fn captured_fabrication_run_refuses_missing_or_unsupported_inputs() {
 
     // Selecting one of two same-side mask layers plots only that layer's artwork.
     let point = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
-    s.apply(
-        ADD_DRAWING,
-        &json!({"layer":masks[0],"closed":false,"points":[point(1_000_000,1_000_000),point(2_000_000,1_000_000)],"expected_revision":s.revision()}),
-    )
-    .unwrap();
-    s.apply(
-        ADD_DRAWING,
-        &json!({"layer":masks[1],"closed":false,"points":[point(3_000_000,3_000_000),point(4_000_000,3_000_000)],"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    let mask_a = [point(1_000_000, 1_000_000), point(2_000_000, 1_000_000)];
+    let mask_b = [point(3_000_000, 3_000_000), point(4_000_000, 3_000_000)];
+    s.apply(ADD_DRAWING, &json!({"layer":masks[0],"closed":false,"stroke_nm":100_000,"points":mask_a,"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_DRAWING, &json!({"layer":masks[1],"closed":false,"stroke_nm":100_000,"points":mask_b,"expected_revision":s.revision()})).unwrap();
     let mut one_mask = content.clone();
     one_mask["gerber_layers"] = json!([masks[0]]);
     set_recipe(&mut s, &one_mask);
@@ -414,7 +408,7 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     // A live board edit + repour replaces the shared fill cache's board pointer and slot, yet
     // the pre-edit capture still generates byte-identical pours, headers and record.
     let stroke = [point(1, 1), point(2, 1)];
-    s.apply(ADD_DRAWING, &json!({"layer":silk,"closed":false,"points":stroke,"expected_revision":revision})).unwrap();
+    s.apply(ADD_DRAWING, &json!({"layer":silk,"closed":false,"stroke_nm":100_000,"points":stroke,"expected_revision":revision})).unwrap();
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
     assert_eq!(captured.generate().unwrap(), reference);
     let post_edit = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), Some(&completed), fixed_clock).unwrap().generate().unwrap();
