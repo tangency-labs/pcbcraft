@@ -1783,10 +1783,12 @@ impl PcbApp {
                 }
                 pcbcraft_chrome::automation::region(ui, format!("canvas:{}", id.0), uncovered, matches!(self.dialog, Dialog::None));
                 if self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board) {
-                    if let Some(view) = self.views.view_mut(id)
-                        && view.camera.set_uncovered(canvas, uncovered)
-                    {
-                        ui.ctx().request_repaint();
+                    if let Some(view) = self.views.view_mut(id) {
+                        let settled = view.camera.set_uncovered(canvas, uncovered);
+                        let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
+                        if settled || cleared {
+                            ui.ctx().request_repaint();
+                        }
                     }
                     if matches!(self.dialog, Dialog::None) {
                         self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance);

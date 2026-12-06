@@ -7,12 +7,16 @@ use pcbcraft_engine::{
     board::{
         clipboard::BoardSelection,
         drc::{CheckSource, Kind, Report},
-        view::{BoardTarget, BoardView},
+        setup::LayerPurpose,
+        view::{BoardTarget, BoardView, CopperLayers},
     },
     schematic::Point,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+
+/// Concise hint shown when a finding has finite geometry but no uncovered canvas area to frame it.
+const NARROW_PANE_HINT: &str = "Narrow view: collapse or move panels to frame the finding.";
 
 /// The last check this view ran, with the revision and board it describes.
 #[derive(Debug)]
@@ -34,6 +38,8 @@ pub(super) struct Drc {
     generation: u64,
     waiting: bool,
     notice: Option<String>,
+    hidden_layers_hint: Option<String>,
+    deferred_frame_hint: bool,
 }
 
 impl Default for Drc {
@@ -49,6 +55,8 @@ impl Default for Drc {
             generation: 0,
             waiting: false,
             notice: None,
+            hidden_layers_hint: None,
+            deferred_frame_hint: false,
         }
     }
 }
@@ -105,6 +113,7 @@ impl Drc {
         self.waiting = true;
         self.notice = None;
         self.focus = None;
+        self.clear_focus_hints();
         self.open = true;
         self.collapsed = false;
         Ok(())
@@ -116,6 +125,7 @@ impl Drc {
             self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
             self.notice = Some("Check canceled".into());
+            self.clear_focus_hints();
             self.queue.cancel();
         }
     }
@@ -124,6 +134,10 @@ impl Drc {
     pub(super) fn poll(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
         if let Some(ran) = &mut self.result {
             ran.outdated = !ran.source.is_current(session);
+            if ran.outdated {
+                self.hidden_layers_hint = None;
+                self.deferred_frame_hint = false;
+            }
         }
         if self.waiting && !self.queue.current(session, target) {
             self.cancel();
@@ -135,6 +149,7 @@ impl Drc {
             && completion.id == self.generation
         {
             self.waiting = false;
+            self.clear_focus_hints();
             if Some(completion.source.target()) != target || !completion.source.is_current(session) {
                 self.notice = Some("Board changed; check discarded".into());
             } else {
@@ -149,6 +164,44 @@ impl Drc {
             }
         }
         self.queue.busy() || changed
+    }
+
+    /// Discard any read-only focus cues (hidden-layer warning and deferred-frame hint).
+    fn clear_focus_hints(&mut self) {
+        self.hidden_layers_hint = None;
+        self.deferred_frame_hint = false;
+    }
+
+    /// Record read-only cues for the most recently focused finding.
+    fn set_focus_hints(&mut self, hidden_layers_hint: Option<String>, deferred_frame_hint: bool) {
+        self.hidden_layers_hint = hidden_layers_hint;
+        self.deferred_frame_hint = deferred_frame_hint;
+    }
+
+    /// Clear the deferred-frame hint once the camera is no longer waiting for uncovered space.
+    /// Returns true when the hint transitioned from shown to cleared so callers can repaint.
+    pub(super) fn clear_deferred_frame_hint(&mut self) -> bool {
+        std::mem::take(&mut self.deferred_frame_hint)
+    }
+
+    /// Status-bar focus cues shown only while the DRC card is collapsed, so expanded cards keep
+    /// one copy of each cue inside the card without duplicating labels in the status bar.
+    pub(super) fn collapsed_focus_hint(&self, board: Option<BoardTarget>, revision: u64, frame_pending: bool) -> Option<String> {
+        if !self.open || !self.collapsed {
+            return None;
+        }
+        let ran = self.result.as_ref()?;
+        if Some(ran.source.target()) != board || ran.source.revision() != revision || ran.outdated {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(hint) = &self.hidden_layers_hint {
+            parts.push(hint.as_str());
+        }
+        if self.deferred_frame_hint && frame_pending {
+            parts.push(NARROW_PANE_HINT);
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     /// Whether Escape should cancel an outstanding check in the focused view.
@@ -204,6 +257,7 @@ impl Drc {
     pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, view: crate::ViewId) -> Action {
         if !self.open {
             self.rect = Rect::NOTHING;
+            self.clear_focus_hints();
             return Action::None;
         }
         let mut action = Action::None;
@@ -256,6 +310,14 @@ impl Drc {
                 units::label(report.rules.edge_clearance_nm, unit),
                 units::label(report.rules.min_annular_ring_nm, unit),
             )));
+            if current {
+                if let Some(hint) = &self.hidden_layers_hint {
+                    ui.label(shell::dim(hint));
+                }
+                if self.deferred_frame_hint {
+                    ui.label(shell::dim(NARROW_PANE_HINT));
+                }
+            }
             egui::ScrollArea::vertical().id_salt("board_drc_list").max_height(320.).show(ui, |ui| {
                 for (index, violation) in report.violations.iter().enumerate() {
                     let text = format!("{} · {}", label(violation.kind), violation.message);
@@ -277,6 +339,7 @@ impl Drc {
         }
         if close {
             self.cancel();
+            self.clear_focus_hints();
             self.open = false;
             self.rect = Rect::NOTHING;
         }
@@ -310,24 +373,112 @@ fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
     selection
 }
 
+/// Collect the display names of currently hidden layers containing any resolved object from a
+/// finding's reported addresses, in the board's layer catalog order. Tracks, arc tracks, zones
+/// and drawings check their own layer; pads (`owner:pad`) check [`crate::board_canvas::pad_visible`];
+/// vias count as hidden only when every copper layer on the board is hidden.
+fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeSet<String>) -> Vec<String> {
+    if hidden.is_empty() || items.is_empty() {
+        return Vec::new();
+    }
+    let mut owner_ids = BTreeSet::new();
+    let mut owner_pads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    for item in items {
+        if let Some((owner, suffix)) = item.split_once(':') {
+            if board.footprint_locked(owner).is_some()
+                && !suffix.starts_with("slot:")
+                && !suffix.starts_with("np_slot:")
+                && !suffix.starts_with("hole:")
+                && !suffix.starts_with("npth:")
+            {
+                owner_ids.insert(owner.to_owned());
+                owner_pads.entry(owner).or_default().push(suffix);
+            }
+        } else if board.footprint_locked(item).is_none()
+            && let Ok(id) = Uuid::parse_str(item)
+        {
+            ids.insert(id);
+        }
+    }
+    let layers = board.layers();
+    let copper_layers: Vec<Uuid> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let all_copper_hidden = !copper_layers.is_empty() && copper_layers.iter().all(|id| hidden.contains(&id.to_string()));
+    let mut hidden_ids = BTreeSet::new();
+    if !owner_ids.is_empty() {
+        for footprint in board.footprints_for_ids(&owner_ids) {
+            for pad_number in owner_pads.get(footprint.id.as_str()).into_iter().flatten() {
+                for pad in footprint.pads.iter().filter(|pad| pad.number == *pad_number) {
+                    if !crate::board_canvas::pad_visible(pad, board, hidden) {
+                        match &pad.copper_layers {
+                            Some(CopperLayers::Resolved { layers: pad_layers, .. }) => {
+                                hidden_ids.extend(pad_layers.iter().copied().filter(|id| hidden.contains(&id.to_string())));
+                            }
+                            Some(CopperLayers::Unconfigured { .. }) => {}
+                            None if all_copper_hidden => hidden_ids.extend(copper_layers.iter().copied()),
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !ids.is_empty() {
+        for track in board.tracks().iter().filter(|track| ids.contains(&track.id)) {
+            if hidden.contains(&track.layer.to_string()) {
+                hidden_ids.insert(track.layer);
+            }
+        }
+        for arc in board.arc_tracks().iter().filter(|arc| ids.contains(&arc.id)) {
+            if hidden.contains(&arc.layer.to_string()) {
+                hidden_ids.insert(arc.layer);
+            }
+        }
+        for zone in board.zones().iter().filter(|zone| ids.contains(&zone.id)) {
+            if hidden.contains(&zone.layer.to_string()) {
+                hidden_ids.insert(zone.layer);
+            }
+        }
+        for drawing in board.drawings_for_ids(&ids) {
+            if hidden.contains(&drawing.layer.to_string()) {
+                hidden_ids.insert(drawing.layer);
+            }
+        }
+        if all_copper_hidden && board.vias().iter().any(|via| ids.contains(&via.id)) {
+            hidden_ids.extend(copper_layers.iter().copied());
+        }
+    }
+    if hidden_ids.is_empty() {
+        return Vec::new();
+    }
+    layers.into_iter().filter(|layer| hidden_ids.contains(&layer.id)).map(|layer| layer.name).collect()
+}
+
 impl crate::PcbApp {
     /// Select a finding's objects in the active board view, which owns the results card, and
-    /// frame them with Zoom to selection's margin and zoom limits. The editable selection keeps
-    /// only what the view's selection filters allow, with the click path's status hint naming any
-    /// excluded categories; framing and the report highlight still cover every object. When none of them has bounded
-    /// geometry on the board, center on the finding's representative point instead. While a
-    /// canvas tool owns the view the selection is left to that tool and only the camera moves.
-    /// Peer views keep their cameras. A result that is out of date, addresses another board or
-    /// was replaced is refused with a status message, leaving the camera and selection alone.
-    /// The project, its revision and history never change.
+    /// frame their exact reported bounds with Zoom to selection's margin and zoom limits. The
+    /// editable selection keeps only what the view's selection filters allow, with the click
+    /// path's status hint naming any excluded categories; framing and the report highlight still
+    /// cover every object. When bounded objects cannot be framed immediately because floating
+    /// panels leave no uncovered canvas, queue a deferred frame request and show a narrow-view
+    /// hint; center on the representative point only when the finding has no bounded geometry.
+    /// Hidden layers involved in the finding are surfaced as a read-only cue without unhiding
+    /// them. While a canvas tool owns the view the selection is left to that tool and only the
+    /// camera moves. Peer views keep their cameras. A result that is out of date, addresses
+    /// another board or was replaced is refused with a status message, leaving the camera and
+    /// selection alone. The project, its revision and history never change.
     pub(super) fn focus_drc_finding(&mut self, at: Point, board: BoardTarget, index: usize) {
         let source = self.views.active.id();
-        let resolved = match (
+        let (resolved, bounds, hidden_layers) = match (
             self.views.active.board.target == Some(board),
             self.session.project().and_then(|project| project.board_view(board)),
             self.views.active.board.drc.finding_items(&self.session, board, index),
         ) {
-            (true, Some(view), Some(items)) => finding_selection(items, view),
+            (true, Some(view), Some(items)) => (
+                finding_selection(items, view),
+                self.views.active.camera.board_finding_bounds(view, items),
+                finding_hidden_layers(items, view, &self.views.active.board.hidden_layers),
+            ),
             _ => {
                 self.message = Some("This check is out of date. Run it again to inspect the finding.".into());
                 return;
@@ -337,7 +488,7 @@ impl crate::PcbApp {
             && let Some(view) = self.session.project().and_then(|project| project.board_view(board))
         {
             // Framing and the highlight cover the whole finding; editing honours the filters.
-            let mut editable = resolved.clone();
+            let mut editable = resolved;
             let filters = self.views.active.filters;
             let excluded = filters.retain_board(view, &mut editable);
             self.select_board_items(editable);
@@ -346,11 +497,14 @@ impl crate::PcbApp {
         // The report highlight replaces the selection broadcast, so peers do not follow it.
         self.views.probe_drc_finding(source, board, index, &self.session);
         let camera = &mut self.views.active.camera;
-        let framed =
-            self.session.project().and_then(|project| project.board_view(board)).is_some_and(|view| camera.zoom_to_board_selection(view, &resolved));
-        if !framed {
+        let deferred_frame = if bounds.is_finite() {
+            if camera.frame_bounds(bounds) { false } else { camera.request_frame(bounds) }
+        } else {
             camera.center_on(at);
-        }
+            false
+        };
+        let hidden_hint = (!hidden_layers.is_empty()).then(|| format!("Finding includes objects on hidden layer(s): {}.", hidden_layers.join(", ")));
+        self.views.active.board.drc.set_focus_hints(hidden_hint, deferred_frame);
     }
 }
 
@@ -415,5 +569,132 @@ mod tests {
         assert!(first.result.as_ref().unwrap().outdated);
         assert!(first.markers(Some(target)).is_empty());
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
+    }
+
+    /// Mechanical opening addresses (`slot:N`, `np_slot:N`, `hole:N`, `npth:N`) and pad addresses
+    /// frame only their referenced sub-feature, while bare footprints and out-of-range indices
+    /// fall back to the whole footprint extent.
+    #[test]
+    fn board_finding_bounds_resolves_pads_openings_and_falls_back_cleanly() {
+        use pcbcraft_engine::board::{
+            definition::{CURRENT_FORMAT, CircularNpth},
+            slot::MechanicalSlot,
+        };
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut definition = (*session.libraries().footprint("basic-components", "resistor-0402", 4).unwrap()).clone();
+        definition.format = CURRENT_FORMAT.into();
+        definition.library = "parts-demo".into();
+        definition.id = "openings-wide".into();
+        definition.revision = 1;
+        definition.pads[0].center = Point { x_nm: -20_000_000, y_nm: 0 };
+        definition.pads[1].center = Point { x_nm: 20_000_000, y_nm: 0 };
+        definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 15_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() });
+        definition.mechanical_slots.push(MechanicalSlot {
+            center: Point { x_nm: 0, y_nm: -15_000_000 },
+            width_nm: 1_000_000,
+            length_nm: 4_000_000,
+            rotation_mdeg: 0,
+            mounting_mask: false,
+            opposite_mask: false,
+        });
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/openings-wide.json".into(), serde_json::to_string(&definition).unwrap()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"openings-wide","documents":documents})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().next().unwrap().id();
+        session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({
+                    "component":component,"library":"parts-demo","definition":"openings-wide","definition_revision":1,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        session
+            .apply(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let fp = board.footprint_ids().next().unwrap();
+        let camera = crate::canvas_camera::Camera::board();
+
+        let whole = camera.board_finding_bounds(board, std::slice::from_ref(&fp));
+        let pad1 = camera.board_finding_bounds(board, &[format!("{fp}:1")]);
+        let slot1 = camera.board_finding_bounds(board, &[format!("{fp}:slot:1")]);
+        let np_slot1 = camera.board_finding_bounds(board, &[format!("{fp}:np_slot:1")]);
+        let hole1 = camera.board_finding_bounds(board, &[format!("{fp}:hole:1")]);
+        let npth1 = camera.board_finding_bounds(board, &[format!("{fp}:npth:1")]);
+        assert!(pad1.is_finite() && pad1.width() < whole.width() / 4.0);
+        assert!(slot1.is_finite() && slot1 == np_slot1 && slot1.height() < whole.height() / 4.0);
+        assert!(hole1.is_finite() && hole1 == npth1 && hole1.height() < whole.height() / 4.0);
+        assert!(slot1.contains(camera.screen(Point { x_nm: 0, y_nm: -15_000_000 }, Rect::ZERO)));
+        assert!(hole1.contains(camera.screen(Point { x_nm: 0, y_nm: 15_000_000 }, Rect::ZERO)));
+        for fallback in [format!("{fp}:99"), format!("{fp}:slot:0"), format!("{fp}:slot:2"), format!("{fp}:hole:2"), format!("{fp}:npth:2")] {
+            assert_eq!(camera.board_finding_bounds(board, &[fallback]), whole);
+        }
+        assert!(!camera.board_finding_bounds(board, &[]).is_finite());
+    }
+
+    /// Hidden-layer detection reports tracks, arc tracks, zones, drawings, pads and vias (when
+    /// all copper layers are hidden) in board layer order, omitting visible objects.
+    #[test]
+    fn finding_hidden_layers_covers_copper_pads_vias_and_graphics() {
+        use pcbcraft_engine::board::arc::{ArcTrack, Direction, SET_ARCS};
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let layers = session.project().unwrap().board_view(target).unwrap().layers();
+        let top = layers.iter().find(|layer| layer.name == "Top").unwrap().id;
+        let bottom = layers.iter().find(|layer| layer.name == "Bottom").unwrap().id;
+        let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        session
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"layer":bottom.to_string(),"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let arc = ArcTrack {
+            id: Uuid::from_u128(0xa11c),
+            layer: bottom,
+            width_nm: 250_000,
+            center: Point { x_nm: 10_000_000, y_nm: 10_000_000 },
+            start: Point { x_nm: 15_000_000, y_nm: 10_000_000 },
+            end: Point { x_nm: 10_000_000, y_nm: 15_000_000 },
+            direction: Direction::Clockwise,
+        };
+        session.apply(SET_ARCS, &json!({"board":target.board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+        session
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &json!({"at":{"x_nm":0,"y_nm":5_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({"layer":outline.to_string(),"closed":false,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0}],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let track_id = board.tracks()[0].id.to_string();
+        let arc_id = board.arc_tracks()[0].id.to_string();
+        let via_id = board.vias()[0].id.to_string();
+        let drawing_id = board.drawings()[0].id.to_string();
+
+        let only_bottom = BTreeSet::from([bottom.to_string()]);
+        assert_eq!(finding_hidden_layers(&[track_id.clone()], board, &only_bottom), vec!["Bottom"]);
+        assert_eq!(finding_hidden_layers(&[arc_id], board, &only_bottom), vec!["Bottom"]);
+        assert!(finding_hidden_layers(&[via_id.clone()], board, &only_bottom).is_empty(), "via stays visible while Top is shown");
+        let both_copper = BTreeSet::from([top.to_string(), bottom.to_string()]);
+        assert_eq!(finding_hidden_layers(&[via_id], board, &both_copper), vec!["Top", "Bottom"]);
+        let hidden_outline = BTreeSet::from([outline.to_string()]);
+        assert_eq!(finding_hidden_layers(&[drawing_id], board, &hidden_outline), vec!["Board Outline"]);
+        assert!(finding_hidden_layers(&[track_id], board, &BTreeSet::new()).is_empty());
     }
 }

@@ -1928,6 +1928,13 @@ impl PcbApp {
                     }
                     if !empty {
                         ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, self.session.revision())));
+                        if let Some(hint) = self.views.active.board.drc.collapsed_focus_hint(
+                            self.views.active.board.target,
+                            self.session.revision(),
+                            self.views.active.camera.has_pending_frame(),
+                        ) {
+                            ui.label(dim(hint));
+                        }
                     }
                     if let Some(status) = self.views.active.board.fills.status() {
                         ui.add(egui::Label::new(dim(status)).truncate());
