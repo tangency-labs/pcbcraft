@@ -5,8 +5,85 @@ use super::{
     graph::{Graph, GraphBuilder},
 };
 use crate::Project;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, Weak},
+};
 use uuid::Uuid;
+
+// Full record/graph validations on this thread, so tests can prove a path never rebuilds
+// the graph.
+#[cfg(test)]
+thread_local! {
+    pub(super) static RECORD_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Evidence from a successful ordinary validation of the immutable, non-pair registry
+/// inputs. Keeping weak identities prevents a proof from retaining obsolete project data.
+#[derive(Clone, Debug)]
+struct RecordsProof {
+    records: Weak<Vec<super::Record>>,
+    sheets: Weak<Vec<crate::sheets::SchematicSheet>>,
+    units: Weak<BTreeMap<(u64, String), u64>>,
+    components: Weak<BTreeMap<u64, crate::schematic::PartInstance>>,
+    classes: Weak<crate::net_classes::Catalog>,
+    project: Uuid,
+    scope: super::Scope,
+    circuit_use: Option<Uuid>,
+}
+
+impl RecordsProof {
+    /// Pair rows, project names and storage paths are not inputs to record/graph validation.
+    fn new(registry: &Registry, project: &Project) -> Self {
+        Self {
+            records: Arc::downgrade(&registry.records),
+            sheets: Arc::downgrade(&project.sheets),
+            units: Arc::downgrade(&project.units),
+            components: Arc::downgrade(&project.components),
+            classes: Arc::downgrade(&project.net_classes),
+            project: project.id,
+            scope: project.net_scope(),
+            circuit_use: project.circuit_use,
+        }
+    }
+
+    /// Compare the exact validation inputs; no graph traversal or content hashing.
+    fn matches(&self, next: &Self) -> bool {
+        self.records.ptr_eq(&next.records)
+            && self.sheets.ptr_eq(&next.sheets)
+            && self.units.ptr_eq(&next.units)
+            && self.components.ptr_eq(&next.components)
+            && self.classes.ptr_eq(&next.classes)
+            && self.project == next.project
+            && self.scope == next.scope
+            && self.circuit_use == next.circuit_use
+    }
+}
+
+/// A disposable proof, independently owned by each snapshot so history or background Save
+/// cannot overwrite another snapshot's evidence. Access never holds the lock during graph work.
+#[derive(Debug, Default)]
+pub(crate) struct RecordsProofCache(Mutex<Option<RecordsProof>>);
+
+impl Clone for RecordsProofCache {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(self.0.lock().ok().and_then(|proof| proof.clone())))
+    }
+}
+
+impl RecordsProofCache {
+    /// Check if the retained proof applies to the exact immutable record/graph ingredients.
+    fn contains(&self, proof: &RecordsProof) -> bool {
+        self.0.lock().is_ok_and(|stored| stored.as_ref().is_some_and(|stored| stored.matches(proof)))
+    }
+
+    /// Remember only a successful full validation.
+    fn remember(&self, proof: RecordsProof) {
+        if let Ok(mut stored) = self.0.lock() {
+            *stored = Some(proof);
+        }
+    }
+}
 
 /// Zero-allocation byte counter used to meter compact JSON size against [`MAX_REGISTRY_BYTES`].
 struct ByteCounter<'a>(&'a mut usize);
@@ -51,8 +128,7 @@ pub(crate) struct RegistryValidation {
     id_error: bool,
     numbers: BTreeSet<u32>,
     number_error: bool,
-    pair_members: BTreeSet<Uuid>,
-    prev_pair: Option<Uuid>,
+    pairs: super::pairs::PairValidation,
     graph_builder: GraphBuilder,
     graph: Option<Graph>,
     assigned: BTreeSet<usize>,
@@ -98,6 +174,11 @@ impl RegistryValidation {
 
     /// Advance one validation or byte-metering step, returning `Ok(true)` when complete.
     pub(crate) fn step(&mut self, registry: &Registry, project: &Project) -> Result<bool, String> {
+        self.step_with_graph(registry, project, None)
+    }
+
+    /// Reuse an exact graph from reconciliation when the caller already built it.
+    fn step_with_graph(&mut self, registry: &Registry, project: &Project, graph: Option<&Graph>) -> Result<bool, String> {
         match self.phase {
             0 => {
                 if registry.records.len() > MAX_RECORDS || (!registry.records.is_empty() && !project.has_sheet_occurrences()) {
@@ -142,18 +223,22 @@ impl RegistryValidation {
             }
             2 => {
                 if let Some(pair) = registry.pairs.get(self.cursor) {
-                    super::pairs::validate_pair(pair, &self.ids, &mut self.pair_members, &mut self.prev_pair)?;
+                    self.pairs.row(pair, |id| self.ids.contains(&id))?;
                     self.cursor += 1;
                 } else {
                     self.cursor = 0;
-                    self.pair_members.clear();
+                    self.pairs = Default::default();
                     self.finish_id_checks()?;
                     self.phase = 3;
                 }
             }
             3 => {
-                if let Some(graph) = self.graph_builder.step(project)? {
-                    self.graph = Some(graph);
+                if graph.is_some() || {
+                    self.graph = self.graph_builder.step(project)?;
+                    self.graph.is_some()
+                } {
+                    #[cfg(test)]
+                    RECORD_VALIDATIONS.with(|count| count.set(count.get() + 1));
                     self.cursor = 0;
                     self.substep = 0;
                     self.item_index = 0;
@@ -171,7 +256,7 @@ impl RegistryValidation {
                 match self.substep {
                     0 => {
                         record.authored_intent.validate_reference(Some(record.id), |id| self.ids.contains(&id))?;
-                        let graph = self.graph.as_ref().ok_or("missing electrical graph during net registry validation")?;
+                        let graph = graph.or(self.graph.as_ref()).ok_or("missing electrical graph during net registry validation")?;
                         if record.fallbacks.len() > 3
                             || record.lineage.len() > MAX_RECORDS
                             || record.anchors().collect::<BTreeSet<_>>().len() != record.fallbacks.len() + 1
@@ -316,9 +401,11 @@ impl RegistryValidation {
                 }
             }
             5 => {
-                let graph = self.graph.take().ok_or("missing electrical graph during net numbering validation")?;
+                let owned_graph = self.graph.take();
+                let graph = graph.or(owned_graph.as_ref()).ok_or("missing electrical graph during net numbering validation")?;
                 self.ids.clear();
                 super::numbering::plan(registry, &graph.networks)?;
+                project.net_records_proof.remember(RecordsProof::new(registry, project));
                 self.meter_bytes = b"{\"records\":[".len();
                 self.cursor = 0;
                 self.meter_encoding = RecordEncoding::default();
@@ -415,6 +502,53 @@ impl Registry {
         Ok(())
     }
 
+    /// Pair-only work can neither alter nor re-prove this graph on the browser input loop.
+    /// Every admitted snapshot gets its proof from decoding or normal edit publication.
+    /// An unsupported source without proof is refused, not silently rubber-stamped.
+    pub(crate) fn require_records_proof(&self, project: &Project) -> Result<(), String> {
+        if self.records.len() > MAX_RECORDS || (!self.records.is_empty() && !project.has_sheet_occurrences()) {
+            return Err("Net registry requires adopted occurrences and a bounded record count.".into());
+        }
+        if self.records.is_empty() || self.has_records_proof(project) {
+            return Ok(());
+        }
+        Err("Pair edits require a validated source net registry.".into())
+    }
+
+    /// Check for evidence that this exact non-pair graph/registry input was validated.
+    pub(super) fn has_records_proof(&self, project: &Project) -> bool {
+        project.net_records_proof.contains(&RecordsProof::new(self, project))
+    }
+
+    /// Validate `project` after an edit of its net-class catalog. When `before` holds a records
+    /// proof for exactly the same records, sheets, units, components, project, scope and circuit
+    /// use, the catalog is the only changed input, so only class bindings are re-verified (a
+    /// dangling binding is still refused) and no graph is built. Otherwise the registry is
+    /// validated in full.
+    pub(crate) fn validate_after_catalog_edit(&self, before: &Project, project: &Project) -> Result<(), String> {
+        let mut unchanged = RecordsProof::new(self, project);
+        unchanged.classes = Arc::downgrade(&before.net_classes);
+        if before.net_records_proof.contains(&unchanged) { self.revalidate_class_bindings(project) } else { self.validate(project) }
+    }
+
+    /// Re-verify only class bindings when the net-class catalog changed without altering
+    /// topology or net records, avoiding an O(project) graph rebuild on catalog edits.
+    pub(super) fn revalidate_class_bindings(&self, project: &Project) -> Result<(), String> {
+        if self.records.iter().any(|record| record.class_bindings.iter().any(|binding| project.net_classes.get(binding.class).is_none())) {
+            return Err("Invalid, dangling, duplicate or excessive net class bindings.".into());
+        }
+        project.net_records_proof.remember(RecordsProof::new(self, project));
+        Ok(())
+    }
+
+    /// Refresh the records proof against a graph already built by the transaction, without
+    /// repeating byte metering when the candidate has unchanged registry bytes.
+    pub(super) fn validate_records_against(&self, project: &Project, graph: &Graph) -> Result<(), String> {
+        let mut validation = RegistryValidation::default();
+        while validation.phase != 6 && !validation.step_with_graph(self, project, Some(graph))? {}
+        Ok(())
+    }
+
     /// Check the registry byte bound without rebuilding connectivity for a metadata-only edit.
     pub(super) fn validate_encoded_size(&self) -> Result<(), String> {
         let mut bytes = 0;
@@ -426,7 +560,85 @@ impl Registry {
     }
 }
 
+/// Incremental state for warming the warm connectivity graph's shared interface index before
+/// [`Project::pair_chooser_identity`] resolves label or port display names within a frame budget.
+#[derive(Default)]
+pub struct PairChooserInterfaceIndex {
+    builder: crate::schematic::wiring::OverviewIndexBuilder,
+}
+
 impl Project {
+    /// Re-key an existing proof after a checked voltage-only replacement. The caller changes
+    /// only validated authored intent and, for a class, its revision; anchors, lineage, class
+    /// identities and bindings do not change. Never establish a proof for an unproven source.
+    pub(super) fn carry_net_proof_after_intent_edit(&self, before: &Self) {
+        let next = RecordsProof::new(&self.net_registry, self);
+        let source =
+            RecordsProof { records: Arc::downgrade(&before.net_registry.records), classes: Arc::downgrade(&before.net_classes), ..next.clone() };
+        if before.net_records_proof.contains(&source) {
+            self.net_records_proof.remember(next);
+        }
+    }
+
+    /// Paper adoption changes only sheet page fields, never electrical inputs. Re-key an
+    /// already validated registry after that specific transformation, not after geometry edits.
+    pub(crate) fn carry_net_proof_after_paper_adoption(&self, before: &Self) {
+        let mut proof = RecordsProof::new(&self.net_registry, self);
+        let sheets = std::mem::replace(&mut proof.sheets, Arc::downgrade(&before.sheets));
+        if before.net_records_proof.contains(&proof) {
+            proof.sheets = sheets;
+            self.net_records_proof.remember(proof);
+        }
+    }
+
+    /// Number of identity rows available to a bounded, read-only pair chooser job.
+    pub fn pair_chooser_identity_count(&self) -> usize {
+        self.net_registry.records.len()
+    }
+
+    /// Read one persisted identity for the pair chooser without building a graph. Use the
+    /// existing display name when connectivity has been prepared, resolving label and port
+    /// anchors through the indexed interface map rather than scanning every interface group;
+    /// the stable ID and assigned presentation number remain usable on snapshots whose
+    /// disposable name cache is cold.
+    pub fn pair_chooser_identity(&self, index: usize) -> Option<(uuid::Uuid, bool, String)> {
+        let record = self.net_registry.records.get(index)?;
+        let active = matches!(record.state, State::Active {});
+        let name = if active {
+            self.named_graph
+                .get()
+                .and_then(|graph| {
+                    let endpoint = self.anchor_endpoint(&record.primary)?;
+                    let index = graph.overview_net_index(endpoint)?;
+                    graph.borrowed_net_name(index)
+                })
+                .map_or_else(|| record.generated_number.map_or_else(|| "Active net".into(), |n| format!("Net-{n:04}")), str::to_owned)
+        } else {
+            "Retained net".into()
+        };
+        Some((record.id, active, name))
+    }
+
+    /// Report whether reading [`Self::pair_chooser_identity`] at `index` needs the warm
+    /// connectivity graph's shared interface index populated first so frame-bounded choosers
+    /// can warm it incrementally via [`Self::step_pair_chooser_interface_index`].
+    pub fn pair_chooser_identity_needs_interface_index(&self, index: usize) -> bool {
+        let Some(record) = self.net_registry.records.get(index) else { return false };
+        if !matches!(record.state, State::Active {}) || !matches!(record.primary.kind, AnchorKind::Label | AnchorKind::Port) {
+            return false;
+        }
+        self.named_graph.get().is_some_and(|graph| !graph.has_overview_index())
+    }
+
+    /// Advance incremental construction of the warm connectivity graph's shared interface index
+    /// by at most `budget` endpoints or empty groups. Returns `(used, ready)` where `ready` is
+    /// `true` once [`Self::pair_chooser_identity`] can resolve label and port anchors without
+    /// populating the index synchronously.
+    pub fn step_pair_chooser_interface_index(&self, index: &mut PairChooserInterfaceIndex, budget: usize) -> (usize, bool) {
+        let Some(graph) = self.named_graph.get() else { return (0, true) };
+        graph.step_overview_index(&mut index.builder, budget)
+    }
+
     /// Inspect persistent and revision-derived addresses without promotion, allocation or edits.
     /// Derived membership remains in the ordinary netlist; each row here supplies a typed key.
     /// Explicit differential relationships appear only when stored.
@@ -434,7 +646,7 @@ impl Project {
         let graph = Graph::build(self)?;
         let electrical = self.electrical_connectivity();
         let mut active_ids = vec![None; graph.networks.len()];
-        for record in &self.net_registry.records {
+        for record in self.net_registry.records.iter() {
             if matches!(record.state, State::Active {})
                 && let Some(index) = graph.network(&record.primary)
             {
@@ -472,7 +684,7 @@ impl Project {
             return Ok(ids);
         }
         let graph = Graph::build(self)?;
-        for record in &self.net_registry.records {
+        for record in self.net_registry.records.iter() {
             if !matches!(record.state, State::Active {}) {
                 continue;
             }
@@ -543,7 +755,7 @@ mod tests {
         let first_id = registry.records[0].id;
         let second_id = registry.records[1].id;
         assert!(first_id < second_id);
-        registry.records.swap(0, 1);
+        Arc::make_mut(&mut registry.records).swap(0, 1);
 
         let mut pair_id = Uuid::from_u128(1);
         while pair_id == first_id || pair_id == second_id {
@@ -583,7 +795,7 @@ mod tests {
 
         let bindings: Vec<_> =
             (0..BINDING_COUNT).map(|index| ClassBinding { class: Uuid::from_u128(1000 + index as u128), origin: first_id }).collect();
-        Arc::make_mut(&mut project.net_registry).records[0].class_bindings = bindings;
+        Arc::make_mut(&mut Arc::make_mut(&mut project.net_registry).records)[0].class_bindings = bindings;
 
         let mut validation = RegistryValidation::default();
         while !(validation.phase == 4 && validation.cursor == 0 && validation.substep == 1) {
@@ -601,11 +813,12 @@ mod tests {
         while !validation.step(&project.net_registry, &project).unwrap() {}
 
         let mut out_of_order = project.clone();
-        Arc::make_mut(&mut out_of_order.net_registry).records[0].class_bindings.swap(10, 11);
+        Arc::make_mut(&mut Arc::make_mut(&mut out_of_order.net_registry).records)[0].class_bindings.swap(10, 11);
         assert_eq!(out_of_order.net_registry.validate(&out_of_order).unwrap_err(), "Invalid, dangling, duplicate or excessive net class bindings.");
 
         let mut dangling_class = project.clone();
-        Arc::make_mut(&mut dangling_class.net_registry).records[0].class_bindings[BINDING_COUNT - 1].class = Uuid::from_u128(999_999);
+        Arc::make_mut(&mut Arc::make_mut(&mut dangling_class.net_registry).records)[0].class_bindings[BINDING_COUNT - 1].class =
+            Uuid::from_u128(999_999);
         assert_eq!(
             dangling_class.net_registry.validate(&dangling_class).unwrap_err(),
             "Invalid, dangling, duplicate or excessive net class bindings."
@@ -616,7 +829,7 @@ mod tests {
             missing_origin = Uuid::from_u128(missing_origin.as_u128() + 1);
         }
         let mut dangling_origin = project.clone();
-        Arc::make_mut(&mut dangling_origin.net_registry).records[0].class_bindings[BINDING_COUNT - 1].origin = missing_origin;
+        Arc::make_mut(&mut Arc::make_mut(&mut dangling_origin.net_registry).records)[0].class_bindings[BINDING_COUNT - 1].origin = missing_origin;
         assert_eq!(
             dangling_origin.net_registry.validate(&dangling_origin).unwrap_err(),
             "Invalid, dangling, duplicate or excessive net class bindings."
@@ -633,7 +846,7 @@ mod tests {
         let registry = Arc::make_mut(&mut project.net_registry);
         let second_id = registry.records[1].id;
         let anchor = registry.records[0].primary.clone();
-        registry.records[0].lineage = (0..LINEAGE_COUNT)
+        Arc::make_mut(&mut registry.records)[0].lineage = (0..LINEAGE_COUNT)
             .map(|index| Lineage {
                 snapshot: SourceCapture { capture_id: Uuid::from_u128(100 + index as u128), content_digest: "a".repeat(64) },
                 net: (index % 2 == 0).then_some(second_id),
@@ -663,5 +876,109 @@ mod tests {
             }
         }
         while !validation.step(&project.net_registry, &project).unwrap() {}
+    }
+
+    /// Warm-graph [`Project::pair_chooser_identity`] lookups for `AnchorKind::Label` and
+    /// `AnchorKind::Port` report when the shared interface index is cold, populate it within a
+    /// strict per-step budget via [`Project::step_pair_chooser_interface_index`], and match
+    /// `Connectivity::net_index_for_endpoint` display names across terminal, label and port nets.
+    #[test]
+    fn pair_chooser_identity_indexes_warm_label_and_port_anchors_incrementally() {
+        let mut session = Session::default();
+        session.apply("project.new", &serde_json::json!({})).unwrap();
+        let root = session.project().unwrap().sheet_target();
+        let mut pins = Vec::new();
+        for index in 0..2 {
+            let revision = session.revision();
+            session
+                .apply(crate::PLACE_RESISTOR, &serde_json::json!({"x_nm": index as i64 * 25_400_000, "y_nm": 0, "expected_revision": revision}))
+                .unwrap();
+            let id = session.project().unwrap().symbols().last().unwrap().id();
+            pins.push(serde_json::json!({"symbol": id, "terminal": "1"}));
+        }
+        let revision = session.revision();
+        session.apply(crate::CONNECT_PINS, &serde_json::json!({"from": pins[0], "to": pins[1], "expected_revision": revision})).unwrap();
+        let revision = session.revision();
+        session.apply(crate::nets::PROMOTE, &serde_json::json!({"anchor": pins[0], "expected_revision": revision})).unwrap();
+
+        let revision = session.revision();
+        session
+            .apply(
+                crate::net_labels::ADD,
+                &serde_json::json!({"sheet": root.id(), "name": "SIG_LBL", "style": "local", "x_nm": 0, "y_nm": 25_400_000, "expected_revision": revision}),
+            )
+            .unwrap();
+
+        let revision = session.revision();
+        session
+            .apply(
+                crate::hierarchy::CREATE_CHILD,
+                &serde_json::json!({"sheet": root.id(), "name": "Child", "x_nm": 50_800_000, "y_nm": 25_400_000, "expected_revision": revision}),
+            )
+            .unwrap();
+        let child = session.project().unwrap().sheets().nth(1).unwrap().target;
+        let revision = session.revision();
+        session
+            .apply(
+                crate::hierarchy::ADD_LABEL,
+                &serde_json::json!({"sheet": child.id(), "name": "SIG_PORT", "direction": "input", "x_nm": 0, "y_nm": 0, "expected_revision": revision}),
+            )
+            .unwrap();
+        let port_id = session.project().unwrap().sheets[1].labels[0].id;
+        let revision = session.revision();
+        session
+            .apply(
+                crate::nets::PROMOTE,
+                &serde_json::json!({"sheet": child.id(), "anchor": {"label": format!("label-{port_id}")}, "expected_revision": revision}),
+            )
+            .unwrap();
+
+        let base = (*session.snapshot().unwrap()).clone();
+        let terminal_idx = base.net_registry.records.iter().position(|r| r.primary.kind == AnchorKind::Terminal).unwrap();
+        let label_idx = base.net_registry.records.iter().position(|r| r.primary.kind == AnchorKind::Label).unwrap();
+        let port_idx = base.net_registry.records.iter().position(|r| r.primary.kind == AnchorKind::Port).unwrap();
+
+        // Cold named_graph never needs or steps the interface index.
+        let mut cold = base.clone();
+        cold.named_graph = Arc::default();
+        for index in 0..cold.pair_chooser_identity_count() {
+            assert!(!cold.pair_chooser_identity_needs_interface_index(index));
+        }
+        assert_eq!(cold.step_pair_chooser_interface_index(&mut PairChooserInterfaceIndex::default(), 1), (0, true));
+
+        // Warm named_graph with cold overview_interfaces needs incremental indexing only for
+        // Label/Port records, respects budget = 1 per step, and resolves exact display names.
+        let mut warm = base;
+        warm.named_graph = Arc::default();
+        let _ = warm.electrical_connectivity();
+        assert!(!warm.pair_chooser_identity_needs_interface_index(terminal_idx));
+        assert!(warm.pair_chooser_identity_needs_interface_index(label_idx));
+        assert!(warm.pair_chooser_identity_needs_interface_index(port_idx));
+
+        let mut builder = PairChooserInterfaceIndex::default();
+        let mut steps = 0;
+        loop {
+            let (used, ready) = warm.step_pair_chooser_interface_index(&mut builder, 1);
+            assert!(used <= 1);
+            steps += 1;
+            if ready {
+                break;
+            }
+            assert!(steps < 64, "interface indexing did not converge within bound");
+        }
+        assert!(steps >= 2);
+        assert!(!warm.pair_chooser_identity_needs_interface_index(label_idx));
+        assert!(!warm.pair_chooser_identity_needs_interface_index(port_idx));
+        assert_eq!(warm.step_pair_chooser_interface_index(&mut PairChooserInterfaceIndex::default(), 1), (0, true));
+
+        assert_eq!(warm.pair_chooser_identity(label_idx).unwrap().2, "SIG_LBL");
+        assert_eq!(warm.pair_chooser_identity(port_idx).unwrap().2, "SIG_PORT");
+        let graph = warm.named_graph.get().unwrap();
+        for (index, record) in warm.net_registry.records.iter().enumerate() {
+            let endpoint = warm.anchor_endpoint(&record.primary).unwrap();
+            let linear_row = graph.net_index_for_endpoint(endpoint).unwrap();
+            assert_eq!(graph.overview_net_index(endpoint), Some(linear_row));
+            assert_eq!(warm.pair_chooser_identity(index).unwrap().2, graph.borrowed_net_name(linear_row).unwrap());
+        }
     }
 }

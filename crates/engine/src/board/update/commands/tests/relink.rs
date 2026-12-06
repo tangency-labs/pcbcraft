@@ -324,7 +324,7 @@ fn relink_preserves_locked_board_only_footprint() {
     let mut snapshot = session.project().unwrap().clone();
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
     let board_only_id = snapshot.board.footprints().iter().map(|footprint| footprint.id).max().unwrap_or(0) + 1;
-    let mut board_only = crate::board::Footprint::default_for(board_only_id, 0, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 }, 1);
+    let mut board_only = crate::board::Footprint::new(board_only_id, 0, 1, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 });
     board_only.board_reference = Some("H1".into());
     board_only.library = Some(package.library.clone());
     board_only.definition = package.id.clone();

@@ -340,6 +340,8 @@ fn role(record: &str) -> Result<LayerRole, String> {
         ["Soldermask", "Bot"] => LayerRole::BottomMask,
         ["Paste", "Top"] => LayerRole::TopPaste,
         ["Paste", "Bot"] => LayerRole::BottomPaste,
+        ["Glue", "Top"] => LayerRole::TopAdhesive,
+        ["Glue", "Bot"] => LayerRole::BottomAdhesive,
         ["Legend", "Top"] => LayerRole::TopSilkscreen,
         ["Legend", "Bot"] => LayerRole::BottomSilkscreen,
         ["Profile", "NP"] => LayerRole::Profile,

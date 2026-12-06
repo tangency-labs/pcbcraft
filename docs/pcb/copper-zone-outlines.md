@@ -51,9 +51,13 @@ Island area is shown in mm². Each committed change is one undoable transaction;
 the resulting fill is recalculated from the new saved intent.
 
 The stored net UUID follows the existing registry's anchored continuation after
-a split. If that identity becomes ambiguous or retired, Properties and inspection
-report that state. A zone never silently switches to another branch or merged
-identity. Choose another current net explicitly when that is the desired edit.
+a split. When an edit merges the zone's net into a fresh identity, or an
+ambiguity resolution retires the zone's provisional branch, the zone moves to
+the single successor that the registry records, in the same undoable edit. If the
+identity becomes ambiguous, or is retired without a successor, the zone keeps it,
+and Properties, inspection and DRC report that state; an ambiguous finding names
+the candidate nets. A zone never switches to one of several branches or to a net
+chosen by name. Choose another current net explicitly when that is the desired edit.
 
 With a zone, track, via or pad selected, choose **Net color…** in **Properties**
 to set the color for its active persistent net. The color follows that net's outlines and pours across
@@ -125,7 +129,11 @@ zone can absorb an enclosed clearance cut when it covers the cut's full envelope
 Any cut that may extend beyond the expanded material still goes through the
 normal Boolean path. A fill that exceeds
 the applicable geometry budget reports unavailable material. The pad count alone
-does not determine that budget.
+does not determine that budget. A failed fill names the zone and says what the
+geometry kernel refused: a result with more boundary segments than one profile
+may hold, or a boundary loop that does not close, with the gap's size in
+nanometres and its position in millimetres. A combined clearance cut that leaves such a gap is
+retried one cut at a time before the fill is reported unavailable.
 
 Native calculation uses the bounded snapshot worker pool. Browser fill and
 analytic zone checking use disposable same-build Web Workers, with cancellation,
@@ -171,8 +179,16 @@ Export never changes the fill: a zone that cannot be written within 100 nm of it
 such as a tiny clearance circle that would become a square, or whose edges come
 within about 2.4 µm of each other without meeting, such as a copper strip that
 narrow between two clearances or a notch whose sides are joined by a short floor,
-is refused with a message naming the zone's net and layer. A boundary that
-touches itself after rounding is also refused. Processing may move
+is refused. A boundary that touches itself after rounding is also refused. The
+refusal names the zone's UUID, net and layer, the rule that failed and a board
+location in millimetres (board coordinates, Y down): the offending feature when
+the check finds one, otherwise the middle of the island's bounds, which need not
+lie on the problem.
+DRC checks Gerber conversion for every retained island in the placement
+origin's frame and reports refusals as `zone_fabrication` findings. An export
+setup that specifies a different origin can shift rounding at half-nanometre
+ties. Changing the zone or moving nearby copper can remove the strip, notch
+or corner that caused the refusal. Processing may move
 each coordinate by 0.5 µm and must still leave 1 µm between edges that do not
 meet (§4.14.2); a coordinate moved by 0.5 µm on both axes travels up to 0.71 µm,
 so two edges need 1 + 2 × 0.71 = 2.41 µm. Only edges that share an end point,
@@ -214,6 +230,53 @@ unavailable without starting work; it is a query, so a read-only
 retained island count, `dropped` count and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). Neither command dirties native files or adds
 a document undo entry.
+
+### Fill geometry
+
+Pass `geometry: true` to `pcb.inspect_zone_fill` to read where the copper is.
+Without it the reply is unchanged. A ready result then also carries a
+`geometry` object, built from the same fill the counts describe; pending,
+unfilled and unavailable results carry none. The inspection still never starts
+a pour and leaves the revision, files and undo unchanged.
+
+`geometry.zones` lists each zone with returned copper as `id`, `net`, `layer`
+and `islands`. A zone fills one copper layer, so its entry is that layer's
+copper. Each island gives `index` (its position among the zone's retained
+islands), `bounds_nm`, `outer` (one loop) and `holes` (a list of loops). A loop
+is a list of pieces in board nanometres; each starts where the previous one
+ends, and the last closes on the first. A straight piece is `{start_nm}`; an
+arc is `{start_nm, center_nm, radius_nm, sweep_rad}`. The fill stores circular
+edges as exact arcs, so they are returned as arcs, not flattened into points.
+A positive sweep turns from +x toward +y. Outer loops turn the same way as a
+positive sweep and holes the opposite way. Coordinates are the fill's own
+values and need not be whole nanometres.
+
+These options apply only with `geometry: true`; without it they are refused:
+
+- `zones`: 1–256 zone UUIDs. A UUID that is not a zone on the addressed board
+  is refused. The counts still list every zone.
+- `region`: `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}`. Only islands whose
+  bounds touch the box, edges included, are returned. Islands are returned
+  whole, not clipped.
+- `max_points`: the most vertices to return, from 1 to 65,536 (default 16,384).
+  Each piece counts as one vertex.
+
+Zones come in fill order (higher priority first, then UUID) and islands in
+retained order. Selected islands are returned whole until the next one would
+exceed `max_points`; that island and every later selected island are omitted.
+`geometry` reports `max_points`, the returned `points`, `truncated` and
+`omitted_islands`, so a truncated reply is the same prefix every time. Narrowing
+`zones` or `region`, or raising `max_points`, often returns more, but not always:
+an island inside a hole of another island of the same zone is selected only
+together with it, and an island with more than 65,536 vertices never fits. Such
+islands can stay unreadable through this command even at the largest budget;
+`omitted_islands` counts them.
+
+`max_points` bounds the vertices, not the whole reply: island bounds and the
+status diagnostics add to it. The live editor checks the complete reply against
+its 16 MiB frame limit before sending it. An inspection over the limit is refused
+as `cap_exceeded` and changes nothing; lower `max_points` or narrow `zones` or
+`region` and ask again. Headless MCP replies have no frame limit.
 
 ## Holes in a zone outline
 

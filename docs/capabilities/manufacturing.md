@@ -12,6 +12,8 @@
   outline layers with aperture functions, including [poured copper zones](../pcb/copper-zone-outlines.md#fabrication-output)
   as conductor regions with exact arcs. The deterministic archive contains plated and, when
   present, [non-plated Excellon drill files](../manufacturing/drill-files.md) under portable names.
+  Boards with [via protection](../pcb/via-protection.md#fabrication-output) open the mask only
+  over uncovered via faces and add a `-Via-Protection.csv` schedule of protected vias.
 - **Gerber X3 assembly layers** are an optional deliverable of the same recipe and
   `pcb.export_fabrication` configuration. They are generated from the board snapshot, origin
   and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
@@ -56,7 +58,11 @@ or equal-sided C flashes. Rounded rectangles that qualify for aperture macros fl
 circular corners; others use polygon regions. If a macro core needs a fill but its outline
 could self-intersect and no exact fill is supported, export stops without a file set.
 A collapsed tiny rectangle can emit a retraced path with zero area. Mask uses outer-layer pads without process
-expansion; paste excludes through-hole pads. Persistent layer/width/via controls stay visible across PCB tabs, with
+expansion. Paste inherited from the copper land excludes through-hole pads; an explicit
+paste opening is exported on any pad, and a pad with
+[windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
+writes each opening separately instead of its land: a flash at right angles,
+otherwise a filled region for a rectangle and a round-ended stroke for an oval. Persistent layer/width/via controls stay visible across PCB tabs, with
 routing in Layout and alignment in its Modify menu.
 
 [Output recipes](../formats/native-project-storage.md#authored-output-recipes) can be saved,

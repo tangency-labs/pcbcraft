@@ -25,6 +25,18 @@ and stays in the list until removed. Empty and unavailable previews have
 placeholders; previews load in the background without opening or changing a project. Browser uploads have no reusable local path,
 so recent projects are desktop-only. Home does not automatically reopen a project.
 
+**Example projects** shows the bundled demos, the sensor node and the dual LED
+flasher described in [`examples/`](../examples/README.md), with a schematic
+preview and a one-line description. Home previews prefer a 3D board view when
+available, then a populated PCB layout, then the schematic. Desktop 3D thumbnails
+are cached on disk for later launches and regenerate when the project changes. They are built into the app, so they open
+offline on desktop and in the browser. Clicking a card opens a fresh, unsaved
+copy, after the usual unsaved-changes question if the open project has edits.
+Opening it starts clean, so browsing or closing it requires no save. After an
+edit, the usual unsaved-changes question applies. The copy has no location: the first **Save** asks where to keep it (in the
+browser, **Download Project…** saves it as a `.pc`), and the bundled example is
+never changed. Opening the same example again starts from the original.
+
 ## Net labels and power symbols
 
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
@@ -56,6 +68,13 @@ then right-click over stacked bodies and use **Select symbol** to choose a refer
 before dragging that part away. Warnings update after edits, undo and reopen
 without changing saved files or document history.
 
+MCP and other headless clients get the same warning from the read-only
+`schematic.check_overlaps` command, which groups the overlapping symbols on each
+sheet by the same body rule. It measures text inside a symbol's drawing by its
+anchor point only, so the canvas can also warn about symbol text that the command
+does not report. See
+[board and schematic commands](automation/board-commands.md#overlapping-symbols).
+
 ## Preferences and grid
 
 Wheel zoom moves through intermediate scales over a short transition in schematic,
@@ -70,6 +89,9 @@ using Fit or an explicit view command stops pending wheel movement. Fine grid
 marks fade near density changes while the coarser marks remain visible.
 
 To bring selected objects close up, choose **View → Zoom to selection**, or right-click on a schematic sheet and choose **Zoom to Selection**.
+To select and frame a symbol or footprint, double-click its Browser row, or
+right-click the row and choose **Zoom to Selection**. A net row with a wire on the
+sheet selects and frames one of the net's wires.
 The view frames the selected objects without the paper frame; one small object
 stops at 8× so its surroundings stay visible. It works for a schematic selection
 and for selected footprints, tracks, vias, zones and board graphics. **Zoom in**
@@ -119,6 +141,23 @@ keeps it; **Close** or Escape discards it. A project open that finishes while th
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
 
+On the desktop, the **Search commands** control at the right end of the ribbon, **File → Search
+Commands…** or **Ctrl+K** (also in the Parts Library and the definition editors) expands the
+control in place into a field that finds any command by its name or ID, with the matches directly
+below it. **Fit** stays beside the control in the schematic and PCB editors at every window width;
+the Net Inspector toggle is on **View → Panels**. It lists exactly what
+`list_commands` offers an AI assistant over the [live connection](mcp.md), view and window
+commands included. Type part of a name, move through the matches with **Up** and **Down**, then
+press **Enter** or click a match to run it; **Shift+Enter** runs it and keeps the box open, and
+**Tab** fills in the match's ID. **Esc** or a click outside closes the box without running
+anything, also when Enter arrives in the same frame. A
+command runs as it would through the live connection: it shares the window's Undo, and when it
+is refused (for example **New Project** while the open project has unsaved changes) the box
+stays open and says why. The window fills in what its own controls would: the current project
+revision, the focused view and sheet, and the wire auto-heal preference. A match marked
+**{ }** needs other values, typed as JSON after its ID: **Enter** on **Rename Project** fills
+in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames the project.
+
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
@@ -144,6 +183,11 @@ files or Undo.
 
 In PCB layout, wheel and pinch zoom go up to 64× for close inspection of copper
 and clearances. **Fit board** returns to the whole board.
+
+In desktop builds, the left end of the status bar names the open project and, for a saved
+project, its folder or archive path; hovering the name shows the full path. Two copies of the
+same project in different folders are therefore distinguishable without leaving the editor.
+An untitled project shows only its name, and the browser build always shows only its name.
 
 The right end of the bottom status bar shows the grid point under the pointer (**X**, **Y**,
 with Y increasing down), the **Grid** button and the display unit. Click the unit, or press
@@ -296,7 +340,7 @@ connection is refused while the mark remains. Q/Capture clears the previous
 selection and highlights. These edits support Undo/Redo and travel with copied
 parts and wires. Normal marks use dedicated blue theme ink; conflicts remain red.
 
-**Analyze → Electrical menu → No-connect check** lists intentional no-connects,
+**Analyze → ERC** runs the electrical rules check and lists intentional no-connects,
 unmarked unconnected pins and open wire ends, plus connected, missing or
 type-changed marker targets. Use **Show** to navigate to a target. Error ink
 identifies conflicting intent. A marker suppresses only its own unconnected-pin
@@ -304,8 +348,11 @@ or dangling-end warning; it never removes wires, changes the netlist or clears
 physical DRC violations. New wires and endpoint attachments at an X are blocked,
 including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
-This focused check does not implement the remaining type-conflict and power-driver
-ERC rules. See the [identity and storage contract](schematic/no-connect-markers.md).
+The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
+dialog hides its rows and says the schematic changed until you choose **Run again**.
+MCP reads the same report. The no-connect rule is the only ERC rule so far; it
+does not implement type-conflict or power-driver checks.
+See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
 
@@ -437,7 +484,17 @@ Its checkboxes also control symbols (including power/ground), wires, no-connect
 markers, local/global and hierarchical labels, text notes and sheets in the schematic, and footprints and board graphics in PCB layout. **All items** toggles
 the supported categories together; **Reset** enables them all. Categories without
 individual selection support are disabled. Filtering does not hide geometry or
-change connectivity. Turning a category off clears its edit selection and cancels
+change connectivity. When a click or a selection box reaches only objects the
+filters leave out, the status bar names the filters that excluded them, such as
+"Selection filters exclude footprints", or says "Every selection filter is off",
+and shows a **Reset filters** button that does what **Reset** does. The button
+sits at the right end of the status bar, so a long project name or hint truncates
+instead of hiding it. A Shift or Ctrl/Command click on a PCB reference label does
+not pick the label, so it shows no hint either. A box that
+selects some objects or a click on empty canvas shows no hint; the next click or
+box, starting a tool or paste, and any filter change clear it. The hint covers selection only: Pins and Pads are never
+named because a click on them inspects, a click that starts a wire from a pin
+shows none, and boxes never name Sheets because boxes do not select sheets. Turning a category off clears its edit selection and cancels
 unfinished gestures; explicit placement and drawing tools remain available.
 Each view retains its filters through workspace changes, splitting and detach/dock,
 and saved arrangements keep them in local application settings. The card's
@@ -961,7 +1018,14 @@ contact and via-mediated connections, even with a zero clearance rule. A board w
 reviewed connectivity uses its accepted terminal membership; pending schematic edits
 do not change that intent until accepted. Clearance remains a separate check, so
 direct pad contact can produce both a short and a clearance finding. Click a finding
-to center the view on its marker; the
+to select its objects in the view that owns the card and frame them with the Zoom to
+selection margin and zoom limit. Pads select their footprints. A finding without
+bounded objects, such as a missing outline, centers its marker instead. Split and
+detached views of the same board keep their cameras; schematic views still reveal the
+linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
+the objects the view's selection filters allow, while framing covers them all. It never
+changes the project, its revision or Undo history. Each row is a live target named
+`board_drc:{view}:finding:{index}`. The
 status bar shows the result, and an edit marks it out of date until **Run again**.
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard
@@ -1245,4 +1309,6 @@ hard bounds. Apply creates one undo step; Cancel leaves the board untouched, and
 **Use built-in defaults** removes the saved record. DRC reports the effective rules
 and any violations in existing copper. Rule edits make previous checks and route
 drafts out of date. See [board-rules.md](pcb/board-rules.md) for units, local size
-choices, provenance and file compatibility.
+choices, provenance and file compatibility. **Analyze → Rules → Differential pairs…**
+[authors pair intent](pcb/net-class-editor.md#differential-pairs) independently of board
+rules and does not change routing.

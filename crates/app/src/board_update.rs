@@ -596,20 +596,36 @@ fn mapping_label(package: Option<&Package>) -> String {
     )
 }
 
-/// Project typed changes into navigable rows without creating another mutable plan.
-/// Only a current preview carries choice IDs or assignment actions.
+/// Project typed changes and blockers into navigable rows without creating another mutable plan.
+/// Only a current preview carries choice IDs or assignment actions; each override conflict names
+/// the specific placed pad to reset.
 fn report_entries(preview: &BoardUpdateDifferences<'_>, choices: Option<&[ChangeChoice]>) -> Vec<ReportRow> {
     let mut rows = Vec::new();
     let editable = choices.is_some();
     let mut choices = choices.unwrap_or_default().iter();
-    for Blocker::MissingPackage { component } in &preview.changes.blockers {
-        let label = component_label(preview, *component);
-        rows.push(ReportRow::new(
-            form::Kind::Error,
-            format!("{label}: no footprint assigned."),
-            [*component],
-            editable.then(|| (*component, format!("Assign footprint to {label}"))),
-        ));
+    for blocker in &preview.changes.blockers {
+        match blocker {
+            Blocker::MissingPackage { component } => {
+                let label = component_label(preview, *component);
+                rows.push(ReportRow::new(
+                    form::Kind::Error,
+                    format!("{label}: no footprint assigned."),
+                    [*component],
+                    editable.then(|| (*component, format!("Assign footprint to {label}"))),
+                ));
+            }
+            Blocker::PadOverrideConflict { component, footprint, pads } => {
+                let label = component_label(preview, *component);
+                rows.extend(pads.iter().map(|pad| {
+                    ReportRow::new(
+                        form::Kind::Error,
+                        format!("Reset the board-local override on {label} (footprint-{footprint}) pad {pad} in Pad Properties."),
+                        [*component],
+                        None,
+                    )
+                }));
+            }
+        }
     }
     for change in &preview.changes.components {
         let (id, verb) = match change {

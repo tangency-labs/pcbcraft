@@ -29,6 +29,103 @@ fn plan(session: &mut Session) -> Value {
     result["board_update_preview"].clone()
 }
 
+/// Update PCB keeps a local override across a revision whose pad is unchanged.
+/// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
+#[test]
+fn revision_update_keeps_compatible_pad_overrides_and_refuses_changed_defaults() {
+    use crate::board::{
+        definition,
+        padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, SET_PAD_PROPERTIES},
+    };
+
+    let mut original = (*definition::basic_components("header-1x02-254").unwrap()).clone();
+    original.library = "override-review-fixture".into();
+    original.revision = 1;
+    let mut documents = serde_json::Map::new();
+    documents.insert(
+        "library.json".into(),
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":original.library,"name":"Override review fixture","license":original.license})
+            .to_string()
+            .into(),
+    );
+    for revision in 1..=3 {
+        let mut item = original.clone();
+        item.revision = revision;
+        item.name = format!("Header revision {revision}");
+        if revision == 3 {
+            item.pads[0].width_nm += 40_000;
+        }
+        documents.insert(
+            format!("footprints/header-1x02-254.r{revision}.json"),
+            String::from_utf8(definition::write_saved(&item).unwrap()).unwrap().into(),
+        );
+    }
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.execute("library.load_source", &json!({"source":"override-review","documents":documents})).unwrap();
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let component = session.project().unwrap().symbols()[0].component_id();
+    let assign = |session: &mut Session, definition_revision, mapping: Value| {
+        edit(
+            session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":original.library,"definition":original.id,
+            "definition_revision":definition_revision,"mapping":mapping}),
+        );
+    };
+    let mapping = json!({"1":"1","2":"2"});
+    assign(&mut session, 1, mapping.clone());
+    edit(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board = session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprint_ids().next().unwrap();
+    let placed = &session.project().unwrap().board.footprints()[0];
+    let expected_blockers = json!([{"kind":"pad_override_conflict","component":placed.component,"footprint":placed.id,"pads":["1"]}]);
+    let mut properties = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    edit(&mut session, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"1","properties":properties}));
+
+    let assert_blocked = |session: &mut Session| {
+        let reviewed = plan(session);
+        assert_eq!(reviewed["can_apply"], false);
+        assert_eq!(reviewed["changes"]["blockers"], expected_blockers);
+        let snapshot = session.snapshot().unwrap();
+        let revision = session.revision();
+        let error = session.apply(APPLY_UPDATE, &json!({"plan_token":reviewed["plan_token"],"expected_revision":revision})).unwrap_err().to_string();
+        assert!(error.contains(&footprint) && error.contains("pad 1"), "{error}");
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+    };
+
+    assign(&mut session, 2, json!({"1":"2","2":"1"}));
+    assert_blocked(&mut session);
+
+    assign(&mut session, 2, mapping.clone());
+    let reviewed = plan(&mut session);
+    assert_eq!(reviewed["can_apply"], true);
+    assert_eq!(reviewed["changes"]["blockers"], json!([]));
+    let before_apply = encode_documents(session.snapshot().unwrap()).unwrap();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":reviewed["plan_token"]}));
+    let accepted = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&accepted).unwrap();
+    assert_eq!(reopened.board.footprints()[0].definition_revision, 2);
+    let reopened_board = reopened.boards().next().unwrap();
+    assert_eq!(reopened_board.pad_properties(&footprint, "1").unwrap().effective, &properties);
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), accepted);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_apply);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), accepted);
+
+    assign(&mut session, 3, mapping);
+    assert_blocked(&mut session);
+}
+
 /// KiCad power markers still name their nets but only physical parts need packages.
 #[test]
 fn imported_power_symbols_do_not_need_board_packages() {
@@ -85,7 +182,7 @@ fn an_imported_pinless_component_can_complete_the_first_board_update() {
         "expected_revision":session.revision()
     });
     let error = session.apply(ASSIGN_FOOTPRINT, &assignment).unwrap_err();
-    assert!(error.to_string().contains("Map every terminal and pad exactly once"));
+    assert!(error.to_string().contains("missing pads 1, 2"), "{error}");
     assignment["unconnected_pads"] = json!(["1", "2"]);
     edit(&mut session, ASSIGN_FOOTPRINT, assignment);
     let reviewed = plan(&mut session);
@@ -363,7 +460,7 @@ fn selective_apply_rejects_duplicate_exclude_changes_without_cached_plan() {
     let revision = session.revision();
     let snapshot = session.snapshot().unwrap();
     assert!(session.cached_board_update().is_none());
-    let token = Uuid::new_v4().to_string();
+    let token = crate::fresh_id().unwrap().to_string();
     let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"exclude_changes":[1, 1],"expected_revision":revision})).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
     assert!(error.to_string().contains("unique positive board update change IDs"), "{error}");
@@ -483,7 +580,7 @@ fn selective_apply_protects_locked_footprint_and_accepts_independent_change() {
     assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":missing}]));
     let revision = session.revision();
     let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
-    assert!(refusal.to_string().contains("board update blockers"));
+    assert!(refusal.to_string().contains("package blockers"));
     assert_eq!(session.revision(), revision);
     assert_eq!(report["removal_safety"]["unblocked_removals"], 1, "the locked removal is checked, not blocked");
     let before = session.snapshot().unwrap();
@@ -534,7 +631,7 @@ fn selective_apply_preserves_locked_board_only_footprint() {
     let mut snapshot = session.project().unwrap().clone();
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
     let board_only_id = snapshot.board.footprints().iter().map(|footprint| footprint.id).max().unwrap_or(0) + 1;
-    let mut board_only = crate::board::Footprint::default_for(board_only_id, 0, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 }, 1);
+    let mut board_only = crate::board::Footprint::new(board_only_id, 0, 1, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 });
     board_only.board_reference = Some("H1".into());
     board_only.library = Some(package.library.clone());
     board_only.definition = package.id.clone();
@@ -567,7 +664,8 @@ fn selective_apply_preserves_locked_board_only_footprint() {
     assert!(roundtrip.board.footprints().iter().any(|footprint| footprint.id == board_only_id && footprint.board_reference.as_deref() == Some("H1")));
 }
 
-/// Selective Apply refuses a checked package replacement with pad overrides, but accepts independent changes when excluded.
+/// A package replacement with incompatible pad overrides is blocked in preview, refused by full Apply,
+/// and skipped by selective Apply so independent changes still apply.
 #[test]
 fn selective_apply_respects_pad_overrides_on_package_replacement() {
     let mut session = initialized();
@@ -594,17 +692,25 @@ fn selective_apply_respects_pad_overrides_on_package_replacement() {
     );
     let added = stage_parts(&mut session, 1, true)[0];
     let report = plan(&mut session);
+    assert_eq!(
+        report["changes"]["blockers"],
+        json!([{"kind":"pad_override_conflict","component":target_component,"footprint":target_id,"pads":["1"]}])
+    );
+    let components = report["changes"]["components"].as_array().unwrap();
+    let replacement = components.iter().position(|change| change == &json!({"kind":"package","component":target_component})).unwrap();
+    assert_eq!(report["change_choices"][replacement]["blocked_by"], json!(target_component));
+
     let revision = session.revision();
     let before = session.snapshot().unwrap();
-    let refusal =
-        session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision,"exclude_changes":[]})).unwrap_err();
-    assert!(matches!(&refusal, CommandError::InvalidParams(message) if message.contains("Reset board-local pad overrides")), "{refusal}");
+    let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
+    assert!(
+        matches!(&refusal, CommandError::Unavailable(message) if message.contains(&format!("footprint-{target_id}")) && message.contains("pad 1")),
+        "{refusal}"
+    );
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
 
-    let components = report["changes"]["components"].as_array().unwrap();
-    let replacement = components.iter().position(|change| change == &json!({"kind":"package","component":target_component})).unwrap();
-    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[report["change_choices"][replacement]["id"]]}));
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[]}));
 
     let project = session.project().unwrap();
     let kept = project.board.footprints().iter().find(|footprint| footprint.id == target_id).unwrap();
@@ -998,11 +1104,29 @@ fn failed_candidate_validation_is_atomic_and_uninitialized_legacy_is_explicit() 
     let report = plan(&mut session);
     let snapshot = session.snapshot().unwrap();
     let revision = session.revision();
-    let proposed = &mut session.update_plan.as_mut().unwrap().compared.proposed;
-    proposed.components.values_mut().next().unwrap().package.as_mut().unwrap().mapping.insert("1".into(), "INVALID".into());
-    assert!(session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).is_err());
+    let Some(ReviewSlot::Eco(plan)) = session.update_plan.as_mut() else { panic!("missing native ECO preview") };
+    assert!(matches!(plan.payload, Payload::LegacyLazy));
+    plan.compared.proposed.components.values_mut().next().unwrap().package.as_mut().unwrap().mapping.insert("1".into(), "INVALID".into());
+    assert!(session.checked_eco_candidate().is_none());
+    let Some(ReviewSlot::Eco(plan)) = &session.update_plan else { panic!("missing captured inputs") };
+    let native = apply_candidate(&snapshot, &plan.compared.accepted, &plan.compared.proposed).unwrap_err();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let history = (session.undo.len(), session.redo.len());
+    use crate::board::relations::{
+        probes::{Op, trace},
+        tests::Observe,
+    };
+    let observer: Arc<Observe> = Arc::default();
+    session.observe_edits(Some(observer.clone()));
+    let (result, ops) = trace(|| session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})));
+    assert_eq!(ops, [Op::BuildEco]);
+    assert_eq!(result.unwrap_err().to_string(), native);
     assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert!(observer.0.lock().unwrap().is_empty());
+    assert!(session.checked_eco_candidate().is_none());
 }
 
 /// Counting serialization stops before oversized complete reports can be cached.

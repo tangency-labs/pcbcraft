@@ -28,6 +28,8 @@ tests compare the import with KiCad's nets.
 | `exclusions-kicad10.kicad_sch`, `.xml` | One resistor, R1, placed with `(exclude_from_sim yes)` and `(in_pos_files no)` while its library symbol keeps the defaults. KiCad's netlist marks R1 `exclude_from_pos_files` |
 | `jumper-kicad10.kicad_sch`, `.xml` | A part whose library symbol has `(jumper_pin_groups ("1" "2"))`, with separate wire stubs on its two pins and the label `JUMPER_BUS` on pin 1 only. KiCad puts J1.1 and J1.2 on `/JUMPER_BUS` |
 | `jumper-control.kicad_sch`, `.xml` | The same without the jumper group: KiCad puts J1.2 on a net of its own |
+| `notes-kicad10.kicad_sch` | The KiCad 10 divider with its sheet text replaced by synthetic notes: a two-line bottom-justified text, a centred title, a quarter-turned text, a two-line text box, and a rectangle, line, circle and arc. Written by hand and resaved with `kicad-cli sch upgrade --force` (KiCad CLI 10.0.6) |
+| `text-box-corners-kicad8.kicad_sch` | Two text boxes in the legacy corner form of file format `20231120`, one with its corners in order and one reversed. Written by hand and kept as written; `kicad-cli sch upgrade --force` (KiCad CLI 10.0.6) turns them into `(at 20 20 0) (size 30 10)` and `(at 50 60 0) (size -30 -10)` |
 
 `zone-keepout.kicad_pcb` was authored for PCBcraft using the original
 divider board fixture. KiCad CLI 10.0.8 saved its reference copper with

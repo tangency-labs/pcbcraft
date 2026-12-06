@@ -136,6 +136,12 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// The dialog's Cancel target `routing_size:<view>:width|via:cancel`, which
+    /// `editor.inspect` reports as its dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.current.handle(self.source.view()))
+    }
+
     /// Capture both display units and view authority so other windows cannot redirect this edit.
     fn new(source: ViewInput, current: Size, unit: Unit) -> Self {
         let (first, second) = match current {
@@ -275,7 +281,7 @@ impl PcbApp {
                 let use_size = controls::button(ui, "Use");
                 let cancel_size = controls::button(ui, "Cancel");
                 automation::publish(ui, &use_size, format!("{handle}:use"));
-                automation::publish(ui, &cancel_size, format!("{handle}:cancel"));
+                automation::publish(ui, &cancel_size, edit.dismiss_target());
                 submit |= use_size.clicked();
                 cancel = cancel_size.clicked();
             });

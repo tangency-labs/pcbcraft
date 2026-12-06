@@ -28,7 +28,8 @@ impl Project {
         if address.project != self.id || address.scope != self.net_scope() {
             return "foreign";
         }
-        match self.net_registry.record(address.net).map(|r| &r.state) {
+        let records = &self.net_registry.records;
+        match records.binary_search_by_key(&address.net, |record| record.id).ok().map(|i| &records[i].state) {
             Some(State::Active {}) => "active",
             Some(State::Ambiguous { .. }) => "ambiguous",
             Some(State::Retired { .. }) => "retired",
@@ -73,77 +74,264 @@ impl BoardView<'_> {
     }
 
     /// Inspect authored intent independently of resolved island membership and physical pad contact.
+    /// Each via reports its authored `protection` (null follows the board default) and the
+    /// `effective_protection` it is manufactured with (null when unspecified).
     /// Unsupported teardrop geometry leaves derived fields null and reports its error, while
     /// retaining the authored assignment and its registry state.
     pub fn inspect_vias(self) -> Vec<Value> {
         if self.vias().is_empty() {
             return Vec::new();
         }
-        let membership = self.copper_with_nets();
-        let pad_islands: BTreeSet<_> = membership.as_ref().map(|(copper, _)| copper.pads.values().copied().collect()).unwrap_or_default();
-        self.vias()
-            .iter()
-            .map(|via| {
-                let mut value = via.inspect();
-                value["assignment_mode"] = json!(if via.net_assignment.is_some() { "explicit" } else { "automatic" });
-                value["net_state"] = json!(via.net_assignment.map(|a| self.project().via_net_state(a)).unwrap_or("automatic"));
-                match &membership {
-                    Ok((copper, nets)) => {
-                        value["net"] = json!(nets.get(&via.id));
-                        value["connected_to_pad"] = json!(copper.vias.get(&via.id).is_some_and(|island| pad_islands.contains(island)));
-                    }
-                    Err(error) => {
-                        value["net"] = Value::Null;
-                        value["connected_to_pad"] = Value::Null;
-                        value["geometry_error"] = json!(error);
-                    }
+        self.inspect_routed().vias
+    }
+
+    /// Inspect tracks, circular arcs and vias with their resolved copper nets from one island
+    /// pass, so a board inspection resolves connectivity once. Each record gains `net` (the
+    /// island's display net or null), `net_id`, `net_status` and `connected_to_pad`; vias also
+    /// report `assignment_mode` and `net_state`. `net_id` is the active persistent net of the
+    /// same island membership that names `net`, or null when `net` is null, that membership has
+    /// no single active persistent net (board-local nets never do), or the net's accepted name
+    /// differs from `net`. `net_status` is `resolved` when `net` is set,
+    /// `conflict` when the island's contacts name two or more nets, `unresolved` when an
+    /// explicit via assignment on it targets an inactive net, and `none` when it reaches no net.
+    /// Unsupported geometry such as teardrops leaves the derived fields null, sets `net_status`
+    /// to `geometry_error` and reports the error, while keeping every authored field.
+    /// A board with no routed copper resolves nothing.
+    pub fn inspect_routed(self) -> RoutedInspection {
+        let (tracks, arcs, vias) = (self.tracks(), self.arc_tracks(), self.vias());
+        if tracks.is_empty() && arcs.is_empty() && vias.is_empty() {
+            return RoutedInspection::default();
+        }
+        let membership = self.copper_presentation(false);
+        let pad_islands: BTreeSet<_> = membership.as_ref().map(|p| p.copper.pads.values().copied().collect()).unwrap_or_default();
+        let net_ids =
+            membership.as_ref().ok().filter(|p| !p.routed_members.is_empty()).map(|p| persistent_net_ids(self.project(), p)).unwrap_or_default();
+        let resolve = |mut value: Value, id: Uuid| {
+            match &membership {
+                Ok(presentation) => {
+                    let net = presentation.names.get(&id);
+                    value["net"] = json!(net);
+                    // The ID must name the same net as the display name; otherwise report none.
+                    let net_id = presentation
+                        .routed_members
+                        .get(&id)
+                        .and_then(|member| net_ids.get(member))
+                        .filter(|(_, name)| net.is_some_and(|net| net == name))
+                        .map(|(id, _)| *id);
+                    value["net_id"] = json!(net_id);
+                    value["net_status"] = json!(match (net, presentation.net_gaps.get(&id)) {
+                        (Some(_), _) => "resolved",
+                        (None, Some(gap)) => gap.as_str(),
+                        (None, None) => "none",
+                    });
+                    value["connected_to_pad"] = json!(presentation.copper.island_for(&id).is_some_and(|island| pad_islands.contains(&island)));
                 }
-                value
-            })
-            .collect()
+                Err(error) => {
+                    value["net"] = Value::Null;
+                    value["net_id"] = Value::Null;
+                    value["net_status"] = json!("geometry_error");
+                    value["connected_to_pad"] = Value::Null;
+                    value["geometry_error"] = json!(error);
+                }
+            }
+            value
+        };
+        RoutedInspection {
+            tracks: tracks.iter().map(|track| resolve(track.inspect(), track.id)).collect(),
+            arcs: arcs.iter().map(|arc| resolve(json!(arc), arc.id)).collect(),
+            vias: vias
+                .iter()
+                .map(|via| {
+                    let mut value = via.inspect();
+                    value["assignment_mode"] = json!(if via.net_assignment.is_some() { "explicit" } else { "automatic" });
+                    value["net_state"] = json!(via.net_assignment.map(|a| self.project().via_net_state(a)).unwrap_or("automatic"));
+                    value["protection"] = json!(via.protection);
+                    value["effective_protection"] = json!(self.via_protection(via));
+                    resolve(value, via.id)
+                })
+                .collect(),
+        }
     }
 }
 
+/// Map each naming membership index to its active persistent net and that net's accepted name,
+/// keeping only memberships that exactly one active net claims.
+///
+/// When board intent was the accepted memberships (board-local nets or explicit via
+/// assignments), the presentation keeps that very table, so the lookup uses the key that
+/// produced the name rather than a recomputed one. Otherwise board intent was empty and copper
+/// was named by raw baseline or schematic net indices. The accepted memberships alias a record
+/// to that same raw index only when the record's terminals resolve to it alone; unaliased
+/// records get indices past every raw net and board-local nets use a separate reserved range,
+/// so neither can match. Callers still require the accepted name to equal the display name.
+fn persistent_net_ids(project: &Project, presentation: &super::track::CopperPresentation) -> BTreeMap<usize, (Uuid, String)> {
+    let recomputed;
+    let intent = match &presentation.accepted_intent {
+        Some(intent) => intent,
+        None => {
+            recomputed = project.accepted_net_memberships();
+            &recomputed
+        }
+    };
+    let mut claims = BTreeMap::<usize, Vec<Uuid>>::new();
+    for (&net, &member) in &intent.ids {
+        claims.entry(member).or_default().push(net);
+    }
+    claims
+        .into_iter()
+        .filter_map(|(member, nets)| match nets[..] {
+            [net] => Some((member, (net, intent.names.get(&member)?.clone()))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Board inspection rows for routed copper, each carrying its resolved net; see
+/// [`BoardView::inspect_routed`].
+#[derive(Default)]
+pub struct RoutedInspection {
+    /// Straight track records in stable ID order.
+    pub tracks: Vec<Value>,
+    /// Circular arc track records in stable ID order.
+    pub arcs: Vec<Value>,
+    /// Via records in stable ID order.
+    pub vias: Vec<Value>,
+}
+
+/// Give a via placed without a chosen net the net of the authored zones containing its centre.
+/// A through via spans every copper layer, so a zone on any copper layer counts. Copper the via
+/// already touches decides first: when it has a net, the via stays automatic. One distinct active
+/// zone net becomes a retained assignment. Different nets, or a zone whose net is not active,
+/// refuse the placement, naming each net with its UUID and showing the `target` form that
+/// chooses one explicitly. On a board with straight via teardrops the touched copper's net
+/// cannot be resolved yet, so a via that touches copper inside a zone is refused the same way
+/// rather than saved without a net; a via that touches no copper still takes the zone's net.
+/// Returns the assigned address, or `None` when the via stays automatic.
+pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<NetAddress>, CommandError> {
+    let Some(placed) = next.board.vias.iter().find(|v| v.id == via).cloned() else {
+        return Ok(None);
+    };
+    let at = placed.at;
+    let nets: BTreeSet<Uuid> = next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| zone.net).collect();
+    if nets.is_empty() {
+        return Ok(None);
+    }
+    let target = next.board_target().ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let view = next.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    // Copper whose membership cannot be resolved keeps the automatic result: zones never guess.
+    // Only a via that touches copper needs the board's islands to learn that copper's net.
+    let Ok(touches) = super::track::via_touches_copper(view, &placed) else {
+        return Ok(None);
+    };
+    if touches {
+        // Island membership refuses boards with teardrops; do not turn that into no net.
+        if !view.teardrops().is_empty() {
+            return Err(CommandError::InvalidParams(format!(
+                "This via touches copper inside a zone on a board with straight via teardrops, where the copper's net cannot be resolved yet; choose the via net explicitly: {}",
+                target_hint(next, "<an active net ID>")
+            )));
+        }
+        let Ok((_, contacted)) = view.copper_with_nets() else {
+            return Ok(None);
+        };
+        if contacted.contains_key(&via) {
+            return Ok(None);
+        }
+    }
+    let rows = next.inspect_net_registry().unwrap_or(Value::Null);
+    // Registry records keep no name, so a retired or ambiguous net (no current network row) is
+    // identified by its UUID alone; its former name is not recoverable without inference.
+    let name = |net: Uuid| {
+        rows["nets"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == json!(net)))
+            .and_then(|row| row["name"].as_str())
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| format!("net {net}"), |name| format!("{name} (net {net})"))
+    };
+    if let Some(&net) = nets.iter().find(|&&net| next.zone_net_state(net) != "active") {
+        return Err(CommandError::InvalidParams(format!(
+            "A zone here has a net that is {}; choose the via net explicitly: {}",
+            next.inactive_net_detail(net),
+            target_hint(next, "<an active net ID>")
+        )));
+    }
+    let mut nets = nets.into_iter();
+    let (Some(net), None) = (nets.next(), nets.next()) else {
+        let names: Vec<_> =
+            next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| name(zone.net)).collect::<BTreeSet<_>>().into_iter().collect();
+        return Err(CommandError::InvalidParams(format!(
+            "Zones of several nets contain this point ({}); choose the via net: {}",
+            names.join(", "),
+            target_hint(next, "<one of these net IDs>")
+        )));
+    };
+    let address = NetAddress { project: next.id, scope: next.net_scope(), net };
+    let board = std::sync::Arc::make_mut(&mut next.board);
+    if let Some(placed) = board.vias.iter_mut().find(|v| v.id == via) {
+        placed.net_assignment = Some(address);
+    }
+    Ok(Some(address))
+}
+
+/// Tell a caller refused by [`inherit_zone_net`] how to name the via net: `pcb.add_via` takes it
+/// only as `target`, never as a `net` parameter. The persistent form is filled with this project
+/// and its current net scope; `net` is the placeholder for the net UUID the caller picks.
+fn target_hint(project: &Project, net: &str) -> String {
+    let persistent = json!({"kind": "persistent", "project": project.id, "scope": project.net_scope(), "net": net});
+    format!(
+        "pass `target` to `pcb.add_via` as {persistent} (or a derived {{\"kind\":\"derived\",\"anchor\":...}} target), or pick the net with the ribbon's Via net button, then place the via again."
+    )
+}
+
 /// One node's intrinsic intent: pad membership or an active authored via target, never a name.
-pub(super) fn node_membership(project: &Project, lands: &[Land], tracks: usize, vias: &[Via], memberships: &Memberships) -> Vec<Option<usize>> {
-    node_membership_counts(project, lands, tracks, vias, 0, memberships)
-}
-
-/// One node's intrinsic intent across pads, tracks, vias and circular arcs.
-pub(super) fn node_membership_with_arcs(project: &Project, items: super::track::CopperItems<'_>, memberships: &Memberships) -> Vec<Option<usize>> {
-    node_membership_counts(project, items.lands, items.tracks.len(), items.vias, items.arcs.len(), memberships)
-}
-
-/// Internal helper shared by linear and arc-aware membership resolution.
-fn node_membership_counts(
+pub(super) fn node_membership(
     project: &Project,
     lands: &[Land],
-    tracks: usize,
+    tracks: &[super::track::Track],
     vias: &[Via],
-    arcs: usize,
     memberships: &Memberships,
 ) -> Vec<Option<usize>> {
+    node_membership_with_arcs(project, super::track::CopperItems { lands, tracks, vias, arcs: &[] }, memberships)
+}
+
+/// Resolve intrinsic net intent from schematic or board-owned assignments independently of contacts.
+pub(super) fn node_membership_with_arcs(project: &Project, items: super::track::CopperItems<'_>, memberships: &Memberships) -> Vec<Option<usize>> {
     let accepted = project.board.baseline.as_ref().map(|b| b.terminal_net_index());
     let graph = accepted.is_none().then(|| project.electrical_connectivity());
-    lands
+    let jumpers = project.board_target().and_then(|target| project.board_view(target)).map(super::pad_groups::accepted_jumpers);
+    let local = &project.board.local_nets;
+    items
+        .lands
         .iter()
         .map(|land| {
             let pad = super::Pad::parse(&land.key.0, &land.key.1)?;
-            let (component, terminal) = project.board.component_pin_for(pad)?;
-            if let Some(accepted) = &accepted {
-                accepted.get(&(component, terminal)).copied()
-            } else {
-                graph.as_ref()?.net_index_for(project.component_terminal(component, terminal)?)
+            if let Some((member, _)) = local.pad(pad) {
+                return Some(member);
             }
+            let assigned = project.board.component_pin_for(pad).and_then(|(component, terminal)| {
+                if let Some(accepted) = &accepted {
+                    accepted.get(&(component, terminal)).copied()
+                } else {
+                    graph.as_ref()?.net_index_for(project.component_terminal(component, terminal)?)
+                }
+            });
+            assigned.or_else(|| jumpers.as_ref()?.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net))
         })
-        .chain(std::iter::repeat_n(None, tracks))
-        .chain(vias.iter().map(|via| {
-            let address = via.net_assignment?;
-            (project.via_net_state(address) == "active").then(|| memberships.ids.get(&address.net).copied()).flatten()
+        .chain(items.tracks.iter().map(|track| local.copper(track.id)))
+        .chain(items.vias.iter().map(|via| {
+            if let Some(address) = via.net_assignment {
+                (project.via_net_state(address) == "active").then(|| memberships.ids.get(&address.net).copied()).flatten()
+            } else {
+                local.copper(via.id)
+            }
         }))
-        .chain(std::iter::repeat_n(None, arcs))
+        .chain(items.arcs.iter().map(|arc| local.copper(arc.id)))
         .collect()
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod routed_tests;

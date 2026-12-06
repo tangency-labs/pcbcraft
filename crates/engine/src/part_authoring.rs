@@ -152,10 +152,10 @@ impl Record {
         Ok(())
     }
 }
-/// Generate portable identities using the engine's already qualified randomness source.
+/// Generate portable identities using the engine's identity entropy source.
 fn new_identity() -> Result<uuid::Uuid, String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    crate::id_entropy::fill(&mut bytes).map_err(|e| e.to_string())?;
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 /// New authored records carry original provenance rather than an invented provider address.

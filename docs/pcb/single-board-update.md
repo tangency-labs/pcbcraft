@@ -97,11 +97,12 @@ altering history or consuming an update preview token.
 `pcb.preview_update` takes `board`, `expected_revision` and optional
 `relink_by_designator` (default `false`). It freezes the
 current authored input and returns `board_update_preview` with an opaque
-`plan_token`, captured source identity, complete component/connectivity changes
-and package blockers. `removal_safety` gives the count of previously `accepted_parts`, the
-unconfirmed `limit`, and `unblocked_removals` before excluding any choices.
-It changes no project bytes, revision, dirty state or undo
-history. This query returns its requested data even when MCP uses `inspect:false`.
+`plan_token`, captured source identity, complete component/connectivity changes,
+and package or pad-override blockers. `removal_safety` gives the count of
+previously `accepted_parts`, the unconfirmed `limit`, and `unblocked_removals`
+before excluding any choices. It changes no project bytes, revision, dirty state
+or undo history. This query returns its requested data even when MCP uses
+`inspect:false`.
 Ordinary project inspection includes a smaller cached-preview summary.
 `can_apply` means the entire preview has no row blockers, including for a no-op;
 it does not imply that an over-limit removal was confirmed.
@@ -178,6 +179,14 @@ revision, history and the current preview token so the caller can revise the
 selection or explicitly retry. Confirmation does not unlock a footprint, skip
 other validation, or allow a stale token. This changes command API behavior
 (version 2), not a project file format.
+
+Update PCB keeps a placed-pad override when a newer revision of the same
+footprint leaves the pad definition, its terminal assignment, and footprint
+process defaults unchanged. The preview lists overrides that cannot carry
+forward and disables **Update PCB**. Reset the listed overrides in **Pad Properties**
+and preview again. MCP clients receive the same conflicts in
+`changes.blockers` as `pad_override_conflict` entries with the component and
+footprint IDs and the affected pad numbers.
 
 `pcb.cancel_update` takes `plan_token` and revokes only that runtime preview.
 There is one cached plan per session. A new preview replaces its predecessor;

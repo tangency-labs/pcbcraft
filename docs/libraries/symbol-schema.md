@@ -17,6 +17,7 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/6` | [Version 6](../schemas/symbol-v6.schema.json) | Exact pin coordinates and units that may have no terminals |
 | `pcbcraft-symbol/7` | [Version 7](../schemas/symbol-v7.schema.json) | Distinct terminals can share an electrical contact within a unit |
 | `pcbcraft-symbol/8` | [Version 8](../schemas/symbol-v8.schema.json) | Pin positions, pin lead ends and drawings up to 500 mm from the origin |
+| `pcbcraft-symbol/9` | [Version 9](../schemas/symbol-v9.schema.json) | An optional `source` provenance record, as footprints and parts carry |
 
 [The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
@@ -30,7 +31,8 @@ accept native record files. Python 3.10+ and `jsonschema` 4.18+ are required.
 
 A standalone symbol has `format`, `id`, positive 32-bit `revision`, `name`,
 `reference_prefix`, `default_value`, `terminals` and `units`. Its library identity
-and license come from `library.json`. A project's pinned copy additionally
+and license come from `library.json`. A version-9 symbol may also record where it
+came from in [`source`](#source-provenance). A project's pinned copy additionally
 carries its `library` and optional portable provenance; it is not the standalone
 schema envelope. File paths, source registration IDs and the latest installed
 library revision do not determine the pinned identity.
@@ -38,7 +40,7 @@ library revision do not determine the pinned identity.
 `format` versions the readable contract. `revision` versions immutable content.
 The symbol editor's native export and publication write `pcbcraft-symbol/5`
 for new definitions, with either one or several units. Editing or copying a
-version-6, version-7 or version-8 definition retains its format. The schema supports optional category,
+version-6, version-7, version-8 or version-9 definition retains its format. The schema supports optional category,
 electrical behavior, instance defaults and alternate pin functions. Published
 files stay byte-for-byte intact, and project pins retain the original schema and
 revision address.
@@ -49,7 +51,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–8 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–9 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -69,6 +71,41 @@ radius. Lead length, text sizes and stroke widths keep their existing limits.
 Versions 1–7 keep the 100 mm reach, and builds that predate version 8 refuse
 version-8 files. The KiCad import writes version 8 only for a
 symbol with a pin beyond 100 mm, such as a tall single-unit microcontroller.
+
+## Source provenance
+
+Version 9 keeps version 8 and adds one optional field, with the same shape and
+rules as a [footprint's](footprint-schema.md) or [part's](part-schema.md) `source`:
+
+```json
+"source": {
+  "kind": "datasheet",
+  "reference": "Example LDO datasheet, revision C, figure 2",
+  "locator": "https://example.com/ldo.pdf"
+}
+```
+
+`kind`, `reference` and `locator` are all required. Each is nonempty, trimmed and
+free of control characters, within 64, 2,048 and 1,024 UTF-8 bytes. The shared
+JSON Schema checks character counts. The native parser also checks byte limits,
+so a value with multibyte characters can satisfy the schema and still exceed
+the parser's limit. Omit `source` when there is no provenance record. The record
+is descriptive: loading a symbol never fetches the locator, and the license
+still comes from `library.json`. Versions 1–8 refuse the field. Builds that
+predate version 9 refuse a version-9 symbol rather than drop its record, and
+report a project that pins one as saved by a newer PCBCraft. A symbol without a
+source keeps its existing format and bytes.
+
+The native parser, the project's pinned copy, `library.read_symbol`, resolved
+part inspection, library copies and publication retain the record exactly, and
+the Parts Library preview shows its reference, kind and locator. Opening a
+version-9 symbol in the symbol editor uses `pcbcraft-library-item/12`, which keeps the record across
+edits and **Edit copy**, and shows it under **Original source**. The editor's
+`metadata` operation sets it through `symbol_settings.source`: a record moves
+the draft to `pcbcraft-library-item/12` and exports version 9, an explicit
+`null` removes it while keeping version 9, and omitting the field leaves it
+unchanged. A new revision that changes the record is a structural change for
+project symbol updates, like a change of library attribution.
 
 A placed part instance also owns `designator_locked`, independently of its
 symbol definition and unit drawings. All placed units share that flag; unit
@@ -91,7 +128,8 @@ Formats 1–4 refuse the field. Adding an alternate adopts the
 `pcbcraft-library-item/5` draft envelope, which that editor item retains after
 the last alternate is removed. Editing a version-6 definition uses
 `pcbcraft-library-item/6`. Editing version 7 uses `pcbcraft-library-item/7`, and
-editing version 8 uses `pcbcraft-library-item/8`. All three retain alternate functions.
+editing version 8 uses `pcbcraft-library-item/8`, and editing version 9 uses
+`pcbcraft-library-item/12`. All four retain alternate functions.
 
 A placed part can select one alternate per terminal. Selection does not renumber,
 swap or move terminals or change connectivity. See [placed-part storage](../formats/native-project-storage.md#alternate-pin-function-records).

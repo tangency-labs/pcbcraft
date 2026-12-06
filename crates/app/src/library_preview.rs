@@ -1,6 +1,9 @@
 //! Definition previews share the physical board painter without creating a project placement.
 use pcbcraft_chrome::{board, properties};
-use pcbcraft_engine::board::definition::{CopperBinding, FootprintDefinition, GraphicPurpose};
+use pcbcraft_engine::board::{
+    definition::{CopperBinding, FootprintDefinition, GraphicPurpose},
+    user_artwork::{self, Path},
+};
 
 /// Preview navigation is local presentation state and never changes a pinned definition.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,69 +110,86 @@ impl FootprintProjection {
 }
 
 /// Fit all physical features while retaining the existing margins on pads and artwork.
-fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, zoom: f32, pan: egui::Vec2) -> FootprintProjection {
+fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, paths: &[Path], zoom: f32, pan: egui::Vec2) -> FootprintProjection {
     let mut extent = definition
         .pads
         .iter()
         .map(|p| (p.center, p.width_nm, p.height_nm))
         .chain(definition.graphics.iter().map(|g| (g.center, g.width_nm, g.height_nm)))
         .fold(1_000_000.0_f32, |extent, (p, w, h)| extent.max(p.x_nm.abs().max(p.y_nm.abs()) as f32 + w.max(h) as f32));
+    for pad in &definition.pads {
+        if let Some(land) = pad.mounting_land().and_then(|land| land.place(pad.center, &|point| point)) {
+            for point in land.bounds_points() {
+                extent = extent.max(point.x_nm.abs().max(point.y_nm.abs()) as f32);
+            }
+        }
+    }
     for artwork in &definition.artwork {
         for p in artwork.graphic.paths().iter().flatten() {
             extent = extent.max(p.x_nm.abs().max(p.y_nm.abs()) as f32 + artwork.graphic.stroke_nm as f32);
         }
     }
+    for path in paths {
+        for point in &path.points {
+            extent = extent.max(point.x_nm.abs().max(point.y_nm.abs()) as f32 + path.stroke_nm as f32 / 2.);
+        }
+    }
     for hole in &definition.non_plated_holes {
         extent = extent.max(hole.center.x_nm.abs().max(hole.center.y_nm.abs()) as f32 + hole.diameter_nm as f32 / 2.0);
+    }
+    for slot in definition.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
+        for p in slot.cap_centres() {
+            extent = extent.max(p.x_nm.abs().max(p.y_nm.abs()) as f32 + slot.width_nm() as f32 / 2.);
+        }
     }
     FootprintProjection { origin: rect.center() + pan, scale: rect.width().min(rect.height()) / (2.0 * extent) * zoom }
 }
 
 /// Draw the pinned physical geometry and return the projection for any selection overlay.
 fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &FootprintDefinition, zoom: f32, pan: egui::Vec2) -> FootprintProjection {
-    let projection = footprint_projection(rect, definition, zoom, pan);
+    let paths: Vec<_> = user_artwork::paths(&definition.layer_artwork, &definition.fields, None, |_| true).map(|(_, path)| path).collect();
+    let projection = footprint_projection(rect, definition, &paths, zoom, pan);
     let scale = projection.scale;
     let at = |point| projection.at(point);
-    let corners = |center: pcbcraft_engine::schematic::Point, width: i64, height: i64, rotation: u16| {
-        let angle = (rotation as f32).to_radians();
+    let corners = |center, width: i64, height: i64, rotation: u16| {
+        let (sin, cos) = f32::from(rotation).to_radians().sin_cos();
         [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| {
             let (x, y) = (x * width as f32 * scale, y * height as f32 * scale);
-            at(center) + egui::vec2(x * angle.cos() - y * angle.sin(), x * angle.sin() + y * angle.cos())
+            at(center) + egui::vec2(x * cos - y * sin, x * sin + y * cos)
         })
     };
     let pads: Vec<_> = definition
         .pads
         .iter()
-        .map(|pad| board::PadDrawing {
-            number: pad.number.clone(),
-            center: at(pad.center),
-            copper: Some(if pad.plated_slot.is_some() {
-                pad.local_corners().map(at)
-            } else {
-                corners(pad.center, pad.width_nm, pad.height_nm, pad.rotation)
-            }),
-            color: Some(if pad.copper == CopperBinding::AllCopper {
-                pcbcraft_chrome::Tokens::get().board_through
-            } else {
-                board::copper_color(Some(true))
-            }),
-            contour: crate::board_canvas::pad_ink(&pad.shape, pad.corner_radius_nm, scale, |point| {
-                let (x, y) = pcbcraft_engine::board::rotate(point.x_nm, point.y_nm, pad.rotation);
-                at(pcbcraft_engine::schematic::Point { x_nm: x + pad.center.x_nm, y_nm: y + pad.center.y_nm })
-            }),
-            drill_radius: pad.drill_nm.map(|d| d as f32 * scale / 2.0),
-            plated_slot: pad
-                .plated_slot
-                .and_then(|slot| slot.resolve(pad.center, 0, false))
-                .map(|slot| (slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2.0)),
-            through_hole: pad.copper == CopperBinding::AllCopper,
-            net: None,
+        .map(|pad| {
+            let land = pad.mounting_land().and_then(|land| land.place(pad.center, &|point| point));
+            board::PadDrawing {
+                number: pad.number.clone(),
+                center: at(pad.center),
+                copper: land.as_ref().map(|land| land.corners.map(at)),
+                color: Some(if pad.copper == CopperBinding::AllCopper {
+                    pcbcraft_chrome::Tokens::get().board_through
+                } else {
+                    board::copper_color(Some(true))
+                }),
+                contour: land.as_ref().map_or(board::PadContour::Rectangle, |land| {
+                    crate::board_canvas::pad_ink(&land.shape, land.analytic_material(), land.corner_radius_nm, scale, at)
+                }),
+                drill_radius: pad.drill_nm.map(|d| d as f32 * scale / 2.0),
+                plated_slot: pad
+                    .plated_slot
+                    .and_then(|slot| slot.resolve(pad.center, 0, false))
+                    .map(|slot| (slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2.0)),
+                through_hole: pad.copper == CopperBinding::AllCopper,
+                net: None,
+            }
         })
         .collect();
     let mut graphics: Vec<_> = definition
         .graphics
         .iter()
         .map(|g| board::GraphicDrawing {
+            triangles: Vec::new(),
             points: corners(g.center, g.width_nm, g.height_nm, g.rotation).to_vec(),
             style: match g.purpose {
                 GraphicPurpose::Fabrication => board::GraphicStyle::Fabrication,
@@ -185,6 +205,7 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
     for artwork in &definition.artwork {
         for points in artwork.graphic.paths() {
             graphics.push(board::GraphicDrawing {
+                triangles: Vec::new(),
                 color: None,
                 points: points.into_iter().map(at).collect(),
                 style: match artwork.purpose {
@@ -198,9 +219,21 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
             });
         }
     }
+    graphics.extend(paths.into_iter().map(|path| board::GraphicDrawing {
+        triangles: path.triangles,
+        color: None,
+        points: path.points.into_iter().map(at).collect(),
+        style: board::GraphicStyle::Fabrication,
+        closed: path.closed,
+        stroke_width: Some(path.stroke_nm as f32 * scale),
+        reference: false,
+    }));
     board::footprint(painter, &pads, &graphics, "", projection.origin, board::copper_color(Some(true)), false, false, false, egui::Vec2::ZERO);
     for hole in &definition.non_plated_holes {
         board::non_plated_hole(painter, at(hole.center), hole.diameter_nm as f32 * scale / 2.0, false);
+    }
+    for slot in definition.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
+        board::non_plated_slot(painter, slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2., false);
     }
     projection
 }
@@ -320,9 +353,9 @@ mod tests {
         definition.graphics.clear();
         definition.artwork.clear();
         let center = Point { x_nm: 8_000_000, y_nm: 0 };
-        definition.non_plated_holes.push(CircularNpth { center, diameter_nm: 4_000_000 });
+        definition.non_plated_holes.push(CircularNpth { center, diameter_nm: 4_000_000, machining: Vec::new() });
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.));
-        let projection = footprint_projection(rect, &definition, 1., egui::Vec2::ZERO);
+        let projection = footprint_projection(rect, &definition, &[], 1., egui::Vec2::ZERO);
         let edge = projection.at(center).x + 2_000_000. * projection.scale;
         assert!((edge - rect.right()).abs() < 0.01);
     }

@@ -149,7 +149,7 @@ fn build_footprint_fixture(
         editor.execute(editor.revision(), action).unwrap();
     }
     decorate(&mut editor);
-    for &hole in holes {
+    for hole in holes.iter().cloned() {
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     }
     let definition = editor.snapshot().footprint().unwrap();
@@ -1244,6 +1244,91 @@ fn rotated_rectangular_and_obround_pad_fallbacks_retain_geometry() {
                 }
             }
         }
+    }
+}
+
+/// Windowed paste at a non-right-angle placement: each opening is written separately on the
+/// mounting paste layer only. The rectangle becomes one filled region with its exact placed
+/// corners and the oval one round-ended stroke; nothing is flashed for the full land, and the
+/// openings follow a flip to the bottom paste layer. Positions are checked against the pad
+/// centre in output coordinates (Y up), not only against the engine's resolved openings.
+#[test]
+fn windowed_paste_at_a_non_right_angle_writes_separate_regions_and_strokes() {
+    use crate::board::{
+        definition::{WINDOWED_PASTE_FORMAT, basic_components},
+        padstack::{LandGeometry, OffsetLand, PadStack, tests::place_windowed},
+        setup::Side,
+    };
+    const OFFSET: i64 = 150_000;
+    let opening = |shape, width_nm, height_nm, x_nm| OffsetLand {
+        geometry: LandGeometry { width_nm, height_nm, rotation: 0, shape, corner_radius_nm: 0 },
+        offset: Point { x_nm, y_nm: 0 },
+    };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = WINDOWED_PASTE_FORMAT.into();
+    definition.pads[0].pad_stack = Some(Box::new(PadStack {
+        mounting_paste_openings: vec![opening(PadShape::Rectangle, 200_000, 200_000, -OFFSET), opening(PadShape::Oval, 150_000, 300_000, OFFSET)],
+        ..PadStack::default()
+    }));
+    let (mut s, id, origin) = place_windowed(definition);
+    let out = |p: Point| Point { x_nm: p.x_nm, y_nm: -p.y_nm };
+    let length = |a: Point, b: Point| ((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64);
+    for bottom in [false, true] {
+        let side = if bottom { "back" } else { "front" };
+        s.apply(
+            crate::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":id,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":30,"side":side,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let pad = view(&s).footprint(&id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap();
+        let (mounting, other) = if bottom { (Side::Back, Side::Front) } else { (Side::Front, Side::Back) };
+        assert!(pad.paste_openings(other).is_empty());
+        let [rectangle, oval] = pad.paste_openings(mounting) else { panic!("expected two openings, got {:?}", pad.paste_openings(mounting)) };
+
+        // The openings sit 150 µm either side of the pad centre on the footprint X axis, turned
+        // 30°. Seen from the top a back-side footprint is mirrored, so only the top checks sense.
+        let center = out(pad.center);
+        let (r, o) = (out(rectangle.center), out(oval.center));
+        assert!((r.x_nm + o.x_nm - 2 * center.x_nm).abs() <= 1 && (r.y_nm + o.y_nm - 2 * center.y_nm).abs() <= 1);
+        assert!((length(center, r) - OFFSET as f64).abs() <= 2.);
+        let (dx, dy) = ((o.x_nm - r.x_nm) as f64, (o.y_nm - r.y_nm) as f64);
+        assert!((dy.abs() / dx.abs() - 30_f64.to_radians().tan()).abs() < 1e-4, "axis {dx}, {dy}");
+        if !bottom {
+            let (cos, sin) = (30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+            assert!((dx - 2. * OFFSET as f64 * cos).abs() <= 2. && (dy - 2. * OFFSET as f64 * sin).abs() <= 2., "axis {dx}, {dy}");
+        }
+
+        let outputs = view(&s).fabrication_outputs().unwrap();
+        let [copper, _, paste] = surface_files(bottom);
+        let read = read_gerber(&outputs, paste);
+        // The rectangle is one filled region with its exact placed corners and 200 µm sides.
+        let corners = rectangle.corners;
+        let expected: Vec<_> = corners.iter().chain(std::iter::once(&corners[0])).map(|&p| out(p)).collect();
+        assert_eq!(read.regions.iter().filter(|region| **region == expected).count(), 1);
+        for pair in expected.windows(2) {
+            assert!((length(pair[0], pair[1]) - 200_000.).abs() <= 2.);
+        }
+        // The oval is one stroke of its 150 µm width, centred on the opening, 150 µm long along
+        // the footprint Y axis and so across the line joining the two openings.
+        let [(a, b, aperture)] = read.strokes.as_slice() else { panic!("expected one stroke, got {:?}", read.strokes) };
+        assert_eq!(aperture.kind, 'C');
+        assert!((aperture.width - 150_000).abs() <= 1);
+        assert!((a.x_nm + b.x_nm - 2 * o.x_nm).abs() <= 1 && (a.y_nm + b.y_nm - 2 * o.y_nm).abs() <= 1);
+        assert!((length(*a, *b) - 150_000.).abs() <= 2.);
+        let (sx, sy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+        assert!((sx * dx + sy * dy).abs() / (length(*a, *b) * dx.hypot(dy)) < 1e-4);
+        // Nothing is flashed for pad 1's full land; pad 2 keeps its one derived opening.
+        assert!(read.flashes.iter().all(|(point, _)| *point != center));
+        assert!(read.rounded_flashes.iter().all(|(point, _)| *point != center));
+        assert_eq!(read.regions.len() + read.flashes.len() + read.rounded_flashes.len(), 2);
+
+        // No opening reaches the other paste face or the copper of the mounting face.
+        let opposite = read_gerber(&outputs, surface_files(!bottom)[2]);
+        assert!(opposite.regions.is_empty() && opposite.strokes.is_empty());
+        assert!(opposite.flashes.is_empty() && opposite.rounded_flashes.is_empty());
+        let copper = read_gerber(&outputs, copper);
+        assert!(!copper.regions.contains(&expected));
+        assert!(copper.strokes.iter().all(|(_, _, aperture)| aperture.width != 150_000));
     }
 }
 
@@ -2625,8 +2710,8 @@ fn drill_fixture(holes: &[crate::board::definition::CircularNpth]) -> Session {
 fn mechanical_holes_use_their_own_drill_file() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000 },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
     ];
     let mut with = drill_fixture(&holes);
     let without = drill_fixture(&[]);
@@ -2771,7 +2856,7 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
 #[test]
 fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 }];
+    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
     let s = drill_fixture(&holes);
     let copper = view(&s).setup().unwrap().copper_stack().count();
     assert_eq!(copper, 4, "the plated fixture spans inner copper");
@@ -2817,7 +2902,7 @@ fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
 #[test]
 fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 }];
+    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
     let mut s = drill_fixture(&holes);
     let extract_ids = |outputs: &[Output]| -> Vec<(String, String)> {
         outputs
@@ -2877,11 +2962,11 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
 fn non_plated_drill_rejects_a_diameter_that_rounds_to_zero() {
     use crate::board::definition::CircularNpth;
     let at = Point { x_nm: 3_000_000, y_nm: 5_000_000 };
-    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500 }]);
+    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500, machining: Vec::new() }]);
     let params = json!({});
     let outputs = minimum.export_fabrication(&params).unwrap();
     assert!(file(&outputs, "-NPTH.drl").contains("T1C0.001\n"));
-    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499 }]);
+    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499, machining: Vec::new() }]);
     assert!(matches!(too_small.export_fabrication_archive(&params), Err(CommandError::Unavailable(message))
         if message.contains("499 nm") && message.contains("rounds to zero")));
 }
@@ -2916,9 +3001,9 @@ fn plated_drill_rejects_a_diameter_that_rounds_to_zero() {
 fn drill_chart_counts_equal_the_drill_file_census() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000 },
-        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000 },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() },
     ];
     let plated = [(DrillPlating::Plated, 1, 300_000, "0.300", 1), (DrillPlating::Plated, 2, 1_000_000, "1.000", 2)];
     let non_plated = [(DrillPlating::NonPlated, 1, 2_000_000, "2.000", 1), (DrillPlating::NonPlated, 2, 3_200_000, "3.200", 2)];

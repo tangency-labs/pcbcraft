@@ -28,6 +28,8 @@ pub mod filter;
 pub mod parts;
 pub mod sources;
 #[cfg(test)]
+mod symbol_source_tests;
+#[cfg(test)]
 use crate::schematic::PIN_OFFSET_NM;
 
 #[cfg(test)]
@@ -71,6 +73,8 @@ pub const SYMBOL_FORMAT_V6: &str = "pcbcraft-symbol/6";
 pub const SYMBOL_FORMAT_V7: &str = "pcbcraft-symbol/7";
 /// Pins, lead ends and drawings may sit up to 500 mm from the origin instead of 100 mm.
 pub const SYMBOL_FORMAT_V8: &str = "pcbcraft-symbol/8";
+/// Format 8 plus an optional per-symbol `source` provenance record, as footprints and parts carry.
+pub const SYMBOL_FORMAT_V9: &str = "pcbcraft-symbol/9";
 
 /// Electrical roles survive copying and never follow from an item or library name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +236,8 @@ struct SymbolFile {
     defaults: Option<Defaults>,
     #[serde(default)]
     category: Option<parts::CategoryBinding>,
+    #[serde(default)]
+    source: Option<crate::board::definition::Source>,
     terminals: Vec<TerminalFile>,
     units: Vec<UnitFile>,
 }
@@ -295,15 +301,17 @@ struct PinFile {
 
 /// Parse and check one symbol file.
 ///
-/// The file must use one of formats 1–8 with no unknown fields.
+/// The file must use one of formats 1–9 with no unknown fields.
 /// Version 2 validates explicit electrical roles and instance defaults; version 3 adds an explicit category binding.
 /// A symbol has up to 1,024 logical terminals, each with a unique ID of 1 to 8 letters, digits, `+`, `-` or `_`.
-/// Formats 1–3 contain one unit; formats 4–8 support up to 32 units sharing the logical terminal table.
+/// Formats 1–3 contain one unit; formats 4–9 support up to 32 units sharing the logical terminal table.
 /// Format 5 adds alternate functions. Each unit has at most one appearance per terminal.
 /// Formats 1–5 require a nonempty unit and pins on the 1.27 mm grid within 12.7 mm of the origin.
 /// Format 6 permits pinless units and exact pin coordinates within 100 mm of the origin.
 /// Format 7 allows multiple terminals in one unit to share a position and electrical contact.
 /// Format 8 widens the reach of pins, lead ends and drawings from 100 mm to 500 mm.
+/// Format 9 keeps format 8 and adds an optional `source` provenance record, validated as a
+/// footprint's; earlier formats refuse the field.
 /// Drawings have at most 256 strokes within
 /// that reach of the center. Errors name the first problem found.
 pub fn parse_symbol(text: &str) -> Result<SymbolDefinition, String> {
@@ -329,6 +337,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         Some(SYMBOL_FORMAT_V6) => 6,
         Some(SYMBOL_FORMAT_V7) => 7,
         Some(SYMBOL_FORMAT_V8) => 8,
+        Some(SYMBOL_FORMAT_V9) => 9,
         _ => return Err("unsupported symbol format".into()),
     };
     if format_version == 1 && (value.get("behavior").is_some() || value.get("defaults").is_some()) {
@@ -337,12 +346,23 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
     if format_version < 3 && value.get("category").is_some() {
         return Err("default category bindings require pcbcraft-symbol/3".into());
     }
+    if let Some(source) = value.get("source") {
+        if format_version < 9 {
+            return Err("source provenance requires pcbcraft-symbol/9".into());
+        }
+        if source.is_null() {
+            return Err("Omit source provenance when a symbol has no source.".into());
+        }
+    }
     let file: SymbolFile = serde_json::from_value(value).map_err(|error| error.to_string())?;
     if format_version == 3 && file.category.is_none() {
         return Err("pcbcraft-symbol/3 requires an explicit category binding".into());
     }
     if let Some(category) = &file.category {
         category.validate()?;
+    }
+    if let Some(source) = &file.source {
+        source.validate()?;
     }
     if let Some(defaults) = &file.defaults {
         defaults.metadata.validate()?;
@@ -383,7 +403,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         }
     }
     if file.units.is_empty() || file.units.len() > 32 || (format_version < 4 && file.units.len() != 1) {
-        return Err("formats 1–3 require one unit; formats 4–8 support 1 to 32 units".into());
+        return Err("formats 1–3 require one unit; formats 4–9 support 1 to 32 units".into());
     }
     let reach_nm = symbol_reach_nm(format_version);
     let mut unit_ids = BTreeSet::new();
@@ -463,6 +483,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         behavior: file.behavior,
         defaults: file.defaults,
         category: file.category,
+        source: file.source,
         provenance: None,
         library: String::new(),
         id: file.id,
@@ -534,11 +555,24 @@ pub(crate) fn write_saved_copy(bytes: &mut Vec<u8>, definition: &SymbolDefinitio
         behavior,
         defaults,
         category,
+        source,
         terminals,
         units,
     } = saved_copy(definition);
-    let header =
-        compact(&SavedHeader { library, format, id, revision, name, reference_prefix, default_value, provenance, behavior, defaults, category })?;
+    let header = compact(&SavedHeader {
+        library,
+        format,
+        id,
+        revision,
+        name,
+        reference_prefix,
+        default_value,
+        provenance,
+        behavior,
+        defaults,
+        category,
+        source,
+    })?;
     // The header object stays open so the lists below continue it.
     let header = header.strip_suffix('}').unwrap_or(&header);
     let list = |bytes: &mut Vec<u8>, indent: &str, items: Vec<String>| {
@@ -586,6 +620,8 @@ struct SavedHeader<'a> {
     defaults: Option<&'a Defaults>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'a parts::CategoryBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a crate::board::definition::Source>,
 }
 
 /// The saved form of a symbol in a project: its library ID, then the same fields as its
@@ -596,6 +632,7 @@ pub(crate) fn saved_copy(definition: &SymbolDefinition) -> SavedSymbol<'_> {
         behavior: definition.behavior.as_ref(),
         defaults: definition.defaults.as_ref(),
         category: definition.category.as_ref(),
+        source: definition.source.as_ref(),
         provenance: definition.provenance.as_ref(),
         library: &definition.library,
         format: definition.format(),
@@ -658,6 +695,9 @@ pub(crate) struct SavedSymbol<'a> {
     defaults: Option<&'a Defaults>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'a parts::CategoryBinding>,
+    /// Per-symbol provenance; only `pcbcraft-symbol/9` carries it, so older copies keep their bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a crate::board::definition::Source>,
     terminals: Vec<SavedTerminal<'a>>,
     units: Vec<SavedUnit<'a>>,
 }

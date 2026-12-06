@@ -210,6 +210,8 @@ fn layer_color(role: LayerRole, tokens: Tokens) -> Color32 {
         LayerRole::BottomMask => Color32::from_rgb(61, 148, 179),
         LayerRole::TopPaste => Color32::from_rgb(175, 183, 191),
         LayerRole::BottomPaste => Color32::from_rgb(157, 139, 178),
+        LayerRole::TopAdhesive => tokens.icon_active_2,
+        LayerRole::BottomAdhesive => tokens.icon_active_2,
         LayerRole::TopSilkscreen => tokens.board_silkscreen,
         LayerRole::BottomSilkscreen => Color32::from_rgb(215, 169, 115),
         LayerRole::TopAssembly => Color32::from_rgb(222, 84, 172),

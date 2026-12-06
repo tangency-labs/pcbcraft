@@ -115,13 +115,14 @@ struct Spokes {
     at: [i64; 2],
     length: i64,
     width: i64,
+    angle_mdeg: u32,
 }
 
 impl Spokes {
-    fn new(object: &Object, width: i64, gap: i64) -> Self {
+    fn new(object: &Object, width: i64, gap: i64, angle_mdeg: u32) -> Self {
         let [x0, y0, x1, y1] = object.contour.bounds();
         let length = (x1 - x0).max(y1 - y0).ceil() as i64 + gap + width;
-        Self { at: position(object.at), length, width }
+        Self { at: position(object.at), length, width, angle_mdeg }
     }
 
     fn relative_to(self, origin: [i64; 2]) -> Self {
@@ -129,21 +130,32 @@ impl Spokes {
     }
 
     fn regions(self) -> [Result<Regions, String>; 4] {
-        let Self { at: [x, y], length, width } = self;
+        let Self { at: [x, y], length, width, angle_mdeg } = self;
         let lo = width / 2;
         let hi = width - lo;
-        [
-            [[x - lo, y - lo], [x + length, y - lo], [x + length, y + hi], [x - lo, y + hi]],
-            [[x - length, y - lo], [x + hi, y - lo], [x + hi, y + hi], [x - length, y + hi]],
-            [[x - lo, y - lo], [x + hi, y - lo], [x + hi, y + length], [x - lo, y + length]],
-            [[x - lo, y - length], [x + hi, y - length], [x + hi, y + hi], [x - lo, y + hi]],
-        ]
-        .map(|points| Regions::polygon(&points).map_err(|e| e.to_string()))
+        let shapes = [
+            [[-lo, -lo], [length, -lo], [length, hi], [-lo, hi]],
+            [[-length, -lo], [hi, -lo], [hi, hi], [-length, hi]],
+            [[-lo, -lo], [hi, -lo], [hi, length], [-lo, length]],
+            [[-lo, -length], [hi, -length], [hi, hi], [-lo, hi]],
+        ];
+        let transformed = (angle_mdeg != 0).then(|| (f64::from(angle_mdeg) / 1000.).to_radians().sin_cos());
+        shapes.map(|points| {
+            let points = if let Some((sin, cos)) = transformed {
+                points.map(|[dx, dy]| {
+                    let (dx, dy) = (dx as f64, dy as f64);
+                    [x + (cos * dx + sin * dy).round() as i64, y + (cos * dy - sin * dx).round() as i64]
+                })
+            } else {
+                points.map(|[dx, dy]| [x + dx, y + dy])
+            };
+            Regions::polygon(&points).map_err(|e| e.to_string())
+        })
     }
 
     fn bounds(self) -> [f64; 4] {
         let [x, y] = self.at;
-        let r = self.length;
+        let r = self.length + if self.angle_mdeg == 0 { 0 } else { self.width };
         [(x - r) as f64, (y - r) as f64, (x + r) as f64, (y + r) as f64]
     }
 }
@@ -165,7 +177,7 @@ pub(super) struct Thermal {
 }
 
 impl Thermal {
-    pub(super) fn new(object: &Object, width: i64, gap: i64, memo: &Memo) -> Result<Self, String> {
+    pub(super) fn new(object: &Object, width: i64, gap: i64, angle_mdeg: u32, memo: &Memo) -> Result<Self, String> {
         let contour = &object.contour;
         let margin = gap + CLEARANCE_RESERVE_NM;
         let placement = ContourPlacement::new(contour, margin);
@@ -173,7 +185,7 @@ impl Thermal {
             Some(placement) => placement.build(contour, margin, memo)?,
             None => region(contour, margin)?,
         };
-        let spokes = Spokes::new(object, width, gap);
+        let spokes = Spokes::new(object, width, gap, angle_mdeg);
         let bounds = gap_shape.bounds_nm().ok_or("Thermal clearance has no material.")?;
         Ok(Self { pad: ThermalPad { gap: placement, spokes }, gap: gap_shape, bounds: join(bounds, spokes.bounds()) })
     }
@@ -286,6 +298,7 @@ mod tests {
             at,
             island: 0,
             net: None,
+            local_clearance_nm: 0,
             mechanical: false,
         }
     }
@@ -300,12 +313,12 @@ mod tests {
             let tracks = [make_track(2_830_000, 2_730_000 + moved), make_track(9_830_000, 2_730_000)];
             let (width, gap, margin) = (260_001, 300_000, 120_002);
             let keepouts = tracks.iter().map(|track| Keepout::physical(track, margin, &memo).unwrap()).collect();
-            let thermals = pads.iter().map(|pad| Thermal::new(pad, width, gap, &memo).unwrap()).collect();
+            let thermals = pads.iter().map(|pad| Thermal::new(pad, width, gap, 0, &memo).unwrap()).collect();
             let actual = thermal_cuts(&stock, keepouts, thermals, &memo, None).unwrap().subtract(stock.clone(), None).unwrap();
 
             // Compare against one absolute calculation with every gap, spoke and track.
             let raw_gaps = pads.iter().map(|p| region(&p.contour, gap + CLEARANCE_RESERVE_NM).unwrap()).collect();
-            let raw_spokes = pads.iter().flat_map(|p| Spokes::new(p, width, gap).regions());
+            let raw_spokes = pads.iter().flat_map(|p| Spokes::new(p, width, gap, 0).regions());
             let foreign = Cuts::new(tracks.iter().map(|t| region(t, margin).unwrap()).collect());
             let mut expected_cuts = cuts::thermal_gaps(Some(&stock), &foreign, raw_gaps, raw_spokes, None).unwrap();
             expected_cuts.extend(foreign.shapes);

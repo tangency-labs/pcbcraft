@@ -15,7 +15,10 @@ use crate::{ErrorCode, GeometryError, Result, guard::guard};
 mod arrangement;
 mod bounds;
 mod bulge;
+mod clearance;
 mod kernel;
+mod land;
+mod material_offset;
 mod overlay;
 mod stroke;
 
@@ -103,6 +106,10 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    pub(super) fn into_profiles(self) -> Vec<Region2> {
+        self.regions
+    }
+
     /// Convert the substrate's validated, nested outline into planar material.
     pub(super) fn from_outline(regions: Vec<crate::substrate::Region>) -> Result<Self> {
         let contour = |points: Vec<crate::substrate::BoardPoint>, positive| {
@@ -174,19 +181,8 @@ impl Regions {
             }
             let a = point_mm(points[0])?;
             let radius = radius_nm / NM_PER_MM as f64;
-            if points.len() == 1 {
-                return checked(vec![Region2 { outer: Loop2::circle(a, radius), holes: Vec::new() }]);
-            }
-            let b = point_mm(points[1])?;
-            let angle = (b.y - a.y).atan2(b.x - a.x);
-            let normal = Vec2::new(-angle.sin() * radius, angle.cos() * radius);
-            let segments = vec![
-                solidcore_record::Seg2::Line { a: a - normal, b: b - normal },
-                solidcore_record::Seg2::Arc { center: b, radius, start: angle - std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
-                solidcore_record::Seg2::Line { a: b + normal, b: a + normal },
-                solidcore_record::Seg2::Arc { center: a, radius, start: angle + std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
-            ];
-            checked(vec![Region2 { outer: Loop2 { segs: segments }, holes: Vec::new() }])
+            let b = points.get(1).copied().map(point_mm).transpose()?.unwrap_or(a);
+            stroke::line_stroke(a, b, radius)
         })
     }
 
@@ -320,31 +316,54 @@ impl Regions {
     /// Reflect about the X axis when moving between PCB and Y-up display coordinates.
     /// Reversing the reflected loops retains the material and hole winding.
     pub fn reflect_y(&self) -> Result<Self> {
+        self.transform_profile([0, 0], 0, true)
+    }
+
+    /// Optionally reflect local Y about the X axis, then rotate and translate the profile.
+    /// Positive angles rotate local +X toward +Y. Lines and curves stay analytic,
+    /// and the transformed outer and hole loops keep their original winding.
+    pub fn transform_profile(&self, origin_nm: [i64; 2], rotation_mdeg: i32, reflect_y: bool) -> Result<Self> {
         use solidcore_record::Seg2;
 
-        let reflect = |p: Vec2| Vec2::new(p.x, -p.y);
+        let shift = point_mm(origin_nm)?;
+        let rotation_mdeg = rotation_mdeg.rem_euclid(360_000);
+        let angle = (f64::from(rotation_mdeg) / 1_000.0).to_radians();
+        let (sin, cos) = match rotation_mdeg {
+            0 => (0.0, 1.0),
+            90_000 => (1.0, 0.0),
+            180_000 => (0.0, -1.0),
+            270_000 => (-1.0, 0.0),
+            _ => angle.sin_cos(),
+        };
+        let orientation = if reflect_y { -1.0 } else { 1.0 };
+        let transform = |p: Vec2| {
+            let y = orientation * p.y;
+            Vec2::new(p.x * cos - y * sin, p.x * sin + y * cos) + shift
+        };
         let map = |lp: &Loop2| {
-            let reflected = Loop2 {
+            let transformed = Loop2 {
                 segs: lp
                     .segs
                     .iter()
                     .map(|&segment| match segment {
-                        Seg2::Line { a, b } => Seg2::Line { a: reflect(a), b: reflect(b) },
-                        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: reflect(center), radius, start: -start, sweep: -sweep },
-                        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: reflect(p0), p1: reflect(p1), p2: reflect(p2), p3: reflect(p3) },
-                        Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: reflect(a), apex: reflect(apex), b: reflect(b), w },
-                        Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(reflect) },
+                        Seg2::Line { a, b } => Seg2::Line { a: transform(a), b: transform(b) },
+                        Seg2::Arc { center, radius, start, sweep } => {
+                            Seg2::Arc { center: transform(center), radius, start: orientation * start + angle, sweep: orientation * sweep }
+                        }
+                        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: transform(p0), p1: transform(p1), p2: transform(p2), p3: transform(p3) },
+                        Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: transform(a), apex: transform(apex), b: transform(b), w },
+                        Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(transform) },
                     })
                     .collect(),
             };
-            solidcore_convert::record_loop2(&solidcore_convert::loop2(&reflected).reversed())
+            if reflect_y { solidcore_convert::record_loop2(&solidcore_convert::loop2(&transformed).reversed()) } else { transformed }
         };
-        // Reflection preserves continuity and nesting, so only coordinates need rechecking.
+        // Rigid transforms preserve continuity and nesting, so only coordinates need rechecking.
         let regions =
             self.regions.iter().map(|region| Region2 { outer: map(&region.outer), holes: region.holes.iter().map(map).collect() }).collect();
-        let mut reflected = checked_coordinates(regions)?;
-        reflected.assembled = self.assembled;
-        Ok(reflected)
+        let mut transformed = checked_coordinates(regions)?;
+        transformed.assembled = self.assembled;
+        Ok(transformed)
     }
 
     /// Reuse immutable loop envelopes during repeated point queries and candidate pruning.
@@ -592,6 +611,23 @@ impl Regions {
         self.offset_distance(distance_nm as f64)
     }
 
+    /// Offset a profile made of lines and circular arcs. If the kernel cannot
+    /// reconstruct the boundary, use exact swept neighborhoods with the same radius.
+    pub fn offset_line_arc(&self, distance_nm: i64) -> Result<Self> {
+        self.offset(distance_nm)
+            .and_then(|result| {
+                result.boundaries()?;
+                Ok(result)
+            })
+            .or_else(|primary| {
+                if primary.code() != ErrorCode::OperationFailed {
+                    return Err(primary);
+                }
+                guard("planar line-arc offset", || material_offset::offset(self, distance_nm as f64))
+                    .map_err(|alternate| GeometryError::new(ErrorCode::OperationFailed, format!("{primary}; analytic boundary offset: {alternate}")))
+            })
+    }
+
     /// Preserve fractional physical pad radii at the kernel boundary; authored dimensions
     /// continue to use the public whole-nanometre offset entry point.
     fn offset_distance(&self, distance_nm: f64) -> Result<Self> {
@@ -709,8 +745,7 @@ fn envelope_nm(b: bounds::Bounds) -> [f64; 4] {
 /// finite-coordinate, closure, segment or work-budget checks.
 fn checked(regions: Vec<Region2>) -> Result<Regions> {
     let profiles: Vec<_> = regions.iter().map(solidcore_convert::region2).collect();
-    profile::check_regions(profiles.iter(), TOLERANCE_MM, TOLERANCE_MM)
-        .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("planar result: {e:?}")))?;
+    profile::check_regions(profiles.iter(), TOLERANCE_MM, TOLERANCE_MM).map_err(|refusal| refused(&profiles, refusal))?;
     checked_coordinates(regions)
 }
 
@@ -723,14 +758,62 @@ fn checked_assembled(regions: Vec<Region2>) -> Result<Regions> {
         return checked(regions);
     }
     if count > MAX_ASSEMBLED_SEGMENTS {
-        return Err(GeometryError::new(ErrorCode::OperationFailed, "assembled planar result exceeds its segment budget"));
+        return Err(GeometryError::new(
+            ErrorCode::OperationFailed,
+            format!("planar result has {count} boundary segments, more than the {MAX_ASSEMBLED_SEGMENTS} one assembled face may hold"),
+        ));
     }
     for lp in regions.iter().flat_map(Region2::loops) {
-        let profile = profile::Region2 { outer: solidcore_convert::loop2(lp), holes: Vec::new() };
-        profile::check_regions(std::iter::once(&profile), TOLERANCE_MM, TOLERANCE_MM)
-            .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("planar result: {e:?}")))?;
+        let profile = [profile::Region2 { outer: solidcore_convert::loop2(lp), holes: Vec::new() }];
+        profile::check_regions(profile.iter(), TOLERANCE_MM, TOLERANCE_MM).map_err(|refusal| refused(&profile, refusal))?;
     }
     checked_coordinates(regions)
+}
+
+/// Explain a refused result profile in plain words. The kernel reports several different
+/// defects as one `Budget` refusal: too many segments in all, a loop without segments, or a
+/// loop that does not close. Name the one that applies, with the size of the largest gap and
+/// where it is, so a failed fill or clearance calculation can be traced to its geometry.
+fn refused(profiles: &[profile::Region2], refusal: profile::ProfileRefusal) -> GeometryError {
+    let message = match refusal {
+        profile::ProfileRefusal::Budget => {
+            let loops: Vec<_> = profiles.iter().flat_map(profile::Region2::loops).collect();
+            let count = loops.iter().map(|lp| lp.segs.len()).sum::<usize>();
+            if count > profile::MAX_SEGMENTS {
+                format!("planar result has {count} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS)
+            } else if loops.iter().any(|lp| lp.segs.is_empty()) {
+                "planar result has a boundary loop without edges".to_owned()
+            } else {
+                match widest_gap(&loops) {
+                    Some((gap, [x, y])) => format!(
+                        "planar result has a boundary loop that does not close: its ends are {:.1} nm apart at ({x:.6}, {y:.6}) mm",
+                        gap * NM_PER_MM as f64
+                    ),
+                    None => "planar result has a boundary loop that does not close".to_owned(),
+                }
+            }
+        }
+        profile::ProfileRefusal::LineOrArc => "planar result has a line of no length or an arc the geometry kernel cannot build".to_owned(),
+        profile::ProfileRefusal::FreeForm => "planar result has a free-form curve of no length or with an invalid weight".to_owned(),
+    };
+    GeometryError::new(ErrorCode::OperationFailed, message)
+}
+
+/// The largest distance between one segment's end and the next segment's start, in
+/// millimetres, and the end in millimetres where it occurs. `None` when every loop is empty
+/// or gapless.
+fn widest_gap(loops: &[&profile::Loop2]) -> Option<(f64, [f64; 2])> {
+    let mut widest: Option<(f64, [f64; 2])> = None;
+    for lp in loops {
+        for (segment, next) in lp.segs.iter().zip(lp.segs.iter().cycle().skip(1)) {
+            let (end, start) = (segment.end(), next.start());
+            let gap = (start.x - end.x).hypot(start.y - end.y);
+            if gap > 0. && widest.is_none_or(|(largest, _)| gap > largest) {
+                widest = Some((gap, [end.x, end.y]));
+            }
+        }
+    }
+    widest
 }
 
 /// Point, arc and control-hull coordinates remain bounded for every result and transport.

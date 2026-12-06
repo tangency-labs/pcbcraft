@@ -131,6 +131,134 @@ fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
     assert!(h.query_by_label(warning).is_none(), "moving back out clears the warning");
 }
 
+/// The assembly label controls in definition properties: a Custom checkbox inserts the current
+/// default and unticking removes it, a typed value applies, re-enabling a cleared override starts
+/// from the default again, and Reset returns to the defaults.
+#[test]
+fn footprint_definition_properties_set_and_reset_the_assembly_label() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let draft = |h: &Harness<'_, PcbApp>| h.state().library_editors.documents[&id].draft.as_ref().unwrap().value()["assembly_label"].clone();
+    let field = "Assembly label rotation (°)";
+    assert_eq!(draft(&h), serde_json::json!({}));
+    assert!(h.query_by_label(field).is_none());
+    assert!(h.query_by_label("Reset assembly label").is_none());
+
+    crate::tests::click(&mut h, "Custom label size");
+    let size = pcbcraft_engine::board::definition::AssemblyLabel::DEFAULT_SIZE;
+    assert_eq!(draft(&h), serde_json::json!({"size": size}), "a custom setting starts from its default");
+    assert!(h.query_by_label("Assembly label height (mm)").is_some());
+    crate::tests::click(&mut h, "Custom label size");
+    assert_eq!(draft(&h), serde_json::json!({}), "unticking removes the setting");
+    assert!(h.query_by_label("Assembly label height (mm)").is_none());
+
+    crate::tests::click(&mut h, "Custom label rotation");
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 0}));
+    h.get_by_label(field).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label(field).type_text("90");
+    h.run();
+    crate::tests::click(&mut h, "Apply");
+    let applied = h.state().library_editors.documents[&id].session.snapshot();
+    assert_eq!(applied.assembly_label.and_then(|label| label.rotation), Some(90));
+    assert_eq!(applied.export_native().unwrap()["assembly_label"], serde_json::json!({"rotation": 90}));
+
+    // Starting from the stored override, clearing and re-enabling it in one draft restores the
+    // stated default rather than the old custom value.
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 90}));
+    crate::tests::click(&mut h, "Custom label rotation");
+    assert_eq!(draft(&h), serde_json::json!({}));
+    crate::tests::click(&mut h, "Custom label rotation");
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 0}), "a re-enabled rotation starts from 0");
+    crate::tests::click(&mut h, "Custom label size");
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 0, "size": size}));
+
+    crate::tests::click(&mut h, "Reset assembly label");
+    assert_eq!(draft(&h), serde_json::json!({}));
+    crate::tests::click(&mut h, "Apply");
+    let reset = h.state().library_editors.documents[&id].session.snapshot();
+    assert_eq!(reset.assembly_label, None);
+    let native = reset.export_native().unwrap();
+    assert_eq!(native["format"], "pcbcraft-footprint/21");
+    assert!(native.get("assembly_label").is_none());
+    assert!(h.query_by_label("Reset assembly label").is_none());
+}
+
+/// The assembly label checkboxes, fields and reset button publish stable live MCP targets
+/// discoverable through `ui.handles` and usable through named UI input.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn named_assembly_label_controls_publish_and_apply_through_ui_handles() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 950.0));
+    crate::tests::resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let finish = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut input = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut input);
+            *h.input_mut() = input;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    let click_handle = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+        finish(h);
+        h.run();
+    };
+
+    let view = h.state().views.active.id().0;
+    let id = h.state().library_editors.active.unwrap();
+    let base = format!("definition_properties:{view}:main:definition");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{base}:assembly_label:")}));
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    for key in ["position", "rotation", "size"] {
+        assert!(names.contains(&format!("{base}:assembly_label:{key}").as_str()), "missing {key} handle in {names:?}");
+    }
+    assert!(!names.contains(&format!("{base}:assembly_label:reset").as_str()), "reset handle appears only with custom settings");
+
+    click_handle(&mut h, &format!("{base}:assembly_label:rotation"));
+    click_handle(&mut h, &format!("{base}:field:assembly_label.rotation"));
+    command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
+    finish(&mut h);
+    command(&mut h, "ui.text", json!({"window":0,"text":"90"}));
+    finish(&mut h);
+    h.run();
+    click_handle(&mut h, &format!("{base}:apply"));
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().assembly_label.and_then(|label| label.rotation), Some(90));
+
+    click_handle(&mut h, &format!("{base}:assembly_label:reset"));
+    click_handle(&mut h, &format!("{base}:apply"));
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().assembly_label, None);
+}
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
 #[test]
@@ -367,7 +495,7 @@ fn footprint_editor_draws_a_numbered_polygon_pad() {
     };
     assert_eq!(pad.number, "3");
     assert_eq!((pad.width_nm, pad.height_nm), (1_200_000, 1_200_000));
-    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/10");
+    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/21");
 }
 
 /// The rendered canvas selects copper ahead of an enclosing unfilled graphic, commits a move
@@ -538,9 +666,15 @@ fn file_completions_keep_their_owner_and_release_disconnected_workers() {
     let send = editors.files.stand_in();
     send.send(Ok(io::Outcome::Opened(Box::new((*before).clone())))).unwrap();
     editors.poll();
+    // The identity is already open: no second document, no failed open, the open one is shown
+    // and its unsaved edit is untouched (the file was not loaded over it).
     assert_eq!(editors.documents.len(), 2);
     assert_eq!(editors.documents[&id].session.snapshot(), before);
-    assert!(editors.notice.as_ref().unwrap().contains("already open"));
+    assert!(editors.documents[&id].session.dirty());
+    assert_eq!(editors.active, Some(id));
+    assert_eq!(editors.pending_document, Some(id));
+    assert_eq!(editors.take_failed_open(), None);
+    assert_eq!(editors.notice.as_deref(), Some("This library item is already open; switched to it. The file was not loaded."));
 }
 
 /// Explicit source view IDs select the correct immutable definition, preserve project bytes,
@@ -571,6 +705,56 @@ fn definition_forks_and_project_focus_keep_document_authority_separate() {
     use pcbcraft_mcp::live::Editor as _;
     assert!(crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }.refusal("project.rename").is_none());
     drop(send);
+}
+
+/// The existing board ribbon opens the placement's pin even without a schematic assignment.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_only_reference_image_opens_from_its_offline_pinned_footprint() {
+    use egui_kittest::kittest::NodeT as _;
+    use pcbcraft_engine::{
+        kicad_import,
+        persistence::{decode_packed, encode_packed},
+    };
+
+    let schematic = kicad_import::import(include_str!("../../../kicad/tests/fixtures/divider.kicad_sch"), "Reference image").unwrap();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAAECAIAAAArjXluAAAACXBIWXMAAA9hAAAPYQGoP6dpAAAAEklEQVR4nGNQaahXMOhkwEYBAG3oB/HmjYP0AAAAAElFTkSuQmCC";
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
+         (footprint "Original:Reference" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "I1")
+           (image (at 1 2) (scale 1.5) (layer "F.Fab") (data "{png}"))))"#
+    );
+    let imported = kicad_import::board::import(schematic, &source).unwrap();
+    let saved = encode_packed(imported.project).unwrap();
+    let project = decode_packed(&saved).unwrap().project;
+    let board = project.boards().next().unwrap();
+    let placement = board.footprints().find(|placement| placement.reference == "I1").unwrap();
+    assert!(placement.component.is_empty());
+    let pinned = board.footprint_definition(&placement.id).unwrap();
+
+    let mut app = PcbApp::default();
+    app.session.open_snapshot(project.clone());
+    app.home = false;
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let view = h.state().views.active.id();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[placement.id]})).unwrap();
+    h.run();
+    crate::tests::click(&mut h, "Libraries");
+    let edit_copy = "Edit the selected definition as an independent copy";
+    assert!(!h.get_by_label(edit_copy).accesskit_node().is_disabled());
+    crate::tests::click(&mut h, edit_copy);
+    h.run();
+    let editors = &h.state().library_editors;
+    let editor = &editors.documents[&editors.active.unwrap()];
+    let item = editor.session.snapshot();
+    assert_eq!(item.assets, pinned.assets);
+    assert_eq!(item.reference_images, pinned.reference_images);
+    assert_eq!(editor.reference_images.extents(&item).count(), 4);
+    assert!(Arc::ptr_eq(&h.state().session.snapshot().unwrap(), &project));
 }
 
 /// Live view actions share selection/navigation handlers while preserving definition bytes,
@@ -2391,17 +2575,19 @@ fn failed_open_is_shown_in_the_active_workspace() {
     assert_eq!(h.state().library_editors.notice(), Some("Could not save"));
 }
 
-/// An item the editor refuses after decoding (here: already open) is a failed open too, so its
-/// error reaches the shell. The refusal clears the open target, a later save error stays a
-/// library notice, and that newer result replaces the shown open error instead of hiding
-/// behind it. An unrelated shell message is never cleared by a library result.
+/// A picked file whose identity is already open switches to that document instead of failing:
+/// no error reaches the shell and the document is untouched. A file the editor still refuses
+/// (here: the document limit) is a failed open, so its error reaches the shell. The refusal
+/// clears the open target, a later save error stays a library notice, and that newer result
+/// replaces the shown open error instead of hiding behind it. An unrelated shell message is
+/// never cleared by a library result.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn refused_open_is_reported_and_newer_library_results_replace_it() {
+fn reopened_identity_switches_and_refused_open_is_reported_and_replaced() {
     let ctx = Context::default();
     let mut app = PcbApp::default();
     let item = Item::new(Kind::Footprint).unwrap();
-    app.library_editors.open(item.clone(), true).unwrap();
+    let id = app.library_editors.open(item.clone(), true).unwrap();
     // The frame loop places that first document before any later open completes.
     app.library_editors.pending_document = None;
     let send = app.library_editors.files.stand_in();
@@ -2409,7 +2595,23 @@ fn refused_open_is_reported_and_newer_library_results_replace_it() {
     send.send(Ok(io::Outcome::Opened(Box::new(item)))).unwrap();
     app.library_editors.poll();
     app.adopt_opened_library(&ctx);
-    let refused = "This library item is already open; its current edits were kept.";
+    assert_eq!(app.message, None);
+    assert_eq!(app.library_editors.open_target, None);
+    assert_eq!(app.library_editors.documents.len(), 1);
+    assert_eq!(app.views.active.definition, Some(id));
+    assert_eq!(app.library_editors.notice(), Some("This library item is already open; switched to it. The file was not loaded."));
+
+    // A new identity beyond the document limit is still refused and reported.
+    for _ in 0..3 {
+        app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    }
+    app.library_editors.pending_document = None;
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Ok(io::Outcome::Opened(Box::new(Item::new(Kind::Symbol).unwrap())))).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    let refused = "Close a library document before opening another (maximum four).";
     assert_eq!(app.message.as_deref(), Some(refused));
     assert_eq!(app.library_editors.open_target, None);
 
@@ -2469,4 +2671,21 @@ fn expanded_library_properties_clear_status_only_after_a_successful_apply() {
     crate::tests::click(&mut h, "Close");
     assert!(h.query_by_label("Old library error").is_none());
     assert!(h.query_by_label("Old library notice").is_none());
+}
+
+/// A symbol document opened from a saved file keeps its library identity without a published
+/// address. It blocks deleting that symbol, as it already blocks opening a second copy (#707).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn saved_symbol_document_blocks_symbol_deletion() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let mut saved = Item::new(Kind::Symbol).unwrap();
+    saved.library = key.library.clone();
+    saved.id = key.id.clone();
+    let id = app.library_editors.open(saved, true).unwrap();
+    assert!(app.library_editors.published_drawing(id).is_none(), "no published address");
+    assert!(app.item_drafts_open(&key));
+    assert!(app.begin_library_item_delete(&ctx, "deletable-symbol", &key).unwrap_err().contains("Symbol Editor"));
+    assert!(!app.library_sources.mutating());
 }

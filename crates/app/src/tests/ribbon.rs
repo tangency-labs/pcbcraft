@@ -18,14 +18,23 @@ fn view_ribbon_buttons_have_consistent_sizes() {
                 h.run();
                 assert_eq!(h.get_by_label(name).rect().size(), expected, "{workspace:?} {width}: {name}");
             }
-            let fit = if workspace == Workspace::Schematic { "Fit schematic" } else { "Fit board" };
-            h.get_by_label(fit).scroll_to_me();
-            h.run();
-            let button = h.get_by_label(fit).rect();
-            assert_eq!(button.size(), expected);
             let last = if workspace == Workspace::Board { "View the board from below" } else { "Zoom to selection" };
-            let center = (button.center().x + h.get_by_label(last).rect().center().x) / 2.0;
+            h.get_by_label(last).scroll_to_me();
+            h.run();
+            let first_button = h.get_by_label("Zoom to selection").rect();
+            let last_button = h.get_by_label(last).rect();
+            assert_eq!(first_button.size(), expected);
+            assert_eq!(last_button.size(), expected);
+            let center = (first_button.center().x + last_button.center().x) / 2.0;
             assert!((center - h.get_by_label("Navigate menu").rect().center().x).abs() <= 1.0);
+
+            let fit = if workspace == Workspace::Schematic { "Fit schematic" } else { "Fit board" };
+            assert!(h.ctx.content_rect().contains_rect(h.get_by_label(fit).rect()));
+            let zoom = h.state().views.active.camera.zoom() * 4.0;
+            h.state_mut().views.active.camera.set_zoom(zoom);
+            let zoomed = h.state().views.active.camera.zoom();
+            choose(&mut h, "Navigate menu", "Fit");
+            assert_ne!(h.state().views.active.camera.zoom(), zoomed);
         }
     }
 }
@@ -333,7 +342,8 @@ fn pcb_editing_fields_are_persistent_outside_the_commands() {
                     _ => None,
                 })
                 .unwrap();
-            let fields = labels.iter().map(|name| h.get_by_label(name).rect()).reduce(egui::Rect::union).unwrap();
+            // The active layer's colour swatch shares its slot, so it belongs to the fields.
+            let fields = labels.iter().chain(["Color…"].iter()).map(|name| h.get_by_label(name).rect()).reduce(egui::Rect::union).unwrap();
             assert!((section.center().x - fields.center().x).abs() <= 1.0, "{width} {tab}: section caption {section:?}, fields {fields:?}");
             assert!(section.bottom() <= h.get_by_label("PCB canvas").rect().top(), "{width} {tab}: section caption overlaps canvas");
             assert!(h.query_by_role_and_label(egui::Role::Button, "Layer & sizes").is_none());

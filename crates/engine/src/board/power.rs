@@ -1,4 +1,5 @@
-//! Request-local current-capacity evaluation for routed copper.
+//! Request-local current-capacity evaluation for routed copper, and the pure DC
+//! computation behind the voltage-drop analysis.
 //!
 //! The evaluation applies the published IPC-2221 current-capacity
 //! relationship for rectangular copper cross-sections. It is pure
@@ -13,7 +14,7 @@ use super::{
     view::{BoardView, NetCounterpart},
 };
 use crate::{
-    CommandError, Session,
+    CommandError, Project, Session,
     nets::{ClassTarget, State},
 };
 use pcbcraft_units::quantity::{Quantity, decimal};
@@ -26,6 +27,18 @@ pub const TRACK_CAPACITY: &str = "pcb.analyze_track_capacity";
 
 /// Version of the track-capacity report contract, raised when the report shape changes.
 pub(crate) const REPORT_VERSION: u8 = 1;
+
+/// Analyze the DC voltage drop of one addressed net from a source pad to load pads.
+pub const VOLTAGE_DROP: &str = "pcb.analyze_voltage_drop";
+
+/// Discover one straight track's current net target and candidate role pads.
+pub const VOLTAGE_DROP_CONTEXT: &str = "pcb.voltage_drop_context";
+
+/// Version of the voltage-drop report contract.
+pub(crate) const DROP_REPORT_VERSION: u8 = 1;
+
+/// Load pads one request may ask about, matching the batch net-target cap.
+const MAX_LOADS: usize = 64;
 
 /// Rows listed across segments and findings together, matching the design-check report's
 /// deterministic cap. Findings are listed first from half the budget because they are the
@@ -190,6 +203,67 @@ pub(crate) struct CapacityRows {
     findings: Vec<Value>,
 }
 
+/// Resolve one scoped net target to its board membership and persistent identity.
+///
+/// Both target kinds resolve through the current schematic connectivity: a persistent
+/// identity through its record's primary anchor, a derived chooser anchor directly. A
+/// net placed through terminals reconciles through the whole-net counterpart; a net
+/// whose board presence is an explicit via assignment has no terminal counterpart, so
+/// its intent membership names the same island authority, while a pending update stays
+/// a refusal rather than being quietly overridden by an assignment. Derived targets
+/// have no registered identity and cannot resolve through an assignment.
+pub(crate) fn resolve_net_membership(project: &Project, view: BoardView<'_>, target: &ClassTarget) -> Result<(usize, Option<Uuid>), CommandError> {
+    let (anchor, persistent) = match target {
+        ClassTarget::Persistent { project: owner, scope, net } => {
+            if *owner != project.id || *scope != project.net_scope() {
+                return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
+            }
+            let record = project.net_registry.record(*net).ok_or_else(|| CommandError::NotFound("Unknown net identity.".into()))?;
+            if !matches!(record.state, State::Active {}) {
+                return Err(CommandError::Unavailable("This net identity is retired or awaiting an explicit identity resolution.".into()));
+            }
+            (record.primary.clone(), Some(*net))
+        }
+        ClassTarget::Derived { anchor } => {
+            if anchor.project != project.id || anchor.scope != project.net_scope() {
+                return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
+            }
+            (anchor.clone(), None)
+        }
+    };
+    let connectivity = project.borrowed_electrical_connectivity();
+    let index = project
+        .anchor_endpoint(&anchor)
+        .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
+        .ok_or_else(|| CommandError::Unavailable("The net's current connectivity is unavailable.".into()))?;
+    // A derived anchor on a registered net resolves to that net's registry identity,
+    // matching the class-assignment path, so both address forms analyze the same
+    // copper under every counterpart branch: zone matching and the via-intent
+    // fallback included.
+    let persistent = persistent.or_else(|| {
+        project
+            .net_registry
+            .records
+            .iter()
+            .find(|record| {
+                matches!(record.state, State::Active {})
+                    && project
+                        .anchor_endpoint(&record.primary)
+                        .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
+                        .is_some_and(|other| other == index)
+            })
+            .map(|record| record.id)
+    });
+    match view.net_counterparts().schematic_to_board(index) {
+        NetCounterpart::Matched(membership) => Ok((membership, persistent)),
+        NetCounterpart::PendingUpdate => Err(CommandError::Unavailable("A board update is pending; review it before analyzing power.".into())),
+        NetCounterpart::Unavailable => persistent
+            .and_then(|net| project.board_intent_memberships().ids.get(&net).copied())
+            .map(|membership| (membership, persistent))
+            .ok_or_else(|| CommandError::Unavailable("The net has no board counterpart to analyze.".into())),
+    }
+}
+
 impl BoardView<'_> {
     /// Evaluate every routed track segment of one board net membership against a
     /// requested current.
@@ -237,61 +311,92 @@ impl BoardView<'_> {
     }
 }
 
-/// Parse one `{value, unit}` parameter as an exact canonical decimal in the
-/// quantity's base unit and return its numeric value.
-///
-/// Only the base-unit spelling is accepted, matching the authored-intent
-/// command's quantity convention; callers scale before sending.
-fn quantity_value(params: &Value, name: &str, quantity: Quantity) -> Result<f64, CommandError> {
-    let input = params.get(name).ok_or_else(|| CommandError::InvalidParams(format!("A {name} quantity is required.")))?;
-    let value = input
-        .get("value")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CommandError::InvalidParams(format!("The {name} quantity needs an exact decimal value.")))?;
-    let unit =
-        input.get("unit").and_then(Value::as_str).ok_or_else(|| CommandError::InvalidParams(format!("The {name} quantity needs its unit.")))?;
-    if unit != quantity.unit() || !decimal(value) {
-        return Err(CommandError::InvalidParams(format!("Expected an exact canonical decimal in {}.", quantity.unit())));
+/// Decode the request's canonical base-unit spelling. Normalization is a separate command.
+fn canonical_input(input: &Value, quantity: Quantity) -> Result<&str, &'static str> {
+    let value = input.get("value").and_then(Value::as_str).filter(|value| decimal(value)).ok_or(
+        "needs a canonical decimal string for `value` (no exponent, leading plus, redundant leading zeros or trailing fractional zeros). Use `library.parse_quantity` to normalize, then copy only `value` and `unit`.",
+    )?;
+    if input.get("unit").and_then(Value::as_str) != Some(quantity.unit()) {
+        return Err(
+            "needs the exact base `unit` shown in the command schema. Use `library.parse_quantity` to convert compatible units, then copy only `value` and `unit`.",
+        );
     }
-    let parsed: f64 = value.parse().map_err(|_| CommandError::InvalidParams(format!("The {name} quantity is out of range.")))?;
-    if !parsed.is_finite() {
-        return Err(CommandError::InvalidParams(format!("The {name} quantity is out of range.")));
-    }
-    Ok(parsed)
+    Ok(value)
 }
 
-/// Describe the `{value, unit}` shape of one typed quantity parameter.
-fn quantity_schema(unit: &str) -> Value {
+/// Decode a canonical base-unit parameter and convert it to a finite solver input.
+fn quantity_value(params: &Value, name: &str, quantity: Quantity) -> Result<f64, CommandError> {
+    let value = canonical_input(&params[name], quantity).map_err(|reason| CommandError::InvalidParams(format!("`{name}` {reason}")))?;
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|parsed| parsed.is_finite())
+        .ok_or_else(|| CommandError::InvalidParams(format!("The {name} quantity is out of range.")))
+}
+
+/// Advertise the canonical spelling with an example, without changing the accepted schema.
+fn quantity_schema(quantity: Quantity, example: &str) -> Value {
+    let unit = quantity.unit();
     json!({"type":"object","additionalProperties":false,"required":["value","unit"],"properties":{
-        "value":{"type":"string","maxLength":38},
+        "value":{
+            "type":"string","maxLength":38,
+            "description":format!("Exact canonical decimal string in {unit}: no exponent, leading plus, redundant leading zeros or trailing fractional zeros. Zero is written as \"0\". Use `library.parse_quantity` to normalize a quantity, then copy only `value` and `unit`."),
+        },
         "unit":{"const":unit}
-    }})
+    },"examples":[{"value":example,"unit":unit}]})
 }
 
 /// Validate the requested-current parameter shape independently of a project.
 pub(crate) fn validate_current(value: &Value) -> Result<(), &'static str> {
-    validate_quantity(value, Quantity::Current)
+    canonical_input(value, Quantity::Current).map(|_| ())
 }
 
 /// Validate the temperature-rise parameter shape independently of a project.
 pub(crate) fn validate_temperature(value: &Value) -> Result<(), &'static str> {
-    validate_quantity(value, Quantity::Temperature)
+    canonical_input(value, Quantity::Temperature).map(|_| ())
 }
 
 /// Describe the requested-current parameter for the command catalog.
 pub(crate) fn current_schema() -> Value {
-    quantity_schema(Quantity::Current.unit())
+    quantity_schema(Quantity::Current, "0.3")
 }
 
 /// Describe the temperature-rise parameter for the command catalog.
 pub(crate) fn temperature_schema() -> Value {
-    quantity_schema(Quantity::Temperature.unit())
+    quantity_schema(Quantity::Temperature, "10")
 }
 
-fn validate_quantity(value: &Value, quantity: Quantity) -> Result<(), &'static str> {
-    let value_ok = value.get("value").and_then(Value::as_str).is_some_and(decimal);
-    let unit_ok = value.get("unit").and_then(Value::as_str) == Some(quantity.unit());
-    if value_ok && unit_ok { Ok(()) } else { Err("requires an exact decimal value with the expected base unit") }
+/// Describe the load-pad list for the command catalog.
+pub(crate) fn loads_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_LOADS,"items":{
+    "type":"object","additionalProperties":false,"required":["target","current"],"properties":{
+        "target":crate::board::track::pad_address_schema(),
+        "current":current_schema()
+    }}})
+}
+
+/// Validate the load-pad list shape independently of a project.
+pub(crate) fn validate_loads(value: &Value) -> Result<(), &'static str> {
+    let loads = value.as_array().filter(|loads| (1..=MAX_LOADS).contains(&loads.len())).ok_or("requires 1 to 64 load pads with currents")?;
+    for load in loads {
+        if crate::board::track::pad_address(load.get("target").unwrap_or(&Value::Null)).is_none() {
+            return Err("each load needs a footprint and pad number");
+        }
+        validate_current(&load["current"]).map_err(|_| {
+            "requires each load's `current` as a canonical decimal string in A (e.g. `0.3`, not `0.300`). Use `library.parse_quantity` with `quantity` set to `current`, then copy only `value` and `unit`."
+        })?;
+    }
+    Ok(())
+}
+
+/// Describe the optional drop limit for the command catalog.
+pub(crate) fn drop_limit_schema() -> Value {
+    quantity_schema(Quantity::Voltage, "0.02")
+}
+
+/// Validate the optional drop limit shape independently of a project.
+pub(crate) fn validate_drop_limit(value: &Value) -> Result<(), &'static str> {
+    canonical_input(value, Quantity::Voltage).map(|_| ())
 }
 
 impl Session {
@@ -303,26 +408,7 @@ impl Session {
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
-        // Both target kinds resolve through the current schematic connectivity: a persistent
-        // identity through its record's primary anchor, a derived chooser anchor directly.
-        let (anchor, persistent) = match target {
-            ClassTarget::Persistent { project: owner, scope, net } => {
-                if owner != project.id || scope != project.net_scope() {
-                    return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
-                }
-                let record = project.net_registry.record(net).ok_or_else(|| CommandError::NotFound("Unknown net identity.".into()))?;
-                if !matches!(record.state, State::Active {}) {
-                    return Err(CommandError::Unavailable("This net identity is retired or awaiting an explicit identity resolution.".into()));
-                }
-                (record.primary.clone(), Some(net))
-            }
-            ClassTarget::Derived { anchor } => {
-                if anchor.project != project.id || anchor.scope != project.net_scope() {
-                    return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
-                }
-                (anchor, None)
-            }
-        };
+        let (membership, _) = resolve_net_membership(project, view, &target)?;
         let current_a = quantity_value(params, "current", Quantity::Current)?;
         if current_a < 0. {
             return Err(CommandError::InvalidParams("The requested current cannot be negative.".into()));
@@ -331,25 +417,6 @@ impl Session {
         if rise_k <= 0. {
             return Err(CommandError::InvalidParams("The allowed temperature rise must be positive.".into()));
         }
-        let connectivity = project.borrowed_electrical_connectivity();
-        let index = project
-            .anchor_endpoint(&anchor)
-            .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
-            .ok_or_else(|| CommandError::Unavailable("The net's current connectivity is unavailable.".into()))?;
-        // A net placed through terminals reconciles through the whole-net counterpart. A
-        // net whose board presence is an explicit via assignment has no terminal counterpart,
-        // so its intent membership names the same island authority; a pending update stays a
-        // refusal rather than being quietly overridden by an assignment. Derived targets
-        // have no registered identity, so they cannot resolve through an assignment.
-        let membership = match view.net_counterparts().schematic_to_board(index) {
-            NetCounterpart::Matched(membership) => membership,
-            NetCounterpart::PendingUpdate => {
-                return Err(CommandError::Unavailable("A board update is pending; review it before analyzing track capacity.".into()));
-            }
-            NetCounterpart::Unavailable => persistent
-                .and_then(|net| project.board_intent_memberships().ids.get(&net).copied())
-                .ok_or_else(|| CommandError::Unavailable("The net has no board counterpart to analyze.".into()))?,
-        };
         let name = view.net_membership_name(membership);
         let rows = view.track_capacity(membership, current_a, rise_k)?;
         // Findings are the actionable rows, so they are listed first from half the shared
@@ -393,6 +460,233 @@ impl Session {
         }))
     }
 }
+
+impl Session {
+    /// Read one addressed net's DC voltage drop from a source pad to load pads
+    /// without changing revision, history or saved bytes. The result remains
+    /// available when MCP suppresses ordinary project inspection.
+    ///
+    /// The request is a hypothesis: source and load currents carry `request`
+    /// provenance. Unknown inputs, parallel copper and unreachable loads are
+    /// explicit statuses with reasons, never guesses.
+    pub(crate) fn voltage_drop_query(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
+        let (membership, persistent) = resolve_net_membership(project, view, &target)?;
+        let source = pad_name(params, "source")?;
+        let rise_k = quantity_value(params, "temperature_rise", Quantity::Temperature)?;
+        if rise_k <= 0. {
+            return Err(CommandError::InvalidParams("The allowed temperature rise must be positive.".into()));
+        }
+        let max_drop_v = match params.get("max_drop") {
+            Some(_) => {
+                let limit = quantity_value(params, "max_drop", Quantity::Voltage)?;
+                if limit <= 0. {
+                    return Err(CommandError::InvalidParams("The drop limit must be positive.".into()));
+                }
+                Some(limit)
+            }
+            None => None,
+        };
+        let load_values = params
+            .get("loads")
+            .and_then(Value::as_array)
+            .filter(|loads| (1..=MAX_LOADS).contains(&loads.len()))
+            .ok_or_else(|| CommandError::InvalidParams(format!("Choose 1 to {MAX_LOADS} load pads with currents.")))?;
+        let mut loads = Vec::with_capacity(load_values.len());
+        for value in load_values {
+            if value.as_object().is_none_or(|row| row.len() != 2) {
+                return Err(CommandError::InvalidParams("Each load needs exactly a target and a current.".into()));
+            }
+            let name = pad_name(value, "target")?;
+            let current = quantity_value(value, "current", Quantity::Current)?;
+            if current < 0. {
+                return Err(CommandError::InvalidParams("A load current cannot be negative.".into()));
+            }
+            loads.push((name, current));
+        }
+        let name = view.net_membership_name(membership);
+        let graph = voltage_drop::graph::build(view, membership, persistent, rise_k)?;
+
+        // Resolve the pads against the graph before solving; the status branches below
+        // share one report frame so every outcome stays inspectable.
+        let source_node = graph.pads.get(&source).copied();
+        let load_nodes: Option<Vec<usize>> = loads.iter().map(|(pad, _)| graph.pads.get(pad).copied()).collect();
+        // Off-net pads are refused before any status: an unknown analysis of pads
+        // that are not on the net would be a confusing success.
+        let (Some(source_node), Some(load_nodes)) = (source_node, load_nodes) else {
+            return Err(CommandError::NotFound("A source or load pad is not on the addressed net.".into()));
+        };
+        // Model refusals outrank missing facts: a refused analysis is unsupported
+        // whatever else is unknown, and every reason in the fired bucket is named.
+        let unsolved = if !graph.refusals.is_empty() {
+            Some(("unsupported", graph.refusals.clone()))
+        } else if !graph.reasons.is_empty() {
+            Some(("unknown", graph.reasons.clone()))
+        } else {
+            None
+        };
+        let (status, reason, drop_rows, edge_rows, findings) = if let Some((status, reasons)) = unsolved {
+            (status, Some(reasons), Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let solve_loads: Vec<voltage_drop::Load> =
+                load_nodes.iter().zip(&loads).map(|(node, (_, current))| voltage_drop::Load { node: *node, current_a: *current }).collect();
+            let pessimistic: Vec<voltage_drop::ResistiveEdge> = graph
+                .edges
+                .iter()
+                .map(|edge| voltage_drop::ResistiveEdge { from: edge.from, to: edge.to, resistance_ohm: edge.pessimistic_ohm })
+                .collect();
+            let optimistic: Vec<voltage_drop::ResistiveEdge> = graph
+                .edges
+                .iter()
+                .map(|edge| voltage_drop::ResistiveEdge { from: edge.from, to: edge.to, resistance_ohm: edge.optimistic_ohm })
+                .collect();
+            let solved = voltage_drop::accumulate(graph.node_count, &pessimistic, source_node, &solve_loads).and_then(|pessimistic| {
+                voltage_drop::accumulate(graph.node_count, &optimistic, source_node, &solve_loads).map(|optimistic| (pessimistic, optimistic))
+            });
+            match solved {
+                Ok((pessimistic, optimistic)) => {
+                    let mut drop_rows = Vec::with_capacity(loads.len());
+                    let mut findings = Vec::new();
+                    for (index, (pad, current)) in loads.iter().enumerate() {
+                        let low = optimistic.load_drops_v[index];
+                        let high = pessimistic.load_drops_v[index];
+                        if let Some(limit) = max_drop_v
+                            && low > limit
+                        {
+                            findings.push(json!({
+                                "kind": "voltage_drop",
+                                "message": format!("The optimistic drop of {:.6} V to {pad} exceeds the {limit:.6} V limit.", low),
+                                "items": [pad.clone()],
+                                "detail": {"drop_v": {"optimistic": low, "pessimistic": high}, "limit_v": limit}
+                            }));
+                        }
+                        drop_rows.push(json!({
+                            "target": {"footprint": pad.split(':').next().unwrap_or_default(), "pad": pad.split(':').nth(1).unwrap_or_default()},
+                            "current": {"value": format!("{current}"), "unit": "A", "provenance": "request"},
+                            "drop_v": {"optimistic": {"value": format!("{low}"), "unit": "V"}, "pessimistic": {"value": format!("{high}"), "unit": "V"}}
+                        }));
+                    }
+                    let edge_rows: Vec<Value> = graph
+                        .edges
+                        .iter()
+                        .zip(&pessimistic.edge_currents_a)
+                        .zip(&optimistic.edge_currents_a)
+                        .map(|((edge, high), low)| {
+                            // Each edge's own voltage contribution under the matching
+                            // plating bound, so the biggest drop segment is directly
+                            // readable without re-deriving resistances.
+                            json!({
+                                "object": edge.object,
+                                "kind": match edge.kind {
+                                    voltage_drop::graph::EdgeKind::Track => "track",
+                                    voltage_drop::graph::EdgeKind::Arc => "arc",
+                                    voltage_drop::graph::EdgeKind::ViaBarrel => "via_barrel",
+                                },
+                                "current_a": {
+                                    "pessimistic": {"value": format!("{high}"), "unit": "A"},
+                                    "optimistic": {"value": format!("{low}"), "unit": "A"}
+                                },
+                                "drop_v": {
+                                    "pessimistic": {"value": format!("{}", high * edge.pessimistic_ohm), "unit": "V"},
+                                    "optimistic": {"value": format!("{}", low * edge.optimistic_ohm), "unit": "V"}
+                                }
+                            })
+                        })
+                        .collect();
+                    ("calculated", None, drop_rows, edge_rows, findings)
+                }
+                Err(voltage_drop::FlowError::ParallelPaths) => (
+                    "unsupported",
+                    Some(vec!["parallel copper paths share current and a tree cannot split it".to_owned()]),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                Err(voltage_drop::FlowError::UnreachableLoad) => (
+                    "unsupported",
+                    Some(vec!["a load pad is not reachable from the source through routed copper".to_owned()]),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            }
+        };
+
+        // Edge rows and findings share one listing budget, findings first, with totals
+        // and omitted counts, matching the capacity report's truncation contract.
+        let total_edges = edge_rows.len();
+        let total_findings = findings.len();
+        let listed_findings = total_findings.min(MAX_LISTED / 2);
+        let listed_edges = total_edges.min(MAX_LISTED - listed_findings);
+        let edges_omitted = total_edges - listed_edges;
+        let findings_omitted = total_findings - listed_findings;
+
+        Ok(json!({
+            "revision": self.revision(),
+            "voltage_drop": {
+                "version": DROP_REPORT_VERSION,
+                "board": board,
+                "net": {"target": params["target"], "name": name},
+                "source": params["source"],
+                "temperature_rise": {"value": params["temperature_rise"]["value"], "unit": "K", "provenance": "request"},
+                "max_drop": match params.get("max_drop") {
+                    Some(limit) => json!({"value": limit["value"], "unit": "V", "provenance": "request"}),
+                    None => Value::Null,
+                },
+                "status": status,
+                "reasons": reason.unwrap_or_default(),
+                "method": {
+                    "name": "dc_tree_v1",
+                    "resistivity": {
+                        "rho_20c_ohm_m": format!("{}", voltage_drop::COPPER_RHO_20C_OHM_M),
+                        "alpha_per_k": "0.00393",
+                        "model": "linear in the requested rise",
+                        "sources": [
+                            "NBS Circular 31, standard annealed copper",
+                            "https://www.smps.us/pcb-calculator.html",
+                            "https://a2z.tools/pcb-via-current-calculator"
+                        ]
+                    },
+                    "via": {
+                        "barrel_formula": "R = rho * h / (pi * t * (d - t))",
+                        "plating_range_nm": [voltage_drop::VIA_PLATING_RANGE_NM.0, voltage_drop::VIA_PLATING_RANGE_NM.1],
+                        "drill_floor": "drills at or below twice the plating ceiling report an unsupported barrel",
+                        "annular_rings": "not modeled; both bounds are raised accordingly",
+                        "sources": [
+                            "https://www.poe-pcba.com/blogs-detail/pcb-knowledge-blog/pcb-via-plating-thickness",
+                            "https://jlcpcb.com/blog/pcb-plating-thickness"
+                        ]
+                    },
+                    "zones": "ideal equipotential nodes through the fill's contact lists",
+                    "contacts": "junctions where centerlines meet split the resistance exactly, including on arcs; width-only overlaps on straight tracks are approximated with a shift bounded by the overlap length, and width-only overlaps on arcs are refused as ambiguous",
+                    "not_checked": ["pad and pin barrels"]
+                },
+                "loads": drop_rows,
+                "edges": edge_rows.into_iter().take(listed_edges).collect::<Vec<_>>(),
+                "edge_total": total_edges,
+                "edges_omitted": edges_omitted,
+                "findings": findings.into_iter().take(listed_findings).collect::<Vec<_>>(),
+                "finding_total": total_findings,
+                "findings_omitted": findings_omitted
+            }
+        }))
+    }
+}
+
+/// Parse one `{footprint, pad}` parameter into its geometry pad name.
+pub(crate) fn pad_name(params: &Value, name: &str) -> Result<String, CommandError> {
+    let input = params.get(name).ok_or_else(|| CommandError::InvalidParams(format!("A {name} pad is required.")))?;
+    if crate::board::track::pad_address(input).is_none() {
+        return Err(CommandError::InvalidParams(format!("The {name} pad needs a footprint and pad number.")));
+    }
+    Ok(format!("{}:{}", input["footprint"].as_str().unwrap_or_default(), input["pad"].as_str().unwrap_or_default()))
+}
+
+mod context;
+pub(crate) mod voltage_drop;
 
 #[cfg(test)]
 pub(crate) mod tests;

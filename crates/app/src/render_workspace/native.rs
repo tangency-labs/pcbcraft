@@ -187,36 +187,108 @@ impl State {
         }
     }
 
-    /// Retarget only this view. Clear displayed geometry until the new target is ready.
+    /// Preserve presentation set before the first board exists. A board switch
+    /// starts with the new board's default camera and geometry filters.
     fn set_target(&mut self, target: BoardTarget) {
-        if self.target != Some(target) {
-            self.target = Some(target);
+        let previous = self.target.replace(target);
+        if previous != Some(target) {
             self.layers = None;
             self.surface_layers.clear();
-            self.visibility = Visibility::default();
             self.request = None;
             self.displayed = None;
             self.mesh = None;
             self.error = None;
-            self.trace.clear_frames();
-            self.camera = Camera::default();
+            if previous.is_some() {
+                self.visibility = Visibility::default();
+                self.camera = Camera::default();
+            }
             self.fit();
         } else if self.error.take().is_some() {
             self.request = None;
         }
     }
 
-    /// Toggle one row without changing another layer, the filters, or the camera.
-    fn toggle_layer(&mut self, layer: Option<Uuid>) {
-        if let Some(layer) = layer {
+    /// Change one row without changing another layer, the filters, or the camera.
+    fn set_layer(&mut self, layer: Option<Uuid>, visible: bool) {
+        let changed = if let Some(layer) = layer {
             let layers = self.layers.get_or_insert_default();
-            if !layers.remove(&layer) {
-                layers.insert(layer);
-            }
+            if visible { layers.insert(layer) } else { layers.remove(&layer) }
         } else {
-            self.visibility.substrate = !self.visibility.substrate;
+            std::mem::replace(&mut self.visibility.substrate, visible) != visible
+        };
+        self.invalidate_scene_if(changed);
+    }
+
+    fn toggle_layer(&mut self, layer: Option<Uuid>) {
+        let visible = layer.map_or(self.visibility.substrate, |id| self.layers.as_ref().is_some_and(|layers| layers.contains(&id)));
+        self.set_layer(layer, !visible);
+    }
+
+    fn sync_layers(&mut self, catalog: &[pcbcraft_engine::board::setup::Layer]) {
+        use pcbcraft_engine::board::setup::LayerPurpose;
+        self.surface_layers = catalog.iter().filter(|layer| layer.purpose != LayerPurpose::Copper).map(|layer| layer.id).collect();
+        self.layers
+            .get_or_insert_with(|| catalog.iter().filter(|layer| layer.side.is_some()).map(|layer| layer.id).collect())
+            .retain(|id| catalog.iter().any(|layer| layer.id == *id));
+    }
+
+    fn invalidate_scene_if(&mut self, changed: bool) {
+        if changed {
+            self.invalidate_scene();
         }
-        self.invalidate_scene();
+    }
+
+    fn orient(&mut self, orientation: StandardView) {
+        let previous = self.camera;
+        self.camera.set_view(orientation);
+        if previous != self.camera {
+            self.trace.clear_frames();
+        }
+    }
+
+    fn orientation(&self) -> Option<&'static str> {
+        let mut iso = self.camera;
+        iso.set_view(StandardView::Iso);
+        if iso == self.camera {
+            return Some("isometric");
+        }
+        self.camera.aligned_standard_view(1e-5).map(|view| match view {
+            StandardView::Iso => "isometric",
+            StandardView::Top => "top",
+            StandardView::Bottom => "bottom",
+            StandardView::Front => "front",
+            StandardView::Back => "back",
+            StandardView::Left => "left",
+            StandardView::Right => "right",
+        })
+    }
+
+    fn set_visibility(&mut self, filter: &str, visible: bool) -> Result<(), String> {
+        let value = match filter {
+            "substrate" => &mut self.visibility.substrate,
+            "tracks" => &mut self.visibility.tracks,
+            "pours" => &mut self.visibility.pours,
+            "smd" => &mut self.visibility.smd,
+            "through_hole" => &mut self.visibility.through_hole,
+            "vias" => &mut self.visibility.vias,
+            "plating" => &mut self.visibility.plating,
+            "layout_copper_colors" => &mut self.use_layout_copper,
+            _ => return Err("Unknown 3D visibility filter.".into()),
+        };
+        let changed = std::mem::replace(value, visible) != visible;
+        self.invalidate_scene_if(changed);
+        Ok(())
+    }
+
+    fn set_card(&mut self, card: &str, collapsed: bool) -> Result<(), String> {
+        let value = match card {
+            "browser" => &mut self.browser_collapsed,
+            "layers" => &mut self.layers_collapsed,
+            "visibility_filters" => &mut self.filters_collapsed,
+            _ => return Err("Unknown 3D Render card.".into()),
+        };
+        *value = collapsed;
+        Ok(())
     }
 
     /// Invalidate pending work while keeping the last frame visible on this board.
@@ -229,21 +301,26 @@ impl State {
     /// Fit the displayed board on the next paint with the pane's current aspect ratio.
     pub(crate) fn fit(&mut self) {
         self.fit = true;
+        self.trace.clear_frames();
     }
 
     /// Describe this read-only presentation to live clients.
-    pub(crate) fn inspect(&self) -> serde_json::Value {
+    fn inspect(&self, progress: Option<&str>) -> serde_json::Value {
         serde_json::json!({
             "board": self.target,
             "isolated_layer": self.layers.as_ref().filter(|layers| !self.visibility.substrate && layers.len() == 1).and_then(BTreeSet::first).filter(|id| !self.surface_layers.contains(id)),
             "visible_copper_layers": self.layers.as_ref().map(|layers| layers.difference(&self.surface_layers).collect::<Vec<_>>()),
             "visible_surface_layers": self.layers.as_ref().map(|layers| layers.intersection(&self.surface_layers).collect::<Vec<_>>()),
             "visibility": self.visibility,
+            "layout_copper_colors": self.use_layout_copper,
+            "orientation": self.orientation(),
+            "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed},
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
             "ray_tracing": if !self.trace.enabled {"off"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
             "ray_tracing_error": self.trace.error,
+            "ray_tracing_progress": progress,
         })
     }
 }
@@ -353,6 +430,52 @@ fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCa
 }
 
 impl PcbApp {
+    pub(crate) fn inspect_render_state(&self, state: &State) -> serde_json::Value {
+        let progress = state.request.filter(|_| state.trace.pending).and_then(|request| self.render_worker.raytrace.progress(request));
+        state.inspect(progress)
+    }
+
+    pub(crate) fn set_render_presentation(&mut self, ctx: &Context, view: ViewId, command: &str, params: &serde_json::Value) -> Result<(), String> {
+        if self.navigation_blocked() || self.files.busy() {
+            return Err("Finish the current editor operation before changing the 3D presentation.".into());
+        }
+        let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D Render pane.")?;
+        match command {
+            "view.set_render_orientation" => {
+                let orientation = params["orientation"].as_str().and_then(StandardView::parse).ok_or("Choose a compass orientation.")?;
+                state.orient(orientation);
+            }
+            "view.set_render_card" => {
+                state.set_card(params["card"].as_str().unwrap_or_default(), params["collapsed"].as_bool() == Some(true))?;
+            }
+            "view.set_render_visibility" => {
+                state.set_visibility(params["filter"].as_str().unwrap_or_default(), params["visible"].as_bool() == Some(true))?;
+            }
+            _ => return Err("Unknown 3D presentation command.".into()),
+        }
+        self.repaint_editors(ctx);
+        Ok(())
+    }
+
+    pub(crate) fn set_render_layer(&mut self, ctx: &Context, view: ViewId, layer: &str, visible: bool) -> Result<(), String> {
+        let project = self.session.project().ok_or("Open a project first.")?;
+        let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D Render pane.")?;
+        let target = state.target.or_else(|| project.board_target()).ok_or("Choose a board to render.")?;
+        let board = project.board_view(target).ok_or("This board is no longer available.")?;
+        let catalog = super::scene::layers(board);
+        let layer = Uuid::parse_str(layer)
+            .ok()
+            .filter(|id| catalog.iter().any(|layer| layer.id == *id))
+            .ok_or("Unknown renderable layer on this view's board.")?;
+        if state.target.is_none() {
+            state.set_target(target);
+        }
+        state.sync_layers(&catalog);
+        state.set_layer(Some(layer), visible);
+        self.repaint_editors(ctx);
+        Ok(())
+    }
+
     /// Open on the focused PCB if available, otherwise on the project's sole registered board.
     pub(crate) fn place_render(&mut self, ctx: &Context, placement: Placement) -> Result<(), String> {
         let project = self.session.project().ok_or("Open or create a project to inspect a board.")?;
@@ -537,7 +660,7 @@ impl PcbApp {
             .arrangement_dialog_host()
             .or_else(|| self.rule_dialog_host())
             .or_else(|| self.render_browse_host())
-            .or_else(|| self.report_dialog_host())
+            .or_else(|| self.window_dialog_host())
             .unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
@@ -572,6 +695,9 @@ impl PcbApp {
             workspace::ribbon(ui, "3D render", &["View"], &mut 0, workspace::Workspaces { entries: &entries, ..crate::WORKSPACES }, &[], |ui, _| {
                 action = workspace::ribbon_group(ui, "Board", &tools)
             });
+        if response.search {
+            self.open_command_search(ui.ctx());
+        }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
         }
@@ -635,12 +761,7 @@ impl PcbApp {
             catalog.iter().map(|layer| (layer.id, layer.name.as_str(), self.board_appearance.color(board, layer))).collect()
         });
         if board.is_some() {
-            state.surface_layers =
-                catalog.iter().filter(|layer| layer.purpose != pcbcraft_engine::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
-            state
-                .layers
-                .get_or_insert_with(|| catalog.iter().filter(|layer| layer.side.is_some()).map(|layer| layer.id).collect())
-                .retain(|id| catalog.iter().any(|layer| layer.id == *id));
+            state.sync_layers(&catalog);
         }
         let mut navigation_area = canvas;
         if browser.intersects(canvas) {
@@ -684,11 +805,12 @@ impl PcbApp {
             }
             let filters = &mut state.visibility;
             let previous = *filters;
+            let previous_colors = state.use_layout_copper;
             let (rect, toggle) =
                 chrome::visibility_card(ui, panel_id.with("filters"), panel_area, state.filters_collapsed, filters, &mut state.use_layout_copper);
             filters_panel = rect;
             state.filters_collapsed ^= toggle;
-            if previous != *filters {
+            if previous != *filters || previous_colors != state.use_layout_copper {
                 state.invalidate_scene();
                 ui.ctx().request_repaint();
             }
@@ -746,6 +868,7 @@ impl PcbApp {
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
+            let nominal_thickness = *thickness == Thickness::NominalFallback;
             let notices = if bar.rect.is_positive() { Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), bar.rect.top())) } else { canvas };
             let dragging = navigate(ui, canvas, [browser, layers_panel, filters_panel, navigator], &mut state.camera);
             let compass_held = ui.is_enabled()
@@ -776,10 +899,10 @@ impl PcbApp {
             if let Some(view) = view {
                 match view {
                     ViewAction::Home => {
-                        state.camera.set_view(StandardView::Iso);
-                        state.fit = true;
+                        state.orient(StandardView::Iso);
+                        state.fit();
                     }
-                    ViewAction::Snap { axis, .. } => snap_view(&mut state.camera, axis),
+                    ViewAction::Snap { axis, .. } => snap_view(state, axis),
                     // The compass offers Turn Around only with a hover label, and chrome passes none.
                     ViewAction::TurnAround => {}
                 }
@@ -787,7 +910,9 @@ impl PcbApp {
             }
             bar_rect = bar.rect;
             if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
-                state.fit |= navigate_bar(&mut state.camera, command);
+                if navigate_bar(&mut state.camera, command) {
+                    state.fit();
+                }
                 ui.ctx().request_repaint();
             }
             if let Some(board) = board
@@ -803,7 +928,7 @@ impl PcbApp {
                     [tokens.text, tokens.text_dim],
                 );
             }
-            if *thickness == Thickness::NominalFallback {
+            if nominal_thickness {
                 painter.text(
                     canvas.left_bottom() + egui::vec2(12.0, -12.0),
                     egui::Align2::LEFT_BOTTOM,
@@ -962,7 +1087,7 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
 }
 
 /// Match the shared compass gesture by reversing when the selected axis already faces the camera.
-fn snap_view(camera: &mut Camera, axis: &str) {
+fn snap_view(state: &mut State, axis: &str) {
     let (view, opposite) = match axis {
         "x" => (StandardView::Right, StandardView::Left),
         "-x" => (StandardView::Left, StandardView::Right),
@@ -972,7 +1097,7 @@ fn snap_view(camera: &mut Camera, axis: &str) {
         "-z" => (StandardView::Bottom, StandardView::Top),
         _ => return,
     };
-    camera.set_view(if camera.aligned_standard_view(1e-5) == Some(view) { opposite } else { view });
+    state.orient(if state.camera.aligned_standard_view(1e-5) == Some(view) { opposite } else { view });
 }
 
 /// Pass the shared camera's basis to the toolkit without a renderer dependency in chrome.
@@ -1012,7 +1137,7 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
 mod tests {
     use super::super::copper;
     use super::*;
-    use crate::tests::{click, click_canvas_at, harness, queue_click, resistor_with_board_at_origin};
+    use crate::tests::{click, click_canvas_at, harness, queue_click, resistor_at_origin, resistor_with_board_at_origin};
     use egui_kittest::kittest::{NodeT, Queryable};
     use pcbcraft_board_solid::display_board;
     use pcbcraft_engine::{
@@ -1077,6 +1202,131 @@ mod tests {
         session
             .apply(ADD_DRAWING, &json!({"layer":layer, "points":points, "closed":true, "stroke_nm":250_000, "expected_revision":session.revision()}))
             .unwrap();
+    }
+
+    #[test]
+    fn live_render_controls_address_only_the_render_pane() {
+        let mut h = harness();
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":app.session.revision()})).unwrap();
+        let schematic = app.views.active.id();
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        let render = app.views.active.id();
+        assert_ne!(render, schematic);
+        let other_camera = app.views.view(schematic).unwrap().camera.saved_state();
+        let project_before = app.session.inspect();
+        let view = render.0;
+        let run = |app: &mut PcbApp, id, params| app.run_window_command(&ctx, id, &params);
+
+        for orientation in ["isometric", "top", "bottom", "front", "back", "left", "right"] {
+            run(app, "view.set_render_orientation", json!({"view":view,"orientation":orientation})).unwrap();
+            assert_eq!(app.views.view(render).unwrap().render.as_ref().unwrap().orientation(), Some(orientation));
+        }
+        let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+        state.fit = false;
+        let camera = state.camera;
+        run(app, "view.fit", json!({"view":view})).unwrap();
+        assert!(app.views.view(render).unwrap().render.as_ref().unwrap().fit);
+        for (id, params) in [
+            ("view.center", json!({"view":view,"at":{"x_nm":0,"y_nm":0}})),
+            ("view.zoom", json!({"view":view,"zoom_percent":200})),
+            ("view.zoom_to_selection", json!({"view":view})),
+            ("view.set_render_orientation", json!({"view":schematic.0,"orientation":"top"})),
+        ] {
+            assert!(run(app, id, params).is_err(), "{id} should refuse the addressed workspace");
+        }
+        assert_eq!(app.views.view(render).unwrap().render.as_ref().unwrap().camera, camera);
+        for card in ["browser", "layers", "visibility_filters"] {
+            run(app, "view.set_render_card", json!({"view":view,"card":card,"collapsed":true})).unwrap();
+        }
+        run(app, "view.set_render_card", json!({"view":view,"card":"layers","collapsed":false})).unwrap();
+        for filter in ["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating"] {
+            run(app, "view.set_render_visibility", json!({"view":view,"filter":filter,"visible":false})).unwrap();
+        }
+        run(app, "view.set_render_visibility", json!({"view":view,"filter":"layout_copper_colors","visible":true})).unwrap();
+
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let board = project.board_view(target).unwrap();
+        let layer = super::super::scene::layers(board).into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+        assert!(run(app, "view.set_layer", json!({"view":view,"layer":layer,"active":true,"visible":false})).is_err());
+        for visible in [true, false] {
+            run(app, "view.set_layer", json!({"view":view,"layer":layer,"visible":visible})).unwrap();
+            let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+            assert_eq!(state.layers.as_ref().unwrap().contains(&layer), visible);
+        }
+        let inspection = crate::window_commands::inspect_editor(app);
+        let inspected = &inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap()["render"];
+        assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true}));
+        assert_eq!(
+            inspected["visibility"],
+            json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false})
+        );
+        assert_eq!(inspected["layout_copper_colors"], true);
+        assert_eq!(inspected["orientation"], "right");
+
+        let request = Request {
+            view: render,
+            target,
+            revision: app.session.revision(),
+            fill_generation: None,
+            color_generation: 0,
+            visible_layers: 0,
+            visibility: Visibility::default(),
+        };
+        let _pending = app.render_worker.raytrace.test_pending_frame(&ctx, app.views.host, request);
+        let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+        state.request = Some(request);
+        state.trace.enabled = true;
+        state.trace.pending = true;
+        let progress = app.inspect_render_state(app.views.view(render).unwrap().render.as_ref().unwrap());
+        assert_eq!(progress["ray_tracing"], "rendering");
+        assert_eq!(progress["ray_tracing_progress"], "Building test frame…");
+        run(app, "app.board_image", json!({"view":view,"action":"preview"})).unwrap();
+        let disabled = app.inspect_render_state(app.views.view(render).unwrap().render.as_ref().unwrap());
+        assert_eq!(disabled["ray_tracing"], "off");
+        assert!(disabled["ray_tracing_progress"].is_null());
+
+        assert_eq!(app.views.view(schematic).unwrap().camera.saved_state(), other_camera);
+        assert_eq!(app.session.inspect(), project_before);
+    }
+
+    #[test]
+    fn presentation_before_the_first_board_survives_paint_and_layer_changes() {
+        for layer_first in [false, true] {
+            let mut h = harness();
+            resistor_at_origin(&mut h);
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            app.place_render(&ctx, Placement::Here).unwrap();
+            let view = app.views.active.id();
+            assert!(app.views.active.render.as_ref().unwrap().target.is_none());
+            app.run_window_command(&ctx, "view.set_render_orientation", &json!({"view":view.0,"orientation":"top"})).unwrap();
+            app.run_window_command(&ctx, "view.set_render_visibility", &json!({"view":view.0,"filter":"tracks","visible":false})).unwrap();
+            app.run_window_command(&ctx, "view.set_render_card", &json!({"view":view.0,"card":"browser","collapsed":true})).unwrap();
+            app.session.apply("pcb.create_board", &json!({"expected_revision":app.session.revision()})).unwrap();
+            let target = app.session.project().unwrap().board_target().unwrap();
+            let changed_layer = if layer_first {
+                app.session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":app.session.revision()})).unwrap();
+                let board = app.session.project().unwrap().board_view(target).unwrap();
+                let layer = super::super::scene::layers(board).first().unwrap().id;
+                app.run_window_command(&ctx, "view.set_layer", &json!({"view":view.0,"layer":layer,"visible":false})).unwrap();
+                Some(layer)
+            } else {
+                None
+            };
+            h.step();
+            let state = h.state().views.view(view).unwrap().render.as_ref().unwrap();
+            assert_eq!(state.target, Some(target));
+            assert_eq!(state.orientation(), Some("top"));
+            assert!(!state.visibility.tracks);
+            assert!(state.browser_collapsed);
+            if let Some(layer) = changed_layer {
+                assert!(!state.layers.as_ref().unwrap().contains(&layer));
+            }
+        }
     }
 
     /// Only the focused workspace publishes cards, and they keep pointer input across the split.
@@ -1388,7 +1638,7 @@ mod tests {
         let on_arc = 3. * std::f64::consts::FRAC_1_SQRT_2;
         for (layer_mask, tracks, visible) in [(1, true, true), (2, true, false), (1, false, false)] {
             let mut triangles = Vec::new();
-            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, layer_mask, selection(tracks), |layer, t| {
+            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, layer_mask, selection(tracks), |layer, t| {
                 assert_eq!(layer, Some(front));
                 triangles.push(t);
             })
@@ -1401,12 +1651,19 @@ mod tests {
         let silk_mask = layer_bit(layers(board).iter().position(|l| l.id == silk).unwrap());
         let mut triangles = Vec::new();
         let selected = Selection { layers: silk_mask, visibility: Visibility::ALL, fill: None, artwork_only: false };
-        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, selected, |material, layer, t| {
-            assert!(material == Material::Silkscreen);
-            assert_eq!(layer, silk);
-            assert!(t[0].z < -1.6);
-            triangles.push(t);
-        })
+        super::super::surfaces::visit(
+            board,
+            1_600_000,
+            copper::RASTER_OFFSET_MM,
+            super::super::scene::Detail::STANDARD,
+            selected,
+            |material, layer, t| {
+                assert!(material == Material::Silkscreen);
+                assert_eq!(layer, silk);
+                assert!(t[0].z < -1.6);
+                triangles.push(t);
+            },
+        )
         .unwrap();
         assert!(!triangles.is_empty());
         let drawing = board.drawings().into_iter().find(|drawing| drawing.text.is_some()).unwrap();
@@ -1457,9 +1714,16 @@ mod tests {
         let pad = board.footprints().next().unwrap().pads[0].center;
         let mut result = Vec::new();
         let selection = super::super::scene::Selection { layers: u128::MAX, visibility: Visibility::ALL, fill: None, artwork_only: false };
-        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, selection, |material, _, triangle| {
-            result.push((material, triangle));
-        })
+        super::super::surfaces::visit(
+            board,
+            1_600_000,
+            copper::RASTER_OFFSET_MM,
+            super::super::scene::Detail::STANDARD,
+            selection,
+            |material, _, triangle| {
+                result.push((material, triangle));
+            },
+        )
         .unwrap();
         let covers = |material, x, y, front| {
             result.iter().any(|&(kind, [a, b, c])| {
@@ -1564,7 +1828,7 @@ mod tests {
         assert_eq!(h.state().session.inspect(), before);
         let board = h.state().session.project().unwrap().boards().next().unwrap();
         let mut depths = Vec::new();
-        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, 3, Visibility { vias: false, ..Visibility::ALL }, |_, points| {
+        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, 3, Visibility { vias: false, ..Visibility::ALL }, |_, points| {
             depths.push(points[0].z)
         })
         .unwrap();
