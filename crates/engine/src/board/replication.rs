@@ -534,6 +534,8 @@ impl ReplyBudget {
         Self { remaining: limit }
     }
 
+    /// Subtracts `bytes` from the remaining budget.
+    /// Returns `CapExceeded` and leaves the budget unchanged when `bytes` exceeds it.
     fn reserve(&mut self, bytes: usize) -> Result<(), CommandError> {
         self.remaining = self.remaining.checked_sub(bytes).ok_or_else(reply_cap_exceeded)?;
         Ok(())
@@ -545,6 +547,8 @@ impl ReplyBudget {
 }
 
 impl std::io::Write for ReplyBudget {
+    /// Consumes `bytes.len()` from the remaining budget and returns that length.
+    /// Returns an `io::Error` and leaves the budget unchanged when the write exceeds it.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let Some(remaining) = self.remaining.checked_sub(bytes.len()) else {
             return Err(std::io::Error::other("block matching reply byte limit exceeded"));
