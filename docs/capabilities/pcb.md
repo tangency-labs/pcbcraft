@@ -79,6 +79,10 @@
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
   courtyard overlap. Findings appear in the results card, canvas and status.
+- `pcb.placement_report` reports total airwire length, crossings between airwires and
+  per-net and per-footprint airwire lengths from the accepted ratsnest, read-only, so
+  agents can compare placements before routing; see
+  [Placement report](../pcb/board-ratsnest.md#placement-report).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
   against a requested current and allowed temperature rise with the published IPC-2221
   relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays

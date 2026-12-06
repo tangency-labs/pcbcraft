@@ -465,6 +465,15 @@ revision it belongs to, so a page from an older revision is refused with
 its result with `inspect: false`. See
 [region inspection](automation/board-commands.md#region-inspection).
 
+## Placement report
+
+`pcb.placement_report` sums up the airwires the ratsnest draws: total airwire
+length and count, crossings between airwires overall and per pair of nets, and
+per-net and per-footprint lengths with the longest airwires and their pads. An
+optional `footprints` list limits it to airwires touching those parts, and
+`limit` bounds every list. It is read-only, runs headless and live, and keeps its
+report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),
