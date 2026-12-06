@@ -952,9 +952,12 @@ fn footprint_transforms_carry_attached_track_ends() {
             SET_FOOTPRINT_TRANSFORM,
             &json!({"footprint":victim,"x_nm":free.x_nm - offset.0,"y_nm":free.y_nm - offset.1,"rotation":offset.2,"expected_revision":revision}),
         )
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("would connect nets"), "{error}");
+        .unwrap_err();
+    assert!(error.to_string().contains("would connect nets"), "{error}");
+    let details = error.details();
+    assert_eq!(details["edited"]["kind"], "pad", "the moved pad is named: {details}");
+    assert!(details["edited"]["id"].as_str().is_some_and(|id| id.starts_with(&format!("{victim}:"))), "{details}");
+    assert_eq!(details["obstacle"]["kind"], "track", "the stub it lands on is named: {details}");
     assert_eq!(s.revision(), revision, "the refused move changes nothing");
 }
 
