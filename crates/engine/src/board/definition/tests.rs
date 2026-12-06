@@ -565,7 +565,9 @@ fn courtyard_height_drafts_take_their_own_library_item_format() {
     let mut editor = Editor::new(Item::edit_footprint(&original).unwrap(), true).unwrap();
     let plain = editor.snapshot();
     assert_eq!(format_of(&plain), "pcbcraft-library-item/1");
-    assert!(!String::from_utf8(plain.encode().unwrap()).unwrap().contains("height_"));
+    let encoded_plain = String::from_utf8(plain.encode().unwrap()).unwrap();
+    assert!(!encoded_plain.contains("height_min_nm") && !encoded_plain.contains("height_max_nm"));
+    assert!(!encoded_plain.contains("courtyard_required"));
     relabel_refused(&plain, &["pcbcraft-library-item/12"]);
 
     // A band on the existing courtyard rectangle needs the new envelope, and clearing it
