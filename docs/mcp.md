@@ -408,9 +408,11 @@ terminal field and pass the sheet UUID separately when required. For
 "symbol":..., "terminal":...}` with the page's `project`, the item's `sheet`,
 and the two endpoint fields. Pass the page's `revision` as `expected_revision`.
 
-`kind: "track"` returns board track records; `kind: "via"` returns authored via
-records without resolving physical connectivity. These are collection filters,
-not general query expressions.
+`kind: "track"` and `kind: "via"` return the same routed board track and via
+records as `inspect_project`, with physical copper-island connectivity resolved
+(`net`, `net_id`, `net_status`, and `connected_to_pad`, or `geometry_error`, plus
+`assignment_mode`, `net_state`, `protection`, and `effective_protection` on
+vias). These are collection filters, not general query expressions.
 
 `page_size` defaults to 1,000 and accepts 1 through 5,000. The byte limit can
 make a page shorter. For the first page, omit `cursor` from the MCP tool call;

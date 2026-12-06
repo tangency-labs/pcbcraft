@@ -255,6 +255,7 @@ fn paged_inspection_live_and_headless_parity() {
             &json!({"layer":copper,"points":[{"x_nm":0,"y_nm":0},{"x_nm":9_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
         )
         .unwrap();
+    setup.apply(pcbcraft_engine::ADD_VIA, &json!({"at":{"x_nm":9_000_000,"y_nm":0},"expected_revision":setup.revision()})).unwrap();
     let snapshot = setup.snapshot().unwrap();
     let mut headless = Headless::with_project(snapshot.clone());
     let mut live_session = Session::default();
@@ -284,5 +285,19 @@ fn paged_inspection_live_and_headless_parity() {
     assert_eq!(headless_tracks, live_tracks);
     assert_eq!(headless_tracks["board"], board["id"]);
     assert_eq!(headless_tracks["items"], before["project"]["boards"][0]["tracks"]);
+
+    let headless_vias = headless.call("project.inspect_page", json!({"kind":"via"})).unwrap();
+    let live_vias = call_editor(&mut live, &json!({"method":"project.inspect_page","params":{"kind":"via"}})).unwrap();
+    assert_eq!(headless_vias, live_vias);
+    assert_eq!(headless_vias["board"], board["id"]);
+    assert_eq!(headless_vias["items"], before["project"]["boards"][0]["vias"]);
+    let via = &headless_vias["items"][0];
+    assert_eq!(via["assignment_mode"], "automatic");
+    assert_eq!(via["net_state"], "automatic");
+    assert!(via["net"].is_null() && via["net_id"].is_null());
+    assert_eq!(via["net_status"], "none");
+    assert_eq!(via["connected_to_pad"], false);
+    assert!(via.get("protection").is_some() && via.get("effective_protection").is_some());
+
     assert_eq!(before, headless.call("project.inspect", json!({})).unwrap());
 }
