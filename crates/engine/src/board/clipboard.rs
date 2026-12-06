@@ -1124,6 +1124,13 @@ impl Session {
         if !remaining_arcs.is_empty() || !next.board.arcs.is_empty() {
             Arc::make_mut(&mut next.board).arcs = remaining_arcs;
         }
+        if !project.board.arcs.is_empty() && !project.board.local_nets.is_empty() {
+            let local_nets =
+                project.board.local_nets.without_deleted_objects(&next.board).map(Arc::new).unwrap_or_else(|| project.board.local_nets.clone());
+            if next.board.local_nets != local_nets {
+                Arc::make_mut(&mut next.board).local_nets = local_nets;
+            }
+        }
         super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
         let next = crate::clipboard::validate_candidate(next)?;
         self.change_with_checked_arcs(next)

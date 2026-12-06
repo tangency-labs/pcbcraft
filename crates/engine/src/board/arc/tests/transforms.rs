@@ -605,3 +605,169 @@ fn clipboard_combines_arcs_and_filled_silkscreen_in_format_14() {
     assert_eq!(view(&s).drawings().iter().filter(|d| d.filled).count(), 2);
     assert_eq!(view(&s).arc_tracks().len(), 2);
 }
+
+/// Mixed arc + non-arc cut and delete remove all selected items in one Undo step, keep
+/// unselected arcs intact, and preserve/prune board-local net rows on surviving/deleted arcs.
+#[test]
+fn mixed_arc_cut_delete_and_local_nets_preserve_unselected_arcs() {
+    use crate::board::local_nets::{LocalNets, Row};
+
+    let (mut s, mut arc1) = fixture();
+    let target = view(&s).target;
+    let layer = arc1.layer;
+    let outline = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+    let drawing_pts = [pt(20_000_000, 20_000_000), pt(22_000_000, 20_000_000)];
+    s.apply(crate::ADD_DRAWING, &json!({"board":target.board,"layer":outline,"points":drawing_pts,"closed":false,"expected_revision":s.revision()}))
+        .unwrap();
+    let drawing = view(&s).drawings().into_iter().find(|d| d.points.as_slice() == drawing_pts.as_slice()).unwrap().id;
+    let t1_pts = [pt(20_000_000, 25_000_000), pt(25_000_000, 25_000_000)];
+    s.apply(crate::ADD_TRACKS, &json!({"board":target.board,"layer":layer,"width_nm":200_000,"points":t1_pts,"expected_revision":s.revision()}))
+        .unwrap();
+    let track1 = view(&s).tracks().iter().find(|t| t.start == t1_pts[0] || t.end == t1_pts[0]).unwrap().id;
+    let t2_pts = [pt(20_000_000, 28_000_000), pt(25_000_000, 28_000_000)];
+    s.apply(crate::ADD_TRACKS, &json!({"board":target.board,"layer":layer,"width_nm":200_000,"points":t2_pts,"expected_revision":s.revision()}))
+        .unwrap();
+    let track2 = view(&s).tracks().iter().find(|t| t.start == t2_pts[0] || t.end == t2_pts[0]).unwrap().id;
+
+    arc1.id = Uuid::from_u128(0xa101);
+    arc1.center = pt(20_000_000, 35_000_000);
+    arc1.start = pt(25_000_000, 35_000_000);
+    arc1.end = pt(20_000_000, 40_000_000);
+    let mut arc2 = arc1.clone();
+    arc2.id = Uuid::from_u128(0xa102);
+    arc2.center = pt(35_000_000, 35_000_000);
+    arc2.start = pt(40_000_000, 35_000_000);
+    arc2.end = pt(35_000_000, 40_000_000);
+    s.apply(SET_ARCS, &params(&s, &[arc1.clone(), arc2.clone()])).unwrap();
+
+    // Attach board-local nets to both arcs and one track, then reopen via native codec.
+    let mut with_local = s.snapshot().unwrap().as_ref().clone();
+    let local_rows = vec![
+        Row::Net { id: 1, name: "LOCAL_ARC".into() },
+        Row::Copper { object: arc1.id, net: 1 },
+        Row::Copper { object: arc2.id, net: 1 },
+        Row::Copper { object: track1, net: 1 },
+    ];
+    let local_nets = LocalNets::from_rows(local_rows, &with_local.board).unwrap();
+    Arc::make_mut(&mut with_local.board).local_nets = Arc::new(local_nets);
+    let seeded_bytes = encode_documents(Arc::new(with_local)).unwrap();
+    s.open_snapshot(decode_documents(&seeded_bytes).unwrap());
+
+    // Mixed pcb.cut removes arc1 and track1 in one Undo step while preserving arc2 and its local net.
+    let cut = s.execute(CUT, &json!({"board":target.board,"items":{"arcs":[arc1.id],"tracks":[track1]},"expected_revision":s.revision()})).unwrap();
+    let envelope: Value = serde_json::from_str(cut["clipboard"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["format"], "pcbcraft-clipboard/14");
+    assert_eq!(envelope["arcs"].as_array().unwrap().len(), 1);
+    assert_eq!(envelope["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&arc2));
+    assert!(!view(&s).tracks().iter().any(|t| t.id == track1));
+    assert_eq!(
+        s.project().unwrap().board.local_nets.rows(),
+        &[Row::Net { id: 1, name: "LOCAL_ARC".into() }, Row::Copper { object: arc2.id, net: 1 }]
+    );
+    let after_cut_bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&after_cut_bytes).unwrap()).unwrap(), after_cut_bytes);
+
+    // Undo restores both deleted items and all local_nets rows; Redo re-applies cleanly.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), seeded_bytes);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after_cut_bytes);
+
+    // Deleting a non-arc track preserves surviving arc2 and its local net row.
+    s.apply(DELETE, &json!({"board":target.board,"items":{"tracks":[track2]},"expected_revision":s.revision()})).unwrap();
+    assert!(!view(&s).tracks().iter().any(|t| t.id == track2));
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&arc2));
+    assert_eq!(
+        s.project().unwrap().board.local_nets.rows(),
+        &[Row::Net { id: 1, name: "LOCAL_ARC".into() }, Row::Copper { object: arc2.id, net: 1 }]
+    );
+
+    // Deleting only arc2 (which carries a local net) prunes its local net row cleanly before validation.
+    s.apply(DELETE, &json!({"board":target.board,"items":{"arcs":[arc2.id]},"expected_revision":s.revision()})).unwrap();
+    assert!(view(&s).arc_tracks().is_empty());
+    assert_eq!(s.project().unwrap().board.local_nets.rows(), &[Row::Net { id: 1, name: "LOCAL_ARC".into() }]);
+    let after_arc_delete = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&after_arc_delete).unwrap()).unwrap(), after_arc_delete);
+
+    // Undo back to arc2 present, then mixed pcb.delete_items removes arc2 and drawing in one Undo step.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply(DELETE, &json!({"board":target.board,"items":{"arcs":[arc2.id],"drawings":[drawing]},"expected_revision":s.revision()})).unwrap();
+    assert!(view(&s).arc_tracks().is_empty());
+    assert!(!view(&s).drawings().iter().any(|d| d.id == drawing));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&arc2));
+    assert!(view(&s).drawings().iter().any(|d| d.id == drawing));
+}
+
+/// `pcb.transform_arc_tracks` preview (`dry_run: true`) and apply (`dry_run: false`) succeed
+/// through `prepare_change` + `publish` on a relation-bearing arc board and keep relations intact.
+#[test]
+fn transform_arc_tracks_preview_and_apply_on_relation_bearing_board() {
+    use crate::board::relations::commands::LIST;
+    use crate::board::relations::tests::{add, origin, pick, run};
+
+    let mut s = crate::board::track::tests::routed_fixture();
+    let layer = crate::board::track::tests::copper_layers(&s)[0];
+    let target = s.project().unwrap().board_target().unwrap();
+    let fp0 = pick(&mut s, 0, "fp.origin", None);
+    add(&mut s, "horizontal", origin(), fp0);
+
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa201),
+        layer,
+        width_nm: 250_000,
+        center: Point { x_nm: 0, y_nm: 35_000_000 },
+        start: Point { x_nm: 5_000_000, y_nm: 35_000_000 },
+        end: Point { x_nm: 0, y_nm: 40_000_000 },
+        direction: Direction::Clockwise,
+    };
+    run(&mut s, SET_ARCS, json!({"board":target.board,"arcs":[arc]})).unwrap();
+    let before_bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_rev = s.revision();
+
+    // Preview (`dry_run: true`) returns the exact diff without changing revision, history, or bytes.
+    let preview = run(
+        &mut s,
+        TRANSFORM_ARCS,
+        json!({
+            "board": target.board,
+            "arcs": [arc.id],
+            "anchor": {"x_nm": 0, "y_nm": 35_000_000},
+            "rotation": 90,
+            "dx_nm": 2_000_000,
+            "dy_nm": 0,
+            "dry_run": true
+        }),
+    )
+    .unwrap();
+    assert_eq!(preview["arc_tracks"]["changed"], true);
+    assert_eq!(preview["arc_tracks"]["dry_run"], true);
+    assert_eq!(s.revision(), before_rev);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_bytes);
+
+    // Apply (`dry_run: false`) publishes the exact previewed arc, retains the relation, and undoes cleanly.
+    let applied = run(
+        &mut s,
+        TRANSFORM_ARCS,
+        json!({
+            "board": target.board,
+            "arcs": [arc.id],
+            "anchor": {"x_nm": 0, "y_nm": 35_000_000},
+            "rotation": 90,
+            "dx_nm": 2_000_000,
+            "dy_nm": 0
+        }),
+    )
+    .unwrap();
+    assert_eq!(s.revision(), before_rev + 1);
+    assert_eq!(applied["arc_tracks"]["after"], preview["arc_tracks"]["after"]);
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "reference");
+    let applied_bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&applied_bytes).unwrap()).unwrap(), applied_bytes);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_bytes);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), applied_bytes);
+}
