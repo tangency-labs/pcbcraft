@@ -652,7 +652,7 @@ fn newer_document_formats_are_refused_as_newer() {
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::VIA_PROTECTION_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
-        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
+        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V9,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
@@ -1008,7 +1008,7 @@ fn documents_encoder_steps_large_net_lineage_incrementally_and_matches_serde() {
         assert_eq!(registry.records.len(), 2);
         let second_id = registry.records[1].id;
         let anchor = registry.records[0].primary.clone();
-        registry.records[0].lineage = (0..LINEAGE_LEN)
+        Arc::make_mut(&mut registry.records)[0].lineage = (0..LINEAGE_LEN)
             .map(|index| crate::nets::Lineage {
                 snapshot: crate::board::update::SourceCapture { capture_id: Uuid::from_u128(100 + index as u128), content_digest: "a".repeat(64) },
                 net: (index % 2 == 0).then_some(second_id),
@@ -1476,6 +1476,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference: None,
         reference_offset: None,
         orientation: None,
+        assembly_label: None,
     });
     ordinary_def.validate().unwrap();
 
@@ -1558,6 +1559,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference: None,
         reference_offset: None,
         orientation: None,
+        assembly_label: None,
     });
     padstack_def.validate().unwrap();
 
