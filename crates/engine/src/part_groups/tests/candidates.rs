@@ -132,6 +132,18 @@ fn field_filters_match_whole_values_and_skip_parts_without_the_field() {
 /// project means `Unavailable`.
 #[test]
 fn malformed_filters_and_missing_projects_are_refused() {
+    let schema = crate::command(FIND_GROUP_CANDIDATES).unwrap().to_json();
+    let field_schema = &schema["params"]["properties"]["field"];
+    assert_eq!(field_schema["type"], "string");
+    assert_eq!(field_schema["minLength"], 1);
+    assert_eq!(field_schema["maxLength"], MAX_FIELD_NAME_CHARS);
+    assert!(field_schema["pattern"].as_str().unwrap().ends_with("(?![\\s\\S])"));
+    let pattern_schema = &schema["params"]["properties"]["pattern"];
+    assert_eq!(pattern_schema["type"], "string");
+    assert_eq!(pattern_schema["minLength"], 1);
+    assert_eq!(pattern_schema["maxLength"], crate::glob::MAX_PATTERN_CHARS);
+    assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])");
+
     let (mut s, _) = parts(1, false);
     let before = s.snapshot().unwrap();
     let before_state = (s.revision(), s.undo.len(), s.redo.len());
@@ -142,6 +154,7 @@ fn malformed_filters_and_missing_projects_are_refused() {
         json!({"field":"","pattern":"HV"}),
         json!({"field":" Rating","pattern":"HV"}),
         json!({"field":"Rating ","pattern":"HV"}),
+        json!({"field":"Rating\n","pattern":"HV"}),
         json!({"field":"Rat\ning","pattern":"HV"}),
         json!({"field":"x".repeat(65),"pattern":"HV"}),
         json!({"field":"é".repeat(65),"pattern":"HV"}),
