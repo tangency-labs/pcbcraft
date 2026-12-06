@@ -285,26 +285,40 @@ fn net_filter_length_counts_characters() {
     assert!(validate_nets(&json!(["界".repeat(257)])).is_err());
 }
 
-/// Pad lands must enclose their anchor, so no command builds a pad whose centre lies off its
-/// copper; this check guards that invariant for the stub, which starts at the pad centre. A stub
-/// that does not touch the pad's copper is blocked as `stub_misses_pad` before any other check,
-/// while the same via reached from the pad centre is clear.
+/// A mounting-layer pad-stack override may be a polygon that does not enclose the pad anchor,
+/// so the pad's copper lies beside the point the stub starts from. Here the land is a 0.5 mm
+/// square 0.7 mm to 1.2 mm above the anchor; every spot below the pad is refused as
+/// `stub_misses_pad` instead of getting a stub that never reaches the pad's copper.
 #[test]
-fn a_stub_that_misses_its_pad_is_blocked() {
-    let (s, footprints) = decoupling_board();
-    let v = view(&s);
-    let query = s.clearance_query_with_rules(v.target, &json!({})).unwrap();
-    let planner = Planner::new(&query, v).unwrap();
-    let index = planner.pads[&format!("{}:2", footprints[0])][0];
-    let (center, layer) = (query.objects()[index].at, query.objects()[index].layers[0]);
-    let at = Point { x_nm: center.x_nm + 2_000_000, y_nm: center.y_nm + 2_000_000 };
-    let via = Contour::capsule(at, at, 300_000.);
-    let check = |start: Point| {
-        let stub = Contour::segment(start, at, 200_000).unwrap();
-        planner.check(v, &[], index, layer, at, &via, &stub, 0).unwrap().map(|block| block.rule)
+fn a_stub_that_misses_an_offset_land_is_refused() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
     };
-    assert_eq!(check(center), None);
-    assert_eq!(check(Point { x_nm: center.x_nm, y_nm: at.y_nm }), Some("stub_misses_pad"));
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let mut properties = view(&s).pad_properties(&footprints[0], "2").unwrap().effective.clone();
+    let corner = |x_nm, y_nm| Point { x_nm, y_nm };
+    let square = [corner(-250_000, -1_200_000), corner(250_000, -1_200_000), corner(250_000, -700_000), corner(-250_000, -700_000)];
+    let geometry = LandGeometry {
+        width_nm: 500_000,
+        height_nm: 500_000,
+        rotation: 0,
+        shape: PadShape::Polygon { points: square.into(), stroke_nm: 0 },
+        corner_radius_nm: 0,
+    };
+    let land = OffsetLand { geometry, offset: corner(0, 0) };
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+        ..PadStack::default()
+    }));
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":footprints[0],"pad":"2","properties":properties}));
+    let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
+    let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"down","dry_run":true}));
+    let report = &reply["fanout"];
+    assert_eq!(report["fanned"], json!([]), "{reply}");
+    assert_eq!(report["refused"][0]["reason"], "no_free_spot", "{reply}");
+    assert_eq!(report["refused"][0]["blocked"]["rule"], "stub_misses_pad", "{reply}");
 }
 
 /// Unconnected copper across every spot below a pad: a serpentine of overlapping 0.15 mm
