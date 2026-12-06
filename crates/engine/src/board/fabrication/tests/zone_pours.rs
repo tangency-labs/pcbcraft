@@ -969,6 +969,33 @@ fn a_minimum_width_trims_a_strip_export_would_refuse() {
     assert!(output.trimmed_islands.is_empty(), "a trimmed neck leaves no island out: {:?}", output.trimmed_islands);
 }
 
+/// Review of #855: a standalone island exactly as wide as the zone's minimum width, at an even
+/// and an odd width, is written to the copper file. DRC reports no fabrication finding, export
+/// leaves no island out, and the island's middle lies inside the written pour.
+#[test]
+fn a_standalone_island_exactly_the_minimum_width_is_written() {
+    for width in [100_000, 100_001] {
+        let mut s = notched_board();
+        let back = copper_layers(&s)[1];
+        let points = [(19 * MM, 30 * MM), (21 * MM, 30 * MM), (21 * MM, 30 * MM + width), (19 * MM, 30 * MM + width)].map(|(x, y)| at(x, y));
+        let options = Options { connection: Connection::Solid, min_width_nm: width, ..Options::default() };
+        let target = pad_target(&s, true);
+        s.apply(ADD_ZONE, &json!({"target":target,"layer":back,"points":points,"options":options,"expected_revision":s.revision()})).unwrap();
+        assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+        assert!(fabrication_findings(&s).is_empty(), "width {width}: {:#?}", fabrication_findings(&s));
+
+        let output = view(&s).fabrication().unwrap();
+        assert!(output.trimmed_islands.is_empty(), "width {width}: {:?}", output.trimmed_islands);
+        let frame = output.origin.frame();
+        let (pours, _) = read_copper(&s, &copper(&output.files, false), frame);
+        let middle = frame.to_output(at(20 * MM, 30 * MM + width / 2));
+        assert!(
+            pours.iter().any(|(contours, _)| inside(contours, [middle.x_nm as f64, middle.y_nm as f64])),
+            "width {width}: the island is written to the bottom copper file"
+        );
+    }
+}
+
 /// A zone with no part as wide as its minimum width keeps its island in the stored fill, but
 /// export leaves it out and reports it with the zone, net, layer, location and area.
 #[test]
