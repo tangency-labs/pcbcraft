@@ -2008,6 +2008,11 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
         ..Default::default()
     });
     h.run();
+    h.state_mut().fit_view(owner);
+    if !mixed {
+        h.state_mut().fit_view(other);
+    }
+    h.run();
     let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
     let other_label = if mixed { "Schematic canvas" } else { "PCB canvas" };
     let other_rect = h.get_by_label(&format!("{other_label} {}", other.0 + 1)).rect();
@@ -2015,6 +2020,10 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
     let start = screen(&h, owner, a_at, owner_rect);
     let end = screen(&h, owner, shifted(a_at, GROUP_DRAG_DELTA), owner_rect);
     assert!(owner_rect.contains(start) && owner_rect.contains(end));
+    assert!(
+        !h.state().views.view(owner).unwrap().canvas_cards.iter().any(|card| card.contains(start) || card.contains(end)),
+        "board drag endpoints must be clear of floating cards"
+    );
     let before = footprint_poses(&h);
     let old_track = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
     let revision = h.state().session.revision();
@@ -2235,12 +2244,18 @@ fn split_board_and_schematic_items<'a>() -> SplitSchematicFixture<'a> {
         ..Default::default()
     });
     h.run();
+    h.state_mut().fit_view(owner);
+    h.run();
     let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
     let other_rect = h.get_by_label(&format!("Schematic canvas {}", other.0 + 1)).rect();
     let owner_cam = h.state().views.view(owner).unwrap().camera.clone();
     let other_cam = h.state().views.view(other).unwrap().camera.clone();
     let start = owner_cam.screen(a_at, owner_rect);
     let end = owner_cam.screen(shifted(a_at, GROUP_DRAG_DELTA), owner_rect);
+    assert!(
+        !h.state().views.view(owner).unwrap().canvas_cards.iter().any(|card| card.contains(start) || card.contains(end)),
+        "board drag endpoints must be clear of floating cards"
+    );
     let (label_pos, label_id, text_pos, text_id, block_pos, block_id) = {
         let project = h.state().session.project().unwrap();
         let label = project.net_labels().last().unwrap();
