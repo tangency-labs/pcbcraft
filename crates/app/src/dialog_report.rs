@@ -341,11 +341,9 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::CompareBoards
-            | Dialog::KiCadImport(_)
-            | Dialog::ArchiveFolder { .. }
-            | Dialog::LocalMcp { .. }
-            | Dialog::Updates => Checked::Constructed,
+            Dialog::CompareBoards | Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => {
+                Checked::Constructed
+            }
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::NoConnects(_)
