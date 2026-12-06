@@ -520,7 +520,7 @@ fn windowed_resistor() -> crate::board::definition::FootprintDefinition {
     definition
 }
 
-/// Separate openings need format 15, survive a native round trip byte for byte, and stay out
+/// Separate openings need format 15 or 21, survive a native round trip byte for byte, and stay out
 /// of files without them. A single opening keeps its format 9 encoding. A format 14 file that
 /// carries a list is refused on read and write, and format 15 is refused without a list.
 #[test]
@@ -555,7 +555,7 @@ fn windowed_paste_openings_round_trip_and_need_format_15() {
         definition.format = format.into();
         assert!(write_saved(&definition).unwrap_err().contains(&required));
     }
-    // Format 15 is written only for a list, so a definition without one keeps its older bytes.
+    // Format 15 requires a list, so a definition without one is refused in that format.
     let mut unwindowed = (*basic_components("resistor-0402").unwrap()).clone();
     unwindowed.format = WINDOWED_PASTE_FORMAT.into();
     assert!(unwindowed.validate().unwrap_err().contains(&required));
