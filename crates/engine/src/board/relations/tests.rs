@@ -1752,7 +1752,7 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `076617f63e8d`.
+/// contracts to be optional ECO and dry-run inputs. The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1786,6 +1786,9 @@ fn a_eco_compat_exact_base_command_contracts() {
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+            }
+            crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
+                assert!(props.remove("dry_run").is_some());
             }
             _ => {}
         }
