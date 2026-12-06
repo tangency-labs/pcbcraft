@@ -2,7 +2,7 @@
 mod drill;
 mod gerber;
 
-use super::{Artifact, MACHINING_HEADER, Manifest, NPTH_MACHINING_SUFFIX, PTH_MACHINING_SUFFIX};
+use super::{Artifact, MACHINING_HEADER, Manifest, NPTH_MACHINING_SUFFIX, PTH_MACHINING_SUFFIX, via_schedule};
 use crate::schematic::Point;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -201,6 +201,7 @@ impl Package {
         let mut layers = Vec::with_capacity(members.len());
         let mut frame = None;
         let mut machining = BTreeMap::new();
+        let mut via_protection = None;
         let mut budget = MAX_MARKS;
         for (name, bytes) in members {
             let record = expected.remove(name.as_str()).ok_or_else(|| format!("{name}: missing manifest record"))?;
@@ -216,6 +217,13 @@ impl Package {
                 let hits = read_machining(text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
                 if machining.insert(drill, (format!("{stem}{drill}"), role, hits)).is_some() {
                     return Err(format!("{name}: more than one schedule for this drill type."));
+                }
+                continue;
+            }
+            if let Some(stem) = name.strip_suffix(via_schedule::SUFFIX) {
+                let hits = read_via_protection(text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
+                if via_protection.replace((format!("{stem}-PTH.drl"), hits)).is_some() {
+                    return Err(format!("{name}: more than one via protection schedule."));
                 }
                 continue;
             }
@@ -245,6 +253,20 @@ impl Package {
                 .collect();
             if scheduled.iter().any(|(pilot, _)| !pilots.contains(pilot)) {
                 return Err(format!("Machining schedule references a pilot absent from {pilot_file}."));
+            }
+        }
+        if let Some((drill_file, scheduled)) = via_protection {
+            let hits: BTreeSet<_> = layers
+                .iter()
+                .filter(|layer| layer.name == drill_file && layer.role == LayerRole::PlatedDrill)
+                .flat_map(|layer| &layer.marks)
+                .filter_map(|mark| match mark {
+                    Mark::Stroke { ends: [a, b], diameter_nm } if a == b => Some((a.x_nm, a.y_nm, *diameter_nm)),
+                    _ => None,
+                })
+                .collect();
+            if scheduled.iter().any(|hit| !hits.contains(hit)) {
+                return Err(format!("Via protection schedule references a via absent from {drill_file}."));
             }
         }
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
@@ -289,6 +311,35 @@ fn read_machining(text: &str, budget: &mut usize) -> Result<MachiningHits, Strin
     }
     if hits.is_empty() {
         return Err("secondary machining schedule is empty.".into());
+    }
+    Ok(hits)
+}
+
+/// Validate via protection rows and collect each via's position and drill for the plated drill
+/// comparison. Rows need a known protection with its matching IPC-4761 type, a positive drill
+/// no larger than the written via diameter (both are rounded to 0.001 mm), and a position listed once.
+fn read_via_protection(text: &str, budget: &mut usize) -> Result<BTreeSet<(i64, i64, i64)>, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(via_schedule::HEADER) {
+        return Err("Invalid via protection schedule header.".into());
+    }
+    let mut hits = BTreeSet::new();
+    let mut positions = BTreeSet::new();
+    for row in lines {
+        *budget = budget.checked_sub(1).ok_or("Fabrication plot mark limit exceeded.")?;
+        let mut columns = row.split(',');
+        let [Some(x), Some(y), Some(drill), Some(diameter), Some(protection), Some(ipc), None] = std::array::from_fn(|_| columns.next()) else {
+            return Err("Invalid via protection row.".into());
+        };
+        let protection = crate::board::via_protection::ViaProtection::parse(protection).ok_or("Unknown via protection.")?;
+        let (x, y, drill) = (decimal(x)?, decimal(y)?, decimal(drill)?);
+        if protection.ipc_4761() != ipc || drill <= 0 || decimal(diameter)? < drill || !positions.insert((x, y)) {
+            return Err("Invalid or duplicate via protection row.".into());
+        }
+        hits.insert((x, y, drill));
+    }
+    if hits.is_empty() {
+        return Err("via protection schedule is empty.".into());
     }
     Ok(hits)
 }

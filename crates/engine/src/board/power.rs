@@ -677,7 +677,7 @@ impl Session {
 }
 
 /// Parse one `{footprint, pad}` parameter into its geometry pad name.
-fn pad_name(params: &Value, name: &str) -> Result<String, CommandError> {
+pub(crate) fn pad_name(params: &Value, name: &str) -> Result<String, CommandError> {
     let input = params.get(name).ok_or_else(|| CommandError::InvalidParams(format!("A {name} pad is required.")))?;
     if crate::board::track::pad_address(input).is_none() {
         return Err(CommandError::InvalidParams(format!("The {name} pad needs a footprint and pad number.")));

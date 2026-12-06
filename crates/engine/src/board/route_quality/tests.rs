@@ -291,6 +291,7 @@ mod graph {
             id: id(n),
             net_assignment: None,
             locked: false,
+            protection: None,
             at: Point { x_nm: at.0, y_nm: at.1 },
             diameter_nm: 500_000,
             drill_nm: 300_000,
