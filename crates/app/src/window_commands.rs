@@ -239,6 +239,8 @@ mod live {
         Arrangement,
         /// An arrangement name: 1 to 80 characters on one line.
         Name,
+        /// Text of 1 to the given number of characters, such as a library manifest field.
+        Text(usize),
         /// Library search text may be empty to clear a filter.
         Query,
         Bool,
@@ -265,7 +267,8 @@ mod live {
         Object,
         /// A flat filename of up to 65,535 bytes, as allowed in a ZIP directory entry.
         ZipMember,
-        /// An absolute file system path of at most 4096 characters, the unit schema `maxLength` uses.
+        /// An absolute file system path of at most 4096 UTF-8 bytes. Schema `maxLength` counts
+        /// characters, so it stays 4096 as a looser, conservative bound.
         Path,
     }
 
@@ -385,6 +388,7 @@ mod live {
                 Self::Path => json!({"type":"string","minLength":1,"maxLength":4096}),
                 Self::Query => json!({"type":"string","maxLength":512}),
                 Self::Name => json!({"type": "string", "minLength": 1, "maxLength": 80}),
+                Self::Text(max) => json!({"type": "string", "minLength": 1, "maxLength": max}),
                 Self::Bool => json!({"type": "boolean"}),
                 Self::Color => json!({"oneOf":[{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},{"type":"null"}]}),
                 Self::Choice(values) => json!({"type": "string", "enum": values}),
@@ -438,6 +442,7 @@ mod live {
                 }
                 Self::Query => value.as_str().is_some_and(|s| s.len() <= 512),
                 Self::Name => value.as_str().is_some(),
+                Self::Text(max) => value.as_str().is_some_and(|text| (1..=max).contains(&text.chars().count())),
                 Self::Bool => value.is_boolean(),
                 Self::Color => value.is_null() || value.as_str().is_some_and(|text| crate::board_appearance::parse_color(text).is_ok()),
                 Self::Choice(values) => value.as_str().is_some_and(|value| values.contains(&value)),
@@ -446,7 +451,8 @@ mod live {
                 Self::Point => point(value).is_some(),
                 Self::Object => value.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 64),
                 Self::ZipMember => value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 65_535),
-                Self::Path => value.as_str().is_some_and(|path| path.chars().count() <= 4096 && std::path::Path::new(path).is_absolute()),
+                // Bytes, not characters: library folders, saved registrations and file paths are limited to 4096 UTF-8 bytes.
+                Self::Path => value.as_str().is_some_and(|path| path.len() <= 4096 && std::path::Path::new(path).is_absolute()),
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
                 Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
                 Self::Selection => Selection::parse(value).is_some(),
@@ -472,9 +478,10 @@ mod live {
                 Self::Arrangement => "must be an arrangement ID from inspect_editor".to_owned(),
                 Self::Object => "must be an object UUID from project inspection".to_owned(),
                 Self::ZipMember => "must be the exact ZIP member name".to_owned(),
-                Self::Path => "must be an absolute path of at most 4096 characters".to_owned(),
+                Self::Path => "must be an absolute path of at most 4096 UTF-8 bytes".to_owned(),
                 Self::Query => "must be library search text of at most 512 bytes".into(),
                 Self::Name => "must be a name".to_owned(),
+                Self::Text(max) => format!("must be 1 to {max} characters"),
                 Self::Bool => "must be true or false".to_owned(),
                 Self::Color => "must be #RRGGBB or null to restore the default".to_owned(),
                 Self::Choice(values) => format!("must be one of {}", values.join(", ")),
@@ -667,7 +674,7 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. Add/relocate/export use native pickers; Delete requires the same folder/count confirmation as the GUI. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
             params: &[
                 VIEW,
                 Param {
@@ -677,6 +684,25 @@ mod live {
                     kind: Kind::Choice(&["new", "add", "refresh", "relocate", "remove", "delete", "export"]),
                 },
                 Param { name: "source", summary: "Registration ID, defaults to selected source", required: false, kind: Kind::Name },
+                Param {
+                    name: "path",
+                    summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker; at most 4096 UTF-8 bytes. New, as the folder picker, makes an empty folder the library and refuses an occupied one",
+                    required: false,
+                    kind: Kind::Path,
+                },
+                Param { name: "name", summary: "New with path: library name; defaults to the folder name", required: false, kind: Kind::Text(64) },
+                Param {
+                    name: "library_id",
+                    summary: "New with path: library ID; defaults to one derived from the name as the form does",
+                    required: false,
+                    kind: Kind::Text(64),
+                },
+                Param {
+                    name: "license",
+                    summary: "New with path: SPDX license; defaults to the form's MIT OR Apache-2.0",
+                    required: false,
+                    kind: Kind::Text(128),
+                },
             ],
         },
         WindowCommand {
@@ -2616,6 +2642,39 @@ mod live {
                     "{}\nin docs/schemas/command-contracts.json set \"command_api_version\": {api_version} and the \"window_commands\" section to:\n  \"window_commands\": {section}",
                     changes.join("\n")
                 ),
+            }
+        }
+
+        /// A path param is admitted by its UTF-8 byte length, the 4096-byte limit the library
+        /// folder worker (`folder_locator`) and saved registrations enforce, so a non-ASCII path
+        /// of at most 4096 characters but more bytes is refused at admission, not in the worker.
+        /// `app.library_source` states the byte rule in its `path` description.
+        #[test]
+        fn path_params_are_admitted_by_utf8_bytes() {
+            let long = format!("/{}", "庫".repeat(1500));
+            assert!(long.chars().count() <= 4096 && long.len() > 4096);
+            assert!(Kind::Path.validate(&json!(long)).is_err());
+            assert!(Kind::Path.validate(&json!(format!("/{}", "a".repeat(4095)))).is_ok());
+            assert!(Kind::Path.validate(&json!(format!("/{}", "a".repeat(4096)))).is_err());
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let path = &described["params"]["properties"]["path"];
+            assert_eq!(path["maxLength"], 4096);
+            assert!(path["description"].as_str().unwrap().contains("4096 UTF-8 bytes"), "{path}");
+        }
+
+        /// `app.library_source` advertises the library manifest's own limits for `new` + `path`
+        /// metadata, so a schema-valid name, ID or license is not refused later by the manifest
+        /// check, and admission refuses a longer value before any folder work starts.
+        #[test]
+        fn library_source_metadata_schema_matches_manifest_limits() {
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let properties = &described["params"]["properties"];
+            for (param, limit) in [("name", 64), ("library_id", 64), ("license", 128)] {
+                assert_eq!(properties[param]["maxLength"], limit, "{param}");
+                let command = CATALOG.iter().find(|command| command.id == "app.library_source").unwrap();
+                let kind = command.params.iter().find(|p| p.name == param).unwrap().kind;
+                assert!(kind.validate(&json!("x".repeat(limit))).is_ok(), "{param}");
+                assert!(kind.validate(&json!("x".repeat(limit + 1))).is_err(), "{param}");
             }
         }
 
