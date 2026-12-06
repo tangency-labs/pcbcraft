@@ -3783,14 +3783,17 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
         assert!(rel < 1e-3, "{label}: actual {actual} vs expected {expected:.1} (rel {rel:.6})");
     };
 
-    // Pad 1: Rectangle with footprint_process expansion (mask 1.1x2.1 mm = 2.31e12, paste 0.8x1.6 mm = 1.28e12, coverage 640_000 ppm).
+    // Pad 1: Rectangle with footprint_process expansion (+50 um mask expands to rounded_rectangle 1.1x2.1 mm r=50 um,
+    // paste -10% ratio shrinks to rectangle 0.8x1.6 mm = 1.28e12, coverage 640_000 ppm).
     let p1 = inspect(&mut server, "1", "back");
     assert_eq!(p1["mask"]["mode"], "expansion");
     assert_eq!(p1["mask"]["source"], "footprint_process");
-    assert_eq!(p1["mask"]["area_nm2"], 2_310_000_000_000u64);
-    assert_eq!(p1["mask"]["openings"][0]["shape"], "rectangle");
+    assert_eq!(p1["mask"]["area_nm2"], 2_307_853_981_634u64);
+    assert_eq!(p1["mask"]["openings"][0]["shape"], "rounded_rectangle");
+    assert_eq!(p1["mask"]["openings"][0]["corner_radius_nm"], 50_000);
     assert_eq!(p1["paste"]["mode"], "expansion");
     assert_eq!(p1["paste"]["source"], "footprint_process");
+    assert_eq!(p1["paste"]["openings"][0]["shape"], "rectangle");
     assert_eq!(p1["paste"]["area_nm2"], 1_280_000_000_000u64);
     assert_eq!(p1["paste_coverage_ppm"], 640_000);
 
