@@ -3899,7 +3899,8 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
 
     let mut setup = Session::default();
     setup.apply("project.new", &json!({"create_board":true})).map_err(|e| e.to_string())?;
-    let manifest = json!({"format":pcbcraft_engine::library::LIBRARY_FORMAT,"id":definition.library,"name":"Aperture fixture","license":definition.license});
+    let manifest =
+        json!({"format":pcbcraft_engine::library::LIBRARY_FORMAT,"id":definition.library,"name":"Aperture fixture","license":definition.license});
     setup
         .execute(
             "library.load_source",
@@ -4005,11 +4006,7 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
     assert_eq!(p3["mask"]["mode"], "shape");
     assert_eq!(p3["mask"]["source"], "board_override");
     assert_eq!(p3["mask"]["openings"][0]["shape"], "oval");
-    assert_near(
-        p3["mask"]["area_nm2"].as_u64().unwrap(),
-        1_000_000. * 1_200_000. + std::f64::consts::PI * 600_000_f64.powi(2),
-        "pad3 mask",
-    );
+    assert_near(p3["mask"]["area_nm2"].as_u64().unwrap(), 1_000_000. * 1_200_000. + std::f64::consts::PI * 600_000_f64.powi(2), "pad3 mask");
     assert_eq!(p3["paste"]["mode"], "shape");
     assert_eq!(p3["paste"]["source"], "board_override");
     assert_eq!(p3["paste"]["openings"][0]["shape"], "rectangle");

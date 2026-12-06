@@ -122,8 +122,8 @@ fn resolve_provenance(resolved: &ResolvedOpenings<'_>, paste: bool, ctx: &Proven
     }
 
     if let Some(feature) = face_feature(effective_stack, ctx.mounting, paste) {
-        let from_override = ctx.board_override.is_some()
-            && face_feature(effective_stack, ctx.mounting, paste) != face_feature(default_stack, ctx.mounting, paste);
+        let from_override =
+            ctx.board_override.is_some() && face_feature(effective_stack, ctx.mounting, paste) != face_feature(default_stack, ctx.mounting, paste);
         let mode = match (feature, resolved) {
             (LayerFeature::Omitted, _) | (_, ResolvedOpenings::Empty) => "omitted",
             (LayerFeature::Shape { .. }, _) => "shape",
@@ -300,11 +300,7 @@ mod tests {
         definition.id = "polygon-err".into();
         definition.format = crate::board::definition::POLYGON_PAD_FORMAT.into();
         definition.pads[0].shape = PadShape::Polygon {
-            points: Arc::from([
-                Point { x_nm: -500_000, y_nm: -500_000 },
-                Point { x_nm: 500_000, y_nm: -500_000 },
-                Point { x_nm: 0, y_nm: 500_000 },
-            ]),
+            points: Arc::from([Point { x_nm: -500_000, y_nm: -500_000 }, Point { x_nm: 500_000, y_nm: -500_000 }, Point { x_nm: 0, y_nm: 500_000 }]),
             stroke_nm: 0,
         };
         definition.pads[0].corner_radius_nm = 0;
@@ -317,9 +313,7 @@ mod tests {
             def.pads[0].process = Some(Process { paste_ratio_ppm: Some(-100_000), ..Process::default() });
         }
         s.open_snapshot(snapshot);
-        let error = s
-            .execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":"1"},"side":"front"}))
-            .unwrap_err();
+        let error = s.execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":"1"},"side":"front"})).unwrap_err();
         assert!(matches!(error, CommandError::Unavailable(_)), "expected Unavailable, got {error:?}");
         assert!(error.to_string().contains("relative paste clearance"), "{error}");
     }
@@ -421,13 +415,7 @@ mod tests {
         definition.pads[0].pad_stack = Some(Box::new(PadStack {
             mounting_mask: Some(LayerFeature::Shape {
                 land: OffsetLand {
-                    geometry: LandGeometry {
-                        width_nm: 700_000,
-                        height_nm: 700_000,
-                        rotation: 0,
-                        shape: PadShape::Rectangle,
-                        corner_radius_nm: 0,
-                    },
+                    geometry: LandGeometry { width_nm: 700_000, height_nm: 700_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
                     offset: Point { x_nm: 0, y_nm: 0 },
                 },
             }),

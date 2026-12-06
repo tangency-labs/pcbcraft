@@ -233,10 +233,7 @@ mod tests {
         assert_eq!(two_windows.coverage_ppm(narrow)?, 320_000);
         assert_eq!(Area::ZERO.coverage_ppm(narrow)?, 0);
         assert_eq!(narrow.coverage_ppm(Area::ZERO).err().as_deref(), Some("Paste coverage needs a copper land on the requested side."));
-        assert_eq!(
-            Area::of(&land(PadShape::Rectangle, (0, 1), 0)).err().as_deref(),
-            Some("Pad opening dimensions are outside the supported range.")
-        );
+        assert_eq!(Area::of(&land(PadShape::Rectangle, (0, 1), 0)).err().as_deref(), Some("Pad opening dimensions are outside the supported range."));
         assert_eq!(
             Area::of(&land(PadShape::Rectangle, (MAX_DIMENSION + 1, 1), 0)).err().as_deref(),
             Some("Pad opening dimensions are outside the supported range.")
