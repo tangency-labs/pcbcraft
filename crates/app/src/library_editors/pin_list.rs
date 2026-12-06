@@ -656,9 +656,10 @@ impl Draft {
                 None
             };
             // Match the shifted chords first: an unshifted match also accepts Shift.
-            let action = if input.consume_key(command_shift, Key::Plus) || input.consume_key(command_shift, Key::Equals) {
-                Some(RowAction::InsertAbove)
-            } else if input.consume_key(Modifiers::COMMAND, Key::Plus) {
+            let action = if input.consume_key(command_shift, Key::Plus)
+                || input.consume_key(command_shift, Key::Equals)
+                || input.consume_key(Modifiers::COMMAND, Key::Plus)
+            {
                 Some(RowAction::InsertAbove)
             } else if input.consume_key(Modifiers::COMMAND, Key::Equals) {
                 Some(RowAction::InsertBelow)
