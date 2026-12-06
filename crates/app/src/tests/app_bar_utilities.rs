@@ -79,3 +79,52 @@ fn library_workspace_utilities_open_the_assistant_preferences_and_help() {
         choose_workspace(&mut h, "Schematic");
     }
 }
+
+/// Both desktop entry points open the same dismissible dialog in either theme.
+#[test]
+fn update_check_opens_from_help_and_home_in_both_themes() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let mut h = harness();
+        h.state_mut().preferences.theme = theme;
+        h.state_mut().updater.test_no_stable = true;
+        h.run();
+        choose(&mut h, "Help", "Check for Updates…");
+        assert!(matches!(h.state().dialog, Dialog::Updates));
+        h.get_by_label("No stable release has been published yet.");
+        click(&mut h, "Close");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        click(&mut h, "Home");
+        click(&mut h, "Check for Updates…");
+        assert!(matches!(h.state().dialog, Dialog::Updates));
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().home);
+    }
+}
+
+/// A cached stable offer is visible and actionable on Home at full and narrow widths.
+#[test]
+fn update_indicator_opens_the_available_release_from_home() {
+    for (width, theme, integrated) in [(1000.0, crate::ThemeChoice::Dark, false), (360.0, crate::ThemeChoice::Light, true)] {
+        let mut h = harness();
+        h.state_mut().preferences.theme = theme;
+        h.state_mut().integrated_titlebar = integrated;
+        h.set_size(egui::vec2(width, 700.0));
+        h.run();
+        click(&mut h, "Home");
+        assert!(h.query_by_label("Update available").is_none());
+        h.state_mut().updater.test_offer();
+        h.run();
+        let indicator = h.get_by_label("Update available").rect();
+        let file = h.get_by_label("File").rect();
+        assert!(indicator.left() >= file.right());
+        assert!(indicator.right() <= width);
+        click(&mut h, "Update available");
+        assert!(matches!(h.state().dialog, Dialog::Updates));
+        h.get_by_label("PCBcraft 9.0.0 is available.");
+        click(&mut h, "Close");
+        assert!(h.state().home);
+        assert!(h.query_by_label("Update available").is_some());
+    }
+}

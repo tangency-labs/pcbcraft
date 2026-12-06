@@ -161,6 +161,7 @@ fn local_inputs(before: &ClearanceQuery, after: &ClearanceQuery, view: BoardView
         && Arc::ptr_eq(&old.net_registry, &new.net_registry)
         && Arc::ptr_eq(&old.net_classes, &new.net_classes)
         && Arc::ptr_eq(&old.parameters, &new.parameters)
+        && Arc::ptr_eq(&old.board.local_nets, &new.board.local_nets)
         && old.board.baseline == new.board.baseline
         && old.board.footprints() == new.board.footprints()
         && old.board.definitions == new.board.definitions
@@ -247,7 +248,8 @@ fn collect_shorts<'a>(query: &ClearanceQuery, view: BoardView<'_>, islands: impl
     }
     let geometry = query.geometry();
     let copper = CopperItems { lands: &geometry.lands, tracks: view.tracks(), vias: view.vias(), arcs: &[] };
-    view.collect_shorts(copper, islands, |i| (geometry.items[i].name.clone(), geometry.items[i].at), found);
+    let intent = view.project().board_intent_memberships();
+    view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), found);
 }
 
 #[cfg(test)]
