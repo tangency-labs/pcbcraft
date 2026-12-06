@@ -3665,8 +3665,9 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
 /// Recipe selection must keep the current drill pair together, in the recipe's output frame.
 #[test]
 fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
-    let mut session =
-        drill_fixture(&[crate::board::definition::CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 }]);
+    use crate::board::definition::CircularNpth;
+    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let mut session = drill_fixture(&holes);
     let board = view(&session);
     let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     let recipe = Uuid::from_u128(0x123);
