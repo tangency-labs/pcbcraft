@@ -369,7 +369,8 @@ A spot is free when the moved courtyard overlaps no other same-side courtyard
 (touching is allowed, as in DRC), enters no footprint rule area that forbids
 footprints, does not bring the part's own such rule areas over another
 courtyard, and stays inside a closed board outline when one exists. A rule
-area that cannot be resolved refuses every spot. A part without a courtyard is
+area that cannot be resolved refuses every spot, and so does a board outline
+whose footprint cut-outs or outline paths cannot be resolved. A part without a courtyard is
 not checked for courtyard overlaps or for entering rule areas, since DRC does
 not check those either. It is still checked against the board outline, by its
 pad copper, and still refused when its own rule areas would cover another

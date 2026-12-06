@@ -228,6 +228,22 @@ fn a_spot_off_the_board_is_refused_with_or_without_a_courtyard() {
     refused_right(&mut session, &anchor, &cap, "pad copper leaves the board");
 }
 
+/// A board outline that a footprint cut-out leaves unresolved refuses every spot, naming the
+/// outline error, as DRC refuses all copper on such a board.
+#[test]
+fn an_unresolved_outline_cut_out_refuses_every_spot() {
+    let notched = variant("resistor-0402", "notched-resistor", |definition| {
+        let corner = |x_nm, y_nm| Point { x_nm, y_nm };
+        definition.format = USER_ARTWORK_FORMAT.into();
+        definition.outline_cutouts =
+            vec![vec![corner(-1_000_000, -1_000_000), corner(1_000_000, -1_000_000), corner(1_000_000, 1_000_000), corner(-1_000_000, 1_000_000)]];
+    });
+    let (mut session, anchor, cap, _) = fixture_with(bundled("capacitor-0402"), notched);
+    // The board's right edge runs through the spare part's cut-out at x = 60 mm.
+    outline_square(&mut session, -10, -10, 70);
+    refused_right(&mut session, &anchor, &cap, "board outline cannot be checked: Invalid footprint cutout placement");
+}
+
 /// A spot inside another part's rule area that forbids footprints is refused, and so is a spot
 /// where the moved part's own rule area would cover another courtyard.
 #[test]

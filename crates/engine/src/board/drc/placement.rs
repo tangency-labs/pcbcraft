@@ -26,8 +26,10 @@ impl BoardView<'_> {
     /// that leaves the closed board outline. Touching courtyards pass, as in DRC. A footprint
     /// without a courtyard is not checked for courtyard overlaps or entered rule areas; its own
     /// rule areas and unresolved areas still count, and its pad copper bounds stand in for the
-    /// outline check (skipped when it has no pads either). The outline is checked only when a closed outline
-    /// resolves without a cut-out error. Empty when nothing conflicts or for an unknown ID.
+    /// outline check (skipped when it has no pads either). The outline is checked when a closed
+    /// outline exists; an outline whose footprint cut-outs or outline paths cannot be resolved
+    /// refuses every spot, as it refuses all copper. Empty when nothing conflicts or for an
+    /// unknown ID.
     pub(crate) fn placement_conflicts(self, footprint: &str) -> Vec<String> {
         let Some(target) = self.footprint(footprint) else { return Vec::new() };
         let courtyard = Courtyard::capture(&target);
@@ -64,7 +66,10 @@ impl BoardView<'_> {
             Err(message) => reasons.push(format!("footprint rule areas cannot be checked: {message}")),
         }
         let outline = self.outline_edges();
-        if !outline.polygons.is_empty() && outline.cutout_error.is_none() {
+        if let Some((_, _, error)) = &outline.cutout_error {
+            // As for copper, an unresolved outline leaves no spot that is known to be on the board.
+            reasons.push(format!("board outline cannot be checked: {}", error.trim_end_matches('.')));
+        } else if !outline.polygons.is_empty() {
             let contours = match &courtyard {
                 Some(courtyard) => courtyard.contours(),
                 None => copper_bounds(&target)
