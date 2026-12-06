@@ -429,7 +429,8 @@ const OPENING_RETRIES: i64 = 3;
 /// Islands with no part that wide vanish and are returned as removed, with their area and
 /// bounds before the opening. A width of 0 returns the islands unchanged.
 ///
-/// Copper exactly `width_nm` wide, such as a thermal spoke as wide as the setting, is kept.
+/// Copper exactly `width_nm` wide, such as a thermal spoke as wide as the setting, is kept; at
+/// an odd `width_nm`, copper 1 nm narrower is kept too, so the eroded core is at least 2 nm.
 /// Eroding such a feature leaves a core only nanometres wide, which the planar kernel can
 /// refuse to build; when it refuses an island's opening, that island is opened again with a
 /// radius [`OPENING_RETRY_STEP_NM`] smaller, up to [`OPENING_RETRIES`] times. A retried island
@@ -442,9 +443,10 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
     if width_nm == 0 {
         return Ok((material.islands().collect(), Vec::new()));
     }
-    // The largest whole nanometre below half the width, so a feature exactly `width_nm` wide
-    // keeps a core rather than vanishing at the boundary.
-    let radius = (width_nm - 1) / 2;
+    // The largest whole-nanometre radius that leaves a feature exactly `width_nm` wide a core
+    // at least 2 nm wide: the kernel drops a 1 nm core without an error, which would remove an
+    // exact-width island at an odd width. At an odd width, copper 1 nm narrower is kept too.
+    let radius = ((width_nm - 2) / 2).max(0);
     let mut kept = Vec::new();
     let mut removed = Vec::new();
     for island in material.islands() {

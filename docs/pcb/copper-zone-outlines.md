@@ -110,7 +110,8 @@ in two; an island with no part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
 wider copper and inside corners are unchanged. Thermal spokes narrower than the
 minimum width are removed as well, so keep the spoke width at least as large.
-Copper exactly as wide as the minimum width is kept. Where such copper leaves
+Copper exactly as wide as the minimum width is kept; at an odd width in
+nanometres, copper 1 nm narrower is kept too. Where such copper leaves
 the geometry kernel too thin a core to work with, that island is trimmed with a
 radius up to 3 µm smaller, so copper up to 6 µm narrower than the width can
 also stay there.
