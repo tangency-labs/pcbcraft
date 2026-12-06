@@ -327,6 +327,69 @@ fn container_three_inventory_and_breaking_layout_boundary() {
     }
 }
 
+/// A ZIP that holds no PCBCraft project, such as a fabrication output, is refused with a sentence
+/// that says so and names what is missing, not with the internal container format tag.
+#[test]
+fn zips_that_hold_no_project_say_so() {
+    let gerber = b"%FSLAX46Y46*%\nM02*\n".to_vec();
+    let fabrication = json!({"generator_version": "0.1.0", "files": [{"name": "board-F_Cu.gbr", "size_bytes": gerber.len(), "sha256": "0"}]});
+    let foreign = json!({"format": "other-archive/1"});
+    let cases = [
+        (vec![("manifest.json", serde_json::to_vec(&fabrication).unwrap()), ("board-F_Cu.gbr", gerber)], "manifest.json"),
+        (vec![("manifest.json", serde_json::to_vec(&foreign).unwrap())], "other-archive/1"),
+        (vec![("notes.txt", b"hello".to_vec()), ("photos/readme.txt", b"hello".to_vec())], "project.json"),
+    ];
+    for (files, detail) in cases {
+        let files: Documents = files.into_iter().map(|(path, bytes)| (path.to_owned(), bytes)).collect();
+        let error = decode_packed(&zip_files(&files, "", false)).err().unwrap();
+        assert!(error.starts_with("This ZIP is not a PCBCraft project") && error.contains(detail), "{error}");
+        assert!(!error.contains("pcbcraft-container"), "{error}");
+    }
+    let broken: Documents = [("manifest.json".to_owned(), b"not json".to_vec())].into();
+    let error = decode_packed(&zip_files(&broken, "", false)).err().unwrap();
+    assert!(error.starts_with("This ZIP is not a readable PCBCraft project") && error.contains("manifest.json is not valid JSON"), "{error}");
+    // A newer PCBCraft container keeps its own wording.
+    let mut newer = documents(&session());
+    newer.insert("manifest.json".to_owned(), serde_json::to_vec(&json!({"format": "pcbcraft-container/9", "parts": [], "assets": []})).unwrap());
+    let error = decode_packed(&zip_files(&newer, "", false)).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft"), "{error}");
+}
+
+/// An unrelated ZIP and a PCBCraft project that lost its `project.json` get different refusals,
+/// at the top level and under one wrapper folder: only a manifest that identifies the project
+/// turns a missing entry point into "incomplete", and that refusal names the missing file.
+#[test]
+fn incomplete_projects_are_not_called_unrelated_zips() {
+    let packed = encode_packed_documents(documents(&session())).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(packed)).unwrap();
+    let mut project = Documents::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        project.insert(entry.name().unwrap().into_owned(), bytes);
+    }
+    assert!(project.contains_key("manifest.json") && project.remove("project.json").is_some());
+    let fabrication = json!({"generator_version": "0.1.0", "files": [{"name": "board-F_Cu.gbr", "size_bytes": 1, "sha256": "0"}]});
+    let unrelated: Documents =
+        [("manifest.json".to_owned(), serde_json::to_vec(&fabrication).unwrap()), ("board-F_Cu.gbr".to_owned(), b"M02*\n".to_vec())].into();
+    for prefix in ["", "my-board/"] {
+        let error = decode_packed(&zip_files(&project, prefix, false)).err().unwrap();
+        assert_eq!(error, format!("This PCBCraft project is incomplete: {prefix}project.json is missing."));
+        let error = decode_packed(&zip_files(&unrelated, prefix, false)).err().unwrap();
+        assert!(error.starts_with("This ZIP is not a PCBCraft project") && error.contains("manifest.json"), "{prefix}: {error}");
+    }
+}
+
+/// A foreign format tag is quoted with JSON escaping, so a raw line break cannot split the
+/// one-line diagnostic.
+#[test]
+fn foreign_format_tags_stay_on_one_line() {
+    let foreign: Documents = [("manifest.json".to_owned(), serde_json::to_vec(&json!({"format": "other/1\nline two"})).unwrap())].into();
+    let error = decode_packed(&zip_files(&foreign, "", false)).err().unwrap();
+    assert_eq!(error, r#"This ZIP is not a PCBCraft project: its manifest.json names the format "other/1\nline two"."#);
+}
+
 /// Every `.pc` entry records Unix as its creator with a regular 0644 mode, whichever platform
 /// built PCBCraft, so archives match byte for byte across desktops and the browser and readers
 /// apply the stored mode instead of deriving one from MS-DOS attributes.
@@ -419,7 +482,7 @@ fn rejects_bad_manifests_and_extra_archive_entries() {
     edit(&mut unsupported, "manifest.json", |value| {
         value["assets"] = json!([{"path":format!("assets/{}", "0".repeat(64)), "size_bytes":0, "sha256":"0".repeat(64)}]);
     });
-    assert!(decode_packed(&zip_files(&unsupported, "", false)).err().unwrap().contains("bundled assets are not yet supported"));
+    assert!(decode_packed(&zip_files(&unsupported, "", false)).err().unwrap().contains("missing manifest part"));
     for path in ["notes.txt", "__MACOSX", "../evil", "/evil", "C:/evil", "library/symbols/starter/unused.r1.json", "second/project.json"] {
         let mut bad = documents(&session());
         bad.insert(path.to_owned(), b"{}".to_vec());
@@ -435,6 +498,47 @@ fn rejects_bad_manifests_and_extra_archive_entries() {
     let mut asset = documents(&session());
     asset.insert(format!("assets/{}", "0".repeat(64)), Vec::new());
     assert!(decode_packed(&zip_files(&asset, "", false)).is_err());
+}
+
+#[test]
+fn binary_project_assets_round_trip_in_their_own_manifest_list() {
+    use sha2::{Digest, Sha256};
+
+    let bytes = b"unique anchored asset bytes";
+    let hash = format!("{:x}", Sha256::digest(bytes));
+    let path = format!("assets/{hash}");
+    let mut input = documents(&session());
+    input.insert(path.clone(), bytes.to_vec());
+    let project = decode_documents(&input).unwrap();
+    assert_eq!(project.asset_payload(&path), Some(bytes.as_slice()));
+    assert_eq!(encode_documents(project.clone()).unwrap()[&path], bytes);
+    let packed = encode_packed(project).unwrap();
+    let reopened = decode_packed(&packed).unwrap();
+    assert_eq!(reopened.project.asset_payload(&path), Some(bytes.as_slice()));
+    assert_eq!(reopened.documents[&path], bytes);
+    assert_eq!(encode_packed(reopened.project).unwrap(), packed);
+
+    let mut zip = zip::ZipArchive::new(Cursor::new(&packed)).unwrap();
+    let mut entries = Documents::new();
+    for index in 0..zip.len() {
+        let mut file = zip.by_index(index).unwrap();
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        entries.insert(file.name().unwrap().into_owned(), content);
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+    assert_eq!(manifest["assets"], json!([{"path":path,"size_bytes":bytes.len(),"sha256":hash}]));
+    assert!(manifest["parts"].as_array().unwrap().iter().all(|record| record["path"] != path));
+    entries.get_mut(&path).unwrap()[0] ^= 1;
+    assert!(decode_packed(&zip_files(&entries, "", false)).err().unwrap().contains("digest mismatch"));
+    assert!(
+        decode_documents(&{
+            input.get_mut(&path).unwrap()[0] ^= 1;
+            input
+        })
+        .unwrap_err()
+        .contains("SHA-256 path")
+    );
 }
 
 /// ZIP links and payloads over per-part limits are refused before document adoption.
@@ -546,10 +650,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => CURRENT_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::BOARD_TEXT_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::VIA_PROTECTION_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
-        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
-        path if path.starts_with("library/footprints/") => crate::board::definition::LAYER_PADSTACK_FORMAT,
+        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V9,
+        path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
     // Collect every refusal before comparing, so one run reports each document kind.
@@ -581,7 +685,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::BOARD_TEXT_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::VIA_PROTECTION_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -904,7 +1008,7 @@ fn documents_encoder_steps_large_net_lineage_incrementally_and_matches_serde() {
         assert_eq!(registry.records.len(), 2);
         let second_id = registry.records[1].id;
         let anchor = registry.records[0].primary.clone();
-        registry.records[0].lineage = (0..LINEAGE_LEN)
+        Arc::make_mut(&mut registry.records)[0].lineage = (0..LINEAGE_LEN)
             .map(|index| crate::nets::Lineage {
                 snapshot: crate::board::update::SourceCapture { capture_id: Uuid::from_u128(100 + index as u128), content_digest: "a".repeat(64) },
                 net: (index % 2 == 0).then_some(second_id),
@@ -1337,8 +1441,10 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             corner_radius_nm: 0,
             drill_nm: (i == 0).then_some(200_000),
             plated_slot: None,
+            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: None,
+            process: None,
         })
         .collect();
     let ordinary_def = Arc::new(FootprintDefinition {
@@ -1351,12 +1457,26 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         source: Source { kind: "standard".into(), reference: "IPC-7351B".into(), locator: "BGA1024".into() },
         pads: ordinary_pads,
         non_plated_holes: Vec::new(),
+        mechanical_slots: Vec::new(),
+        user_layers: Vec::new(),
+        layer_artwork: Vec::new(),
+        fields: Vec::new(),
+        process: None,
+        outline_cutouts: Vec::new(),
+        outline_segments: Vec::new(),
+        net_ties: Vec::new(),
+        jumper_groups: Vec::new(),
+        rule_areas: Vec::new(),
+        assets: Vec::new(),
+        imported_body_models: Vec::new(),
+        reference_images: Vec::new(),
         graphics: Vec::new(),
         artwork: Vec::new(),
         silkscreen: Vec::new(),
         reference: None,
         reference_offset: None,
         orientation: None,
+        assembly_label: None,
     });
     ordinary_def.validate().unwrap();
 
@@ -1380,6 +1500,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 corner_radius_nm: 0,
                 drill_nm: Some(600_000),
                 plated_slot: None,
+                machining: Vec::new(),
                 opposite_copper: None,
                 pad_stack: Some(Box::new(PadStack {
                     copper: vec![CopperOverride {
@@ -1399,6 +1520,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                     }],
                     ..PadStack::default()
                 })),
+                process: None,
             },
             RectPad {
                 number: "2".into(),
@@ -1411,17 +1533,33 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 corner_radius_nm: 0,
                 drill_nm: Some(600_000),
                 plated_slot: None,
+                machining: Vec::new(),
                 opposite_copper: None,
                 pad_stack: None,
+                process: None,
             },
         ],
         non_plated_holes: Vec::new(),
+        mechanical_slots: Vec::new(),
+        user_layers: Vec::new(),
+        layer_artwork: Vec::new(),
+        fields: Vec::new(),
+        process: None,
+        outline_cutouts: Vec::new(),
+        outline_segments: Vec::new(),
+        net_ties: Vec::new(),
+        jumper_groups: Vec::new(),
+        rule_areas: Vec::new(),
+        assets: Vec::new(),
+        imported_body_models: Vec::new(),
+        reference_images: Vec::new(),
         graphics: Vec::new(),
         artwork: Vec::new(),
         silkscreen: Vec::new(),
         reference: None,
         reference_offset: None,
         orientation: None,
+        assembly_label: None,
     });
     padstack_def.validate().unwrap();
 

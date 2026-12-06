@@ -180,7 +180,7 @@ impl NetClassBulkJob {
         }
         if self.preview {
             if let Some(candidate) = candidate {
-                let (candidate, _) = Session::prepare_snapshot_change(Some(before), self.source.defer_net_reconciliation, candidate)?;
+                let (candidate, _) = Session::prepare_snapshot_change(&self.source, candidate)?;
                 if cancelled() {
                     return Ok(None);
                 }
@@ -198,7 +198,7 @@ impl NetClassBulkJob {
         }
         let prepared = match candidate {
             Some(candidate) => {
-                let (candidate, highest) = Session::prepare_snapshot_change(Some(before), self.source.defer_net_reconciliation, candidate)?;
+                let (candidate, highest) = Session::prepare_snapshot_change(&self.source, candidate)?;
                 let candidate = Project::with_allocation_watermark(Arc::new(candidate), before.numeric_id_high_water);
                 Some((candidate, highest))
             }
@@ -332,11 +332,11 @@ fn prepare_net_class_assignments_on_snapshot(
                 let index = network.ok_or_else(|| CommandError::InvalidParams("Missing derived network.".into()))?;
                 let ids = promotion_ids.get_or_insert_with(|| registry.reserved_ids());
                 let id = allocate(registry.records.len(), ids)?;
-                registry.records.push(graph.networks[index].record(id, Some(anchor)).map_err(CommandError::InvalidParams)?);
+                Arc::make_mut(&mut registry.records).push(graph.networks[index].record(id, Some(anchor)).map_err(CommandError::InvalidParams)?);
                 registry.records.len() - 1
             }
         };
-        let record = &mut registry.records[record_index];
+        let record = &mut Arc::make_mut(&mut registry.records)[record_index];
         let id = record.id;
         let before = if preview { record.class_bindings.clone() } else { Vec::new() };
         record.class_bindings.retain(|binding| wanted.contains(&binding.class));
@@ -361,7 +361,7 @@ fn prepare_net_class_assignments_on_snapshot(
     if single_edit && !candidate.has_sheet_occurrences() {
         candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
     }
-    registry.records.sort_by_key(|record| record.id);
+    Arc::make_mut(&mut registry.records).sort_by_key(|record| record.id);
     candidate.net_registry = Arc::new(registry);
     candidate.net_registry.validate(&candidate).map_err(CommandError::InvalidParams)?;
     Ok(Some((Some(candidate), changes)))
@@ -414,7 +414,7 @@ impl Session {
     pub(crate) fn preview_net_class_assignments(&self, params: &Value) -> Result<Value, CommandError> {
         let (candidate, mut assignments) = self.prepare_net_class_assignments(params, true)?;
         if let Some(candidate) = candidate {
-            let (candidate, _) = self.prepare_change(candidate)?;
+            let candidate = self.prepare_change(candidate)?.snapshot;
             let targets = TargetLookup::for_targets(&candidate, assignments.iter().map(|assignment| &assignment.target))?;
             for assignment in &mut assignments {
                 let (slot, _) = targets.resolve(&assignment.target)?;

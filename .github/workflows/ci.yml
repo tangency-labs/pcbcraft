@@ -1,5 +1,6 @@
 # Drafts skip builds; ordinary PR pushes run repository checks and a quick compile.
 # approved-for-ci runs affected native checks; broad checks qualify main and release builds.
+# Release qualification uses Blacksmith, except the Windows desktop presentation smoke test.
 name: CI
 run-name: "CI: ${{ github.sha }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'approved-for-ci' && ' (labels)' || '' }}"
 
@@ -8,9 +9,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
   merge_group:
   push:
-    branches: [main, release]
-  schedule:
-    - cron: '23 6 * * *'
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -26,13 +25,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
-  TRUNK_VERSION: v0.21.14
   CARGO_DENY_VERSION: 0.20.2
 
 jobs:
   changes:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       mode: ${{ steps.select.outputs.mode }}
@@ -57,7 +55,7 @@ jobs:
 
   documentation-links:
     needs: changes
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,7 +69,7 @@ jobs:
   library-schemas:
     needs: changes
     # Cheap repository/script checks always run, including on documentation-only PRs.
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,10 +88,10 @@ jobs:
   quick-compile:
     needs: changes
     if: needs.changes.outputs.quick == 'true'
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
-      CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS || '4' }}
+      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,10 +111,10 @@ jobs:
   linux-tests:
     needs: changes
     if: needs.changes.outputs.native == 'true'
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 45 }}
     env:
-      CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS || '4' }}
+      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -130,7 +128,7 @@ jobs:
           prefix-key: ci-profile-v2
           shared-key: linux-native
           cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
       - run: cargo fmt --all --check
       - name: Read command contract baseline
         if: github.event_name == 'pull_request'
@@ -158,10 +156,10 @@ jobs:
   windows-tests:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
-    runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
-    timeout-minutes: 105
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-windows-2025' || vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
+    timeout-minutes: 150
     env:
-      CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS_WINDOWS || '2' }}
+      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS_WINDOWS || '2' }}
     steps:
       - name: Use Git for Windows checkout line endings
         run: git config --global core.autocrlf true
@@ -179,7 +177,7 @@ jobs:
           prefix-key: ci-profile-v2
           shared-key: windows-native
           cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
       - run: python -m pip install 'jsonschema==4.23.0'
       - name: Windows script regressions
         run: python -B -m unittest discover -s scripts -p 'test_*.py'
@@ -197,7 +195,7 @@ jobs:
   windows-smoke:
     needs: [changes, windows-tests]
     if: needs.changes.outputs.windows == 'true'
-    # A real desktop is required for frame presentation, including with a custom build runner.
+    # Blacksmith Windows is headless; keep native frame presentation on a real desktop.
     runs-on: windows-latest
     timeout-minutes: 5
     env:
@@ -220,10 +218,10 @@ jobs:
   macos-tests:
     needs: changes
     if: needs.changes.outputs.macos == 'true'
-    runs-on: ${{ vars.CI_RUNNER_MACOS || 'macos-latest' }}
-    timeout-minutes: 105
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-6vcpu-macos-15' || vars.CI_RUNNER_MACOS || 'macos-latest' }}
+    timeout-minutes: 150
     env:
-      CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS_MACOS || '2' }}
+      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '6' || vars.CI_BUILD_JOBS_MACOS || '2' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -234,61 +232,23 @@ jobs:
           prefix-key: ci-profile-v2
           shared-key: macos-native
           cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
       - name: Run macOS workspace tests
         run: cargo test --locked --profile ci --workspace
 
   web:
     needs: changes
     if: needs.changes.outputs.web == 'true'
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS || '4' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          prefix-key: ci-profile-v2
-          shared-key: web
-          cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
-      - name: Check browser performance diagnostics
-        run: cargo check --locked --profile ci -p pcbcraft-app --features performance-harness --example board_perf_web --target wasm32-unknown-unknown
-      - name: Check browser geometry without and with the kernel
-        run: |
-          cargo check --locked --profile ci -p pcbcraft-geometry --target wasm32-unknown-unknown --no-default-features
-          cargo check --locked --profile ci -p pcbcraft-geometry --target wasm32-unknown-unknown --no-default-features --features wasm-kernel
-      - name: Install trunk
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$HOME/.local/bin"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Build the web app
-        working-directory: apps/pcbcraft-web
-        run: trunk build --release --locked
-      - name: Stage the tested site for Pages
-        if: ${{ needs.changes.outputs.mode == 'full' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !github.event.repository.private }}
-        # A Pages upload failure is reported by deployment and does not block desktop nightlies.
-        continue-on-error: true
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: dist/web
+    uses: ./.github/workflows/web-build.yml
 
   geometry-webassembly:
     needs: changes
     if: needs.changes.outputs.wasi == 'true'
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     # A cold cache must build the engine and geometry test dependency graphs.
     timeout-minutes: 40
     env:
-      CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS || '4' }}
+      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
       CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/scripts/wasi-test-runner.cjs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -302,7 +262,7 @@ jobs:
           prefix-key: ci-profile-v2
           shared-key: wasi
           cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
       - name: Check WASI runner exit status
         run: node --test scripts/test-wasi-test-runner.cjs
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib board:: -- --test-threads=1'
@@ -314,7 +274,7 @@ jobs:
   licenses:
     needs: changes
     if: needs.changes.outputs.licenses == 'true'
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -329,7 +289,7 @@ jobs:
     # Report the selected stage honestly: passing quick feedback is green, not full qualification.
     if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     needs: [changes, documentation-links, library-schemas, quick-compile, linux-tests, windows-tests, windows-smoke, macos-tests, web, geometry-webassembly, licenses]
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -344,83 +304,3 @@ jobs:
           CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CI_PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
-
-  nightly-packages:
-    name: Nightly desktop packages
-    needs: [changes]
-    if: ${{ needs.changes.outputs.mode == 'full' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/desktop-preview.yml
-    with:
-      artifact-prefix: pcbcraft-nightly-${{ github.sha }}
-      nightly: true
-
-  prepare-release:
-    name: Prepare desktop release
-    needs: [changes, checks]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.changes.outputs.mode == 'full' && github.ref == 'refs/heads/release' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
-    permissions:
-      contents: write
-    uses: ./.github/workflows/release.yml
-
-  nightly-release:
-    name: Publish Nightly prerelease
-    needs: [checks, nightly-packages]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.nightly-packages.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    concurrency:
-      group: nightly-release
-      cancel-in-progress: false
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          pattern: pcbcraft-nightly-${{ github.sha }}-*
-          path: packages
-      - name: Update the rolling prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci/publish-nightly.sh
-
-  pages-deploy:
-    # Full CI skips quick-compile, so check the required results explicitly.
-    needs: [changes, checks, web]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.web.result == 'success' && needs.changes.outputs.mode == 'full' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !github.event.repository.private }}
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency:
-      group: pages
-      cancel-in-progress: false
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Check current main revision
-        id: revision
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PAGES_DEPLOY_SHA: ${{ github.sha }}
-        run: |
-          pages_main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
-          if [ "$pages_main_sha" = "$PAGES_DEPLOY_SHA" ]; then
-            echo "current=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "current=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping Pages deployment: a newer main revision exists."
-          fi
-      - uses: actions/configure-pages@v5
-        if: steps.revision.outputs.current == 'true'
-      - id: deployment
-        if: steps.revision.outputs.current == 'true'
-        uses: actions/deploy-pages@v4

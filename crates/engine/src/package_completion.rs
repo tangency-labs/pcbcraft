@@ -33,6 +33,12 @@ type Slots = BTreeMap<usize, BTreeSet<(bool, u64)>>;
 /// Planned unit transfers and skipped-part reports, or `None` when preparation was cancelled.
 type MovePlan<'a> = Option<(Vec<Move<'a>>, Vec<Value>)>;
 
+/// Package completion has no relation review, so it cannot accept a relation loss or remap.
+pub(crate) const WOULD_LOSE: &str = "Package completion would lose board relation references. \
+    Delete the relations listed in the details, complete the packages, then add them again.";
+pub(crate) const REMAP_REQUIRED: &str = "Package completion changes references that board relations pin. \
+    Delete the relations listed in the details, complete the packages, then add them again.";
+
 /// Runtime authority shared by deferred project edits, independent of display names or boards.
 #[derive(Clone, Debug)]
 pub struct ProjectEditSource {
@@ -41,6 +47,7 @@ pub struct ProjectEditSource {
     opening: u64,
     revision: u64,
     pub(crate) defer_net_reconciliation: bool,
+    pub(crate) relation_stage: crate::board::relations::RelationStage,
 }
 
 /// Source captured by a deferred package completion.
@@ -54,6 +61,7 @@ impl ProjectEditSource {
             opening: session.history_root_revision(),
             revision: session.revision(),
             defer_net_reconciliation: session.defer_net_reconciliation,
+            relation_stage: session.relation_stage,
         }
     }
 
@@ -68,6 +76,7 @@ impl ProjectEditSource {
             && self.opening == session.history_root_revision()
             && self.revision == session.revision()
             && self.defer_net_reconciliation == session.defer_net_reconciliation
+            && self.relation_stage == session.relation_stage
             && session.snapshot().is_some_and(|p| Arc::ptr_eq(&p, &self.snapshot))
     }
 }
@@ -158,10 +167,17 @@ impl PackageCompletionJob {
             if is_cancelled() {
                 return Ok(None);
             }
-            let (prepared, highest) =
-                Session::prepare_change_from_snapshot(Some(before), self.source.defer_net_reconciliation, next, |candidate, _| {
-                    candidate.rekey_nets(before, &terminals)
-                })?;
+            // The shared detached preparation finalizes relation references after net
+            // reconciliation, so a dry run reports the refusal an Apply would meet.
+            let (prepared, highest) = Session::prepare_change_from_snapshot(
+                Some(before),
+                self.source.revision,
+                self.source.defer_net_reconciliation,
+                self.source.relation_stage,
+                next,
+                |candidate, _| candidate.rekey_nets(before, &terminals),
+                |disclosure| disclosure.refuse_decisions(WOULD_LOSE, REMAP_REQUIRED),
+            )?;
             if self.dry_run {
                 None
             } else {

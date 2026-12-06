@@ -221,7 +221,7 @@ fn conflicting_merge_is_inspectable_resolvable_and_class_removal_rebinds_atomica
         assert_eq!(refusal, crate::CommandError::InvalidParams("Class assignment requires an active net identity.".into()));
         let undo_depth = s.undo.len();
         let mut expected_registry = (*before.net_registry).clone();
-        expected_registry.records.iter_mut().find(|record| record.id == right).unwrap().class_bindings =
+        Arc::make_mut(&mut expected_registry.records).iter_mut().find(|record| record.id == right).unwrap().class_bindings =
             vec![ClassBinding { class: a, origin: right }];
         apply(&mut s, net_classes::REMOVE, json!({"class":b,"rebind":a}));
         assert_eq!(s.revision(), revision + 1);
@@ -544,7 +544,7 @@ fn removal_lists_records_and_rebind_restores_exact_bytes_in_one_undo() {
         let undo_depth = s.undo.len();
         let mut expected_registry = (*snapshot.net_registry).clone();
         for net in [left, right] {
-            expected_registry.records.iter_mut().find(|record| record.id == net).unwrap().class_bindings =
+            Arc::make_mut(&mut expected_registry.records).iter_mut().find(|record| record.id == net).unwrap().class_bindings =
                 vec![ClassBinding { class: replacement, origin: net }];
         }
         apply(&mut s, net_classes::REMOVE, json!({"class":old,"rebind":replacement}));
@@ -629,7 +629,7 @@ fn removal_preserves_distinct_origins_and_deduplicates_only_identical_bindings()
             (merged, vec![ClassBinding { class: destination, origin: left }, ClassBinding { class: destination, origin: right }]),
         ] {
             expected.sort();
-            expected_registry.records.iter_mut().find(|record| record.id == net).unwrap().class_bindings = expected;
+            Arc::make_mut(&mut expected_registry.records).iter_mut().find(|record| record.id == net).unwrap().class_bindings = expected;
         }
         apply(&mut s, net_classes::REMOVE, json!({"class":old,"rebind":destination}));
         assert_eq!(s.revision(), revision + 1);

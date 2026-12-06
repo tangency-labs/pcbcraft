@@ -81,7 +81,7 @@ fn removal_preserves_unrelated_assignments_after_reopen() {
         assert_eq!(s.undo.len(), 1);
         assert!(s.redo.is_empty());
         let mut registry = (*source.net_registry).clone();
-        for record in &mut registry.records {
+        for record in Arc::make_mut(&mut registry.records) {
             for binding in &mut record.class_bindings {
                 if binding.class == old {
                     binding.class = replacement;

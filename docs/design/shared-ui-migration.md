@@ -54,8 +54,17 @@ The implementation is in the pinned toolkit's
 [`nav_bar.rs`](https://github.com/tangency-labs/solidcraft/blob/f56114219b2d7f6d16de8dd58700479646948f8a/crates/ui-kit/src/nav_bar.rs),
 [`nav_bar_layout.rs`](https://github.com/tangency-labs/solidcraft/blob/f56114219b2d7f6d16de8dd58700479646948f8a/crates/ui-kit/src/nav_bar_layout.rs)
 and [`navigation_bar.rs`](https://github.com/tangency-labs/solidcraft/blob/f56114219b2d7f6d16de8dd58700479646948f8a/crates/ui-kit/src/navigation_bar.rs).
-PCBcraft can adapt these components through `crates/chrome`; this inspection
-does not implement the bar or settle the proposed Search/Checks/Messages drawer.
+`crates/chrome/src/canvas_navigation.rs` adapts these components for the
+fixed bar on schematic, PCB, symbol/footprint, Manufacturing and 3D canvases
+(#773); canvases without a selection to frame leave out Zoom to selection. It
+installs a four-slot catalogue, measures the bar with `nav_bar_layout::measure` and draws it with
+`navigation_surface`, `navigation_button` and a `NavigationMenuRow` More menu.
+The navigation-specific tooltip uses an inverted palette, so the adapter anchors
+the toolkit's standard tooltip surface above each trigger and includes the shortcut
+where available. The adapter also outlines keyboard focus in More. It does not
+call `nav_bar::show`, which always offers Customise, Hide, Reset and Remove, or `nav_bar::paint_slots`, whose
+disabled slots still hover, click and read as enabled. The proposed
+Search/Checks/Messages drawer is not settled.
 The bar returns actions, while the host owns results, drawer visibility and
 canvas input. Shared panel surfaces and resize sashes are available in
 `panel_host` for a later drawer composition. The existing toolkit licence and

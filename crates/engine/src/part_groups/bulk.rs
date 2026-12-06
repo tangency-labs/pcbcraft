@@ -93,14 +93,14 @@ impl PartGroupBulkJob {
         }
         if self.preview {
             if let Some(candidate) = candidate {
-                Session::prepare_snapshot_change(Some(before), self.source.defer_net_reconciliation, candidate)?;
+                Session::prepare_snapshot_change(&self.source, candidate)?;
             }
             let preview = json!({"revision": self.source.revision(), "assignments": assignments});
             return Ok((!cancelled()).then_some(PreparedPartGroupBulk { job: self, candidate: None, preview: Some(preview) }));
         }
         let prepared = match candidate {
             Some(candidate) => {
-                let (candidate, highest) = Session::prepare_snapshot_change(Some(before), self.source.defer_net_reconciliation, candidate)?;
+                let (candidate, highest) = Session::prepare_snapshot_change(&self.source, candidate)?;
                 let candidate = Project::with_allocation_watermark(Arc::new(candidate), before.numeric_id_high_water);
                 Some((candidate, highest))
             }

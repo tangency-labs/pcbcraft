@@ -61,13 +61,15 @@ consumes its editing keys in `library_editors/canvas.rs`. Consequences:
 On desktop, Parts Library uses the project File shortcuts. **Ctrl+N** starts a
 new project, **Ctrl+O** opens the project picker, and **Ctrl+Q** requests Quit.
 With a project open, **Ctrl+S** saves it and **Ctrl+Shift+S** opens Save As.
-**Ctrl+,** opens Preferences on desktop and in the browser.
+**Ctrl+,** opens Preferences on desktop and in the browser. **Ctrl+K** opens command search
+(desktop only).
 
 ## Symbol and Footprint editor shortcuts
 
 | Keys | Action |
 | --- | --- |
 | **Ctrl+,** | Opens Preferences. Runs even while the Assistant owns input. |
+| **Ctrl+K** | Opens command search (desktop only), under the same conditions as **Ctrl+,**. |
 | **Ctrl+S** | Publishes the active document — opens the Publish dialog (desktop). In the browser build it triggers the save/export path instead. Modifier matching ignores extra Shift, so **Ctrl+Shift+S** reaches the same binding. |
 | **Ctrl+Z** | Undoes the active document's last committed edit — the library document's own history, not the project's. |
 | **Ctrl+Y** / **Ctrl+Shift+Z** | Redoes the active document's edit. Does nothing when there is nothing to redo. |
@@ -156,6 +158,7 @@ so canvas keys do not fire while a field is focused.
 | Row | Consumer | Focused test |
 | --- | --- | --- |
 | Ctrl+, | `PcbApp::library_frame` → `open_preferences` | — |
+| Ctrl+K | `library_frame` / `library_workspace_frame` → `open_command_search` | `ctrl_k_opens_command_search_in_the_library_workspaces` |
 | Ctrl+S | `library_frame` → `Intent::Publish` / `Intent::Save` → `begin_library_publish` / `library_editors.save` | — (`completed_save_releases_close_without_reusing_a_cancelled_decision` covers the save path, not the chord) |
 | Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | `library_frame` → `Intent::Undo/Redo` → `Editors::edit(Action::Undo/Redo)` | `live_library_commands_share_the_gui_documents` (undo/redo via `app.library_edit`), `canvas_selection_move_and_cancel_use_library_history` (Undo Library Edit), `ctrl_shift_z_redoes_library_edits` (Ctrl+Shift+Z) |
 | Ctrl+Q | `library_frame` → `begin_project_close` | `native_library_close_preserves_unsaved_authoring` (close path) |

@@ -9,6 +9,7 @@ use std::{
 use uuid::Uuid;
 
 mod nudge;
+pub use nudge::TrackDrag;
 mod segment;
 pub use segment::{dragged_ends, track_projection};
 
@@ -210,7 +211,7 @@ impl Session {
             board.vias = vias;
         }
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change(next)
+        self.change_with_native_poses(next, plan.items.footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
     }
 }
 
