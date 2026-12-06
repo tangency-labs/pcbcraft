@@ -50,6 +50,7 @@ before treating an older plan as implemented behavior.
 | Schematic-to-board review and airwires | [Single-board updates](pcb/single-board-update.md) · [Accepted board connections](pcb/board-ratsnest.md) |
 | Inspect individual pins and pads | [Per-view inspection selection](schematic/pin-pad-selection.md) |
 | Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) · [Track current capacity](pcb/track-capacity.md) · [DC voltage drop](pcb/voltage-drop.md) |
+| Group stitching vias and remove them together | [Stitch groups](pcb/stitch-groups.md) |
 | Tented, plugged or filled vias | [Via protection](pcb/via-protection.md): Properties, `pcb.set_via_protection`, mask openings and the fabrication schedule |
 | Routed length per net or between two pads | [Route length](pcb/route-length.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |

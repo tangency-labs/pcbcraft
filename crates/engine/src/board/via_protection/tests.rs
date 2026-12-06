@@ -168,7 +168,7 @@ fn native_reader_refuses_malformed_protection() {
         })
         .is_ok()
     );
-    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/69")).unwrap_err().contains("newer"));
+    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/78")).unwrap_err().contains("newer"));
     assert_eq!(persistence::CURRENT_BOARD_FORMAT, plain_format, "unprotected boards keep the current write format");
 }
 

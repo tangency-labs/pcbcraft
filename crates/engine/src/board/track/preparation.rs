@@ -1954,6 +1954,7 @@ mod tests {
                 drill_nm: 300_000,
                 protection: None,
                 test_points: Default::default(),
+                stitch_group: None,
             }];
             board_data.tracks = vec![Track {
                 id: track,

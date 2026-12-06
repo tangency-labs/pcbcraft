@@ -217,6 +217,10 @@ pub struct Via {
     /// Lock intent travels with this via through native save and clipboard copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// The stitch group this via was placed with, so the group can be removed together.
+    /// Omitted for vias outside any group; copies and pastes drop it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_stitch_group")]
+    pub stitch_group: Option<Uuid>,
     /// Authored fabrication protection; omission follows the board default. An explicit null is refused.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_protection::stored")]
     pub protection: Option<super::via_protection::ViaProtection>,
@@ -226,6 +230,15 @@ pub struct Via {
     /// Authored face markings; the native board document owns their encoding.
     #[serde(skip)]
     pub test_points: super::test_points::Flags,
+}
+
+/// A present stitch group must be a non-nil UUID, not null. An absent field defaults to `None`.
+fn stored_stitch_group<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
+    let group = Uuid::deserialize(deserializer)?;
+    if group.is_nil() {
+        return Err(serde::de::Error::custom("a via needs a non-nil stitch group when one is set"));
+    }
+    Ok(Some(group))
 }
 
 impl Via {
@@ -239,16 +252,18 @@ impl Via {
         value
     }
 
-    /// Reject nil identities, out-of-range positions, and drills that do not fit inside the pad.
+    /// Reject nil identities (including a nil net assignment or stitch group), out-of-range
+    /// positions, and drills that do not fit inside the pad.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.id.is_nil()
             || self.net_assignment.is_some_and(|a| a.project.is_nil() || a.scope.id.is_nil() || a.net.is_nil())
+            || self.stitch_group.is_some_and(|group| group.is_nil())
             || !crate::wire::valid_point(&self.at)
             || !(MIN_VIA_DRILL_NM..self.diameter_nm).contains(&self.drill_nm)
             || self.diameter_nm > MAX_VIA_DIAMETER_NM
         {
             return Err(format!(
-                "a via needs a non-nil identity, a bounded position, a diameter up to {MAX_VIA_DIAMETER_NM} nm and a drill from {MIN_VIA_DRILL_NM} nm up to but smaller than its diameter"
+                "a via needs a non-nil identity, a non-nil stitch group when one is set, a bounded position, a diameter up to {MAX_VIA_DIAMETER_NM} nm and a drill from {MIN_VIA_DRILL_NM} nm up to but smaller than its diameter"
             ));
         }
         Ok(())
@@ -1937,6 +1952,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                     id,
                     net_assignment: None,
                     locked: false,
+                    stitch_group: None,
                     protection: None,
                     at: pair[0],
                     diameter_nm,
@@ -1956,6 +1972,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 id,
                 net_assignment: None,
                 locked: false,
+                stitch_group: None,
                 protection: None,
                 at: points[change.at],
                 diameter_nm,
@@ -1976,6 +1993,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             id,
             net_assignment: promoted.as_ref().map(|(_, a)| *a),
             locked: false,
+            stitch_group: None,
             protection: None,
             at,
             diameter_nm,

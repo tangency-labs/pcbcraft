@@ -12676,6 +12676,34 @@
         "type": "object"
       }
     },
+    "pcb.remove_stitch_group": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "group": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "group"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.reshape_tracks": {
       "params": {
         "additionalProperties": false,
@@ -15294,6 +15322,74 @@
           "vias",
           "via_diameter_nm",
           "via_drill_nm"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.set_via_stitch_group": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "required": [
+                "clear"
+              ]
+            },
+            "required": [
+              "group"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "group"
+              ]
+            },
+            "properties": {
+              "clear": {
+                "const": true
+              }
+            },
+            "required": [
+              "clear"
+            ]
+          }
+        ],
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "clear": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "group": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "vias"
         ],
         "type": "object"
       }

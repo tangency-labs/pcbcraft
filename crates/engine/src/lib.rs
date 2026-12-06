@@ -55,6 +55,7 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
+pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
@@ -304,6 +305,8 @@ enum ParamKind {
     ViaDrill,
     Closed,
     Locked,
+    /// A non-nil stitch group UUID.
+    StitchGroupId,
     BoardId,
     SheetId,
     CopperLayers,
@@ -519,6 +522,7 @@ impl ParamKind {
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
@@ -817,6 +821,8 @@ impl ParamKind {
             }
             Self::DrawingId | Self::TrackId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
+            Self::StitchGroupId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::StitchGroupId => Err("must be a non-nil UUID"),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -1276,6 +1282,12 @@ impl Command {
             })));
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
+        }
+        if self.id == SET_VIA_STITCH_GROUP {
+            schema["oneOf"] = json!([
+                {"required": ["group"], "not": {"required": ["clear"]}},
+                {"required": ["clear"], "properties": {"clear": {"const": true}}, "not": {"required": ["group"]}},
+            ]);
         }
         schema
     }
@@ -3425,6 +3437,38 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_VIA_STITCH_GROUP,
+        title: "Set Via Stitch Group",
+        summary: "Put selected vias into one stitch group, or take them out with clear, in one undo step. The group is saved with the vias so it can be removed together; copies leave it behind. Locked vias refuse the change.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "vias", required: true, summary: "Unique via UUIDs on the addressed board", kind: ParamKind::TrackIds },
+            Param {
+                name: "group",
+                required: false,
+                summary: "Stitch group UUID chosen by the caller; give this or clear",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "clear",
+                required: false,
+                summary: "True takes the vias out of any stitch group; give this or group",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: REMOVE_STITCH_GROUP,
+        title: "Remove Stitch Group",
+        summary: "Delete every via of one stitch group in one undo step, leaving other vias, tracks and footprints unchanged. An unknown group is not found; a locked via in the group refuses the whole removal.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "group", required: true, summary: "Stitch group UUID from board inspection", kind: ParamKind::StitchGroupId },
+        ],
+    },
+    Command {
         id: DELETE_TRACKS,
         title: "Delete Tracks",
         summary: "Remove addressed track segments and vias, leaving footprints and other copper unchanged. One undo step.",
@@ -4639,6 +4683,8 @@ impl Session {
             | UNROUTE_CONNECTION
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
+            | SET_VIA_STITCH_GROUP
+            | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
             | DRAW_WIRE
             | DELETE_WIRE
@@ -5336,6 +5382,8 @@ impl Session {
                 | UNROUTE_CONNECTION
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
+                | SET_VIA_STITCH_GROUP
+                | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -5756,6 +5804,8 @@ impl Session {
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
             }
+            SET_VIA_STITCH_GROUP => self.set_via_stitch_group(params)?,
+            REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }
