@@ -35,6 +35,7 @@ pub(super) fn fixture() -> (PcbApp, tempfile::TempDir, u64) {
     p.packages.insert(
         "header".into(),
         Package {
+            model: None,
             name: "Header".into(),
             footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
             mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
@@ -309,6 +310,7 @@ fn terminal_rating_limit_publishes_reopens_and_keeps_typed_bounds_on_overflow() 
     part.packages.insert(
         "max".into(),
         Package {
+            model: None,
             name: "Max package".into(),
             footprint: footprint_ref,
             mapping: (1..=MAX_TERMINAL_RATINGS).map(|index| (index.to_string(), vec![index.to_string()])).collect(),
@@ -1515,4 +1517,101 @@ fn orderable_button_of_an_open_orderable_switches_to_it() {
         assert_eq!(app.library_editors.notice(), Some("Switched to the open orderable; its edits were kept."));
         assert_eq!(app.message, None);
     }
+}
+
+/// A package binds a model through the shared reference chooser path, takes its alignment from
+/// the form, publishes as format 7 and reopens from disk; No body and Clear stay explicit edits.
+#[test]
+fn package_model_binding_is_set_aligned_published_and_reopened() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::library::parts::{BOUND_PART_FORMAT, CURRENT_PART_FORMAT, ModelBinding, PartDefinition};
+    let (mut app, temp, id) = fixture();
+    let bodies = pcbcraft_engine::authoring::publishing::new_library("bodies", "Bodies", "CC0-1.0").unwrap();
+    let model = json!({"format":"pcbcraft-model/1","library":"bodies","id":"header-body","revision":1,"name":"Header body","license":"CC0-1.0",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
+        "geometry":{"kind":"step","sha256":"a".repeat(64),"size_bytes":2048}});
+    let documents =
+        pcbcraft_engine::library::sources::Documents::from([("library.json".into(), bodies), ("models/header-body.json".into(), model.to_string())]);
+    let source = pcbcraft_engine::library::sources::NativeSource::load(&documents).unwrap();
+    app.session.install_library_source("bodies", Arc::new(source)).unwrap();
+    let ctx = egui::Context::default();
+    let revision = app.library_editors.parts[&id].session.revision();
+    let body = json!({"library":"bodies","id":"header-body","revision":1});
+    let field = ReferenceField::Model { package: "header".into() };
+    // MCP sets bindings through `app.part_edit`; the published `app.part_reference` field contract is unchanged.
+    let params = json!({"document":id,"expected_revision":revision,"field":{"field":"model","package":"header"},"reference":body});
+    assert!(crate::window_commands::check_command("app.part_reference", &params).is_err());
+    app.choose_part_reference(id, revision, &field, Some(serde_json::from_value(body.clone()).unwrap())).unwrap();
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000., 1400.))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, id), app);
+    h.run();
+    h.get_by_label("Expand Package details").click();
+    h.run();
+    h.get_by_label("Header body · bodies · r1");
+    // Replace the shown zero in each field, as a user selecting the text and typing would.
+    for (field, text) in [("Rotation Z", "90"), ("Offset Z", "-0.05")] {
+        h.get_by_label(field).click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get_by_label(field).type_text(text);
+        h.run();
+    }
+    h.get_by_label("Apply alignment").click();
+    h.run();
+    let doc = &h.state().library_editors.parts[&id];
+    assert!(doc.pending.is_empty() && doc.error.is_none(), "{:?} {:?}", doc.pending, doc.error);
+    let Record::Part(part) = doc.session.record() else { panic!() };
+    assert_eq!(part.format, BOUND_PART_FORMAT);
+    let expected =
+        json!({"kind":"library","definition":body,"alignment":{"offset":{"x_nm":0,"y_nm":0,"z_nm":-50000},"rotation_mdeg":{"x":0,"y":0,"z":90000}}});
+    assert_eq!(serde_json::to_value(&part.packages["header"].model).unwrap(), expected);
+
+    let mut app = h.into_state();
+    let revision = app.library_editors.parts[&id].session.revision();
+    app.publish_library_item(&ctx, id, revision, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    assert!(!app.library_editors.parts[&id].dirty(), "{:?}", app.library_editors.notice());
+    let reopened = pcbcraft_storage::library::load(&temp.path().join("workshop")).unwrap();
+    assert!(reopened.problems().is_empty(), "{:?}", reopened.problems());
+    let text = std::fs::read_dir(temp.path().join("workshop/parts"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .find(|text| text.contains("\"pcbcraft-part/7\""))
+        .unwrap();
+    let published = PartDefinition::read(&text).unwrap();
+    assert_eq!(serde_json::to_value(&published.packages["header"].model).unwrap(), expected);
+
+    // No body replaces the model and drops the alignment; Clear leaves the package unbound as format 6.
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000., 1400.))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, id), app);
+    h.run();
+    h.get_by_label("Expand Package details").click();
+    h.run();
+    h.get_by_label("Mark the package as having no 3D body").click();
+    h.run();
+    let Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].model, Some(ModelBinding::NoBody {}));
+    assert!(h.query_by_label("Rotation Z").is_none());
+    h.get_by_label("Clear 3d model").click();
+    h.run();
+    let Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!((part.packages["header"].model.as_ref(), part.format.as_str()), (None, CURRENT_PART_FORMAT));
+
+    // The same binding, with its alignment, can be set from MCP by replacing the draft.
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let Record::Part(part) = &mut record else { panic!() };
+    part.packages.get_mut("header").unwrap().model = Some(serde_json::from_value(expected.clone()).unwrap());
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    let params = json!({"document":id,"expected_revision":revision,"record":record});
+    crate::window_commands::check_command("app.part_edit", &params).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().part_document_command(&ctx, "app.part_edit", &params).unwrap();
+    let Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!((serde_json::to_value(&part.packages["header"].model).unwrap(), part.format.as_str()), (expected, BOUND_PART_FORMAT));
 }
