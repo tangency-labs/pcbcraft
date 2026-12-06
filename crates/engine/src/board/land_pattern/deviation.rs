@@ -3,7 +3,7 @@
 
 use super::{Land, LandPattern, LandPatternInput, STANDARD_EDITION, calculate, validate};
 use crate::board::assembly_profile::{integer, normalize_number};
-use crate::board::definition::{CopperBinding, FootprintDefinition, MAX_OFFSET_NM, MAX_PADS, RectPad};
+use crate::board::definition::{CopperBinding, FootprintDefinition, MAX_OFFSET_NM, MAX_PADS, PadShape, RectPad};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -83,6 +83,7 @@ pub enum DeviationError {
     DuplicatePad { number: String },
     ThroughHolePad { number: String },
     NoMountingCopper { number: String },
+    InvalidMountingCopper { number: String, reason: String },
     UnsupportedRotation { number: String, rotation: u16 },
     DeltaOutOfRange { number: String, dimension: &'static str },
 }
@@ -93,6 +94,7 @@ impl fmt::Display for DeviationError {
             Self::DuplicatePad { number } => write!(f, "pad {number} appears more than once in the footprint"),
             Self::ThroughHolePad { number } => write!(f, "pad {number} is a through-hole land; computed lands are surface-mount"),
             Self::NoMountingCopper { number } => write!(f, "pad {number} has no mounting copper to compare"),
+            Self::InvalidMountingCopper { number, reason } => write!(f, "pad {number} mounting copper cannot be measured: {reason}"),
             Self::UnsupportedRotation { number, rotation } => write!(f, "pad {number} is rotated {rotation}°; only multiples of 90° can be compared"),
             Self::DeltaOutOfRange { number, dimension } => {
                 write!(f, "pad {number} {dimension} deviation is outside the signed 64-bit nanometer range")
@@ -104,13 +106,21 @@ impl fmt::Display for DeviationError {
 impl std::error::Error for DeviationError {}
 
 /// Compare the pads of `definition` with the lands of a previously computed `pattern`,
-/// matched by pad number. Only centres and bounding-box extents are compared;
-/// pad shape and corner radius are not compared.
+/// matched by pad number. Only centres and bounding-box extents of the mounting-face copper
+/// are compared; corner style is not compared separately.
+///
+/// For rectangular, rounded-rectangle, circular and oval lands, the centre is the pad anchor
+/// plus mounting offset and extents come from `width_nm`/`height_nm` (swapped at 90°/270°).
+/// For polygon, compound, chamfered-rectangle and trapezoid lands, the centre and extents
+/// come from the actual rotated mounting-face copper bounding box (including polygon stroke,
+/// compound primitives, trapezoid taper and analytic offset), rounded to the nearest nanometer
+/// with halves away from zero.
 ///
 /// Comparison runs in the footprint's drawn coordinate frame against IPC-7351 zero
 /// orientation (`orientation.zero` is not read). Errors name a matched pad that cannot
-/// be compared: a through-hole pad, omitted mounting copper, an unsupported rotation, or a delta outside the
-/// signed 64-bit nanometer range. A pad number used twice in the footprint is also refused.
+/// be compared: a through-hole pad, omitted or invalid mounting copper, an unsupported
+/// rotation, or a delta outside the signed 64-bit nanometer range. A pad number used twice
+/// in the footprint is also refused.
 pub fn deviation(definition: &FootprintDefinition, pattern: &LandPattern) -> Result<DeviationReport, DeviationError> {
     let mut pads = BTreeMap::new();
     for pad in &definition.pads {
@@ -129,6 +139,116 @@ pub fn deviation(definition: &FootprintDefinition, pattern: &LandPattern) -> Res
     Ok(report)
 }
 
+/// Orthogonal pad rotation in board coordinates (+X right, +Y down, counterclockwise).
+#[derive(Clone, Copy)]
+enum QuarterTurn {
+    Zero,
+    Ninety,
+    OneEighty,
+    TwoSeventy,
+}
+
+impl QuarterTurn {
+    fn parse(rotation: u16) -> Option<Self> {
+        match rotation {
+            0 => Some(Self::Zero),
+            90 => Some(Self::Ninety),
+            180 => Some(Self::OneEighty),
+            270 => Some(Self::TwoSeventy),
+            _ => None,
+        }
+    }
+
+    fn rotate_i128(self, x: i128, y: i128) -> (i128, i128) {
+        match self {
+            Self::Zero => (x, y),
+            Self::Ninety => (y, -x),
+            Self::OneEighty => (-x, -y),
+            Self::TwoSeventy => (-y, x),
+        }
+    }
+
+    fn rotate_bounds_f64(self, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
+        match self {
+            Self::Zero => [x0, y0, x1, y1],
+            Self::Ninety => [y0, -x1, y1, -x0],
+            Self::OneEighty => [-x1, -y1, -x0, -y0],
+            Self::TwoSeventy => [-y1, x0, -y0, x1],
+        }
+    }
+}
+
+/// Divide a doubled signed nanometer difference by 2, rounding halves away from zero.
+fn half_away_from_zero(doubled: i128) -> i128 {
+    (doubled + (doubled % 2)) / 2
+}
+
+/// Add a finite nanometer float offset to an exact integer base and round halves away from zero.
+fn add_f64_round(base: i128, offset: f64) -> Option<i64> {
+    if !offset.is_finite() || offset.abs() > 1e15 {
+        return None;
+    }
+    let whole = offset.trunc() as i128;
+    let frac = offset.fract();
+    let sum = base + whole;
+    let (int_part, frac_part) = if sum > 0 && frac < 0.0 {
+        (sum - 1, frac + 1.0)
+    } else if sum < 0 && frac > 0.0 {
+        (sum + 1, frac - 1.0)
+    } else {
+        (sum, frac)
+    };
+    i64::try_from(int_part + frac_part.round() as i128).ok()
+}
+
+/// Compute the exact axis-aligned bounding box `[min_x, min_y, max_x, max_y]` of an analytic
+/// planar region in local nanometers without outward floor/ceil inflation.
+fn exact_regions_bounds_nm(regions: &pcbcraft_geometry::planar::Regions) -> Option<[f64; 4]> {
+    use pcbcraft_geometry::planar::Edge;
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+    if regions.is_empty() {
+        return None;
+    }
+    let boundaries = regions.boundaries().ok()?;
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let include = |bounds: &mut [f64; 4], x: f64, y: f64| {
+        bounds[0] = bounds[0].min(x);
+        bounds[1] = bounds[1].min(y);
+        bounds[2] = bounds[2].max(x);
+        bounds[3] = bounds[3].max(y);
+    };
+    for boundary in boundaries {
+        for edge in boundary.outer {
+            match edge {
+                Edge::Line { start_nm: [x, y] } => include(&mut bounds, x, y),
+                Edge::Arc { start_nm: [sx, sy], center_nm: [cx, cy], radius_nm: r, sweep_rad: sweep } => {
+                    include(&mut bounds, sx, sy);
+                    if sweep.abs() >= TAU - 1e-12 {
+                        include(&mut bounds, cx + r, cy);
+                        include(&mut bounds, cx - r, cy);
+                        include(&mut bounds, cx, cy + r);
+                        include(&mut bounds, cx, cy - r);
+                    } else {
+                        let start = (sy - cy).atan2(sx - cx);
+                        let end = start + sweep;
+                        include(&mut bounds, cx + r * end.cos(), cy + r * end.sin());
+                        let sign = sweep.signum();
+                        let abs_sweep = sweep.abs();
+                        for (angle, x, y) in [(0.0, cx + r, cy), (FRAC_PI_2, cx, cy + r), (PI, cx - r, cy), (3.0 * FRAC_PI_2, cx, cy - r)] {
+                            let delta = ((angle - start) * sign).rem_euclid(TAU);
+                            if delta <= abs_sweep + 1e-12 || delta >= TAU - 1e-12 {
+                                include(&mut bounds, x, y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (bounds.iter().all(|v| v.is_finite()) && bounds[2] > bounds[0] && bounds[3] > bounds[1]).then_some(bounds)
+}
+
 /// Compare one matched surface pad; refuse rather than wrap a signed delta.
 fn compare(pad: &RectPad, land: &Land) -> Result<LandDeviation, DeviationError> {
     if pad.copper != CopperBinding::ComponentSide {
@@ -136,26 +256,79 @@ fn compare(pad: &RectPad, land: &Land) -> Result<LandDeviation, DeviationError> 
     }
     let mounting = pad.mounting_land().ok_or_else(|| DeviationError::NoMountingCopper { number: pad.number.clone() })?;
     let geometry = mounting.geometry;
-    let (width_nm, height_nm) = match geometry.rotation {
-        0 | 180 => (geometry.width_nm, geometry.height_nm),
-        90 | 270 => (geometry.height_nm, geometry.width_nm),
-        rotation => return Err(DeviationError::UnsupportedRotation { number: pad.number.clone(), rotation }),
-    };
-    let delta = |existing: i64, computed, dimension| {
-        existing.checked_sub(computed).ok_or_else(|| DeviationError::DeltaOutOfRange { number: pad.number.clone(), dimension })
-    };
-    // Use a wide intermediate so even a typed (unvalidated) pad cannot wrap its offset.
-    let center_delta = |anchor: i64, offset: i64, computed: i64, dimension| {
-        i64::try_from(i128::from(anchor) + i128::from(offset) - i128::from(computed))
-            .map_err(|_| DeviationError::DeltaOutOfRange { number: pad.number.clone(), dimension })
-    };
-    Ok(LandDeviation {
-        number: pad.number.clone(),
-        center_x_nm: center_delta(pad.center.x_nm, mounting.offset.x_nm, land.center.x_nm, "centre X")?,
-        center_y_nm: center_delta(pad.center.y_nm, mounting.offset.y_nm, land.center.y_nm, "centre Y")?,
-        width_nm: delta(width_nm, land.width_nm, "extent X")?,
-        height_nm: delta(height_nm, land.height_nm, "extent Y")?,
-    })
+    let turn = QuarterTurn::parse(geometry.rotation)
+        .ok_or_else(|| DeviationError::UnsupportedRotation { number: pad.number.clone(), rotation: geometry.rotation })?;
+    let out_of_range = |dimension| DeviationError::DeltaOutOfRange { number: pad.number.clone(), dimension };
+    let invalid_copper = |reason: String| DeviationError::InvalidMountingCopper { number: pad.number.clone(), reason };
+    let base_cx = i128::from(pad.center.x_nm) + i128::from(mounting.offset.x_nm) - i128::from(land.center.x_nm);
+    let base_cy = i128::from(pad.center.y_nm) + i128::from(mounting.offset.y_nm) - i128::from(land.center.y_nm);
+
+    match &geometry.shape {
+        PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval => {
+            let (width_nm, height_nm) = match turn {
+                QuarterTurn::Zero | QuarterTurn::OneEighty => (geometry.width_nm, geometry.height_nm),
+                QuarterTurn::Ninety | QuarterTurn::TwoSeventy => (geometry.height_nm, geometry.width_nm),
+            };
+            Ok(LandDeviation {
+                number: pad.number.clone(),
+                center_x_nm: i64::try_from(base_cx).map_err(|_| out_of_range("centre X"))?,
+                center_y_nm: i64::try_from(base_cy).map_err(|_| out_of_range("centre Y"))?,
+                width_nm: width_nm.checked_sub(land.width_nm).ok_or_else(|| out_of_range("extent X"))?,
+                height_nm: height_nm.checked_sub(land.height_nm).ok_or_else(|| out_of_range("extent Y"))?,
+            })
+        }
+        PadShape::Polygon { points, stroke_nm } => {
+            if points.len() < 3 {
+                return Err(invalid_copper("polygon pad must have at least 3 vertices".into()));
+            }
+            if *stroke_nm < 0 {
+                return Err(invalid_copper("polygon pad stroke must be non-negative".into()));
+            }
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (i128::MAX, i128::MIN, i128::MAX, i128::MIN);
+            for point in points.iter() {
+                let (rx, ry) = turn.rotate_i128(i128::from(point.x_nm), i128::from(point.y_nm));
+                min_x = min_x.min(rx);
+                max_x = max_x.max(rx);
+                min_y = min_y.min(ry);
+                max_y = max_y.max(ry);
+            }
+            let stroke = i128::from(*stroke_nm);
+            let width = (max_x - min_x) + stroke;
+            let height = (max_y - min_y) + stroke;
+            if width <= 0 || height <= 0 {
+                return Err(invalid_copper("polygon pad has zero copper extent".into()));
+            }
+            Ok(LandDeviation {
+                number: pad.number.clone(),
+                center_x_nm: i64::try_from(half_away_from_zero(2 * base_cx + min_x + max_x)).map_err(|_| out_of_range("centre X"))?,
+                center_y_nm: i64::try_from(half_away_from_zero(2 * base_cy + min_y + max_y)).map_err(|_| out_of_range("centre Y"))?,
+                width_nm: i64::try_from(width - i128::from(land.width_nm)).map_err(|_| out_of_range("extent X"))?,
+                height_nm: i64::try_from(height - i128::from(land.height_nm)).map_err(|_| out_of_range("extent Y"))?,
+            })
+        }
+        PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+            if geometry.shape.has_paste_anchor_addback() {
+                return Err(invalid_copper("paste anchor add-back is not valid on mounting copper".into()));
+            }
+            let material = geometry.shape.analytic_material([geometry.width_nm, geometry.height_nm]).map_err(invalid_copper)?;
+            if material.is_empty() {
+                return Err(invalid_copper("mounting copper resolved to empty geometry".into()));
+            }
+            if material.region_count() != 1 {
+                return Err(invalid_copper("mounting copper must form one continuous outline".into()));
+            }
+            let local_bounds =
+                exact_regions_bounds_nm(&material).ok_or_else(|| invalid_copper("mounting copper has unsupported boundary geometry".into()))?;
+            let [x0, y0, x1, y1] = turn.rotate_bounds_f64(local_bounds);
+            Ok(LandDeviation {
+                number: pad.number.clone(),
+                center_x_nm: add_f64_round(base_cx, (x0 + x1) * 0.5).ok_or_else(|| out_of_range("centre X"))?,
+                center_y_nm: add_f64_round(base_cy, (y0 + y1) * 0.5).ok_or_else(|| out_of_range("centre Y"))?,
+                width_nm: add_f64_round(-i128::from(land.width_nm), x1 - x0).ok_or_else(|| out_of_range("extent X"))?,
+                height_nm: add_f64_round(-i128::from(land.height_nm), y1 - y0).ok_or_else(|| out_of_range("extent Y"))?,
+            })
+        }
+    }
 }
 
 /// JSON Schema for an inclusive `{min_nm, max_nm}` dimension limit object.

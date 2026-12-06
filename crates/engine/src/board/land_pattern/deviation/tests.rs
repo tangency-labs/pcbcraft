@@ -435,3 +435,221 @@ fn shared_command_preserves_open_project_and_history() -> Result<(), Box<dyn std
     assert_eq!(session.revision(), before_rev);
     Ok(())
 }
+
+/// Polygon mounting copper is measured from its rotated vertices expanded by `stroke_nm / 2`,
+/// never from the cached `width_nm`/`height_nm` envelope.
+#[test]
+fn polygon_pad_measures_actual_rotated_copper_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    let input = chip_0603();
+    let pattern = calculate(&input)?;
+    let left = &pattern.lands[0];
+    let mut footprint = matching_footprint(&pattern);
+    // Asymmetric convex quadrilateral enclosing (0, 0) while width_nm/height_nm still match `left`.
+    // Local X in [-200_000, +500_001] (span 700_001, midpoint +150_000.5), Y in [-300_000, +400_000] (span 700_000, midpoint +50_000).
+    let points: std::sync::Arc<[Point]> = [
+        Point { x_nm: -200_000, y_nm: -300_000 },
+        Point { x_nm: 500_001, y_nm: -300_000 },
+        Point { x_nm: 500_001, y_nm: 400_000 },
+        Point { x_nm: -200_000, y_nm: 400_000 },
+    ]
+    .into();
+    let stroke_nm = 100_001;
+    let w0 = 700_001 + stroke_nm;
+    let h0 = 700_000 + stroke_nm;
+    footprint.pads[0].shape = PadShape::Polygon { points, stroke_nm };
+
+    for (rotation, cx, cy, w, h) in [
+        (0, 150_001, 50_000, w0, h0),
+        (90, 50_000, -150_001, h0, w0),
+        (180, -150_001, -50_000, w0, h0),
+        (270, -50_000, 150_001, h0, w0),
+    ] {
+        footprint.pads[0].rotation = rotation;
+        let report = deviation(&footprint, &pattern)?;
+        assert_eq!(report.lands[0], expected("1", cx, cy, w - left.width_nm, h - left.height_nm), "rotation {rotation}");
+        assert!(!report.within(0));
+    }
+
+    // Verify the shared command accepts a validated polygon authoring item and does not report 0 nm.
+    footprint.pads[0].rotation = 0;
+    footprint.pads[0].update_polygon_envelope();
+    let item = Item::from_footprint(&footprint)?;
+    let mut session = Session::with_scope(SessionScope::ReadOnly);
+    let reply = session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": item, "input": input, "tolerance_nm": 0 }))?;
+    assert_eq!(reply["within_tolerance"], false);
+    assert_eq!(reply["report"]["lands"][0], json!(expected("1", 150_001, 50_000, w0 - left.width_nm, h0 - left.height_nm)));
+
+    // Invalid typed polygons are refused rather than returning bogus bounds.
+    footprint.pads[0].shape = PadShape::Polygon { points: [Point { x_nm: 0, y_nm: 0 }].into(), stroke_nm: 0 };
+    assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
+    footprint.pads[0].shape = PadShape::Polygon {
+        points: [Point { x_nm: -10, y_nm: -10 }, Point { x_nm: 10, y_nm: -10 }, Point { x_nm: 0, y_nm: 10 }].into(),
+        stroke_nm: -1,
+    };
+    assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
+    footprint.pads[0].shape = PadShape::Polygon {
+        points: [Point { x_nm: -10, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 10, y_nm: 0 }].into(),
+        stroke_nm: 0,
+    };
+    assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
+    Ok(())
+}
+
+/// Compound pads include all primitives and `offset_nm` in their bounding box, not just anchor size.
+#[test]
+fn compound_pad_measures_primitives_offset_and_rotation() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive as CompoundPrimitive};
+
+    let input = chip_0603();
+    let pattern = calculate(&input)?;
+    let left = &pattern.lands[0];
+    let mut footprint = matching_footprint(&pattern);
+    let compound = std::sync::Arc::new(CompoundPad {
+        anchor: Anchor::Rectangle,
+        primitives: vec![CompoundPrimitive::Line { start: Point { x_nm: 0, y_nm: 0 }, end: Point { x_nm: 600_000, y_nm: 0 }, stroke_nm: 200_000 }],
+    });
+    footprint.pads[0].shape = PadShape::Compound { geometry: compound.clone(), offset_nm: 0, paste_anchor_height_nm: None };
+
+    // Anchor matches `left` exactly, but the +X lobe pushes max X to +700_000 (from +460_567.5).
+    let unoffset = deviation(&footprint, &pattern)?;
+    assert_eq!(unoffset.lands[0], expected("1", 119_716, 0, 239_433, 0));
+    assert!(!unoffset.within(0));
+
+    // Positive offset expands all four sides by +50_000 nm; 90° CCW turns local (x, y) to (y, -x).
+    footprint.pads[0].shape = PadShape::Compound { geometry: compound.clone(), offset_nm: 50_000, paste_anchor_height_nm: None };
+    let dilated = deviation(&footprint, &pattern)?;
+    assert_eq!(dilated.lands[0], expected("1", 119_716, 0, 339_433, 100_000));
+
+    footprint.pads[0].rotation = 90;
+    let rotated = deviation(&footprint, &pattern)?;
+    assert_eq!(rotated.lands[0], expected("1", 0, -119_716, 1_029_129 - left.width_nm, 1_260_568 - left.height_nm));
+
+    // Shared command check on a valid compound footprint item reports the same non-zero deviation.
+    footprint.pads[0].rotation = 0;
+    let item = Item::from_footprint(&footprint)?;
+    let mut session = Session::with_scope(SessionScope::ReadOnly);
+    let reply = session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": item, "input": input, "tolerance_nm": 0 }))?;
+    assert_eq!(reply["within_tolerance"], false);
+    assert_eq!(reply["report"]["lands"][0], json!(expected("1", 119_716, 0, 339_433, 100_000)));
+
+    // Paste anchor add-back is not valid on mounting copper.
+    footprint.pads[0].shape =
+        PadShape::Compound { geometry: compound.clone(), offset_nm: -50_000, paste_anchor_height_nm: Some(left.height_nm - 50_000) };
+    assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
+
+    // Disconnected primitives or over-erosion to empty copper are refused.
+    let detached = std::sync::Arc::new(CompoundPad {
+        anchor: Anchor::Rectangle,
+        primitives: vec![CompoundPrimitive::Circle {
+            center: Point { x_nm: 5_000_000, y_nm: 0 },
+            end: Point { x_nm: 5_100_000, y_nm: 0 },
+            stroke_nm: 0,
+            filled: true,
+        }],
+    });
+    footprint.pads[0].shape = PadShape::Compound { geometry: detached, offset_nm: 0, paste_anchor_height_nm: None };
+    assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
+    footprint.pads[0].shape = PadShape::Compound { geometry: compound, offset_nm: -1_000_000, paste_anchor_height_nm: None };
+    assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
+    Ok(())
+}
+
+/// Chamfered rectangles include `offset_nm` (including erosion of chamfered corners) in their bounds.
+#[test]
+fn chamfered_rectangle_pad_measures_offset_and_erosion() -> Result<(), Box<dyn std::error::Error>> {
+    let pattern = calculate(&chip_0603())?;
+    let left = &pattern.lands[0];
+    let mut footprint = matching_footprint(&pattern);
+
+    footprint.pads[0].shape =
+        PadShape::ChamferedRectangle { rounding_ppm: 100_000, chamfer_ppm: 200_000, chamfered: [true, false, true, false], offset_nm: 0 };
+    assert_eq!(deviation(&footprint, &pattern)?.lands[0], expected("1", 0, 0, 0, 0));
+
+    footprint.pads[0].shape =
+        PadShape::ChamferedRectangle { rounding_ppm: 100_000, chamfer_ppm: 200_000, chamfered: [true, false, true, false], offset_nm: 30_000 };
+    assert_eq!(deviation(&footprint, &pattern)?.lands[0], expected("1", 0, 0, 60_000, 60_000));
+
+    footprint.pads[0].shape =
+        PadShape::ChamferedRectangle { rounding_ppm: 100_000, chamfer_ppm: 200_000, chamfered: [true, false, true, false], offset_nm: -30_000 };
+    assert_eq!(deviation(&footprint, &pattern)?.lands[0], expected("1", 0, 0, -60_000, -60_000));
+
+    // On a square whose top two 45° chamfers meet at (0, -400_000), eroding by 50_000 nm
+    // retreats the top vertex by 50_000 * sqrt(2) (~70_711 nm) instead of 50_000 nm, shifting Y center too.
+    footprint.pads[0].width_nm = 800_000;
+    footprint.pads[0].height_nm = 800_000;
+    footprint.pads[0].shape =
+        PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 500_000, chamfered: [true, true, false, false], offset_nm: -50_000 };
+    let y0 = -400_000.0 + 50_000.0 * std::f64::consts::SQRT_2;
+    let y1 = 350_000.0;
+    let expected_cy = ((y0 + y1) * 0.5).round() as i64;
+    let expected_h = (y1 - y0).round() as i64;
+    assert_eq!(deviation(&footprint, &pattern)?.lands[0], expected("1", 0, expected_cy, 700_000 - left.width_nm, expected_h - left.height_nm));
+
+    // Crossed chamfers are refused.
+    footprint.pads[0].shape =
+        PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 600_000, chamfered: [true, true, false, false], offset_nm: 0 };
+    assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
+    Ok(())
+}
+
+/// Trapezoid pads include `delta_nm`, `offset_nm` (including asymmetric erosion), and rotation.
+#[test]
+fn trapezoid_pad_measures_taper_offset_and_rotation() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+
+    let pattern = calculate(&chip_0603())?;
+    let left = &pattern.lands[0];
+    let mut footprint = matching_footprint(&pattern);
+
+    // Taper widens X by |dy| = 120_000 and Y by |dx| = 200_000.
+    footprint.pads[0].shape = PadShape::Trapezoid { delta_nm: [200_000, -120_000], offset_nm: 0 };
+    assert_eq!(deviation(&footprint, &pattern)?.lands[0], expected("1", 0, 0, 120_000, 200_000));
+
+    // Positive offset expands all four sides by +40_000 nm; 90° rotation swaps X and Y extents.
+    footprint.pads[0].shape = PadShape::Trapezoid { delta_nm: [200_000, -120_000], offset_nm: 40_000 };
+    assert_eq!(deviation(&footprint, &pattern)?.lands[0], expected("1", 0, 0, 200_000, 280_000));
+    footprint.pads[0].rotation = 90;
+    assert_eq!(
+        deviation(&footprint, &pattern)?.lands[0],
+        expected("1", 0, 0, (left.height_nm + 280_000) - left.width_nm, (left.width_nm + 200_000) - left.height_nm)
+    );
+
+    // Triangular limit (800_000 x 800_000, delta [800_000, 0]) eroded by 50_000 nm:
+    // left edge moves to -350_000, right 90° tip moves to 400_000 - 50_000 * sqrt(2),
+    // shifting the X centre leftward by ~10_355 nm.
+    footprint.pads[0].rotation = 0;
+    footprint.pads[0].width_nm = 800_000;
+    footprint.pads[0].height_nm = 800_000;
+    footprint.pads[0].shape = PadShape::Trapezoid { delta_nm: [800_000, 0], offset_nm: -50_000 };
+    let x0 = -350_000.0;
+    let x1 = 400_000.0 - 50_000.0 * std::f64::consts::SQRT_2;
+    let y_half = 750_000.0 - 50_000.0 * std::f64::consts::SQRT_2;
+    assert_eq!(
+        deviation(&footprint, &pattern)?.lands[0],
+        expected(
+            "1",
+            ((x0 + x1) * 0.5).round() as i64,
+            0,
+            (x1 - x0).round() as i64 - left.width_nm,
+            (2.0 * y_half).round() as i64 - left.height_nm,
+        )
+    );
+
+    // A padstack mounting override carrying a trapezoid takes precedence over a matching default rectangle.
+    let mut overridden = matching_footprint(&pattern);
+    let mut mounting_geometry = overridden.pads[0].land();
+    mounting_geometry.shape = PadShape::Trapezoid { delta_nm: [100_000, 60_000], offset_nm: 25_000 };
+    overridden.pads[0].pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Mounting,
+            feature: LayerFeature::Shape { land: OffsetLand { geometry: mounting_geometry, offset: Point { x_nm: 10_000, y_nm: -20_000 } } },
+        }],
+        ..PadStack::default()
+    }));
+    assert_eq!(deviation(&overridden, &pattern)?.lands[0], expected("1", 10_000, -20_000, 110_000, 150_000));
+
+    // Folded trapezoid is refused.
+    footprint.pads[0].shape = PadShape::Trapezoid { delta_nm: [900_000, 0], offset_nm: 0 };
+    assert!(matches!(deviation(&footprint, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
+    Ok(())
+}

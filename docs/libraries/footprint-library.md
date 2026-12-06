@@ -169,11 +169,15 @@ local X and Y. Comparison runs in the footprint's drawn coordinate frame
 against IPC-7351 zero orientation (`orientation.zero` is not read), so a
 footprint drawn rotated 90° reports large centre deltas and swapped extents.
 The compared land is the copper on the mounting face: a padstack override
-supplies its own offset from the pin anchor, dimensions and rotation. Mask and
-paste openings do not count. A matched pad with deliberately omitted mounting
-copper is refused rather than reported as an exact match. Shape and corner
-radius are not compared. Lands at 0° or 180° keep their width and height;
-at 90° or 270° the extent comparison swaps them. A matched through-hole pad
+supplies its own offset from the pin anchor, dimensions, shape and rotation. Mask and
+paste openings do not count. A matched pad with deliberately omitted or invalid mounting
+copper is refused rather than reported as an exact match. Only centres and bounding-box
+extents of the mounting-face copper are compared; corner style is not compared separately.
+Rectangular, rounded-rectangle, circular and oval lands at 0° or 180° keep their width and
+height and swap them at 90° or 270°. Polygon, compound, chamfered-rectangle and trapezoid
+lands are measured from their actual rotated mounting-face copper bounding box (including
+polygon stroke, compound primitives, trapezoid taper and analytic offset), rounded to the
+nearest nanometer with halves away from zero. A matched through-hole pad
 or a matched land at any other angle is refused. Computed lands without a matching pad and pads without a matching
 land are listed separately. Duplicate footprint pad numbers are refused,
 whether or not they match a computed land. A signed centre or extent
