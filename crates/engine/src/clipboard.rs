@@ -85,6 +85,14 @@ pub struct PasteOptions {
     pub reuse_sheets: bool,
 }
 
+/// Assigned footprints and the exact closure of selected native parts retained by a fragment.
+fn fragment_footprints(project: &Project) -> impl Iterator<Item = &crate::board::definition::FootprintDefinition> {
+    let assigned = project.schematic_packages.definitions.values().map(Arc::as_ref);
+    let variants =
+        project.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.footprints.values().map(Arc::as_ref));
+    assigned.chain(variants)
+}
+
 /// Convert errors from portable codecs into a rejected command with no state change.
 fn invalid(message: impl ToString) -> CommandError {
     CommandError::InvalidParams(message.to_string())
@@ -198,6 +206,7 @@ impl Fragment {
         fragment.part_group_memberships = Arc::default();
         fragment.prefer_compact_part_groups = false;
         fragment.pin_functions = Arc::default();
+        fragment.asset_payloads = Arc::default();
         fragment.layout = None;
         fragment.upgraded_from = None;
         fragment.sheets = Arc::new(sheets);
@@ -243,6 +252,13 @@ impl Fragment {
             .collect();
         let definitions = assignments.values().filter_map(|a| project.assignment_definition(&a.key()).map(|d| (a.key(), d.clone()))).collect();
         fragment.schematic_packages = Arc::new(SchematicPackages { assignments, definitions });
+        if fragment_footprints(&fragment)
+            .any(|definition| definition.assets.iter().any(|asset| asset.storage == crate::board::footprint_assets::Storage::Packaged))
+        {
+            return Err(invalid(
+                "Portable schematic fragments and reusable blocks cannot carry packaged footprint assets. Keep them in the project archive.",
+            ));
+        }
         fragment.named_graph = Arc::default();
         fragment.numeric_id_high_water = Some(cursor.saturating_sub(1));
         let anchor = fragment
@@ -312,10 +328,8 @@ impl Fragment {
     /// Include assigned footprints and the exact closure of selected native parts, even
     /// when a hole belongs to an unselected package variant retained for offline paste.
     pub(crate) fn hole_content(&self) -> HoleContent {
-        let assigned = self.project.schematic_packages.definitions.values();
-        let variants = self.project.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.footprints.values());
         let mut content = HoleContent::Legacy;
-        for footprint in assigned.chain(variants) {
+        for footprint in fragment_footprints(&self.project) {
             if footprint.has_plated_slots() {
                 return HoleContent::Slot;
             }

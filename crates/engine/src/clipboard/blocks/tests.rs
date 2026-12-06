@@ -881,6 +881,14 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
                 apply(s, crate::nets::PROMOTE, json!({"anchor":{"symbol":sym,"terminal":"1"}}));
             }),
         ),
+        (
+            "asset_payloads",
+            tamper(&|s| {
+                let mut project = Project::clone(&s.snapshot().unwrap());
+                crate::persistence::assets::store(Arc::make_mut(&mut project.asset_payloads), b"unreferenced utf8 asset".to_vec()).unwrap();
+                s.open_snapshot(Arc::new(project));
+            }),
+        ),
     ];
 
     let mut target = Session::default();
@@ -907,4 +915,261 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
             assert_eq!((target.undo.len(), target.redo.len()), history, "{label} mutated history");
         }
     }
+}
+
+/// Minimal valid 1x1 binary PNG (non-UTF-8) for testing asset payload stripping and rejection.
+const TEST_PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+];
+
+/// Build a valid two-pad footprint carrying one PNG reference image asset.
+fn footprint_with_png_asset(
+    id: &str,
+    storage: crate::board::footprint_assets::Storage,
+    path: String,
+    sha256: String,
+) -> Arc<crate::board::definition::FootprintDefinition> {
+    use crate::board::footprint_assets::{Asset, MediaType, ReferenceImage};
+    let mut definition = (*crate::board::definition::basic_components("resistor-0402").unwrap()).clone();
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
+    definition.library = "asset-lib".into();
+    definition.id = id.into();
+    definition.revision = 1;
+    definition.assets = vec![Asset { id: "drawing".into(), sha256, media_type: MediaType::Png, storage, path }];
+    definition.reference_images = vec![ReferenceImage {
+        asset: "drawing".into(),
+        source_layer: None,
+        center: Point { x_nm: 0, y_nm: 0 },
+        width_nm: 1_000_000,
+        height_nm: 1_000_000,
+        rotation_mdeg: None,
+        opacity_ppm: None,
+        visible: None,
+    }];
+    Arc::new(definition)
+}
+
+/// Capturing a block from a project carrying binary PNG and UTF-8 `asset_payloads` strips every
+/// payload from `.pcblock`, keeps `Storage::LibraryRelative` footprint definitions intact, and
+/// inserts, saves and reopens cleanly offline (including into destinations that hold their own PNGs).
+#[test]
+fn capture_strips_binary_and_utf8_asset_payloads_and_keeps_library_relative_footprints() {
+    use crate::board::{assignment::Assignment, footprint_assets::Storage};
+
+    assert!(std::str::from_utf8(TEST_PNG).is_err());
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Asset source","create_board":true})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"ChildStage","x_nm":24*GRID_NM,"y_nm":0}));
+    let child = source.project().unwrap().sheets().find(|sheet| sheet.name == "ChildStage").unwrap().target;
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"resistor","x_nm":12*GRID_NM,"y_nm":0}));
+
+    // Pin a binary PNG (referenced by a LibraryRelative footprint) and an unrelated UTF-8 payload.
+    let mut project = Project::clone(&source.snapshot().unwrap());
+    let (png_path, png_digest) = crate::persistence::assets::store(Arc::make_mut(&mut project.asset_payloads), TEST_PNG.to_vec()).unwrap();
+    let (utf8_path, _) =
+        crate::persistence::assets::store(Arc::make_mut(&mut project.asset_payloads), b"unrelated board text asset".to_vec()).unwrap();
+    source.open_snapshot(Arc::new(project));
+
+    let lib_fp = footprint_with_png_asset("r-lib-ref", Storage::LibraryRelative, "assets/drawing.png".into(), png_digest);
+    let mapping = BTreeMap::from([("1".into(), vec!["1".into()].into()), ("2".into(), vec!["2".into()].into())]);
+    for component in source.project().unwrap().components.keys().copied().collect::<Vec<_>>() {
+        source
+            .assign_native_footprint(
+                Assignment {
+                    component,
+                    library: lib_fp.library.clone(),
+                    definition: lib_fp.id.clone(),
+                    definition_revision: lib_fp.revision,
+                    mapping: mapping.clone(),
+                    unconnected_pads: Vec::new(),
+                },
+                lib_fp.clone(),
+            )
+            .unwrap();
+    }
+
+    let source_docs = crate::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
+    assert!(source_docs.contains_key(&png_path));
+    assert!(source_docs.contains_key(&utf8_path));
+
+    let sheet_block =
+        source.execute(CAPTURE, &json!({"name":"Asset sheet","sheet":child.id(),"expected_revision":source.revision()})).unwrap()["block"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let root_symbol = source.project().unwrap().for_sheet(root).unwrap().symbols()[0].id();
+    let selection_block = source
+        .execute(
+            CAPTURE,
+            &json!({"name":"Asset selection","sheet":root.id(),"items":{"symbols":[root_symbol],"wires":[]},"expected_revision":source.revision()}),
+        )
+        .unwrap()["block"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(source);
+
+    for (label, text) in [("sheet", sheet_block), ("selection", selection_block)] {
+        let decoded: Value = serde_json::from_str(&text).unwrap();
+        let documents = decoded["documents"].as_object().unwrap();
+        assert!(!documents.keys().any(|path| path.starts_with("assets/")), "{label} leaked asset payloads into .pcblock");
+
+        // Offline destination without source catalog: preview, insert, save, and reopen cleanly.
+        let mut target = Session::default();
+        target.apply("project.new", &json!({"name":"Offline destination"})).unwrap();
+        let mut dest_project = Project::clone(&target.snapshot().unwrap());
+        let (dest_png_path, _) = crate::persistence::assets::store(Arc::make_mut(&mut dest_project.asset_payloads), TEST_PNG.to_vec()).unwrap();
+        target.open_snapshot(Arc::new(dest_project));
+
+        let preview = target.execute(INSERT, &json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":target.revision(),"dry_run":true})).unwrap();
+        assert_eq!(preview["block_preview"]["counts"]["symbols"], 1, "{label}");
+        apply(&mut target, INSERT, json!({"text":text,"x_nm":0,"y_nm":0}));
+
+        let after = target.snapshot().unwrap();
+        assert_eq!(after.asset_payload(&dest_png_path), Some(TEST_PNG), "{label} must preserve destination assets");
+        let saved = crate::persistence::encode_documents(after).unwrap();
+        let reopened = crate::persistence::decode_documents(&saved).unwrap();
+        assert_eq!(reopened.all_symbols().count(), 1, "{label} reopen symbol count");
+        let pinned_fp = reopened.schematic_packages.definitions.get(&lib_fp.key()).expect("library-relative footprint preserved");
+        assert_eq!(pinned_fp.assets[0].storage, Storage::LibraryRelative);
+    }
+}
+
+/// Capturing a component whose assigned footprint or selected native part references a
+/// `Storage::Packaged` asset is refused cleanly without mutating state, while capturing an
+/// unrelated component from the same project still succeeds.
+#[test]
+fn capture_refuses_packaged_footprint_assets_on_captured_components_only() {
+    use crate::board::{assignment::Assignment, footprint_assets::Storage};
+
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Packaged asset source","create_board":true})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":24*GRID_NM,"y_nm":0}));
+
+    let mut project = Project::clone(&source.snapshot().unwrap());
+    let (png_path, png_digest) = crate::persistence::assets::store(Arc::make_mut(&mut project.asset_payloads), TEST_PNG.to_vec()).unwrap();
+    source.open_snapshot(Arc::new(project));
+
+    let packaged_fp = footprint_with_png_asset("r-packaged", Storage::Packaged, png_path.clone(), png_digest.clone());
+    let symbols: Vec<_> = source.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).collect();
+    let mapping = BTreeMap::from([("1".into(), vec!["1".into()].into()), ("2".into(), vec!["2".into()].into())]);
+    source
+        .assign_native_footprint(
+            Assignment {
+                component: symbols[1].1,
+                library: packaged_fp.library.clone(),
+                definition: packaged_fp.id.clone(),
+                definition_revision: packaged_fp.revision,
+                mapping,
+                unconnected_pads: Vec::new(),
+            },
+            packaged_fp,
+        )
+        .unwrap();
+
+    // Capturing the unrelated component R1 succeeds despite R2's packaged binary PNG in project.asset_payloads.
+    let r1_block = source
+        .execute(
+            CAPTURE,
+            &json!({"name":"Clean R1","sheet":root.id(),"items":{"symbols":[symbols[0].0],"wires":[]},"expected_revision":source.revision()}),
+        )
+        .unwrap()["block"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r1_decoded: Value = serde_json::from_str(&r1_block).unwrap();
+    assert!(!r1_decoded["documents"].as_object().unwrap().keys().any(|path| path.starts_with("assets/")));
+
+    // Capturing R2 (by selection or whole-sheet) is refused cleanly without mutating state or history.
+    let before = source.snapshot().unwrap();
+    let revision = source.revision();
+    let history = (source.undo.len(), source.redo.len());
+    for params in [
+        json!({"name":"Packaged R2","sheet":root.id(),"items":{"symbols":[symbols[1].0],"wires":[]},"expected_revision":revision}),
+        json!({"name":"Packaged sheet","sheet":root.id(),"expected_revision":revision}),
+    ] {
+        let err = source.execute(CAPTURE, &params).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("packaged footprint assets")), "{err:?}");
+        assert!(Arc::ptr_eq(&before, &source.snapshot().unwrap()));
+        assert_eq!(source.revision(), revision);
+        assert_eq!((source.undo.len(), source.redo.len()), history);
+    }
+
+    // Selected native part whose resolved footprint variant carries Storage::Packaged is also refused.
+    let part_docs: crate::library::sources::Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text.into()))
+    .collect();
+    let mut part_source = Session::default();
+    part_source.apply("project.new", &json!({"name":"Part variant source","create_board":false})).unwrap();
+    part_source.execute(crate::library::sources::LOAD, &json!({"source":"native-parts","documents":part_docs})).unwrap();
+    let reference = crate::library::parts::Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let resolved = part_source.libraries.resolve_part(&reference).unwrap();
+    apply(
+        &mut part_source,
+        crate::part_instances::PLACE_PART,
+        json!({
+            "library": "parts-demo",
+            "definition": "resistor",
+            "definition_revision": 1,
+            "definition_digest": crate::library::sources::part_digest(resolved),
+            "x_nm": 0,
+            "y_nm": 0,
+        }),
+    );
+
+    // Attach a packaged PNG asset to the part's resolved footprint variant (even with no package assigned).
+    let mut part_project = Project::clone(&part_source.snapshot().unwrap());
+    crate::persistence::assets::store(Arc::make_mut(&mut part_project.asset_payloads), TEST_PNG.to_vec()).unwrap();
+    let comp_id = *part_project.components.keys().next().unwrap();
+    let part_comp = Arc::make_mut(&mut part_project.components).get_mut(&comp_id).unwrap();
+    let selection = part_comp.part.as_mut().unwrap();
+    selection.package = None;
+    let resolved_mut = Arc::make_mut(&mut selection.resolved);
+    let variant = resolved_mut.footprints.get_mut("0603").unwrap();
+    let mut updated_fp = (**variant).clone();
+    updated_fp.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
+    updated_fp.assets = vec![crate::board::footprint_assets::Asset {
+        id: "drawing".into(),
+        sha256: png_digest,
+        media_type: crate::board::footprint_assets::MediaType::Png,
+        storage: Storage::Packaged,
+        path: png_path,
+    }];
+    updated_fp.reference_images = vec![crate::board::footprint_assets::ReferenceImage {
+        asset: "drawing".into(),
+        source_layer: None,
+        center: Point { x_nm: 0, y_nm: 0 },
+        width_nm: 1_000_000,
+        height_nm: 1_000_000,
+        rotation_mdeg: None,
+        opacity_ppm: None,
+        visible: None,
+    }];
+    *variant = Arc::new(updated_fp);
+    Arc::make_mut(&mut part_project.schematic_packages).remove_component(comp_id);
+    assert!(crate::persistence::encode_documents(Arc::new(part_project.clone())).is_ok());
+    part_source.open_snapshot(Arc::new(part_project));
+
+    let before = part_source.snapshot().unwrap();
+    let revision = part_source.revision();
+    let history = (part_source.undo.len(), part_source.redo.len());
+    let err = part_source.execute(CAPTURE, &json!({"name":"Packaged variant","expected_revision":revision})).unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("packaged footprint assets")), "{err:?}");
+    assert!(Arc::ptr_eq(&before, &part_source.snapshot().unwrap()));
+    assert_eq!(part_source.revision(), revision);
+    assert_eq!((part_source.undo.len(), part_source.redo.len()), history);
 }
