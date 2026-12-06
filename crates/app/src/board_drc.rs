@@ -613,7 +613,10 @@ mod tests {
             )
             .unwrap();
         session
-            .apply(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+            .apply(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+            )
             .unwrap();
         let target = session.project().unwrap().board_target().unwrap();
         let board = session.project().unwrap().board_view(target).unwrap();
@@ -650,10 +653,24 @@ mod tests {
         let top = layers.iter().find(|layer| layer.name == "Top").unwrap().id;
         let bottom = layers.iter().find(|layer| layer.name == "Bottom").unwrap().id;
         let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let track_pts = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        let outline_pts = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 10_000_000, y_nm: 0 }];
         session
             .apply(
                 pcbcraft_engine::ADD_TRACKS,
-                &json!({"layer":bottom.to_string(),"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],"expected_revision":session.revision()}),
+                &json!({"layer":bottom.to_string(),"width_nm":250_000,"points":track_pts,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &json!({"at":{"x_nm":0,"y_nm":5_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({"layer":outline.to_string(),"closed":false,"points":outline_pts,"expected_revision":session.revision()}),
             )
             .unwrap();
         let arc = ArcTrack {
@@ -666,18 +683,6 @@ mod tests {
             direction: Direction::Clockwise,
         };
         session.apply(SET_ARCS, &json!({"board":target.board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
-        session
-            .apply(
-                pcbcraft_engine::ADD_VIA,
-                &json!({"at":{"x_nm":0,"y_nm":5_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
-            )
-            .unwrap();
-        session
-            .apply(
-                pcbcraft_engine::ADD_DRAWING,
-                &json!({"layer":outline.to_string(),"closed":false,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0}],"expected_revision":session.revision()}),
-            )
-            .unwrap();
         let board = session.project().unwrap().board_view(target).unwrap();
         let track_id = board.tracks()[0].id.to_string();
         let arc_id = board.arc_tracks()[0].id.to_string();
