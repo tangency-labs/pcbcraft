@@ -124,9 +124,9 @@ from authored pads, tracks, circular arcs and vias only; completing a zone fill
 cannot change the answer. Active explicit via targets outside accepted
 memberships also contribute their live names and aliases. Unreferenced pending
 nets do not add selectors to an accepted board, and aliases for accepted
-memberships come from the baseline. Unnamed fallback groups do not synthesize
-`"Unconnected"` or `"Unresolved net"` selectors, while authored nets with those
-names resolve normally. An unassigned, conflicting or unresolved island has no
+memberships come from the baseline. Unnamed fallback groups do not synthesize `"Unconnected"`, `"Unresolved net"`
+or terminal-based fallback selectors, while authored nets with those names
+resolve normally. An unassigned, conflicting or unresolved island has no
 positive `net =` match; `net !=` is the boolean complement. Equal display names
 do not establish identity or connectivity.
 
@@ -135,11 +135,13 @@ even in a branch that could not match. Semantic errors report the failing
 predicate's starting byte, not the span of an enclosing boolean group or
 negation. Parentheses affect the offset only when they directly group that
 failing predicate: `(net = "missing")` reports byte 0, whereas
-`(true or net = "missing")` reports byte 9 rather than byte 0. Evaluation uses
-the same parser bounds and visits only the addressed board's model-bounded
-objects. Only a net predicate requests copper membership. There is no new saved
-netlist or query cache. Net class, part and numeric property selectors remain
-syntax-only.
+`(true or net = "missing")` reports byte 9 rather than byte 0. Evaluation uses the same parser bounds. Result scanning and matched IDs remain
+limited to the addressed board's model-bounded objects, while resolving
+baseline-free connectivity, explicit via net intent or baseline-free pad
+projections may also read model-bounded schematic objects across the project's
+sheets before scanning the board. Only a net predicate requests copper
+membership. There is no new saved netlist or query cache. Net class, part and
+numeric property selectors remain syntax-only.
 
 ## Extension and compatibility boundary
 
