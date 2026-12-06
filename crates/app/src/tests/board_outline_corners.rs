@@ -190,3 +190,75 @@ fn right_click_corner_opens_chamfer_for_that_corner() {
         ]
     );
 }
+
+/// Editing the distance and pressing Enter in the same frame commits the newly entered distance
+/// rather than the stale pre-frame previewed distance.
+#[test]
+fn same_frame_distance_edit_and_enter_commits_new_distance() {
+    let (mut h, rect_id) = board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
+    h.state_mut().preferences.units = Unit::Mm;
+    h.run();
+    let rev_before = h.state().session.revision();
+
+    h.state_mut().views.active.board.drawing.select(Some(rect_id.to_string()));
+    h.run();
+    click(&mut h, "Chamfer corners…");
+    assert!(h.query_by_label("Preview: chamfering 4 corners by 1 mm (4 → 8 vertices).").is_some());
+
+    // Select the default "1 mm" text, then replace it with "2.5" and press Enter in one frame.
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Chamfer distance").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.input_mut().events.push(egui::Event::Text("2.5".into()));
+    h.key_press(Key::Enter);
+    h.run();
+
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.revision(), rev_before + 1);
+    assert_eq!(
+        outline_points(&h, rect_id),
+        vec![
+            Point { x_nm: 0, y_nm: 2_500_000 },
+            Point { x_nm: 2_500_000, y_nm: 0 },
+            Point { x_nm: 17_500_000, y_nm: 0 },
+            Point { x_nm: 20_000_000, y_nm: 2_500_000 },
+            Point { x_nm: 20_000_000, y_nm: 7_500_000 },
+            Point { x_nm: 17_500_000, y_nm: 10_000_000 },
+            Point { x_nm: 2_500_000, y_nm: 10_000_000 },
+            Point { x_nm: 0, y_nm: 7_500_000 },
+        ]
+    );
+    assert_eq!(h.state().outline_corner_memory.chamfer_distance_nm(), 2_500_000);
+}
+
+/// Replacing a valid distance with an invalid one and pressing Enter in the same frame refuses
+/// without mutating the board instead of committing the stale valid preview.
+#[test]
+fn same_frame_invalid_distance_edit_and_enter_refuses_without_mutating() {
+    let (mut h, rect_id) = board_with_outline(&[(0, 0), (10_000_000, 0), (10_000_000, 6_000_000), (0, 6_000_000)], true);
+    h.state_mut().preferences.units = Unit::Mm;
+    h.run();
+    let rev_before = h.state().session.revision();
+    let bytes_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    h.state_mut().views.active.board.drawing.select(Some(rect_id.to_string()));
+    h.run();
+    click(&mut h, "Chamfer corners…");
+    assert!(matches!(&h.state().dialog, Dialog::OutlineCorners(edit) if edit.canvas_preview().is_some()));
+
+    // Select the valid "1 mm" text, then replace it with "50" and press Enter in one frame.
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Chamfer distance").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.input_mut().events.push(egui::Event::Text("50".into()));
+    h.key_press(Key::Enter);
+    h.run();
+
+    assert!(matches!(&h.state().dialog, Dialog::OutlineCorners(edit) if edit.canvas_preview().is_none()));
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    assert!(h.query_by_label_contains("Chamfer distance does not fit").is_some());
+    assert_eq!(h.state().session.revision(), rev_before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes_before);
+}
