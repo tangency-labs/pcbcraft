@@ -747,3 +747,21 @@ fn a_renamed_net_is_not_a_membership_change() {
     assert_eq!(result.notes.iter().map(|n| n.kind).collect::<Vec<_>>(), vec![Kind::NetRenamed]);
     assert_eq!(result.net_changes, vec![NetChange { expected_net: 1, found_net: 1, gained: vec![Address { part, terminal: "1" }], lost: vec![] }]);
 }
+
+/// Net changes share the report's row and byte budgets: an added part costs a part row, a net
+/// row and the net-change entry, and the entry's encoded bytes are charged before it is kept.
+#[test]
+fn net_changes_count_toward_the_report_budget() {
+    let Fixture { session, r2, .. } = fixture();
+    let file = session.project().unwrap().netlist().unwrap().netlist;
+    let mut design = file.clone();
+    add_part(&mut design, &r2, 0);
+    let report = compare_with_budget(&design, &file, 4_096, 3).unwrap();
+    assert_eq!((report.differences.len(), report.net_changes.len()), (2, 1));
+    assert!(matches!(compare_with_budget(&design, &file, 4_096, 2), Err(CommandError::Unavailable(_))));
+    let bytes: usize = report.differences.iter().map(|row| serde_json::to_vec(row).unwrap().len() + 1).sum::<usize>()
+        + serde_json::to_vec(&report.net_changes[0]).unwrap().len()
+        + 1;
+    assert!(compare_with_budget(&design, &file, bytes, 3).is_ok());
+    assert!(matches!(compare_with_budget(&design, &file, bytes - 1, 3), Err(CommandError::Unavailable(_))));
+}
