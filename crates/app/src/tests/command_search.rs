@@ -70,7 +70,7 @@ fn ctrl_k_finds_a_command_by_name_and_enter_runs_it() {
 }
 
 /// The arrow keys move through the matches before Enter runs the highlighted one. Matching an id
-/// fragment lists Redo before Undo (by title), so one Down step reaches Undo.
+/// fragment lists Apply Edit Transaction, Redo and Undo (by title), so two Down steps reach Undo.
 #[test]
 fn arrow_keys_choose_the_match_that_enter_runs() {
     let mut h = harness();
@@ -162,10 +162,13 @@ fn the_highlighted_match_is_selected_for_assistive_technology() {
     search(&mut h, "edit.");
     // The app bar has its own Undo and Redo buttons; the match row is the node with a selection state.
     let selected = |h: &Harness<'_, PcbApp>, title: &str| h.query_all_by_label(title).find_map(|node| node.accesskit_node().is_selected());
-    assert_eq!((selected(&h, "Redo"), selected(&h, "Undo")), (Some(true), Some(false)));
+    assert_eq!((selected(&h, "Apply Edit Transaction"), selected(&h, "Redo"), selected(&h, "Undo")), (Some(true), Some(false), Some(false)));
     h.key_press(Key::ArrowDown);
     h.run();
-    assert_eq!((selected(&h, "Redo"), selected(&h, "Undo")), (Some(false), Some(true)));
+    assert_eq!((selected(&h, "Apply Edit Transaction"), selected(&h, "Redo"), selected(&h, "Undo")), (Some(false), Some(true), Some(false)));
+    h.key_press(Key::ArrowDown);
+    h.run();
+    assert_eq!((selected(&h, "Apply Edit Transaction"), selected(&h, "Redo"), selected(&h, "Undo")), (Some(false), Some(false), Some(true)));
     assert!(field(&h).unwrap().accesskit_node().is_focused(), "the field keeps keyboard focus");
 }
 

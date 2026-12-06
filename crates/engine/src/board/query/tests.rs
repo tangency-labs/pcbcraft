@@ -72,7 +72,8 @@ fn board_query_refuses_invalid_arcs_without_returning_partial_matches() {
 
 /// Create an authored label and return the endpoint token used by shared wiring commands.
 fn label(session: &mut Session, name: &str, x_nm: i64) -> String {
-    edit(session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":x_nm,"y_nm":0}));
+    let sheet = session.project().unwrap().sheet_target().id();
+    edit(session, crate::net_labels::ADD, json!({"sheet":sheet,"name":name,"style":"global","x_nm":x_nm,"y_nm":0}));
     session.project().unwrap().net_labels().iter().find(|label| label.name == name).unwrap().object_id()
 }
 
