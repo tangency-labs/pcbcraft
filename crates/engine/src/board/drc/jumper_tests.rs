@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Build a valid SMD footprint definition with optional `jumper_groups` (`pcbcraft-footprint/14`).
-fn footprint_def(id: &str, pads: &[(&str, i64, i64)], jumper_groups: &[(&str, &[&str])]) -> Value {
+fn footprint_def(library: &str, id: &str, pads: &[(&str, i64, i64)], jumper_groups: &[(&str, &[&str])]) -> Value {
     let format = if jumper_groups.is_empty() { CURRENT_FORMAT } else { USER_ARTWORK_FORMAT };
     let pad_rows: Vec<_> = pads
         .iter()
@@ -28,16 +28,22 @@ fn footprint_def(id: &str, pads: &[(&str, i64, i64)], jumper_groups: &[(&str, &[
                 "center": { "x_nm": x_nm, "y_nm": y_nm },
                 "width_nm": 1_000_000,
                 "height_nm": 1_000_000,
-                "kind": "smd"
+                "rotation": 0,
+                "shape": "rectangle",
+                "copper": "component_side"
             })
         })
         .collect();
     let mut def = json!({
         "format": format,
+        "library": library,
         "id": id,
         "revision": 1,
         "name": id,
-        "pads": pad_rows
+        "license": "MIT OR Apache-2.0",
+        "source": { "kind": "original", "reference": "test", "locator": "test" },
+        "pads": pad_rows,
+        "graphics": []
     });
     if !jumper_groups.is_empty() {
         let groups: Vec<_> = jumper_groups.iter().map(|(gid, members)| json!({ "id": gid, "pads": members })).collect();
@@ -49,7 +55,7 @@ fn footprint_def(id: &str, pads: &[(&str, i64, i64)], jumper_groups: &[(&str, &[
 fn two_pad_footprint(id: &str, pitch_nm: i64, jumpered: bool) -> Value {
     let half = pitch_nm / 2;
     let groups: &[(&str, &[&str])] = if jumpered { &[("j1", &["1", "2"])] } else { &[] };
-    footprint_def(id, &[("1", -half, 0), ("2", half, 0)], groups)
+    footprint_def("jumper-fixture", id, &[("1", -half, 0), ("2", half, 0)], groups)
 }
 
 /// Use shared commands to place copies of one two-pad footprint, each with the given pin nets.
@@ -68,6 +74,13 @@ fn fixture(footprint: &Value, names: &[[&str; 2]], setup: bool, accept: bool) ->
     if setup {
         s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
     }
+    let unconnected: Vec<&str> = footprint["pads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pad| pad["number"].as_str().unwrap())
+        .filter(|number| !matches!(*number, "1" | "2"))
+        .collect();
     for (index, names) in names.iter().enumerate() {
         let x_nm = i64::try_from(index).unwrap() * 20_000_000;
         s.apply(PLACE_RESISTOR, &json!({"x_nm": x_nm, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
@@ -82,12 +95,18 @@ fn fixture(footprint: &Value, names: &[[&str; 2]], setup: bool, accept: bool) ->
                 .unwrap();
             }
         }
-        s.apply(
-            ASSIGN_FOOTPRINT,
-            &json!({"component": component, "library": "jumper-fixture", "definition": id, "definition_revision": 1,
-                "mapping": {"1": "1", "2": "2"}, "expected_revision": s.revision()}),
-        )
-        .unwrap();
+        let mut assign = json!({
+            "component": component,
+            "library": "jumper-fixture",
+            "definition": id,
+            "definition_revision": 1,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision()
+        });
+        if !unconnected.is_empty() {
+            assign["unconnected_pads"] = json!(unconnected);
+        }
+        s.apply(ASSIGN_FOOTPRINT, &assign).unwrap();
         s.apply(
             PLACE_ASSIGNED_FOOTPRINT,
             &json!({"component": component, "x_nm": x_nm + 10_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}),
@@ -189,8 +208,8 @@ fn jumper_across_two_nets_is_one_finding_naming_both_nets_terminals_and_pads() {
 #[test]
 fn overlapping_jumper_groups_report_one_canonical_finding_with_and_without_baseline() {
     let pads = [("1", -5_000_000, 0), ("2", 5_000_000, 0), ("3", 0, 5_000_000)];
-    let forward = footprint_def("overlap-fwd", &pads, &[("first", &["3", "2"]), ("second", &["3", "1"])]);
-    let reversed = footprint_def("overlap-rev", &[pads[2], pads[1], pads[0]], &[("second", &["1", "3"]), ("first", &["2", "3"])]);
+    let forward = footprint_def("jumper-fixture", "overlap-fwd", &pads, &[("first", &["3", "2"]), ("second", &["3", "1"])]);
+    let reversed = footprint_def("jumper-fixture", "overlap-rev", &[pads[2], pads[1], pads[0]], &[("second", &["1", "3"]), ("first", &["2", "3"])]);
 
     for accept in [false, true] {
         let mut s_fwd = fixture(&forward, &[["GND_A", "GND_B"]], true, accept);
@@ -263,6 +282,7 @@ fn non_conflicting_and_unassigned_jumpers_do_not_create_findings_or_abort_drc() 
 #[test]
 fn multi_pad_mapping_transform_and_mixed_groups() {
     let footprint = footprint_def(
+        "mixed-lib",
         "mixed-6",
         &[
             ("4", 3_000_000, 0),
@@ -287,11 +307,18 @@ fn multi_pad_mapping_transform_and_mixed_groups() {
         s.apply(net_labels::ADD, &json!({"name": name, "style": "global", "x_nm": pin.x_nm, "y_nm": pin.y_nm, "expected_revision": s.revision()}))
             .unwrap();
     }
-    // Pin 1 maps to pads ["1", "3"] (multi-pad pin mapping!), pin 2 maps to pad "2", pad 4 maps to pin 1 via "4" — test dedup on pin 1.
+    // Pin 1 maps to pads ["1", "3", "4"] (multi-pad pin mapping!), pin 2 maps to pad "2", pads 5 and 6 are unconnected.
     s.apply(
         ASSIGN_FOOTPRINT,
-        &json!({"component": component, "library": "mixed-lib", "definition": "mixed-6", "definition_revision": 1,
-            "mapping": {"1": ["1", "3", "4"], "2": "2"}, "expected_revision": s.revision()}),
+        &json!({
+            "component": component,
+            "library": "mixed-lib",
+            "definition": "mixed-6",
+            "definition_revision": 1,
+            "mapping": {"1": ["1", "3", "4"], "2": "2"},
+            "unconnected_pads": ["5", "6"],
+            "expected_revision": s.revision()
+        }),
     )
     .unwrap();
     s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component": component, "x_nm": 15_000_000, "y_nm": 20_000_000, "expected_revision": s.revision()}))
@@ -422,7 +449,7 @@ fn jumper_definition_pads_are_indexed_once_per_definition() {
     let pad_specs: Vec<(&str, i64, i64)> =
         pad_names.iter().enumerate().map(|(i, name)| (name.as_str(), i64::try_from(i).unwrap() * 2_000_000, 0)).collect();
     let group_members: Vec<&str> = pad_names.iter().map(String::as_str).collect();
-    let wide = footprint_def("jumper-128", &pad_specs, &[("wide", &group_members)]);
+    let wide = footprint_def("jumper-fixture", "jumper-128", &pad_specs, &[("wide", &group_members)]);
     let session = fixture(&wide, &[["GND_A", "GND_B"], ["GND_A", "GND_A"]], true, true);
 
     JUMPER_PAD_INDEX_VISITS.with(|v| v.set(0));

@@ -326,13 +326,33 @@ mod tests {
         });
         let footprint = json!({
             "format": "pcbcraft-footprint/14",
+            "library": "jumper-card",
             "id": "jumper-2",
             "revision": 1,
             "name": "jumper-2",
+            "license": "MIT OR Apache-2.0",
+            "source": {"kind": "original", "reference": "test", "locator": "test"},
             "pads": [
-                {"number": "1", "center": {"x_nm": -2_500_000, "y_nm": 0}, "width_nm": 1_000_000, "height_nm": 1_000_000, "kind": "smd"},
-                {"number": "2", "center": {"x_nm": 2_500_000, "y_nm": 0}, "width_nm": 1_000_000, "height_nm": 1_000_000, "kind": "smd"}
+                {
+                    "number": "1",
+                    "center": {"x_nm": -2_500_000, "y_nm": 0},
+                    "width_nm": 1_000_000,
+                    "height_nm": 1_000_000,
+                    "rotation": 0,
+                    "shape": "rectangle",
+                    "copper": "component_side"
+                },
+                {
+                    "number": "2",
+                    "center": {"x_nm": 2_500_000, "y_nm": 0},
+                    "width_nm": 1_000_000,
+                    "height_nm": 1_000_000,
+                    "rotation": 0,
+                    "shape": "rectangle",
+                    "copper": "component_side"
+                }
             ],
+            "graphics": [],
             "jumper_groups": [{"id": "j1", "pads": ["1", "2"]}]
         });
         let documents = json!({

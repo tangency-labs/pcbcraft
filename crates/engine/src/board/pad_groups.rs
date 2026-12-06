@@ -551,9 +551,9 @@ mod tests {
             assert_eq!(intrinsic[pad], expected);
             assert_eq!(view.require_pad_group_drc_support().is_err(), conflicting);
             if conflicting {
-                let report = view.check_design(super::drc::Rules::default());
-                assert!(!report.violations.iter().any(|violation| violation.kind == super::drc::Kind::UnsupportedGeometry));
-                let jumpers: Vec<_> = report.violations.iter().filter(|violation| violation.kind == super::drc::Kind::JumperNets).collect();
+                let report = view.check_design(super::super::drc::Rules::default());
+                assert!(!report.violations.iter().any(|violation| violation.kind == super::super::drc::Kind::UnsupportedGeometry));
+                let jumpers: Vec<_> = report.violations.iter().filter(|violation| violation.kind == super::super::drc::Kind::JumperNets).collect();
                 assert_eq!(jumpers.len(), 1, "{jumpers:#?}");
                 assert_eq!(jumpers[0].items, [format!("{id}:1"), format!("{id}:2"), format!("{id}:3")]);
                 assert_eq!(jumpers[0].nets.len(), 2);
