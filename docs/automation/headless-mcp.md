@@ -69,11 +69,12 @@ The result adds `track_ids`, the new segments' UUIDs in path order, and
 `via_ids`, the layer-change vias' UUIDs in vertex order (empty without layer
 changes), to the inspection or, with `inspect: false`, to `revision`. They are the
 IDs `project.boards[].tracks` and `.vias` list and `pcb.delete_tracks` accepts.
-They name only the route itself. When the request also submits a shove plan's
-`replacements`, each replaced track keeps its own ID on one leg, and any extra
-legs it is split into get new IDs that are not listed; `via_moves` keep their
-vias' IDs. No other result field names those legs: compare the track IDs of the
-board before and after the edit to find them.
+`track_ids` name only the route itself. When the request also submits a shove
+plan's `replacements`, each replaced track keeps its own ID on one leg, and
+`replacement_track_ids` lists the new IDs of its other legs, in `replacements`
+order and then leg order (empty when no replacement splits a track); `via_moves`
+keep their vias' IDs. Those are board track IDs too, accepted by
+`pcb.delete_tracks`.
 
 `pcb.unroute_connection` takes `board`, `expected_revision`, and `from` and `to`
 addresses such as `{"footprint":"footprint-7","pad":"2"}`. Pick `from` on the

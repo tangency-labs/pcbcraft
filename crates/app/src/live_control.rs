@@ -2012,7 +2012,7 @@ mod copper_tests {
             let result = reply.try_recv().unwrap();
             if mode == 0 || mode == 6 {
                 let track = app.session.project().unwrap().boards().next().unwrap().tracks()[0].id;
-                assert_eq!(result["result"], json!({"revision":revision+1,"track_ids":[track],"via_ids":[]}));
+                assert_eq!(result["result"], json!({"revision":revision+1,"track_ids":[track],"via_ids":[],"replacement_track_ids":[]}));
                 assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 1);
                 app.session.apply("edit.undo", &Value::Null).unwrap();
             } else {
@@ -2407,7 +2407,11 @@ mod copper_tests {
             })
             .expect("live deferred edit must answer");
         let track = app.session.project().unwrap().boards().next().unwrap().tracks()[0].id;
-        assert_eq!(committed["result"], json!({"revision": live_revision + 1,"track_ids":[track],"via_ids":[]}), "{committed}");
+        assert_eq!(
+            committed["result"],
+            json!({"revision": live_revision + 1,"track_ids":[track],"via_ids":[],"replacement_track_ids":[]}),
+            "{committed}"
+        );
         assert_eq!(app.session.revision(), live_revision + 1);
         assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 1);
         assert_eq!(authority.next_wait(Instant::now()), Some(ACCEPT_POLL));

@@ -2774,7 +2774,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via wherever it changes layer, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids` and the layer-change via IDs as `via_ids`.",
+        summary: "Add a path of straight copper segments, with a through via wherever it changes layer, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, and the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5178,7 +5178,8 @@ impl Session {
 
     /// Run a creating board command (see [`returns_created_ids`]) with the same scope, revision
     /// and parameter checks as [`Self::apply`], and return reply fields naming what it created:
-    /// `track_ids` (in path order) and `via_ids` (in vertex order) for a route, `via_id` for a
+    /// `track_ids` (in path order), `via_ids` (in vertex order) and `replacement_track_ids` (new
+    /// legs of replaced tracks, in replacement then leg order) for a route, `via_id` for a
     /// standalone via, `zone_id` for a zone and `drawing_id` for a board drawing. A published
     /// zone or drawing is reported to the edit observer; copper edits report from their commit.
     /// A refused edit changes nothing and returns its error.

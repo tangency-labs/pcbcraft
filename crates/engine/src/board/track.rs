@@ -1782,19 +1782,22 @@ impl Session {
 }
 
 /// Track and via identities created by `pcb.add_tracks` or `pcb.add_via`, in creation order.
-/// Route segments follow the given path and layer-change vias follow their vertices. Extra
-/// legs that submitted `replacements` split from shoved tracks are not route segments and are
-/// not listed.
+/// Route segments follow the given path and layer-change vias follow their vertices. New legs
+/// that a submitted `replacements` plan splits from shoved tracks are kept apart from the
+/// route's own segments, in replacement order and then leg order; the leg that keeps a replaced
+/// track's ID is not new and is not listed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CreatedCopper {
     command: &'static str,
     tracks: Vec<Uuid>,
     vias: Vec<Uuid>,
+    replacement_tracks: Vec<Uuid>,
 }
 
 impl CreatedCopper {
-    /// Reply fields for the creating command: `track_ids` and `via_ids` for a route, or
-    /// `via_id` for a standalone via.
+    /// Reply fields for the creating command: `track_ids`, `via_ids` and
+    /// `replacement_track_ids` (each possibly empty) for a route, or `via_id` for a standalone
+    /// via.
     pub(crate) fn report(&self) -> serde_json::Map<String, Value> {
         let mut fields = serde_json::Map::new();
         if self.command == ADD_VIA {
@@ -1804,6 +1807,7 @@ impl CreatedCopper {
         } else {
             fields.insert("track_ids".into(), json!(self.tracks));
             fields.insert("via_ids".into(), json!(self.vias));
+            fields.insert("replacement_track_ids".into(), json!(self.replacement_tracks));
         }
         fields
     }
@@ -2126,7 +2130,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             vias[index].at = movement.at;
             added.insert(movement.via);
         }
-        Some(replacements::apply(&mut tracks, &changes.tracks, &bent_drags, &mut added)?)
+        let mut fresh = Vec::new();
+        let origins = replacements::apply(&mut tracks, &changes.tracks, &bent_drags, &mut added, &mut fresh)?;
+        if let Some(created) = &mut created {
+            created.replacement_tracks = fresh;
+        }
+        Some(origins)
     } else {
         None
     };

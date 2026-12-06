@@ -123,7 +123,8 @@ pub struct PreparedCopperEdit {
 }
 impl PreparedCopperEdit {
     /// Reply fields naming the tracks and vias `pcb.add_tracks` or `pcb.add_via` adds once this
-    /// edit is published: `track_ids` in path order and `via_ids` for a route, or `via_id`.
+    /// edit is published: `track_ids` in path order, `via_ids` and `replacement_track_ids` for a
+    /// route, or `via_id`.
     /// `None` for other commands and for edits that publish nothing.
     pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
         self.candidate.as_ref().and(self.created.as_ref()).map(CreatedCopper::report)
