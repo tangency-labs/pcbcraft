@@ -35,6 +35,7 @@ pub struct CheckJob {
     courtyards: Vec<super::courtyard::Courtyard>,
     silk: Option<silkscreen::Capture>,
     silk_check: Option<silkscreen::Check>,
+    completed_violations: Option<usize>,
     report: Option<Report>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
@@ -88,6 +89,7 @@ impl Session {
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
+            completed_violations: None,
             report: None,
             zone_worker: fill.worker,
             zone_problems: None,
@@ -96,15 +98,29 @@ impl Session {
     }
 }
 
-/// Source of a finished DRC, including the rule inputs it used. A pending or cancelled
-/// check cannot make this record, and a completed check need not have passed.
+/// Source and violation summary of a finished DRC, including the rule inputs it used.
+/// A pending or cancelled check cannot make this record.
 #[derive(Clone, Debug)]
-pub struct CompletedCheck(CheckSource);
+pub struct CompletedCheck {
+    source: CheckSource,
+    violation_count: usize,
+}
 
 impl CompletedCheck {
     /// Return the captured authority, not the state of any subsequently edited board.
     pub(crate) fn source(&self) -> &CheckSource {
-        &self.0
+        &self.source
+    }
+
+    /// Total DRC violations produced by this finished check.
+    pub fn violation_count(&self) -> usize {
+        self.violation_count
+    }
+
+    /// Whether the live session still matches the board, opening, revision and fill
+    /// authority that produced this check.
+    pub fn is_current(&self, session: &Session) -> bool {
+        self.source.is_current(session)
     }
 }
 
@@ -125,10 +141,14 @@ impl CheckJob {
         Ok(())
     }
 
-    /// Keep the source of a finished check after consuming its report, without keeping the
-    /// job or its scratch geometry. Returns `None` until the whole report has been produced.
+    /// Keep the source and violation summary of a finished check, before or after consuming
+    /// its report, without keeping the job or its scratch geometry. Returns `None` until the
+    /// whole report has been produced.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 11).then(|| CompletedCheck(self.source.clone()))
+        (self.phase == 11)
+            .then_some(self.completed_violations)
+            .flatten()
+            .map(|violation_count| CompletedCheck { source: self.source.clone(), violation_count })
     }
 
     /// Captured source authority; a host must additionally validate its view/request generation.
@@ -208,7 +228,9 @@ impl CheckJob {
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
-                        self.report = Some(view.unsupported_geometry(&self.source.effective, message));
+                        let report = view.unsupported_geometry(&self.source.effective, message);
+                        self.completed_violations = Some(report.total);
+                        self.report = Some(report);
                         self.phase = 11;
                         return true;
                     }
@@ -390,6 +412,7 @@ impl CheckJob {
             10 => {
                 let mut report = std::mem::take(&mut self.found).finish(rules, self.source.effective.sources.clone());
                 report.class_rules = self.class_rules.take();
+                self.completed_violations = Some(report.total);
                 self.report = Some(report);
             }
             _ => {}

@@ -323,14 +323,17 @@ memory once, before generation; keep capture off latency-sensitive input paths.
 Generation adds the typed recipe digest, origin, generator version,
 `selected_outputs` marker and each member's name, length and SHA-256.
 
-A supplied completed DRC is current only if its existing board, opening,
-revision and fill authority matches the capture. The record names the checked
-revision and reports stale for an older check of the same board, including after
-an undo, pour removal or repour. A check for a different board or a missing
-completed check is not recorded. A later edit cannot change what was current
-when an earlier run was captured. Diagnostic rule overrides are identified
-separately. Freshness is not a pass verdict; this scope does not record ERC or
-accepted findings. Publication and its on-disk record format are separate work.
+A supplied completed DRC matches the capture only if its board, opening,
+revision and fill authority still match at capture time. When current, the
+record reports `clean` (zero violations) or `failed` (one or more violations,
+with `violation_count`). Once the board, opening, revision or fill authority
+diverges — including after an edit, undo, pour removal or repour — the record
+reports `stale` with the checked revision and violation count. A check for a
+different board or a missing completed check is `not_recorded`. A later edit
+cannot change what was recorded when an earlier run was captured. Diagnostic
+rule overrides are identified separately. This scope does not record ERC,
+accepted findings or release authorization. Publication and its on-disk record
+format are separate work.
 
 ### Archive projects and export publication
 
