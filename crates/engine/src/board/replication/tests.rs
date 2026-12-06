@@ -267,24 +267,25 @@ fn large_rail_missing_terminal_rejects_seeds_without_rail_scan() {
     let copy_ext = 1usize;
     let big_rail = 2usize;
     let mut specs: Vec<(usize, Vec<Option<usize>>)> = Vec::with_capacity(RAIL_PARTS + 4);
-    // Source block [0, 1]: part 0 uses pin "1" on `src_ext`, part 1 uses pin "2" on `src_ext`.
+    // Source block [0, 1] of the same class: part 0 anchors on pin "1" of `src_ext` (tie-broken
+    // ahead of part 1 by part index), and part 1 requires pin "2" on the mapped net.
     specs.push((0, vec![Some(src_ext), None]));
-    specs.push((1, vec![None, Some(src_ext)]));
-    // 10,000 class-0 candidates on `big_rail` at pin "1" only (`big_rail` has zero pin-"2" members).
+    specs.push((0, vec![None, Some(src_ext)]));
+    // 10,000 same-class candidates on `big_rail` at pin "1" only (`big_rail` has zero pin-"2" members).
     for _ in 0..RAIL_PARTS {
         specs.push((0, vec![Some(big_rail), None]));
     }
     // One genuine copy [RAIL_PARTS + 2, RAIL_PARTS + 3] on `copy_ext`.
     specs.push((0, vec![Some(copy_ext), None]));
-    specs.push((1, vec![None, Some(copy_ext)]));
+    specs.push((0, vec![None, Some(copy_ext)]));
 
     let borrowed: Vec<(usize, &[Option<usize>])> = specs.iter().map(|(class, pins)| (*class, pins.as_slice())).collect();
     let board = graph(&borrowed, &[1, 1, 0]);
     let (found, steps) = board.match_targets_with_steps(&[0, 1]).unwrap();
     assert_eq!(found, vec![Target { parts: vec![Some(RAIL_PARTS + 2), Some(RAIL_PARTS + 3)], ambiguous: vec![] }]);
-    // Each of the 10,000 rail seeds charges 1 trial and fails immediately on empty ("2") lookup;
-    // the genuine copy charges 2 trials plus 0 ambiguity retries (distinct classes).
-    assert!(steps <= RAIL_PARTS + 10, "expected linear trial count without rail scans, got {steps}");
+    // All 10,000 rail seeds are tried (charging 1 trial each) and rejected immediately via the
+    // empty `(big_rail, "2")` bucket without scanning the rail; the genuine copy adds 2 trials.
+    assert!((RAIL_PARTS..=RAIL_PARTS + 10).contains(&steps), "expected every rail seed to be tried once without rail scans, got {steps}");
 
     // Populated `(net, terminal)` buckets keep candidates sorted and deduplicated in part order.
     let mut manual = Graph { parts: Vec::new(), net_size: vec![4], members_by_terminal: vec![BTreeMap::new()] };
@@ -812,8 +813,8 @@ fn matches_on_boards_with_circular_tracks_and_active_teardrops() {
 /// `ambiguous` rows, accepting at the exact byte boundary and refusing one byte below it.
 #[test]
 fn reply_budget_exact_boundary_matches_serialized_bytes() {
-    let mut session = fixture(3, false, true);
-    // Add one unconnected 10k resistor so every target also carries an `undecided` row.
+    let mut session = fixture(3, false, false);
+    // Add one unconnected 10k resistor before accepting the baseline so every target carries an `undecided` row.
     session.apply(PLACE_RESISTOR, &json!({"x_nm":200_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let extra = session.project().unwrap().symbols.last().unwrap().clone();
     session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":extra.id(),"reference":"R99","value":"10k","expected_revision":session.revision()})).unwrap();
