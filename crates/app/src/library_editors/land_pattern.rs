@@ -150,6 +150,12 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
+    /// The dialog's Close target `land_pattern:<document>:close`, which `editor.inspect` reports
+    /// as its dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("land_pattern:{}:close", self.document)
+    }
+
     /// Open a read-only land pattern deviation checker for `doc`, pre-filling an example
     /// package preset matching whether the footprint has more than two pads.
     pub(super) fn new(document: u64, doc: &Document) -> Self {
@@ -450,6 +456,7 @@ fn table_entries(report: &ReportView, page: usize) -> Vec<TableEntry> {
                 None => format!("Δ {} mm", format_mag_mm(row.largest_nm)),
             };
             TableEntry {
+                key: row.number.clone(),
                 selected: false,
                 branch: None,
                 nested: false,
@@ -736,7 +743,7 @@ impl PcbApp {
             ui.add_space(tokens.space_12);
             ui.separator();
             ui.horizontal(|ui| {
-                if controls::named_button(ui, true, "Close", format!("{scope}:close")).clicked() {
+                if controls::named_button(ui, true, "Close", draft.dismiss_target()).clicked() {
                     close = true;
                 }
             });
@@ -923,8 +930,10 @@ mod tests {
                 corner_radius_nm: 0,
                 drill_nm: None,
                 plated_slot: None,
+                machining: Vec::new(),
                 opposite_copper: None,
                 pad_stack: None,
+                process: None,
             },
         };
         let rev = app.library_editors.documents.get(&doc_id).unwrap().session.revision();

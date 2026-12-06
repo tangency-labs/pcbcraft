@@ -11,16 +11,17 @@ use pcbcraft_engine::{
     Project, UNTITLED,
     persistence::{
         Documents, ENTRY_POINT, Encoding, decode_documents, decode_packed, encode_deflated_packed_documents, encode_documents,
-        encode_packed_documents, read_bytes,
+        encode_packed_documents, has_current_write_formats, read_bytes,
     },
 };
 
-use super::{Outcome, SaveFormat, Saved, Upgrades, file_name_for, has_current_write_formats, retain_unchanged_documents};
+use super::{Outcome, SaveFormat, Saved, Upgrades, file_name_for, retain_unchanged_documents};
 use pcbcraft_storage as folder;
 
 #[derive(Clone, Debug)]
 pub(super) struct Target {
     path: PathBuf,
+    shown: PathBuf,
     bytes: Arc<[u8]>,
     encoding: Encoding,
     documents: Option<Arc<Documents>>,
@@ -37,9 +38,16 @@ impl Target {
         self.path.as_os_str().as_encoded_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// The normalized folder or archive that the worker successfully opened/saved.
+    /// The normalized folder or archive that the worker successfully opened/saved. Every later
+    /// read, save and lock uses this resolved path, never [`Self::shown_path`].
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The same location as people chose it, for Recent projects and file reports: a mapped
+    /// network drive keeps its letter here (#929). Display only: the letter can be remapped.
+    pub(super) fn shown_path(&self) -> &Path {
+        &self.shown
     }
 
     /// Resolve the project folder for external file dialogs without probing the filesystem.
@@ -71,7 +79,8 @@ impl Target {
         self.needs_upgrade
     }
 
-    /// Report the source disposition once, when the editor adopts the new archive.
+    /// Report the source disposition once, when the editor adopts the new archive. The path is
+    /// the source folder's shown spelling, as Recent projects store it.
     pub(super) fn take_archive_cleanup(&mut self) -> Option<Result<PathBuf, String>> {
         self.archive_cleanup.take()
     }
@@ -82,19 +91,31 @@ fn snapshot_needs_layout_upgrade(snapshot: &Project) -> bool {
     snapshot.layout_root().is_none() || !snapshot.has_sheet_occurrences()
 }
 
-/// Pick and fully validate a project before making it available to the editor.
-pub(super) fn open(pick_folder: bool) -> Result<Outcome, String> {
-    let dialog = rfd::FileDialog::new().add_filter("PCBCraft project", &["pc", "json", "zip"]);
-    let Some(path) = (if pick_folder { dialog.pick_folder() } else { dialog.pick_file() }) else {
+/// Prefer the first available directory and validate the selected project on the file worker.
+/// A removed or unavailable directory falls back to the next choice or the platform default.
+pub(super) fn open(directories: [Option<&Path>; 2], pick: impl FnOnce(Option<&Path>) -> Option<PathBuf>) -> Result<Outcome, String> {
+    let directory = directories.into_iter().flatten().find(|path| path.is_dir());
+    let Some(path) = pick(directory) else {
         return Ok(Outcome::Cancelled);
     };
     load(&path).map(Outcome::Opened)
 }
 
+/// Open the native picker for a project entry point or a packed archive.
+#[cfg(not(test))]
+pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("Open Project").add_filter("PCBCraft project", &["pc", "json", "zip"]);
+    let dialog = match directory {
+        Some(path) => dialog.set_directory(path),
+        None => dialog,
+    };
+    dialog.pick_file()
+}
+
 /// Choose one interchange entry point. The file type determines the import scope.
 #[cfg(not(test))]
 pub(super) fn pick_kicad_source() -> Option<PathBuf> {
-    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch"]).pick_file()
+    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch", "kicad_pcb"]).pick_file()
 }
 
 /// Locate a renamed or relocated root when a selected KiCad project has no same-stem schematic.
@@ -111,34 +132,42 @@ pub(super) fn pick_kicad_schematic(project: &Path) -> Option<PathBuf> {
 /// directories (`..`, filesystem roots and Windows drive/share roots) on this worker, where
 /// filesystem lookup may block. Named targets keep the ordinary parent normalization.
 pub(super) fn load(path: &Path) -> Result<Saved, String> {
-    let path = if path.file_name().is_none() {
-        fs::canonicalize(path).map(folder::plain_path_if_equivalent).map_err(|error| error.to_string())?
-    } else {
-        normalize(path)?
-    };
+    let (path, shown) = if path.file_name().is_none() { folder::canonical_path(path).map_err(|error| error.to_string())? } else { normalize(path)? };
+    load_resolved(&path, &shown).map_err(|error| folder::spell_as_shown(error, &path, &shown))
+}
+
+/// Load a target already resolved by `pcbcraft_storage::canonical_path`, keeping `shown` for display.
+pub(super) fn load_as(path: &Path, shown: &Path) -> Result<Saved, String> {
+    load_resolved(path, shown).map_err(|error| folder::spell_as_shown(error, path, shown))
+}
+
+/// Load the project at the resolved `path`, keeping `shown` as its display spelling.
+fn load_resolved(path: &Path, shown: &Path) -> Result<Saved, String> {
+    let path = path.to_owned();
+    let shown_parent = || shown.parent().unwrap_or(shown);
     // Keep old recent-history entry paths usable after successful entry-point migration.
     if path.file_name().is_some_and(|name| name == "project.pc")
         && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
         && let Some(root) = path.parent()
         && root.join(ENTRY_POINT).try_exists().map_err(|e| e.to_string())?
     {
-        return load_folder(root);
+        return load_folder(root, shown_parent());
     }
     if path.file_name().is_some_and(|name| name == ENTRY_POINT || name == "project.pc")
         && let Some(root) = path.parent()
         && root.join(".pcbcraft-save").try_exists().map_err(|e| e.to_string())?
     {
-        return load_folder(root);
+        return load_folder(root, shown_parent());
     }
     if fs::symlink_metadata(&path).map_err(|e| e.to_string())?.is_dir() {
-        return load_folder(&path);
+        return load_folder(&path, shown);
     }
     // A folder entry point has one fixed name; other files must be complete ZIP packages.
     let bytes = read(&path).map_err(|error| format!("Could not read project: {error}"))?;
     let encoding = Encoding::detect(&bytes);
     if encoding == Encoding::Json {
         if path.file_name().is_some_and(|name| name == ENTRY_POINT || name == "project.pc") {
-            return load_folder(path.parent().ok_or("Project has no parent folder")?);
+            return load_folder(path.parent().ok_or("Project has no parent folder")?, shown_parent());
         }
         return Err(pcbcraft_engine::persistence::UNSUPPORTED_PROJECT_LAYOUT.to_owned());
     }
@@ -152,6 +181,7 @@ pub(super) fn load(path: &Path) -> Result<Saved, String> {
         upgrades: Upgrades::default(),
         target: Target {
             path,
+            shown: shown.to_owned(),
             bytes: bytes.into(),
             encoding,
             documents,
@@ -166,7 +196,8 @@ pub(super) fn load(path: &Path) -> Result<Saved, String> {
 }
 
 /// Read and cross-validate all folder documents before returning an adoptable snapshot.
-fn load_folder(root: &Path) -> Result<Saved, String> {
+/// `shown` is the display spelling of `root`.
+fn load_folder(root: &Path, shown: &Path) -> Result<Saved, String> {
     let (documents, migrated_documents) = folder::load_with_upgrade(root)?;
     let snapshot = decode_documents(&documents)?;
     let needs_upgrade = migrated_documents || !has_current_write_formats(&documents, &snapshot) || snapshot_needs_layout_upgrade(&snapshot);
@@ -176,6 +207,7 @@ fn load_folder(root: &Path) -> Result<Saved, String> {
         upgrades: Upgrades::default(),
         target: Target {
             path: root.to_owned(),
+            shown: shown.to_owned(),
             bytes: Arc::from([]),
             encoding: Encoding::Json,
             documents: Some(Arc::new(documents)),
@@ -241,7 +273,7 @@ fn save_new_with(
     path: PathBuf,
     trash: impl FnOnce(&Path, &Documents) -> Result<(), String>,
 ) -> Result<Outcome, String> {
-    let path = normalize(&with_extension(format, path)?)?;
+    let (path, shown) = normalize(&with_extension(format, path)?)?;
     let archive_source = if let SaveFormat::ArchiveFolder { .. } = format {
         let (_, source) = previous.filter(|(_, target)| target.encoding == Encoding::Json).ok_or("Open a project folder to archive it.")?;
         let source_root = fs::canonicalize(&source.path).map_err(|error| error.to_string())?;
@@ -257,6 +289,7 @@ fn save_new_with(
     let snapshot = name_for(&snapshot, previous.is_some(), &path).map_or(snapshot, Arc::new);
     let mut target = Target {
         path,
+        shown,
         bytes: Arc::from([]),
         encoding: if format == SaveFormat::Folder { Encoding::Json } else { Encoding::Zip },
         documents: None,
@@ -284,7 +317,7 @@ fn save_new_with(
         }
         if matches!(format, SaveFormat::ArchiveFolder { trash_source: true }) {
             let baseline = source.documents.as_deref().ok_or("Missing original project documents.")?;
-            target.archive_cleanup = Some(trash(&source.path, baseline).map(|()| source.path.clone()));
+            target.archive_cleanup = Some(trash(&source.path, baseline).map(|()| source.shown.clone()));
         }
     }
     target.documents = Some(Arc::new(documents));
@@ -381,16 +414,15 @@ fn save_target(
 }
 
 /// Canonicalize the parent directory so application instances use the same lock for the destination.
-/// The result is also what Recent projects show and store, so a Windows target comes back in its
-/// plain `C:\…` spelling, not `\\?\C:\…`, whenever Windows reads that spelling as the same file
-/// (#154). Otherwise, for example a name ending in a dot, or `CON.pc` on Windows 10 and
-/// earlier, it keeps `\\?\`.
-fn normalize(path: &Path) -> Result<PathBuf, String> {
+/// Returns that resolved target for file operations, then the spelling Recent projects show and
+/// store (see [`Target::shown_path`]). A Windows target comes back in its plain `C:\…` spelling,
+/// not `\\?\C:\…` (#154), whenever Windows reads that spelling as the same file. Otherwise, for
+/// example a name ending in a dot, or `CON.pc` on Windows 10 and earlier, it keeps `\\?\`. A
+/// mapped network drive resolves to `\\?\UNC\server\share\…` and is shown with its letter.
+fn normalize(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     let parent = path.parent().ok_or("Project file has no parent directory")?;
     let name = path.file_name().ok_or("Project file has no name")?;
-    // Check the whole target, not just the parent: the file name decides whether the plain
-    // spelling is safe.
-    fs::canonicalize(parent).map(|parent| pcbcraft_storage::plain_path_if_equivalent(parent.join(name))).map_err(|error| error.to_string())
+    pcbcraft_storage::canonical_target(parent, name).map_err(|error| error.to_string())
 }
 
 /// Read only regular files and enforce the size bound even if the file grows after opening.

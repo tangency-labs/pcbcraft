@@ -61,8 +61,10 @@ fn fixture_footprint_reports_per_land_deviation() -> Result<(), Box<dyn std::err
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
+            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: None,
+            process: None,
         },
     };
     let mut editor = AuthoringSession::new(Item::new(Kind::Footprint)?, false)?;
@@ -370,8 +372,8 @@ fn command_compares_effective_mounting_copper_without_editing() -> Result<(), Bo
     let pattern = calculate(&input)?;
     let mut definition = matching_footprint(&pattern);
     let geometry = definition.pads[0].land();
-    let exact = OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } };
-    let shifted = OffsetLand { offset: Point { x_nm: 100_000, y_nm: -50_000 }, ..exact };
+    let exact = OffsetLand { geometry: geometry.clone(), offset: Point { x_nm: 0, y_nm: 0 } };
+    let shifted = OffsetLand { offset: Point { x_nm: 100_000, y_nm: -50_000 }, ..exact.clone() };
     let turned = OffsetLand {
         geometry: crate::board::padstack::LandGeometry {
             rotation: 90,
@@ -379,7 +381,7 @@ fn command_compares_effective_mounting_copper_without_editing() -> Result<(), Bo
             height_nm: geometry.width_nm - 456,
             ..geometry
         },
-        ..exact
+        ..exact.clone()
     };
     let mut session = Session::default();
     session.apply("project.new", &json!({}))?;
@@ -392,7 +394,7 @@ fn command_compares_effective_mounting_copper_without_editing() -> Result<(), Bo
     ] {
         definition.pads[0].pad_stack = Some(Box::new(PadStack {
             copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }],
-            mounting_mask: Some(LayerFeature::Shape { land: exact }),
+            mounting_mask: Some(LayerFeature::Shape { land: exact.clone() }),
             ..PadStack::default()
         }));
         let item = Item::from_footprint(&definition)?;

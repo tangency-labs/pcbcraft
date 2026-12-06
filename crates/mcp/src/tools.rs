@@ -35,15 +35,15 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command. `filter` keeps those whose id or summary contains it. A second part gives the command API version, the catalog revision and the optional features this build offers.",
-            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}}),
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command. `filter` keeps those whose id or summary contains it. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
+            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}}),
             &[],
             Effect::ReadOnly,
         ),
         tool(
             "describe_command",
             "Describe a command",
-            "One command's summary and parameters.",
+            "One command's summary and parameters. A command this session refuses with `out_of_scope` carries `\"allowed\": false`.",
             json!({"command": {"type": "string"}}),
             &["command"],
             Effect::ReadOnly,
@@ -119,15 +119,20 @@ fn text(value: &Value) -> Value {
 }
 
 /// The command list as clients have always read it, followed by the command API version, the
-/// revision of the whole unfiltered catalog `all` and the optional features this build offers,
-/// which are also the structured result.
-fn listing(commands: &Value, all: &[Value], mut about: Value, scope: Option<SessionScope>) -> Value {
+/// revision of the whole unfiltered catalog `all`, the optional features this build offers and
+/// the session scope when the backend has one. The structured result carries the same metadata
+/// with the listed commands under `commands`, so a client that reads only `structuredContent`
+/// still sees the requested list (#860).
+fn listing(commands: Value, all: &[Value], mut about: Value, scope: Option<SessionScope>) -> Value {
     about["catalog_revision"] = Value::String(catalog_revision(all));
     if let Some(scope) = scope {
         about["scope"] = json!(scope.as_str());
     }
+    let text = about.to_string();
+    let first = commands.to_string();
+    about["commands"] = commands;
     json!({
-        "content": [{"type": "text", "text": commands.to_string()}, {"type": "text", "text": about.to_string()}],
+        "content": [{"type": "text", "text": first}, {"type": "text", "text": text}],
         "structuredContent": about,
     })
 }
@@ -149,6 +154,16 @@ fn brief(command: &Value) -> Value {
     command
 }
 
+/// Mark a descriptor the session refuses with `"allowed": false`, the answer `execute` gives
+/// as `out_of_scope`, using the engine's own admission check. Admitted commands stay unchanged,
+/// as does every command when the backend attests no scope, as a live editor does not.
+fn mark_refused(command: &mut Value, scope: Option<SessionScope>) {
+    let refused = scope.zip(command["id"].as_str()).is_some_and(|(scope, id)| !scope.admits(id));
+    if refused {
+        command["allowed"] = Value::Bool(false);
+    }
+}
+
 /// A failed command is a tool result the agent can read, not a protocol error. The message
 /// stays the first text part as clients have always read it; the second part and the
 /// structured result carry the stable code and details.
@@ -162,17 +177,22 @@ pub(crate) fn failure(failure: &Failure) -> Value {
 }
 
 /// Describe a command from the backend's own discovery, so a live editor's window commands are
-/// described too. Keep the descriptor identical to the catalog and append session metadata
-/// separately. A window command a headless session lacks says what it needs.
+/// described too. The first text part contains the catalog descriptor, with `"allowed": false`
+/// when the session refuses the command. A scoped session sends scope as a second text part
+/// and puts the same descriptor under `command` beside `scope` in the structured result (#860).
+/// An unscoped session sends the descriptor as text. A missing window command in a headless
+/// session reports that it needs the live editor. Other missing IDs report `unknown_command`.
 fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failure> {
     let commands = backend.call("engine.commands", json!({}))?;
     match commands.as_array().into_iter().flatten().find(|command| command["id"] == id) {
         Some(command) => Ok(match backend.scope() {
             Some(scope) => {
+                let mut command = command.clone();
+                mark_refused(&mut command, Some(scope));
                 let about = json!({"scope":scope.as_str()});
                 json!({
                     "content": [{"type":"text","text":command.to_string()}, {"type":"text","text":about.to_string()}],
-                    "structuredContent": about,
+                    "structuredContent": {"command": command, "scope": scope.as_str()},
                 })
             }
             None => text(command),
@@ -182,23 +202,46 @@ fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failur
     }
 }
 
-/// Preserve the first text part and append warning metadata only on warned success.
+/// A `ui.screenshot` result as MCP image content followed by what the picture shows, which is
+/// also the structured result, so the agent sees the picture rather than its base64 text.
+/// Warnings join the metadata. A result without a picture is returned as text.
+fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
+    let picture = result.as_object_mut().and_then(|fields| fields.remove("png_base64"));
+    let mime = result.as_object_mut().and_then(|fields| fields.remove("mime_type"));
+    let (Some(Value::String(data)), Some(Value::String(mime))) = (picture, mime) else {
+        return text(&result);
+    };
+    if !warnings.is_empty() {
+        result["warnings"] = Value::Array(warnings);
+    }
+    json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
+}
+
+/// Run `execute` on the backend. A screenshot becomes image content. Otherwise the first text
+/// part is the command's result. A warned success appends `{"warnings": [...]}` as a second
+/// text part and returns `{"result": ..., "warnings": [...]}` as the structured result, so a
+/// client that reads only `structuredContent` still sees the result (#860); a success without
+/// warnings is text only. A failure is a coded tool error.
 fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
     let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
     if let Some(version) = args.get("version") {
         request["version"] = version.clone();
     }
+    let picture = args["command"] == "ui.screenshot";
     match backend.execute(request) {
+        Ok((result, warnings)) if picture => screenshot(result, warnings),
         Ok((result, warnings)) if warnings.is_empty() => text(&result),
         Ok((result, warnings)) => {
             let metadata = json!({"warnings": warnings});
-            json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": metadata})
+            let structured = json!({"result": result, "warnings": metadata["warnings"]});
+            json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": structured})
         }
         Err(error) => failure(&error),
     }
 }
 
-/// Run a tool whose arguments have been checked.
+/// Run a tool whose arguments have been checked. `list_commands` and `describe_command` mark
+/// commands the session's scope refuses, and `allowed_only` drops them from the list.
 pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
     let result = match name {
         "list_commands" => {
@@ -211,8 +254,19 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
                         field("id").contains(&filter) || field("summary").contains(&filter)
                     };
                     let detail = args["detail"].as_bool().unwrap_or(true);
-                    let listed = all.iter().filter(keeps).map(|command| if detail { command.clone() } else { brief(command) }).collect();
-                    listing(&Value::Array(listed), &all, metadata, backend.scope())
+                    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
+                    let scope = backend.scope();
+                    let listed = all
+                        .iter()
+                        .filter(keeps)
+                        .map(|command| {
+                            let mut command = if detail { command.clone() } else { brief(command) };
+                            mark_refused(&mut command, scope);
+                            command
+                        })
+                        .filter(|command| !allowed_only || command["allowed"] != false)
+                        .collect();
+                    listing(Value::Array(listed), &all, metadata, scope)
                 }
                 Err(message) => failure(&message),
             };
