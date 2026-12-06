@@ -503,7 +503,7 @@ impl ParamKind {
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
-            Self::StitchGroupId => json!({"type":"string","format":"uuid"}),
+            Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),

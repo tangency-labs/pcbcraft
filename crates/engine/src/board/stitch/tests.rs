@@ -790,3 +790,15 @@ fn metered_board_checks_detect_stitch_groups_incrementally() {
     assert!(expected_err.contains("via stitch groups require a board setup"));
     assert_eq!(crate::persistence::check_board_document_size(&missing_setup).unwrap_err(), expected_err);
 }
+
+/// Both stitch-group commands publish the non-nil UUID schema for `group`, matching runtime checks.
+#[test]
+fn stitch_group_command_schemas_reject_nil_uuid() {
+    let expected = crate::non_nil_uuid_schema();
+    for id in [SET_VIA_STITCH_GROUP, REMOVE_STITCH_GROUP] {
+        let described = crate::command(id).unwrap().to_json();
+        let mut group_schema = described["params"]["properties"]["group"].clone();
+        group_schema.as_object_mut().unwrap().remove("description");
+        assert_eq!(group_schema, expected, "{id} `group` schema should exclude the nil UUID");
+    }
+}
