@@ -1028,7 +1028,11 @@ fn reshape_shove_limit_is_compatible_with_plain_reshape() {
     let params = old["params"].as_object_mut().unwrap();
     params.remove("if");
     params.remove("then");
-    params.get_mut("properties").unwrap().as_object_mut().unwrap().remove("mode");
+    params.remove("allOf");
+    let properties = params.get_mut("properties").unwrap().as_object_mut().unwrap();
+    for field in ["mode", "allow_copper_collisions", "allow_clearance_violations"] {
+        properties.remove(field);
+    }
     let changes = compare(crate::RESHAPE_TRACKS, &old, &current);
     assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
 
@@ -1148,4 +1152,69 @@ fn set_property_query_one_of_is_compatible_with_ids_only_contract() {
     extended["params"]["properties"]["selector"] = json!({"type": "string"});
     let changes = compare(crate::SET_PROPERTY, &current, &extended);
     assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+}
+
+/// An `allOf` of `if`/`then` pairs added beside an existing top-level `if`/`then` is compatible
+/// when each guard matches only a newly added enum value; a guard on an old value, an `else`, a
+/// non-conditional entry or a changed existing `allOf` stays breaking.
+#[test]
+fn all_of_conditions_for_newly_added_enum_variants_are_compatible() {
+    let courtyard = json!({"properties": {"operation": {"const": "generate_courtyard"}}, "required": ["operation"]});
+    let old = json!({
+        "type": "object",
+        "properties": {"operation": {"type": "string", "enum": ["undo", "generate_courtyard"]}},
+        "required": ["operation"],
+        "if": courtyard,
+        "then": {"required": ["clearance_nm"]}
+    });
+    let condition = |operation: &str| {
+        json!({
+            "if": {"properties": {"operation": {"const": operation}}, "required": ["operation"]},
+            "then": {"properties": {"changes": {"type": "array", "minItems": 1}}, "required": ["changes"]}
+        })
+    };
+    let with_all_of = |entries: Value, operations: Value| {
+        let mut new = old.clone();
+        new["properties"]["operation"]["enum"] = operations;
+        new["allOf"] = entries;
+        new
+    };
+    let compare_to = |new: Value| compare("app.library_edit", &contract_of(&command(old.clone())), &contract_of(&command(new)));
+    let added = json!(["undo", "generate_courtyard", "edit_pins"]);
+
+    let changes = compare_to(with_all_of(json!([condition("edit_pins")]), added.clone()));
+    assert!(!changes.is_empty());
+    assert!(changes.iter().all(|c| !c.breaking), "{changes:?}");
+
+    let mut with_else = condition("edit_pins");
+    with_else["else"] = json!({"required": ["extra"]});
+    for (case, entries) in [
+        ("guard on an old value", json!([condition("undo")])),
+        ("one entry on an old value", json!([condition("edit_pins"), condition("undo")])),
+        ("an else branch", json!([with_else])),
+        ("a non-conditional entry", json!([{"required": ["extra"]}])),
+    ] {
+        let changes = compare_to(with_all_of(entries, added.clone()));
+        assert!(changes.iter().any(|c| c.breaking), "{case}: {changes:?}");
+    }
+
+    let mut existing = old.clone();
+    existing["allOf"] = json!([condition("edit_pins")]);
+    let mut changed = existing.clone();
+    changed["allOf"] = json!([condition("edit_pins"), condition("paste")]);
+    let changes = compare("app.library_edit", &contract_of(&command(existing)), &contract_of(&command(changed)));
+    assert!(changes.iter().any(|c| c.breaking), "changing an existing allOf: {changes:?}");
+}
+
+/// An added conditional can restrict an old enum value even when equivalent numbers inside
+/// an array or object use different JSON spellings.
+#[test]
+fn all_of_guards_on_equivalent_composite_values_are_breaking() {
+    for (member, guard) in [(json!([1]), json!({"const": [1.0]})), (json!({"value": [1]}), json!({"enum": [{"value": [1.0]}]}))] {
+        let old = json!({"type": "object", "properties": {"op": {"enum": [member]}}, "required": ["op"]});
+        let mut new = old.clone();
+        new["allOf"] = json!([{"if": {"properties": {"op": guard}, "required": ["op"]}, "then": false}]);
+        let changes = differences(old, new);
+        assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.allOf")), "{changes:?}");
+    }
 }

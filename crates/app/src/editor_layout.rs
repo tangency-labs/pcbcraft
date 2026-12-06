@@ -80,6 +80,15 @@ impl Layout {
         })
     }
 
+    /// Search open documents in layout order without collecting every pane or including parked views.
+    pub(super) fn find_view<T>(&self, f: &mut impl FnMut(ViewId) -> Option<T>) -> Option<T> {
+        match self {
+            Self::View(id) => f(*id),
+            Self::Tabs { views, .. } => views.iter().copied().find_map(f),
+            Self::Split { first, second, .. } => first.find_view(f).or_else(|| second.find_view(f)),
+        }
+    }
+
     /// Enumerate leaves in stable screen order, without depending on the focused view.
     pub(super) fn views(&self) -> Vec<ViewId> {
         match self {
@@ -276,6 +285,9 @@ pub(super) struct ViewHost {
     pub(super) rects: Vec<(ViewId, Rect)>,
     /// Focused workspace cards from the previous frame, in host coordinates.
     pub(super) workspace_cards: Vec<Rect>,
+    /// Navigation bars of workspace panes from the previous frame, in host coordinates. A press
+    /// on one leaves pane focus alone, as it does on a project pane's bar.
+    pub(super) navigation_bars: Vec<Rect>,
     /// Window-edge 3D cards can cover a neighboring pane before it is painted.
     pub(super) render_window_cards: Option<(ViewId, [Rect; 3])>,
 }
@@ -291,6 +303,7 @@ impl ViewHost {
             keep_copied_cameras_on_reopen: false,
             rects: Vec::new(),
             workspace_cards: Vec::new(),
+            navigation_bars: Vec::new(),
             render_window_cards: None,
         }
     }

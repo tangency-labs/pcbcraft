@@ -123,6 +123,21 @@ pub(super) struct Edit {
     focused: bool,
 }
 
+impl Edit {
+    /// The live target prefix `hierarchy:<view>:<sheet>:<sheet|label>:<object|new>` of this
+    /// form's controls.
+    fn scope(&self) -> String {
+        let object = self.id.map_or_else(|| "new".into(), |id| self.kind.object_id(id));
+        let kind = if self.kind == Kind::Sheet { "sheet" } else { "label" };
+        format!("hierarchy:{}:{}:{kind}:{object}", self.source.view().0, self.sheet.id())
+    }
+
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+}
+
 /// Present directions as UI labels while commands retain their stable enum spellings.
 pub(super) fn direction_name(direction: Direction) -> &'static str {
     match direction {
@@ -371,7 +386,7 @@ pub(super) fn clipboard_hover(project: &Project, camera: &Camera, ctx: &egui::Co
 }
 
 /// Hit label text before block interiors; pin anchors retain wire-target priority on plain clicks.
-fn hit(
+pub(super) fn hit(
     project: &Project,
     camera: &Camera,
     ctx: &egui::Context,
@@ -699,9 +714,7 @@ impl PcbApp {
         let Some(project) = self.session.snapshot() else {
             return;
         };
-        let object = edit.id.map_or_else(|| "new".into(), |id| edit.kind.object_id(id));
-        let kind = if edit.kind == Kind::Sheet { "sheet" } else { "label" };
-        let scope = format!("hierarchy:{}:{}:{kind}:{object}", edit.source.view().0, edit.sheet.id());
+        let scope = edit.scope();
         let mut submit = false;
         let mut cancel = false;
         let closing =
@@ -744,7 +757,7 @@ impl PcbApp {
                 }
                 ui.horizontal(|ui| {
                     submit |= controls::named_button(ui, true, "OK", format!("{scope}:ok")).clicked();
-                    cancel = controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
+                    cancel = controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
                 });
             });
         if submit {

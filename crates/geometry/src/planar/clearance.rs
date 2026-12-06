@@ -1,0 +1,347 @@
+//! Closest material distance for regions bounded by lines and circular arcs.
+
+use super::{Region2, Regions, Vec2, guard, invalid};
+use crate::{ErrorCode, GeometryError, Result};
+use pcbcraft_units::{MAX_LENGTH_NM, NM_PER_MM};
+use solidcore_record::Seg2;
+use std::f64::consts::TAU;
+
+const MAX_PAIR_COMPARISONS: usize = 4_194_304;
+
+impl Regions {
+    /// Return the shortest separation of two closed material sets in nanometres.
+    /// Contact and overlap return zero, and either empty set returns `None`.
+    /// Every outer and hole boundary participates. Supports lines and circular arcs,
+    /// with zero rounded only within floating-point error at the coordinate scale.
+    pub fn material_gap_nm(&self, other: &Self) -> Result<Option<f64>> {
+        if self.is_empty() || other.is_empty() {
+            return Ok(None);
+        }
+        guard("planar material gap", || {
+            let a = edges(self)?;
+            let b = edges(other)?;
+            if a.len().saturating_mul(b.len()) > MAX_PAIR_COMPARISONS {
+                return Err(GeometryError::new(ErrorCode::OperationFailed, "planar material gap exceeds its boundary comparison budget"));
+            }
+            let tolerance = roundoff(&a, &b);
+            let mut gap = f64::INFINITY;
+            for &left in &a {
+                for &right in &b {
+                    gap = gap.min(edge_gap(left, right, tolerance));
+                    if gap <= tolerance {
+                        return Ok(Some(0.0));
+                    }
+                }
+            }
+            if any_outer_start_inside(self, other)? || any_outer_start_inside(other, self)? {
+                return Ok(Some(0.0));
+            }
+            Ok(Some(gap * NM_PER_MM as f64))
+        })
+    }
+
+    /// Return the distance to the nearest boundary in nanometres. The sign is
+    /// negative inside material, positive outside, and zero at the boundary.
+    /// Empty material has no boundary and returns `None`.
+    pub fn signed_point_margin_nm(&self, point_nm: [f64; 2]) -> Result<Option<f64>> {
+        let point = fractional_point_mm(point_nm)?;
+        if self.is_empty() {
+            return Ok(None);
+        }
+        guard("planar signed point margin", || {
+            let edges = edges(self)?;
+            let gap = edges.iter().map(|edge| edge.point_gap(point)).fold(f64::INFINITY, f64::min);
+            if gap <= roundoff(&edges, &[BoundaryEdge::Line(point, point)]) {
+                return Ok(Some(0.0));
+            }
+            let sign = if strictly_contains(self, point) { -1.0 } else { 1.0 };
+            Ok(Some(sign * gap * NM_PER_MM as f64))
+        })
+    }
+
+    /// Return the closed segment's closest separation from material in nanometres.
+    /// Contact and overlap return zero, and empty material returns `None`.
+    pub fn segment_gap_nm(&self, a_nm: [f64; 2], b_nm: [f64; 2]) -> Result<Option<f64>> {
+        let a = fractional_point_mm(a_nm)?;
+        let b = fractional_point_mm(b_nm)?;
+        if self.is_empty() {
+            return Ok(None);
+        }
+        guard("planar material segment gap", || {
+            let edges = edges(self)?;
+            let line = BoundaryEdge::Line(a, b);
+            let tolerance = roundoff(&edges, &[line]);
+            let gap = edges.iter().map(|&edge| edge_gap(line, edge, tolerance)).fold(f64::INFINITY, f64::min);
+            // A closed segment with no boundary crossing is either entirely inside or outside.
+            Ok(Some(if gap <= tolerance || strictly_contains(self, a) { 0.0 } else { gap * NM_PER_MM as f64 }))
+        })
+    }
+
+    /// Whether the open segment meets the strict interior of this material.
+    /// A zero-length segment has no interior.
+    pub fn segment_penetrates(&self, a_nm: [f64; 2], b_nm: [f64; 2]) -> Result<bool> {
+        let a = fractional_point_mm(a_nm)?;
+        let b = fractional_point_mm(b_nm)?;
+        if a == b || self.is_empty() {
+            return Ok(false);
+        }
+        guard("planar material segment penetration", || {
+            let edges = edges(self)?;
+            let delta = b - a;
+            let length = norm(delta);
+            let unit = delta / length;
+            let mut cuts = vec![0.0, length];
+            for edge in edges {
+                match edge {
+                    BoundaryEdge::Line(c, d) => {
+                        if let Some(t) = line_intersection_distance(a, unit, c, d) {
+                            cuts.push(t);
+                        } else if cross(unit, c - a) == 0.0 && cross(unit, d - a) == 0.0 {
+                            cuts.extend([dot(unit, c - a), dot(unit, d - a)]);
+                        }
+                    }
+                    BoundaryEdge::Arc(arc) => {
+                        let offset = arc.center - a;
+                        cuts.extend(line_arc_contacts(unit, dot(offset, unit), cross(unit, offset), arc, 0.0).into_iter().flatten());
+                    }
+                }
+            }
+            cuts.retain(|t| (0.0..=length).contains(t));
+            cuts.sort_unstable_by(f64::total_cmp);
+            Ok(cuts.windows(2).any(|pair| {
+                let midpoint = pair[0].midpoint(pair[1]);
+                pair[0] < midpoint && midpoint < pair[1] && strictly_contains(self, a + unit * midpoint)
+            }))
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Arc {
+    center: Vec2,
+    radius: f64,
+    start: f64,
+    sweep: f64,
+}
+
+impl Arc {
+    fn accepts(self, radial: Vec2) -> bool {
+        let angle = radial.y.atan2(radial.x);
+        let delta = ((angle - self.start) * self.sweep.signum()).rem_euclid(TAU);
+        let rounding = 32.0 * f64::EPSILON;
+        delta <= self.sweep.abs() + rounding || TAU - delta <= rounding
+    }
+
+    fn at(self, angle: f64) -> Vec2 {
+        self.center + Vec2::new(angle.cos(), angle.sin()) * self.radius
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BoundaryEdge {
+    Line(Vec2, Vec2),
+    Arc(Arc),
+}
+
+impl BoundaryEdge {
+    fn endpoints(self) -> [Vec2; 2] {
+        match self {
+            Self::Line(a, b) => [a, b],
+            Self::Arc(arc) => [arc.at(arc.start), arc.at(arc.start + arc.sweep)],
+        }
+    }
+
+    fn point_gap(self, point: Vec2) -> f64 {
+        let [a, b] = self.endpoints();
+        match self {
+            Self::Line(_, _) => {
+                let along = b - a;
+                let length = norm(along);
+                let offset = point - a;
+                if length == 0.0 {
+                    return norm(offset);
+                }
+                let unit = along / length;
+                let t = dot(offset, unit);
+                if (0.0..=length).contains(&t) { cross(unit, offset).abs() } else { norm(offset).min(norm(point - b)) }
+            }
+            Self::Arc(arc) => {
+                let radial = point - arc.center;
+                if arc.accepts(radial) { (norm(radial) - arc.radius).abs() } else { norm(point - a).min(norm(point - b)) }
+            }
+        }
+    }
+}
+
+fn edges(regions: &Regions) -> Result<Vec<BoundaryEdge>> {
+    let mut edges = Vec::new();
+    for lp in regions.regions.iter().flat_map(Region2::loops) {
+        let begin = edges.len();
+        for &segment in &lp.segs {
+            edges.push(match segment {
+                Seg2::Line { a, b } => BoundaryEdge::Line(a, b),
+                Seg2::Arc { center, radius, start, sweep } => BoundaryEdge::Arc(Arc { center, radius, start, sweep }),
+                _ => return Err(invalid("planar material gap only supports line and circular-arc boundaries")),
+            });
+        }
+        // The kernel closes a profile with straight joins between unequal adjacent endpoints.
+        let end = edges.len();
+        for index in begin..end {
+            let next = if index + 1 == end { begin } else { index + 1 };
+            let a = edges[index].endpoints()[1];
+            let b = edges[next].endpoints()[0];
+            if a != b {
+                edges.push(BoundaryEdge::Line(a, b));
+            }
+        }
+    }
+    Ok(edges)
+}
+
+fn any_outer_start_inside(source: &Regions, destination: &Regions) -> Result<bool> {
+    for region in &source.regions {
+        let segment = region.outer.segs.first().ok_or_else(|| invalid("planar gap requires a nonempty region boundary"))?;
+        if strictly_contains(destination, solidcore_convert::record_vec2(solidcore_convert::seg2(segment).start())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn strictly_contains(regions: &Regions, point: Vec2) -> bool {
+    let point = solidcore_convert::vec2(point);
+    regions.regions.iter().any(|region| {
+        solidcore_convert::loop2(&region.outer).holds(point) == Some(true)
+            && region.holes.iter().all(|hole| solidcore_convert::loop2(hole).holds(point) == Some(false))
+    })
+}
+
+fn fractional_point_mm(point_nm: [f64; 2]) -> Result<Vec2> {
+    if !point_nm.iter().all(|value| value.abs() <= MAX_LENGTH_NM as f64) {
+        return Err(invalid("coordinate exceeds the supported range"));
+    }
+    Ok(Vec2::new(point_nm[0] / NM_PER_MM as f64, point_nm[1] / NM_PER_MM as f64))
+}
+
+fn norm(a: Vec2) -> f64 {
+    a.x.hypot(a.y)
+}
+
+fn dot(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+fn cross(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+fn perpendicular(a: Vec2) -> Vec2 {
+    Vec2::new(-a.y, a.x)
+}
+
+fn roundoff(a: &[BoundaryEdge], b: &[BoundaryEdge]) -> f64 {
+    let scale = a.iter().chain(b).fold(1.0_f64, |scale, edge| match *edge {
+        BoundaryEdge::Line(a, b) => scale.max(a.x.abs()).max(a.y.abs()).max(b.x.abs()).max(b.y.abs()),
+        BoundaryEdge::Arc(arc) => scale.max(arc.center.x.abs()).max(arc.center.y.abs()).max(arc.radius),
+    });
+    32.0 * f64::EPSILON * scale
+}
+
+fn edge_gap(left: BoundaryEdge, right: BoundaryEdge, tolerance: f64) -> f64 {
+    let [a, b] = left.endpoints();
+    let [c, d] = right.endpoints();
+    let endpoint_gap = right.point_gap(a).min(right.point_gap(b)).min(left.point_gap(c)).min(left.point_gap(d));
+    match (left, right) {
+        (BoundaryEdge::Line(..), BoundaryEdge::Line(..)) => {
+            if line_intersection_distance(a, b - a, c, d).is_some_and(|t| (0.0..=1.0).contains(&t)) {
+                0.0
+            } else {
+                endpoint_gap
+            }
+        }
+        (BoundaryEdge::Line(a, b), BoundaryEdge::Arc(arc)) | (BoundaryEdge::Arc(arc), BoundaryEdge::Line(a, b)) => {
+            line_arc_gap(a, b, arc, tolerance).min(endpoint_gap)
+        }
+        (BoundaryEdge::Arc(a), BoundaryEdge::Arc(b)) => arc_arc_gap(a, b, tolerance).min(endpoint_gap),
+    }
+}
+
+/// Intersection parameter along the first supporting line, clipped to the second segment.
+fn line_intersection_distance(a: Vec2, direction: Vec2, c: Vec2, d: Vec2) -> Option<f64> {
+    let v = d - c;
+    let determinant = cross(direction, v);
+    let offset = c - a;
+    (determinant != 0.0 && (0.0..=1.0).contains(&(cross(offset, direction) / determinant))).then(|| cross(offset, v) / determinant)
+}
+
+fn line_arc_contacts(unit: Vec2, foot: f64, side: f64, arc: Arc, tolerance: f64) -> [Option<f64>; 2] {
+    let h = side.abs();
+    if h > arc.radius + tolerance {
+        return [None; 2];
+    }
+    let half_chord = ((arc.radius - h).max(0.0) * (arc.radius + h)).sqrt();
+    [-half_chord, half_chord].map(|t| arc.accepts(unit * t - perpendicular(unit) * side).then_some(foot + t))
+}
+
+/// Endpoints are considered by the caller. The remaining candidates are circle
+/// intersections and normals to the supporting line whose feet lie on the segment.
+fn line_arc_gap(a: Vec2, b: Vec2, arc: Arc, tolerance: f64) -> f64 {
+    let along = b - a;
+    let length = norm(along);
+    if length == 0.0 {
+        return f64::INFINITY;
+    }
+    let unit = along / length;
+    let center_offset = arc.center - a;
+    let foot = dot(center_offset, unit);
+    let side = cross(unit, center_offset);
+    let h = side.abs();
+    let normal = perpendicular(unit);
+    let mut gap = f64::INFINITY;
+    if line_arc_contacts(unit, foot, side, arc, tolerance).into_iter().flatten().any(|t| (0.0..=length).contains(&t)) {
+        gap = (h - arc.radius).max(0.0);
+    }
+    if (0.0..=length).contains(&foot) {
+        for sign in [-1.0, 1.0] {
+            if arc.accepts(normal * sign) {
+                gap = gap.min((side + arc.radius * sign).abs());
+            }
+        }
+    }
+    gap
+}
+
+/// Nonconcentric interior extrema are circle intersections or lie on the
+/// center axis. Endpoint projections also cover overlapping concentric sweeps.
+fn arc_arc_gap(a: Arc, b: Arc, tolerance: f64) -> f64 {
+    let offset = b.center - a.center;
+    let center_gap = norm(offset);
+    if center_gap == 0.0 {
+        return f64::INFINITY;
+    }
+    let unit = offset / center_gap;
+    let mut gap = f64::INFINITY;
+    let sum = a.radius + b.radius;
+    let difference = (a.radius - b.radius).abs();
+    if (difference - tolerance..=sum + tolerance).contains(&center_gap) {
+        let along = (center_gap + (a.radius - b.radius) * sum / center_gap) * 0.5;
+        let height = ((a.radius - along.abs()).max(0.0) * (a.radius + along.abs())).sqrt();
+        for sign in [-1.0, 1.0] {
+            let from_a = unit * along + perpendicular(unit) * (height * sign);
+            if a.accepts(from_a) && b.accepts(from_a - offset) {
+                gap = (difference - center_gap).max(center_gap - sum).max(0.0);
+            }
+        }
+    }
+    for sign_a in [-1.0, 1.0] {
+        for sign_b in [-1.0, 1.0] {
+            if a.accepts(unit * sign_a) && b.accepts(unit * sign_b) {
+                gap = gap.min((center_gap + sign_b * b.radius - sign_a * a.radius).abs());
+            }
+        }
+    }
+    gap
+}
+
+#[cfg(test)]
+mod tests;

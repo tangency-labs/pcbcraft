@@ -1,4 +1,4 @@
-//! Stop waiting for an open stalled on an unresponsive disk, so the editor and its live clients
+//! Stop waiting for an open or import stalled on an unresponsive disk, so the editor and its live clients
 //! can carry on (#409). Saves are never abandoned: a late write could land after the editor
 //! already reports the project clean, so a stalled save is only escaped by closing.
 
@@ -6,20 +6,26 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use super::{Job, Outcome, ProjectFiles, inspection::Finished};
 
-/// Abandoned opens whose workers may still be running. Each holds a thread blocked in the
+/// Abandoned jobs whose workers may still be running. Each holds a thread blocked in the
 /// file system; past this many, abandoning is refused until one of them ends.
 const MAX_STALLED: usize = 4;
 
-/// The workers of abandoned opens, kept only to count those still running.
+/// The workers of abandoned opens and imports, kept only to count those still running.
 pub(super) type Stalled = Vec<Receiver<Result<Outcome, String>>>;
 
 impl ProjectFiles {
-    /// Whether the running job is an open, which [`Self::abandon`] can release.
+    /// Whether the running job is an open or import, which [`Self::abandon`] can release.
     pub(crate) fn abandonable(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| job.operation == "open")
+        self.job.as_ref().is_some_and(|job| matches!(job.operation, "open" | "import_kicad"))
     }
 
-    /// Stop waiting for the running open and return the notice to show. Its receiver moves to
+    /// The `file.operation.id` of the running open or import that [`Self::abandon`] would
+    /// release, or `None` when no job runs or the running job is a save.
+    pub(crate) fn abandonable_operation(&self) -> Option<u64> {
+        self.abandonable().then_some(self.completed + 1)
+    }
+
+    /// Stop waiting for the running open or import and return the notice to show. Its receiver moves to
     /// the stalled list, so a late result is never adopted; the current project and history are
     /// unchanged. Inspection reports the job `abandoned`. Refused for saves.
     ///
@@ -33,7 +39,7 @@ impl ProjectFiles {
             Some(_) if expected.is_some_and(|id| id != self.completed + 1) => {
                 return Err(format!("File operation {} is no longer running.", expected.unwrap_or_default()));
             }
-            Some(job) if job.operation != "open" => {
+            Some(job) if !matches!(job.operation, "open" | "import_kicad") => {
                 return Err(
                     "A save can't be abandoned while it may still be writing. Wait for it, or close PCBCraft without waiting in the editor.".into()
                 );
@@ -42,11 +48,21 @@ impl ProjectFiles {
         }
         self.release_stalled();
         if self.stalled.len() >= MAX_STALLED {
-            return Err("Too many earlier opens are still stalled. Wait for one to end, or restart PCBCraft.".into());
+            return Err("Too many earlier opens or imports are still stalled. Wait for one to end, or restart PCBCraft.".into());
         }
         let Job { receiver, operation, destination, .. } = self.job.take().ok_or("No file operation is running.")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if operation == "import_kicad"
+            && let Some(cancel) = self.import_cancel.take()
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.stalled.push(receiver);
-        let notice = "Stopped waiting for the open. The current project is unchanged.";
+        let notice = if operation == "import_kicad" {
+            "KiCad import canceled. The current project is unchanged."
+        } else {
+            "Stopped waiting for the open. The current project is unchanged."
+        };
         self.completed += 1;
         self.last = Some(Finished { operation, status: "abandoned", path: destination, error: Some(notice.to_owned()) });
         Ok(notice.to_owned())

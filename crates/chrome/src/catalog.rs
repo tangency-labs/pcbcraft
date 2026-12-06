@@ -148,11 +148,7 @@ pub fn property_form_enabled(
             |_| {},
         );
         publish_form_actions(ui, primary, enabled);
-        for (slot, handle, enabled) in [("dialog:ok", "primary", enabled), ("dialog:cancel", "cancel", true)] {
-            if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
-                crate::automation::region(ui, format!("{scope}:{handle}"), rect, enabled);
-            }
-        }
+        publish_scoped_actions(ui, scope, enabled);
         result
     });
     let (closed, action) = modal.inner;
@@ -235,13 +231,24 @@ pub(crate) fn form_header(ui: &mut Ui, title: &str) -> (Rect, bool) {
 
 /// Keep shared window actions fixed around a bounded page editor. Navigation, validation
 /// and page scrolling fit inside the body while the caller controls primary action availability.
-pub fn settings_form(ctx: &egui::Context, title: &str, primary: &str, enabled: bool, add: impl FnOnce(&mut Ui)) -> FormAction {
-    settings_form_width(ctx, title, Tokens::get().form_card_width * 4., primary, enabled, add)
+/// The footer buttons are live targets `{scope}:primary` and `{scope}:cancel`, beside their
+/// generic `button:<label>` names.
+pub fn settings_form(ctx: &egui::Context, scope: &str, title: &str, primary: &str, enabled: bool, add: impl FnOnce(&mut Ui)) -> FormAction {
+    settings_form_width(ctx, scope, title, Tokens::get().form_card_width * 4., primary, enabled, add)
 }
 
-/// Use shared settings chrome with a content-appropriate maximum width; the footer and
-/// resize-settling behavior remain identical to the ordinary board setup form.
-pub fn settings_form_width(ctx: &egui::Context, title: &str, width: f32, primary: &str, enabled: bool, add: impl FnOnce(&mut Ui)) -> FormAction {
+/// Use shared settings chrome with a content-appropriate maximum width; the footer, its
+/// `{scope}:primary`/`{scope}:cancel` targets and resize-settling behavior remain identical to
+/// the ordinary board setup form.
+pub fn settings_form_width(
+    ctx: &egui::Context,
+    scope: &str,
+    title: &str,
+    width: f32,
+    primary: &str,
+    enabled: bool,
+    add: impl FnOnce(&mut Ui),
+) -> FormAction {
     let t = Tokens::get();
     let id = egui::Id::unique("board_setup_form");
     // The backing Area positions using its previous size. Schedule one settling frame when
@@ -276,6 +283,7 @@ pub fn settings_form_width(ctx: &egui::Context, title: &str, width: f32, primary
             ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             let action = kit::footer(ui, primary, "Cancel", enabled, kit::Footer::default());
             publish_form_actions(ui, primary, enabled);
+            publish_scoped_actions(ui, scope, enabled);
             action
         })
     });
@@ -288,6 +296,16 @@ fn publish_form_actions(ui: &Ui, primary: &str, enabled: bool) {
     for (label, slot, enabled) in [(primary, "dialog:ok", enabled), ("Cancel", "dialog:cancel", true)] {
         if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
             crate::automation::region(ui, format!("button:{label}"), rect, enabled);
+        }
+    }
+}
+
+/// Name the shared footer's primary and Cancel buttons `{scope}:primary` and `{scope}:cancel`,
+/// so a host can address one form's actions when several forms share button labels.
+fn publish_scoped_actions(ui: &Ui, scope: &str, enabled: bool) {
+    for (slot, handle, enabled) in [("dialog:ok", "primary", enabled), ("dialog:cancel", "cancel", true)] {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+            crate::automation::region(ui, format!("{scope}:{handle}"), rect, enabled);
         }
     }
 }
@@ -519,7 +537,7 @@ mod tests {
         let frame = |size| {
             let mut output =
                 ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() }, |ui| {
-                    settings_form(ui.ctx(), "Rules", "Save class", false, |ui| {
+                    settings_form(ui.ctx(), "dialog:rules", "Rules", "Save class", false, |ui| {
                         ui.label("Class name");
                     });
                 });

@@ -162,14 +162,15 @@ impl Session {
             if appearance == saved_appearance && additions.is_empty() && saved.is_none_or(|record| record.class_bindings == bindings) {
                 continue;
             }
+            let records = Arc::make_mut(&mut registry.records);
             let record = if let Some(id) = existing {
-                registry.records.iter_mut().find(|record| record.id == id).ok_or_else(|| CommandError::NotFound("Missing net identity.".into()))?
+                records.iter_mut().find(|record| record.id == id).ok_or_else(|| CommandError::NotFound("Missing net identity.".into()))?
             } else {
                 let ClassTarget::Derived { anchor } = target else {
                     return Err(CommandError::InvalidParams("A derived net needs a current anchor.".into()));
                 };
-                let id = allocate(registry.records.len(), &mut ids)?;
-                registry.records.push_mut(graph.networks[network].record(id, Some(anchor)).map_err(CommandError::InvalidParams)?)
+                let id = allocate(records.len(), &mut ids)?;
+                records.push_mut(graph.networks[network].record(id, Some(anchor)).map_err(CommandError::InvalidParams)?)
             };
             bindings.extend(additions.into_iter().map(|class| ClassBinding { class: *class, origin: record.id }));
             bindings.sort();
@@ -185,7 +186,7 @@ impl Session {
         if !candidate.has_sheet_occurrences() {
             candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
         }
-        registry.records.sort_by_key(|record| record.id);
+        Arc::make_mut(&mut registry.records).sort_by_key(|record| record.id);
         candidate.net_registry = Arc::new(registry);
         candidate.net_registry.validate(&candidate).map_err(CommandError::InvalidParams)?;
         self.change(candidate)

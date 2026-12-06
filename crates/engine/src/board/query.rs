@@ -261,6 +261,9 @@ fn net_catalog(board: BoardView<'_>) -> (Catalog<usize>, Memberships) {
             }
         }
     }
+    for (member, name) in project.board.local_nets.names() {
+        catalog.insert(name, member);
+    }
     let referenced: BTreeSet<_> = board
         .vias()
         .iter()

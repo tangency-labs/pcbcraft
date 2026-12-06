@@ -372,7 +372,7 @@ impl PcbApp {
                     cancel = controls::button(ui, "Cancel").clicked();
                 });
             }
-            close = controls::button(ui, "Close").clicked();
+            close = controls::named_button(ui, true, "Close", crate::dialog_target!("component_table", "close")).clicked();
         });
         if cancel {
             table.preview = None;

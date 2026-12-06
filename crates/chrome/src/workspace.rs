@@ -306,6 +306,9 @@ pub struct Workspaces<'a> {
     pub entries: &'a [Workspace<'a>],
     pub footer: &'a str,
     pub native_windows: bool,
+    /// The key that opens command search. `Some` puts the compact Search commands control at
+    /// the right end of the ribbon's tab row, showing this key; `None` leaves it out.
+    pub search: Option<egui::KeyboardShortcut>,
 }
 
 /// How a chosen workspace is presented; document state remains owned by the application.
@@ -328,6 +331,8 @@ pub struct WorkspacePick {
 pub struct RibbonResponse {
     pub workspace: Option<WorkspacePick>,
     pub quick: Option<usize>,
+    /// The Search commands control was clicked; the host opens command search.
+    pub search: bool,
     /// Paint slot the host completes with the current pane grids after drawing the workspace.
     pub background: Option<RibbonBackground>,
 }
@@ -357,8 +362,9 @@ impl RibbonBackground {
 /// index of the one shown; clicking another tab selects it. `add` draws the actions of the tab
 /// shown, whose index it receives, including a tab clicked this frame. The workspace tile yields
 /// space to longer tab lists at narrow widths; actions scroll with a gutter below the captions.
-/// Narrow headers tighten and wrap tabs; quick controls yield when space runs out and on View,
-/// which holds their full controls. Extra header rows reserve space above the action strip.
+/// Narrow headers tighten and wrap tabs. Search commands sits at the right end of the tab row, with the quick
+/// controls beside it; when tabs leave too little room, both move to a row of their own, so
+/// neither is ever hidden. Extra header rows reserve space above the action strip.
 ///
 /// The workspace tile returns a workspace/placement request. Picking the current row closes
 /// the picker; the split and window icons within its card create another view.
@@ -413,6 +419,11 @@ pub fn ribbon_with_controls(
 ) -> RibbonResponse {
     let RibbonLayout { workspaces, quick, pinned_fields, controls_label } = layout;
     let t = Tokens::get();
+    // Search and the quick controls share the tab row's right end; they always keep the room of
+    // a compact search and every quick control, wrapping onto their own row when tabs take it.
+    let search_shortcut = workspaces.search.map(|shortcut| ui.ctx().format_shortcut(&shortcut));
+    let quick_width = quick.len() as f32 * (t.space_24 + ui.spacing().item_spacing.x);
+    let trailing_min = quick_width + if search_shortcut.is_some() { solidcraft_ui_kit::CommandSearch::compact_width(t.space_24) } else { 0.0 };
     let wide = ui.available_width() >= 600.0;
     let tab_gap = if wide { t.space_6 } else { t.space_2 };
     let tab_padding = if wide { t.space_8 } else { t.space_4 };
@@ -421,7 +432,8 @@ pub fn ribbon_with_controls(
         .map(|title| {
             ui.painter().layout_no_wrap((*title).to_owned(), FontId::proportional(t.font_body), t.text).size().x + 2.0 * tab_padding + tab_gap
         })
-        .sum::<f32>();
+        .sum::<f32>()
+        + trailing_min;
     let tab_room = (ui.available_width() - if wide { WORKSPACE_WIDTH + t.space_8 * 5.0 } else { t.space_8 * 4.0 }).max(1.0);
     let extra_tab_rows = (tab_width / tab_room).ceil().max(1.0) - 1.0;
     let field_width = t.control_height * 6.0;
@@ -450,6 +462,7 @@ pub fn ribbon_with_controls(
         .show(ui, |ui| {
             let mut picked = None;
             let mut quick_pick = None;
+            let mut searched = false;
             ui.horizontal_top(|ui| {
                 let spacing = ui.spacing().item_spacing;
                 if compact_shell {
@@ -485,10 +498,14 @@ pub fn ribbon_with_controls(
                             if wide {
                                 crate::controls::enabled_button(ui, false, "+").on_disabled_hover_text("Ribbon customization is not available yet.");
                             }
+                            if ui.available_width() < trailing_min {
+                                ui.end_row();
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let show_quick = tabs.get(*tab) != Some(&"View")
-                                    && ui.available_width() >= quick.len() as f32 * (t.space_24 + ui.spacing().item_spacing.x);
-                                for (index, tool) in quick.iter().enumerate().rev().filter(|_| show_quick) {
+                                if let Some(shortcut) = &search_shortcut {
+                                    searched = ribbon_search(ui, shortcut, quick_width);
+                                }
+                                for (index, tool) in quick.iter().enumerate().rev() {
                                     let (_, rect) = ui.allocate_space(vec2(t.space_24, t.space_24));
                                     let response = crate::controls::glyph_target_with_hover(
                                         ui,
@@ -593,7 +610,7 @@ pub fn ribbon_with_controls(
                     picked = picker(ui, &tile, workspaces, !was_open);
                 }
             });
-            (picked, quick_pick)
+            (picked, quick_pick, searched)
         });
     if compact_shell {
         // The joined ribbon's only outline is its edge against the canvas.
@@ -602,8 +619,31 @@ pub fn ribbon_with_controls(
     RibbonResponse {
         workspace: panel.inner.0,
         quick: panel.inner.1,
+        search: panel.inner.2,
         background: Some(RibbonBackground { area: panel.response.rect, painter, shape: background }),
     }
+}
+
+/// Draw the compact Search commands control at the ribbon's right end, showing `shortcut`. It
+/// shows its hint where the row has room for it beside `reserved` (the quick controls), else just
+/// the magnifier. While command search is open in this window the control leaves its place empty
+/// for the expanded field ([`crate::controls::command_search_popup`]). Returns a click on it.
+fn ribbon_search(ui: &mut Ui, shortcut: &str, reserved: f32) -> bool {
+    use solidcraft_ui_kit::CommandSearch;
+    let t = Tokens::get();
+    let full = CommandSearch::closed_width(ui.ctx(), Some(shortcut));
+    let width = if ui.available_width() >= full + reserved { full } else { CommandSearch::compact_width(t.space_24) };
+    let (_, rect) = ui.allocate_space(vec2(width, t.space_24));
+    crate::controls::set_command_search_anchor(ui.ctx(), rect);
+    if crate::controls::command_search_open_here(ui.ctx()) {
+        return false;
+    }
+    let enabled = ui.is_enabled();
+    let response = ui.interact(rect, ui.scope_id().with("ribbon_search"), Sense::click()).on_hover_text(format!("Search commands ({shortcut})"));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "Search commands"));
+    crate::controls::paint_command_search_closed(ui, rect, shortcut, enabled && (response.hovered() || response.has_focus()));
+    crate::automation::publish(ui, &response, "toolbar:search");
+    response.clicked()
 }
 
 /// Draw the workspace tile: the accent rule, icon, workspace name and a "Workspace" caption with
@@ -1172,6 +1212,15 @@ pub fn layer_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
     let selected = options.iter().find(|(option, _, _)| option == value);
     let selected_name = selected.map_or("Layer", |(_, name, _)| *name);
     let mut response = solidcraft_ui_kit::bounded_dropdown_menu(ui, label, "", ui.available_width(), |ui| {
+        // The toolkit caps the popup at the trigger width; widen it to the longest row, within the
+        // viewport, so a long authored name is not cut in the open list.
+        let longest = options.iter().map(|(_, name, _)| ui.painter().layout_job(layer_choice_label(ui, name)).size().x).fold(0.0_f32, f32::max);
+        let room = (ui.ctx().content_rect().width() - Tokens::get().space_24 * 2.0).max(0.0);
+        let row_width = (longest + ui.spacing().button_padding.x * 2.0).min(room);
+        if row_width > ui.max_rect().width() {
+            ui.set_max_width(row_width);
+            ui.set_min_width(row_width);
+        }
         describe_scroll_viewport(ui);
         for (option, name, color) in options {
             let text = layer_choice_label(ui, name);
@@ -1185,6 +1234,9 @@ pub fn layer_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
     let mut text = layer_choice_label(ui, selected_name);
     text.wrap.max_width = (text_rect.width() - t.space_24).max(0.0);
     text.wrap.max_rows = 1;
+    // Elide within a word too: a one-word name wider than the field ("Bottom") would otherwise
+    // wrap whole onto the cut-off second row and leave the visible row empty.
+    text.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(text);
     ui.painter().with_clip_rect(text_rect).galley(pos2(text_rect.left(), text_rect.center().y - galley.size().y / 2.0), galley, t.text);
     if let Some((_, _, color)) = selected {
@@ -1225,8 +1277,21 @@ fn layer_choice_patch(ui: &Ui, rect: Rect, color: Color32) {
 /// Compact fields place the caption above the control for a wrapping persistent settings row.
 /// The caption uses the rendered control's center, including any host-imposed size constraints.
 pub fn ribbon_field(ui: &mut Ui, title: &str, compact: bool, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+    ribbon_field_with_extra_width(ui, title, compact, 0.0, add)
+}
+
+/// A [`ribbon_field`] widened by `extra_controls` control heights, for a field whose control
+/// shares its slot with a companion button or shows long names, such as the active layer
+/// picker beside its **Color…** button. Negative values are treated as zero.
+pub fn ribbon_field_with_extra_width(
+    ui: &mut Ui,
+    title: &str,
+    compact: bool,
+    extra_controls: f32,
+    add: impl FnOnce(&mut Ui) -> Response,
+) -> Response {
     let t = Tokens::get();
-    let width = t.control_height * if compact { 5.5 } else { 6.0 };
+    let width = t.control_height * (if compact { 5.5 } else { 6.0 } + extra_controls.max(0.0));
     let height =
         if compact { t.control_height + t.font_small + t.space_8 } else { RIBBON_TOOL_HEIGHT + RIBBON_CAPTION_GAP + t.font_small + t.space_4 };
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());

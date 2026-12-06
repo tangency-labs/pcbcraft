@@ -193,6 +193,7 @@ async fn query_memberships_async(
                     guard.lands.extend(lands_from_footprints(view.footprints_range(next, count)));
                     guard.next = next.saturating_add(count);
                     if guard.next >= project.board.footprints.len() {
+                        guard.lands.iter().try_for_each(Land::validate_material).map_err(CommandError::Unavailable)?;
                         let ready = Arc::new(std::mem::take(&mut guard.lands));
                         guard.ready = Some(ready.clone());
                         Some(ready)
@@ -216,13 +217,14 @@ async fn query_memberships_async(
         yield_unit().await;
     }
     builder.begin_pad_contacts();
+    builder.install_direct_pad_ties(&lands, &DirectPadTies::capture(view));
     while !builder.step_pads(lands.len(), 1) {
         yield_unit().await;
     }
     let (_, members) = builder.finish(&lands, tracks, vias);
     yield_unit().await;
     let items = CopperItems { lands: &lands, tracks, vias, arcs: &[] };
-    let intrinsic = node_membership_async(project, &lands, tracks.len(), vias, intent).await;
+    let intrinsic = node_membership_async(project, view, &lands, tracks, vias, intent).await;
     let mut membership = BTreeMap::new();
     for nodes in &members {
         yield_unit().await;
@@ -245,29 +247,47 @@ async fn query_memberships_async(
 
 /// Compute intrinsic pad and active-via net membership in bounded units, matching
 /// `via_nets::node_membership_with_arcs` for linear copper.
-async fn node_membership_async(project: &Project, lands: &[Land], tracks: usize, vias: &[Via], memberships: &Memberships) -> Vec<Option<usize>> {
+async fn node_membership_async(
+    project: &Project,
+    view: BoardView<'_>,
+    lands: &[Land],
+    tracks: &[Track],
+    vias: &[Via],
+    memberships: &Memberships,
+) -> Vec<Option<usize>> {
     let accepted = project.board.baseline.as_ref().map(|b| b.terminal_net_index());
     let graph = accepted.is_none().then(|| project.electrical_connectivity());
-    let mut intrinsic = Vec::with_capacity(lands.len() + tracks + vias.len());
+    let jumpers = super::super::pad_groups::accepted_jumpers(view);
+    let local = &project.board.local_nets;
+    let mut intrinsic = Vec::with_capacity(lands.len() + tracks.len() + vias.len());
     for land in lands {
         yield_unit().await;
-        let net = super::super::Pad::parse(&land.key.0, &land.key.1).and_then(|pad| project.board.component_pin_for(pad)).and_then(
-            |(component, terminal)| {
+        let net = super::super::Pad::parse(&land.key.0, &land.key.1).and_then(|pad| {
+            if let Some((member, _)) = local.pad(pad) {
+                return Some(member);
+            }
+            let assigned = project.board.component_pin_for(pad).and_then(|(component, terminal)| {
                 if let Some(accepted) = &accepted {
                     accepted.get(&(component, terminal)).copied()
                 } else {
                     graph.as_ref()?.net_index_for(project.component_terminal(component, terminal)?)
                 }
-            },
-        );
+            });
+            assigned.or_else(|| jumpers.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net))
+        });
         intrinsic.push(net);
     }
-    intrinsic.resize(lands.len() + tracks, None);
+    for track in tracks {
+        yield_unit().await;
+        intrinsic.push(local.copper(track.id));
+    }
     for via in vias {
         yield_unit().await;
-        let net = via
-            .net_assignment
-            .and_then(|address| (project.via_net_state(address) == "active").then(|| memberships.ids.get(&address.net).copied()).flatten());
+        let net = if let Some(address) = via.net_assignment {
+            (project.via_net_state(address) == "active").then(|| memberships.ids.get(&address.net).copied()).flatten()
+        } else {
+            local.copper(via.id)
+        };
         intrinsic.push(net);
     }
     intrinsic
