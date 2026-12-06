@@ -762,12 +762,17 @@ launch `target/debug/pcbcraft-cli` with arguments
 repository as its working directory. Use `.exe` on Windows. Running that command
 in a terminal waits for MCP input; it is not an interactive command prompt.
 Headless edits change only that process's in-memory session. They do not edit an
-open GUI window or save back to the file. To keep the result, call `execute` with
+open GUI window, and nothing is written until you save. `{"command":"file.save","params":{}}`
+writes the edits back to the opened project, leaving unchanged files byte for byte
+as they were; it is refused, and writes nothing, if the project changed on disk since
+the session opened it. Point `--project` at your own copy rather than the checked-in
+example before saving in place. To keep the result as a new project instead, call
+`execute` with
 `{"command":"file.save_as","params":{"path":"/absolute/path/copy","format":"folder"}}`
 (or `"format":"archive"` for a `.pc` file). It writes a new project there and
 refuses existing destinations; the opened project stays unchanged. For a review
 that must not edit even that snapshot, add `--read-only` to the headless arguments. See
-[headless MCP](automation/headless-mcp.md#save-a-headless-copy) for saving, and for scope discovery and refusal details.
+[headless MCP](automation/headless-mcp.md#save-a-headless-session) for saving, and for scope discovery and refusal details.
 
 To read back a connectivity export, call `execute` with
 `{"command":"project.export_netlist","params":{}}`. Take the text from
@@ -1024,7 +1029,8 @@ file contents and save behavior.
 Choose **Parts Library** in the workspace picker, or **Libraries → Sources**. Select a
 library and Type in Browser, search its items, and select a row for Preview.
 **Add library** opens a folder or bundle; desktop bundles install into a new
-folder. Remove leaves files intact, while Delete moves an eligible folder to
+folder. On desktop, an empty folder offers **Create a library here**, which asks
+for the library name, ID and license before writing anything. Remove leaves files intact, while Delete moves an eligible folder to
 system trash after confirmation. In the browser, added libraries need reopening
 after a reload. Projects keep their pinned copies. See the
 [native source guide](libraries/native-library-sources.md) for limits and source diagnostics.
