@@ -135,7 +135,9 @@ its spoke width is still accepted, but Properties shows a warning beside the
 field and fill inspection lists it under the zone's `warnings` with reason
 `min_width_exceeds_spoke_width`. The warning compares the zone's own spoke
 width; a pad or footprint override wider than the minimum width keeps that
-pad's spokes. The width is set per zone; fabrication
+pad's spokes. It says export can remove the other spokes rather than that it
+will: on an island trimmed with a smaller radius, a spoke up to 6 µm narrower
+than the width can remain. The width is set per zone; fabrication
 settings have no board-wide default. The default of 0 writes the fill exactly
 as shown.
 
