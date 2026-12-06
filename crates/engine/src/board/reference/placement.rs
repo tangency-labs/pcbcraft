@@ -6,7 +6,7 @@
 //! footprint body as seen on the board (above, below, left, right), keeping the gap that the
 //! automatic reference anchor leaves above the pads and outline, and adopts the first clear side.
 //! When every side is blocked, the reference stays where it is.
-use super::super::{DEFAULT_REFERENCE_OFFSET, view::FootprintView};
+use super::super::{DEFAULT_REFERENCE_OFFSET, drc::Outline, view::FootprintView};
 use crate::{CommandError, Project, Session, schematic::Point};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
@@ -132,26 +132,13 @@ fn crosses(area: Box2, a: Point, b: Point) -> bool {
     low < high
 }
 
-/// Whether the point lies inside the outline `edges` by the even-odd rule, so a concave notch
-/// or a cutout counts as outside. Edges of every outline drawing take part together, so an
-/// outline drawn as separate segments still encloses its area.
-fn inside(edges: &[(Point, Point)], x: f64, y: f64) -> bool {
-    let mut inside = false;
-    for &(a, b) in edges {
-        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
-        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
-            inside = !inside;
-        }
-    }
-    inside
-}
-
 /// Everything a candidate reference box is tested against.
 struct Scene {
     obstacles: Vec<Obstacle>,
     /// Bounding box of the board outline, when the board has one.
     edge_bounds: Option<Box2>,
-    edges: Vec<(Point, Point)>,
+    /// The resolved Board Outline, as DRC and fabrication see it.
+    outline: Outline,
     gap: i64,
 }
 
@@ -165,12 +152,14 @@ impl Scene {
         {
             return false;
         }
-        if self.edges.iter().any(|&(a, b)| crosses(area, a, b)) {
+        if self.outline.edges.iter().any(|edge| crosses(area, edge.start, edge.end)) {
             return false;
         }
-        // A box that crosses no edge lies wholly on one side of the outline, so its center
-        // tells whether it sits in a concave notch or a cutout instead of on the board.
-        if !self.edges.is_empty() && !inside(&self.edges, (area[0] as f64 + area[2] as f64) / 2.0, (area[1] as f64 + area[3] as f64) / 2.0) {
+        // A box that crosses no edge lies wholly on one side of every closed outline, so its
+        // center tells whether it sits in a concave notch or a cutout instead of on the board.
+        // Open outline paths only block crossings; they never decide which side is inside.
+        let center = Point { x_nm: (area[0] + area[2]).div_euclid(2), y_nm: (area[1] + area[3]).div_euclid(2) };
+        if !self.outline.polygons.is_empty() && !self.outline.on_board(center) {
             return false;
         }
         !self.obstacles.iter().any(|obstacle| {
@@ -221,21 +210,13 @@ fn tidied(
     let board = project.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board ID".into()))?;
     super::super::transform::require_unlocked_placements(project, ids.iter().map(|&id| project.board.placement(id)))?;
     let views: Vec<FootprintView<'_>> = board.footprints().collect();
-    // The resolved profile includes footprint-owned cutouts and outline paths, as DRC and
-    // fabrication see them; an invalid footprint profile falls back to the authored outline.
-    let edges: Vec<(Point, Point)> = board
-        .profile_drawings()
-        .unwrap_or_else(|_| board.authored_outline())
-        .into_iter()
-        .flat_map(|drawing| {
-            let closing = drawing.closed.then(|| drawing.points.last().copied().zip(drawing.points.first().copied())).flatten();
-            drawing.points.windows(2).map(|pair| (pair[0], pair[1])).chain(closing).collect::<Vec<_>>()
-        })
-        .collect();
+    // The resolved profile includes footprint-owned cutouts and outline paths, with the closed-board
+    // containment rule DRC and fabrication use.
+    let outline = board.outline_edges();
     let mut scene = Scene {
         obstacles: Vec::new(),
         edge_bounds: board.outline_bounds().map(|(min, max)| [min.x_nm, min.y_nm, max.x_nm, max.y_nm]),
-        edges,
+        outline,
         gap: board.silkscreen().pad_clearance_nm,
     };
     for view in &views {

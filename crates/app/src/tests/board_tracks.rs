@@ -2958,16 +2958,58 @@ fn modify_menu_tidies_reference_text_in_one_undo_step() {
     h.run();
     assert_eq!(h.state().message, None);
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    click(&mut h, "Modify menu");
-    assert!(h.get_by_label("Tidy Reference Text").accesskit_node().is_disabled(), "tidying needs a selected footprint");
-    h.key_press(Key::Escape);
+    // Drive the ribbon as a live client does: discover named targets, then send named input.
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
     h.run();
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let input = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| {
+        command(h, id, params);
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut events = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut events);
+            *h.input_mut() = events;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                h.run();
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    const MENU: &str = "toolbar:Modify:menu";
+    const TIDY: &str = "toolbar:Modify:menu:Tidy Reference Text";
+    let enabled = |h: &mut Harness<'_, PcbApp>, handle: &str| -> Option<bool> {
+        let targets = command(h, "ui.handles", json!({"window":0,"prefix":"toolbar:Modify:"}));
+        targets["handles"].as_array().unwrap().iter().find(|target| target["name"] == handle).map(|target| target["enabled"] == true)
+    };
+    assert_eq!(enabled(&mut h, MENU), Some(true));
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
+    assert_eq!(enabled(&mut h, TIDY), Some(false), "tidying needs a selected footprint");
+    input(&mut h, "ui.key", json!({"window":0,"key":"Escape"}));
+    assert_eq!(enabled(&mut h, TIDY), None, "Escape closes the menu");
     h.state_mut().views.active.board.selection = BTreeSet::from([first.clone()]);
     h.run();
     let revision = h.state().session.revision();
-    click(&mut h, "Modify menu");
-    click(&mut h, "Tidy Reference Text");
-    h.run();
+    enabled(&mut h, MENU);
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
+    assert_eq!(enabled(&mut h, TIDY), Some(true));
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":TIDY}}));
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1, "one edit");
     assert!(reference_box(&h, &first)[1] > at.y_nm, "the reference moved below the footprint");

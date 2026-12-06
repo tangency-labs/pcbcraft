@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    SET_FOOTPRINT_REFERENCE_OFFSET, SET_FOOTPRINT_TRANSFORM,
+    ADD_DRAWING, SET_FOOTPRINT_REFERENCE_OFFSET, SET_FOOTPRINT_TRANSFORM,
     board::track::tests::{routed_fixture, view},
     persistence::encode_documents,
 };
@@ -203,17 +203,46 @@ fn edge_crossing_ignores_touching() {
     assert!(!crosses(area, Point { x_nm: 20, y_nm: 0 }, Point { x_nm: 20, y_nm: 10 }));
 }
 
+/// Add one Board Outline drawing through the shared drawing command, in millimetres.
+fn outline_path(session: &mut Session, corners: &[(i64, i64)], closed: bool) {
+    let layer = view(session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let points: Vec<Point> = corners.iter().map(|&(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 }).collect();
+    session.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":closed,"expected_revision":session.revision()})).unwrap();
+}
+
 /// A box in a concave notch of the outline crosses no edge and lies within the outline's bounds,
 /// yet is off the board; boxes on the board, including one touching an edge, stay clear.
 #[test]
 fn a_concave_notch_is_off_the_board() {
-    let corners = [(0, 0), (10, 0), (10, 10), (6, 10), (6, 4), (0, 4)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
-    let edges = (0..corners.len()).map(|i| (corners[i], corners[(i + 1) % corners.len()])).collect();
-    let scene = Scene { obstacles: Vec::new(), edge_bounds: Some([0, 0, 10, 10]), edges, gap: 0 };
-    assert!(!scene.clear("footprint-1", false, [1, 6, 3, 8]), "the notch is outside");
-    assert!(scene.clear("footprint-1", false, [7, 6, 9, 8]));
-    assert!(scene.clear("footprint-1", false, [1, 1, 3, 3]));
-    assert!(scene.clear("footprint-1", false, [6, 5, 8, 7]), "touching the notch edge is allowed");
+    let mut session = routed_fixture();
+    outline_path(&mut session, &[(0, 0), (10, 0), (10, 10), (6, 10), (6, 4), (0, 4)], true);
+    let board = view(&session);
+    let edge_bounds = board.outline_bounds().map(|(min, max)| [min.x_nm, min.y_nm, max.x_nm, max.y_nm]);
+    let scene = Scene { obstacles: Vec::new(), edge_bounds, outline: board.outline_edges(), gap: 0 };
+    let mm = |b: Box2| b.map(|v| v * 1_000_000);
+    assert!(!scene.clear("footprint-1", false, mm([1, 6, 3, 8])), "the notch is outside");
+    assert!(scene.clear("footprint-1", false, mm([7, 6, 9, 8])));
+    assert!(scene.clear("footprint-1", false, mm([1, 1, 3, 3])));
+    assert!(scene.clear("footprint-1", false, mm([6, 5, 8, 7])), "touching the notch edge is allowed");
+}
+
+/// An open Board Outline path inside a closed board does not flip which side counts as inside:
+/// the reference moves below the part exactly as it does without the path.
+#[test]
+fn an_open_outline_path_does_not_flip_the_inside_test() {
+    let (mut plain, a, _) = crowded();
+    crate::board::drc::tests::outline_square(&mut plain, -10, -10, 60);
+    tidy(&mut plain, &[&a], None).unwrap();
+    let expected = reference_box(&plain, &a);
+    assert!(expected[1] > 0, "without the path the reference goes below: {expected:?}");
+
+    let (mut session, a, _) = crowded();
+    crate::board::drc::tests::outline_square(&mut session, -10, -10, 60);
+    outline_path(&mut session, &[(5, -5), (5, 5)], false);
+    let revision = session.revision();
+    tidy(&mut session, &[&a], None).unwrap();
+    assert_eq!(session.revision(), revision + 1, "one edit");
+    assert_eq!(reference_box(&session, &a), expected, "the open path leaves the choice unchanged");
 }
 
 /// Parse a footprint address used by these tests.

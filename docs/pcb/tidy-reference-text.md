@@ -22,8 +22,9 @@ clearance from every pad on its side of the board, including through-hole pads
 and the footprint's own pads, does not overlap another reference on that side,
 and lies inside the board outline without crossing it. The outline is the
 one DRC and fabrication use, so concave notches, drawn cut-outs and cut-outs
-that footprints carry count as off the board. A board without an outline has
-no edge to check.
+that footprints carry count as off the board. Open outline paths block a
+position that crosses them but never decide which side is inside. A board
+without an outline has no edge to check.
 
 The chosen position is saved as the footprint's reference offset, the same
 value that dragging the reference or `pcb.set_footprint_reference_offset`
