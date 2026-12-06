@@ -2,7 +2,8 @@
 
 use crate::{
     CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
-    PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command,
+    INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text,
+    command,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -101,6 +102,7 @@ pub fn is_read_command(id: &str) -> bool {
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
+            | INSPECT_PAD_OPENINGS
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES

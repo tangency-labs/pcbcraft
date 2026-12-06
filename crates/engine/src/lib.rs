@@ -48,7 +48,7 @@ pub mod wire;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
-pub use board::fabrication::EXPORT_FABRICATION;
+pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -3232,6 +3232,16 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: INSPECT_PAD_OPENINGS,
+        title: "Inspect Pad Openings",
+        summary: "Report the addressed pad's resolved mask and paste openings for one board side, including provenance, geometry, area and paste coverage. Edits nothing.",
+        params: &[
+            BOARD,
+            Param { name: "target", required: true, summary: "Placed footprint ID and physical pad number", kind: ParamKind::PadAddress },
+            Param { name: "side", required: true, summary: "Physical board side: front or back", kind: ParamKind::BoardSide },
+        ],
+    },
+    Command {
         id: netlist::EXPORT_BOARD_NETLIST,
         title: "Export Board Netlist",
         summary: "Generate the board's accepted components, packages, terminal pads and nets as versioned JSON. Unapplied connectivity changes are reported as findings; reference and value follow the live component. Edits nothing; execute returns the file's name and text and any findings.",
@@ -4439,6 +4449,7 @@ impl Session {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
+            | INSPECT_PAD_OPENINGS
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
             | ADD_VIA
@@ -4686,6 +4697,10 @@ impl Session {
         if id == EXPORT_FABRICATION {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"fabrication":self.fabrication_report(params)?}));
+        }
+        if id == INSPECT_PAD_OPENINGS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"openings":self.pad_opening_report(params)?}));
         }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
@@ -5022,8 +5037,8 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | INSPECT_PAD_OPENINGS);
         if check_copper_geometry
             && !matches!(
                 id,
@@ -5095,6 +5110,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
+                | INSPECT_PAD_OPENINGS
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
                 | ADD_VIA
@@ -5503,6 +5519,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            INSPECT_PAD_OPENINGS => {
+                self.pad_opening_report(params)?;
             }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {

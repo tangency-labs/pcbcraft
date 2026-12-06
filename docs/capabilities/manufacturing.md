@@ -19,7 +19,9 @@
   files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
-  text, the resolved origin and member integrity metadata.
+  text, the resolved origin and member integrity metadata. The [pad-opening query](../manufacturing/fabrication-mcp.md#inspect-a-pads-openings)
+  reports resolved mask and paste openings (including windowed paste), provenance, analytic area
+  and paste coverage for one placed pad and board side without generating files.
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
