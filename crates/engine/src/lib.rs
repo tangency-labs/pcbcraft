@@ -47,7 +47,7 @@ pub mod sheet_text;
 pub mod sheets;
 pub mod wire;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
-pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
+pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::EXPORT_FABRICATION;
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
@@ -242,6 +242,12 @@ enum ParamKind {
     DrawingPoints,
     BoardDrawingText,
     DrawingId,
+    /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
+    OutlineCornerStyle,
+    /// Positive corner distance/size in integer nanometres.
+    OutlineCornerSize,
+    /// Optional non-empty list of unique 0-based corner vertex indices on a closed outline.
+    OutlineCorners,
     TrackPath,
     PreviousRoute,
     TrackWidth,
@@ -472,6 +478,15 @@ impl ParamKind {
                 }})
             }
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
+            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
+            Self::OutlineCornerSize => json!({"type":"integer","minimum":1,"maximum":crate::schematic::MAX_CENTER_NM}),
+            Self::OutlineCorners => json!({
+                "type":"array",
+                "minItems":1,
+                "maxItems":board::drawing::MAX_FILLED_POINTS,
+                "uniqueItems":true,
+                "items":{"type":"integer","minimum":0,"maximum":board::drawing::MAX_FILLED_POINTS - 1}
+            }),
             Self::TrackId => non_nil_uuid_schema(),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
@@ -1059,6 +1074,22 @@ impl ParamKind {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
             }
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
+            Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
+            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
+            Self::OutlineCornerSize if value.as_i64().is_some_and(|n| (1..=crate::schematic::MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::OutlineCornerSize => Err("must be a positive integer in nanometers within board coordinate bounds"),
+            Self::OutlineCorners => value
+                .as_array()
+                .filter(|indices| {
+                    !indices.is_empty()
+                        && indices.len() <= board::drawing::MAX_FILLED_POINTS
+                        && indices.iter().all(|item| {
+                            item.as_u64().is_some_and(|index| index < board::drawing::MAX_FILLED_POINTS as u64)
+                        })
+                        && indices.iter().filter_map(Value::as_u64).collect::<std::collections::BTreeSet<_>>().len() == indices.len()
+                })
+                .map(|_| ())
+                .ok_or("must contain 1–2048 unique non-negative corner vertex indices"),
             Self::TrackId => Err("must identify a straight track by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
@@ -2732,6 +2763,35 @@ const CATALOG: &[Command] = &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "drawing", required: true, summary: "Drawing UUID from inspection", kind: ParamKind::DrawingId },
+        ],
+    },
+    Command {
+        id: EDIT_OUTLINE_CORNERS,
+        title: "Edit Outline Corners",
+        summary: "Apply a corner treatment (currently chamfer) to selected corners or every straight corner of one closed outline drawing. Produces ordinary straight segments in one undo step; dry_run previews before and after vertices without changing history.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
+            Param { name: "style", required: true, summary: "Corner treatment style (chamfer)", kind: ParamKind::OutlineCornerStyle },
+            Param {
+                name: "size_nm",
+                required: true,
+                summary: "Positive cut distance in integer nanometers along each adjoining edge",
+                kind: ParamKind::OutlineCornerSize,
+            },
+            Param {
+                name: "corners",
+                required: false,
+                summary: "0-based corner vertex indices to edit; omit for every corner between two straight edges",
+                kind: ParamKind::OutlineCorners,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and return the preview without changing the project or undo history",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -4612,6 +4672,7 @@ impl Session {
             | ADD_DRAWING
             | SET_DRAWING
             | DELETE_DRAWING
+            | EDIT_OUTLINE_CORNERS
             | ALIGN_FOOTPRINTS
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
@@ -4985,6 +5046,15 @@ impl Session {
             }
             return Ok(json!({"revision":self.revision,"pin_function_change":report}));
         }
+        if id == EDIT_OUTLINE_CORNERS {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.edit_outline_corners(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
         if id == MERGE_TRACKS {
             return self.merge_tracks(params);
         }
@@ -5309,6 +5379,7 @@ impl Session {
                 | ADD_DRAWING
                 | SET_DRAWING
                 | DELETE_DRAWING
+                | EDIT_OUTLINE_CORNERS
                 | ALIGN_FOOTPRINTS
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
@@ -5702,6 +5773,9 @@ impl Session {
             SET_SILKSCREEN => self.set_silkscreen(params)?,
             board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => self.edit_zone(id, params)?,
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => self.edit_board_drawing(id, params)?,
+            EDIT_OUTLINE_CORNERS => {
+                self.edit_outline_corners(params)?;
+            }
             ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => self.edit_tracks(id, params)?,
             ALIGN_FOOTPRINTS => {
                 self.align_footprints(params)?;

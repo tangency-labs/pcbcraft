@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+pub mod corners;
+pub use corners::{CornerStyle, EDIT_OUTLINE_CORNERS, OutlineCornerPlan, eligible_corners, plan_outline_corners};
+
 /// Add an open or closed graphic on a non-copper layer. Copper uses the conductive track commands.
 pub const ADD_DRAWING: &str = "pcb.add_drawing";
 /// Replace one graphic's vertices while retaining its identity and layer.
