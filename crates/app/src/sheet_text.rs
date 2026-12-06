@@ -212,8 +212,13 @@ pub(super) fn input(
     pointer: Option<Point>,
     filters: crate::selection_filters::Filters,
 ) -> Option<Option<Click>> {
+    let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if let Some(Tool::Text { text, .. }) = tool {
-        if !enabled || response.secondary_clicked() || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
+        if !enabled
+            || routed.is_some()
+            || response.secondary_clicked()
+            || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+        {
             return Some(Some(Click::TextCancel));
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
@@ -250,7 +255,6 @@ pub(super) fn input(
         return None;
     }
     let menu_id = response.id.with("sheet_text_context");
-    let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     let secondary_click = routed.is_some() || response.secondary_clicked();
     if selection.len() > 1 {
         if secondary_click || !response.context_menu_opened() {

@@ -781,9 +781,11 @@ impl Camera {
     }
 
     /// Pan a split peer while another canvas retains the primary drag response.
+    /// Cancels pending fit and centering requests so explicit panning supersedes them.
     pub(super) fn pan_by(&mut self, delta: Vec2) {
         self.cancel_zoom();
         self.center_requested = None;
+        self.fit_requested = None;
         let limit = Vec2::splat((MAX_CENTER_NM + MAX_PIN_OFFSET_NM) as f32 / GRID_NM as f32 * self.unit_step());
         self.offset = (self.offset + delta).clamp(-limit, limit);
     }
