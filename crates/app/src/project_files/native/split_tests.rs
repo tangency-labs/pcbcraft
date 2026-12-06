@@ -73,14 +73,14 @@ fn unchanged_native_save_migrates_only_the_old_sheet() {
         let opened = load(target).unwrap();
         assert!(opened.target.needs_upgrade());
         assert!(opened.opened.is_none(), "paper was already present");
-        assert_eq!(opened.target.documents.as_deref(), Some(&original));
+        assert_eq!(opened.target.documents(), Some(&original));
         save_target(opened.snapshot.clone(), Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
 
         let reopened = load(target).unwrap();
         assert!(!reopened.target.needs_upgrade());
-        assert_eq!(reopened.target.documents.as_deref(), Some(&canonical));
+        assert_eq!(reopened.target.documents(), Some(&canonical));
         save_target(reopened.snapshot.clone(), Some(&reopened.snapshot), reopened.target, &mut |_| panic!("second save should be a no-op")).unwrap();
-        assert_eq!(load(target).unwrap().target.documents.as_deref(), Some(&canonical));
+        assert_eq!(load(target).unwrap().target.documents(), Some(&canonical));
     }
 }
 
@@ -107,14 +107,14 @@ fn unchanged_native_save_migrates_only_the_old_instances_document() {
         let opened = load(target).unwrap();
         assert!(opened.target.needs_upgrade());
         assert!(opened.opened.is_none());
-        assert_eq!(opened.target.documents.as_deref(), Some(&original));
+        assert_eq!(opened.target.documents(), Some(&original));
         save_target(opened.snapshot.clone(), Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
 
         let reopened = load(target).unwrap();
         assert!(!reopened.target.needs_upgrade());
-        assert_eq!(reopened.target.documents.as_deref(), Some(&canonical));
+        assert_eq!(reopened.target.documents(), Some(&canonical));
         save_target(reopened.snapshot.clone(), Some(&reopened.snapshot), reopened.target, &mut |_| panic!("second save should be a no-op")).unwrap();
-        assert_eq!(load(target).unwrap().target.documents.as_deref(), Some(&canonical));
+        assert_eq!(load(target).unwrap().target.documents(), Some(&canonical));
     }
 }
 
@@ -146,14 +146,14 @@ fn unchanged_native_save_migrates_pre_intent_envelopes() {
         let opened = load(target).unwrap();
         assert!(opened.target.needs_upgrade());
         assert!(opened.opened.is_none());
-        assert_eq!(opened.target.documents.as_deref(), Some(&original));
+        assert_eq!(opened.target.documents(), Some(&original));
         save_target(opened.snapshot.clone(), Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
 
         let reopened = load(target).unwrap();
         assert!(!reopened.target.needs_upgrade());
-        assert_eq!(reopened.target.documents.as_deref(), Some(&canonical));
+        assert_eq!(reopened.target.documents(), Some(&canonical));
         save_target(reopened.snapshot.clone(), Some(&reopened.snapshot), reopened.target, &mut |_| panic!("second save should be a no-op")).unwrap();
-        assert_eq!(load(target).unwrap().target.documents.as_deref(), Some(&canonical));
+        assert_eq!(load(target).unwrap().target.documents(), Some(&canonical));
     }
 }
 
@@ -377,7 +377,7 @@ fn startup_home_enters_the_workspace_only_after_a_successful_open() {
         assert_eq!(harness.state().home, !opened);
         assert_eq!(harness.state().session().project().is_some(), opened);
     }
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
     assert!(harness.query_by_label("Close Parts Catalog").is_none());
     harness.key_press(egui::Key::A);
     harness.run();
@@ -440,7 +440,7 @@ fn recover_first_save_through_the_entry_point() {
     assert!(folder::save(&root, None, &d, &mut |phase| if phase == "journal" { Err("crash".to_owned()) } else { Ok(()) }).is_err());
     assert!(!root.join(ENTRY_POINT).exists());
     let loaded = load(&root.join(ENTRY_POINT)).unwrap();
-    assert_eq!(loaded.target.documents.as_deref(), Some(&d));
+    assert_eq!(loaded.target.documents(), Some(&d));
 }
 
 /// No-op saves preserve exact bytes and metadata, while another document's edit preserves
@@ -750,7 +750,7 @@ fn read_only_folders_open_without_creating_locks_but_cannot_recover_or_save() {
     folder::save(&root, None, &before, &mut |_| Ok(())).unwrap();
     fs::remove_file(&lock).unwrap();
     let read_only = ReadOnlyDirectory::new(dir.path());
-    assert_eq!(load(&root).unwrap().target.documents.as_deref(), Some(&before));
+    assert_eq!(load(&root).unwrap().target.documents(), Some(&before));
     assert_eq!(encode_documents(pcbcraft_storage::open(&root.join(ENTRY_POINT)).unwrap()).unwrap(), before);
     assert!(!lock.exists());
     assert!(folder::save(&root, Some(&before), &before, &mut |_| panic!("read-only save must not stage")).is_err());
@@ -863,22 +863,22 @@ fn manifest_less_archive_save_adds_manifest_and_preserves_document_bytes() {
     let path = dir.path().join("hand-zipped.pc");
     fs::write(&path, include_bytes!("../../../tests/fixtures/split/two-resistors-no-manifest.pc")).unwrap();
     let loaded = load(&path).unwrap();
-    assert!(loaded.target.needs_manifest);
+    assert!(loaded.target.needs_manifest());
     assert!(loaded.target.open_notice().contains("upgrade the project package"));
-    let documents = loaded.target.documents.clone().unwrap();
+    let documents = loaded.target.documents().unwrap().clone();
     let outcome = save_target(loaded.snapshot.clone(), Some(&loaded.snapshot), loaded.target, &mut |_| Ok(())).unwrap();
     let Outcome::Saved(saved, _) = outcome else { panic!("expected saved project") };
     assert!(saved.target.added_manifest());
     let reopened = load(&path).unwrap();
-    assert!(!reopened.target.needs_manifest);
-    let migrated = expected_saved_layout((*documents).clone());
-    assert_eq!(reopened.target.documents.as_deref(), Some(&migrated));
+    assert!(!reopened.target.needs_manifest());
+    let migrated = expected_saved_layout(documents);
+    assert_eq!(reopened.target.documents(), Some(&migrated));
     let mut custom = migrated.clone();
     custom.get_mut(ENTRY_POINT).unwrap().extend_from_slice(b"\n  ");
     let root = dir.path().join("custom");
     folder::save(&root, None, &custom, &mut |_| Ok(())).unwrap();
     let loaded = load(&root).unwrap();
-    let converted = working_documents(&loaded.snapshot, Some(&loaded.snapshot), loaded.target.documents.as_deref()).unwrap();
+    let converted = working_documents(&loaded.snapshot, Some(&loaded.snapshot), loaded.target.documents()).unwrap();
     let packed = encode_packed_documents(converted).unwrap();
     assert_eq!(decode_packed(&packed).unwrap().documents, custom);
 }
@@ -930,6 +930,81 @@ fn working_documents_preserves_lock_bytes_after_refused_delete() {
     assert_eq!(encode_documents(decode_documents(&rewritten).unwrap()).unwrap(), rewritten);
 }
 
+/// An authored zone hole selects a current non-default board format. No-op native Save keeps
+/// the original archive; neither folder nor archive Save rewrites the board for a sheet edit.
+#[test]
+fn zone_hole_board_format_retains_exact_native_bytes() {
+    use pcbcraft_engine::{CONNECT_PINS, INITIALIZE_BOARD_SETUP, board::zones::ADD_ZONE, nets};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Zone hole save","create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    for x_nm in [0, 25_400_000] {
+        apply(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x_nm,"y_nm":0}));
+    }
+    let ids: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":ids[0],"terminal":"1"},"to":{"symbol":ids[1],"terminal":"1"}}));
+    apply(&mut session, nets::PROMOTE, json!({"anchor":{"symbol":ids[0],"terminal":"1"}}));
+    let snapshot = session.snapshot().unwrap();
+    let layer = snapshot.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let registry = snapshot.inspect_net_registry().unwrap();
+    let ring = |a, b| [[a, a], [b, a], [b, b], [a, b]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    apply(
+        &mut session,
+        ADD_ZONE,
+        json!({"layer":layer,"net":registry["nets"][0]["id"],"points":ring(0,8_000_000),"holes":[ring(2_000_000,4_000_000)]}),
+    );
+
+    let snapshot = session.snapshot().unwrap();
+    let board = snapshot.board_document_path().unwrap();
+    let sheet = format!("sheets/{}.json", snapshot.sheet_target().id());
+    let canonical = encode_documents(snapshot).unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(&canonical[&board]).unwrap();
+    assert_eq!(decoded["format"], "pcbcraft-board/63");
+    assert_eq!(decoded["zones"][0]["holes"].as_array().unwrap().len(), 1);
+    let mut fixture = canonical.clone();
+    fixture.get_mut(&board).unwrap().extend_from_slice(b"\n \t");
+    assert_eq!(encode_documents(decode_documents(&fixture).unwrap()).unwrap(), canonical);
+    let archive_bytes = encode_packed_documents(fixture.clone()).unwrap();
+
+    let mut failures = Vec::new();
+    for archive in [false, true] {
+        for edit in [false, true] {
+            let label = format!("archive={archive} edit={edit}");
+            let path = dir.path().join(format!("{archive}-{edit}{}", if archive { ".pc" } else { "" }));
+            if archive {
+                fs::write(&path, &archive_bytes).unwrap();
+            } else {
+                folder::save(&path, None, &fixture, &mut |_| Ok(())).unwrap();
+            }
+            let opened = load(&path).unwrap();
+            assert!(opened.opened.is_none());
+            assert_eq!(opened.target.documents(), Some(&fixture));
+            if opened.target.needs_upgrade() {
+                failures.push(format!("{label}: Open incorrectly reports that Save will upgrade"));
+            }
+            let mut editor = Session::default();
+            editor.open_snapshot(opened.snapshot.clone());
+            if edit {
+                apply(&mut editor, MOVE_SYMBOL, json!({"symbol":ids[0],"x_nm":0,"y_nm":2_540_000}));
+            }
+            save(editor.snapshot().unwrap(), Some((opened.snapshot, opened.target)), None).unwrap();
+            let reopened = load(&path).unwrap();
+            let written = reopened.target.documents().unwrap();
+            assert_eq!(written[&sheet] != fixture[&sheet], edit, "{label}");
+            assert!(fixture.iter().filter(|(name, _)| *name != &board && *name != &sheet).all(|(name, bytes)| &written[name] == bytes));
+            if written[&board] != fixture[&board] {
+                failures.push(format!("{label}: Save rewrites the original board bytes"));
+            }
+            if archive && !edit && fs::read(path).unwrap() != archive_bytes {
+                failures.push(format!("{label}: no-op Save rewrites the packed file"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// First Save and Save As migrate a historical board once. Named layer groups and their
 /// removal use the same current format in both folders and packed archives.
 #[test]
@@ -948,8 +1023,8 @@ fn legacy_board_save_migrates_once_and_groups_keep_the_current_format() {
     folder::save(&root, None, &legacy, &mut |_| Ok(())).unwrap();
     fs::write(&archive, encode_packed_documents(legacy.clone()).unwrap()).unwrap();
     let loaded = load(&root).unwrap();
-    assert_eq!(loaded.target.documents.as_ref().unwrap()[&path], legacy[&path]);
-    let save_as = working_documents(&loaded.snapshot, Some(&loaded.snapshot), loaded.target.documents.as_deref()).unwrap();
+    assert_eq!(loaded.target.documents().unwrap()[&path], legacy[&path]);
+    let save_as = working_documents(&loaded.snapshot, Some(&loaded.snapshot), loaded.target.documents()).unwrap();
     assert_eq!(save_as, current);
     for target in [&root, &archive] {
         let loaded = load(target).unwrap();
@@ -958,10 +1033,10 @@ fn legacy_board_save_migrates_once_and_groups_keep_the_current_format() {
         save_target(snapshot.clone(), Some(&snapshot), loaded.target, &mut |_| Ok(())).unwrap();
         let reopened = load(target).unwrap();
         assert!(!reopened.target.needs_upgrade());
-        assert_eq!(reopened.target.documents.as_deref(), Some(&current));
+        assert_eq!(reopened.target.documents(), Some(&current));
         let snapshot = reopened.snapshot.clone();
         save_target(snapshot.clone(), Some(&snapshot), reopened.target, &mut |_| Ok(())).unwrap();
-        assert_eq!(load(target).unwrap().target.documents.as_deref(), Some(&current));
+        assert_eq!(load(target).unwrap().target.documents(), Some(&current));
     }
 
     let top = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
@@ -1464,7 +1539,7 @@ fn bundled_library_upgrade_is_saved_once_and_preserves_unrelated_source_bytes() 
         }
         let loaded = load(&root).unwrap();
         assert!(loaded.opened.is_some());
-        assert_eq!(loaded.target.documents.as_deref(), Some(&documents));
+        assert_eq!(loaded.target.documents(), Some(&documents));
         assert!(loaded.snapshot.components().all(|part| part.definition.library == "starter"));
         let previous = loaded.snapshot.clone();
         let target = loaded.target.clone();
@@ -1489,7 +1564,7 @@ fn bundled_library_upgrade_is_saved_once_and_preserves_unrelated_source_bytes() 
         assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
         let loaded = load(&root).unwrap();
         assert!(loaded.opened.is_none());
-        let after = loaded.target.documents.as_ref().unwrap();
+        let after = loaded.target.documents().unwrap();
         assert!(!after.keys().any(|path| path.contains("/starter/")));
         assert_eq!(after[&sheet], documents[&sheet]);
         if encoding == Encoding::Json {

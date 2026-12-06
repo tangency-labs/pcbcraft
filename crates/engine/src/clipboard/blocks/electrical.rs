@@ -178,7 +178,9 @@ mod tests {
         assert!(matches!(append(&mut rows, json!({"name": "ΩΩΩΩΩΩΩΩ"}), &mut budget), Err(CommandError::CapExceeded(_))));
         assert!(rows.is_empty());
 
-        let project = Project::new("Empty");
-        assert!(matches!(changes_within(&project, &project, 127), Err(CommandError::CapExceeded(_))));
+        let mut session = crate::Session::default();
+        session.apply("project.new", &json!({"name": "Empty"})).unwrap();
+        let project = session.project().unwrap();
+        assert!(matches!(changes_within(project, project, 127), Err(CommandError::CapExceeded(_))));
     }
 }

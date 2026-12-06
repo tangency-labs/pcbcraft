@@ -267,12 +267,7 @@ impl PartDefinition {
         } else if !self.fixed_parameters.is_empty() {
             return Err("Fixed parameters require an explicit category binding.".into());
         }
-        for (id, value) in &self.fixed_parameters {
-            if !field_id(id) {
-                return Err(format!("Invalid namespaced parameter {id:?}."));
-            }
-            value.validate_entry(id)?;
-        }
+        self.validate_fixed_parameters()?;
         for (id, package) in &self.packages {
             crate::library::check_id(id)?;
             package.validate()?;
@@ -282,6 +277,19 @@ impl PartDefinition {
             if self.symbol.is_some() && package.mapping.is_empty() {
                 return Err("A package with a symbol requires a terminal mapping.".into());
             }
+        }
+        Ok(())
+    }
+    /// Check each fixed parameter's namespaced ID and its standalone value without a category.
+    /// A refusal names the parameter and the rule, such as a quantity value that is not a
+    /// canonical decimal (`"1.0"` instead of `"1"`), so loaders and checks can report why a
+    /// part is unusable.
+    pub(crate) fn validate_fixed_parameters(&self) -> Result<(), String> {
+        for (id, value) in &self.fixed_parameters {
+            if !field_id(id) {
+                return Err(format!("Invalid namespaced parameter {id:?}."));
+            }
+            value.validate_entry(id).map_err(|error| format!("Fixed parameter {error}"))?;
         }
         Ok(())
     }

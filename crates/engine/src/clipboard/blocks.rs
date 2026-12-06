@@ -4,11 +4,8 @@
 //! retaining exposed hierarchical interfaces.
 use super::{Fragment, IntentScope, PasteOptions, allocate, hierarchy_objects, invalid, validate_candidate};
 use crate::{
-    CommandError, Project, Session,
-    hierarchy::model::SheetSymbol,
-    schematic::Point,
-    selection::Selection,
-    sheets::{SchematicSheet, SheetTarget},
+    CommandError, Project, Session, SheetTarget, board::relations::Prepared, hierarchy::SheetSymbol, schematic::Point, selection::Selection,
+    sheets::SchematicSheet,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -407,7 +404,7 @@ impl Session {
 
     /// Plan a validated disposable insertion on the addressed sheet. Neither preview nor a failed
     /// insertion consumes object IDs, history, or the saved `.pcblock` document.
-    pub(crate) fn block_candidate(&self, params: &Value) -> Result<(Project, u64, Value), CommandError> {
+    pub(crate) fn block_candidate(&self, params: &Value) -> Result<(Prepared, Value), CommandError> {
         self.check_revision(params)?;
         let destination = self.open_project()?;
         let destination =
@@ -418,7 +415,8 @@ impl Session {
         let (next, _) = fragment.placed(&destination, at, self.next_object_id()?, &PasteOptions::default())?;
         let mut next = if fragment.has_hierarchy() { next } else { validate_candidate(next)? };
         next.sheet_index = 0;
-        let (next, highest) = self.prepare_change(next)?;
+        let prepared = self.prepare_change(next)?;
+        let next = prepared.snapshot.as_ref();
         let references: Vec<_> =
             next.components.iter().filter(|(key, _)| !destination.components.contains_key(key)).map(|(_, part)| part.reference()).collect();
         let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
@@ -473,13 +471,13 @@ impl Session {
         if params.get("dry_run").and_then(Value::as_bool) == Some(true)
             && let Some(fields) = block_preview.as_object_mut()
         {
-            fields.insert("electrical".into(), electrical::changes(&destination, &next)?);
+            fields.insert("electrical".into(), electrical::changes(&destination, next)?);
         }
         let preview = json!({
             "revision": self.revision(),
             "block_preview": block_preview,
         });
-        Ok((next, highest, preview))
+        Ok((prepared, preview))
     }
 }
 

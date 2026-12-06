@@ -55,10 +55,20 @@ impl Preparation {
         let view = self.source.snapshot.board_view(self.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable".into()))?;
         match self.phase {
             0 => {
+                if self.next == 0
+                    && let Err(message) = view.require_post_machining_support().and_then(|()| view.require_pad_group_drc_support())
+                {
+                    self.failed = Some(message.clone());
+                    return Err(CommandError::Unavailable(message));
+                }
                 self.lands.extend(lands_from_footprints(view.footprints_range(self.next, budget.min(32))));
                 self.next = self.next.saturating_add(budget.min(32));
                 if self.next < self.source.snapshot.board.footprints.len() {
                     return Ok(None);
+                }
+                if let Err(message) = self.lands.iter().try_for_each(super::Land::validate_material) {
+                    self.failed = Some(message.clone());
+                    return Err(CommandError::Unavailable(message));
                 }
                 self.builder = Some(IslandBuilder::new(&self.lands, view.tracks(), view.vias()));
             }
@@ -69,7 +79,10 @@ impl Preparation {
                 if let Some(builder) = self.builder.take() {
                     (self.copper, self.members) = builder.finish(&self.lands, view.tracks(), view.vias());
                 }
-                self.builder = Some(IslandBuilder::pad_contacts(&self.lands, view.tracks(), view.vias(), &self.members));
+                let ties = DirectPadTies::capture(view);
+                self.builder = Some(
+                    IslandBuilder::pad_contacts(&self.lands, view.tracks(), view.vias(), &self.members).with_direct_pad_ties(&self.lands, &ties),
+                );
             }
             _ => {
                 if !self.builder.as_mut().is_some_and(|builder| builder.step_pads(self.lands.len(), budget)) {

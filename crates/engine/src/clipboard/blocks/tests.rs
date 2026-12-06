@@ -379,8 +379,9 @@ fn block_preserves_sheet_texts_no_connects_locks_and_long_utf8_names() {
     source.apply("project.new", &json!({"name":"Rich block"})).unwrap();
     let root = source.project().unwrap().sheet_target();
     apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol_id = source.project().unwrap().symbols()[0].id();
     let part_id = source.project().unwrap().components().next().unwrap().id();
-    apply(&mut source, crate::SET_SYMBOL_FIELDS, json!({"component":part_id,"designator_locked":true}));
+    apply(&mut source, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol_id,"designator_locked":true}));
     apply(&mut source, crate::no_connect::SET, json!({"target":{"part":part_id,"terminal":"2"},"marked":true}));
     apply(&mut source, sheet_text::ADD, json!({"sheet":root.id(),"text":"Filter note","x_nm":0,"y_nm":10*GRID_NM}));
     let long_utf8: String = std::iter::repeat_n('Ω', crate::MAX_NAME).collect();
@@ -501,7 +502,7 @@ fn bus_labels_isolate_with_local_members_and_keep_anchored_buses() {
     apply(&mut target, INSERT, json!({"sheet":dest_root.id(),"text":block_text,"x_nm":0,"y_nm":0}));
     apply(&mut target, INSERT, json!({"sheet":dest_root.id(),"text":block_text,"x_nm":80*GRID_NM,"y_nm":0}));
 
-    let project = target.project().unwrap();
+    let project = target.snapshot().unwrap();
     let children: Vec<_> = project.sheets().filter(|sheet| sheet.target != dest_root).collect();
     assert_eq!(children.len(), 2);
 
@@ -627,7 +628,8 @@ fn flat_block_keeps_mixed_anchored_bus_members_and_isolates_disjoint_same_prefix
 /// Build a native symbol source containing one published lifecycle assertion for adoption tests.
 fn lifecycle_fixture() -> (crate::library::sources::Documents, crate::library::sources::lifecycle::Assertion) {
     use crate::authoring::{Item, Kind as DraftKind, publishing};
-    use crate::library::sources::{Key, Kind, Reference, lifecycle};
+    use crate::library::parts::Reference;
+    use crate::library::sources::{Key, Kind, lifecycle};
 
     let manifest = publishing::new_library("block-lifecycle", "Block lifecycle", "MIT OR Apache-2.0").unwrap();
     let native = publishing::prepare(Arc::new(Item::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
@@ -829,11 +831,16 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
         (
             "assembly_profiles",
             tamper(&|s| {
+                let mut authored = Session::default();
+                authored.apply("project.new", &json!({"name":"Profile author","create_board":true})).unwrap();
                 apply(
-                    s,
+                    &mut authored,
                     crate::SET_ASSEMBLY_PROFILE,
                     json!({"profile":Uuid::from_u128(0x456),"content":{"name":"Line A","revision":1,"provenance":{"kind":"authored"}}}),
                 );
+                let mut next = s.project().unwrap().clone();
+                next.assembly_profiles = authored.project().unwrap().assembly_profiles.clone();
+                s.open_snapshot(Arc::new(next));
             }),
         ),
         (
