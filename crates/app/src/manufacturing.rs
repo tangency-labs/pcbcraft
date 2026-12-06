@@ -189,6 +189,7 @@ impl PcbApp {
     /// Use the standard picker and layout tools in the read-only workspace ribbon.
     fn manufacturing_ribbon(&mut self, ui: &mut egui::Ui) {
         let entries = self.workspace_entries();
+        let search = self.command_search_shortcut();
         let id = self.views.active.id();
         let setup = self.output_setup_tool();
         let Some(state) = self.views.active.manufacturing.as_mut() else { return };
@@ -215,7 +216,6 @@ impl PcbApp {
             tool(ToolIcon::EditorWindow, if docked { "Detach" } else { "Dock" }, "Detach or dock Manufacturing pane", !crate::IN_BROWSER),
             tool(ToolIcon::EditorWindow, "New window", "Open Manufacturing in a new window", !crate::IN_BROWSER),
         ];
-        let search = self.command_search_shortcut();
         let (mut package_action, mut view_action, mut layout_action) = (None, None, None);
         let response = workspace::ribbon(
             ui,

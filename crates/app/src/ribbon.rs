@@ -392,17 +392,32 @@ impl PcbApp {
             };
             let promoted_strings: Vec<_> = promoted.iter().map(format_spec).collect();
             let extra_strings: Vec<_> = extra.iter().map(format_spec).collect();
-            let render = |(t, (description, shortcut)): (&ToolSpec, &(String, String))| RibbonTool {
-                icon: t.icon,
-                label: t.label,
-                description: description.as_str(),
-                shortcut: shortcut.as_str(),
-                enabled: t.action.enabled(self),
-                active: t.action.active(self),
-                menu_check: (t.action == Action::AutoHeal).then_some(CheckKind::Toggle),
-            };
-            let tools: Vec<_> = promoted.iter().zip(&promoted_strings).map(render).collect();
-            let menu: Vec<_> = extra.iter().zip(&extra_strings).map(render).collect();
+            let tools: Vec<_> = promoted
+                .iter()
+                .zip(&promoted_strings)
+                .map(|(t, (description, shortcut))| RibbonTool {
+                    icon: t.icon,
+                    label: t.label,
+                    description: description.as_str(),
+                    shortcut: shortcut.as_str(),
+                    enabled: t.action.enabled(self),
+                    active: t.action.active(self),
+                    menu_check: (t.action == Action::AutoHeal).then_some(CheckKind::Toggle),
+                })
+                .collect();
+            let menu: Vec<_> = extra
+                .iter()
+                .zip(&extra_strings)
+                .map(|(t, (description, shortcut))| RibbonTool {
+                    icon: t.icon,
+                    label: t.label,
+                    description: description.as_str(),
+                    shortcut: shortcut.as_str(),
+                    enabled: t.action.enabled(self),
+                    active: t.action.active(self),
+                    menu_check: (t.action == Action::AutoHeal).then_some(CheckKind::Toggle),
+                })
+                .collect();
             if let Some(picked) = workspace::ribbon_group_with_menu(ui, group.title, &tools, &menu)
                 && let Some(tool) = promoted.iter().chain(&extra).nth(picked)
             {
