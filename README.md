@@ -6,7 +6,18 @@
   with shared commands and undo history. Built in Rust for desktop and browser.
 </p>
 
+<div align="center">
+
+[![Download for Windows][badge-windows]][windows-zip]
+[![Download for macOS][badge-macos]][macos-dmg]
+[![Download for Linux][badge-linux]][linux-appimage]
+[![Try it in your browser][badge-web]][web-app]
+
+</div>
+
 <p align="center">
+  <a href="https://github.com/tangency-labs/pcbcraft/releases/latest">Download</a> ·
+  <a href="https://app.pcbcraft.io">Try it in the browser</a> ·
   <a href="docs/quickstart.md">Quickstart</a> ·
   <a href="docs/README.md">Documentation</a> ·
   <a href="docs/capabilities.md">Capabilities</a> ·
@@ -16,9 +27,30 @@
 
 <p align="center">
   <a href="https://github.com/tangency-labs/pcbcraft/actions/workflows/ci.yml"><img src="https://github.com/tangency-labs/pcbcraft/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/tangency-labs/pcbcraft/releases/latest"><img src="https://img.shields.io/github/v/release/tangency-labs/pcbcraft?label=release" alt="Latest release" /></a>
+  <a href="https://github.com/tangency-labs/pcbcraft/releases"><img src="https://img.shields.io/github/downloads/tangency-labs/pcbcraft/total?label=downloads" alt="Downloads" /></a>
   <a href="https://github.com/tangency-labs/pcbcraft/milestone/1"><img src="https://img.shields.io/badge/status-early_development-d97706" alt="Status: early development" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0" /></a>
+  <a href="https://github.com/tangency-labs/pcbcraft"><img src="https://img.shields.io/github/stars/tangency-labs/pcbcraft?style=flat" alt="Stars" /></a>
 </p>
+
+## Download
+
+- **Windows:** the [portable zip][windows-zip] (x64). Unzip it and run `pcbcraft.exe`.
+- **macOS:** the [disk image][macos-dmg] (Apple silicon, macOS 11 or later).
+- **Linux:** the [AppImage][linux-appimage], a [.deb][linux-deb] or [.rpm][linux-rpm] package,
+  or a [portable archive][linux-tar] (x86_64).
+- **Web:** [try it in your browser][web-app], no install.
+
+The desktop downloads include `pcbcraft-cli`, the command-line tool and MCP server. Checksums,
+release notes and earlier versions are on the [releases page](https://github.com/tangency-labs/pcbcraft/releases).
+The [Nightly](https://github.com/tangency-labs/pcbcraft/releases/tag/nightly) pre-release is
+built from `main` for testing the newest changes.
+
+The Windows files are unsigned and the macOS app is not notarized yet. On Windows, SmartScreen
+may warn: choose **More info**, then **Run anyway**. On macOS, if the first launch is blocked,
+choose **Open Anyway** in System Settings > Privacy & Security (System Preferences > Security &
+Privacy on macOS 11 and 12).
 
 ## What works
 
@@ -176,3 +208,15 @@ MIT OR Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT),
 [LICENSE-APACHE](LICENSE-APACHE) and [ATTRIBUTION.md](ATTRIBUTION.md) for the
 project licenses and third-party notices. Library data, fonts and other assets
 retain their documented licenses.
+
+[badge-windows]: https://img.shields.io/badge/Windows-Download-0078D6?style=for-the-badge
+[badge-macos]: https://img.shields.io/badge/macOS-Download-333333?style=for-the-badge&logo=apple&logoColor=white
+[badge-linux]: https://img.shields.io/badge/Linux-AppImage-E95420?style=for-the-badge&logo=linux&logoColor=white
+[badge-web]: https://img.shields.io/badge/Web-Try_in_browser-2EA44F?style=for-the-badge&logo=webassembly&logoColor=white
+[windows-zip]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-windows-x64.zip
+[macos-dmg]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-macos-aarch64.dmg
+[linux-appimage]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-linux-x86_64.AppImage
+[linux-deb]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-linux-x86_64.deb
+[linux-rpm]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-linux-x86_64.rpm
+[linux-tar]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-linux-x86_64.tar.gz
+[web-app]: https://app.pcbcraft.io
