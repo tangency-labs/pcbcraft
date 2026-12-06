@@ -559,10 +559,10 @@ fn courtyard_height_drafts_take_their_own_library_item_format() {
     raised.height_min_nm = Some(200_000);
     raised.height_max_nm = Some(800_000);
     editor.execute(editor.revision(), Action::Replace { object: rect_id, primitive: Primitive::Outline { graphic: raised } }).unwrap();
-    let banded = editor.snapshot();
-    assert_eq!(format_of(&banded), "pcbcraft-library-item/14");
-    assert_eq!(Item::decode(&banded.encode().unwrap()).unwrap(), *banded);
-    relabel_refused(&banded, &["pcbcraft-library-item/1", "pcbcraft-library-item/3", "pcbcraft-library-item/4"]);
+    let banded_draft = editor.snapshot();
+    assert_eq!(format_of(&banded_draft), "pcbcraft-library-item/14");
+    assert_eq!(Item::decode(&banded_draft.encode().unwrap()).unwrap(), *banded_draft);
+    relabel_refused(&banded_draft, &["pcbcraft-library-item/1", "pcbcraft-library-item/3", "pcbcraft-library-item/4"]);
     editor.execute(editor.revision(), Action::Replace { object: rect_id, primitive: Primitive::Outline { graphic: rect } }).unwrap();
     assert_eq!(format_of(&editor.snapshot()), "pcbcraft-library-item/1");
     assert_eq!(content(&editor.snapshot()), content(&plain));
