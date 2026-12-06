@@ -402,7 +402,7 @@ impl Session {
 
     /// Plan a validated disposable insertion on the addressed sheet. Neither preview nor a failed
     /// insertion consumes object IDs, history, or the saved `.pcblock` document.
-    pub(crate) fn block_candidate(&self, params: &Value) -> Result<(Project, u64, Value), CommandError> {
+    pub(crate) fn block_candidate(&self, params: &Value) -> Result<(crate::board::relations::Prepared, Value), CommandError> {
         self.check_revision(params)?;
         let destination = self.open_project()?;
         let destination =
@@ -413,7 +413,8 @@ impl Session {
         let (next, _) = fragment.placed(&destination, at, self.next_object_id()?, &PasteOptions::default())?;
         let mut next = if fragment.has_hierarchy() { next } else { validate_candidate(next)? };
         next.sheet_index = 0;
-        let (next, highest) = self.prepare_change(next)?;
+        let prepared = self.prepare_change(next)?;
+        let next = &prepared.snapshot;
         let references: Vec<_> =
             next.components.iter().filter(|(key, _)| !destination.components.contains_key(key)).map(|(_, part)| part.reference()).collect();
         let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
@@ -468,7 +469,7 @@ impl Session {
                 },
             },
         });
-        Ok((next, highest, preview))
+        Ok((prepared, preview))
     }
 }
 

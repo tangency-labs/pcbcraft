@@ -440,6 +440,10 @@ impl From<&crate::wire::GeneratedLeg> for GeneratedLegRecord<'static> {
 #[serde(deny_unknown_fields)]
 struct BoardDocument {
     format: String,
+    /// Optional reference-only relations. Read the raw record until board format dispatch has
+    /// accepted the header. Older builds without relation support reject the field.
+    #[serde(default, deserialize_with = "present")]
+    relations: Option<Box<serde_json::value::RawValue>>,
     #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
     #[serde(default, deserialize_with = "present")]
@@ -1154,6 +1158,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     } else {
         BoardDocument {
             format: BOARD_FORMAT.into(),
+            relations: None,
             local_nets: None,
             zones: None,
             pour_keepouts: None,
@@ -1619,6 +1624,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    let relations = board
+        .relations
+        .as_deref()
+        .map(|raw| {
+            let path = board_path.as_deref().unwrap_or("board.json");
+            let record = crate::board::relations::Relations::decode_json(raw.get()).map_err(|error| format!("{path}: relations: {error}"))?;
+            record.validate().map_err(|error| format!("{path}: relations: {error}"))?;
+            Ok::<_, String>(Arc::new(record))
+        })
+        .transpose()?;
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
@@ -1677,7 +1692,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::WINDOWED_PASTE_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1839,6 +1854,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         baseline.validate_assets(project_data)?;
     }
+    Arc::make_mut(&mut project_data.board).relations = relations;
     Arc::make_mut(&mut project_data.board).setup = setup;
     Arc::make_mut(&mut project_data.board).silkscreen = board.silkscreen;
     Arc::make_mut(&mut project_data.board).rules = board.rules;
@@ -2918,9 +2934,31 @@ impl DocumentsEncoder {
                     if self.board_checks.step(&self.project)? {
                         let format = board_write_format(&self.project.board, || self.board_checks.placement_format);
                         board_metadata_header(&mut self.bytes, &self.project, format)?;
+                        if self.project.board.relations.is_some() {
+                            self.bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
+                            self.cursor = 0;
+                            self.first = true;
+                            self.phase = BOARD_RELATIONS;
+                        } else {
+                            if self.project.board.baseline.is_some() {
+                                self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
+                            }
+                            self.phase = 34;
+                        }
+                    }
+                }
+                BOARD_RELATIONS => {
+                    if let Some(relation) = self.project.board.relations.as_ref().and_then(|relations| relations.relations.get(self.cursor as usize))
+                    {
+                        record(&mut self.bytes, &mut self.first, relation)?;
+                        self.cursor += 1;
+                    } else {
+                        self.bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
                         if self.project.board.baseline.is_some() {
                             self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
                         }
+                        self.cursor = 0;
+                        self.first = true;
                         self.phase = 34;
                     }
                 }
@@ -3239,6 +3277,7 @@ impl DocumentsEncoder {
 
 const SHEET_TEXTS: u8 = 41;
 const ASSET_PAYLOADS: u8 = 42;
+const BOARD_RELATIONS: u8 = 43;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 
@@ -3276,21 +3315,23 @@ pub(crate) fn take_board_record_writes() -> usize {
 const SIZE_ZONES: u8 = 0;
 const SIZE_CHECKS: u8 = 1;
 const SIZE_HEADER: u8 = 2;
-const SIZE_BASELINE: u8 = 3;
-const SIZE_TAIL: u8 = 4;
-const SIZE_ROWS: u8 = 5;
-const SIZE_ASSIGNMENTS: u8 = 6;
-const SIZE_FOOTPRINTS: u8 = 7;
-const SIZE_DONE: u8 = 8;
+const SIZE_RELATIONS: u8 = 3;
+const SIZE_BASELINE: u8 = 4;
+const SIZE_TAIL: u8 = 5;
+const SIZE_ROWS: u8 = 6;
+const SIZE_ASSIGNMENTS: u8 = 7;
+const SIZE_FOOTPRINTS: u8 = 8;
+const SIZE_DONE: u8 = 9;
 
 /// Resumable native board document size check matching the Save writer byte-for-byte.
 ///
 /// It drives the Save writer's own step machines under a budget. One unit is one zone-edge batch
 /// ([`crate::board::zones::ZoneValidationSteps`]), one [`BoardChecks`] step, one
 /// [`BoardHeaderSteps`] step (the opening, one setup material, layer, stratum or layer group, or
-/// the setup closer), one [`crate::board::update::BaselineEncoding`] step, the metadata tail, one
-/// [`BoardRows`] step, or one assignment or footprint record. No unit serializes more than one
-/// board record. Dropping the check at any point cancels it cleanly.
+/// the setup closer), one board relation record or its closing framing, one
+/// [`crate::board::update::BaselineEncoding`] step, the metadata tail, one [`BoardRows`] step, or
+/// one assignment or footprint record. No unit serializes more than one board record. Dropping the
+/// check at any point cancels it cleanly.
 pub(crate) struct BoardSizeCheck {
     bytes: BoardByteCounter,
     phase: u8,
@@ -3359,6 +3400,7 @@ impl BoardSizeCheck {
         } else {
             self.checks.steps_lower_bound(project).max(self.checks_steps.saturating_add(1))
         };
+        let relations = board.relations.as_ref().map_or(0, |relations| relations.relations.len().saturating_add(1));
         let baseline = match &board.baseline {
             None => 0,
             Some(_) if self.phase > SIZE_BASELINE => self.baseline_steps,
@@ -3369,6 +3411,7 @@ impl BoardSizeCheck {
         let total = zones
             .saturating_add(checks)
             .saturating_add(BoardHeaderSteps::steps(project))
+            .saturating_add(relations)
             .saturating_add(baseline)
             .saturating_add(1)
             .saturating_add(rows)
@@ -3413,8 +3456,28 @@ impl BoardSizeCheck {
                     let done = self.header.step(&mut self.bytes, project, format)?;
                     self.unit(&mut budget);
                     if done {
+                        self.phase = SIZE_RELATIONS;
+                    }
+                }
+                SIZE_RELATIONS => {
+                    // Relations are optional data under the current board format and are omitted when none exist.
+                    let Some(relations) = &board.relations else {
+                        self.phase = SIZE_BASELINE;
+                        continue;
+                    };
+                    if self.cursor == 0 && self.first {
+                        self.bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
+                    }
+                    if let Some(relation) = relations.relations.get(self.cursor) {
+                        record(&mut self.bytes, &mut self.first, relation)?;
+                        self.cursor += 1;
+                    } else {
+                        self.bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
+                        self.cursor = 0;
+                        self.first = true;
                         self.phase = SIZE_BASELINE;
                     }
+                    self.unit(&mut budget);
                 }
                 SIZE_BASELINE => {
                     let Some(baseline) = &board.baseline else {
@@ -3492,8 +3555,9 @@ fn baseline_steps_lower_bound(baseline: &crate::board::update::Baseline) -> usiz
     8usize.saturating_add(baseline.components.len().saturating_mul(2)).saturating_add(baseline.nets.len().saturating_mul(13))
 }
 
-/// Check the native board document before adopting an edited board with copper, package maps
-/// or test-point marks. Use the native writer's header, record framing, serialized fields and closing bytes.
+/// Check the native board document before adopting an edited board with copper, package maps,
+/// test-point marks or board relations. Use the native writer's header, record framing, serialized
+/// fields and closing bytes.
 pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String> {
     let mut check = BoardSizeCheck::new(true);
     while !check.step(project, usize::MAX)? {}
@@ -4156,6 +4220,115 @@ mod tests {
             true
         });
         assert!(checked, "the empty baseline must start emitting within the step bound");
+    }
+
+    /// Each board relation consumes one encoder step and counts against the board limit before phase 34.
+    #[test]
+    fn incomplete_relations_step_checks_board_document_size() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        for x in [0_i64, 10_000_000] {
+            session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+            let id = *session.project().unwrap().components.keys().next_back().unwrap();
+            let def = crate::board::definition::basic_components("resistor-0402").unwrap();
+            session
+                .apply(
+                    crate::ASSIGN_FOOTPRINT,
+                    &json!({
+                        "component": format!("component-{id}"),
+                        "library": def.library,
+                        "definition": def.id,
+                        "definition_revision": def.revision,
+                        "mapping": {"1": "1", "2": "2"},
+                        "expected_revision": session.revision(),
+                    }),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({
+                        "component": format!("component-{id}"),
+                        "x_nm": x + 3_000_000,
+                        "y_nm": 2_000_000 + x / 2,
+                        "expected_revision": session.revision(),
+                    }),
+                )
+                .unwrap();
+        }
+        let fp = |session: &mut Session, index: usize| {
+            let id = session.project().unwrap().board.footprints()[index].id;
+            let features = session.execute(crate::board::relations::commands::FEATURES, &json!({"fp": format!("footprint-{id}")})).unwrap();
+            features["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|item| (item["reference"]["tag"] == "fp.origin").then(|| item["reference"].clone()))
+                .unwrap()
+        };
+        let first_fp = fp(&mut session, 0);
+        let second_fp = fp(&mut session, 1);
+        for kind in ["horizontal", "vertical"] {
+            session
+                .execute(
+                    crate::board::relations::commands::ADD,
+                    &json!({"expected_revision": session.revision(), "relation": {"kind": kind, "refs": [first_fp, second_fp]}}),
+                )
+                .unwrap();
+        }
+        let snapshot = session.snapshot().unwrap();
+        assert_eq!(snapshot.board.relations.as_ref().unwrap().relations.len(), 2);
+
+        let at_relations = || {
+            let mut encoder = DocumentsEncoder::new(snapshot.clone());
+            for _ in 0..128 {
+                assert!(encoder.step(1).unwrap().is_none());
+                if encoder.phase == super::BOARD_RELATIONS {
+                    break;
+                }
+            }
+            assert_eq!(encoder.phase, super::BOARD_RELATIONS);
+            encoder
+        };
+        let mut reference = at_relations();
+        let mut fits = at_relations();
+        let mut too_large = at_relations();
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, super::BOARD_RELATIONS, "second relation must still be pending");
+        let written = reference.bytes.len();
+        assert!(fits.step_records(1, written).unwrap().is_none());
+        assert_eq!(fits.bytes, reference.bytes);
+        assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+        assert!(too_large.size_limit_exceeded);
+        assert_eq!(too_large.phase, super::BOARD_RELATIONS);
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, super::BOARD_RELATIONS);
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, 34);
+
+        let documents = encode_documents(snapshot.clone()).unwrap();
+        let saved = &documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()];
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&snapshot, usize::MAX).unwrap());
+        assert_eq!(whole.byte_count(), saved.len());
+        let final_total = whole.progress(&snapshot).1;
+        let mut check = BoardSizeCheck::new(true);
+        let mut previous_total = 0;
+        let mut steps = 0;
+        assert_progress(check.progress(&snapshot), 0, &mut previous_total, final_total);
+        loop {
+            let _ = take_board_record_writes();
+            let done = check.step(&snapshot, 1).unwrap();
+            assert!(take_board_record_writes() <= 1);
+            if done {
+                break;
+            }
+            steps += 1;
+            assert_progress(check.progress(&snapshot), steps, &mut previous_total, final_total);
+        }
+        assert_eq!(check.progress(&snapshot), (final_total, final_total));
+        assert_eq!(steps, final_total);
+        assert_eq!(check.byte_count(), saved.len());
     }
 
     use super::{BoardHeaderSteps, BoardSizeCheck, HEADER_GROUPS, SIZE_BASELINE, SIZE_HEADER, baseline_steps_lower_bound, take_board_record_writes};

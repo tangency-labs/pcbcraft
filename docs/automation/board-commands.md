@@ -124,7 +124,9 @@ revision. A marked pad must be a real land, not a legacy placeholder. Like other
 circular copper (`arcs`) or stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
 it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
-or generate a fixture report. [Native storage](../formats/native-project-storage.md#test-point-records)
+or generate a fixture report. On a board with relations, changing test-point marks
+is a metadata-only edit and is never refused as `affected_short`.
+[Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 
 ## Saved board defaults
@@ -179,6 +181,28 @@ also covers coordinate and wire/at aliases. Remove the mark through the same
 commands or Delete before connecting; saved conflicts from older projects are
 preserved and remain reportable.
 
+## Electrical rules check
+
+`schematic.run_erc` runs every rule in the ERC registry in a fixed order and
+keeps the result as the session's ERC report. Both ERC commands require an
+open project, take no parameters, work with `inspect:false` and do not change
+project data, revision or undo history. A successful run returns `revision`,
+`status` (set to `"current"`) and `erc_report`.
+
+The `erc_report` object contains `project`, the `revision` it ran on,
+`total_findings` and a `rules` array. Each entry has a stable `rule` id,
+`title`, `total_findings`, `truncated` and a `result` keyed by result kind.
+The only rule so far is `no_connect`; its `result.no_connect_check` matches
+what `schematic.check_no_connects` returns under that key. Two runs on one
+revision return identical bytes.
+
+`schematic.erc_report` reads the cached report without running anything.
+Before the first run it returns `status: "not_run"`. After an edit, Undo or
+Redo it returns `status: "stale"` and `report_revision`, with no findings.
+In both cases `rerun` names the command to run next. Closing, opening,
+creating or importing a project discards the previous project's report. The
+ERC dialog shows the same report and allows live MCP to read it while the
+dialog is open; edits remain blocked by the dialog.
 
 ## Differential pairs
 
