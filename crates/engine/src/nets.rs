@@ -15,21 +15,27 @@ mod graph;
 pub mod intent;
 mod numbering;
 mod overview;
+mod pair_commands;
 pub use overview::{CrossSheetNet, SHEET_OVERVIEW, SheetOverview, SheetOverviewBasis, SheetReach, Via};
 mod pairs;
+pub use pair_commands::{CREATE_PAIR, PairEditJob, PairEditSource, PreparedPairEdit, REMOVE_PAIR, UPDATE_PAIR, is_pair_edit, new_pair_id};
+pub(crate) use pairs::name_schema as pair_name_schema;
 pub use pairs::{MAX_PAIR_NAME_CHARS, MAX_PAIRS, Pair, PairState};
 mod properties;
 mod reconcile;
 mod record_encoding;
 pub(crate) use record_encoding::RecordEncoding;
 mod selection;
+mod successors;
+pub(crate) use successors::NetNames;
 mod validation;
 pub(crate) use anchor::schema as anchor_schema;
 pub use anchor::{Anchor, AnchorKind, Scope, ScopeKind};
 pub use commands::{PROMOTE, RESOLVE_AMBIGUITY};
 pub use properties::{MAX_PROPERTY_TARGETS, PropertyValues, SET_PROPERTIES};
 pub(crate) use properties::{property_changes_schema, property_targets_schema, validate_property_changes, validate_property_targets};
-pub(crate) use validation::RegistryValidation;
+pub use validation::PairChooserInterfaceIndex;
+pub(crate) use validation::{RecordsProofCache, RegistryValidation};
 
 use crate::board::update::SourceCapture;
 use serde::{Deserialize, Serialize};
@@ -134,8 +140,8 @@ impl Record {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
-    /// Active records and retained ambiguous/retired identities in canonical UUID order.
-    pub records: Vec<Record>,
+    /// Active and historical identities in UUID order, shared across pair-only edits.
+    pub records: std::sync::Arc<Vec<Record>>,
     /// UUID-sorted relationships share their list and individual records across history snapshots.
     #[serde(default, skip_serializing_if = "pair_list_empty", deserialize_with = "pairs::stored_pairs")]
     pub pairs: std::sync::Arc<Vec<std::sync::Arc<Pair>>>,

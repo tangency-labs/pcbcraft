@@ -21,13 +21,19 @@ pub struct Zone {
     pub cached_fill: CachedFill,
 }
 
-/// A rule area that specifically blocks zone copper on its board layers.
+/// A source rule area with supported restrictions and preserved diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PourKeepout {
     pub label: String,
+    pub name: Option<String>,
     pub layers: Vec<String>,
     pub points: Vec<Point>,
     pub holes: Vec<Vec<Point>>,
+    pub pours: bool,
+    pub tracks: bool,
+    pub vias: bool,
+    pub pads: bool,
+    pub footprints: bool,
     /// Additional KiCad restrictions that PCBcraft does not enforce.
     pub unsupported_rules: Vec<String>,
 }
@@ -135,9 +141,24 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
 
 /// Decode rule areas with a copper-pour prohibition and record any additional restrictions.
 pub(super) fn read_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout, &'static str> {
+    read_keepout_rules(node, label, false)
+}
+
+/// Read footprint-local copper restrictions for later transformation with the placement.
+pub(super) fn read_footprint_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout, &'static str> {
+    read_keepout_rules(node, label, true)
+}
+
+/// Decode layer membership and restrict the result to supported all-net keepout rules.
+fn read_keepout_rules(node: &Node<'_>, label: String, footprint: bool) -> Result<PourKeepout, &'static str> {
     let rules = unique(node, "keepout")?.ok_or("missing keepout rules")?;
-    if optional_word(rules, "copperpour")? != Some("not_allowed") {
-        return Err("keepout rules are unsupported without a copper-pour prohibition");
+    let pours = optional_word(rules, "copperpour")? == Some("not_allowed");
+    let tracks = footprint && optional_word(rules, "tracks")? == Some("not_allowed");
+    let vias = footprint && optional_word(rules, "vias")? == Some("not_allowed");
+    let pads = footprint && optional_word(rules, "pads")? == Some("not_allowed");
+    let footprints = footprint && optional_word(rules, "footprints")? == Some("not_allowed");
+    if !pours && !tracks && !vias && !pads && !footprints {
+        return Err(if footprint { "no supported keepout restrictions" } else { "keepout rules are unsupported without a copper-pour prohibition" });
     }
     let mut unsupported_rules = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -150,13 +171,14 @@ pub(super) fn read_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout
         if !matches!(value, "allowed" | "not_allowed") {
             return Err("unknown keepout rule value");
         }
-        if name != "copperpour" && value == "not_allowed" {
+        if value == "not_allowed" && name != "copperpour" && !(footprint && matches!(name, "tracks" | "vias" | "pads" | "footprints")) {
             unsupported_rules.push(name.to_owned());
         }
     }
     let layers = read_layers(node)?;
     let (points, holes) = read_outline(node)?;
-    Ok(PourKeepout { label, layers, points, holes, unsupported_rules })
+    let name = unique(node, "name")?.and_then(super::single_word).filter(|name| !name.is_empty()).map(str::to_owned);
+    Ok(PourKeepout { label, name, layers, points, holes, pours, tracks, vias, pads, footprints, unsupported_rules })
 }
 
 /// Read the layer set shared by authored zones and pour keepouts.
