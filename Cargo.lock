@@ -3150,6 +3150,7 @@ dependencies = [
 name = "pcbcraft-cli"
 version = "0.2.0"
 dependencies = [
+ "pcbcraft-app",
  "pcbcraft-engine",
  "pcbcraft-mcp",
  "pcbcraft-storage",

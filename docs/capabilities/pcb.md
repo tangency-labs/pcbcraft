@@ -223,6 +223,23 @@
   neighbors across layers.
 - Further propagation and zone integration remain in #248.
 
+## 3D board snapshots
+
+### Available
+
+- The desktop 3D render workspace supports named-view and fit keyboard shortcuts (`1`–`6` for
+  `top`, `bottom`, `front`, `back`, `left`, `right`; `0` for `isometric`; `F` for `fit`) matching
+  `StandardView`.
+- `pcbcraft-cli snapshot` and headless MCP `pcb.render_snapshot` reuse the shared 3D render
+  workspace scene and CPU software rasterizer to produce deterministic PNG snapshots of named views
+  without a window or lock; undeclared board thickness is labelled nominal.
+
+### Remaining scope
+
+- Part bodies, picking, measuring and sectioning, and CLI STEP export
+  (`pcbcraft-board-solid` already provides library STEP assembly export)
+  ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
+
 ## Implementation notes
 
 The engine can [compare board objects by UUID](../pcb/board-object-diff.md) across two

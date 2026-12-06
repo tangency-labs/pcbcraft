@@ -55,6 +55,10 @@ pub trait Backend {
     fn scope(&self) -> Option<SessionScope> {
         None
     }
+    /// Whether this backend admits command `id` under its current scope.
+    fn admits_command(&self, id: &str) -> bool {
+        self.scope().is_none_or(|scope| scope.admits(id))
+    }
     /// Where the commands run, for the client's information.
     fn describe(&self) -> String;
     /// Discover commands and their serving backend's API metadata. The default retains the
@@ -299,6 +303,11 @@ impl Headless {
             session.open_snapshot(project);
         }
         Self { session, ..Self::default() }
+    }
+
+    /// Borrow an immutable snapshot of the open project, if one is loaded.
+    pub fn project(&self) -> Option<std::sync::Arc<Project>> {
+        self.session.snapshot()
     }
 
     /// Offer `file.save_as` through the host's storage writer. Discovery then lists it; an

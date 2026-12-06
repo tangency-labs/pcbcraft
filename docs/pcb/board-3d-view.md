@@ -1,0 +1,72 @@
+# 3D board views and headless snapshots
+
+The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
+renders the board substrate, copper, solder mask and silkscreen on
+`solidcraft_viewport::{Camera, StandardView}`. `pcbcraft-cli snapshot` and
+headless MCP `pcb.render_snapshot` reuse the same 3D scene and CPU software
+rasterizer (`crates/app/src/render_workspace/`) without a window or GPU. They
+read the project and never edit it: they make no undo step, add nothing to the
+native files and change no revision.
+
+## Named-view keyboard shortcuts
+
+When a desktop 3D render pane has focus (and no dialog, popup, Assistant chat or
+text field owns keyboard input), unmodified keys select the matching
+`StandardView` orientation or fit the board:
+
+| Key | Action | `StandardView` |
+| --- | --- | --- |
+| `1` | Top view | `StandardView::Top` |
+| `2` | Bottom view | `StandardView::Bottom` |
+| `3` | Front view | `StandardView::Front` |
+| `4` | Back view | `StandardView::Back` |
+| `5` | Left view | `StandardView::Left` |
+| `6` | Right view | `StandardView::Right` |
+| `0` | Isometric view | `StandardView::Iso` |
+| `F` | Fit board to viewport | Preserves current orientation |
+
+Live MCP clients control the same 3D render pane through
+`view.set_render_orientation`, `view.fit`, `view.set_render_card`,
+`view.set_render_visibility` and `view.set_layer`.
+
+## Headless CLI and MCP snapshots
+
+Headless snapshots reuse `crates/app/src/render_workspace/scene.rs` and the CPU
+software rasterizer in `crates/app/src/render_workspace/thumbnail.rs` with
+`solidcraft_viewport::{Camera, StandardView}`, so headless runs and CI produce
+deterministic pixels for the same board, view and size. A board without a
+declared finished thickness is drawn 1.6 mm thick and reported as nominal
+(`thickness nominal` on the CLI, `nominal_thickness: true` in MCP metadata).
+
+```sh
+pcbcraft-cli snapshot board.pc iso iso.png --size 800x600
+```
+
+Supported view names are `top`, `bottom`, `front`, `back`, `left`, `right`,
+`iso` and `isometric`.
+
+`pcbcraft-cli snapshot` opens the project as a preview, without a lock, and
+writes an 8-bit RGBA PNG to a new file. It refuses an existing output path
+without changing it. Give a filename, not a directory path ending in a separator
+or `/.`. For a split project, choose a destination outside the project folder
+even when opening it through its `project.json` entry point. Snapshot retains
+the folder it read and checks the selected destination against that identity
+again before creating the PNG. Windows pins the destination ancestors. On Unix
+it checks the ancestry of the open destination directory, then creates the file
+relative to that directory. Each side may be 1 to 4096 pixels; the default is
+800 × 600.
+
+In headless MCP (`pcbcraft-cli mcp`, including `--read-only`), the read-only
+`pcb.render_snapshot` command takes `view` plus optional `board`, `width` and
+`height` (1–4096, default 800 × 600) and returns MCP `image/png` content with
+structured metadata (`view`, `board`, `width`, `height`, `thickness_nm`,
+`nominal_thickness`). Live `ui.screenshot` continues to refuse 3D render panes.
+
+## Golden PNG regression tests
+
+The committed goldens in `crates/app/tests/snapshots/board_3d/` are 240 × 160
+snapshots of a command-built asymmetric two-layer fixture across all seven named
+views (`top`, `bottom`, `front`, `back`, `left`, `right`, `iso`). A snapshot
+matches its golden when no channel differs by more than 8 of 255 and at most
+0.5% of pixels differ at all. Run the tests with `UPDATE_SNAPSHOTS=1` to
+regenerate the goldens after an intended change to the renderer.

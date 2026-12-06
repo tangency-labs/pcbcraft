@@ -9,6 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use std::{
+    ffi::OsStr,
     fs::File,
     io::{self, Read},
     path::Path,
@@ -33,11 +34,20 @@ pub(super) struct Directory {
     // Windows forbids renaming/deleting any captured ancestor while these handles live.
     #[cfg(windows)]
     ancestors: Vec<Arc<File>>,
+    #[cfg(windows)]
+    share_write: bool,
 }
 
 impl Directory {
     /// Capture a non-symlink project root. Its caller supplies the trusted host-selected prefix.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, true)
+    }
+
+    /// External output selection also denies concurrent Windows reparse-point changes.
+    fn open_with(path: &Path, share_write: bool) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        let _ = share_write;
         #[cfg(test)]
         if DENY_OPEN.with(std::cell::Cell::get) {
             return Err(io::Error::other("Too many open files (test)"));
@@ -45,7 +55,7 @@ impl Directory {
         #[cfg(unix)]
         let file = File::from(rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
         #[cfg(windows)]
-        let file = windows_directory(path)?;
+        let file = windows_directory(path, share_write)?;
         #[cfg(not(any(unix, windows)))]
         let file = File::open(path)?;
         Ok(Self {
@@ -54,6 +64,8 @@ impl Directory {
             path: path.to_owned(),
             #[cfg(windows)]
             ancestors: Vec::new(),
+            #[cfg(windows)]
+            share_write,
         })
     }
 
@@ -95,7 +107,7 @@ impl Directory {
         }
         #[cfg(windows)]
         {
-            let current = windows_directory(path)?;
+            let current = windows_directory(path, self.share_write)?;
             Ok(windows_identity(&self.file)? == windows_identity(&current)?)
         }
         #[cfg(not(any(unix, windows)))]
@@ -109,6 +121,11 @@ impl Directory {
     /// symlink: an AlreadyExists result still goes through the no-follow open and type check.
     pub(super) fn child(&self, name: &str, create: bool) -> io::Result<Option<Self>> {
         component(name)?;
+        self.child_component(OsStr::new(name), create)
+    }
+
+    /// `name` must have already been validated as one ordinary native filename.
+    fn child_component(&self, name: &OsStr, create: bool) -> io::Result<Option<Self>> {
         let open = || {
             #[cfg(unix)]
             return rustix::fs::openat(
@@ -120,7 +137,7 @@ impl Directory {
             .map(File::from)
             .map_err(io::Error::from);
             #[cfg(windows)]
-            return windows_directory(&self.path.join(name));
+            return windows_directory(&self.path.join(name), self.share_write);
             #[cfg(not(any(unix, windows)))]
             return Err(io::Error::new(io::ErrorKind::Unsupported, "Handle-bound directory traversal is unsupported on this platform"));
         };
@@ -128,7 +145,7 @@ impl Directory {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if self.make_dir(name)? {
+                if self.make_dir_component(name)? {
                     self.sync()?;
                 }
                 open()?
@@ -141,6 +158,8 @@ impl Directory {
             path: self.path.join(name),
             #[cfg(windows)]
             ancestors: self.ancestors.iter().cloned().chain(std::iter::once(self.file.clone())).collect(),
+            #[cfg(windows)]
+            share_write: self.share_write,
         }))
     }
 
@@ -150,6 +169,11 @@ impl Directory {
     /// is opened or synced here, so the caller can record ownership before any later step fails.
     pub(super) fn make_dir(&self, name: &str) -> io::Result<bool> {
         component(name)?;
+        self.make_dir_component(OsStr::new(name))
+    }
+
+    /// `name` must have already been validated as one ordinary native filename.
+    fn make_dir_component(&self, name: &OsStr) -> io::Result<bool> {
         #[cfg(unix)]
         let created = rustix::fs::mkdirat(self.file.as_ref(), name, Mode::from_raw_mode(0o777)).map_err(io::Error::from);
         #[cfg(not(unix))]
@@ -236,6 +260,11 @@ impl Directory {
     /// Create an unused recovery temporary without following or truncating an existing leaf.
     pub(super) fn create(&self, name: &str) -> io::Result<File> {
         component(name)?;
+        self.create_component(OsStr::new(name))
+    }
+
+    /// `name` must have already been validated as one ordinary native filename.
+    fn create_component(&self, name: &OsStr) -> io::Result<File> {
         #[cfg(unix)]
         return rustix::fs::openat(
             self.file.as_ref(),
@@ -353,6 +382,114 @@ impl Directory {
     }
 }
 
+/// The directory retained by a split preview, also used to confirm its decoded payloads.
+#[derive(Debug)]
+pub struct PreviewFolder(pub(super) Directory);
+
+impl PreviewFolder {
+    /// Windows uses paths for child opens, so keep every ancestor pinned during bound reads.
+    pub(super) fn open(resolved: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        let root = ExternalOutput::walk(resolved, None)?;
+        #[cfg(not(windows))]
+        let root = Directory::open(resolved)?;
+        Ok(Self(root))
+    }
+}
+
+/// A new output selected outside a split project. Retain the directory, not just its spelling,
+/// while the caller prepares the output bytes.
+#[derive(Debug)]
+pub struct ExternalOutput {
+    parent: Directory,
+    resolved: std::path::PathBuf,
+    name: std::ffi::OsString,
+    excluded: Directory,
+}
+
+impl ExternalOutput {
+    /// Resolve existing aliases once, walk the resolved components without following new links,
+    /// and refuse the project directory (by identity) anywhere on that walk.
+    pub fn bind(output: &Path, project_folder: &PreviewFolder) -> io::Result<Self> {
+        let name = output_filename(output).ok_or_else(|| io::Error::other("snapshot output must have an ordinary filename"))?;
+        let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let resolved = std::fs::canonicalize(parent)?;
+        let excluded = project_folder.0.clone();
+        let parent = Self::walk(&resolved, Some(&excluded))?;
+        Ok(Self { parent, resolved, name: name.to_owned(), excluded })
+    }
+
+    fn walk(resolved: &Path, excluded: Option<&Directory>) -> io::Result<Directory> {
+        let excluded = excluded.map(Directory::identity).transpose()?;
+        let mut chain: Vec<_> = resolved.ancestors().collect();
+        let root = chain.pop().ok_or_else(|| io::Error::other("Missing filesystem root"))?;
+        let mut directory = Directory::open_with(root, false)?;
+        loop {
+            if let Some(excluded) = &excluded
+                && &directory.identity()? == excluded
+            {
+                return Err(io::Error::other("snapshot output must be outside the input project folder"));
+            }
+            let Some(path) = chain.pop() else { return Ok(directory) };
+            let name =
+                path.file_name().filter(|name| ordinary_filename(name)).ok_or_else(|| io::Error::other("Invalid resolved directory component"))?;
+            directory = directory.child_component(name, false)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        }
+    }
+
+    /// Check upwards from the held destination, independently of the walk down its spelling.
+    /// Bound the walk by the selected path depth and fail closed if a move makes it deeper.
+    #[cfg(unix)]
+    fn check_parent_chain(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |file: &File| -> io::Result<_> {
+            let metadata = file.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        };
+        let excluded = identity(&self.excluded.file)?;
+        let mut directory = self.parent.file.try_clone()?;
+        for _ in self.resolved.ancestors() {
+            let here = identity(&directory)?;
+            if here == excluded {
+                return Err(io::Error::other("snapshot output must be outside the input project folder"));
+            }
+            let up = File::from(rustix::fs::openat(&directory, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+            if identity(&up)? == here {
+                return Ok(());
+            }
+            directory = up;
+        }
+        Err(io::Error::other("snapshot output ancestry changed"))
+    }
+
+    /// Verify the directory selection is still current, then create through the bound parent.
+    /// On Unix creation uses openat; on Windows the handles pin the whole ancestor chain.
+    pub fn create_new(self) -> io::Result<File> {
+        let current = Self::walk(&self.resolved, Some(&self.excluded))?;
+        if current.identity()? != self.parent.identity()? {
+            return Err(io::Error::other("snapshot output directory changed"));
+        }
+        #[cfg(unix)]
+        self.check_parent_chain()?;
+        self.parent.create_component(&self.name)
+    }
+}
+
+/// Accept a literal filename at the end of the supplied path. `file_name` alone normalizes
+/// directory syntax such as `image.png/` and `image.png/.` before returning a leaf.
+pub fn output_filename(output: &Path) -> Option<&OsStr> {
+    let last = output.as_os_str().as_encoded_bytes().rsplit(|&b| b == b'/' || (cfg!(windows) && b == b'\\')).next()?;
+    output.file_name().filter(|name| name.as_encoded_bytes() == last && ordinary_filename(name))
+}
+
+/// Reject an extracted filename that gains a prefix, stream, or other path syntax on its own.
+fn ordinary_filename(name: &OsStr) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == name)
+        && parts.next().is_none()
+        && !(cfg!(windows) && name.as_encoded_bytes().contains(&b':'))
+}
+
 /// Identify the entry `name` inside `parent` without following it or opening it on Unix,
 /// in the same format as [`file_identity`] and [`Directory::identity`]. A missing entry is
 /// `NotFound`. Windows opens the entry briefly, allowing delete sharing, and closes it before
@@ -418,9 +555,10 @@ fn component(name: &str) -> io::Result<()> {
 /// Windows holds every verified directory without FILE_SHARE_DELETE, making subsequent relative
 /// path operations stable. OPEN_REPARSE_POINT opens the entry itself, which is then type-checked.
 #[cfg(windows)]
-fn windows_directory(path: &Path) -> io::Result<File> {
+fn windows_directory(path: &Path, share_write: bool) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    let file = fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).custom_flags(0x02000000 | 0x00200000).open(path)?;
+    let share = if share_write { 0x1 | 0x2 } else { 0x1 };
+    let file = fs::OpenOptions::new().read(true).share_mode(share).custom_flags(0x02000000 | 0x00200000).open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("Not a regular directory"));
