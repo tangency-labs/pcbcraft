@@ -5998,17 +5998,22 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
 
     // 3) Blocked preview refuses with the same message as a refused click and adds no vertex.
     let mut blocked = routable();
-    classify_route(&mut blocked, "Tight escape", json!({"clearance_nm":700_000,"min_track_width_nm":400_000,"preferred_track_width_nm":500_000}));
-    let line = airwires(&blocked)[0].clone();
+    let layer = blocked.state().views.active.board.active_layer.clone().unwrap();
+    let revision = blocked.state().session.revision();
+    let bar = [Point { x_nm: 4_000_000, y_nm: -7_620_000 }, Point { x_nm: 4_000_000, y_nm: -2_540_000 }];
+    blocked.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":500_000,"points":bar,"expected_revision":revision}));
+    blocked.run();
     blocked.key_press(Key::X);
     blocked.run();
-    click_route(&mut blocked, line.from.position);
-    blocked.hover_at(at(&blocked, Point { x_nm: line.from.position.x_nm, y_nm: -2_540_000 }));
-    blocked.run_steps(200);
+    right_click_route(&mut blocked, start);
+    click(&mut blocked, "Highlight collisions");
+    click_route(&mut blocked, start);
+    blocked.hover_at(at(&blocked, Point { x_nm: 6_350_000, y_nm: -5_080_000 }));
+    blocked.run_steps(100);
     blocked.key_press(Key::Space);
     blocked.run_steps(100);
     assert!(blocked.state().message.as_deref().is_some_and(|message| message.contains("blocked")));
-    assert_eq!(blocked.state().views.active.board.tracks.fixed_route_points(), Some([line.from.position].as_slice()));
+    assert_eq!(blocked.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
 
     // 4) Left click remains unchanged and still places all previewed sections at once.
     let mut click_h = routable();

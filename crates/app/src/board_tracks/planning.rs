@@ -9,9 +9,13 @@ use pcbcraft_engine::{
 /// A click fixes one target; pointer motion cannot replace it before its plan is adopted.
 #[derive(Clone, Debug)]
 pub(super) enum Action {
-    Vertex { finish: bool },
+    Vertex {
+        finish: bool,
+    },
     /// Commit only the first previewed section; with one section, match a click's finish rule.
-    NextSection { finish_if_single: bool },
+    NextSection {
+        finish_if_single: bool,
+    },
     Via(String),
 }
 
@@ -391,8 +395,8 @@ impl Planning {
         {
             wanted.action.as_ref()?;
             let next_section = matches!(wanted.action.as_ref(), Some(Action::NextSection { .. }));
-            let adjusted = ready.plan.adjusted_target.is_some()
-                && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. } | Action::NextSection { .. }));
+            let adjusted =
+                ready.plan.adjusted_target.is_some() && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. } | Action::NextSection { .. }));
             // In Highlight mode a multi-section preview can be blocked only on a later leg;
             // allow re-targeting to the first section so its own legality decides.
             let highlight_first_leg =
