@@ -89,7 +89,9 @@ fn imports_the_divider_with_its_parts_values_and_connections() {
     assert!(found.contains(&net(&["R1.2", "R2.1"])), "{found:?}");
     assert!(found.contains(&net(&["#PWR02.1", "R2.2"])), "{found:?}");
     let report: Vec<_> = imported.report.notes().collect();
-    assert!(report.contains(&("sheet texts left out", 1)), "{report:?}");
+    assert!(!report.iter().any(|(what, _)| what.contains("text")), "{report:?}");
+    let texts: Vec<_> = project.texts().iter().map(|t| (t.text.as_str(), t.at.x_nm, t.align)).collect();
+    assert_eq!(texts, [("Divider sets VOUT to half of 3.3 V", 90_170_000, TextAlign::Start)]);
 }
 
 #[test]
@@ -670,7 +672,8 @@ fn the_command_replaces_the_project_in_one_undoable_step_or_changes_nothing() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     let result = session.execute(IMPORT, &json!({"name": "Divider", "text": DIVIDER})).unwrap();
     assert_eq!(result["revision"], session.revision());
-    assert!(result["report"].as_array().unwrap().iter().any(|n| n["what"] == "sheet texts left out" && n["count"] == 1));
+    assert!(result["report"].is_array());
+    assert_eq!(session.project().unwrap().texts().len(), 1);
     assert_eq!(session.project().unwrap().name, "Divider");
     assert_eq!(session.project().unwrap().symbols().len(), 6);
     session.apply("edit.undo", &Value::Null).unwrap();
@@ -1635,6 +1638,18 @@ fn the_files_paper_is_kept_or_replaced_and_reported() {
         assert!(report.contains(&(PAPER_REPLACED, 1)), "{paper}: {report:?}");
         assert!(on_paper(&imported.project), "{paper}");
     }
+}
+
+#[test]
+fn fallback_paper_holds_imported_text_notes() {
+    // A note far right of the only part: the paper fitted around the drawing must reach it.
+    let part = place("T:R", "R1", 50.8, 50.8, 0, "");
+    let note = r#"(text "far note" (at 350 20 0) (effects (font (size 1.27 1.27))))"#;
+    let imported = import(&file(&format!("(paper \"USLetter\") {part} {note}")), "Paper").unwrap();
+    let [low, high] = imported.project.page().unwrap().corners();
+    let at = imported.project.texts()[0].at;
+    assert!(low.x_nm <= at.x_nm && at.x_nm <= high.x_nm && low.y_nm <= at.y_nm && at.y_nm <= high.y_nm, "{at:?} outside {low:?}..{high:?}");
+    assert!(on_paper(&imported.project));
 }
 
 #[test]
