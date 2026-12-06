@@ -221,9 +221,10 @@ impl BlockDocument {
             || !root.parameters.is_empty()
             || !root.lifecycle.is_empty()
             || !root.net_registry.records.is_empty()
+            || !root.asset_payloads.is_empty()
             || root.layout_root().is_some_and(|root| root != ".")
         {
-            return Err(invalid("reusable block cannot carry board, project metadata, net registry or lifecycle state"));
+            return Err(invalid("reusable block cannot carry board, project metadata, project assets, net registry or lifecycle state"));
         }
         let fragment = Fragment { project: Arc::new(root), anchor: block.anchor, cut_sheets: false };
         fragment.validate_scope(fragment.has_hierarchy())?;
