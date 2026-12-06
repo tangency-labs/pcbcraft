@@ -166,6 +166,17 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, p
     camera.schematic_rect().is_some_and(|rect| at(ctx, project, camera, rect, point, filters).is_some())
 }
 
+/// Paint lettering paths with round stroke ends. A one-point path (the dot of `i` or `j`) is
+/// kept and drawn as a disc; paths are never mitred or squared off.
+fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl Fn(Point) -> Pos2, width: f32, ink: egui::Color32) {
+    for path in paths {
+        let points: Vec<Pos2> = path.iter().map(|p| to_screen(*p)).collect();
+        if !points.is_empty() {
+            pcbcraft_chrome::board::physical_stroke(painter, &points, false, width, ink);
+        }
+    }
+}
+
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
 pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
     let painter = ui.painter_at(rect);
@@ -173,12 +184,8 @@ pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink| {
         let lettering = lettering(ui.ctx(), text);
-        let stroke = egui::Stroke::new((lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE), ink);
-        for path in &lettering.paths {
-            if path.len() >= 2 {
-                painter.add(egui::Shape::line(path.iter().map(|p| camera.screen(*p, rect)).collect(), stroke));
-            }
-        }
+        let width = (lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
+        stroke_paths(&painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
     };
     for text in project.texts() {
         draw(text, if selected.texts.contains(&text.object_id()) { tokens.accent } else { tokens.text });
@@ -545,4 +552,27 @@ fn text_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
         enter |= form::named_text(ui, "Y", &mut edit.y, format!("{scope}:y")).lost_focus();
     }
     enter && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Note lettering ends in round discs and keeps one-point paths such as the dot of `i` (#759).
+    #[test]
+    fn note_lettering_has_round_ends_and_keeps_dots() {
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let paths = vec![vec![point(0, 0), point(10, 0)], vec![point(5, 20)]];
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            stroke_paths(ui.painter(), &paths, |p| Pos2::new(p.x_nm as f32, p.y_nm as f32), 4., egui::Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let shapes: Vec<_> = output.shapes.iter().map(|clipped| &clipped.shape).collect();
+        let discs: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Circle(c) = s { Some(c) } else { None }).collect();
+        assert_eq!(discs.len(), 3, "a disc at each path point, including the lone dot");
+        assert!(discs.iter().all(|c| (c.radius - 2.).abs() < 1e-3));
+        assert!(discs.iter().any(|c| c.center == Pos2::new(5., 20.)), "the dot is drawn");
+        assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Path(_))), "no mitred polyline");
+    }
 }
