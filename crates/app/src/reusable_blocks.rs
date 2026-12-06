@@ -1,6 +1,7 @@
 //! GUI Save as Block… and Insert Block… flows, preview dialog, and bounded off-thread `.pcblock`
-//! file I/O. Every capture and insertion executes through the engine's `schematic.capture_block`
-//! and `schematic.insert_block` commands so GUI, headless MCP and live MCP stay identical.
+//! file I/O. Every capture, preview, and insertion prepares off the editor thread through
+//! `BlockJob` and adopts results atomically via `Session::commit_block` so GUI, headless MCP and
+//! live MCP share one engine path without blocking UI frames.
 
 use crate::{Dialog, PcbApp, ViewId, editor_view::ViewInput};
 use egui::{Context, Key, Ui};
@@ -9,10 +10,10 @@ use pcbcraft_chrome::{
     units::{Unit, edit_label, parse_length},
 };
 use pcbcraft_engine::{
-    SheetTarget,
+    CommandError, SessionScope, SheetTarget,
     clipboard::{
         MAX_BYTES,
-        blocks::{CAPTURE, FILE_EXTENSION, INSERT},
+        blocks::{BlockJob, BlockSource, FILE_EXTENSION, PreparedBlock},
     },
     schematic::Point,
     selection::Selection,
@@ -21,7 +22,11 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::BTreeSet,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
 };
 
 /// Whether Save as Block… captures the active selection or the full addressed sheet.
@@ -31,11 +36,11 @@ pub(crate) enum CaptureScope {
     Sheet,
 }
 
-/// Revision-bound Save as Block… dialog draft.
+/// Snapshot-bound Save as Block… dialog draft.
 #[derive(Debug)]
 pub(crate) struct SaveDraft {
     pub(crate) source: ViewInput,
-    pub(crate) revision: u64,
+    pub(crate) authority: BlockSource,
     pub(crate) sheet: SheetTarget,
     pub(crate) sheet_name: String,
     pub(crate) items: Selection,
@@ -43,11 +48,13 @@ pub(crate) struct SaveDraft {
     pub(crate) scope: CaptureScope,
     pub(crate) can_capture_selection: bool,
     pub(crate) name: String,
+    pub(crate) pending_job: Option<u64>,
     pub(crate) error: Option<String>,
     pub(crate) focused: bool,
 }
 
 impl SaveDraft {
+    /// Named cancel control handle reported by `editor.inspect` as this dialog's dismiss target.
     pub(crate) fn dismiss_target(&self) -> String {
         format!("save_block:{}:{}:cancel", self.source.view().0, self.sheet.id())
     }
@@ -114,11 +121,11 @@ pub(crate) struct BlockPreview {
     pub(crate) texts: Vec<PreviewText>,
 }
 
-/// Revision-bound Insert Block… preview and placement dialog draft.
+/// Snapshot-bound Insert Block… preview and placement dialog draft.
 #[derive(Debug)]
 pub(crate) struct InsertDraft {
     pub(crate) source: ViewInput,
-    pub(crate) revision: u64,
+    pub(crate) authority: BlockSource,
     pub(crate) sheet: SheetTarget,
     pub(crate) sheet_name: String,
     pub(crate) text: String,
@@ -126,22 +133,27 @@ pub(crate) struct InsertDraft {
     pub(crate) y: String,
     pub(crate) units: Unit,
     pub(crate) preview: Result<BlockPreview, String>,
-    pub(crate) previewed: Option<(i64, i64, u64)>,
+    pub(crate) preview_target: Option<(i64, i64)>,
+    pub(crate) preview_job: Option<u64>,
+    pub(crate) insert_job: Option<u64>,
     pub(crate) error: Option<String>,
     pub(crate) focused: bool,
 }
 
 impl InsertDraft {
+    /// Parse editable X and Y fields in the dialog's unit into nanometer coordinates.
     fn parsed_point(&self) -> Result<Point, String> {
         let x_nm = parse_length(&self.x, self.units).map_err(|_| "Enter a valid X coordinate.".to_owned())?;
         let y_nm = parse_length(&self.y, self.units).map_err(|_| "Enter a valid Y coordinate.".to_owned())?;
         Ok(Point { x_nm, y_nm })
     }
 
+    /// Whether a ready preview and valid coordinates allow committing the block insertion.
     fn can_insert(&self) -> bool {
-        self.preview.is_ok() && self.parsed_point().is_ok()
+        self.preview.is_ok() && self.parsed_point().is_ok() && self.preview_job.is_none() && self.insert_job.is_none()
     }
 
+    /// Named cancel control handle reported by `editor.inspect` as this dialog's dismiss target.
     pub(crate) fn dismiss_target(&self) -> String {
         format!("insert_block:{}:{}:cancel", self.source.view().0, self.sheet.id())
     }
@@ -162,7 +174,7 @@ pub(crate) enum Outcome {
 #[derive(Clone, Debug)]
 enum PendingKind {
     Save,
-    Open { source: ViewInput, revision: u64, sheet: SheetTarget, at: Option<Point> },
+    Open { source: ViewInput, authority: BlockSource, sheet: SheetTarget, at: Option<Point> },
 }
 
 struct PendingTransfer {
@@ -170,10 +182,35 @@ struct PendingTransfer {
     rx: Receiver<Result<Outcome, String>>,
 }
 
-/// One in-flight `.pcblock` file picker or atomic save worker.
+/// Cooperative cancellation guard that stops an abandoned off-thread `BlockJob` on drop.
+struct CancelJobOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelJobOnDrop {
+    /// Signal cooperative cancellation so superseded previews or dismissed dialogs stop promptly.
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+enum PendingJobKind {
+    SaveCapture { name: String },
+    InsertPreview,
+    InsertCommit { sheet: SheetTarget, sheet_name: String, block_name: String, before: Selection, before_blocks: BTreeSet<u64> },
+}
+
+struct PendingBlockJob {
+    generation: u64,
+    kind: PendingJobKind,
+    _cancel: CancelJobOnDrop,
+    rx: Receiver<Result<Option<PreparedBlock>, CommandError>>,
+}
+
+/// One in-flight `.pcblock` file picker, atomic save worker, or off-thread `BlockJob`.
 #[derive(Default)]
 pub(crate) struct Files {
     pending: Option<PendingTransfer>,
+    job: Option<PendingBlockJob>,
+    next_generation: u64,
     #[cfg(test)]
     pub(crate) captured_save: Option<(String, Vec<u8>)>,
     #[cfg(test)]
@@ -183,15 +220,73 @@ pub(crate) struct Files {
 }
 
 impl std::fmt::Debug for Files {
+    /// Summarize reusable-block worker state without dumping channels or payloads.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReusableBlockFiles").field("busy", &self.pending.is_some()).finish()
+        f.debug_struct("ReusableBlockFiles")
+            .field("transfer_busy", &self.pending.is_some())
+            .field("job_busy", &self.job.is_some())
+            .finish()
     }
 }
 
 impl Files {
-    /// Whether a `.pcblock` save or open worker is currently active.
+    /// Whether a `.pcblock` file worker or off-thread block preparation job is currently active.
     pub(crate) fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.job.is_some()
+    }
+
+    /// Whether an off-thread `BlockJob` is currently running for the GUI dialogs.
+    pub(crate) fn job_busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Cooperatively cancel and drop any in-flight GUI `BlockJob`.
+    pub(crate) fn cancel_job(&mut self) {
+        self.job = None;
+    }
+
+    /// Spawn one off-thread `BlockJob` (superseding and cooperatively cancelling any prior job).
+    fn start_job(&mut self, ctx: &Context, kind: PendingJobKind, job: BlockJob) -> Result<u64, String> {
+        self.job = None;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let generation = self.next_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let worker_cancel = Arc::clone(&cancel);
+            let worker_ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("reusable-block-job".into())
+                .spawn(move || {
+                    let outcome = job.run_cancellable(&worker_cancel);
+                    let _ = tx.try_send(outcome);
+                    worker_ctx.request_repaint();
+                })
+                .map_err(|error| format!("Could not start reusable block worker: {error}"))?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let outcome = job.run_cancellable(&cancel);
+            let _ = tx.try_send(outcome);
+        }
+        self.job = Some(PendingBlockJob { generation, kind, _cancel: CancelJobOnDrop(cancel), rx });
+        ctx.request_repaint();
+        Ok(generation)
+    }
+
+    /// Poll an in-flight GUI `BlockJob`, requesting bounded repaints while the worker is running.
+    fn poll_job(&mut self, ctx: &Context) -> Option<(u64, PendingJobKind, Result<Option<PreparedBlock>, CommandError>)> {
+        let result = match self.job.as_ref()?.rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+                return None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(CommandError::Unavailable("The reusable block worker stopped unexpectedly.".into())),
+        };
+        let finished = self.job.take()?;
+        Some((finished.generation, finished.kind, result))
     }
 
     /// Start saving serialized `.pcblock` bytes through a background OS dialog / atomic rename
@@ -239,7 +334,7 @@ impl Files {
         &mut self,
         ctx: &Context,
         source: ViewInput,
-        revision: u64,
+        authority: BlockSource,
         sheet: SheetTarget,
         at: Option<Point>,
     ) -> Result<(), String> {
@@ -250,7 +345,7 @@ impl Files {
         #[cfg(test)]
         {
             self.open_tx = Some(tx);
-            self.pending = Some(PendingTransfer { kind: PendingKind::Open { source, revision, sheet, at }, rx });
+            self.pending = Some(PendingTransfer { kind: PendingKind::Open { source, authority, sheet, at }, rx });
             ctx.request_repaint();
             Ok(())
         }
@@ -265,7 +360,7 @@ impl Files {
                     worker_ctx.request_repaint();
                 })
                 .map_err(|error| format!("Could not start reusable block open worker: {error}"))?;
-            self.pending = Some(PendingTransfer { kind: PendingKind::Open { source, revision, sheet, at }, rx });
+            self.pending = Some(PendingTransfer { kind: PendingKind::Open { source, authority, sheet, at }, rx });
             ctx.request_repaint();
             Ok(())
         }
@@ -277,24 +372,27 @@ impl Files {
                 let _ = tx.send(result);
                 worker_ctx.request_repaint();
             });
-            self.pending = Some(PendingTransfer { kind: PendingKind::Open { source, revision, sheet, at }, rx });
+            self.pending = Some(PendingTransfer { kind: PendingKind::Open { source, authority, sheet, at }, rx });
             ctx.request_repaint();
             Ok(())
         }
     }
 
+    /// Resolve a waiting test save transfer with `result`.
     #[cfg(test)]
     pub(crate) fn complete_save_for_test(&mut self, result: Result<Outcome, String>) -> Result<(), String> {
         let tx = self.save_tx.take().ok_or_else(|| "No captured block save is waiting.".to_owned())?;
         tx.send(result).map_err(|_| "Block save receiver dropped.".to_owned())
     }
 
+    /// Resolve a waiting test open transfer with `result`.
     #[cfg(test)]
     pub(crate) fn complete_open_for_test(&mut self, result: Result<Outcome, String>) -> Result<(), String> {
         let tx = self.open_tx.take().ok_or_else(|| "No captured block open is waiting.".to_owned())?;
         tx.send(result).map_err(|_| "Block open receiver dropped.".to_owned())
     }
 
+    /// Poll a background OS/browser `.pcblock` save or open transfer.
     fn poll(&mut self) -> Option<(PendingKind, Result<Outcome, String>)> {
         let result = match self.pending.as_ref()?.rx.try_recv() {
             Ok(result) => result,
@@ -324,6 +422,7 @@ pub(crate) fn suggested_file_name(name: &str) -> String {
     format!("{stem}.{FILE_EXTENSION}")
 }
 
+/// Run the desktop save-file dialog on a background thread and persist the `.pcblock` atomically.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 fn native_save_dialog(file_name: &str, bytes: &[u8]) -> Result<Outcome, String> {
     let Some(path) = rfd::FileDialog::new()
@@ -339,6 +438,7 @@ fn native_save_dialog(file_name: &str, bytes: &[u8]) -> Result<Outcome, String> 
     Ok(Outcome::Saved(format!("Saved block {label}")))
 }
 
+/// Run the desktop open-file dialog on a background thread and read a bounded `.pcblock` file.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 fn native_open_dialog() -> Result<Outcome, String> {
     let Some(path) = rfd::FileDialog::new().set_title("Insert reusable block").add_filter("PCBCraft reusable block", &[FILE_EXTENSION]).pick_file()
@@ -461,11 +561,13 @@ extern "C" {
     fn wasm_request_pick(max_bytes: u32) -> js_sys::Promise;
 }
 
+/// Request a browser download for serialized `.pcblock` bytes on wasm targets.
 #[cfg(all(target_arch = "wasm32", not(test)))]
 fn wasm_download(name: &str, bytes: &[u8]) -> Result<Outcome, String> {
     wasm_request_download(bytes, name).map(|()| Outcome::DownloadRequested).map_err(|error| format!("Could not start block download: {error:?}"))
 }
 
+/// Read a user-picked bounded `.pcblock` text file through the browser file input on wasm targets.
 #[cfg(all(target_arch = "wasm32", not(test)))]
 async fn wasm_pick_block() -> Result<Outcome, String> {
     let value = wasm_bindgen_futures::JsFuture::from(wasm_request_pick(MAX_BYTES as u32))
@@ -482,8 +584,26 @@ async fn wasm_pick_block() -> Result<Outcome, String> {
 }
 
 impl PcbApp {
+    /// Whether any reusable-block file operation or off-thread GUI preparation job is active.
+    pub(crate) fn reusable_block_busy(&self) -> bool {
+        self.reusable_block_files.busy()
+    }
+
+    /// Availability `(can_save_block, can_insert_block)` shared by ribbon, Browser, canvas and
+    /// hierarchy menus so UI controls never advertise actions that session or file gates refuse.
+    pub(crate) fn block_menu_availability(&self) -> (bool, bool) {
+        let can_save = self.session.project().is_some()
+            && !self.reusable_block_busy()
+            && !self.files.busy()
+            && !self.project_action_pending()
+            && matches!(self.dialog, Dialog::None);
+        let can_insert = can_save && self.session.scope() == SessionScope::Edit;
+        (can_save, can_insert)
+    }
+
+    /// Return a user-facing refusal reason when another modal or file job holds the editor.
     fn reusable_block_blocked(&self) -> Option<&'static str> {
-        if self.reusable_block_files.busy() {
+        if self.reusable_block_busy() {
             return Some("Finish the current block file operation first.");
         }
         if self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
@@ -493,13 +613,17 @@ impl PcbApp {
     }
 
     /// Open Save as Block… for the active schematic view (defaulting to the current selection
-    /// when non-empty, or the whole active sheet when nothing is selected).
-    pub(super) fn begin_save_block_active(&mut self) {
+    /// when non-empty, or the whole active sheet when nothing is selected) and focus the main host.
+    pub(super) fn begin_save_block_active(&mut self, ctx: &Context) {
         if let Some(reason) = self.reusable_block_blocked() {
             self.message = Some(reason.into());
             return;
         }
         let Some(source) = self.views.active.input(&self.session) else {
+            self.message = Some("No schematic sheet is open.".into());
+            return;
+        };
+        let Some(authority) = self.session.block_source_current() else {
             self.message = Some("No schematic sheet is open.".into());
             return;
         };
@@ -515,7 +639,7 @@ impl PcbApp {
         let name = if has_selection { format!("{sheet_name} block") } else { sheet_name.clone() };
         self.dialog = Dialog::SaveBlock(Box::new(SaveDraft {
             source,
-            revision: self.session.revision(),
+            authority,
             sheet,
             sheet_name,
             items,
@@ -523,18 +647,25 @@ impl PcbApp {
             scope: if has_selection { CaptureScope::Selection } else { CaptureScope::Sheet },
             can_capture_selection: has_selection,
             name,
+            pending_job: None,
             error: None,
             focused: false,
         }));
+        ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), egui::ViewportCommand::Focus);
     }
 
-    /// Open Save as Block… addressed to a right-clicked hierarchy object (sheet symbol or port).
-    pub(super) fn begin_save_block_hierarchy(&mut self, kind: crate::hierarchy::Kind, id: u64) {
+    /// Open Save as Block… addressed to a right-clicked hierarchy object (sheet symbol or port)
+    /// and focus the main host where project dialogs render.
+    pub(super) fn begin_save_block_hierarchy(&mut self, ctx: &Context, kind: crate::hierarchy::Kind, id: u64) {
         if let Some(reason) = self.reusable_block_blocked() {
             self.message = Some(reason.into());
             return;
         }
         let Some(source) = self.views.active.input(&self.session) else {
+            self.message = Some("No schematic sheet is open.".into());
+            return;
+        };
+        let Some(authority) = self.session.block_source_current() else {
             self.message = Some("No schematic sheet is open.".into());
             return;
         };
@@ -562,7 +693,7 @@ impl PcbApp {
         };
         self.dialog = Dialog::SaveBlock(Box::new(SaveDraft {
             source,
-            revision: self.session.revision(),
+            authority,
             sheet,
             sheet_name,
             items: Selection::default(),
@@ -570,18 +701,25 @@ impl PcbApp {
             scope: CaptureScope::Selection,
             can_capture_selection: true,
             name: default_name,
+            pending_job: None,
             error: None,
             focused: false,
         }));
+        ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), egui::ViewportCommand::Focus);
     }
 
-    /// Open Save as Block… for an explicitly addressed sheet from the Project Browser.
-    pub(super) fn begin_save_block_for_sheet(&mut self, view: ViewId, sheet: SheetTarget) {
+    /// Open Save as Block… for an explicitly addressed sheet from the Project Browser and focus
+    /// the main host.
+    pub(super) fn begin_save_block_for_sheet(&mut self, ctx: &Context, view: ViewId, sheet: SheetTarget) {
         if let Some(reason) = self.reusable_block_blocked() {
             self.message = Some(reason.into());
             return;
         }
         let Some(source) = self.views.view(view).and_then(|v| v.control_input(&self.session)) else {
+            return;
+        };
+        let Some(authority) = self.session.block_source_current() else {
+            self.message = Some("Sheet is no longer available.".into());
             return;
         };
         let Some(project) = self.session.project().and_then(|p| p.for_sheet(sheet)) else {
@@ -591,7 +729,7 @@ impl PcbApp {
         let sheet_name = project.sheet_name().to_owned();
         self.dialog = Dialog::SaveBlock(Box::new(SaveDraft {
             source,
-            revision: self.session.revision(),
+            authority,
             sheet,
             sheet_name: sheet_name.clone(),
             items: Selection::default(),
@@ -599,14 +737,16 @@ impl PcbApp {
             scope: CaptureScope::Sheet,
             can_capture_selection: false,
             name: sheet_name,
+            pending_job: None,
             error: None,
             focused: false,
         }));
+        ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), egui::ViewportCommand::Focus);
     }
 
     /// Start Insert Block… for the active schematic sheet at an optional canvas position.
     pub(super) fn begin_insert_block_active(&mut self, ctx: &Context, at: Option<Point>) {
-        if self.session.scope() == pcbcraft_engine::SessionScope::ReadOnly {
+        if self.session.scope() == SessionScope::ReadOnly {
             self.message = Some("This project is read-only.".into());
             return;
         }
@@ -618,20 +758,23 @@ impl PcbApp {
             self.message = Some("No schematic sheet is open.".into());
             return;
         };
+        let Some(authority) = self.session.block_source_current() else {
+            self.message = Some("No schematic sheet is open.".into());
+            return;
+        };
         let Some(project) = self.views.active.snapshot(&self.session) else {
             self.message = Some("No schematic sheet is open.".into());
             return;
         };
         let sheet = project.sheet_target();
-        let revision = self.session.revision();
-        if let Err(error) = self.reusable_block_files.start_open(ctx, source, revision, sheet, at) {
+        if let Err(error) = self.reusable_block_files.start_open(ctx, source, authority, sheet, at) {
             self.message = Some(error);
         }
     }
 
     /// Start Insert Block… for an explicitly addressed sheet from the Project Browser.
     pub(super) fn begin_insert_block_for_sheet(&mut self, ctx: &Context, view: ViewId, sheet: SheetTarget, at: Option<Point>) {
-        if self.session.scope() == pcbcraft_engine::SessionScope::ReadOnly {
+        if self.session.scope() == SessionScope::ReadOnly {
             self.message = Some("This project is read-only.".into());
             return;
         }
@@ -642,18 +785,22 @@ impl PcbApp {
         let Some(source) = self.views.view(view).and_then(|v| v.control_input(&self.session)) else {
             return;
         };
+        let Some(authority) = self.session.block_source_current() else {
+            self.message = Some("Sheet is no longer available.".into());
+            return;
+        };
         if self.session.project().and_then(|p| p.for_sheet(sheet)).is_none() {
             self.message = Some("Sheet is no longer available.".into());
             return;
         }
-        let revision = self.session.revision();
-        if let Err(error) = self.reusable_block_files.start_open(ctx, source, revision, sheet, at) {
+        if let Err(error) = self.reusable_block_files.start_open(ctx, source, authority, sheet, at) {
             self.message = Some(error);
         }
     }
 
-    /// Poll background `.pcblock` file saves and picks.
+    /// Poll background `.pcblock` file saves/picks and off-thread GUI `BlockJob` completions.
     pub(super) fn poll_reusable_block_files(&mut self, ctx: &Context) {
+        self.poll_reusable_block_job(ctx);
         let Some((kind, result)) = self.reusable_block_files.poll() else {
             return;
         };
@@ -667,8 +814,8 @@ impl PcbApp {
                 self.message = None;
                 self.file_notice = Some("Requested reusable block download; check your browser".into());
             }
-            (PendingKind::Open { source, revision, sheet, at }, Ok(Outcome::Loaded { text })) => {
-                self.open_insert_block_dialog(ctx, source, revision, sheet, at, text);
+            (PendingKind::Open { source, authority, sheet, at }, Ok(Outcome::Loaded { text })) => {
+                self.open_insert_block_dialog(ctx, source, authority, sheet, at, text);
             }
             (_, Ok(Outcome::Cancelled)) => {}
             (_, Ok(_)) => {}
@@ -679,12 +826,145 @@ impl PcbApp {
         self.repaint_editors(ctx);
     }
 
-    fn open_insert_block_dialog(&mut self, ctx: &Context, source: ViewInput, revision: u64, sheet: SheetTarget, at: Option<Point>, text: String) {
+    /// Adopt completed off-thread GUI capture, preview, or insert-commit `BlockJob`s through
+    /// `Session::commit_block`, rejecting stale snapshots and read-only changes before mutation.
+    fn poll_reusable_block_job(&mut self, ctx: &Context) {
+        let Some((generation, kind, result)) = self.reusable_block_files.poll_job(ctx) else {
+            return;
+        };
+        match kind {
+            PendingJobKind::SaveCapture { name } => {
+                let mut close_dialog = false;
+                if let Dialog::SaveBlock(draft) = &mut self.dialog
+                    && draft.pending_job == Some(generation)
+                {
+                    draft.pending_job = None;
+                    if !draft.authority.is_current(&self.session) {
+                        draft.error = Some("The schematic changed; reopen Save as Block… to capture the latest version.".into());
+                    } else {
+                        match result.and_then(|prepared| {
+                            let prepared = prepared.ok_or_else(|| CommandError::Unavailable("Reusable block capture canceled.".into()))?;
+                            self.session.commit_block(prepared, false)
+                        }) {
+                            Ok(value) => match value["block"].as_str() {
+                                Some(block_text) => {
+                                    let file_name = suggested_file_name(&name);
+                                    if let Err(error) = self.reusable_block_files.start_save(ctx, file_name, block_text.as_bytes().to_vec()) {
+                                        draft.error = Some(error);
+                                    } else {
+                                        self.message = None;
+                                        close_dialog = true;
+                                    }
+                                }
+                                None => {
+                                    draft.error = Some("Engine returned a capture without block text.".into());
+                                }
+                            },
+                            Err(error) => {
+                                draft.error = Some(error.to_string());
+                            }
+                        }
+                    }
+                }
+                if close_dialog {
+                    self.dialog = Dialog::None;
+                }
+            }
+            PendingJobKind::InsertPreview => {
+                if let Dialog::InsertBlock(draft) = &mut self.dialog
+                    && draft.preview_job == Some(generation)
+                {
+                    draft.preview_job = None;
+                    if self.session.scope() == SessionScope::ReadOnly {
+                        draft.preview = Err("This project is read-only.".into());
+                        draft.preview_target = None;
+                    } else if !draft.authority.is_current(&self.session) {
+                        draft.preview = Err("The schematic changed; reopen Insert Block… to review the updated preview.".into());
+                        draft.preview_target = None;
+                    } else {
+                        draft.preview = match result.and_then(|prepared| {
+                            let prepared = prepared.ok_or_else(|| CommandError::Unavailable("Block preview canceled.".into()))?;
+                            self.session.commit_block(prepared, false)
+                        }) {
+                            Ok(value) => serde_json::from_value::<BlockPreview>(value["block_preview"].clone())
+                                .map_err(|error| format!("Could not decode block preview: {error}")),
+                            Err(error) => Err(error.to_string()),
+                        };
+                    }
+                }
+            }
+            PendingJobKind::InsertCommit { sheet, sheet_name, block_name, before, before_blocks } => {
+                let mut committed = false;
+                if let Dialog::InsertBlock(draft) = &mut self.dialog
+                    && draft.insert_job == Some(generation)
+                {
+                    draft.insert_job = None;
+                    if self.session.scope() == SessionScope::ReadOnly {
+                        draft.error = Some("This project is read-only.".into());
+                    } else if !draft.authority.is_current(&self.session) {
+                        draft.error = Some("The schematic changed; reopen Insert Block… to review the updated preview.".into());
+                    } else {
+                        match result.and_then(|prepared| {
+                            let prepared = prepared.ok_or_else(|| CommandError::Unavailable("Block insertion canceled.".into()))?;
+                            self.session.commit_block(prepared, false)
+                        }) {
+                            Ok(_) => {
+                                committed = true;
+                            }
+                            Err(error) => {
+                                draft.error = Some(error.to_string());
+                            }
+                        }
+                    }
+                }
+                if committed {
+                    self.dialog = Dialog::None;
+                    self.views.sync(&self.session);
+                    if self.views.active.snapshot(&self.session).is_some_and(|p| p.sheet_target() == sheet)
+                        && let Some(after) = self.views.active.snapshot(&self.session)
+                    {
+                        let selected = Selection {
+                            symbols: after.symbols().iter().map(|s| s.id()).filter(|id| !before.symbols.contains(id)).collect(),
+                            wires: after.wires().iter().map(|w| w.id()).filter(|id| !before.wires.contains(id)).collect(),
+                            net_labels: after.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
+                            texts: after.texts().iter().map(|t| t.object_id()).filter(|id| !before.texts.contains(id)).collect(),
+                            ..Default::default()
+                        };
+                        let new_block = after.sheet_symbols().iter().find(|s| !before_blocks.contains(&s.id)).map(|s| s.id);
+                        let flat_empty = selected.is_empty();
+                        self.select(selected);
+                        if flat_empty {
+                            self.views.active.schematic.selected_hierarchy = new_block.map(|id| (crate::hierarchy::Kind::Sheet, id));
+                        }
+                    }
+                    self.message = None;
+                    self.file_notice = Some(format!("Inserted block \"{block_name}\" into {sheet_name}"));
+                }
+            }
+        }
+        self.repaint_editors(ctx);
+    }
+
+    /// Validate authority and scope after an async `.pcblock` pick, open Insert Block…, and start
+    /// its initial off-thread dry-run preview.
+    fn open_insert_block_dialog(
+        &mut self,
+        ctx: &Context,
+        source: ViewInput,
+        authority: BlockSource,
+        sheet: SheetTarget,
+        at: Option<Point>,
+        text: String,
+    ) {
+        if self.session.scope() == SessionScope::ReadOnly {
+            self.message = Some("This project is read-only.".into());
+            return;
+        }
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             self.message = Some("Insert Block canceled because another dialog or file operation is active.".into());
             return;
         }
-        if self.session.revision() != revision {
+        if !authority.is_current(&self.session) {
             self.message = Some("The schematic changed while choosing a block; choose Insert Block… again.".into());
             return;
         }
@@ -697,7 +977,7 @@ impl PcbApp {
         let point = at.unwrap_or(Point { x_nm: 0, y_nm: 0 });
         let mut draft = InsertDraft {
             source,
-            revision,
+            authority,
             sheet,
             sheet_name,
             text,
@@ -705,37 +985,49 @@ impl PcbApp {
             y: edit_label(point.y_nm, units),
             units,
             preview: Err("Preparing block preview…".into()),
-            previewed: None,
+            preview_target: None,
+            preview_job: None,
+            insert_job: None,
             error: None,
             focused: false,
         };
-        self.refresh_block_preview(&mut draft);
+        self.refresh_block_preview(ctx, &mut draft);
         self.dialog = Dialog::InsertBlock(Box::new(draft));
         ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), egui::ViewportCommand::Focus);
     }
 
-    fn refresh_block_preview(&mut self, draft: &mut InsertDraft) {
-        if self.session.scope() == pcbcraft_engine::SessionScope::ReadOnly {
-            draft.preview = Err("This project is read-only.".into());
-            draft.previewed = None;
+    /// Schedule or supersede an off-thread dry-run preview `BlockJob` whenever X/Y changes while
+    /// checking session scope and snapshot authority.
+    fn refresh_block_preview(&mut self, ctx: &Context, draft: &mut InsertDraft) {
+        if draft.insert_job.is_some() {
             return;
         }
-        let revision = self.session.revision();
-        if revision != draft.revision {
+        if self.session.scope() == SessionScope::ReadOnly {
+            self.reusable_block_files.cancel_job();
+            draft.preview = Err("This project is read-only.".into());
+            draft.preview_target = None;
+            draft.preview_job = None;
+            return;
+        }
+        if !draft.authority.is_current(&self.session) {
+            self.reusable_block_files.cancel_job();
             draft.preview = Err("The schematic changed; reopen Insert Block… to review the updated preview.".into());
-            draft.previewed = None;
+            draft.preview_target = None;
+            draft.preview_job = None;
             return;
         }
         let point = match draft.parsed_point() {
             Ok(point) => point,
             Err(error) => {
+                self.reusable_block_files.cancel_job();
                 draft.preview = Err(error);
-                draft.previewed = None;
+                draft.preview_target = None;
+                draft.preview_job = None;
                 return;
             }
         };
-        let key = (point.x_nm, point.y_nm, revision);
-        if draft.previewed == Some(key) {
+        let target = (point.x_nm, point.y_nm);
+        if draft.preview_target == Some(target) {
             return;
         }
         let params = json!({
@@ -743,23 +1035,38 @@ impl PcbApp {
             "text": draft.text,
             "x_nm": point.x_nm,
             "y_nm": point.y_nm,
-            "expected_revision": revision,
+            "expected_revision": draft.authority.revision(),
             "dry_run": true,
         });
-        draft.preview = match self.session.execute(INSERT, &params) {
-            Ok(value) => serde_json::from_value::<BlockPreview>(value["block_preview"].clone())
-                .map_err(|error| format!("Could not decode block preview: {error}")),
-            Err(error) => Err(error.to_string()),
-        };
-        draft.previewed = Some(key);
+        match self.session.prepare_insert_block(&params) {
+            Ok(job) => match self.reusable_block_files.start_job(ctx, PendingJobKind::InsertPreview, job) {
+                Ok(generation) => {
+                    draft.preview_target = Some(target);
+                    draft.preview_job = Some(generation);
+                    draft.preview = Err("Preparing block preview…".into());
+                }
+                Err(error) => {
+                    draft.preview_target = Some(target);
+                    draft.preview_job = None;
+                    draft.preview = Err(error);
+                }
+            },
+            Err(error) => {
+                self.reusable_block_files.cancel_job();
+                draft.preview_target = Some(target);
+                draft.preview_job = None;
+                draft.preview = Err(error.to_string());
+            }
+        }
     }
 
-    /// Modal Save as Block… dialog: captures selection or whole sheet via `schematic.capture_block`
-    /// without altering revision, dirty state, or undo history, then saves `.pcblock` off-thread.
+    /// Modal Save as Block… dialog: prepares capture off-thread via `BlockJob`, adopts it through
+    /// `Session::commit_block` without altering revision/dirty/undo state, then saves `.pcblock`.
     pub(super) fn save_block_dialog(&mut self, ctx: &Context, mut draft: Box<SaveDraft>) {
         let scope = format!("save_block:{}:{}", draft.source.view().0, draft.sheet.id());
         let mut save = false;
         let mut cancel = false;
+        let preparing = draft.pending_job.is_some();
         let dismissed = shell::dialog(ctx, "save_block", "Save as Block", |ui| {
             ui.set_min_width(360.0);
             ui.label(format!("Source sheet: {}", draft.sheet_name));
@@ -782,12 +1089,16 @@ impl PcbApp {
             } else {
                 ui.weak("Captures the whole sheet and any child sheets referenced by it.");
             }
+            if preparing {
+                ui.add_space(4.0);
+                ui.weak("Preparing reusable block…");
+            }
             if let Some(error) = &draft.error {
                 ui.add_space(4.0);
                 ui.colored_label(pcbcraft_chrome::theme::Tokens::get().error, error);
             }
             ui.add_space(8.0);
-            let can_save = !draft.name.trim().is_empty() && !self.reusable_block_files.busy();
+            let can_save = !draft.name.trim().is_empty() && !self.reusable_block_busy();
             ui.horizontal(|ui| {
                 if controls::named_button(ui, can_save, "Save Block…", format!("{scope}:ok")).clicked() || (enter && can_save) {
                     save = true;
@@ -798,13 +1109,14 @@ impl PcbApp {
             });
         });
         if dismissed || cancel {
+            self.reusable_block_files.cancel_job();
             return;
         }
         if !save {
             self.dialog = Dialog::SaveBlock(draft);
             return;
         }
-        if self.session.revision() != draft.revision {
+        if !draft.authority.is_current(&self.session) {
             draft.error = Some("The schematic changed; reopen Save as Block… to capture the latest version.".into());
             self.dialog = Dialog::SaveBlock(draft);
             return;
@@ -820,7 +1132,7 @@ impl PcbApp {
                 let mut map = serde_json::Map::new();
                 map.insert("name".into(), json!(name));
                 map.insert("sheet".into(), json!(draft.sheet.id()));
-                map.insert("expected_revision".into(), json!(draft.revision));
+                map.insert("expected_revision".into(), json!(draft.authority.revision()));
                 map.insert("items".into(), json!(draft.items));
                 if !draft.objects.is_empty() {
                     map.insert("objects".into(), json!(draft.objects));
@@ -830,22 +1142,18 @@ impl PcbApp {
             _ => json!({
                 "name": name,
                 "sheet": draft.sheet.id(),
-                "expected_revision": draft.revision,
+                "expected_revision": draft.authority.revision(),
             }),
         };
-        match self.session.execute(CAPTURE, &params) {
-            Ok(result) => match result["block"].as_str() {
-                Some(block_text) => {
-                    let file_name = suggested_file_name(&name);
-                    if let Err(error) = self.reusable_block_files.start_save(ctx, file_name, block_text.as_bytes().to_vec()) {
-                        draft.error = Some(error);
-                        self.dialog = Dialog::SaveBlock(draft);
-                    } else {
-                        self.message = None;
-                    }
+        match self.session.prepare_capture_block(&params) {
+            Ok(job) => match self.reusable_block_files.start_job(ctx, PendingJobKind::SaveCapture { name }, job) {
+                Ok(generation) => {
+                    draft.pending_job = Some(generation);
+                    draft.error = None;
+                    self.dialog = Dialog::SaveBlock(draft);
                 }
-                None => {
-                    draft.error = Some("Engine returned a capture without block text.".into());
+                Err(error) => {
+                    draft.error = Some(error);
                     self.dialog = Dialog::SaveBlock(draft);
                 }
             },
@@ -856,14 +1164,16 @@ impl PcbApp {
         }
     }
 
-    /// Modal Insert Block… dialog: shows engine dry-run preview (name, counts, designators,
-    /// labels, ports, child sheets, texts) and editable X/Y insertion coordinates, committing in
-    /// one atomic Undo step via `schematic.insert_block`.
+    /// Modal Insert Block… dialog: shows off-thread dry-run preview (name, counts, designators,
+    /// labels, ports, child sheets, texts) and editable X/Y insertion coordinates, preparing and
+    /// committing in one atomic Undo step via `BlockJob` + `Session::commit_block`.
     pub(super) fn insert_block_dialog(&mut self, ctx: &Context, mut draft: Box<InsertDraft>) {
-        self.refresh_block_preview(&mut draft);
+        self.refresh_block_preview(ctx, &mut draft);
         let scope = format!("insert_block:{}:{}", draft.source.view().0, draft.sheet.id());
         let mut insert = false;
         let mut cancel = false;
+        let preview_loading = draft.preview_job.is_some();
+        let inserting = draft.insert_job.is_some();
         let dismissed = shell::dialog(ctx, "insert_block", "Insert Block", |ui| {
             ui.set_min_width(420.0);
             ui.label(format!("Target sheet: {}", draft.sheet_name));
@@ -876,13 +1186,17 @@ impl PcbApp {
             let y_field = properties::named_text(ui, "Y", &mut draft.y, format!("{scope}:y"));
             let enter = (x_field.lost_focus() || y_field.lost_focus()) && ui.input(|input| input.key_pressed(Key::Enter));
             ui.add_space(6.0);
-            render_preview(ui, &draft.preview);
+            render_preview(ui, &draft.preview, preview_loading);
+            if inserting {
+                ui.add_space(4.0);
+                ui.weak("Inserting reusable block…");
+            }
             if let Some(error) = &draft.error {
                 ui.add_space(4.0);
                 ui.colored_label(pcbcraft_chrome::theme::Tokens::get().error, error);
             }
             ui.add_space(8.0);
-            let can_insert = draft.can_insert();
+            let can_insert = draft.can_insert() && !self.reusable_block_busy();
             ui.horizontal(|ui| {
                 if controls::named_button(ui, can_insert, "Insert Block", format!("{scope}:ok")).clicked() || (enter && can_insert) {
                     insert = true;
@@ -893,14 +1207,20 @@ impl PcbApp {
             });
         });
         if dismissed || cancel {
+            self.reusable_block_files.cancel_job();
             return;
         }
         if !insert {
-            self.refresh_block_preview(&mut draft);
+            self.refresh_block_preview(ctx, &mut draft);
             self.dialog = Dialog::InsertBlock(draft);
             return;
         }
-        if self.session.revision() != draft.revision {
+        if self.session.scope() == SessionScope::ReadOnly {
+            draft.error = Some("This project is read-only.".into());
+            self.dialog = Dialog::InsertBlock(draft);
+            return;
+        }
+        if !draft.authority.is_current(&self.session) {
             draft.error = Some("The schematic changed; reopen Insert Block… to review the updated preview.".into());
             self.dialog = Dialog::InsertBlock(draft);
             return;
@@ -932,40 +1252,45 @@ impl PcbApp {
             "text": draft.text,
             "x_nm": point.x_nm,
             "y_nm": point.y_nm,
-            "expected_revision": draft.revision,
+            "expected_revision": draft.authority.revision(),
         });
-        if let Err(error) = self.session.apply(INSERT, &params) {
-            draft.error = Some(error.to_string());
-            self.dialog = Dialog::InsertBlock(draft);
-            return;
-        }
-        self.views.sync(&self.session);
-        if self.views.active.snapshot(&self.session).is_some_and(|p| p.sheet_target() == draft.sheet)
-            && let Some(after) = self.views.active.snapshot(&self.session)
-        {
-            let selected = Selection {
-                symbols: after.symbols().iter().map(|s| s.id()).filter(|id| !before.symbols.contains(id)).collect(),
-                wires: after.wires().iter().map(|w| w.id()).filter(|id| !before.wires.contains(id)).collect(),
-                net_labels: after.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
-                texts: after.texts().iter().map(|t| t.object_id()).filter(|id| !before.texts.contains(id)).collect(),
-                ..Default::default()
-            };
-            let new_block = after.sheet_symbols().iter().find(|s| !before_blocks.contains(&s.id)).map(|s| s.id);
-            let flat_empty = selected.is_empty();
-            self.select(selected);
-            if flat_empty {
-                self.views.active.schematic.selected_hierarchy = new_block.map(|id| (crate::hierarchy::Kind::Sheet, id));
+        match self.session.prepare_insert_block(&params) {
+            Ok(job) => {
+                let kind = PendingJobKind::InsertCommit {
+                    sheet: draft.sheet,
+                    sheet_name: draft.sheet_name.clone(),
+                    block_name,
+                    before,
+                    before_blocks,
+                };
+                match self.reusable_block_files.start_job(ctx, kind, job) {
+                    Ok(generation) => {
+                        draft.insert_job = Some(generation);
+                        draft.error = None;
+                        self.dialog = Dialog::InsertBlock(draft);
+                    }
+                    Err(error) => {
+                        draft.error = Some(error);
+                        self.dialog = Dialog::InsertBlock(draft);
+                    }
+                }
+            }
+            Err(error) => {
+                draft.error = Some(error.to_string());
+                self.dialog = Dialog::InsertBlock(draft);
             }
         }
-        self.message = None;
-        self.file_notice = Some(format!("Inserted block \"{block_name}\" into {}", draft.sheet_name));
-        self.repaint_editors(ctx);
     }
 }
 
 const PREVIEW_ROW_CAP: usize = 64;
 
-fn render_preview(ui: &mut Ui, preview: &Result<BlockPreview, String>) {
+/// Render the bounded dry-run block preview (capped at 64 rows per category) or its current status.
+fn render_preview(ui: &mut Ui, preview: &Result<BlockPreview, String>, loading: bool) {
+    if loading {
+        ui.weak("Preparing block preview…");
+        return;
+    }
     match preview {
         Ok(info) => {
             ui.strong(format!("{} (rev {})", info.name, info.revision));
@@ -1039,6 +1364,7 @@ fn render_preview(ui: &mut Ui, preview: &Result<BlockPreview, String>) {
     }
 }
 
+/// Return the plural suffix for summary counts in the block preview header.
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }

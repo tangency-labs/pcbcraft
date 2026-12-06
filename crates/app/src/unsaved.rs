@@ -105,7 +105,7 @@ impl PcbApp {
         if self.waiting.is_some() || matches!(self.dialog, Dialog::SaveChanges(Then::Close)) {
             return;
         }
-        if self.files.busy() {
+        if self.files.busy() || self.reusable_block_busy() {
             self.waiting = Some(Waiting::ToDecide(Then::Close));
             self.file_notice = Some("PCBCraft will close when the file operation finishes".to_owned());
         } else if self.files.dirty(&self.session) {
@@ -123,7 +123,7 @@ impl PcbApp {
     /// If the delayed prompt displaces a remap form, retire its captured review. An open report
     /// draft holds the action until its own Close or Escape, so the action never discards it.
     pub(crate) fn finish_waiting(&mut self, ctx: &egui::Context) {
-        if self.files.busy() || matches!(self.dialog, Dialog::Report(_)) {
+        if self.files.busy() || self.reusable_block_busy() || matches!(self.dialog, Dialog::Report(_)) {
             return;
         }
         let Some(waiting) = self.waiting.take() else { return };
@@ -225,7 +225,7 @@ impl PcbApp {
             &format!("Save changes to {name}?"),
             &format!("{name} has unsaved changes. If you don't save, they are lost."),
             !IN_BROWSER,
-            !self.files.busy(),
+            !self.files.busy() && !self.reusable_block_busy(),
         );
         let save = decision == Some(shell::SaveDecision::Save);
         let discard = decision == Some(shell::SaveDecision::Discard);
@@ -234,7 +234,7 @@ impl PcbApp {
             if self.message.is_none() {
                 self.waiting = Some(Waiting::ForSave(then));
             }
-        } else if discard && self.files.busy() {
+        } else if discard && (self.files.busy() || self.reusable_block_busy()) {
             self.waiting = Some(Waiting::Discarding(then));
             self.file_notice = Some("Continuing when the file operation finishes".to_owned());
         } else if discard {

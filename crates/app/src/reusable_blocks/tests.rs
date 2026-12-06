@@ -1,11 +1,15 @@
 use super::*;
 use egui_kittest::Harness;
-use pcbcraft_engine::{Session, hierarchy, net_labels, schematic::Point, sheet_text};
+use pcbcraft_engine::{Session, SessionScope, hierarchy, net_labels, schematic::Point, sheet_text};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const GRID_NM: i64 = 1_270_000;
 
+/// Build a desktop test harness with an open project, live-control endpoint, and UI automation observer.
 fn harness_with_project(name: &str) -> Harness<'static, PcbApp> {
     let mut app = PcbApp::default();
     app.session.apply("project.new", &json!({"name": name})).unwrap();
@@ -24,6 +28,26 @@ fn harness_with_project(name: &str) -> Harness<'static, PcbApp> {
     harness
 }
 
+/// Build a test harness seeded from an exact shared project snapshot so multiple paths start identically.
+fn harness_with_snapshot(snapshot: Arc<pcbcraft_engine::Project>) -> Harness<'static, PcbApp> {
+    let mut app = PcbApp::default();
+    app.session.open_snapshot(snapshot);
+    app.views.bind_opened_project(&app.session);
+    app.home = false;
+    let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+        |ui, app: &mut PcbApp| {
+            app.frame(ui);
+        },
+        app,
+    );
+    let ctx = harness.ctx.clone();
+    harness.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    harness.state_mut().automation.observing = true;
+    harness.run();
+    harness
+}
+
+/// Draw one Manhattan wire between two schematic endpoints.
 fn connect(session: &mut Session, sheet: SheetTarget, from: Value, a: Point, to: Value, b: Point) {
     let bends = if a.x_nm != b.x_nm && a.y_nm != b.y_nm { vec![Point { x_nm: a.x_nm, y_nm: b.y_nm }] } else { Vec::new() };
     session
@@ -114,6 +138,38 @@ fn populate_five_part_block(session: &mut Session) -> SheetTarget {
     sheet
 }
 
+/// Seed a destination project that already contains a resistor and a colliding `SIG_LOCAL` local
+/// net label so insertion tests exercise both reference renumbering and local-net isolation.
+fn colliding_destination_snapshot(name: &str) -> Arc<pcbcraft_engine::Project> {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": name})).unwrap();
+    let sheet = session.project().unwrap().sheet_target();
+    session
+        .apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({"sheet": sheet.id(), "definition": "resistor", "x_nm": -40 * GRID_NM, "y_nm": 0, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            net_labels::ADD,
+            &json!({"sheet": sheet.id(), "name": "SIG_LOCAL", "style": "local", "x_nm": -40 * GRID_NM, "y_nm": -8 * GRID_NM, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    session.snapshot().unwrap()
+}
+
+/// Pump frames until any off-thread GUI `BlockJob` settles, failing if it exceeds a 5 s bound.
+fn wait_for_block_job(harness: &mut Harness<'_, PcbApp>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.state().reusable_block_files.job_busy() {
+        assert!(Instant::now() < deadline, "off-thread GUI BlockJob did not complete within 5s");
+        std::thread::sleep(Duration::from_millis(2));
+        harness.run();
+    }
+}
+
+/// Query published named UI handles for the main editor window.
 fn ui_handles(harness: &mut Harness<'_, PcbApp>) -> Vec<(String, bool, egui::Pos2)> {
     let ctx = harness.ctx.clone();
     let window = harness.state().views.main.0;
@@ -135,28 +191,159 @@ fn ui_handles(harness: &mut Harness<'_, PcbApp>) -> Vec<(String, bool, egui::Pos
         .collect()
 }
 
+/// Click a visible, enabled UI handle with the requested pointer button.
+fn pointer_click_pos(harness: &mut Harness<'_, PcbApp>, pos: egui::Pos2, button: egui::PointerButton) {
+    harness.input_mut().events.push(egui::Event::PointerMoved(pos));
+    harness.input_mut().events.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers: egui::Modifiers::NONE });
+    harness.input_mut().events.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers: egui::Modifiers::NONE });
+    harness.run();
+}
+
+/// Left-click a visible, enabled named UI handle.
 fn click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
     let (_, enabled, center) =
         ui_handles(harness).into_iter().find(|(name, _, _)| name == handle).unwrap_or_else(|| panic!("missing ui handle `{handle}`"));
     assert!(enabled, "ui handle `{handle}` is disabled");
-    harness.input_mut().events.push(egui::Event::PointerMoved(center));
-    harness.input_mut().events.push(egui::Event::PointerButton {
-        pos: center,
-        button: egui::PointerButton::Primary,
+    pointer_click_pos(harness, center, egui::PointerButton::Primary);
+}
+
+/// Right-click a visible named UI handle to open its real context menu.
+fn right_click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
+    let (_, _, center) =
+        ui_handles(harness).into_iter().find(|(name, _, _)| name == handle).unwrap_or_else(|| panic!("missing ui handle `{handle}`"));
+    pointer_click_pos(harness, center, egui::PointerButton::Secondary);
+}
+
+/// Dismiss any open popup menu with Escape.
+fn press_escape(harness: &mut Harness<'_, PcbApp>) {
+    harness.input_mut().events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
         pressed: true,
+        repeat: false,
         modifiers: egui::Modifiers::NONE,
     });
-    harness.input_mut().events.push(egui::Event::PointerButton {
-        pos: center,
-        button: egui::PointerButton::Primary,
+    harness.input_mut().events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
         pressed: false,
+        repeat: false,
         modifiers: egui::Modifiers::NONE,
     });
     harness.run();
 }
 
+/// Send one real authenticated loopback request to `harness`'s `LiveControl` endpoint while
+/// pumping editor frames so `poll_live_control` and `poll_remote_block` complete it off-thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn call_live_socket(harness: &mut Harness<'_, PcbApp>, request: Value) -> Value {
+    use craft_control::loopback::{Connection, Token};
+    let (port, secret) = {
+        let live = harness.state().live_control.as_ref().expect("live_control must be running");
+        (live.port(), live.secret().to_owned())
+    };
+    let token = Token::parse(&secret).expect("valid loopback token");
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("test-live-block-client".into())
+        .spawn(move || {
+            let result = (|| -> Result<Value, String> {
+                let mut peer = Connection::connect(port, &token, request, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+                peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).map_err(|e| e.to_string())?.ok_or_else(|| "live socket closed without reply".into())
+            })();
+            let _ = tx.send(result);
+        })
+        .expect("spawn live test client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match rx.try_recv() {
+            Ok(Ok(reply)) => return reply,
+            Ok(Err(error)) => panic!("live socket request failed: {error}"),
+            Err(mpsc::TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline, "live socket request timed out");
+                harness.run();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => panic!("live test client thread disconnected"),
+        }
+    }
+}
+
+/// Extract a deterministic, ID-independent semantic snapshot of every sheet, component, symbol,
+/// wire, net label, hierarchical port, free text, and sheet symbol for cross-path parity checks.
+fn semantic_schematic_state(project: &pcbcraft_engine::Project) -> Value {
+    let mut components: Vec<_> = project
+        .components()
+        .map(|part| json!({"reference": part.reference(), "definition": part.definition, "value": part.value}))
+        .collect();
+    components.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+
+    let mut sheets = Vec::new();
+    for info in project.sheets() {
+        let view = project.for_sheet(info.target).unwrap();
+        let parent_name = project.parent_sheet(info.target).and_then(|p| project.for_sheet(p)).map(|p| p.sheet_name().to_owned());
+        let mut symbols: Vec<_> = view
+            .symbols()
+            .iter()
+            .map(|s| json!({"reference": s.reference, "definition": s.definition, "x_nm": s.at.x_nm, "y_nm": s.at.y_nm, "rotation": s.rotation}))
+            .collect();
+        symbols.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+
+        let mut wires: Vec<_> = view
+            .wires()
+            .iter()
+            .map(|w| {
+                let mut pts: Vec<_> = w.points.iter().map(|p| json!([p.x_nm, p.y_nm])).collect();
+                pts.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+                json!({"points": pts})
+            })
+            .collect();
+        wires.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+
+        let mut labels: Vec<_> = view
+            .net_labels()
+            .iter()
+            .map(|l| json!({"name": l.name, "style": format!("{:?}", l.style), "x_nm": l.at.x_nm, "y_nm": l.at.y_nm}))
+            .collect();
+        labels.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+
+        let mut ports: Vec<_> = view
+            .hierarchical_labels()
+            .iter()
+            .map(|p| json!({"name": p.name, "direction": format!("{:?}", p.direction), "x_nm": p.at.x_nm, "y_nm": p.at.y_nm}))
+            .collect();
+        ports.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+
+        let mut texts: Vec<_> = view.texts().iter().map(|t| json!({"text": t.text, "x_nm": t.at.x_nm, "y_nm": t.at.y_nm})).collect();
+        texts.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+
+        let mut sheet_symbols: Vec<_> = view
+            .sheet_symbols()
+            .iter()
+            .map(|b| {
+                let child = project.sheets().find(|s| s.target.id() == b.child).map(|s| s.name.to_owned());
+                json!({"child": child, "x_nm": b.at.x_nm, "y_nm": b.at.y_nm})
+            })
+            .collect();
+        sheet_symbols.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+
+        sheets.push(json!({
+            "name": info.name,
+            "parent": parent_name,
+            "symbols": symbols,
+            "wires": wires,
+            "net_labels": labels,
+            "ports": ports,
+            "texts": texts,
+            "sheet_symbols": sheet_symbols,
+        }));
+    }
+    sheets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    json!({"components": components, "sheets": sheets})
+}
+
 /// Atomic `.pcblock` write/read enforces regular files, refuses symlinks/directories, enforces
-/// the 8 MiB bound, and rejects non-UTF-8 content.
+/// the 8 MiB bound, and rejects non-UTF-8 content with specific refusal errors.
 #[test]
 fn block_file_io_enforces_atomic_regular_bounded_utf8() {
     let dir = tempfile::tempdir().unwrap();
@@ -170,37 +357,48 @@ fn block_file_io_enforces_atomic_regular_bounded_utf8() {
     write_block_file(&path, b"{\"format\":\"pcbcraft-block/1\",\"name\":\"Updated\"}").unwrap();
     assert!(read_block_file(&path).unwrap().contains("Updated"));
 
-    // Refuse directories.
-    assert!(write_block_file(dir.path(), b"{}").is_err());
-    assert!(read_block_file(dir.path()).is_err());
+    // Refuse directories with an explicit regular-file error.
+    let write_dir_err = write_block_file(dir.path(), b"{}").unwrap_err();
+    assert!(write_dir_err.contains("regular file"), "unexpected write dir error: {write_dir_err}");
+    let read_dir_err = read_block_file(dir.path()).unwrap_err();
+    assert!(read_dir_err.contains("regular file"), "unexpected read dir error: {read_dir_err}");
 
-    // Refuse symlinks on Unix.
+    // Refuse symlinks on Unix with an explicit regular-file error.
     #[cfg(unix)]
     {
         let link = dir.path().join("link.pcblock");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(write_block_file(&link, b"{}").is_err());
-        assert!(read_block_file(&link).is_err());
+        let write_link_err = write_block_file(&link, b"{}").unwrap_err();
+        assert!(write_link_err.contains("regular file"), "unexpected write symlink error: {write_link_err}");
+        let read_link_err = read_block_file(&link).unwrap_err();
+        assert!(read_link_err.contains("regular file"), "unexpected read symlink error: {read_link_err}");
     }
 
-    // Refuse >8 MiB payloads on both write and read.
+    // Refuse >8 MiB payloads on both write and read with an explicit size-limit error.
     let oversized = vec![b' '; MAX_BYTES + 1];
-    assert!(write_block_file(&dir.path().join("huge.pcblock"), &oversized).is_err());
+    let write_huge_err = write_block_file(&dir.path().join("huge.pcblock"), &oversized).unwrap_err();
+    assert!(write_huge_err.contains("8 MiB"), "unexpected write size error: {write_huge_err}");
     let huge_path = dir.path().join("huge_on_disk.pcblock");
     std::fs::write(&huge_path, &oversized).unwrap();
-    assert!(read_block_file(&huge_path).is_err());
+    let read_huge_err = read_block_file(&huge_path).unwrap_err();
+    assert!(read_huge_err.contains("8 MiB"), "unexpected read size error: {read_huge_err}");
 
-    // Refuse invalid UTF-8.
+    // Refuse invalid UTF-8 with an explicit UTF-8 error.
     let bad_utf8 = dir.path().join("bad.pcblock");
     std::fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
-    assert!(read_block_file(&bad_utf8).is_err());
+    let utf8_err = read_block_file(&bad_utf8).unwrap_err();
+    assert!(utf8_err.contains("UTF-8"), "unexpected invalid UTF-8 error: {utf8_err}");
 }
 
-/// End-to-end 5-part block parity test: save via GUI dialog with named MCP handles, persist to
-/// disk atomically, insert into a second project via GUI (with preview, X/Y edits, Cancel inert,
-/// 1-step Undo), and verify exact parity with headless `schematic.insert_block` and live MCP.
+/// End-to-end 5-part block parity test: save via off-thread GUI `BlockJob` with named MCP handles,
+/// persist to disk atomically, insert into colliding destination projects (with an existing
+/// `SIG_LOCAL` net label) via GUI off-thread preview/commit, headless `schematic.insert_block`,
+/// AND live MCP over the loopback socket, verifying identical `BlockPreview`, identical full
+/// mutated schematic state, ordinary editability of inserted objects, inert Cancel, and 1-step Undo.
 #[test]
 fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
+    use pcbcraft_engine::clipboard::blocks::INSERT;
+
     // 1. Source project with 5 parts, wires, local/global labels, hierarchical port, free text.
     let mut source = harness_with_project("Five part source");
     let source_sheet = {
@@ -216,7 +414,8 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     let view_id = source.state().views.active.id().0;
 
     // Trigger Save as Block… from active view (no selection -> whole sheet).
-    source.state_mut().begin_save_block_active();
+    let ctx = source.ctx.clone();
+    source.state_mut().begin_save_block_active(&ctx);
     source.run();
     assert!(matches!(source.state().dialog, Dialog::SaveBlock(_)));
 
@@ -226,12 +425,13 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     assert!(handles.contains(&format!("{save_scope}:ok")), "missing save ok handle");
     assert!(handles.contains(&format!("{save_scope}:cancel")), "missing save cancel handle");
 
-    // Rename block in draft and click Save Block… via its named handle.
+    // Rename block in draft and click Save Block… via its named handle (runs off-thread BlockJob).
     if let Dialog::SaveBlock(draft) = &mut source.state_mut().dialog {
         draft.name = "Five Part Stage".into();
     }
     source.run();
     click_handle(&mut source, &format!("{save_scope}:ok"));
+    wait_for_block_job(&mut source);
 
     // Source project revision, snapshot and history are completely untouched.
     assert_eq!(source.state().session.revision(), source_rev);
@@ -253,8 +453,9 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     assert!(!source.state().reusable_block_files.busy());
     assert_eq!(source.state().file_notice.as_deref(), Some("Saved block Five-Part-Stage.pcblock"));
 
-    // 2. Destination project: Insert Block… via GUI dialog, Cancel inert, then Insert & Undo.
-    let mut dest = harness_with_project("GUI destination");
+    // 2. Identical colliding destination snapshots for GUI, headless, and live MCP.
+    let base_dest = colliding_destination_snapshot("Colliding destination");
+    let mut dest = harness_with_snapshot(base_dest.clone());
     let dest_sheet = dest.state().session.project().unwrap().sheet_target();
     let dest_view_id = dest.state().views.active.id().0;
     let dest_rev = dest.state().session.revision();
@@ -266,14 +467,22 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     assert!(dest.state().reusable_block_files.busy());
     dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text.clone() })).unwrap();
     dest.run();
+    wait_for_block_job(&mut dest);
 
-    // Verify Insert Block dialog opened with accurate preview and named handles.
+    // Edit X/Y coordinates in the dialog to prove superseding off-thread preview jobs work cleanly.
+    if let Dialog::InsertBlock(draft) = &mut dest.state_mut().dialog {
+        draft.x = "25.4".into();
+        draft.y = "12.7".into();
+    }
+    dest.run();
+    wait_for_block_job(&mut dest);
+
     let insert_scope = format!("insert_block:{dest_view_id}:{}", dest_sheet.id());
-    {
+    let gui_preview = {
         let Dialog::InsertBlock(draft) = &dest.state().dialog else {
             panic!("expected InsertBlock dialog");
         };
-        let preview = draft.preview.as_ref().expect("valid block preview");
+        let preview = draft.preview.as_ref().expect("valid block preview").clone();
         assert_eq!(preview.name, "Five Part Stage");
         assert_eq!(preview.counts.symbols, 5);
         assert_eq!(preview.counts.wires, 4);
@@ -282,7 +491,21 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
         assert_eq!(preview.counts.texts, 1);
         assert_eq!(preview.counts.sheets, 1);
         assert_eq!(preview.references.len(), 5);
-    }
+        // Existing destination already had R1 and SIG_LOCAL: inserted local label must be isolated
+        // while VCC_3V3 global label stays untouched.
+        assert!(!preview.references.iter().any(|r| r == "R1"), "existing R1 must not collide: {:?}", preview.references);
+        assert!(
+            preview.labels.iter().any(|l| l.style == "local" && l.name.starts_with("SIG_LOCAL~")),
+            "colliding local label must be isolated: {:?}",
+            preview.labels
+        );
+        assert!(
+            preview.labels.iter().any(|l| l.style == "global" && l.name == "VCC_3V3"),
+            "global label must keep its name: {:?}",
+            preview.labels
+        );
+        preview
+    };
     let handles: BTreeSet<String> = ui_handles(&mut dest).into_iter().map(|(name, _, _)| name).collect();
     for suffix in ["x", "y", "ok", "cancel"] {
         assert!(handles.contains(&format!("{insert_scope}:{suffix}")), "missing {insert_scope}:{suffix}");
@@ -294,24 +517,40 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     assert_eq!(dest.state().session.revision(), dest_rev);
     assert!(Arc::ptr_eq(&dest_snap, &dest.state().session.snapshot().unwrap()));
 
-    // Reopen and insert at (25.4 mm, 12.7 mm).
+    // Reopen and commit at (25.4 mm, 12.7 mm) via off-thread BlockJob + Session::commit_block.
     let ctx = dest.ctx.clone();
     dest.state_mut().begin_insert_block_active(&ctx, Some(Point { x_nm: 25_400_000, y_nm: 12_700_000 }));
     dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text.clone() })).unwrap();
     dest.run();
+    wait_for_block_job(&mut dest);
     click_handle(&mut dest, &format!("{insert_scope}:ok"));
+    wait_for_block_job(&mut dest);
 
     assert!(matches!(dest.state().dialog, Dialog::None));
     assert!(dest.state().session.revision() > dest_rev);
-    let gui_project = dest.state().session.project().unwrap();
-    assert_eq!(gui_project.components().count(), 5);
-    assert_eq!(gui_project.sheets().count(), 2);
     assert!(dest.state().views.active.schematic.selected_hierarchy.is_some());
+    let gui_state = semantic_schematic_state(dest.state().session.project().unwrap());
 
-    // 3. Compare GUI result against headless `schematic.insert_block` on an identical project.
+    // 3. Headless `schematic.insert_block` dry-run preview and commit on the identical snapshot.
     let mut headless = Session::default();
-    headless.apply("project.new", &json!({"name": "Headless destination"})).unwrap();
+    headless.open_snapshot(base_dest.clone());
     let headless_sheet = headless.project().unwrap().sheet_target();
+    let headless_preview_val = headless
+        .execute(
+            INSERT,
+            &json!({
+                "sheet": headless_sheet.id(),
+                "text": block_text,
+                "x_nm": 25_400_000,
+                "y_nm": 12_700_000,
+                "expected_revision": headless.revision(),
+                "dry_run": true,
+            }),
+        )
+        .unwrap();
+    let headless_preview: BlockPreview = serde_json::from_value(headless_preview_val["block_preview"].clone()).unwrap();
+    assert_eq!(gui_preview, headless_preview, "GUI and headless BlockPreview must match exactly");
+
     headless
         .execute(
             INSERT,
@@ -324,14 +563,90 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
             }),
         )
         .unwrap();
-    let h_proj = headless.project().unwrap();
-    assert_eq!(gui_project.components().count(), h_proj.components().count());
-    assert_eq!(gui_project.sheets().count(), h_proj.sheets().count());
-    let gui_refs: BTreeSet<String> = gui_project.components().map(|c| c.reference().to_owned()).collect();
-    let head_refs: BTreeSet<String> = h_proj.components().map(|c| c.reference().to_owned()).collect();
-    assert_eq!(gui_refs, head_refs);
+    let headless_state = semantic_schematic_state(headless.project().unwrap());
+    assert_eq!(gui_state, headless_state, "GUI and headless mutated schematic state must match identically");
 
-    // 4. Undo reverts the entire GUI insertion in one step.
+    // 4. Live MCP over real loopback socket (`LiveControl` -> `start_remote_block` -> `poll_remote_block`).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut live = harness_with_snapshot(base_dest.clone());
+        let live_sheet = live.state().session.project().unwrap().sheet_target();
+        let live_rev = live.state().session.revision();
+        let live_preview_reply = call_live_socket(
+            &mut live,
+            json!({
+                "method": "engine.execute",
+                "params": {
+                    "command": INSERT,
+                    "params": {
+                        "sheet": live_sheet.id(),
+                        "text": block_text,
+                        "x_nm": 25_400_000,
+                        "y_nm": 12_700_000,
+                        "expected_revision": live_rev,
+                        "dry_run": true,
+                    },
+                    "inspect": false,
+                },
+            }),
+        );
+        let live_preview: BlockPreview = serde_json::from_value(live_preview_reply["result"]["block_preview"].clone()).unwrap();
+        assert_eq!(live_preview, gui_preview, "Live MCP and GUI BlockPreview must match exactly");
+        assert_eq!(live.state().session.revision(), live_rev, "dry-run live MCP preview must not mutate revision");
+
+        let live_commit_reply = call_live_socket(
+            &mut live,
+            json!({
+                "method": "engine.execute",
+                "params": {
+                    "command": INSERT,
+                    "params": {
+                        "sheet": live_sheet.id(),
+                        "text": block_text,
+                        "x_nm": 25_400_000,
+                        "y_nm": 12_700_000,
+                        "expected_revision": live_rev,
+                    },
+                    "inspect": false,
+                },
+            }),
+        );
+        assert!(live_commit_reply.get("error").is_none(), "live MCP insert failed: {live_commit_reply}");
+        let live_state = semantic_schematic_state(live.state().session.project().unwrap());
+        assert_eq!(live_state, gui_state, "Live MCP and GUI mutated schematic state must match identically");
+    }
+
+    // 5. Ordinary editability: edit an inserted symbol and text on the inserted child sheet using
+    // standard engine commands, then undo those edits and prove 1-step Undo reverts the whole block.
+    let child_sheet = dest
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .sheets()
+        .find(|s| s.target != dest_sheet)
+        .expect("inserted child sheet must exist")
+        .target;
+    let inserted_symbol = dest.state().session.project().unwrap().for_sheet(child_sheet).unwrap().symbols()[0].id();
+    let rev_before_edit = dest.state().session.revision();
+    dest.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::SET_SYMBOL_FIELDS,
+            &json!({
+                "sheet": child_sheet.id(),
+                "symbol": inserted_symbol,
+                "value": "4k7",
+                "expected_revision": rev_before_edit,
+            }),
+        )
+        .unwrap();
+    assert_eq!(dest.state().session.revision(), rev_before_edit + 1);
+    assert_eq!(dest.state().session.project().unwrap().for_sheet(child_sheet).unwrap().symbols()[0].value, "4k7");
+
+    // Undo the ordinary edit, then 1-step Undo reverts the entire GUI block insertion.
+    dest.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(dest.state().session.revision(), rev_before_edit);
     dest.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(dest.state().session.inspect()["project"], dest_before_project);
 }
@@ -340,6 +655,8 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
 /// subset; invalid block text and bad coordinates keep Insert Block open with clear errors.
 #[test]
 fn selection_scope_and_validation_errors_keep_dialogs_safe() {
+    use pcbcraft_engine::clipboard::blocks::INSERT;
+
     let mut h = harness_with_project("Scope and errors");
     let sheet = {
         let app = h.state_mut();
@@ -352,7 +669,8 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     h.run();
 
     let view_id = h.state().views.active.id().0;
-    h.state_mut().begin_save_block_active();
+    let ctx = h.ctx.clone();
+    h.state_mut().begin_save_block_active(&ctx);
     h.run();
     let save_scope = format!("save_block:{view_id}:{}", sheet.id());
     let handles: BTreeSet<String> = ui_handles(&mut h).into_iter().map(|(name, _, _)| name).collect();
@@ -369,8 +687,9 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     click_handle(&mut h, &format!("{save_scope}:scope:selection"));
     assert!(matches!(&h.state().dialog, Dialog::SaveBlock(d) if d.scope == CaptureScope::Selection));
 
-    // Save selection only -> captured block has 1 symbol, not 5.
+    // Save selection only -> off-thread capture produces a block with 1 symbol, not 5.
     click_handle(&mut h, &format!("{save_scope}:ok"));
+    wait_for_block_job(&mut h);
     let (_, bytes) = h.state().reusable_block_files.captured_save.clone().unwrap();
     let sel_text = String::from_utf8(bytes).unwrap();
     h.state_mut().reusable_block_files.complete_save_for_test(Ok(Outcome::Cancelled)).unwrap();
@@ -389,6 +708,7 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     h.state_mut().begin_insert_block_active(&ctx, None);
     h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: "not valid json".into() })).unwrap();
     h.run();
+    wait_for_block_job(&mut h);
     let insert_scope = format!("insert_block:{view_id}:{}", sheet.id());
     let (_, ok_enabled, _) = ui_handles(&mut h).into_iter().find(|(name, _, _)| name == &format!("{insert_scope}:ok")).unwrap();
     assert!(!ok_enabled, "invalid block preview must disable Insert Block button");
@@ -400,6 +720,7 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     h.state_mut().begin_insert_block_active(&ctx, None);
     h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: sel_text })).unwrap();
     h.run();
+    wait_for_block_job(&mut h);
     if let Dialog::InsertBlock(draft) = &mut h.state_mut().dialog {
         draft.x = "not-a-length".into();
     }
@@ -409,11 +730,12 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     click_handle(&mut h, &format!("{insert_scope}:cancel"));
 }
 
-/// Hierarchy context menu and Project Browser sheet context menu route cleanly to the addressed
-/// hierarchy object or sheet without mutating project state until Save/Insert completes.
+/// Real UI controls across Ribbon, Project Browser sheet context menu, Schematic canvas context
+/// menu, and Hierarchy context menu wire to Save as Block… / Insert Block… and accurately disable
+/// Insert Block… in ReadOnly mode and both actions while a block file operation is in flight.
 #[test]
-fn hierarchy_and_browser_entry_points_open_addressed_dialogs() {
-    let mut h = harness_with_project("Entry points");
+fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
+    let mut h = harness_with_project("Menu wiring");
     let root = h.state().session.project().unwrap().sheet_target();
     let rev = h.state().session.revision();
     let second_sheet = {
@@ -425,44 +747,187 @@ fn hierarchy_and_browser_entry_points_open_addressed_dialogs() {
         app.views.sync(&app.session);
         second
     };
+    h.state_mut().browser.open = true;
     h.run();
 
+    let view = h.state().views.active.id().0;
     let sheet_sym_id = h.state().session.project().unwrap().for_sheet(root).unwrap().sheet_symbols()[0].id;
-    let view_id = h.state().views.active.id();
+    let ribbon_save = "toolbar:Clipboard:menu:Save as Block…";
+    let ribbon_insert = "toolbar:Clipboard:menu:Insert Block…";
+    let browser_row = format!("browser:{view}:sheet:{}", second_sheet.id());
+    let browser_save = format!("{browser_row}:menu:save_block");
+    let browser_insert = format!("{browser_row}:menu:insert_block");
+    let canvas_save = format!("canvas_menu:{view}:schematic:Save as Block…");
+    let canvas_insert = format!("canvas_menu:{view}:schematic:Insert Block…");
+    let hierarchy_save = format!("canvas_menu:{view}:schematic:hierarchy:sheet-symbol-{sheet_sym_id}:Save as Block…");
 
-    // 1. Hierarchy context menu -> Save as Block… targets the sheet symbol and suggests child name.
-    h.state_mut().begin_save_block_hierarchy(crate::hierarchy::Kind::Sheet, sheet_sym_id);
+    // 1. Ribbon Clipboard extras menu: both enabled in Edit; clicking Save as Block… opens SaveBlock.
+    click_handle(&mut h, "toolbar:Clipboard:menu");
+    let handles = ui_handles(&mut h);
+    assert!(handles.iter().any(|(n, e, _)| n == ribbon_save && *e), "ribbon Save as Block… must be enabled in Edit");
+    assert!(handles.iter().any(|(n, e, _)| n == ribbon_insert && *e), "ribbon Insert Block… must be enabled in Edit");
+    click_handle(&mut h, ribbon_save);
+    assert!(matches!(h.state().dialog, Dialog::SaveBlock(_)));
+    h.state_mut().dialog = Dialog::None;
     h.run();
+
+    // 2. Project Browser sheet context menu: right-click row, verify enabled, click Save & Insert.
+    right_click_handle(&mut h, &browser_row);
+    let handles = ui_handles(&mut h);
+    assert!(handles.iter().any(|(n, e, _)| n == &browser_save && *e), "browser Save as Block… must be enabled in Edit");
+    assert!(handles.iter().any(|(n, e, _)| n == &browser_insert && *e), "browser Insert Block… must be enabled in Edit");
+    click_handle(&mut h, &browser_save);
+    match &h.state().dialog {
+        Dialog::SaveBlock(draft) => {
+            assert_eq!(draft.sheet, second_sheet);
+            assert_eq!(draft.sheet_name, "Power Stage");
+            assert_eq!(draft.scope, CaptureScope::Sheet);
+        }
+        other => panic!("expected SaveBlock from Browser menu, got {other:?}"),
+    }
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+
+    right_click_handle(&mut h, &browser_row);
+    click_handle(&mut h, &browser_insert);
+    assert!(h.state().reusable_block_busy(), "Browser Insert Block… must start async open transfer");
+    // While busy, Ribbon and Browser menu items must both report disabled.
+    click_handle(&mut h, "toolbar:Clipboard:menu");
+    let handles = ui_handles(&mut h);
+    assert!(handles.iter().any(|(n, e, _)| n == ribbon_save && !*e), "ribbon Save must be disabled while busy");
+    assert!(handles.iter().any(|(n, e, _)| n == ribbon_insert && !*e), "ribbon Insert must be disabled while busy");
+    press_escape(&mut h);
+    right_click_handle(&mut h, &browser_row);
+    let handles = ui_handles(&mut h);
+    assert!(handles.iter().any(|(n, e, _)| n == &browser_save && !*e), "browser Save must be disabled while busy");
+    assert!(handles.iter().any(|(n, e, _)| n == &browser_insert && !*e), "browser Insert must be disabled while busy");
+    press_escape(&mut h);
+    h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Cancelled)).unwrap();
+    h.run();
+    assert!(!h.state().reusable_block_busy());
+
+    // 3. Schematic canvas blank area context menu & Hierarchy sheet-symbol context menu.
+    let blank_pos = egui::pos2(950.0, 520.0);
+    pointer_click_pos(&mut h, blank_pos, egui::PointerButton::Secondary);
+    let handles = ui_handles(&mut h);
+    assert!(handles.iter().any(|(n, e, _)| n == &canvas_save && *e), "canvas Save as Block… must be enabled in Edit");
+    assert!(handles.iter().any(|(n, e, _)| n == &canvas_insert && *e), "canvas Insert Block… must be enabled in Edit");
+    click_handle(&mut h, &canvas_save);
+    assert!(matches!(h.state().dialog, Dialog::SaveBlock(_)));
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+
+    // Right-click directly on the placed sheet symbol to open the real Hierarchy context menu.
+    let sym_center = {
+        let project = h.state().session.project().unwrap();
+        let block = &project.for_sheet(root).unwrap().sheet_symbols()[0];
+        let canvas = h.state().views.active.canvas_rect;
+        let rect = crate::hierarchy::block_rect(&project, block, &h.state().views.active.camera, canvas);
+        rect.center()
+    };
+    pointer_click_pos(&mut h, sym_center, egui::PointerButton::Secondary);
+    let handles = ui_handles(&mut h);
+    assert!(handles.iter().any(|(n, e, _)| n == &hierarchy_save && *e), "hierarchy Save as Block… must be enabled in Edit");
+    click_handle(&mut h, &hierarchy_save);
     match &h.state().dialog {
         Dialog::SaveBlock(draft) => {
             assert_eq!(draft.name, "Power Stage");
             assert!(draft.objects.contains(&format!("sheet-symbol-{sheet_sym_id}")));
             assert_eq!(draft.scope, CaptureScope::Selection);
         }
-        other => panic!("expected SaveBlock dialog, got {other:?}"),
+        other => panic!("expected SaveBlock from Hierarchy menu, got {other:?}"),
     }
     h.state_mut().dialog = Dialog::None;
-
-    // 2. Project Browser sheet context menu -> Save as Block… addresses the chosen sheet directly.
-    h.state_mut().begin_save_block_for_sheet(view_id, second_sheet);
     h.run();
-    match &h.state().dialog {
-        Dialog::SaveBlock(draft) => {
-            assert_eq!(draft.sheet, second_sheet);
-            assert_eq!(draft.sheet_name, "Power Stage");
-            assert_eq!(draft.scope, CaptureScope::Sheet);
-            assert!(!draft.can_capture_selection);
-        }
-        other => panic!("expected SaveBlock dialog, got {other:?}"),
-    }
-    h.state_mut().dialog = Dialog::None;
 
-    // 3. Project Browser sheet context menu -> Insert Block… addresses the chosen sheet directly.
+    // 4. ReadOnly scope: Save as Block… stays enabled; Insert Block… is disabled on Ribbon, Browser, and Canvas.
+    h.state_mut().session.set_scope(SessionScope::ReadOnly);
+    h.run();
+    click_handle(&mut h, "toolbar:Clipboard:menu");
+    let handles = ui_handles(&mut h);
+    assert!(handles.iter().any(|(n, e, _)| n == ribbon_save && *e), "ribbon Save stays enabled in ReadOnly");
+    assert!(handles.iter().any(|(n, e, _)| n == ribbon_insert && !*e), "ribbon Insert must be disabled in ReadOnly");
+    press_escape(&mut h);
+
+    right_click_handle(&mut h, &browser_row);
+    let handles = ui_handles(&mut h);
+    assert!(handles.iter().any(|(n, e, _)| n == &browser_save && *e), "browser Save stays enabled in ReadOnly");
+    assert!(handles.iter().any(|(n, e, _)| n == &browser_insert && !*e), "browser Insert must be disabled in ReadOnly");
+    press_escape(&mut h);
+
+    pointer_click_pos(&mut h, blank_pos, egui::PointerButton::Secondary);
+    let handles = ui_handles(&mut h);
+    assert!(handles.iter().any(|(n, e, _)| n == &canvas_save && *e), "canvas Save stays enabled in ReadOnly");
+    assert!(handles.iter().any(|(n, e, _)| n == &canvas_insert && !*e), "canvas Insert must be disabled in ReadOnly");
+    press_escape(&mut h);
+}
+
+/// Reusable-block busy state integrates with project save/close/autosave/inspect/automation gates,
+/// `BlockSource::is_current` rejects same-revision project replacement, and `open_insert_block_dialog`
+/// rechecks `SessionScope::ReadOnly` when an async file pick completes.
+#[test]
+fn reusable_block_gates_authority_and_readonly_rechecks() {
+    let mut h = harness_with_project("Authority gates");
     let ctx = h.ctx.clone();
-    h.state_mut().begin_insert_block_for_sheet(&ctx, view_id, second_sheet, None);
-    assert!(h.state().reusable_block_files.busy());
-    h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Cancelled)).unwrap();
+
+    // Start an async Insert Block… file pick so reusable_block_busy() is true.
+    h.state_mut().begin_insert_block_active(&ctx, None);
     h.run();
-    assert!(!h.state().reusable_block_files.busy());
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().reusable_block_busy());
+    assert!(!h.state().can_close_document(), "Close Project must be disabled while a block file op runs");
+    assert!(matches!(h.state().editor_blocker(false), Some(crate::dialog_report::Blocker::FileOperation)));
+
+    // editor.inspect must report file_operation = true while reusable_block_busy().
+    let inspected = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+        &json!({"method": "editor.inspect"}),
+    )
+    .expect("editor.inspect succeeds");
+    assert_eq!(inspected["file_operation"], json!(true));
+
+    // close_discard_approved() must return false while reusable_block_busy().
+    h.state_mut().close_allowed = true;
+    h.state_mut().close_approved_revision = Some(h.state().session.revision());
+    assert!(!h.state().close_discard_approved());
+    h.state_mut().close_allowed = false;
+
+    // UI automation must refuse queued input while reusable_block_busy().
+    let ui_err = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":"ui.key","params":{"window":0,"key":"Escape"}}}),
+    )
+    .unwrap_err();
+    assert!(ui_err.message().contains("file operation"), "unexpected automation refusal: {}", ui_err.message());
+
+    // Switch session to ReadOnly while the async file pick is in flight -> completion must refuse.
+    h.state_mut().session.set_scope(SessionScope::ReadOnly);
+    h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: "{}".into() })).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "ReadOnly session must refuse opening InsertBlock after async pick");
+    assert_eq!(h.state().message.as_deref(), Some("This project is read-only."));
+
+    // Restore Edit scope, start a new async pick, then replace the project with a DIFFERENT snapshot
+    // at the EXACT SAME revision (0 -> 0) to prove BlockSource::is_current catches same-revision reopens.
+    h.state_mut().session.set_scope(SessionScope::Edit);
+    let other_project = colliding_destination_snapshot("Different project same revision");
+    let first_snapshot = colliding_destination_snapshot("First project");
+    h.state_mut().session.open_snapshot(first_snapshot);
+    h.state_mut().views.bind_opened_project(&h.state().session);
+    h.run();
+    let rev_before = h.state().session.revision();
+
+    h.state_mut().begin_insert_block_active(&ctx, None);
+    h.run();
+    h.state_mut().session.open_snapshot(other_project);
+    h.state_mut().views.bind_opened_project(&h.state().session);
+    assert_eq!(h.state().session.revision(), rev_before, "replacement snapshot must share identical revision number");
+
+    h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: "{}".into() })).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "same-revision project replacement must invalidate async InsertBlock open");
+    assert!(
+        h.state().message.as_deref().is_some_and(|m| m.contains("schematic changed")),
+        "expected stale authority message, got {:?}",
+        h.state().message
+    );
 }

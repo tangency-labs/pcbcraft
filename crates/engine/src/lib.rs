@@ -4741,6 +4741,7 @@ impl Session {
         self.inspect_with(Some(candidate), next_revision, true, false, None)
     }
 
+    /// Render a session inspection snapshot from an explicit project snapshot, revision and undo flags.
     fn inspect_with(
         &self,
         project: Option<&Arc<Project>>,

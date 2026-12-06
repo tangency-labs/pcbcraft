@@ -320,11 +320,21 @@ fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
     })
 }
 
+/// Reusable-block capture and insertion (including dry-run previews) prepare on a background worker.
+fn is_block_job(body: &Value) -> bool {
+    let method = body["method"].as_str();
+    (method == Some("engine.execute") || (method == Some("engine.execute_versioned") && !body["params"]["version"].is_null()))
+        && matches!(
+            body["params"]["command"].as_str(),
+            Some(pcbcraft_engine::clipboard::blocks::CAPTURE | pcbcraft_engine::clipboard::blocks::INSERT)
+        )
+}
+
 /// Whether the editor runs this request on a background worker instead of answering it in the
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    is_design_check(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
+    is_design_check(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_block_job(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -633,10 +643,12 @@ impl std::fmt::Debug for RemoteBlock {
 }
 
 impl RemoteBlock {
+    /// Whether a live MCP or Assistant reusable-block worker is currently preparing a result.
     fn busy(&self) -> bool {
         self.pending.is_some()
     }
 
+    /// Maximum JSON reply size allowed for this worker (overridable in tests).
     fn reply_limit(&self) -> usize {
         #[cfg(test)]
         if let Some(limit) = self.reply_limit {
@@ -1156,12 +1168,7 @@ impl PcbApp {
     /// Recognize reusable-block capture and insertion so serialization, decoding, net isolation
     /// and validation run off the editor thread.
     pub(super) fn defer_block(&self, body: &Value) -> bool {
-        let method = body["method"].as_str();
-        (method == Some("engine.execute") || (method == Some("engine.execute_versioned") && !body["params"]["version"].is_null()))
-            && matches!(
-                body["params"]["command"].as_str(),
-                Some(pcbcraft_engine::clipboard::blocks::CAPTURE | pcbcraft_engine::clipboard::blocks::INSERT)
-            )
+        is_block_job(body)
     }
 
     /// Validate policy, version, sheet scope and revision on the editor thread, then move block
@@ -1832,6 +1839,43 @@ mod tests {
         let other = json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":"x"}}});
         assert!(!is_deferred_job(&other));
         assert_eq!(waits.for_request(&other), waits.command);
+    }
+
+    /// Reusable-block capture and insertion (both dry-run previews and commits, including
+    /// versioned requests with a non-null version) prepare on a background worker, so the socket
+    /// grants them `waits.deferred` and returns a typed `cancelled` reply if they expire.
+    #[test]
+    fn reusable_block_commands_are_deferred_jobs() -> io::Result<()> {
+        use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
+        for command in [CAPTURE, INSERT] {
+            for dry_run in [true, false] {
+                let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
+                assert!(is_deferred_job(&body), "{command} dry_run={dry_run}");
+                assert_eq!(waits.for_request(&body), waits.deferred, "{command} dry_run={dry_run}");
+                let versioned = json!({"method":"engine.execute_versioned","params":{"command":command,"version":1,"params":{"dry_run":dry_run}}});
+                assert!(is_deferred_job(&versioned), "versioned {command} dry_run={dry_run}");
+                assert_eq!(waits.for_request(&versioned), waits.deferred, "versioned {command} dry_run={dry_run}");
+            }
+            let missing_version = json!({"method":"engine.execute_versioned","params":{"command":command,"params":{}}});
+            assert!(!is_deferred_job(&missing_version), "missing version must stay non-deferred");
+            assert_eq!(waits.for_request(&missing_version), waits.command);
+        }
+
+        // Over the live loopback socket, an expired block job receives a typed `cancelled` reply
+        // instead of closing with `no_reply`, and its commit grant is permanently revoked.
+        let socket_waits = Waits { command: Duration::from_millis(200), deferred: Duration::from_secs(1) };
+        let endpoint = LiveControl::start_with_waits(&egui::Context::default(), socket_waits)?;
+        let insert = json!({"method":"engine.execute","params":{"command":INSERT,"params":{"text":"{}","x_nm":0,"y_nm":0,"expected_revision":0}}});
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, insert, Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let reply = client.receive(4096)?.expect("an expired reusable block job must get a typed reply");
+        assert_eq!(reply["code"], "cancelled");
+        assert_eq!(reply["details"]["wait_s"], 1);
+        assert!(reply["error"].as_str().unwrap().contains(INSERT));
+        assert!(request.expired());
+        assert!(!request.authority.grant_commit(request.deadline + Duration::from_secs(60)), "an expired block job must not publish");
+        Ok(())
     }
 
     /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which

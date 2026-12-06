@@ -39,6 +39,7 @@ impl PcbApp {
         let mut setup_open = false;
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
+        let block_actions = self.block_menu_availability();
         let (browser, collapse) = if self.browser.open {
             workspace::named_floating_card(
                 ui,
@@ -59,6 +60,7 @@ impl PcbApp {
                         &self.views.active.inspection,
                         &state.hidden_layers,
                         can_close_project,
+                        block_actions,
                     );
                 },
             )

@@ -626,7 +626,7 @@ impl PcbApp {
         if snapshot.pointer_down || ctx.input(|input| input.pointer.any_down()) {
             return Err("Release held pointer buttons before sending UI input".into());
         }
-        if self.files.busy() {
+        if self.files.busy() || self.reusable_block_busy() {
             return Err("Wait for the current file operation before sending UI input".into());
         }
         let guards = action.guards(snapshot)?;
@@ -713,7 +713,7 @@ impl PcbApp {
             Some("UI input timed out before completion")
         } else if self.automation_authority(job.host).as_ref() != Some(&job.authority) {
             Some("Project or input destination changed")
-        } else if self.files.busy() {
+        } else if self.files.busy() || self.reusable_block_busy() {
             Some("A file operation owns the editor")
         } else if job.frames.front().is_some_and(|events| presses(events))
             && self.automation.snapshots.get(&job.host).is_none_or(|snapshot| {

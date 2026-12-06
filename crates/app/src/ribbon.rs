@@ -269,9 +269,8 @@ impl Action {
                 project && schematic && (!app.views.active.schematic.selection.is_empty() || app.views.active.schematic.selected_hierarchy.is_some())
             }
             Self::Paste | Self::PasteOptions => project && schematic,
-            Self::SaveBlock | Self::InsertBlock => {
-                project && schematic && !app.reusable_block_files.busy() && !app.files.busy() && !app.project_action_pending()
-            }
+            Self::SaveBlock => schematic && app.block_menu_availability().0,
+            Self::InsertBlock => schematic && app.block_menu_availability().1,
             Self::Sources => true,
             Self::Updates => project,
             Self::Rules => project && app.views.active.input(&app.session).is_some(),
@@ -394,7 +393,7 @@ impl PcbApp {
             Action::Copy | Action::Cut => self.copy_schematic_clipboard(ctx, action == Action::Cut),
             Action::Paste | Action::PasteOptions => self.request_clipboard(ctx, action == Action::PasteOptions),
             Action::Duplicate => self.duplicate_schematic_clipboard(),
-            Action::SaveBlock => self.begin_save_block_active(),
+            Action::SaveBlock => self.begin_save_block_active(ctx),
             Action::InsertBlock => self.begin_insert_block_active(ctx, None),
             Action::Sources => self.open_library_workspace(ctx),
             Action::Updates => self.open_library_updates(ctx),

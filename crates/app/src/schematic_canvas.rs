@@ -347,6 +347,7 @@ pub(crate) fn show(
     draft: &Draft,
     label: &str,
     editing: Option<&crate::inline_text::Target>,
+    block_actions: (bool, bool),
 ) -> Option<Click> {
     let rect = ui.available_rect_before_wrap();
     // Remember the committed snapshot before previews can shadow `project`, so a transient
@@ -675,9 +676,19 @@ pub(crate) fn show(
     {
         return click;
     }
-    if let Some(click) =
-        crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters)
-    {
+    if let Some(click) = crate::hierarchy::input(
+        ui,
+        &response,
+        view_id,
+        project,
+        camera,
+        rect,
+        tool.as_ref(),
+        input_enabled,
+        selected_hierarchy,
+        filters,
+        block_actions.0,
+    ) {
         return click;
     }
     // Inspection cannot turn a press on a pin into a drag of its owning definition.
@@ -996,7 +1007,7 @@ pub(crate) fn show(
                 menu::separator(ui);
             }
             let insert_at = ui.data(|data| data.get_temp::<Pos2>(origin_id)).map(|pointer| camera.snap(pointer, rect));
-            if let Some(action) = tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some(), insert_at) {
+            if let Some(action) = tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some(), insert_at, block_actions) {
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);

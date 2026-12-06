@@ -380,6 +380,7 @@ pub fn call_editor_with_package_commit(
     call_editor_with_commit_limit(editor, request, MAX_REPLY_BYTES, authorize)
 }
 
+/// Dispatch one live-control request against `editor`, enforcing `reply_limit` before commit.
 fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,

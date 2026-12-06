@@ -374,6 +374,7 @@ impl ProjectBrowser {
         inspection: &[pcbcraft_engine::board::correspondence::Source],
         hidden: &BTreeSet<String>,
         can_close_project: bool,
+        block_actions: (bool, bool),
     ) -> Option<Action> {
         self.rect = Rect::NOTHING;
         if !self.open {
@@ -389,7 +390,7 @@ impl ProjectBrowser {
             self.collapsed,
             &format!("browser:{}:collapse", view.0),
             |ui| {
-                action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project);
+                action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project, block_actions);
             },
         );
         if toggle {
@@ -416,6 +417,7 @@ impl ProjectBrowser {
         inspection: &[pcbcraft_engine::board::correspondence::Source],
         hidden: &BTreeSet<String>,
         can_close_project: bool,
+        block_actions: (bool, bool),
     ) -> Option<Action> {
         if !self.lists.as_ref().is_some_and(|lists| Arc::ptr_eq(&lists.project, &snapshot)) {
             if self.lists.as_ref().is_some_and(|lists| lists.project.sheet_target() != snapshot.sheet_target()) {
@@ -432,6 +434,8 @@ impl ProjectBrowser {
             sheets: &lists.sheets,
             sheet_count: lists.sheets.len(),
             can_close_project,
+            can_save_block: block_actions.0,
+            can_insert_block: block_actions.1,
             folded: None,
             reset: None,
             picked: None,
@@ -629,6 +633,8 @@ struct Tree<'a> {
     sheets: &'a [SheetItems],
     sheet_count: usize,
     can_close_project: bool,
+    can_save_block: bool,
+    can_insert_block: bool,
     folded: Option<(Node, bool)>,
     reset: Option<Node>,
     picked: Option<Action>,
@@ -772,10 +778,10 @@ impl Tree<'_> {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::DELETE_SHEET, sheet: Some(sheet) });
                     }
                     pcbcraft_chrome::menu::separator(ui);
-                    if MenuItem::new("Save as Block…").named(&format!("{menu}:save_block")).show(ui) {
+                    if MenuItem::new("Save as Block…").named(&format!("{menu}:save_block")).enabled(self.can_save_block).show(ui) {
                         self.picked = Some(Action::SaveBlock(sheet));
                     }
-                    if MenuItem::new("Insert Block…").named(&format!("{menu}:insert_block")).show(ui) {
+                    if MenuItem::new("Insert Block…").named(&format!("{menu}:insert_block")).enabled(self.can_insert_block).show(ui) {
                         self.picked = Some(Action::InsertBlock(sheet));
                     }
                     if let Some(page) = self.sheets.iter().find(|row| row.target == sheet).and_then(|row| row.page) {

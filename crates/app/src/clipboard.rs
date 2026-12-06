@@ -265,7 +265,7 @@ impl PcbApp {
             [format!("{}-{id}", if kind == crate::hierarchy::Kind::Sheet { "sheet-symbol" } else { "label" })].into();
         let items = pcbcraft_engine::selection::Selection::default();
         if matches!(action, crate::schematic_canvas::ToolAction::SaveBlock) {
-            self.begin_save_block_hierarchy(kind, id);
+            self.begin_save_block_hierarchy(ctx, kind, id);
             return;
         }
         if matches!(action, crate::schematic_canvas::ToolAction::Duplicate) {
@@ -515,6 +515,7 @@ impl PcbApp {
             &Default::default(),
             label,
             None,
+            (false, false),
         );
         if input_enabled && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

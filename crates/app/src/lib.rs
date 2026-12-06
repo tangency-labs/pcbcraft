@@ -991,7 +991,7 @@ impl PcbApp {
         if self.command_row(ui, "project.new", "", &new_shortcut, MenuIcon::New) {
             self.new_project(ui.ctx());
         }
-        let file_ready = !self.files.busy();
+        let file_ready = !self.files.busy() && !self.reusable_block_busy();
         let open_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_O) };
         if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
             self.open_project_file(ui.ctx());
@@ -1310,7 +1310,7 @@ impl PcbApp {
     /// Save/download availability belongs to the whole open project, even if the active view's
     /// sheet was deleted. A pending file operation still prevents starting another save.
     fn can_save_project(&self) -> bool {
-        !self.files.busy() && self.session.project().is_some()
+        !self.files.busy() && !self.reusable_block_busy() && self.session.project().is_some()
     }
 
     /// Save the current desktop file or choose the encoding for a browser download.
@@ -2005,7 +2005,7 @@ impl PcbApp {
                     } else {
                         "Wire selected · Drag a segment, corner or free end to reshape · Del delete"
                     }));
-                } else if self.files.busy() {
+                } else if self.files.busy() || self.reusable_block_busy() {
                     ui.label(dim("File operation in progress"));
                 } else if let Some(notice) = &self.file_notice {
                     ui.label(dim(notice.as_str()));
@@ -2243,6 +2243,7 @@ impl PcbApp {
                             &self.views.active.schematic.wire_draft,
                             &label,
                             edited.as_ref(),
+                            self.block_menu_availability(),
                         );
                         self.show_inline_text(ui, project);
                         return click;
@@ -2530,7 +2531,7 @@ impl PcbApp {
             ToolAction::Copy | ToolAction::Cut => self.copy_schematic_clipboard(ctx, matches!(action, ToolAction::Cut)),
             ToolAction::Paste | ToolAction::PasteOptions => self.request_clipboard(ctx, matches!(action, ToolAction::PasteOptions)),
             ToolAction::Duplicate => self.duplicate_schematic_clipboard(),
-            ToolAction::SaveBlock => self.begin_save_block_active(),
+            ToolAction::SaveBlock => self.begin_save_block_active(ctx),
             ToolAction::InsertBlock(at) => self.begin_insert_block_active(ctx, at),
             ToolAction::MoveToNewSheet => self.begin_split_sheet(),
             ToolAction::Symbols => self.parts.focus_search(),
@@ -2928,7 +2929,7 @@ impl PcbApp {
     fn project_file_shortcuts(&mut self, ctx: &egui::Context) {
         let pressed = |shortcut: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
         if !IN_BROWSER {
-            if !self.files.busy() {
+            if !self.files.busy() && !self.reusable_block_busy() {
                 if pressed(&COMMAND_O) {
                     self.open_project_file(ctx);
                 }
@@ -3486,6 +3487,7 @@ impl PcbApp {
             && !(main && self.home)
             && matches!(self.dialog, Dialog::None)
             && !self.files.busy()
+            && !self.reusable_block_busy()
             && !self.project_action_pending()
             && ctx.input(|input| input.focused)
             && !ctx.egui_wants_keyboard_input()
@@ -3550,7 +3552,11 @@ impl PcbApp {
             };
             #[cfg(not(target_arch = "wasm32"))]
             if main {
-                let can_edit = workspace.is_some() && matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
+                let can_edit = workspace.is_some()
+                    && matches!(self.dialog, Dialog::None)
+                    && !self.files.busy()
+                    && !self.reusable_block_busy()
+                    && !self.project_action_pending();
                 self.host_assistant(&ctx, workspace, can_edit, self.session.project().is_some());
             }
             #[cfg(target_arch = "wasm32")]

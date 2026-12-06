@@ -325,10 +325,7 @@ impl PcbApp {
         match action {
             ViewAction::Browse(crate::project_browser::Action::CloseProject) => self.message = self.request_close_document(ctx).err(),
             ViewAction::Browse(crate::project_browser::Action::SaveBlock(sheet)) => {
-                self.begin_save_block_for_sheet(id, sheet);
-                if matches!(self.dialog, Dialog::SaveBlock(_)) {
-                    ctx.send_viewport_cmd_to(viewport(self.views.main), ViewportCommand::Focus);
-                }
+                self.begin_save_block_for_sheet(ctx, id, sheet);
             }
             ViewAction::Browse(crate::project_browser::Action::InsertBlock(sheet)) => {
                 self.begin_insert_block_for_sheet(ctx, id, sheet, None);
@@ -567,15 +564,17 @@ impl PcbApp {
         let quitting =
             matches!(self.waiting, Some(Waiting::ToDecide(Then::Close) | Waiting::ForSave(Then::Close) | Waiting::Discarding(Then::Close)));
         let closing_project = matches!(self.waiting, Some(Waiting::ForSave(Then::CloseProject) | Waiting::Discarding(Then::CloseProject)));
-        if self.files.busy() && (quitting || closing_project) && matches!(self.dialog, Dialog::None) {
+        if (self.files.busy() || self.reusable_block_busy()) && (quitting || closing_project) && matches!(self.dialog, Dialog::None) {
             let (mut cancel, mut stop, mut close) = (false, false, false);
-            let open = self.files.abandonable();
-            let warning = if !open {
+            let open = self.files.busy() && self.files.abandonable() && !self.reusable_block_busy();
+            let warning = if self.files.busy() && !self.files.abandonable() {
                 Some(
                     "Closing now loses edits the save hasn't written. On disk the project keeps its earlier version or the new one; a first save may leave nothing.",
                 )
             } else if self.files.dirty(&self.session) {
                 Some("Closing now loses the project's unsaved changes.")
+            } else if self.reusable_block_busy() {
+                Some("Closing now abandons the in-progress reusable block operation.")
             } else {
                 None
             };

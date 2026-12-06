@@ -1900,7 +1900,7 @@ mod live {
         let mut inspection = json!({
             "revision": app.session.revision(),
             "unsaved": app.files.dirty(&app.session),
-            "file_operation": app.files.busy(),
+            "file_operation": app.files.busy() || app.reusable_block_busy(),
             "file": app.files.inspect(&app.session),
             "last_fabrication_export": app.fabrication_exports.latest(&app.session).map(|path| path.display().to_string()),
             "dialog_open": dialog_open,

@@ -433,6 +433,7 @@ pub(super) fn input(
     enabled: bool,
     selected: Option<(Kind, u64)>,
     filters: crate::selection_filters::Filters,
+    can_save_block: bool,
 ) -> Option<Option<Click>> {
     if let Some(Tool::SheetGesture { drag, .. }) = tool {
         let lost = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
@@ -530,14 +531,18 @@ pub(super) fn input(
                 }
                 pcbcraft_chrome::menu::separator(ui);
                 [
-                    ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy),
-                    ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut),
-                    ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate),
-                    ("Save as Block…", "", crate::schematic_canvas::ToolAction::SaveBlock),
+                    ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy, true),
+                    ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut, true),
+                    ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate, true),
+                    ("Save as Block…", "", crate::schematic_canvas::ToolAction::SaveBlock, can_save_block),
                 ]
                 .into_iter()
-                .find_map(|(label, key, action)| {
-                    MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
+                .find_map(|(label, key, action, item_enabled)| {
+                    MenuItem::new(label)
+                        .shortcut(key)
+                        .enabled(item_enabled)
+                        .show(ui)
+                        .then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
                 })
             })
     {

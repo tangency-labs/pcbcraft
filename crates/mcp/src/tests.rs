@@ -3599,8 +3599,9 @@ fn unroute_preview_returns_its_diff_with_inspection_disabled() {
 }
 
 /// Reusable block commands are exposed in both headless and live MCP catalogs, obey editor
-/// modal/dialog refusals before touching the session, and produce identical previews and
-/// single-undo-step schematic insertions in live and headless sessions.
+/// modal/dialog refusals before touching the session, and produce identical full previews,
+/// colliding local-net isolation, full schematic state, and single-undo-step insertions in live
+/// and headless sessions.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn reusable_block_commands_have_live_and_headless_parity() {
@@ -3608,7 +3609,13 @@ fn reusable_block_commands_have_live_and_headless_parity() {
         Backend, Failure,
         live::{Editor, call_editor},
     };
-    use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
+    use pcbcraft_engine::{
+        DRAW_WIRE, PLACE_SYMBOL,
+        clipboard::blocks::{CAPTURE, INSERT},
+        hierarchy, net_labels,
+        schematic::Point,
+        sheet_text,
+    };
 
     struct TestEditor {
         session: Session,
@@ -3633,41 +3640,106 @@ fn reusable_block_commands_have_live_and_headless_parity() {
         }
     }
 
-    let mut base = Session::default();
-    base.apply("project.new", &json!({})).unwrap();
-    base.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":base.revision()})).unwrap();
-    let initial = base.snapshot().unwrap();
+    const GRID: i64 = 1_270_000;
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name": "Block source"})).unwrap();
+    let src_sheet = source.project().unwrap().sheet_target();
+    for (index, def) in ["resistor", "resistor", "capacitor"].iter().enumerate() {
+        source
+            .apply(PLACE_SYMBOL, &json!({"sheet": src_sheet.id(), "definition": def, "x_nm": (index as i64) * 20 * GRID, "y_nm": 0, "expected_revision": source.revision()}))
+            .unwrap();
+    }
+    source
+        .apply(net_labels::ADD, &json!({"sheet": src_sheet.id(), "name": "SIG_LOCAL", "style": "local", "x_nm": 0, "y_nm": -8 * GRID, "expected_revision": source.revision()}))
+        .unwrap();
+    source
+        .apply(net_labels::ADD, &json!({"sheet": src_sheet.id(), "name": "VCC_3V3", "style": "global", "x_nm": 20 * GRID, "y_nm": -8 * GRID, "expected_revision": source.revision()}))
+        .unwrap();
+    source
+        .apply(hierarchy::ADD_LABEL, &json!({"sheet": src_sheet.id(), "name": "PORT_OUT", "direction": "output", "x_nm": 40 * GRID, "y_nm": -8 * GRID, "expected_revision": source.revision()}))
+        .unwrap();
+    source
+        .apply(sheet_text::ADD, &json!({"sheet": src_sheet.id(), "text": "Filter stage", "x_nm": 10 * GRID, "y_nm": 10 * GRID, "expected_revision": source.revision()}))
+        .unwrap();
+    let src_snap = source.snapshot().unwrap();
+    let src_view = src_snap.for_sheet(src_sheet).unwrap();
+    let syms: Vec<_> = src_view.symbols().iter().map(|s| (s.id(), s.terminals())).collect();
+    let local = src_view.net_labels().iter().find(|l| l.name == "SIG_LOCAL").unwrap();
+    let t0 = src_view.terminal_position(syms[0].1[0]).unwrap();
+    let bends = if t0.x_nm != local.at.x_nm && t0.y_nm != local.at.y_nm { vec![Point { x_nm: t0.x_nm, y_nm: local.at.y_nm }] } else { Vec::new() };
+    source
+        .apply(
+            DRAW_WIRE,
+            &json!({
+                "sheet": src_sheet.id(),
+                "from": {"symbol": syms[0].0, "terminal": "1"},
+                "to": {"net_label": local.object_id()},
+                "bends": bends,
+                "auto_heal": false,
+                "expected_revision": source.revision(),
+            }),
+        )
+        .unwrap();
+    let source_initial = source.snapshot().unwrap();
 
-    let mut headless = Headless::with_project(initial.clone());
-    let mut live_session = Session::default();
-    live_session.open_snapshot(initial);
-    let mut live = TestEditor { session: live_session, refuse: None };
+    // Capture the multi-part fixture through both headless and live MCP.
+    let mut cap_headless = Headless::with_project(source_initial.clone());
+    let mut cap_live_session = Session::default();
+    cap_live_session.open_snapshot(source_initial);
+    let mut cap_live = TestEditor { session: cap_live_session, refuse: None };
+    let cap_rev = cap_headless.call("project.inspect", json!({})).unwrap()["revision"].as_u64().unwrap();
 
-    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].as_u64().unwrap();
-    assert_eq!(live.session.revision(), revision);
-
-    let live_commands = call_editor(&mut live, &json!({"method":"engine.commands"})).unwrap();
-    let headless_commands = headless.call("engine.commands", json!({})).unwrap();
+    let live_commands = call_editor(&mut cap_live, &json!({"method":"engine.commands"})).unwrap();
+    let headless_commands = cap_headless.call("engine.commands", json!({})).unwrap();
     for id in [CAPTURE, INSERT] {
         assert!(headless_commands.as_array().unwrap().iter().any(|command| command["id"] == id), "{id}");
         assert!(live_commands.as_array().unwrap().iter().any(|command| command["id"] == id), "{id}");
     }
 
-    let capture = json!({"command":CAPTURE,"params":{"name":"Spare resistor","expected_revision":revision},"inspect":false});
-    let headless_text = headless.call("engine.execute", capture.clone()).unwrap()["block"].clone();
-    let live_text = call_editor(&mut live, &json!({"method":"engine.execute","params":capture})).unwrap()["block"].clone();
+    let capture = json!({"command":CAPTURE,"params":{"name":"Filter block","expected_revision":cap_rev},"inspect":false});
+    let headless_text = cap_headless.call("engine.execute", capture.clone()).unwrap()["block"].clone();
+    let live_text = call_editor(&mut cap_live, &json!({"method":"engine.execute","params":capture})).unwrap()["block"].clone();
 
-    let plan_headless = json!({"command":INSERT,"params":{"text":headless_text,"x_nm":10_000_000,"y_nm":0,"expected_revision":revision,"dry_run":true},"inspect":false});
+    // Seed identical destination projects with an existing resistor and colliding `SIG_LOCAL` label.
+    let mut dest_base = Session::default();
+    dest_base.apply("project.new", &json!({"name": "Parity dest"})).unwrap();
+    let dest_sheet = dest_base.project().unwrap().sheet_target();
+    dest_base
+        .apply(PLACE_SYMBOL, &json!({"sheet": dest_sheet.id(), "definition": "resistor", "x_nm": -40 * GRID, "y_nm": 0, "expected_revision": dest_base.revision()}))
+        .unwrap();
+    dest_base
+        .apply(net_labels::ADD, &json!({"sheet": dest_sheet.id(), "name": "SIG_LOCAL", "style": "local", "x_nm": -40 * GRID, "y_nm": -8 * GRID, "expected_revision": dest_base.revision()}))
+        .unwrap();
+    let dest_initial = dest_base.snapshot().unwrap();
+
+    let mut headless = Headless::with_project(dest_initial.clone());
+    let mut live_session = Session::default();
+    live_session.open_snapshot(dest_initial);
+    let mut live = TestEditor { session: live_session, refuse: None };
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].as_u64().unwrap();
+    assert_eq!(live.session.revision(), revision);
+
+    let plan_headless = json!({"command":INSERT,"params":{"text":headless_text,"x_nm":10_000_000,"y_nm":5_000_000,"expected_revision":revision,"dry_run":true},"inspect":false});
     let plan_live =
-        json!({"command":INSERT,"params":{"text":live_text,"x_nm":10_000_000,"y_nm":0,"expected_revision":revision,"dry_run":true},"inspect":false});
+        json!({"command":INSERT,"params":{"text":live_text,"x_nm":10_000_000,"y_nm":5_000_000,"expected_revision":revision,"dry_run":true},"inspect":false});
 
     let headless_preview = headless.call("engine.execute", plan_headless.clone()).unwrap();
     let live_preview = call_editor(&mut live, &json!({"method":"engine.execute","params":plan_live})).unwrap();
-    assert_eq!(headless_preview["block_preview"]["references"], json!(["R2"]));
-    assert_eq!(live_preview["block_preview"]["references"], headless_preview["block_preview"]["references"]);
-    assert_eq!(live_preview["block_preview"]["labels"], headless_preview["block_preview"]["labels"]);
-    assert_eq!(live_preview["block_preview"]["counts"], headless_preview["block_preview"]["counts"]);
-    assert_eq!(live_preview["block_preview"]["name"], json!("Spare resistor"));
+    // Compare complete preview objects (excluding the random block UUID generated at capture time).
+    let mut hp = headless_preview["block_preview"].clone();
+    let mut lp = live_preview["block_preview"].clone();
+    hp.as_object_mut().unwrap().remove("id");
+    lp.as_object_mut().unwrap().remove("id");
+    assert_eq!(lp, hp, "live and headless block_preview must match completely");
+    assert_eq!(hp["name"], json!("Filter block"));
+    assert_eq!(hp["counts"]["symbols"], 3);
+    assert_eq!(hp["counts"]["wires"], 1);
+    assert_eq!(hp["counts"]["net_labels"], 2);
+    assert_eq!(hp["counts"]["ports"], 1);
+    assert_eq!(hp["counts"]["texts"], 1);
+    assert_eq!(hp["counts"]["sheets"], 1);
+    assert!(hp["labels"].as_array().unwrap().iter().any(|l| l["style"] == "local" && l["name"].as_str().unwrap().starts_with("SIG_LOCAL~")));
+    assert!(hp["labels"].as_array().unwrap().iter().any(|l| l["style"] == "global" && l["name"] == "VCC_3V3"));
     assert_eq!(live_preview["revision"], revision);
 
     // An open dialog refuses all block operations before touching session state.
@@ -3682,17 +3754,28 @@ fn reusable_block_commands_have_live_and_headless_parity() {
     live.refuse = None;
     assert_eq!(live.session.revision(), revision);
 
-    // Inserting the same .pcblock in live and headless produces matching schematics and single-step undo.
+    // Inserting the exact same .pcblock in live and headless produces identical full schematic state
+    // (components, sheets, symbols, wires, net labels, hierarchical ports, texts) and single-step undo.
+    let before_live = live.session.inspect()["project"].clone();
     let applied_headless = headless.call("engine.execute", insert.clone()).unwrap();
     let applied_live = call_editor(&mut live, &json!({"method":"engine.execute","params":insert})).unwrap();
     assert_eq!(applied_live["revision"], applied_headless["revision"]);
     assert_ne!(applied_live["revision"], revision);
-    let h_inspected = headless.call("project.inspect", json!({})).unwrap();
-    let l_inspected = live.session.inspect();
-    assert_eq!(l_inspected["project"]["components"].as_array().unwrap().len(), h_inspected["project"]["components"].as_array().unwrap().len());
-    assert_eq!(l_inspected["project"]["sheets"].as_array().unwrap().len(), h_inspected["project"]["sheets"].as_array().unwrap().len());
+    let h_proj = headless.call("project.inspect", json!({})).unwrap()["project"].clone();
+    let l_proj = live.session.inspect()["project"].clone();
+    assert_eq!(l_proj["components"], h_proj["components"]);
+    assert_eq!(l_proj["sheets"].as_array().unwrap().len(), h_proj["sheets"].as_array().unwrap().len());
+    for (ls, hs) in l_proj["sheets"].as_array().unwrap().iter().zip(h_proj["sheets"].as_array().unwrap().iter()) {
+        assert_eq!(ls["name"], hs["name"]);
+        assert_eq!(ls["schematic"]["symbols"], hs["schematic"]["symbols"]);
+        assert_eq!(ls["schematic"]["wires"], hs["schematic"]["wires"]);
+        assert_eq!(ls["schematic"]["net_labels"], hs["schematic"]["net_labels"]);
+        assert_eq!(ls["schematic"]["labels"], hs["schematic"]["labels"]);
+        assert_eq!(ls["schematic"]["texts"], hs["schematic"]["texts"]);
+        assert_eq!(ls["schematic"]["sheet_symbols"], hs["schematic"]["sheet_symbols"]);
+    }
     live.session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(live.session.project().unwrap().components().count(), 1);
+    assert_eq!(live.session.inspect()["project"], before_live);
 }
 
 const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));

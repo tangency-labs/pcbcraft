@@ -182,7 +182,11 @@ impl PcbApp {
             && self.files.dirty(&self.session)
             && self.files.has_location(&self.session)
             && !self.files.needs_upgrade(&self.session);
-        let free = !self.close_allowed && !self.files.busy() && matches!(self.dialog, Dialog::None) && !self.project_action_pending();
+        let free = !self.close_allowed
+            && !self.files.busy()
+            && !self.reusable_block_busy()
+            && matches!(self.dialog, Dialog::None)
+            && !self.project_action_pending();
         let saves = &mut self.autosave.saves;
         if !wanted {
             saves.taken();
@@ -202,7 +206,11 @@ impl PcbApp {
     /// Whether an approved Close still covers the live session: no forced-close preservation,
     /// no running file job, and no revision committed after approval.
     pub(crate) fn close_discard_approved(&self) -> bool {
-        self.close_allowed && !self.close_keeps_recovery && !self.files.busy() && self.close_approved_revision == Some(self.session.revision())
+        self.close_allowed
+            && !self.close_keeps_recovery
+            && !self.files.busy()
+            && !self.reusable_block_busy()
+            && self.close_approved_revision == Some(self.session.revision())
     }
 
     /// Detach an outgoing observer before retiring it. If retirement stalls we don't multiply

@@ -1084,7 +1084,7 @@ fn capture_strips_binary_and_utf8_asset_payloads_and_keeps_library_relative_foot
     }
 
     let source_docs = crate::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
-    assert!(std::str::from_utf8(&source_docs[&png_path]).is_err());
+    assert_eq!(std::str::from_utf8(&source_docs[&png_path]).unwrap_err().valid_up_to(), 0);
     assert!(source_docs.contains_key(&utf8_path));
 
     let sheet_block =

@@ -503,6 +503,7 @@ impl BlockJob {
         self.run_inner(Some(cancelled))
     }
 
+    /// Execute capture or insertion preparation with optional cooperative cancellation between stages.
     fn run_inner(self, cancelled: Option<&AtomicBool>) -> Result<Option<PreparedBlock>, CommandError> {
         let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed));
         if is_cancelled() {
@@ -625,6 +626,13 @@ fn build_preview(destination: &Project, next: &Project, revision: u64, id: Uuid,
 }
 
 impl Session {
+    /// Capture the current snapshot authority so GUI workflows can reject project reopens,
+    /// edits, Undo/Redo or session changes across asynchronous file picks and dialog drafts.
+    pub fn block_source_current(&self) -> Option<BlockSource> {
+        self.snapshot().map(|snapshot| self.block_source(snapshot))
+    }
+
+    /// Capture the session identity, history root and snapshot needed to validate deferred work.
     fn block_source(&self, snapshot: Arc<Project>) -> BlockSource {
         BlockSource {
             snapshot,
