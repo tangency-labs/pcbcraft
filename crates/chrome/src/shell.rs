@@ -201,13 +201,17 @@ pub fn project_tabs(ui: &mut Ui, tabs: &[ProjectTabItem<'_>], selected: Option<u
     } else if (n as f32) * MIN_TAB_W <= avail {
         (0, n, (avail / n as f32).clamp(MIN_TAB_W, MAX_TAB_W))
     } else {
-        let tabs_avail = (avail - MORE_W).max(MIN_TAB_W);
-        let fit = (tabs_avail / MIN_TAB_W).floor().max(1.0) as usize;
+        let tabs_avail = (avail - MORE_W).max(0.0);
+        let fit = (tabs_avail / MIN_TAB_W).floor() as usize;
         let fit = fit.min(n);
-        let sel = selected.unwrap_or(0).min(n - 1);
-        let first = sel.saturating_sub(fit - 1).min(n - fit);
-        let w = (tabs_avail / fit as f32).clamp(MIN_TAB_W, MAX_TAB_W);
-        (first, fit, w)
+        if fit == 0 {
+            (0, 0, 0.0)
+        } else {
+            let sel = selected.unwrap_or(0).min(n - 1);
+            let first = sel.saturating_sub(fit - 1).min(n - fit);
+            let w = (tabs_avail / fit as f32).clamp(MIN_TAB_W, MAX_TAB_W);
+            (first, fit, w)
+        }
     };
 
     let strip_id = ui.make_persistent_id("project_tabs");
@@ -237,7 +241,8 @@ pub fn project_tabs(ui: &mut Ui, tabs: &[ProjectTabItem<'_>], selected: Option<u
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, ui.is_enabled(), is_selected, tab.name));
         crate::automation::publish(ui, &resp, format!("project-tab:{i}"));
 
-        if resp.drag_started_by(egui::PointerButton::Primary) && !over_close && n > 1 {
+        let draggable = n > 1 || tab.can_open_in_window;
+        if resp.drag_started_by(egui::PointerButton::Primary) && !over_close && draggable {
             let grab = ui.ctx().pointer_latest_pos().map_or(0.0, |p| p.x - left);
             drag = Some((i, grab));
             egui::DragAndDrop::set_payload(ui.ctx(), ProjectTabDrag(i));
@@ -253,10 +258,16 @@ pub fn project_tabs(ui: &mut Ui, tabs: &[ProjectTabItem<'_>], selected: Option<u
         {
             if let Some(p) = ui.ctx().pointer_latest_pos().filter(|p| rect.contains(*p)) {
                 let target = (((p.x - x0) / tab_w).floor() as isize).clamp(0, (shown as isize) - 1) as usize + first;
-                if target != from {
+                let dropped_on_tab = (first..first + shown).any(|target_index| {
+                    let target_left = x0 + ((target_index - first) as f32) * tab_w;
+                    egui::Rect::from_min_max(pos2(target_left, tab_top), pos2(target_left + tab_w - 2.0, tab_bottom)).contains(p)
+                });
+                if target != from && !dropped_on_tab {
                     actions.push(ProjectTabAction::Reorder { from, to: target });
                 }
-            } else if ui.ctx().pointer_latest_pos().is_some_and(|p| p.y > rect.bottom() + 8.0) {
+            } else if tabs.get(from).is_some_and(|tab| tab.can_open_in_window)
+                && ui.ctx().pointer_latest_pos().is_some_and(|p| p.y > rect.bottom() + 8.0)
+            {
                 actions.push(ProjectTabAction::OpenInWindow(from));
             }
             drag = None;

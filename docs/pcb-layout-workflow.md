@@ -65,7 +65,9 @@ available and otherwise the project-wide logical graph; names are display text,
 not the identity used to compare memberships. DRC checks the board without editing
 it. A `pcb.check_design` request can override the fixed defaults for that run. Short
 findings include sorted copper references and the involved component-terminal keys,
-grouped by snapshot-local net index. Those indices must not be used as saved bindings.
+grouped by snapshot-local net index. Unconnected findings carry the same `nets` entry
+for their one net, and the message names it, such as "Unrouted connection on net GND".
+Those indices must not be used as saved bindings.
 
 ### Set up the board
 

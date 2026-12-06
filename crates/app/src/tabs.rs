@@ -40,6 +40,12 @@ pub(super) struct TabView {
 }
 
 impl ProjectTabs {
+    /// Whether any tab owns the supplied native editor host, including parked project views.
+    pub(super) fn contains_host(&self, host: crate::editor_layout::HostId, active_views: &EditorViews) -> bool {
+        active_views.hosts.contains_key(&host)
+            || self.items.iter().filter_map(|entry| entry.inactive.as_ref()).any(|tab| tab.views.hosts.contains_key(&host))
+    }
+
     /// Index of the active project tab when any project is open.
     pub(super) fn active_index(&self) -> Option<usize> {
         (!self.items.is_empty()).then_some(self.active)
@@ -94,6 +100,17 @@ impl ProjectTabs {
         })
     }
 
+    /// Find the next dirty inactive tab that has not been answered during the current quit.
+    pub(super) fn first_dirty_unresolved(&self, resolved: &std::collections::BTreeSet<usize>) -> Option<usize> {
+        self.items.iter().enumerate().find_map(|(index, entry)| {
+            if index == self.active || resolved.contains(&index) {
+                return None;
+            }
+            let tab = entry.inactive.as_ref()?;
+            tab.files.dirty(&tab.session).then_some(index)
+        })
+    }
+
     /// Reorder a tab from `from` to `to`, keeping `active` pointing at the same tab.
     fn reorder(&mut self, from: usize, to: usize) {
         if from >= self.items.len() || to >= self.items.len() || from == to {
@@ -136,6 +153,11 @@ fn can_reopen_in_window(session: &Session, files: &ProjectFiles) -> bool {
 }
 
 impl PcbApp {
+    /// Whether any open project tab still has a file worker whose result must be polled.
+    fn any_project_file_busy(&self) -> bool {
+        self.files.busy() || self.tabs.items.iter().filter_map(|entry| entry.inactive.as_ref()).any(|tab| tab.files.busy())
+    }
+
     /// Build a fresh [`EditorViews`] configured with the user's grid and snap preferences.
     pub(super) fn fresh_views(&self) -> EditorViews {
         let mut views = EditorViews::default();
@@ -169,7 +191,7 @@ impl PcbApp {
 
     /// Switch to the selected tab and save it through its ordinary project-file lifecycle.
     pub(super) fn save_project_tab(&mut self, index: usize, ctx: &egui::Context) {
-        if index >= self.tabs.items.len() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+        if index >= self.tabs.items.len() || self.any_project_file_busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return;
         }
         if index != self.tabs.active {
@@ -192,7 +214,7 @@ impl PcbApp {
         } else {
             self.tabs.items[index].inactive.as_ref().is_some_and(|tab| tab.session.project().is_some() && !tab.files.busy())
         };
-        if !available || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+        if !available || self.any_project_file_busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return;
         }
         if index != self.tabs.active {
@@ -205,7 +227,7 @@ impl PcbApp {
 
     /// Open a Start page tab without prompting to save any already-open tabs.
     pub(super) fn open_new_tab(&mut self, ctx: &egui::Context) {
-        if self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+        if self.any_project_file_busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return;
         }
         self.tabs.sync_active(self.session.project().is_some());
@@ -245,10 +267,14 @@ impl PcbApp {
 
     /// Switch tabs while preserving each project's unsaved state and whether its Start page is shown.
     pub(super) fn select_tab(&mut self, index: usize, ctx: &egui::Context) {
-        if index >= self.tabs.items.len() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+        if index >= self.tabs.items.len() || self.any_project_file_busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return;
         }
         if index == self.tabs.active {
+            if self.home && self.session.project().is_some() {
+                self.home = false;
+                self.repaint_editors(ctx);
+            }
             return;
         }
         self.swap_to_tab(index);
@@ -257,7 +283,7 @@ impl PcbApp {
 
     /// Close a tab by index. Clean tabs close immediately; dirty tabs ask to save first.
     pub(super) fn close_tab(&mut self, index: usize, ctx: &egui::Context) {
-        if index >= self.tabs.items.len() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+        if index >= self.tabs.items.len() || self.any_project_file_busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return;
         }
         let dirty = if index == self.tabs.active {
@@ -344,10 +370,11 @@ mod tests {
     #[test]
     fn plus_opens_multiple_tabs_without_saving_and_close_x_closes_them() {
         let mut h = harness();
-        // Start with 0 tabs on Home; clicking "+" opens Tab 1 without saving.
+        // Start with 0 tabs on Home; clicking "+" opens a Start tab without saving.
         click(&mut h, "New tab");
-        assert!(!h.state().home);
+        assert!(h.state().home);
         assert_eq!(h.state().tabs.items.len(), 1);
+        click(&mut h, "New Schematic");
         h.state_mut().run("project.rename", &json!({"name": "Alpha"}));
         h.run();
         assert!(h.state().files.dirty(&h.state().session));
@@ -355,8 +382,10 @@ mod tests {
         // Clicking "+" again opens Tab 2 simultaneously without prompting to save Alpha.
         click(&mut h, "New tab");
         assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().home);
         assert_eq!(h.state().tabs.items.len(), 2);
         assert_eq!(h.state().tabs.active, 1);
+        click(&mut h, "New Schematic");
         h.state_mut().run("project.rename", &json!({"name": "Beta"}));
         h.run();
         assert_eq!(h.state().session.project().unwrap().name, "Beta");
@@ -403,5 +432,38 @@ mod tests {
         assert!(handles.contains(&"project-tab:0"), "{handles:?}");
         assert!(handles.contains(&"project-tab:1"), "{handles:?}");
         assert!(handles.contains(&"project-close:1"), "{handles:?}");
+    }
+
+    #[test]
+    fn selecting_the_active_project_tab_from_home_returns_to_its_workspace() {
+        let mut h = harness();
+        click(&mut h, "New tab");
+        click(&mut h, "New Schematic");
+        let project = h.state().session().project().unwrap().name.clone();
+        h.state_mut().show_home();
+        h.run();
+
+        h.get_by_role_and_label(egui::Role::Tab, &project).click();
+        h.run();
+        assert!(!h.state().home);
+        assert_eq!(h.state().session().project().unwrap().name, project);
+    }
+
+    #[test]
+    fn switching_away_and_back_retains_a_projects_detached_host() {
+        let mut h = harness();
+        click(&mut h, "New tab");
+        click(&mut h, "New Schematic");
+        let view = h.state().views.active.id();
+        let host = h.state_mut().views.open_window(view).unwrap();
+        let ctx = h.ctx.clone();
+        h.state_mut().open_new_tab(&ctx);
+        h.run();
+        assert!(h.state().views.detached_hosts().is_empty());
+        assert!(h.state().tabs.contains_host(host, &h.state().views));
+
+        h.state_mut().select_tab(0, &ctx);
+        h.run();
+        assert_eq!(h.state().views.detached_hosts(), [host]);
     }
 }

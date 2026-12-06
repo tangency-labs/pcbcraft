@@ -19,6 +19,8 @@ pub(crate) enum Then {
     /// Start an empty project in PCB layout after the same save decision as New Project.
     NewBoard,
     Open,
+    /// Open a fresh copy of the bundled example with this stable ID.
+    OpenExample(&'static str),
     #[cfg(not(target_arch = "wasm32"))]
     ImportKiCad,
     /// Capture the chosen path so a save can reorder history without changing the destination.
@@ -103,6 +105,7 @@ impl PcbApp {
         if self.waiting.is_some() || matches!(self.dialog, Dialog::SaveChanges(Then::Close)) {
             return;
         }
+        self.closing_resolved_tabs.clear();
         if self.files.busy() {
             self.waiting = Some(Waiting::ToDecide(Then::Close));
             self.file_notice = Some("PCBCraft will close when the file operation finishes".to_owned());
@@ -180,6 +183,21 @@ impl PcbApp {
     fn carry_on(&mut self, then: Then, ctx: &egui::Context) {
         match then {
             Then::Close => {
+                let active_tab = self.tabs.active_index().unwrap_or(0);
+                self.closing_resolved_tabs.insert(active_tab);
+                if let Some(dirty_tab) = self.tabs.first_dirty_unresolved(&self.closing_resolved_tabs) {
+                    if self.files.busy() {
+                        self.closing_resolved_tabs.remove(&active_tab);
+                        self.waiting = Some(Waiting::ToDecide(Then::Close));
+                        self.file_notice = Some("Waiting for the current file operation before checking the other open projects".into());
+                        return;
+                    }
+                    self.swap_to_tab(dirty_tab);
+                    self.dialog = Dialog::SaveChanges(Then::Close);
+                    ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
+                    self.repaint_editors(ctx);
+                    return;
+                }
                 self.close_allowed = true;
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -191,6 +209,7 @@ impl PcbApp {
             Then::CloseProject => self.close_active_tab_now(),
             Then::NewBoard => self.start_new_project_in(crate::editor_view::Workspace::Board),
             Then::Open => self.pick_project_file(ctx),
+            Then::OpenExample(id) => self.begin_example_open(id, ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::ImportKiCad => self.pick_kicad_source(ctx),
             #[cfg(not(target_arch = "wasm32"))]
@@ -242,6 +261,8 @@ impl PcbApp {
             self.carry_on(then, ctx);
         } else if decision.is_none() {
             self.dialog = Dialog::SaveChanges(then);
+        } else if decision == Some(shell::SaveDecision::Cancel) && matches!(then, Then::Close) {
+            self.closing_resolved_tabs.clear();
         }
     }
 
@@ -249,7 +270,7 @@ impl PcbApp {
     /// Downloads leave it on, because a download doesn't confirm the project was kept.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn warn_before_leaving(&mut self) {
-        let unsaved = self.files.dirty(&self.session) || self.library_editors.unsaved();
+        let unsaved = self.files.dirty(&self.session) || self.tabs.first_dirty_inactive().is_some() || self.library_editors.unsaved();
         if self.leave_warning != Some(unsaved) {
             self.leave_warning = Some(unsaved);
             super::project_files::warn_before_leaving(unsaved);

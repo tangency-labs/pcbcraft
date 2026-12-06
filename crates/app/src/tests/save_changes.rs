@@ -365,28 +365,66 @@ fn every_close_control_reaches_the_question() {
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Close)));
 }
 
-/// Both answers start the picker, with Save waiting for a successful write first.
+/// Quit resolves the active and parked dirty project tabs one at a time before closing.
 #[test]
-fn open_asks_the_same_question() {
+fn quit_keeps_asking_until_every_dirty_project_tab_is_resolved() {
+    let mut h = unsaved_project();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_new_tab(&ctx);
+    h.run();
+    click(&mut h, "New Schematic");
+    h.state_mut().run("project.rename", &json!({"name": "Second"}));
+    h.run();
+
+    h.state_mut().begin_project_close(&ctx);
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Close)));
+    h.run();
+    click(&mut h, "Don't Save");
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Close)));
+    assert_eq!(h.state().session().project().unwrap().name, "Untitled");
+    assert!(!sent(&h, |command| matches!(command, ViewportCommand::Close)));
+
+    click(&mut h, "Don't Save");
+    assert!(h.state().close_allowed);
+    assert_eq!(h.state().closing_resolved_tabs.len(), 2);
+}
+
+/// Home's in-place Open keeps the established Save Changes decision for the current project.
+#[test]
+fn home_open_asks_before_replacing_the_project() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = unsaved_project();
-    h.key_press_modifiers(Modifiers::COMMAND, Key::O);
-    h.run();
+    open_home(&mut h);
+    click(&mut h, "Open Project");
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Open)));
     click(&mut h, "Don't Save");
     super::recent_projects::finish_file(&mut h);
     assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
     assert!(h.state().files.dirty(h.state().session()));
 
-    h.key_press_modifiers(Modifiers::COMMAND, Key::O);
-    h.run();
-    press(&mut h, "Save");
+    open_home(&mut h);
+    click(&mut h, "Open Project");
+    h.query_all_by_label("Save").max_by(|a, b| a.rect().left().total_cmp(&b.rect().left())).unwrap().click();
+    settle(&mut h);
     assert!(matches!(h.state().dialog, Dialog::None));
     h.state_mut().files.finish_stand_in(dir.path().join("before-open"));
     settle(&mut h);
     super::recent_projects::finish_file(&mut h);
     assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
     assert!(!h.state().files.dirty(h.state().session()));
+}
+
+/// Ctrl+O launches the separate-window picker and leaves this project's edits untouched.
+#[test]
+fn open_shortcut_requests_a_picker_in_a_new_window() {
+    let mut h = unsaved_project();
+    let revision = h.state().session().revision();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::O);
+    h.run();
+    assert_eq!(h.state().launched_windows, [Some("--open-project".to_owned())]);
+    assert_eq!(h.state().session().revision(), revision);
+    assert!(h.state().files.dirty(h.state().session()));
+    assert!(matches!(h.state().dialog, Dialog::None));
 }
 
 /// New PCB carries its workspace choice through a successful Save; a cancelled or failed save

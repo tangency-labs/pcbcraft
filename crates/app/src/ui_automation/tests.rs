@@ -279,6 +279,11 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("kicad_import", |h| h.state_mut().dialog = crate::Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into()))),
     ("rules", |h| h.state_mut().begin_rules()),
     ("board_rules", |h| h.state_mut().begin_board_rules()),
+    ("differential_pairs", |h| {
+        let app = h.state_mut();
+        let source = app.views.active.input(&app.session).unwrap();
+        app.begin_pairs_from(source).unwrap();
+    }),
     ("annotate", |h| {
         let app = h.state_mut();
         app.begin_annotation(app.views.active.id()).unwrap();
@@ -358,6 +363,54 @@ fn a_command_refused_by_the_rules_dialog_runs_after_its_dismiss_target() {
     assert!(inspected_dialog(&h).is_null());
     command(&mut h, "project.rename", json!({"name": "Renamed"})).unwrap();
     assert_eq!(h.state().session.revision(), revision + 1);
+}
+
+/// A dialog that closes during the pass that accepts a click's move frame (as a pair save
+/// closes its form) leaves that pass's targets painted under the dialog. The press must not be
+/// issued against them: it waits for the settling paint, where the vanished target cancels the
+/// rest of the click through the release path. A click that itself closes the dialog still
+/// completes, because it has no button frame left.
+#[test]
+fn queued_press_waits_for_the_settling_paint_after_a_dialog_closes_mid_pass() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog = crate::Dialog::About;
+    h.run();
+    let dismiss = inspected_dialog(&h)["dismiss"].as_str().unwrap().to_owned();
+    let before = document_state(&h);
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":dismiss}})).unwrap();
+
+    // The move frame enters a pass that painted About, and About closes after painting:
+    // the same accepted-paint step `editor_host_frame` runs with its painted discriminant.
+    let mut pass = h.input_mut().clone();
+    h.state_mut().automation_input(&ctx, &mut pass);
+    assert!(pass.events.iter().any(|event| matches!(event, Event::PointerMoved(_))));
+    assert!(!pass.events.iter().any(|event| matches!(event, Event::PointerButton { .. })));
+    h.state_mut().dialog = crate::Dialog::None;
+    h.state_mut().automation_painted(&ctx, std::mem::discriminant(&crate::Dialog::About));
+    let job = h.state().automation.job.as_ref().unwrap();
+    assert!(job.frames.front().is_some_and(|events| presses(events)));
+    assert_eq!(h.state().automation.snapshots[&HostId::ROOT].authority.dialog, std::mem::discriminant(&crate::Dialog::About));
+
+    // The next pass gets no button frame on that geometry; the job stays pending.
+    let mut next = h.input_mut().clone();
+    h.state_mut().automation_input(&ctx, &mut next);
+    assert!(!next.events.iter().any(|event| matches!(event, Event::PointerButton { .. })), "{:?}", next.events);
+    assert_eq!(h.state().automation.status()["state"], "pending");
+
+    // The settling paint drops About's targets, so the held press is cancelled, not issued.
+    let status = finish(&mut h);
+    assert_eq!(status["state"], "cancelled", "{status}");
+    assert!(status["reason"].as_str().unwrap().contains("moved"), "{status}");
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(document_state(&h), before);
+
+    // A click that closes the dialog itself completes once its last button frame is accepted.
+    h.state_mut().dialog = crate::Dialog::About;
+    h.run();
+    click_handle(&mut h, &dismiss);
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(document_state(&h), before);
 }
 
 #[test]
@@ -989,6 +1042,55 @@ fn an_overlay_cancels_a_coordinate_press_only_if_it_covers_the_target() {
         assert_eq!(outcome["state"], expected, "{outcome}; overlay activated: {}", activated.get());
         assert!(!activated.get());
         assert_eq!(h.state().views.active.schematic.selection.single_symbol().is_some(), uncovered);
+    }
+}
+
+/// Routing and dragging can select different policies through the shared menus in either theme.
+#[test]
+fn named_router_settings_keep_routing_and_dragging_independent() {
+    use crate::board_tracks::DragPolicy;
+    use pcbcraft_chrome::workspace::panels::Position;
+    use pcbcraft_engine::board::route::Mode;
+    let combo_box = egui::accesskit::Role::ComboBox;
+
+    for theme in ["dark", "light"] {
+        for (width, position) in [(1600., Position::Floating), (820., Position::Right)] {
+            let mut h = ready_board();
+            h.set_size(egui::vec2(width, 950.));
+            let ctx = h.ctx.clone();
+            h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme":theme})).unwrap();
+            let view = &mut h.state_mut().views.active;
+            view.panels[crate::workspace_panels::ROUTER].set_position(position, None);
+            view.board.tracks.select_mode(Mode::Walkaround);
+            assert_eq!(view.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+            h.run();
+            click_handle(&mut h, "tab:Layout");
+            click_handle(&mut h, "toolbar:Route:Router Settings");
+            let revision = h.state().session.revision();
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Walkaround"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Highlight collisions"));
+
+            click_handle(&mut h, "router:new_track_policy");
+            click_handle(&mut h, "router:new_track_policy:shove");
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:free");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Free);
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:stop_at_clearance");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Stop);
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Shove"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            click_handle(&mut h, "toolbar:Route:Router Settings");
+            assert!(!h.state().views.active.board.router_settings_open);
+            click_handle(&mut h, "toolbar:Route:menu");
+            click_handle(&mut h, "toolbar:Route:menu:Router Settings");
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            assert_eq!(h.state().session.revision(), revision);
+        }
     }
 }
 
@@ -2346,6 +2448,102 @@ fn named_navigation_bar_steps_the_addressed_view() {
     assert!((h.state().views.active.camera.zoom() - zoom * 1.25).abs() < 1e-4 * zoom);
     let selection = format!("{base}:zoom_selection");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":selection})).unwrap_err().contains("disabled"));
+}
+
+/// Differential pairs exposes stable named targets for its Rules entry point, choosers, and actions.
+#[test]
+fn named_differential_pairs_create_and_remove_through_live_targets() {
+    let mut h = ready();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let mut pins = Vec::new();
+    for index in 0..4 {
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":(index + 1) * 25_400_000,"y_nm":25_400_000,"expected_revision":rev}));
+        assert!(h.state().message.is_none());
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        pins.push(json!({"symbol":symbol,"terminal":"1"}));
+    }
+    for pair in pins.as_chunks::<2>().0 {
+        let rev = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::CONNECT_PINS, &json!({"sheet":sheet,"from":pair[0],"to":pair[1],"expected_revision":rev}));
+        assert!(h.state().message.is_none());
+        let rev = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::nets::PROMOTE, &json!({"sheet":sheet,"anchor":pair[0],"expected_revision":rev}));
+        assert!(h.state().message.is_none());
+    }
+    h.run();
+    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let net_ids: Vec<_> = crate::board_net_choice::net_choices(&registry).into_iter().filter_map(|choice| choice.id).collect();
+    assert_eq!(net_ids.len(), 2);
+    let view = h.state().views.active.id().0;
+    let scope = format!("differential_pairs:{view}");
+    let wait_ready = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..64 {
+            if h.query_by_label("Preparing pair choices…").is_none() {
+                break;
+            }
+            h.step();
+        }
+        assert!(h.query_by_label("Preparing pair choices…").is_none());
+    };
+    let wait_revision = |h: &mut Harness<'_, PcbApp>, expected: u64| {
+        for _ in 0..128 {
+            if h.state().session.revision() == expected && matches!(h.state().dialog, crate::Dialog::None) {
+                // Closing the modal mid-frame must leave its pre-close targets stale until the
+                // settling pass repaints the re-enabled workspace controls.
+                assert!(command(h, "ui.at", json!({"window":0,"handle":"toolbar:Electrical:Rules"})).unwrap_err().contains("stale"));
+                assert!(command(h, "ui.handles", json!({"window":0,"prefix":"differential_pairs:"})).unwrap_err().contains("stale"));
+                h.run();
+                assert!(command(h, "ui.at", json!({"window":0,"handle":"toolbar:Electrical:Rules"})).is_ok());
+                return;
+            }
+            h.step();
+        }
+        panic!("expected revision {expected}, got {}", h.state().session.revision());
+    };
+
+    let revision = h.state().session.revision();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:Rules");
+    click_handle(&mut h, &format!("net_classes:{view}:pairs"));
+    wait_ready(&mut h);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Save pair"})).unwrap_err().contains("disabled"));
+
+    replace_named_text(&mut h, &format!("{scope}:name"), "USB data");
+    click_handle(&mut h, &format!("{scope}:positive"));
+    let positive_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:positive:")})).unwrap();
+    let pos_handle = format!("{scope}:positive:{}", net_ids[0]);
+    assert!(positive_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == pos_handle && row["enabled"] == true));
+    click_handle(&mut h, &pos_handle);
+
+    click_handle(&mut h, &format!("{scope}:negative"));
+    let neg_handle = format!("{scope}:negative:{}", net_ids[1]);
+    click_handle(&mut h, &neg_handle);
+    click_handle(&mut h, "button:Save pair");
+    wait_revision(&mut h, revision + 1);
+
+    let pairs = h.state().session.project().unwrap().differential_pairs();
+    assert_eq!(pairs.len(), 1);
+    let pair_id = pairs[0].id;
+    assert_eq!(pairs[0].name, "USB data");
+    assert_eq!((pairs[0].positive, pairs[0].negative), (net_ids[0], net_ids[1]));
+
+    click_handle(&mut h, "toolbar:Electrical:Rules");
+    click_handle(&mut h, &format!("net_classes:{view}:pairs"));
+    wait_ready(&mut h);
+    replace_named_text(&mut h, &format!("{scope}:filter"), "USB");
+    wait_ready(&mut h);
+    click_handle(&mut h, &format!("{scope}:pair"));
+    let pair_handle = format!("{scope}:pair:{pair_id}");
+    let pair_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:pair:")})).unwrap();
+    assert!(pair_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == pair_handle && row["enabled"] == true));
+    click_handle(&mut h, &pair_handle);
+    wait_ready(&mut h);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:new")})).is_ok());
+    click_handle(&mut h, &format!("{scope}:remove"));
+    wait_revision(&mut h, revision + 2);
+    assert!(h.state().session.project().unwrap().differential_pairs().is_empty());
 }
 
 /// The Item tab's Edit action is a named target; pressing it twice for the same published

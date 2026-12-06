@@ -280,8 +280,8 @@ visible across PCB tabs, with alignment actions in **Layout → Modify**.
 Through MCP you can [set exact spacing between footprint origins](pcb-layout-workflow.md#set-pitch-distribution)
 or [align to a fixed reference footprint](pcb-layout-workflow.md#align-to-a-reference-footprint).
 The router defaults to Walkaround and keeps its starting net through vertices
-and vias. Open **Layout → Route → Router Settings** to choose Walkaround, Shove,
-or Highlight collisions for new routes, **D**, and held drags on a single track.
+and vias. On the **Layout** ribbon, **Router Settings** beside **Track** and
+**Via** lets you choose separate policies for routing and dragging.
 The settings card can float or dock through its **⋯** menu while you work. In
 Highlight collisions, existing blockers turn green and placement waits for a
 clear path. Release a held drag on the validated preview to commit one undoable
@@ -478,7 +478,8 @@ extends a little beyond its markers, so leave some space around them when
 dragging left to right. Hold Shift to add to the current selection,
 or Ctrl/Command to toggle footprints in or out of it. If nothing can be selected,
 check the **Selection filters** card described below; **Reset** enables every
-object type again.
+object type again. When a click or box reaches only objects the filters leave
+out, the status bar says so, with a **Reset filters** button that does the same.
 To keep the schematic visible, click the split icon inside the PCB layout card
 (tooltip: **Open PCB layout beside current view**). On desktop, the adjacent
 window icon opens the board directly in another native window; repeat it to open
@@ -673,6 +674,8 @@ Use **Analyze → Rules** in either editor to create or edit net classes. **New 
 opens a sparse definition: check a dimension to give the class an opinion, or leave
 it unchecked to inherit defaults. Save class commits one undoable edit. Classes
 can be authored in a schematic-only project; they do not create a board.
+Choose **Differential pairs…** in Rules to record positive and negative nets.
+See the [pair editor guide](pcb/net-class-editor.md#differential-pairs).
 
 To declare a net's or class's working voltage, use the **Working voltage** page in
 **Analyze → Rules** or the [electrical intent commands](formats/electrical-intent.md).

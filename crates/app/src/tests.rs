@@ -30,12 +30,17 @@ mod board_views;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
+// Command search runs through the live MCP dispatcher, which the browser build has not.
+#[cfg(not(target_arch = "wasm32"))]
+mod command_search;
 mod component_table;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
 mod display_units;
 mod editor_views;
+#[cfg(not(target_arch = "wasm32"))]
+mod example_projects;
 mod footprint_assignment;
 mod grab;
 mod grid_snap;
@@ -145,6 +150,14 @@ pub(super) fn click(harness: &mut Harness<'_, PcbApp>, label: &str) {
     harness.run();
 }
 
+/// Toggle the Net Inspector from its home on the View tab's Panels group, then return to the
+/// first ribbon tab.
+pub(super) fn toggle_net_inspector(harness: &mut Harness<'_, PcbApp>) {
+    click(harness, "View");
+    click(harness, "Toggle Net Inspector");
+    click(harness, "Capture");
+}
+
 /// Hover a point, then press and release the primary button there in one frame, as a native
 /// click arrives; the harness queue would otherwise split the two over separate frames.
 pub(super) fn same_frame_click(harness: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
@@ -233,12 +246,15 @@ fn select_symbol(harness: &mut Harness<'_, PcbApp>, name: &str) {
     click(harness, "Place");
 }
 
-/// Create through the File menu, then give editing fixtures their fixed zoom and origin.
+/// Create through Home's Start tile, then give editing fixtures their fixed zoom and origin.
 /// Startup tests use the Home card directly to exercise the shipped initial framing.
 fn new_project(harness: &mut Harness<'_, PcbApp>) {
-    choose(harness, "File", "New Project");
-    harness.state_mut().views.active.camera = canvas_camera::Camera::default();
+    if !harness.state().home {
+        open_home(harness);
+    }
+    new_project_tile(harness).click();
     harness.run();
+    harness.state_mut().views.active.camera = canvas_camera::Camera::default();
 }
 
 /// Home's schematic start card, distinct from the New Project navigation row.
@@ -270,7 +286,7 @@ fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     new_project_tile(&harness);
     harness.get_by_label("Open Project");
     assert!(harness.state().session().project().is_none());
-    assert!(harness.query_by_label("Toggle Net Inspector").is_none());
+    assert!(harness.query_by_label("Fit schematic").is_none());
     assert!(harness.query_by_label("Close Parts Catalog").is_none());
     assert!(harness.query_by_label("No project open. Choose File, then New Project.").is_none());
     assert!(harness.get_by_label("Save").accesskit_node().is_disabled());
@@ -292,7 +308,7 @@ fn startup_new_project_enters_the_workspace() {
     new_project_tile(&harness).click();
     harness.run();
     assert!(matches!(harness.state().dialog, Dialog::None));
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
     assert!(harness.query_by_label("Close Parts Catalog").is_none());
     harness.key_press(Key::A);
     harness.run();
@@ -331,13 +347,11 @@ fn the_empty_workspace_stays_centered_after_undo_with_the_inspector_open() {
     let mut harness = harness();
     let empty = "No project open. Choose File, then New Project.";
     let original = harness.get_by_label(empty).rect().center();
-    harness.get_by_label("Toggle Net Inspector").click();
-    harness.run();
+    toggle_net_inspector(&mut harness);
     assert!(harness.query_by_label("Collapse Net Inspector").is_none());
 
     new_project(&mut harness);
-    harness.get_by_label("Toggle Net Inspector").click();
-    harness.run();
+    toggle_net_inspector(&mut harness);
     harness.get_by_label("Collapse Net Inspector");
     click(&mut harness, "Undo");
 
@@ -406,14 +420,14 @@ fn home_hides_the_workspace_and_returns_to_the_same_project() {
     new_project(&mut harness);
     let revision = harness.state().session().revision();
     open_home(&mut harness);
-    assert!(harness.query_by_label("Toggle Net Inspector").is_none());
+    assert!(harness.query_by_label("Fit schematic").is_none());
     assert!(harness.query_all_by_label("Start").any(|node| node.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)));
     harness.get_by_label("Unsaved changes");
 
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!harness.state().home);
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
 
     open_home(&mut harness);
     click(&mut harness, "Back to Untitled");
@@ -453,7 +467,7 @@ fn home_new_project_tile_creates_the_project_and_returns_to_it() {
     assert!(!harness.state().home);
     assert!(matches!(harness.state().dialog, Dialog::None), "nothing to lose, so no question");
     assert_eq!(harness.state().session().project().unwrap().name, "Untitled");
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
     let first = harness.state().session().snapshot().unwrap();
 
     open_home(&mut harness);
@@ -736,12 +750,14 @@ fn project_title_uses_available_space_without_covering_controls() {
     new_project(&mut h);
     let name = "Dual LED · transistor flasher demonstration";
     h.state_mut().run("project.rename", &json!({"name": name}));
+    let mut tab_widths = Vec::new();
     for width in [1280., 640.] {
         h.set_size(egui::vec2(width, 700.));
         h.run();
         let bar_bottom = h.get_by_label("File").rect().bottom();
         let title = h.query_all_by_label(name).find(|node| node.rect().bottom() <= bar_bottom).unwrap().rect();
         assert!(title.width() <= 200.0);
+        tab_widths.push(h.get_by_role_and_label(egui::Role::Tab, name).rect().width());
         let controls_left = ["Assistant", "Preferences", "Help", "Report a bug"]
             .into_iter()
             .filter_map(|label| h.query_by_label(label))
@@ -751,6 +767,7 @@ fn project_title_uses_available_space_without_covering_controls() {
         assert!(h.get_by_label("Unsaved changes").rect().right() < controls_left);
         assert!(h.get_by_label("Close window").rect().right() <= width);
     }
+    assert!(tab_widths[0] > tab_widths[1], "tab widths should follow available room: {tab_widths:?}");
 }
 
 /// A dirty project keeps its marker when the title no longer fits beside the utilities.
@@ -1485,13 +1502,12 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
     assert_eq!(wired["project"]["schematic"]["wires"].as_array().unwrap().len(), 1);
 
     let full_width = harness.get_by_label("Schematic canvas").rect().width();
-    harness.get_by_label("Toggle Net Inspector").click();
-    harness.run();
+    toggle_net_inspector(&mut harness);
     harness.get_by_label("R1.2");
     harness.get_by_label("D1.1");
     let canvas = harness.get_by_label("Schematic canvas").rect();
     assert_eq!(canvas.width(), full_width, "the inspector floats without resizing the canvas");
-    click(&mut harness, "Toggle Net Inspector");
+    toggle_net_inspector(&mut harness);
     assert_eq!(harness.state().session().inspect(), wired);
 }
 

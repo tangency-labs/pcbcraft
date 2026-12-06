@@ -81,9 +81,10 @@ pub enum Kind {
     RuleArea,
 }
 
-/// Intended membership participating in a short. `net` is snapshot-local accepted or logical
-/// membership, extended by explicit via-only intent, never a persisted ID.
-/// Names are display text only; component-terminal keys identify the involved logical objects.
+/// Intended membership named by a short or unconnected finding. `net` is snapshot-local
+/// accepted or logical membership, extended by explicit via-only intent, never a persisted ID.
+/// Names are display text only; component-terminal keys identify the involved logical objects
+/// (an unrouted connection lists its two endpoint terminals, an assigned via island none).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ShortNet {
     /// Index in this checked snapshot's membership projection, never a saved net ID.
@@ -105,8 +106,9 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, absent from other kinds. Copper item
-    /// references above and logical terminals here belong to the checked board snapshot.
+    /// Conflicting memberships for short findings, or the one membership of an unconnected
+    /// finding when it resolves; absent from other kinds. Copper item references above and
+    /// logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
 }
@@ -160,18 +162,53 @@ impl Findings {
     }
 }
 
-/// Ray-casting point-in-polygon for a closed outline; boundary points count as outside.
-fn in_polygon(point: Point, polygon: &[Point]) -> bool {
-    let (x, y) = (point.x_nm as f64, point.y_nm as f64);
-    let mut inside = false;
-    for (i, a) in polygon.iter().enumerate() {
-        let b = polygon[(i + 1) % polygon.len()];
-        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
-        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
-            inside = !inside;
-        }
+/// Report every unrouted ratsnest edge, each with the accepted net it belongs to. A net's
+/// display name is resolved once per check and reused for all its edges: an older baseline
+/// without stored names falls back to a scan of the net's terminals, which must not repeat
+/// for each of a large net's N-1 edges.
+fn push_unrouted(baseline: Option<&super::update::Baseline>, lines: &[super::ratsnest::Airwire], found: &mut Findings) {
+    let mut names: BTreeMap<usize, Option<String>> = BTreeMap::new();
+    for line in lines {
+        let name = names.entry(line.net).or_insert_with(|| baseline.and_then(|baseline| baseline.net_name(line.net))).clone();
+        found.push(unrouted(name, line));
     }
-    inside
+}
+
+/// Report one unrouted ratsnest edge with the accepted net it belongs to: the edge's net
+/// index and the `name` already resolved for it. Both endpoint terminals are listed, sorted
+/// and deduplicated. Without a name the message stays "Unrouted connection" and the name is
+/// empty.
+fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation {
+    let mut terminals: Vec<_> = [&line.from, &line.to]
+        .into_iter()
+        .map(|end| TerminalKey { component: end.terminal.component, terminal: end.terminal.terminal.clone() })
+        .collect();
+    terminals.sort();
+    terminals.dedup();
+    Violation {
+        kind: Kind::Unconnected,
+        message: name.as_ref().map_or_else(|| "Unrouted connection".into(), |name| format!("Unrouted connection on net {name}")),
+        at: midpoint(line.from.position, line.to.position),
+        items: vec![
+            format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
+            format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
+        ],
+        nets: vec![ShortNet { net: line.net, name: name.unwrap_or_default(), terminals }],
+    }
+}
+
+/// A point is inside if a ray to its right crosses an odd number of edges. Count crossings
+/// strictly to the right, over each edge's half-open y range `[min_y, max_y)`.
+/// For an axis-aligned rectangle this includes the minimum x and y sides but excludes the maxima.
+fn in_polygon(point: Point, polygon: &[Point]) -> bool {
+    polygon_edges(polygon).fold(false, |inside, (a, b)| inside ^ ray_crosses(point, a, b))
+}
+
+/// The half-open horizontal ray test shared by eager and stepped outline containment.
+fn ray_crosses(point: Point, a: Point, b: Point) -> bool {
+    let (x, y) = (point.x_nm as f64, point.y_nm as f64);
+    let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+    (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay)
 }
 
 /// The midpoint of two points, as a violation marker.
@@ -354,18 +391,8 @@ impl BoardView<'_> {
         }
 
         if let Ok(ratsnest) = self.ratsnest() {
-            for line in &ratsnest.lines {
-                found.push(Violation {
-                    kind: Kind::Unconnected,
-                    message: "Unrouted connection".into(),
-                    at: midpoint(line.from.position, line.to.position),
-                    items: vec![
-                        format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
-                        format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
-                    ],
-                    nets: Vec::new(),
-                });
-            }
+            let baseline = self.project().board.baseline.as_deref();
+            push_unrouted(baseline, &ratsnest.lines, &mut found);
         }
 
         let keepouts = CopperKeepouts::new(self);
@@ -520,6 +547,7 @@ impl BoardView<'_> {
         self.collect_shorts(
             items,
             &members,
+            &self.project().board_intent_memberships(),
             |node| {
                 if let Some(land) = lands.get(node) {
                     (format!("{}:{}", land.key.0, land.key.1), land.center)
@@ -544,8 +572,13 @@ impl BoardView<'_> {
     /// Resolve terminal-to-pad mappings against accepted history when present, including retained
     /// removals; otherwise use the project-wide graph. All indices and lookups stay snapshot-local.
     /// Every involved copper item and mapped terminal is retained, in canonical identity order.
+    /// An assigned via island without a pad reports the via's intended membership in `nets`
+    /// and names it in the message; the memberships are captured once and shared with
+    /// [`Self::collect_shorts`].
     fn check_shorts(self, lands: &[Land], members: &[Vec<usize>], items: &[Item], found: &mut Findings) {
         let project = self.project();
+        let intent = project.board_intent_memberships();
+        let baseline = project.board.baseline.as_ref();
         let names = crate::nets::NetNames::new(project);
         for via in self.vias() {
             if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) != "active") {
@@ -573,32 +606,39 @@ impl BoardView<'_> {
             if let Some(via) = assigned
                 && !island.iter().any(|n| *n < lands.len())
             {
+                let net = via.net_assignment.and_then(|address| intent.ids.get(&address.net).copied());
+                let name = net.and_then(|net| intent.names.get(&net).cloned().or_else(|| baseline.and_then(|baseline| baseline.net_name(net))));
+                let message = match &name {
+                    Some(name) => format!("Assigned via island on net {name} has no physical pad connection."),
+                    None => "Assigned via island has no physical pad connection.".into(),
+                };
                 found.push(Violation {
                     kind: Kind::Unconnected,
-                    message: "Assigned via island has no physical pad connection.".into(),
+                    message,
                     at: via.at,
                     items: island.iter().map(|n| items[*n].name.clone()).collect(),
-                    nets: Vec::new(),
+                    nets: net.map(|net| ShortNet { net, name: name.unwrap_or_default(), terminals: Vec::new() }).into_iter().collect(),
                 });
             }
         }
         let copper = super::track::CopperItems { lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };
-        self.collect_shorts(copper, members, |node| (items[node].name.clone(), items[node].at), found);
+        self.collect_shorts(copper, members, &intent, |node| (items[node].name.clone(), items[node].at), found);
     }
 
-    /// Shared island short detection used by both [`Self::copper_shorts`] and DRC.
+    /// Shared island short detection used by both [`Self::copper_shorts`] and DRC. `intent` is
+    /// the snapshot's `board_intent_memberships`, captured once by the caller.
     fn collect_shorts(
         self,
         items: super::track::CopperItems<'_>,
         members: &[Vec<usize>],
+        intent: &super::via_nets::Memberships,
         item_info: impl Fn(usize) -> (String, Point),
         found: &mut Findings,
     ) {
         let project = self.project();
         let baseline = project.board.baseline.as_ref();
         let graph = baseline.is_none().then(|| project.electrical_connectivity());
-        let intent = project.board_intent_memberships();
-        let intrinsic = super::via_nets::node_membership_with_arcs(project, items, &intent);
+        let intrinsic = super::via_nets::node_membership_with_arcs(project, items, intent);
         let memberships: Vec<_> = items
             .lands
             .iter()
@@ -753,6 +793,7 @@ impl BoardView<'_> {
 /// cut-out is board again, as for the 3D board substrate. Each multi-polygon component is
 /// recorded in `ambiguous` so DRC reports that nesting among those meeting drawings could not
 /// be resolved.
+#[derive(Default)]
 pub(super) struct Outline {
     /// Whether any outline drawing exists, even one that is not closed.
     pub(super) drawn: bool,
@@ -1003,10 +1044,7 @@ impl Outline {
                 let (gap, crosses) = edge.measure(contour);
                 (edge.drawing, gap, crosses)
             })
-            .min_by(|a, b| {
-                let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
-                crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
-            })
+            .min_by(|a, b| edge_order(outside, a, b))
     }
 }
 
@@ -1113,6 +1151,20 @@ pub(crate) mod short_tests;
 
 mod courtyard;
 mod silkscreen;
+/// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
+fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
+    let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
+    crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
+}
+
+mod move_edge;
+#[cfg(test)]
+pub(super) use move_edge::EDGE_VISITS;
+pub(super) use move_edge::MoveEdge;
+mod move_outline;
+pub(super) use move_outline::MoveOutline;
+#[cfg(test)]
+pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_OUTLINE_STEPS};
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};
