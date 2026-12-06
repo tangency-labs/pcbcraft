@@ -1100,27 +1100,27 @@ fn saved_board_formats_keep_current_raw_bytes_on_desktop() {
         for target in [&root, &archive] {
             let opened = load(target).unwrap();
             assert_eq!(opened.target.needs_upgrade(), legacy, "{target:?}");
-            assert_eq!(opened.target.documents.as_ref().unwrap()[&path], source[&path]);
+            assert_eq!(opened.target.documents().unwrap()[&path], source[&path]);
             save_target(opened.snapshot.clone(), Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
             if !legacy && target == &archive {
                 assert_eq!(fs::read(target).unwrap(), packed, "no-op ZIP save reuses the original archive");
             }
             let reopened = load(target).unwrap();
             assert!(!reopened.target.needs_upgrade(), "{target:?}");
-            assert_eq!(&reopened.target.documents.as_ref().unwrap()[&path], expected);
+            assert_eq!(&reopened.target.documents().unwrap()[&path], expected);
 
             // Restore the original input so the unrelated-edit path also sees the legacy header.
             if target == &archive {
                 fs::write(target, &packed).unwrap();
             } else {
-                folder::save(target, reopened.target.documents.as_deref(), &source, &mut |_| Ok(())).unwrap();
+                folder::save(target, reopened.target.documents(), &source, &mut |_| Ok(())).unwrap();
             }
             let baseline = load(target).unwrap();
             s.open_snapshot(baseline.snapshot.clone());
             apply(&mut s, MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":1_270_000,"y_nm":0}));
             save_target(s.snapshot().unwrap(), Some(&baseline.snapshot), baseline.target, &mut |_| Ok(())).unwrap();
             let edited = load(target).unwrap();
-            let documents = edited.target.documents.as_ref().unwrap();
+            let documents = edited.target.documents().unwrap();
             assert_eq!(&documents[&path], expected);
             assert!(documents.iter().any(|(name, bytes)| name.starts_with("sheets/") && source.get(name) != Some(bytes)));
         }
