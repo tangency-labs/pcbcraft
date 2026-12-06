@@ -5,7 +5,7 @@ use super::{
     graph::{Graph, GraphBuilder, Network},
     pairs::{text_schema, valid_text},
 };
-use crate::{CommandError, Project, Session, SheetTarget, WireEndpoint};
+use crate::{CommandError, Session, SheetTarget, WireEndpoint};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};

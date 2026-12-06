@@ -122,7 +122,7 @@ fn hierarchical_port_pair_bridging_sheets_proposes_once() {
     for (i, name) in ["H_P", "H_N"].into_iter().enumerate() {
         apply(&mut session, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"direction":"bidirectional","x_nm":0,"y_nm":i*5_080_000}));
     }
-    let block = session.project().unwrap().for_sheet(root).unwrap().subsheets()[0].clone();
+    let block = session.project().unwrap().for_sheet(root).unwrap().subsheets[0].clone();
     let pins: Vec<_> =
         session.project().unwrap().for_sheet(root).unwrap().sheet_pins(&block).map(|pin| (pin.label.id, pin.label.name.clone(), pin.at)).collect();
     assert_eq!(pins.len(), 2);
@@ -203,7 +203,7 @@ fn custom_suffixes_and_contract_match_runtime_validation() {
 /// same proposal as synchronous `Session::execute`.
 #[test]
 fn pair_proposal_job_steps_incrementally_and_matches_execute() {
-    let (session, _) = named_nets(&["CLK_P", "CLK_N", "D+", "D-", "MISS_P"]);
+    let (mut session, _) = named_nets(&["CLK_P", "CLK_N", "D+", "D-", "MISS_P"]);
     let params = json!({"expected_revision":session.revision()});
     let expected = session.execute(PROPOSE_PAIRS, &params).unwrap()["pair_proposal"].clone();
     let mut job = session.prepare_pair_proposal(&params).unwrap();
