@@ -504,3 +504,131 @@ fn sheet_text_and_explicit_parent_pins_share_one_sheet() {
     session.apply("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap()[&path], before[&path]);
 }
+
+/// The issue #1022 case: thin strips that KiCad accepts, below the native 10.16 × 7.62 mm minimum.
+#[test]
+fn thin_sheet_symbols_are_enlarged_in_place_and_reported() {
+    let ids = [
+        "30000000-0000-4000-8000-000000000011",
+        "30000000-0000-4000-8000-000000000012",
+        "30000000-0000-4000-8000-000000000013",
+        "30000000-0000-4000-8000-000000000014",
+    ];
+    let strips: [(&str, f64, f64); 4] = [("Outputs", 22.86, 20.0), ("Inputs", 24.13, 30.0), ("Power", 21.59, 40.0), ("Comms", 21.59, 50.0)];
+    let blocks: String = strips
+        .iter()
+        .zip(ids)
+        .map(|((name, width, y), id)| {
+            format!(
+                r#"(sheet (uuid "{id}") (at 10 {y}) (size {width} 3.81) (property "Sheetname" "{name}") (property "Sheetfile" "{name}.kicad_sch"))"#
+            )
+        })
+        .collect();
+    let root = project(&blocks);
+    let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { "(kicad_sch)".to_owned() });
+    let imported = import(&load("root.kicad_sch", read).unwrap(), "Strips").unwrap();
+    let notes: Vec<_> = imported.report.notes().collect();
+    for (name, width, _) in strips {
+        let note = format!("sheet symbol {name:?} enlarged from {width} × 3.81 mm to {width} × 7.62 mm, the smallest native sheet symbol");
+        assert!(notes.contains(&(note.as_str(), 1)), "{notes:?}");
+    }
+    assert!(!notes.iter().any(|(what, _)| what.contains("overlaps")), "{notes:?}");
+    let blocks = imported.project.sheet_symbols();
+    for (block, (_, width, y)) in blocks.iter().zip(strips) {
+        assert_eq!(block.at, Point { x_nm: 10_000_000, y_nm: (y * 1e6).round() as i64 });
+        assert_eq!(block.size, Some(Point { x_nm: (width * 1e6).round() as i64, y_nm: 7_620_000 }));
+    }
+    let docs = crate::persistence::encode_documents(imported.project).unwrap();
+    let again = import(&load("root.kicad_sch", read).unwrap(), "Strips").unwrap();
+    assert_eq!(crate::persistence::encode_documents(again.project).unwrap(), docs);
+    assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+}
+
+/// Pins keep their edge and offset along it; a bottom pin follows the grown edge and stays wired.
+#[test]
+fn thin_sheet_symbol_keeps_pins_on_their_edges_and_connected() {
+    const LIBRARY: &str = r#"(lib_symbols (symbol "Fixture:Tap" (property "Reference" "X")
+        (symbol "Tap_1_1" (pin passive line (at 0 0 0) (length 2.54) (number "1")))))"#;
+    let root = project(&format!(
+        r#"{LIBRARY} (sheet (uuid "{A}") (at 10 20) (size 22.86 3.81)
+          (property "Sheetname" "Strip") (property "Sheetfile" "strip.kicad_sch")
+          (pin "IN" input (at 10 21.27 180))
+          (pin "OUT" output (at 32.86 22.54 0))
+          (pin "DOWN" output (at 15.08 23.81 270)))
+        (symbol (lib_id "Fixture:Tap") (at 15.08 35 0) (property "Reference" "X1"))
+        (symbol (lib_id "Fixture:Tap") (at 5 21.27 0) (property "Reference" "X2"))
+        (wire (pts (xy 15.08 23.81) (xy 15.08 35)))
+        (wire (pts (xy 5 21.27) (xy 10 21.27)))"#
+    ));
+    let tap = |x, n| {
+        format!(
+            r#"(symbol (lib_id "Fixture:Tap") (at {x} 40 0) (unit 1)
+             (instances (project "Fixture" (path "/{ROOT}/{A}" (reference "X{n}") (unit 1)))))"#
+        )
+    };
+    let child = format!(
+        r#"(kicad_sch {LIBRARY} {} {}
+          (hierarchical_label "IN" (shape input) (at 35 40 180))
+          (hierarchical_label "OUT" (shape output) (at 55 50 0))
+          (hierarchical_label "DOWN" (shape output) (at 75 40 180))
+          (wire (pts (xy 35 40) (xy 40 40)))
+          (wire (pts (xy 75 40) (xy 80 40))))"#,
+        tap(40, 3),
+        tap(80, 4)
+    );
+    let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.clone() });
+    let imported = import(&load("root.kicad_sch", read).unwrap(), "Pinned strip").unwrap();
+    let note = "sheet symbol \"Strip\" enlarged from 22.86 × 3.81 mm to 22.86 × 7.62 mm, the smallest native sheet symbol; \
+                1 pin(s) moved with the grown edge, joined to their wires by a short wire";
+    assert!(imported.report.notes().any(|entry| entry == (note, 1)), "{:?}", imported.report.notes().collect::<Vec<_>>());
+    let project = crate::persistence::decode_documents(&crate::persistence::encode_documents(imported.project).unwrap()).unwrap();
+    let block = &project.sheet_symbols()[0];
+    let pins: Vec<_> = project.sheet_pins(block).map(|pin| (pin.label.name.clone(), pin.edge, pin.at)).collect();
+    assert_eq!(
+        pins,
+        [
+            ("IN".to_owned(), PinEdge::Left, Point { x_nm: 10_000_000, y_nm: 21_270_000 }),
+            ("OUT".to_owned(), PinEdge::Right, Point { x_nm: 32_860_000, y_nm: 22_540_000 }),
+            ("DOWN".to_owned(), PinEdge::Bottom, Point { x_nm: 15_080_000, y_nm: 27_620_000 }),
+        ]
+    );
+    let groups = project
+        .electrical_connectivity()
+        .nets
+        .iter()
+        .filter(|net| net.len() > 1)
+        .map(|net| {
+            net.iter()
+                .map(|pin| project.reference(project.all_symbols().find(|symbol| symbol.ordinal == pin.symbol).unwrap()))
+                .collect::<BTreeSet<_>>()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(groups, BTreeSet::from([BTreeSet::from(["X1".to_owned(), "X4".to_owned()]), BTreeSet::from(["X2".to_owned(), "X3".to_owned()])]));
+}
+
+/// The overlap note compares final extents: two small symbols that meet only once both grow, and
+/// a wire whose ends lie outside but which crosses the grown area, are both flagged.
+#[test]
+fn enlarged_sheet_symbol_overlaps_compare_final_extents_and_wire_pieces() {
+    let block = |id: &str, name: &str, at: &str, size: &str| {
+        format!(r#"(sheet (uuid "{id}") (at {at}) (size {size}) (property "Sheetname" "{name}") (property "Sheetfile" "{name}.kicad_sch"))"#)
+    };
+    let overlap = |name: &str| format!("enlarged sheet symbol {name:?} now overlaps other items on its sheet; check its placement");
+    let notes_for = |items: String| {
+        let root = project(&items);
+        let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { "(kicad_sch)".to_owned() });
+        let imported = import(&load("root.kicad_sch", read).unwrap(), "Overlaps").unwrap();
+        imported.report.notes().map(|(what, count)| (what.to_owned(), count)).collect::<Vec<_>>()
+    };
+
+    let notes = notes_for(format!("{} {}", block(A, "Left", "10 20", "2 2"), block(B, "Right", "15 15", "2 2")));
+    for name in ["Left", "Right"] {
+        assert!(notes.contains(&(overlap(name), 1)), "{notes:?}");
+    }
+
+    let notes = notes_for(format!("{} (wire (pts (xy 5 25.08) (xy 40 25.08)))", block(A, "Strip", "10 20", "22.86 3.81")));
+    assert!(notes.contains(&(overlap("Strip"), 1)), "{notes:?}");
+
+    let notes = notes_for(format!("{} (wire (pts (xy 5 30) (xy 40 30)))", block(A, "Strip", "10 20", "22.86 3.81")));
+    assert!(!notes.iter().any(|(what, _)| what.contains("overlaps")), "{notes:?}");
+}
