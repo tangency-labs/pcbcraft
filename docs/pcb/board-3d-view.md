@@ -5,8 +5,8 @@ renders the board substrate, copper, solder mask and silkscreen on
 `solidcraft_viewport::{Camera, StandardView}`. `pcbcraft-cli snapshot` and
 headless MCP `pcb.render_snapshot` reuse the same 3D scene and CPU software
 rasterizer (`crates/app/src/render_workspace/`) without a window or GPU. They
-read the project and never edit it: they make no undo step, add nothing to the
-native files and change no revision.
+read the project without editing its native files, adding undo steps or changing
+its revision.
 
 ## Named-view keyboard shortcuts
 
@@ -51,16 +51,29 @@ without changing it. Give a filename, not a directory path ending in a separator
 or `/.`. For a split project, choose a destination outside the project folder
 even when opening it through its `project.json` entry point. Snapshot retains
 the folder it read and checks the selected destination against that identity
-again before creating the PNG. Windows pins the destination ancestors against
-concurrent renames. On Unix, POSIX cannot prevent another process from moving an
-open directory across creation or after the final check returns, so snapshot
-verifies the open destination's path and upward ancestry before creation,
-immediately after creation (before writing), and after writing, re-checking
-upward ancestry after each path walk. If a write or post-create location check
-fails after the output file has been created, snapshot leaves the entry in place
+again before creating the PNG. Windows pins the destination and project
+ancestors against concurrent renames, preventing creation inside the project
+folder. On Unix, POSIX provides no unprivileged directory-move lock across
+`openat`, no atomic "create only outside an excluded ancestor" call and no
+atomic conditional `unlinkat`; snapshot therefore enforces fail-closed detection
+at bounded verification points rather than atomic prevention of concurrent
+external renames. Specifically, snapshot verifies the open destination's path
+and upward `..` ancestry (re-confirming every climbed directory's immediate `..`
+parent after reaching root so a move during the upward walk still fails closed)
+before creation, immediately after creation (before writing PNG bytes), and
+after writing. Moves detected before creation create no file. A concurrent move
+racing in the syscall window between the pre-create check's final confirmation
+and `openat` can still create an empty file in the moved directory; the
+immediate post-create check detects it before writing bytes and returns an
+error. On any post-create failure (write failure on any platform, or
+post-create/post-write move on Unix), snapshot leaves the created entry in place
 rather than unlinking it by name (avoiding a check-to-removal race that could
-delete a replacement file placed by another process) and reports the cleanup
-limitation in the error. Each side may be 1 to 4096 pixels; the default is 800 × 600.
+delete a replacement file placed by another process) and reports that cleanup
+limitation in the error. A concurrent move after the final post-write check's
+last confirmation syscall happens after the PNG was already written while
+verified outside the project, which on POSIX is indistinguishable from moving
+the output directory into the project after `pcbcraft-cli snapshot` exits. Each
+side may be 1 to 4096 pixels; the default is 800 × 600.
 
 In headless MCP (`pcbcraft-cli mcp`, including `--read-only`), the read-only
 `pcb.render_snapshot` command takes `view` plus optional `board`, `width` and

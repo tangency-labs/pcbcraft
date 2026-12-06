@@ -472,8 +472,9 @@ fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(Sta
     }
 }
 
-/// Render the project's board from a no-lock preview and create a new output file without
-/// changing the archive or adding files to the input's split project folder.
+/// Render the project's board from a no-lock preview and create a new output file outside the
+/// input's split project folder (see [`pcbcraft_storage::ExternalOutput::write_new`] for the
+/// platform concurrency contract on Windows vs Unix).
 fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &Path) -> Result<(), String> {
     check_size(size)?;
     if pcbcraft_storage::output_filename(output).is_none() {

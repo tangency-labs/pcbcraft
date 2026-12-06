@@ -28,10 +28,12 @@ thread_local! {
     /// identity would.
     pub(crate) static DENY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test seam for [`ExternalOutput::write_new`]: tests may interleave filesystem changes or
-    /// inject failures at `after_walk` (inside `verify_location`, after `Self::walk` returns and
-    /// before the directory-identity comparison), `before_create` (after the pre-check, before
-    /// creation), `before_write` (after creation and post-create location check, before writing),
-    /// and `after_write` (Unix only, after writing and before the final location check).
+    /// inject failures at `after_open_parent` (Unix only, inside `check_parent_chain`, after
+    /// `openat("..")` opens the next parent), `after_walk` (inside `verify_location`, after
+    /// `Self::walk` returns and before the directory-identity comparison), `before_create` (after
+    /// the pre-check, before creation), `before_write` (after creation and post-create location
+    /// check, before writing), and `after_write` (Unix only, after writing and before the final
+    /// location check).
     static OUTPUT_CHECKPOINT: std::cell::RefCell<Option<OutputCheckpoint>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -457,6 +459,9 @@ impl ExternalOutput {
 
     /// Check upwards from the held destination, independently of the walk down its spelling.
     /// Bound the walk by the selected path depth and fail closed if a move makes it deeper.
+    /// After reaching root, re-confirm each climbed directory's immediate `..` parent (top-down,
+    /// finishing with `self.parent`) so a concurrent move after `openat("..")` during the upward
+    /// walk fails closed instead of returning success along the stale parent chain.
     #[cfg(unix)]
     fn check_parent_chain(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -466,24 +471,41 @@ impl ExternalOutput {
         };
         let excluded = identity(&self.excluded.file)?;
         let mut directory = self.parent.file.try_clone()?;
+        let mut climbed = Vec::new();
         for _ in self.resolved.ancestors() {
             let here = identity(&directory)?;
             if here == excluded {
                 return Err(io::Error::other("snapshot output must be outside the input project folder"));
             }
             let up = File::from(rustix::fs::openat(&directory, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
-            if identity(&up)? == here {
+            #[cfg(test)]
+            output_checkpoint("after_open_parent")?;
+            let up_id = identity(&up)?;
+            if up_id == here {
+                for (child, expected_parent) in climbed.into_iter().rev() {
+                    let current_parent =
+                        File::from(rustix::fs::openat(&child, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+                    let current_parent_id = identity(&current_parent)?;
+                    if current_parent_id == excluded {
+                        return Err(io::Error::other("snapshot output must be outside the input project folder"));
+                    }
+                    if current_parent_id != expected_parent {
+                        return Err(io::Error::other("snapshot output ancestry changed"));
+                    }
+                }
                 return Ok(());
             }
+            climbed.push((directory, up_id));
             directory = up;
         }
         Err(io::Error::other("snapshot output ancestry changed"))
     }
 
     /// Verify the bound destination still sits at its selected path and outside the excluded
-    /// project folder. On Unix, check the upward `..` chain before the path walk, on walk errors,
-    /// and again after the walk and directory-identity comparison so a concurrent move into the
-    /// project after [`Self::walk`] returns cannot pass on a matching directory identity.
+    /// project folder. On Unix, check the upward `..` chain (with a post-root stability
+    /// confirmation) before the path walk, on walk errors, and again after the walk and
+    /// directory-identity comparison so a concurrent move into the project after [`Self::walk`]
+    /// returns or during the upward walk cannot pass on a stale parent chain.
     fn verify_location(&self) -> io::Result<()> {
         #[cfg(unix)]
         self.check_parent_chain()?;
@@ -520,19 +542,36 @@ impl ExternalOutput {
     /// Verify the directory selection is still outside the excluded project folder, create the
     /// output exclusively through the bound parent, and write `bytes`.
     ///
-    /// On Windows, open directory handles without `FILE_SHARE_DELETE` pin the entire ancestor
-    /// chain against concurrent renames. On Unix, POSIX cannot stop another process from moving
-    /// an open directory across `openat` or after the final check returns, so location and
-    /// exclusion are verified (including an upward `..` ancestry check after each path walk and
-    /// identity comparison) before creation, immediately after creation (before writing bytes),
-    /// and after writing.
+    /// # Platform concurrency contract
     ///
-    /// If a failure occurs after the output entry is created (a write failure on any platform, or
-    /// a post-create or post-write location check failure on Unix), the created entry is left in
-    /// place rather than removed by name and the returned error reports that cleanup limitation:
-    /// neither POSIX `unlinkat` nor safe `std::fs::remove_file` can conditionally remove a path
-    /// only when it still refers to the file this call created, so unlinking by name could delete
-    /// a replacement placed by another process.
+    /// - **Windows**: Open directory handles without `FILE_SHARE_DELETE` pin the entire ancestor
+    ///   chain of both the excluded project folder and the destination directory against
+    ///   concurrent renames, preventing creation inside the project folder.
+    /// - **Unix**: POSIX provides no unprivileged directory-move lock across `openat`, no atomic
+    ///   "create only outside an excluded ancestor" syscall, and no atomic conditional `unlinkat`.
+    ///   Because another process with permission on the parent directories can rename an open
+    ///   directory at any syscall boundary, Unix enforces **fail-closed detection at bounded
+    ///   verification points** rather than atomic prevention of concurrent external renames:
+    ///   1. `verify_location` runs before creation, immediately after creation (before writing
+    ///      bytes), and after writing, and each upward `check_parent_chain` re-confirms every
+    ///      climbed directory's immediate `..` parent after reaching root.
+    ///   2. Moves detected before creation (steady-state paths, symlinks, and moves after `bind`,
+    ///      after `Self::walk`, or during the upward `..` walk before confirmation finishes) fail
+    ///      closed without creating a file.
+    ///   3. A concurrent move in the syscall window between the pre-create check's final
+    ///      confirmation syscall and `openat(O_CREAT | O_EXCL)` can still create an empty file in
+    ///      the moved directory; the immediate post-create check detects it before any PNG bytes
+    ///      are written and fails closed. Because neither POSIX `unlinkat` nor safe
+    ///      `std::fs::remove_file` can conditionally remove a path only when it still refers to
+    ///      the created file, any post-create failure (write failure on any platform, or
+    ///      post-create/post-write location failure on Unix) leaves the created entry in place
+    ///      rather than unlinking by name (avoiding deletion of a replacement placed by another
+    ///      process) and reports that cleanup limitation in the error.
+    ///   4. A concurrent move after the final post-write check's last `..` confirmation syscall
+    ///      occurs after creation and writing already completed while verified outside the
+    ///      project; on POSIX this is indistinguishable from another process moving the output
+    ///      directory into the project after `write_new` returns and is outside the supported
+    ///      protection boundary.
     pub fn write_new(self, bytes: &[u8]) -> io::Result<()> {
         self.verify_location()?;
         #[cfg(test)]
@@ -795,6 +834,139 @@ mod tests {
                     assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"png-bytes", "{phase}: bytes should match");
                 }
             }
+        }
+    }
+
+    /// Moving the output directory into the project during the upward `check_parent_chain` walk
+    /// (immediately after `openat("..")` opens its old parent) must still fail closed on the
+    /// post-root stability confirmation at every verification point (pre-create, post-create
+    /// before writing, and post-write).
+    #[cfg(unix)]
+    #[test]
+    fn external_output_moved_into_project_during_upward_walk_fails_closed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for (phase, target_walk) in [("pre_create", 1usize), ("post_create", 2usize), ("post_write", 3usize)] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let export = dir.path().join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved = project.join("export");
+            let (from, to) = (export.clone(), moved.clone());
+            let walks = Arc::new(AtomicUsize::new(0));
+            let moved_once = Arc::new(AtomicBool::new(false));
+            let hook_walks = walks.clone();
+            let hook_moved = moved_once.clone();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == "after_walk" {
+                    hook_walks.fetch_add(1, Ordering::Relaxed);
+                } else if step == "after_open_parent"
+                    && hook_walks.load(Ordering::Relaxed) == target_walk
+                    && !hook_moved.swap(true, Ordering::Relaxed)
+                {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            assert_eq!(walks.load(Ordering::Relaxed), target_walk, "{phase}: unexpected walk count");
+            assert!(moved_once.load(Ordering::Relaxed), "{phase}: upward-walk move hook did not fire");
+            let message = error.to_string();
+            assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+            if phase == "pre_create" {
+                assert!(!message.contains("left in place"), "{phase}: {message}");
+                assert!(!moved.join("image.png").exists(), "{phase}: created file leaked into project");
+                assert!(std::fs::read_dir(&moved).unwrap().next().is_none(), "{phase}: moved dir must be empty");
+            } else {
+                assert!(message.contains("left in place"), "{phase}: {message}");
+                assert!(moved.join("image.png").exists(), "{phase}: entry should be left in place");
+                if phase == "post_create" {
+                    assert!(std::fs::read(moved.join("image.png")).unwrap().is_empty(), "{phase}: bytes must not be written");
+                } else {
+                    assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"png-bytes", "{phase}: bytes should match");
+                }
+            }
+        }
+    }
+
+    /// During the final post-write upward walk, moving an intermediate ancestor into the project
+    /// after its `..` is opened or moving the output directory into a nested project subfolder
+    /// must both fail closed on the stability confirmation.
+    #[cfg(unix)]
+    #[test]
+    fn external_output_ancestor_or_nested_move_during_upward_walk_fails_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Case 1: intermediate ancestor `mid` moved into `project/mid` right after `mid/..` opens.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let mid = dir.path().join("mid");
+            let export = mid.join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir_all(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved_mid = project.join("mid");
+            let (from, to) = (mid.clone(), moved_mid.clone());
+            let walks = Arc::new(AtomicUsize::new(0));
+            let opens_after_walk = Arc::new(AtomicUsize::new(0));
+            let hook_walks = walks.clone();
+            let hook_opens = opens_after_walk.clone();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == "after_walk" {
+                    hook_walks.fetch_add(1, Ordering::Relaxed);
+                } else if step == "after_open_parent"
+                    && hook_walks.load(Ordering::Relaxed) == 3
+                    && hook_opens.fetch_add(1, Ordering::Relaxed) + 1 == 2
+                {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            assert_eq!(walks.load(Ordering::Relaxed), 3);
+            assert!(opens_after_walk.load(Ordering::Relaxed) >= 2);
+            let message = error.to_string();
+            assert!(message.contains("outside the input project folder"), "{message}");
+            assert!(message.contains("left in place"), "{message}");
+            assert_eq!(std::fs::read(moved_mid.join("export").join("image.png")).unwrap(), b"png-bytes");
+        }
+        // Case 2: output directory moved into `project/sub/export` right after `export/..` opens.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let sub = project.join("sub");
+            let export = dir.path().join("export");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved = sub.join("export");
+            let (from, to) = (export.clone(), moved.clone());
+            let walks = Arc::new(AtomicUsize::new(0));
+            let opens_after_walk = Arc::new(AtomicUsize::new(0));
+            let hook_walks = walks.clone();
+            let hook_opens = opens_after_walk.clone();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == "after_walk" {
+                    hook_walks.fetch_add(1, Ordering::Relaxed);
+                } else if step == "after_open_parent"
+                    && hook_walks.load(Ordering::Relaxed) == 3
+                    && hook_opens.fetch_add(1, Ordering::Relaxed) + 1 == 1
+                {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            assert_eq!(walks.load(Ordering::Relaxed), 3);
+            assert!(opens_after_walk.load(Ordering::Relaxed) >= 1);
+            let message = error.to_string();
+            assert!(message.contains("snapshot output ancestry changed"), "{message}");
+            assert!(message.contains("left in place"), "{message}");
+            assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"png-bytes");
         }
     }
 
