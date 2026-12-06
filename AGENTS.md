@@ -8,6 +8,15 @@ descriptions consistent. Mark proposals and historical plans clearly, and
 link canonical contracts instead of duplicating their rules. Add a link from
 the relevant guide or the map when a new document needs a reading path.
 
+## Changelog and release notes
+
+Leave `CHANGELOG.md` out of routine feature, fix, and documentation PRs. Summarize
+significant changes in the PR description, including internal changes that
+affect compatibility, tooling, or maintenance. Edit `CHANGELOG.md` only when a
+maintainer explicitly requests changelog maintenance or release preparation.
+Keep each published release's notes tied to its tag and record later changes
+under `Unreleased`.
+
 ## Claiming issues
 
 Before implementing an issue, check its discussion and open PRs, then leave a
