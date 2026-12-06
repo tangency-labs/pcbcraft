@@ -292,7 +292,7 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 
-Current board files use [format 59, or 62 with drawing arcs](../formats/native-project-storage.md#current-board-records).
+Current board files use [formats 59–69 (format 69 with drawing arcs)](../formats/native-project-storage.md#current-board-records).
 Each zone is one JSON line in UUID order and contains only authored intent,
 including whether to remove unconnected islands. Older boards load with that
 option off.

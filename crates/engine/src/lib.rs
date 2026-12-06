@@ -1618,7 +1618,7 @@ const CATALOG: &[Command] = &[
                 name: "text",
                 required: true,
                 kind: ParamKind::ClipboardText,
-                summary: "Native board clipboard UTF-8 envelope (pcbcraft-clipboard/1, /2, /3, /4, /7, /8, /9, /11 or /13)",
+                summary: "Native board clipboard UTF-8 envelope (pcbcraft-clipboard/1, /2, /3, /4, /7, /8, /9, /11, /12, /13 or /14)",
             },
             Param {
                 name: "reuse_components",

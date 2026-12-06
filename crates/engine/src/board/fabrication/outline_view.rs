@@ -1,8 +1,11 @@
 //! The outline view of one fabrication export: the board's closed outline contours and their
 //! overall dimensions, in the same output frame as the files.
 
-use super::{Frame, mm};
-use crate::schematic::Point;
+use super::{Drawing, Frame, mm};
+use crate::{
+    board::geometry::{ArcEdge, arc_bounds},
+    schematic::Point,
+};
 use serde::Serialize;
 
 /// Overall dimensions are written to 0.01 mm, the usual precision of a fabrication drawing.
@@ -29,24 +32,42 @@ pub struct OutlineView {
 }
 
 impl OutlineView {
-    /// Describe the closed contours among `drawings`, each given as its vertices and whether it
-    /// is closed. Open drawings are legacy artwork, not the board edge, and are left out, as
-    /// the profile file leaves them out. Outline strokes are linear, so the
-    /// vertices bound the drawn edge. Returns `None` without a closed contour.
-    pub(super) fn new<'a>(frame: Frame, drawings: impl IntoIterator<Item = (&'a [Point], bool)>) -> Option<Self> {
-        let contours: Vec<Vec<Point>> = drawings
-            .into_iter()
-            .filter(|(points, closed)| *closed && !points.is_empty())
-            .map(|(points, _)| points.iter().map(|point| frame.to_output(*point)).collect())
-            .collect();
-        let mut points = contours.iter().flatten();
-        let first = *points.next()?;
-        let (min, max) = points.fold((first, first), |(min, max), point| {
-            (
-                Point { x_nm: min.x_nm.min(point.x_nm), y_nm: min.y_nm.min(point.y_nm) },
-                Point { x_nm: max.x_nm.max(point.x_nm), y_nm: max.y_nm.max(point.y_nm) },
-            )
-        });
+    /// Describe the closed contours among `drawings`, including circular-arc extrema transformed
+    /// into `frame` (matching [`crate::board::BoardView::outline_bounds`]). Open drawings are
+    /// legacy artwork, not the board edge, and are left out, as the profile file leaves them out.
+    /// Returns `None` without a closed contour.
+    pub(super) fn new<'a>(frame: Frame, drawings: impl IntoIterator<Item = &'a Drawing>) -> Option<Self> {
+        let mut contours = Vec::new();
+        let mut bounds: Option<(Point, Point)> = None;
+        let mut include = |point: Point| {
+            bounds = Some(match bounds {
+                Some((min, max)) => (
+                    Point { x_nm: min.x_nm.min(point.x_nm), y_nm: min.y_nm.min(point.y_nm) },
+                    Point { x_nm: max.x_nm.max(point.x_nm), y_nm: max.y_nm.max(point.y_nm) },
+                ),
+                None => (point, point),
+            });
+        };
+        for drawing in drawings {
+            if !drawing.closed || drawing.points.is_empty() {
+                continue;
+            }
+            let contour: Vec<Point> = drawing.points.iter().map(|point| frame.to_output(*point)).collect();
+            for &point in &contour {
+                include(point);
+            }
+            for arc in &drawing.arcs {
+                if let Some(&start) = drawing.points.get(arc.edge)
+                    && let Some(&end) = drawing.points.get((arc.edge + 1) % drawing.points.len())
+                {
+                    let arc_box = arc_bounds(ArcEdge { center: arc.center, start, end, direction: arc.direction });
+                    include(frame.to_output(Point { x_nm: arc_box[0], y_nm: arc_box[1] }));
+                    include(frame.to_output(Point { x_nm: arc_box[2], y_nm: arc_box[3] }));
+                }
+            }
+            contours.push(contour);
+        }
+        let (min, max) = bounds?;
         let (width_nm, height_nm) = (max.x_nm - min.x_nm, max.y_nm - min.y_nm);
         Some(Self {
             contours,

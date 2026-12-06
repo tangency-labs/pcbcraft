@@ -362,3 +362,95 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
     .unwrap();
     assert_eq!(view(&s).fabrication_outputs().unwrap(), after_silk);
 }
+
+/// Fabrication's `OutlineView` includes circular-arc extrema (matching `BoardView::outline_bounds`
+/// transformed into the output frame) for 2-vertex circular outlines and D-shaped outlines, while
+/// ignoring open curved outline drawings.
+#[test]
+fn outline_view_includes_circular_arc_extrema() {
+    // 1. Two-vertex circular outline centered at (20 mm, 15 mm), r = 5 mm, with a non-zero origin.
+    let mut s = blank_board();
+    let layer = outline_layer(&s);
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": layer,
+            "points": [pt_json(15_000_000, 15_000_000), pt_json(25_000_000, 15_000_000)],
+            "arcs": [
+                {"edge": 0, "center": pt_json(20_000_000, 15_000_000), "direction": "clockwise"},
+                {"edge": 1, "center": pt_json(20_000_000, 15_000_000), "direction": "clockwise"},
+            ],
+            "closed": true,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let board = view(&s).target.board;
+    s.apply(
+        SET_PLACEMENT_ORIGIN,
+        &json!({
+            "board": board,
+            "origin": {"kind": "point", "x_nm": 3_000_000, "y_nm": 22_000_000},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+
+    let fab = view(&s).fabrication().unwrap();
+    let outline = fab.outline.as_ref().unwrap();
+    // Board bounds are [15..25 mm] x [10..20 mm]; in output frame (x - 3 mm, 22 mm - y):
+    // X = [12..22 mm], Y = [2..12 mm].
+    assert_eq!(outline.min, pt(12_000_000, 2_000_000));
+    assert_eq!(outline.max, pt(22_000_000, 12_000_000));
+    assert_eq!((outline.width_nm, outline.height_nm), (10_000_000, 10_000_000));
+    assert_eq!((outline.width_mm.as_str(), outline.height_mm.as_str()), ("10.00", "10.00"));
+    let (board_min, board_max) = view(&s).outline_bounds().unwrap();
+    let frame = fab.origin.frame();
+    let (a, b) = (frame.to_output(board_min), frame.to_output(board_max));
+    assert_eq!(outline.min, pt(a.x_nm.min(b.x_nm), a.y_nm.min(b.y_nm)));
+    assert_eq!(outline.max, pt(a.x_nm.max(b.x_nm), a.y_nm.max(b.y_nm)));
+    assert_eq!(s.execute(EXPORT_FABRICATION, &json!({"board": board})).unwrap()["fabrication"]["outline"], json!(outline));
+
+    // 2. D-shaped outline: rectangle [0..20 mm] x [0..10 mm] with a CW semicircular bulge on the
+    // right edge (center (20 mm, 5 mm), r = 5 mm -> rightmost edge at x = 25 mm), plus an open
+    // curved outline farther out that must be excluded from OutlineView.
+    let mut d = blank_board();
+    let d_layer = outline_layer(&d);
+    d.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": d_layer,
+            "points": [
+                pt_json(0, 0),
+                pt_json(20_000_000, 0),
+                pt_json(20_000_000, 10_000_000),
+                pt_json(0, 10_000_000),
+            ],
+            "arcs": [
+                {"edge": 1, "center": pt_json(20_000_000, 5_000_000), "direction": "clockwise"},
+            ],
+            "closed": true,
+            "expected_revision": d.revision(),
+        }),
+    )
+    .unwrap();
+    // Open curved outline reaching x = 60 mm must not widen the board outline view.
+    d.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": d_layer,
+            "points": [pt_json(50_000_000, 0), pt_json(50_000_000, 20_000_000)],
+            "arcs": [{"edge": 0, "center": pt_json(50_000_000, 10_000_000), "direction": "clockwise"}],
+            "closed": false,
+            "expected_revision": d.revision(),
+        }),
+    )
+    .unwrap();
+    let d_fab = view(&d).fabrication().unwrap();
+    let d_outline = d_fab.outline.as_ref().unwrap();
+    // Board zero frame (Y up): X = [0..25 mm], Y = [-10..0 mm].
+    assert_eq!(d_outline.min, pt(0, -10_000_000));
+    assert_eq!(d_outline.max, pt(25_000_000, 0));
+    assert_eq!((d_outline.width_nm, d_outline.height_nm), (25_000_000, 10_000_000));
+    assert_eq!((d_outline.width_mm.as_str(), d_outline.height_mm.as_str()), ("25.00", "10.00"));
+}

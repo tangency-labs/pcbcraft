@@ -984,11 +984,7 @@ impl BoardView<'_> {
             None => self.placement_origin()?,
         };
         let frame = origin.frame();
-        let outline_view = if profile_selected {
-            Some(OutlineView::new(frame, closed_outline.iter().map(|drawing| (drawing.points.as_slice(), drawing.closed))).ok_or(OUTLINE_REQUIRED)?)
-        } else {
-            None
-        };
+        let outline_view = if profile_selected { Some(OutlineView::new(frame, &closed_outline).ok_or(OUTLINE_REQUIRED)?) } else { None };
         let (plated, non_plated) =
             if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
         let frame_id = same_coordinates_id(origin);
