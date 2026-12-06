@@ -17,6 +17,8 @@ fn mounting_land(pad: &foot::RectPad) -> Option<pcbcraft_engine::board::view::Pa
 }
 
 mod paths;
+#[cfg(test)]
+mod resize_pin_tests;
 mod shape_handles;
 use paths::DefinitionPath;
 
@@ -920,9 +922,14 @@ impl Document {
         // below returns the tool to Select, but this frame still paints the pre-commit snapshot.
         let mut replaced = std::collections::BTreeSet::new();
         let mut resizing = None;
+        // Pins a rectangle resize moves along with a side, painted in their own slots.
+        let mut moved_pins = BTreeMap::new();
         if let Some(point) = pointer.filter(|_| over && !path_cancelled) {
             let canvas = PathCanvas { camera: &self.camera, rect: area };
             let bypass = ui.input(|input| input.modifiers.alt);
+            // Alt as the release event carried it, so a modifier change later in the same batch
+            // cannot turn a shape-only resize into one that moves pins.
+            let resize_alone = ui.input(release_modifiers).alt;
             let at = if let Tool::Polyline { points, .. } = &self.tool {
                 let closure = if points.len() >= 3 { canvas.nearby_vertex(point, points.first().copied()) } else { None };
                 let snap = canvas.snap(point, points.last().copied(), closure, bypass);
@@ -964,11 +971,17 @@ impl Document {
                 }
                 // The preview runs the same engine check as the release (drawing bounds included),
                 // so a size the edit would refuse is flagged during the drag, never shown as valid.
+                // Pins attached to a moving rectangle side follow it in the preview too; Alt
+                // resizes the shape alone.
                 Tool::ResizeShape { object, handle, original, revision } => {
-                    match shape_handles::resized(original, *handle, at).and_then(|primitive| {
-                        self.session.preview(*revision, Action::Replace { object: *object, primitive: primitive.clone() }).map(|_| primitive)
-                    }) {
-                        Ok(primitive) => vec![primitive],
+                    match shape_handles::resize_edit(&item, *object, original, *handle, at, resize_alone)
+                        .and_then(|(action, changes)| self.session.preview(*revision, action).map(|_| changes))
+                    {
+                        Ok(mut changes) => {
+                            let shape = changes.remove(object);
+                            moved_pins = changes;
+                            shape.into_iter().collect()
+                        }
                         Err(_) => {
                             drag_invalid = Some(at);
                             Vec::new()
@@ -1007,19 +1020,8 @@ impl Document {
                         // Extend/toggle follows the release event's own modifiers — a
                         // modifier released or arriving in the same batch cannot swap
                         // the click's meaning after the fact.
-                        let release_modifiers = ui.input(|i| {
-                            i.events
-                                .iter()
-                                .rev()
-                                .find_map(|event| match event {
-                                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } => {
-                                        Some(*modifiers)
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or(i.modifiers)
-                        });
-                        let modify = release_modifiers.shift || release_modifiers.command;
+                        let released = ui.input(release_modifiers);
+                        let modify = released.shift || released.command;
                         if show_courtyard
                             && !modify
                             && let Some((_, pts, _)) = self.selected_courtyard(&item)
@@ -1085,8 +1087,10 @@ impl Document {
                         self.tool = Tool::Select;
                         result
                     }
-                    Tool::ResizeShape { object, handle, original, revision } => shape_handles::resized(&original, handle, at)
-                        .and_then(|primitive| self.execute(revision, Action::Replace { object, primitive })),
+                    Tool::ResizeShape { object, handle, original, revision } => {
+                        shape_handles::resize_edit(&item, object, &original, handle, at, resize_alone)
+                            .and_then(|(action, _)| self.execute(revision, action))
+                    }
                     Tool::VertexMenu { .. } => Ok(()),
                     Tool::MoveGroup { objects, originals, anchor, revision } => originals
                         .into_iter()
@@ -1325,6 +1329,8 @@ impl Document {
                 }
                 if resized_in_place == Some(id) {
                     Some((Some(id), &preview[0], true))
+                } else if let Some(pin) = moved_pins.get(&id).filter(|_| resized_in_place.is_some()) {
+                    Some((Some(id), pin, self.selection.contains(&id)))
                 } else if preview.is_empty() || path_preview != Some(id) && !replaced.contains(&id) {
                     Some((Some(id), primitive, self.selection.contains(&id)))
                 } else {
@@ -1524,6 +1530,21 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
 fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect) -> Rect {
     points(primitive).into_iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(camera.screen(point, area))))
 }
+/// The modifiers of this frame's last primary-button release, or the current modifiers when no
+/// release arrived, so a modifier pressed or released later in the same batch cannot change what
+/// the release meant.
+fn release_modifiers(input: &egui::InputState) -> egui::Modifiers {
+    input
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
+            _ => None,
+        })
+        .unwrap_or(input.modifiers)
+}
+
 /// Paint visible fills in order, then the ordinary geometry and lettering, and finally
 /// courtyard artwork. Move and placement previews participate in the same fill order.
 fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
