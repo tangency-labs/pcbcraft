@@ -233,9 +233,24 @@ fn right_click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
     pointer_click_pos(harness, center, egui::PointerButton::Secondary);
 }
 
-/// Dismiss any open popup menu with Escape.
+/// Dismiss any open popup menu with Escape and flush one extra settle pass so egui prunes the
+/// closed popup layer before `automation::targets` queries `layer_id_at`.
 fn press_escape(harness: &mut Harness<'_, PcbApp>) {
     harness.key_press(egui::Key::Escape);
+    harness.step();
+    harness.run();
+}
+
+/// Dismiss an open `Dialog::SaveBlock` through its real Cancel button and run one extra frame so
+/// egui prunes the closed modal backdrop before subsequent `ui_handles` queries.
+fn dismiss_save_block(harness: &mut Harness<'_, PcbApp>) {
+    let cancel = match &harness.state().dialog {
+        Dialog::SaveBlock(draft) => draft.dismiss_target(),
+        other => panic!("expected Dialog::SaveBlock to dismiss, got {other:?}"),
+    };
+    click_handle(harness, &cancel);
+    assert!(matches!(harness.state().dialog, Dialog::None), "Cancel must close SaveBlock dialog");
+    harness.step();
     harness.run();
 }
 
@@ -771,8 +786,7 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     assert!(handles.iter().any(|(n, e, _)| n == ribbon_insert && *e), "ribbon Insert Block… must be enabled in Edit");
     click_handle(&mut h, ribbon_save);
     assert!(matches!(h.state().dialog, Dialog::SaveBlock(_)));
-    h.state_mut().dialog = Dialog::None;
-    h.run();
+    dismiss_save_block(&mut h);
 
     // 2. Project Browser sheet context menu: right-click row, verify enabled, click Save & Insert.
     right_click_handle(&mut h, &browser_row);
@@ -788,8 +802,7 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
         }
         other => panic!("expected SaveBlock from Browser menu, got {other:?}"),
     }
-    h.state_mut().dialog = Dialog::None;
-    h.run();
+    dismiss_save_block(&mut h);
 
     right_click_handle(&mut h, &browser_row);
     click_handle(&mut h, &browser_insert);
@@ -818,8 +831,7 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     assert!(handles.iter().any(|(n, e, _)| n == &canvas_insert && *e), "canvas Insert Block… must be enabled in Edit");
     click_handle(&mut h, &canvas_save);
     assert!(matches!(h.state().dialog, Dialog::SaveBlock(_)));
-    h.state_mut().dialog = Dialog::None;
-    h.run();
+    dismiss_save_block(&mut h);
 
     // Right-click directly on the placed sheet symbol to open the real Hierarchy context menu.
     let sym_model_center = {
@@ -842,8 +854,7 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
         }
         other => panic!("expected SaveBlock from Hierarchy menu, got {other:?}"),
     }
-    h.state_mut().dialog = Dialog::None;
-    h.run();
+    dismiss_save_block(&mut h);
 
     // 4. ReadOnly scope: Save as Block… stays enabled; Insert Block… is disabled on Ribbon, Browser, and Canvas.
     switch_session_scope(h.state_mut(), SessionScope::ReadOnly);
