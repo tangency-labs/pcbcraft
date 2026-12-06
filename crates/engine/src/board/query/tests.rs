@@ -267,6 +267,18 @@ fn query_by_net_and_layer_includes_native_arcs_and_matches_hand_filter() {
         }
     }
 
+    // Reads include valid arcs. Width edits, even track-only queries, must not partially
+    // validate this board as linear copper or mutate history on refusal.
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let params = json!({"board":target.board,"query":"kind = \"track\"","property":"width_nm","value":250_000,"expected_revision":revision});
+    let expected_err = crate::CommandError::Unavailable(super::super::arc::UNSUPPORTED.into());
+    assert_eq!(session.execute_set_property(&params, false).err(), Some(expected_err.clone()));
+    assert_eq!(session.prepare_copper_edit(crate::SET_PROPERTY, &params).err(), Some(expected_err));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
+
     let all_arcs: BTreeSet<_> = session.query_board_objects(target, "kind = \"arc\"").unwrap().objects.into_iter().collect();
     assert_eq!(
         all_arcs,

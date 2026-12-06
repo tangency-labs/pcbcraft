@@ -531,7 +531,7 @@ impl PcbApp {
         let job = if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else {
-            let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
+            let prepared = if matches!(command.as_str(), pcbcraft_engine::MERGE_TRACKS | pcbcraft_engine::SET_PROPERTY) {
                 let params = request.take_command_params();
                 self.session.prepare_copper_edit_owned(&command, params)
             } else {
@@ -1308,12 +1308,12 @@ mod copper_tests {
             authority,
         )
     }
-    /// A deferred live property edit agrees with headless execution in both inspection modes.
+    /// Deferred live property edits agree with headless UUID and query edits in both inspection modes.
     #[test]
     fn deferred_property_replies_match_headless_counts_and_refusals() -> Result<(), Box<dyn std::error::Error>> {
         use pcbcraft_mcp::{Backend, Headless};
 
-        for inspect in [None, Some(false)] {
+        for (inspect, use_query) in [(None, false), (Some(false), false), (None, true), (Some(false), true)] {
             let (mut app, ctx, add) = fixture();
             let track_params = &add["params"]["params"];
             app.session.apply(pcbcraft_engine::ADD_TRACKS, track_params)?;
@@ -1328,8 +1328,14 @@ mod copper_tests {
             headless.call("engine.execute", json!({"command":"project.rename","params":rename}))?;
             let before_edit = app.session.inspect();
             let revision = app.session.revision();
-            let mut body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::SET_PROPERTY,"params":{
-                "board":track_params["board"],"ids":[id],"property":"width_nm","value":300_000,"max_objects":1,"expected_revision":revision}}});
+            let mut params = json!({"board":track_params["board"],"property":"width_nm","value":300_000,
+                "max_objects":1,"expected_revision":revision});
+            if use_query {
+                params["query"] = json!("kind = \"track\"");
+            } else {
+                params["ids"] = json!([id]);
+            }
+            let mut body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::SET_PROPERTY,"params":params}});
             if let Some(inspect) = inspect {
                 body["params"]["inspect"] = json!(inspect);
             }
@@ -1377,6 +1383,180 @@ mod copper_tests {
             assert_eq!(app.session.inspect(), before_refusal);
             assert_eq!(headless.call("project.inspect", Value::Null)?, before_refusal);
         }
+        Ok(())
+    }
+
+    /// Live and headless `pcb.set_property` agree on both Unicode UTF-8 byte boundary queries:
+    /// 16,384 UTF-8 bytes (8,199 code points) succeeds and edits identically, while appending one
+    /// ASCII space (16,385 UTF-8 bytes, 8,200 code points) is refused without queuing work or
+    /// mutating snapshot, revision, Undo or Redo.
+    #[test]
+    fn deferred_property_query_enforces_utf8_byte_limit_with_headless_parity() -> Result<(), Box<dyn std::error::Error>> {
+        use pcbcraft_engine::query::MAX_QUERY_BYTES;
+        use pcbcraft_mcp::{Backend, Headless};
+
+        let (mut app, ctx, add) = fixture();
+        let track_params = &add["params"]["params"];
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, track_params)?;
+        let snapshot = app.session.snapshot().ok_or("missing fixture project")?;
+        app.session = Session::default();
+        app.session.open_snapshot(snapshot.clone());
+        let mut headless = Headless::with_project(snapshot);
+        for name in ["Unicode boundary 1", "Unicode boundary 2"] {
+            let rename = json!({"name":name});
+            app.session.apply("project.rename", &rename)?;
+            headless.call("engine.execute", json!({"command":"project.rename","params":rename}))?;
+        }
+        app.session.apply("edit.undo", &Value::Null)?;
+        headless.call("engine.execute", json!({"command":"edit.undo","params":null}))?;
+
+        let before_snapshot = app.session.snapshot().ok_or("missing snapshot after undo")?;
+        let before_inspect = app.session.inspect();
+        assert_eq!(before_inspect["can_undo"], true);
+        assert_eq!(before_inspect["can_redo"], true);
+        let revision = app.session.revision();
+
+        let base_query = "kind = \"track\"";
+        let nbsp_count = (MAX_QUERY_BYTES - base_query.len()) / '\u{00A0}'.len_utf8();
+        let exact_bytes = format!("{base_query}{}", "\u{00A0}".repeat(nbsp_count));
+        let mut over_bytes = exact_bytes.clone();
+        over_bytes.push(' ');
+        assert_eq!((exact_bytes.len(), over_bytes.len()), (MAX_QUERY_BYTES, MAX_QUERY_BYTES + 1));
+
+        let over_body = json!({
+            "method": "engine.execute",
+            "params": {
+                "command": pcbcraft_engine::SET_PROPERTY,
+                "inspect": false,
+                "params": {
+                    "board": track_params["board"],
+                    "query": over_bytes,
+                    "property": "width_nm",
+                    "value": 300_000,
+                    "expected_revision": revision,
+                }
+            }
+        });
+        assert!(app.defer_copper(&over_body));
+        let (r, reply, _) = request(&app, over_body.clone());
+        app.start_remote_copper(&ctx, r, false);
+        assert!(!app.remote_copper.queue.busy());
+        assert!(app.remote_copper.request.is_none());
+        let live_err = reply.try_recv()?;
+        let headless_err = headless.call("engine.execute", over_body["params"].clone()).err().ok_or("expected headless refusal")?;
+        assert_eq!(live_err["code"], headless_err.code());
+        assert_eq!(live_err["code"], "invalid_params");
+        assert_eq!(live_err["error"], headless_err.message());
+        assert!(Arc::ptr_eq(&before_snapshot, &app.session.snapshot().ok_or("refusal closed project")?));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.inspect(), before_inspect);
+        assert_eq!(headless.call("project.inspect", Value::Null)?, before_inspect);
+
+        let exact_body = json!({
+            "method": "engine.execute",
+            "params": {
+                "command": pcbcraft_engine::SET_PROPERTY,
+                "inspect": false,
+                "params": {
+                    "board": track_params["board"],
+                    "query": exact_bytes,
+                    "property": "width_nm",
+                    "value": 300_000,
+                    "expected_revision": revision,
+                }
+            }
+        });
+        let (r, reply, _) = request(&app, exact_body.clone());
+        app.start_remote_copper(&ctx, r, false);
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+            if app.remote_copper.request.is_none() {
+                break;
+            }
+        }
+        assert!(app.remote_copper.request.is_none());
+        let live_ok = reply.try_recv()?;
+        let headless_ok = headless.call("engine.execute", exact_body["params"].clone())?;
+        assert_eq!(live_ok["result"], headless_ok);
+        assert_eq!(live_ok["result"], json!({"revision":revision+1,"property_edit":{"matched":1,"changed":1,"already_ok":0,"refused":0}}));
+        Ok(())
+    }
+
+    /// Deferred live `pcb.set_property` queries execute across multiple bounded 256-unit worker
+    /// batches in the deterministic test scheduler and cancel before publication without mutating
+    /// snapshot, revision, Undo or Redo.
+    #[test]
+    fn deferred_property_query_bounds_worker_batches_and_cancels_before_publication() -> Result<(), Box<dyn std::error::Error>> {
+        use pcbcraft_mcp::{Backend, Headless};
+        let (mut app, ctx, add) = fixture();
+        let mut track_params = add["params"]["params"].clone();
+        let points: Vec<_> = (0..=64).map(|i| json!({"x_nm": i * 1_000_000, "y_nm": 0})).collect();
+        track_params["points"] = json!(points);
+        track_params["expected_revision"] = json!(app.session.revision());
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, &track_params)?;
+        let snapshot = app.session.snapshot().ok_or("missing fixture project")?;
+        app.session = Session::default();
+        app.session.open_snapshot(snapshot.clone());
+        let mut headless = Headless::with_project(snapshot);
+        for name in ["Cancel base 1", "Cancel base 2"] {
+            let rename = json!({"name":name});
+            app.session.apply("project.rename", &rename)?;
+            headless.call("engine.execute", json!({"command":"project.rename","params":rename}))?;
+        }
+        app.session.apply("edit.undo", &Value::Null)?;
+        headless.call("engine.execute", json!({"command":"edit.undo","params":null}))?;
+
+        let before_snapshot = app.session.snapshot().ok_or("missing snapshot before cancel")?;
+        let before_inspect = app.session.inspect();
+        let revision = app.session.revision();
+        let wide_query = format!("{}kind = \"track\"", "true && ".repeat(64));
+        let body = json!({
+            "method": "engine.execute",
+            "params": {
+                "command": pcbcraft_engine::SET_PROPERTY,
+                "inspect": false,
+                "params": {
+                    "board": track_params["board"],
+                    "query": wide_query,
+                    "property": "width_nm",
+                    "value": 300_000,
+                    "expected_revision": revision,
+                }
+            }
+        });
+        assert!(app.defer_copper(&body));
+
+        // Start, run one bounded 256-unit batch, cancel before completion, and verify zero mutation.
+        let (r, canceled, authority) = request(&app, body.clone());
+        app.start_remote_copper(&ctx, r, false);
+        app.poll_remote_copper(&ctx);
+        assert_eq!(canceled.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(app.remote_copper.request.is_some());
+        authority.cancel();
+        app.poll_remote_copper(&ctx);
+        assert_eq!(canceled.try_recv()?["code"], "cancelled");
+        assert!(Arc::ptr_eq(&before_snapshot, &app.session.snapshot().ok_or("cancel closed project")?));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.inspect(), before_inspect);
+
+        // Fresh run completes across multiple bounded worker batches and matches headless output.
+        let (r, reply, _) = request(&app, body.clone());
+        app.start_remote_copper(&ctx, r, false);
+        let mut batches = 0usize;
+        let mut live_reply = None;
+        for step in 1..=256 {
+            app.poll_remote_copper(&ctx);
+            if let Ok(result) = reply.try_recv() {
+                batches = step;
+                live_reply = Some(result);
+                break;
+            }
+        }
+        let live_reply = live_reply.ok_or("wide property query did not complete within 256 worker batches")?;
+        assert!(batches > 4, "expected multiple bounded worker batches, got {batches}");
+        let headless_reply = headless.call("engine.execute", body["params"].clone())?;
+        assert_eq!(live_reply["result"], headless_reply);
+        assert_eq!(live_reply["result"], json!({"revision":revision+1,"property_edit":{"matched":64,"changed":64,"already_ok":0,"refused":0}}));
         Ok(())
     }
 

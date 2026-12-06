@@ -55,6 +55,7 @@ pub(crate) mod chains;
 mod locks;
 mod merge;
 pub mod preparation;
+mod property;
 pub mod replacements;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1446,21 +1447,11 @@ impl Session {
     }
 }
 
-/// Counts on successful validation, shared by revision-only and full replies.
-#[derive(serde::Serialize)]
-struct PropertyCounts {
-    matched: usize,
-    changed: usize,
-    already_ok: usize,
-    refused: usize,
-}
-
 /// Private geometry candidate plus the exact identities the later validators must examine.
 struct CandidateEdit {
     candidate: Option<Project>,
     added: BTreeSet<Uuid>,
     replacements: Option<BTreeMap<Uuid, Uuid>>,
-    property_counts: Option<PropertyCounts>,
 }
 
 /// Count-checked route input, still without sizes or allocated board item identities.
@@ -1555,7 +1546,6 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut tracks = project.board.tracks.clone();
     let mut vias = project.board.vias.clone();
     let mut added = BTreeSet::new();
-    let mut property_counts = None;
     if let Some(RouteAddition { mut layer, points, changes }) = route {
         let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
         let width_nm = match &policy {
@@ -1638,12 +1628,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             assigned.insert(via.id);
         }
         if assigned.is_empty() {
-            return Ok(CandidateEdit { candidate: None, added: assigned, replacements: None, property_counts: None });
+            return Ok(CandidateEdit { candidate: None, added: assigned, replacements: None });
         }
         let mut next = next;
         std::sync::Arc::make_mut(&mut next.board).vias = vias;
         protect_locked(original, &next)?;
-        return Ok(CandidateEdit { candidate: Some(next), added: assigned, replacements: None, property_counts: None });
+        return Ok(CandidateEdit { candidate: Some(next), added: assigned, replacements: None });
     } else if command == MOVE_TRACKS {
         let moved_tracks = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         let moved_vias = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
@@ -1671,8 +1661,8 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             (tracks[position].start, tracks[position].end) = (ends.start, ends.end);
         }
         added.extend(unique);
-    } else if matches!(command, SET_TRACK_WIDTH | SET_PROPERTY) {
-        (added, property_counts) = set_track_widths(&mut tracks, params, command == SET_PROPERTY)?;
+    } else if command == SET_TRACK_WIDTH {
+        added = set_track_widths(&mut tracks, params)?;
     } else if command == SET_VIA_SIZE {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
         if changed.is_empty() {
@@ -1711,39 +1701,29 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     };
     validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
     if tracks == project.board.tracks && vias == project.board.vias {
-        return Ok(CandidateEdit { candidate: None, added, replacements, property_counts });
+        return Ok(CandidateEdit { candidate: None, added, replacements });
     }
     let mut next = project.clone();
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
     protect_locked(project, &next)?;
-    Ok(CandidateEdit { candidate: Some(next), added, replacements, property_counts })
+    Ok(CandidateEdit { candidate: Some(next), added, replacements })
 }
 
 /// Apply the width property to a private set of track records. Resolve every UUID up front
 /// against this board, so a missing or different-kind target cannot leave a partial candidate.
 /// The caller runs the ordinary geometry, lock and contact checks before publication.
-fn set_track_widths(tracks: &mut [Track], params: &Value, by_property: bool) -> Result<(BTreeSet<Uuid>, Option<PropertyCounts>), CommandError> {
-    let (ids_key, value_key) = if by_property { ("ids", "value") } else { ("tracks", WIDTH_PROPERTY) };
-    let addressed = ids(params, ids_key, |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
-    let matched = addressed.len();
-    if matched == 0 {
+fn set_track_widths(tracks: &mut [Track], params: &Value) -> Result<BTreeSet<Uuid>, CommandError> {
+    let addressed = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
+    if addressed.is_empty() {
         return Err(CommandError::InvalidParams("name at least one track".into()));
     }
-    if by_property && params.get("max_objects").is_some() {
-        let max_objects: usize = param(params, "max_objects")?;
-        if matched > max_objects {
-            return Err(CommandError::PropertyCap { matched, max_objects });
-        }
-    }
-    let width_nm = param(params, value_key)?;
-    let mut changed = 0;
+    let width_nm = param(params, WIDTH_PROPERTY)?;
     for track in tracks.iter_mut().filter(|track| addressed.contains(&track.id)) {
-        changed += usize::from(track.width_nm != width_nm);
         track.width_nm = width_nm;
     }
-    Ok((addressed, by_property.then_some(PropertyCounts { matched, changed, already_ok: matched - changed, refused: 0 })))
+    Ok(addressed)
 }
 
 /// Describe a route's layer changes for command clients.

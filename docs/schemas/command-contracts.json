@@ -10299,6 +10299,18 @@
     "pcb.set_property": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "ids"
+            ]
+          },
+          {
+            "required": [
+              "query"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",
@@ -10329,6 +10341,10 @@
             ],
             "type": "string"
           },
+          "query": {
+            "maxLength": 16384,
+            "type": "string"
+          },
           "value": {
             "maximum": 10000000,
             "minimum": 10000,
@@ -10337,7 +10353,6 @@
         },
         "required": [
           "expected_revision",
-          "ids",
           "property",
           "value"
         ],

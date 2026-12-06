@@ -36,10 +36,10 @@ pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
 }
 
 #[derive(Default)]
-struct BaseProjection {
-    next: usize,
-    lands: Vec<Land>,
-    ready: Option<Arc<Vec<Land>>>,
+pub(super) struct BaseProjection {
+    pub(super) next: usize,
+    pub(super) lands: Vec<Land>,
+    pub(super) ready: Option<Arc<Vec<Land>>>,
 }
 
 /// Reusable immutable-source preparation. Partial footprint projection survives pointer
@@ -125,6 +125,7 @@ pub struct CopperEditJob {
     builder: Option<IslandBuilder>,
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
+    property: Option<property::Planner>,
     merge_report_budget: usize,
     report: Option<Value>,
     work: usize,
@@ -257,6 +258,7 @@ impl Session {
             builder: None,
             unroute: None,
             merge: None,
+            property: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             work: 0,
@@ -388,6 +390,30 @@ impl CopperEditJob {
         Ok(false)
     }
 
+    /// Advance property planning in bounded units; if any track changed, hand the validated
+    /// candidate to the shared copper contact and class-rule phases before finishing.
+    fn advance_property(&mut self, budget: usize) -> Result<bool, CommandError> {
+        let source = &self.context.source;
+        let planner = self
+            .property
+            .get_or_insert_with(|| property::Planner::new(source.snapshot.clone(), source.target(), self.context.base.clone(), self.params.clone()));
+        let prepared = planner.step(budget);
+        self.work = planner.completed();
+        let Some(prepared) = prepared else { return Ok(false) };
+        self.property = None;
+        let property::PreparedProperty { candidate, added, report } = prepared?;
+        self.candidate = candidate.map(Arc::new);
+        self.added = added;
+        self.report = Some(report);
+        if self.candidate.is_none() || self.added.is_empty() {
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        self.phase = 1;
+        self.work = 0;
+        Ok(false)
+    }
+
     /// Captured source authority; the host also owns and validates its input generation.
     pub fn source(&self) -> &Source {
         &self.context.source
@@ -396,6 +422,9 @@ impl CopperEditJob {
     pub fn progress(&self) -> Progress {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == SET_PROPERTY && self.phase == 0 {
+            return Progress { stage: "Planning property edit", completed: self.work, total: self.work.saturating_add(1) };
         }
         if self.command == unroute::UNROUTE_CONNECTION {
             let done = self.phase == 5;
@@ -452,12 +481,13 @@ impl CopperEditJob {
     }
     /// Finish the existing path immediately after its own checks. Compound routes reach this
     /// only after replacement validation, avoiding an extra browser batch for ordinary edits.
-    /// For `MERGE_TRACKS`, run shared candidate validation and document-size checking here on
-    /// the worker so committing on the editor thread only publishes the prepared snapshot.
+    /// For `MERGE_TRACKS` and `SET_PROPERTY`, run shared candidate validation and document-size
+    /// checking here on the worker so committing on the editor thread only publishes the prepared
+    /// snapshot.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
         let mut prepared_highest = None;
-        if self.command == MERGE_TRACKS
+        if matches!(self.command, MERGE_TRACKS | SET_PROPERTY)
             && let Some(project) = candidate.take()
         {
             let (prepared, highest) = Session::prepare_change_from_snapshot(
@@ -511,6 +541,9 @@ impl CopperEditJob {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return self.advance_merge(budget);
         }
+        if self.command == SET_PROPERTY && self.phase == 0 {
+            return self.advance_property(budget);
+        }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
             return self.advance_drag(budget);
         }
@@ -555,12 +588,11 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements, property_counts } =
+                let CandidateEdit { candidate, added, replacements } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.added = added;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
-                self.report = property_counts.map(|counts| json!({"property_edit":counts}));
                 if self.candidate.is_none() || self.added.is_empty() {
                     self.phase = 5;
                     self.result = Some(Ok(PreparedCopperEdit {
@@ -571,7 +603,7 @@ impl CopperEditJob {
                         command: self.command,
                         params: self.params.clone(),
                         class_rules: None,
-                        report: self.report.take(),
+                        report: None,
                     }));
                     return Ok(true);
                 }

@@ -342,10 +342,11 @@ for `edit.transaction`.
 
 ## Set a property on board objects
 
-`pcb.set_property` applies an absolute `value` to a nonempty `ids` list of
-unique existing object UUIDs at one `expected_revision`. Use the board UUID
-from inspection; omission uses the current single-board default. The only
-supported `property` is `width_nm` on straight track segments. Supply an
+`pcb.set_property` applies an absolute `value` at one `expected_revision`.
+Select objects with exactly one of `ids` (a nonempty list of unique existing
+object UUIDs) or `query` (a [board object expression](design/object-queries.md)). Use
+the board UUID from inspection; omission uses the current single-board default.
+The only supported `property` is `width_nm` on straight track segments. Supply an
 integer width in nanometers. The engine catalog allows up to 65,536 IDs, the
 current board track limit. Live MCP caps the entire authenticated JSON request
 at 64 KiB, including the token and request wrapper. A list within the catalog
@@ -356,6 +357,19 @@ The command uses the same lock, geometry and connectivity checks as
 One successful change is one Undo step; splitting a list across requests does
 not group the edits into one Undo step. Live MCP uses deferred copper
 preparation, so this command is not an `edit.transaction` step.
+
+For example, `"query": "kind = \"track\""` selects every straight track.
+The command evaluates the full query on the same revision and board it edits.
+Read-only queries can return circular arcs, but width edits require a board
+without circular copper, even if the query selects only straight tracks.
+A result containing objects that do not support the property refuses the whole
+request, while zero matches return zero counts and no revision or Undo change.
+Queries use the evaluator's existing predicates and limits; numeric property
+predicates are not evaluated for board copper in this slice. The byte limit is
+checked before tokenization: the discovery schema's `maxLength` (16,384) counts
+Unicode characters and is only a coarse upper bound, while runtime and parameter
+validation enforce at most 16,384 UTF-8 bytes, so multibyte text reaches the
+limit in fewer characters.
 
 Optionally pass `max_objects` (integer from 0 to 65,536). It counts the entire
 valid selection, including tracks that already have the requested width. If

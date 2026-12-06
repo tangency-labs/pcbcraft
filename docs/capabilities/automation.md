@@ -17,8 +17,9 @@
   permission modes and approvals.
 - [Edit transactions](../mcp.md#edit-transactions) apply 1–256 supported edits as one Undo step
   in live and headless sessions. If a step fails, the response identifies its index and nothing changes.
-- [`pcb.set_property`](../mcp.md#set-a-property-on-board-objects) sets a common width on an explicit
-  list of track UUIDs in one checked Undo step. It does not accept queries, tables or relative edits.
+- [`pcb.set_property`](../mcp.md#set-a-property-on-board-objects) sets a common width on straight
+  tracks selected by UUID or board object query, with matched, changed and already-correct counts
+  and an optional all-or-nothing cap. Table and relative edits are not supported.
 - Endpoint keys in the system keychain.
 - Read-only `project.export_netlist` writes the schematic's components, logical terminals and nets
   across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), `project.compare_netlist`

@@ -230,6 +230,7 @@ enum ParamKind {
     TrackWidth,
     BoardProperty,
     PropertyCap,
+    BoardQuery,
     TrackIds,
     LayerChanges,
     TrackEnds,
@@ -462,6 +463,11 @@ impl ParamKind {
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
             Self::BoardProperty => json!({"type":"string","enum":[board::track::WIDTH_PROPERTY]}),
             Self::PropertyCap => json!({"type":"integer","minimum":0,"maximum":board::track::MAX_TRACKS}),
+            Self::BoardQuery => json!({
+                "type": "string",
+                "maxLength": query::MAX_QUERY_BYTES,
+                "description": "Board object query, at most 16384 UTF-8 bytes. JSON Schema maxLength counts Unicode characters as a coarse upper bound; multibyte text reaches the UTF-8 byte limit sooner."
+            }),
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
@@ -794,6 +800,7 @@ impl ParamKind {
             Self::TrackWidth if value.as_i64().is_some_and(|n| (board::track::MIN_WIDTH_NM..=board::track::MAX_WIDTH_NM).contains(&n)) => Ok(()),
             Self::BoardProperty if value.as_str() == Some(board::track::WIDTH_PROPERTY) => Ok(()),
             Self::PropertyCap if value.as_u64().is_some_and(|n| n <= board::track::MAX_TRACKS as u64) => Ok(()),
+            Self::BoardQuery if value.as_str().is_some_and(|text| text.len() <= query::MAX_QUERY_BYTES) => Ok(()),
             Self::TrackIds
                 if value.as_array().is_some_and(|ids| {
                     (1..=board::track::MAX_TRACKS).contains(&ids.len())
@@ -938,6 +945,8 @@ impl ParamKind {
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::BoardProperty => Err("must name a supported property (`width_nm`)"),
             Self::PropertyCap => Err("must be a nonnegative integer within the board track limit"),
+            Self::BoardQuery if value.is_string() => Err("must be at most 16384 UTF-8 bytes"),
+            Self::BoardQuery => Err("must be a board query string"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 2–2048 bounded vertices"),
@@ -1143,6 +1152,11 @@ impl Command {
         if self.id == RESHAPE_TRACKS {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
+        }
+        if self.id == SET_PROPERTY
+            && let Some(fields) = schema.as_object_mut()
+        {
+            fields.insert("oneOf".to_owned(), json!([{"required":["ids"]},{"required":["query"]}]));
         }
         json!({
             "id": self.id,
@@ -2695,11 +2709,22 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_PROPERTY,
         title: "Set Board Object Property",
-        summary: "Set one property on the addressed board objects in one Undo step. Currently supports track width only.",
+        summary: "Set one property on a UUID list or board query result in one Undo step. Currently supports track width only.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
-            Param { name: "ids", required: true, summary: "Unique UUIDs of existing objects that support the property", kind: ParamKind::TrackIds },
+            Param {
+                name: "ids",
+                required: false,
+                summary: "Unique UUIDs of existing objects that support the property, exclusive with query",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "query",
+                required: false,
+                summary: "Board object query, exclusive with ids. Schema maxLength (16384) counts Unicode characters as a coarse upper bound; runtime checks at most 16384 UTF-8 bytes before tokenization, so multibyte text reaches the limit sooner.",
+                kind: ParamKind::BoardQuery,
+            },
             Param { name: "property", required: true, summary: "Property to replace", kind: ParamKind::BoardProperty },
             Param {
                 name: "value",
@@ -4710,6 +4735,9 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
+        if id == SET_PROPERTY && (params.get("ids").is_some() == params.get("query").is_some()) {
+            return Err(CommandError::InvalidParams("supply exactly one of ids or query".into()));
+        }
         let check_copper_geometry =
             id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry

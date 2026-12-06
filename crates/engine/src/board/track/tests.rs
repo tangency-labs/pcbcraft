@@ -173,6 +173,296 @@ fn set_property_counts_noops_and_caps_the_full_selection() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// The query and explicit UUID paths resolve the same strict subset on the same snapshot,
+/// then report identical counts and publish identical native data and Undo behavior.
+#[test]
+fn set_property_by_query_matches_read_then_set_by_ids() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::persistence::encode_packed;
+
+    let mut source = property_fixture();
+    let back = *copper_layers(&source).get(1).ok_or("missing back copper layer")?;
+    route(&mut source, back, &[Point { x_nm: 0, y_nm: 2_000_000 }, Point { x_nm: 2_000_000, y_nm: 2_000_000 }])?;
+    let snapshot = source.snapshot().ok_or("missing source board")?;
+    let target = view(&source).target;
+    let name = view(&source).layers().into_iter().find(|layer| layer.id == back).ok_or("missing back copper layer")?.name;
+    let query = format!("kind = \"track\" and layer = {}", json!(name));
+    let resolved = source.query_board_objects(target, &query)?;
+    assert!(resolved.is_current(&source));
+    let ids: Vec<_> = resolved.objects.iter().map(|object| object.id).collect();
+    assert_eq!(ids.len(), 1);
+
+    let mut by_ids = Session::default();
+    let mut by_query = Session::default();
+    by_ids.open_snapshot(snapshot.clone());
+    by_query.open_snapshot(snapshot.clone());
+    let params = json!({"board":target.board,"property":WIDTH_PROPERTY,"value":DEFAULT_WIDTH_NM+50_000,
+        "expected_revision":by_query.revision(),"max_objects":1});
+    let mut selected_ids = params.clone();
+    selected_ids["ids"] = json!(ids);
+    let mut selected_query = params;
+    selected_query["query"] = json!(query);
+    let explicit = by_ids.execute_set_property(&selected_ids, false)?;
+    let mut deferred = by_query.prepare_copper_edit(SET_PROPERTY, &selected_query)?;
+    while !deferred.step(128) {}
+    let prepared = deferred.take_result()?.ok_or("missing prepared edit")?;
+    let (revision, report) = by_query.commit_copper_edit_with_report(prepared)?;
+    let actual = by_query.prepared_edit_reply(SET_PROPERTY, revision, report, false);
+    assert_eq!(actual, explicit);
+    assert_eq!(actual["property_edit"], json!({"matched":1,"changed":1,"already_ok":0,"refused":0}));
+    assert_eq!(
+        encode_packed(by_query.snapshot().ok_or("query edit closed project")?)?,
+        encode_packed(by_ids.snapshot().ok_or("UUID edit closed project")?)?,
+    );
+    assert_eq!(by_query.undo.len(), 1);
+    by_query.apply("edit.undo", &Value::Null)?;
+    assert_eq!(encode_packed(by_query.snapshot().ok_or("Undo closed project")?)?, encode_packed(snapshot)?);
+    Ok(())
+}
+
+/// Invalid, mixed-kind, capped and stale selectors leave the exact snapshot untouched;
+/// a valid query matching no rows returns zero counts and requires no Undo.
+#[test]
+fn set_property_by_query_refuses_atomically_and_reports_empty_matches() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::error_codes::ErrorCode;
+
+    let mut session = property_fixture();
+    let rev = session.revision();
+    session.apply(ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":5_000_000},"expected_revision":rev}))?;
+    let before = session.snapshot().ok_or("missing source board")?;
+    let rev = session.revision();
+    let params = json!({"expected_revision":rev,"property":WIDTH_PROPERTY,"value":DEFAULT_WIDTH_NM+50_000});
+    let first = view(&session).tracks().first().ok_or("fixture has no tracks")?.id;
+    for (key, value, message) in [
+        ("missing", Value::Null, "exactly one"),
+        ("query", json!("kind ="), "byte"),
+        ("query", json!("kind = \"track\" or kind = \"via\""), "other object kinds"),
+        ("ids", json!([first]), "exactly one"),
+    ] {
+        let mut rejected = params.clone();
+        if key != "missing" {
+            rejected[key] = value;
+        }
+        if key == "ids" {
+            rejected["query"] = json!("kind = \"track\"");
+        }
+        let error = session.execute_set_property(&rejected, false).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams);
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    let mut selected = params;
+    selected["query"] = json!("kind = \"track\"");
+    selected["max_objects"] = json!(100);
+    let refusal = session.execute_set_property(&selected, false).unwrap_err();
+    assert_eq!(refusal.code(), ErrorCode::CapExceeded);
+    assert_eq!(refusal.details()["matched"], 101);
+    selected["expected_revision"] = json!(rev - 1);
+    assert_eq!(session.execute_set_property(&selected, false).unwrap_err().code(), ErrorCode::StaleRevision);
+    selected["expected_revision"] = json!(rev);
+    selected["query"] = json!("kind = \"arc\"");
+    let result = session.execute_set_property(&selected, false)?;
+    assert_eq!(result, json!({"revision":rev,"property_edit":{"matched":0,"changed":0,"already_ok":0,"refused":0}}));
+    assert_eq!(session.undo.len(), 1);
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().ok_or("no-op closed project")?));
+    Ok(())
+}
+
+/// Discovery schema `maxLength` is a coarse Unicode-character upper bound while parameter
+/// validation and the parser enforce 16,384 UTF-8 bytes before tokenization. Both Unicode
+/// boundary inputs match across catalog checks, `execute`, `apply`, and deferred preparation,
+/// leaving snapshot, revision, Undo and Redo untouched on refusal.
+#[test]
+fn set_property_query_enforces_utf8_byte_limit_on_unicode_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{error_codes::ErrorCode, persistence::encode_packed, query::MAX_QUERY_BYTES};
+
+    let command = crate::command(SET_PROPERTY).ok_or("missing property command")?;
+    let query_schema = &command.to_json()["params"]["properties"]["query"];
+    assert_eq!(query_schema["maxLength"], json!(MAX_QUERY_BYTES));
+    let description = query_schema["description"].as_str().ok_or("missing query description")?;
+    assert!(description.contains("Unicode characters") && description.contains("16384 UTF-8 bytes"), "{description}");
+
+    let mut session = property_fixture();
+    let target = view(&session).target;
+    let base_query = "kind = \"track\"";
+    let nbsp_count = (MAX_QUERY_BYTES - base_query.len()) / '\u{00A0}'.len_utf8();
+    let exact_bytes = format!("{base_query}{}", "\u{00A0}".repeat(nbsp_count));
+    assert_eq!(exact_bytes.len(), MAX_QUERY_BYTES);
+    assert_eq!(exact_bytes.chars().count(), base_query.len() + nbsp_count);
+    assert!(exact_bytes.chars().count() < MAX_QUERY_BYTES);
+
+    let mut over_bytes = exact_bytes.clone();
+    over_bytes.push(' ');
+    assert_eq!(over_bytes.len(), MAX_QUERY_BYTES + 1);
+    assert!(over_bytes.chars().count() < MAX_QUERY_BYTES);
+
+    // Seed Undo and Redo stacks so refusal proves both directions stay intact.
+    session.apply("project.rename", &json!({"name":"First"}))?;
+    session.apply("project.rename", &json!({"name":"Second"}))?;
+    session.apply("edit.undo", &Value::Null)?;
+    let before = session.snapshot().ok_or("missing fixture project")?;
+    let before_bytes = encode_packed(before.clone())?;
+    let revision = session.revision();
+    let undo_len = session.undo.len();
+    let redo_len = session.redo.len();
+    assert_eq!((undo_len, redo_len), (1, 1));
+
+    let value = DEFAULT_WIDTH_NM + 50_000;
+    let over_params = json!({"board":target.board,"query":over_bytes,"property":WIDTH_PROPERTY,"value":value,"expected_revision":revision});
+    let check_err = crate::check_params(command, &over_params).err().ok_or("expected check_params refusal")?;
+    assert_eq!(check_err.code(), ErrorCode::InvalidParams);
+    assert!(check_err.to_string().contains("16384 UTF-8 bytes"), "{check_err}");
+    let exec_err = session.execute_set_property(&over_params, false).err().ok_or("expected execute refusal")?;
+    assert_eq!(exec_err, check_err);
+    let apply_err = session.apply(SET_PROPERTY, &over_params).err().ok_or("expected apply refusal")?;
+    assert_eq!(apply_err, check_err);
+    let prep_err = session.prepare_copper_edit(SET_PROPERTY, &over_params).err().ok_or("expected prepare refusal")?;
+    assert_eq!(prep_err, check_err);
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().ok_or("refusal closed project")?));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), (undo_len, redo_len));
+    assert_eq!(encode_packed(session.snapshot().ok_or("refusal closed project")?)?, before_bytes);
+
+    let exact_params = json!({"board":target.board,"query":exact_bytes,"property":WIDTH_PROPERTY,"value":value,"expected_revision":revision});
+    crate::check_params(command, &exact_params)?;
+    let mut job = session.prepare_copper_edit(SET_PROPERTY, &exact_params)?;
+    while !job.step(128) {}
+    let prepared = job.take_result()?.ok_or("missing prepared edit")?;
+    let (new_rev, report) = session.commit_copper_edit_with_report(prepared)?;
+    let reply = session.prepared_edit_reply(SET_PROPERTY, new_rev, report, false);
+    assert_eq!(reply, json!({"revision":revision+1,"property_edit":{"matched":101,"changed":101,"already_ok":0,"refused":0}}));
+    assert!(view(&session).tracks().iter().all(|track| track.width_nm == value));
+    Ok(())
+}
+
+/// Query resolution (wide flat-AND predicates and net membership) yields across bounded `step(1)`
+/// batches, runs full candidate preparation on the worker rather than during editor commit, and
+/// cancels deterministically before publication without touching snapshot, revision or history.
+#[test]
+fn set_property_query_yields_in_bounded_steps_prevalidates_on_worker_and_cancels_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::persistence::encode_packed;
+
+    // Wide flat-AND query over 101 tracks yields per visited predicate node under budget 1.
+    let mut session = property_fixture();
+    let target = view(&session).target;
+    let front_name =
+        view(&session).layers().into_iter().find(|layer| layer.id == copper_layers(&session)[0]).ok_or("missing front copper layer")?.name;
+    let wide_query = format!("{}kind = \"track\" and layer = {}", "true && ".repeat(64), json!(front_name));
+    session.apply("project.rename", &json!({"name":"Undo base"}))?;
+    session.apply("project.rename", &json!({"name":"Redo branch"}))?;
+    session.apply("edit.undo", &Value::Null)?;
+    let before = session.snapshot().ok_or("missing snapshot")?;
+    let before_bytes = encode_packed(before.clone())?;
+    let revision = session.revision();
+    let value = DEFAULT_WIDTH_NM + 75_000;
+    let wide_params = json!({"board":target.board,"query":wide_query,"property":WIDTH_PROPERTY,"value":value,"expected_revision":revision});
+
+    // Cancellation mid-query leaves snapshot, revision, Undo, Redo and saved bytes intact.
+    let mut cancelled = session.prepare_copper_edit(SET_PROPERTY, &wide_params)?;
+    assert!(!cancelled.step(0));
+    assert_eq!(cancelled.progress().stage, "Planning property edit");
+    assert!(!cancelled.step(1));
+    assert!(!cancelled.step(32));
+    assert_eq!(cancelled.progress().stage, "Planning property edit");
+    drop(cancelled);
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().ok_or("cancel closed project")?));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), (1, 1));
+    assert_eq!(encode_packed(session.snapshot().ok_or("cancel closed project")?)?, before_bytes);
+
+    // Budget-1 execution yields across multiple planning steps and prevalidates on the worker.
+    let mut expected_session = Session::default();
+    expected_session.open_snapshot(before.clone());
+    let mut expected_params = wide_params.clone();
+    expected_params["expected_revision"] = json!(expected_session.revision());
+    let expected_reply = expected_session.execute_set_property(&expected_params, false)?;
+
+    let before_prep = crate::pin_functions::FULL_PREPARATIONS.get();
+    let mut job = session.prepare_copper_edit(SET_PROPERTY, &wide_params)?;
+    let mut planning_steps = 0usize;
+    let mut total_steps = 0usize;
+    while !job.step(1) {
+        total_steps += 1;
+        if job.progress().stage == "Planning property edit" {
+            planning_steps += 1;
+        }
+        assert!(total_steps < 100_000, "unexpectedly long preparation loop");
+    }
+    assert!(planning_steps > 101 * 64, "expected per-node predicate yielding, got {planning_steps}");
+    let after_worker = crate::pin_functions::FULL_PREPARATIONS.get();
+    assert_eq!(after_worker, before_prep + 1, "worker must run full candidate preparation once");
+    let prepared = job.take_result()?.ok_or("missing prepared edit")?;
+    let (new_rev, report) = session.commit_copper_edit_with_report(prepared)?;
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), after_worker, "commit must publish without re-running full preparation");
+    let actual_reply = session.prepared_edit_reply(SET_PROPERTY, new_rev, report, false);
+    assert_eq!(actual_reply["property_edit"], expected_reply["property_edit"]);
+    assert_eq!(actual_reply["property_edit"], json!({"matched":101,"changed":101,"already_ok":0,"refused":0}));
+    assert_eq!(
+        encode_packed(session.snapshot().ok_or("edit closed project")?)?,
+        encode_packed(expected_session.snapshot().ok_or("expected closed project")?)?,
+    );
+
+    // Net-filter query resolves copper memberships in bounded steps, cancels cleanly, and matches UUID edit.
+    let mut routed = routed_fixture();
+    let front = copper_layers(&routed)[0];
+    let (airwire, net_name) = {
+        let baseline = routed.project().ok_or("missing routed project")?.board.baseline.as_ref().ok_or("missing baseline")?;
+        view(&routed)
+            .ratsnest()?
+            .lines
+            .into_iter()
+            .find_map(|line| baseline.resolved_net_name(line.net).map(|name| (line, name)))
+            .ok_or("missing named airwire")?
+    };
+    route(&mut routed, front, &detour(airwire.from.position, airwire.to.position))?;
+    route(&mut routed, front, &[Point { x_nm: -20_000_000, y_nm: -20_000_000 }, Point { x_nm: -15_000_000, y_nm: -20_000_000 }])?;
+    let routed_snapshot = routed.snapshot().ok_or("missing routed snapshot")?;
+    let routed_target = view(&routed).target;
+    let net_query = format!("kind = \"track\" and net = {}", json!(net_name));
+    let resolved_ids: Vec<_> = routed.query_board_objects(routed_target, &net_query)?.objects.into_iter().map(|o| o.id).collect();
+    assert_eq!(resolved_ids.len(), 3);
+
+    let mut by_ids = Session::default();
+    let mut by_net_query = Session::default();
+    by_ids.open_snapshot(routed_snapshot.clone());
+    by_net_query.open_snapshot(routed_snapshot.clone());
+    let net_base_rev = by_net_query.revision();
+    let net_params = json!({"board":routed_target.board,"query":net_query,"property":WIDTH_PROPERTY,"value":value,"expected_revision":net_base_rev});
+    let id_params =
+        json!({"board":routed_target.board,"ids":resolved_ids,"property":WIDTH_PROPERTY,"value":value,"expected_revision":by_ids.revision()});
+
+    // Drop mid-net-resolution without modifying state.
+    let mut cancel_net = by_net_query.prepare_copper_edit(SET_PROPERTY, &net_params)?;
+    assert!(!cancel_net.step(1));
+    assert!(!cancel_net.step(2));
+    drop(cancel_net);
+    assert!(std::sync::Arc::ptr_eq(&routed_snapshot, &by_net_query.snapshot().ok_or("cancel closed routed project")?));
+    assert_eq!(by_net_query.revision(), net_base_rev);
+
+    let before_net_prep = crate::pin_functions::FULL_PREPARATIONS.get();
+    let mut net_job = by_net_query.prepare_copper_edit(SET_PROPERTY, &net_params)?;
+    let mut net_steps = 0usize;
+    while !net_job.step(1) {
+        if net_job.progress().stage == "Planning property edit" {
+            net_steps += 1;
+        }
+        assert!(net_steps < 10_000);
+    }
+    assert!(net_steps > 5, "expected bounded net-membership and predicate steps, got {net_steps}");
+    let after_net_worker = crate::pin_functions::FULL_PREPARATIONS.get();
+    assert_eq!(after_net_worker, before_net_prep + 1);
+    let net_prepared = net_job.take_result()?.ok_or("missing net prepared edit")?;
+    let (net_rev, net_report) = by_net_query.commit_copper_edit_with_report(net_prepared)?;
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), after_net_worker);
+    let net_reply = by_net_query.prepared_edit_reply(SET_PROPERTY, net_rev, net_report, false);
+    let id_reply = by_ids.execute_set_property(&id_params, false)?;
+    assert_eq!(net_reply, id_reply);
+    assert_eq!(net_reply["property_edit"], json!({"matched":3,"changed":3,"already_ok":0,"refused":0}));
+    assert_eq!(
+        encode_packed(by_net_query.snapshot().ok_or("net edit closed project")?)?,
+        encode_packed(by_ids.snapshot().ok_or("id edit closed project")?)?,
+    );
+    Ok(())
+}
+
 /// Curved pads exclude their bounding corners and include copper within the track end's radius.
 #[test]
 fn pad_contours_test_contact_with_round_track_ends() {

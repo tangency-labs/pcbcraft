@@ -102,16 +102,9 @@ impl Session {
         let syntax = query::parse(text).map_err(Error::Syntax)?;
         let snapshot = self.snapshot().ok_or(Error::UnknownBoard)?;
         let board = snapshot.board_view(target).ok_or(Error::UnknownBoard)?;
-        let layers = board.layers();
-        let mut context = Context { board, layers: Catalog::default(), nets: None };
-        for layer in &layers {
-            context.layers.insert(layer.name.clone(), layer.id);
-        }
-        let predicate = context.bind(&syntax.expression)?;
-        board.require_no_teardrops().map_err(|_| Error::UnsupportedTeardrops)?;
-        let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
-        let membership = match context.nets {
-            Some((_, intent)) if !board.tracks().is_empty() || !board.arc_tracks().is_empty() || !board.vias().is_empty() => {
+        let bound = bind_board_query(board, &syntax.expression)?;
+        let membership = match bound.intent {
+            Some(intent) if !board.tracks().is_empty() || !board.arc_tracks().is_empty() || !board.vias().is_empty() => {
                 board.copper_query_memberships(&intent).map_err(|_| Error::UnsupportedGeometry)?
             }
             _ => {
@@ -133,17 +126,38 @@ impl Session {
         });
         let vias = board.vias().iter().map(|via| Row {
             object: ObjectMatch { kind: ObjectKind::Via, id: via.id },
-            layers: &copper,
+            layers: &bound.copper_layers,
             net: membership.get(&via.id).copied(),
         });
         Ok(Matches {
             board: target,
             revision: self.revision(),
-            objects: matching(&predicate, tracks.chain(arcs).chain(vias)),
+            objects: matching(&bound.predicate, tracks.chain(arcs).chain(vias)),
             snapshot: Arc::downgrade(&snapshot),
             session: Arc::downgrade(&self.clearance_identity),
         })
     }
+}
+
+/// A parsed board query bound to one immutable board view, ready for synchronous or
+/// step-budgeted evaluation against linear copper.
+pub(super) struct BoundQuery {
+    pub(super) predicate: Filter,
+    pub(super) copper_layers: Vec<Uuid>,
+    pub(super) intent: Option<Memberships>,
+}
+
+/// Bind query values to the addressed snapshot before scanning any copper objects.
+pub(super) fn bind_board_query(board: BoardView<'_>, expression: &Expression) -> Result<BoundQuery, Error> {
+    let layers = board.layers();
+    let mut context = Context { board, layers: Catalog::default(), nets: None };
+    for layer in &layers {
+        context.layers.insert(layer.name.clone(), layer.id);
+    }
+    let predicate = context.bind(expression)?;
+    board.require_no_teardrops().map_err(|_| Error::UnsupportedTeardrops)?;
+    let copper_layers = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    Ok(BoundQuery { predicate, copper_layers, intent: context.nets.map(|(_, intent)| intent) })
 }
 
 /// A name can alias one identity but must not silently choose between distinct identities.
@@ -266,13 +280,13 @@ fn net_catalog(board: BoardView<'_>) -> (Catalog<usize>, Memberships) {
 }
 
 /// A typed projection, separate from board geometry and independent of object names.
-struct Row<'a> {
-    object: ObjectMatch,
-    layers: &'a [Uuid],
-    net: Option<usize>,
+pub(super) struct Row<'a> {
+    pub(super) object: ObjectMatch,
+    pub(super) layers: &'a [Uuid],
+    pub(super) net: Option<usize>,
 }
 
-enum Filter {
+pub(super) enum Filter {
     Constant(bool),
     Kind(ObjectKind),
     Layer(Uuid),
@@ -280,6 +294,13 @@ enum Filter {
     Not(Box<Filter>),
     All(Vec<Filter>),
     Any(Vec<Filter>),
+}
+
+/// Iterative continuation frame for step-budgeted predicate evaluation.
+enum EvalFrame<'a> {
+    Not,
+    All { children: &'a [Filter], next: usize },
+    Any { children: &'a [Filter], next: usize },
 }
 
 impl Filter {
@@ -293,6 +314,67 @@ impl Filter {
             Self::Not(child) => !child.matches(row),
             Self::All(children) => children.iter().all(|child| child.matches(row)),
             Self::Any(children) => children.iter().any(|child| child.matches(row)),
+        }
+    }
+
+    /// Evaluate the same boolean predicate iteratively, yielding one work unit per visited node
+    /// so wide flat conjunctions or disjunctions over large boards stay bounded and cancellable.
+    pub(super) async fn matches_async(&self, row: &Row<'_>) -> bool {
+        let mut stack = Vec::new();
+        let mut current = self;
+        loop {
+            super::work::yield_unit().await;
+            let mut value = match current {
+                Self::Constant(value) => *value,
+                Self::Kind(kind) => row.object.kind == *kind,
+                Self::Layer(layer) => row.layers.contains(layer),
+                Self::Net(net) => row.net == Some(*net),
+                Self::Not(child) => {
+                    stack.push(EvalFrame::Not);
+                    current = child;
+                    continue;
+                }
+                Self::All(children) => match children.first() {
+                    Some(first) => {
+                        stack.push(EvalFrame::All { children, next: 1 });
+                        current = first;
+                        continue;
+                    }
+                    None => true,
+                },
+                Self::Any(children) => match children.first() {
+                    Some(first) => {
+                        stack.push(EvalFrame::Any { children, next: 1 });
+                        current = first;
+                        continue;
+                    }
+                    None => false,
+                },
+            };
+            let mut next_node = None;
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    EvalFrame::Not => value = !value,
+                    EvalFrame::All { children, next } => {
+                        if value && let Some(child) = children.get(next) {
+                            stack.push(EvalFrame::All { children, next: next + 1 });
+                            next_node = Some(child);
+                            break;
+                        }
+                    }
+                    EvalFrame::Any { children, next } => {
+                        if !value && let Some(child) = children.get(next) {
+                            stack.push(EvalFrame::Any { children, next: next + 1 });
+                            next_node = Some(child);
+                            break;
+                        }
+                    }
+                }
+            }
+            match next_node {
+                Some(child) => current = child,
+                None => return value,
+            }
         }
     }
 }

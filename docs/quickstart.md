@@ -816,7 +816,7 @@ inspected revision on the transaction rather than each step. The whole edit is o
 step; if a step fails, the reply identifies it and nothing is changed.
 
 To resize several tracks to the same width, pass their UUIDs from board
-inspection to [`pcb.set_property`](mcp.md#set-a-property-on-board-objects).
+inspection or a board query to [`pcb.set_property`](mcp.md#set-a-property-on-board-objects).
 
 To check existing part pins against native libraries already loaded in the session,
 call `execute` with:
