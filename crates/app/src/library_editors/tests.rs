@@ -59,7 +59,7 @@ fn definition_ribbon_backdrop_matches_the_document_canvas() {
         h.run();
         let pane = h.state().views.hosts[&h.state().views.host].rects[0].1;
         let t = pcbcraft_chrome::Tokens::get();
-        let fill = if kind == Kind::Footprint { t.board_canvas } else { t.canvas };
+        let fill = if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().background } else { t.canvas };
         assert!(
             h.output().shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Vec(shapes) => shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)

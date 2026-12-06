@@ -3138,6 +3138,7 @@ dependencies = [
  "egui_extras",
  "pcbcraft-units",
  "serde",
+ "serde_json",
  "solidcraft-look",
  "solidcraft-theme",
  "solidcraft-ui-kit",

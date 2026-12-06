@@ -177,15 +177,15 @@ pub(super) fn paint_handles(
     area: Rect,
     can_insert: bool,
 ) {
-    let t = Tokens::plain();
+    let s = pcbcraft_chrome::canvas_scheme::active();
     if can_insert {
         for edge in 0..points.len() {
             let Some(mid) = courtyard::edge_midpoint(points, edge) else { continue };
             let screen = camera.screen(mid, area);
             let active = hovered_edge == Some(edge);
             let r = if active { MIDPOINT_HANDLE_RADIUS + 1.0 } else { MIDPOINT_HANDLE_RADIUS };
-            let fill = if active { t.accent } else { t.board_canvas };
-            let stroke = Stroke::new(1.0, if active { t.accent } else { t.icon_active_2 });
+            let fill = if active { s.selection } else { s.background };
+            let stroke = Stroke::new(1.0, if active { s.selection } else { s.text });
             painter.circle(screen, r, fill, stroke);
         }
     }
@@ -194,16 +194,16 @@ pub(super) fn paint_handles(
         let active = selected_vertex == Some(index) || hovered_vertex == Some(index);
         let r = if active { VERTEX_HANDLE_RADIUS + 1.0 } else { VERTEX_HANDLE_RADIUS };
         let rect = Rect::from_center_size(screen, vec2(r * 2.0, r * 2.0));
-        let fill = if active { t.accent } else { t.board_canvas };
-        let stroke = Stroke::new(1.5, if active { t.accent } else { t.icon_active_2 });
+        let fill = if active { s.selection } else { s.background };
+        let stroke = Stroke::new(1.5, if active { s.selection } else { s.text });
         painter.rect(rect, 1.0, fill, stroke, egui::StrokeKind::Middle);
     }
 }
 
 /// Paint a live preview while drawing a new closed courtyard outline point-by-point.
 pub(super) fn paint_draw_preview(painter: &Painter, points: &[Point], cursor: Point, camera: &crate::canvas_camera::Camera, area: Rect) {
-    let t = Tokens::plain();
-    let stroke = Stroke::new(1.5, t.icon_active_2);
+    let s = pcbcraft_chrome::canvas_scheme::active();
+    let stroke = Stroke::new(1.5, s.route_preview);
     let mut screen_pts: Vec<Pos2> = points.iter().map(|p| camera.screen(*p, area)).collect();
     let cursor_pos = camera.screen(cursor, area);
     if points.last() != Some(&cursor) {
@@ -215,12 +215,12 @@ pub(super) fn paint_draw_preview(painter: &Painter, points: &[Point], cursor: Po
     if screen_pts.len() >= 3
         && let (Some(&first), Some(&last)) = (screen_pts.first(), screen_pts.last())
     {
-        painter.line_segment([last, first], Stroke::new(1.0, t.icon_active_2.gamma_multiply(0.55)));
+        painter.line_segment([last, first], Stroke::new(1.0, s.route_preview.gamma_multiply(0.55)));
     }
     for (index, &pos) in screen_pts.iter().enumerate() {
         let closing = index == 0 && points.len() >= courtyard::MIN_VERTICES && points.first() == Some(&cursor);
         let r = if closing { VERTEX_HANDLE_RADIUS + 1.5 } else { VERTEX_HANDLE_RADIUS - 0.5 };
-        painter.circle(pos, r, if closing { t.accent } else { t.board_canvas }, stroke);
+        painter.circle(pos, r, if closing { s.selection } else { s.background }, stroke);
     }
 }
 

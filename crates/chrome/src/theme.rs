@@ -1,8 +1,9 @@
 //! Colours and sizes. Every colour the chrome uses comes from [`Tokens`]. The values are SolidCraft's
 //! dark and light palettes, so PCBCraft looks like family from the first frame.
 //!
-//! The canvas has its own tokens because it will be themed apart from the chrome: `VISION.md` wants
-//! it close to what KiCad users know, and always themeable.
+//! The schematic canvas has its own tokens because it is themed apart from the chrome. The PCB
+//! canvas and the footprint editor draw from [`crate::canvas_scheme`] instead, which follows the
+//! dark or light base set here unless the person chose a scheme.
 
 use std::cell::Cell;
 
@@ -98,27 +99,11 @@ pub struct Tokens {
     pub schematic_no_connect: Color32,
     /// Counterpart highlight from another editor, distinct from this view's edit selection.
     pub schematic_highlight: Color32,
-    /// PCB canvas stays near-black with either chrome theme, following the FigCraft layout.
-    pub board_canvas: Color32,
-    pub board_ink: Color32,
-    pub board_silkscreen: Color32,
     /// Material-role colors for the illustrative stackup, independent of editor layer colors.
     pub stack_copper: Color32,
     pub stack_copper_highlight: Color32,
     pub stack_dielectric: Color32,
     pub stack_dielectric_weave: Color32,
-    /// Visible grid marks against the near-black board canvas, shared by dots and lines.
-    pub board_grid: Color32,
-    pub board_highlight: Color32,
-    /// Existing copper that prevents the current router proposal from being placed.
-    pub route_collision: Color32,
-    /// Copper colors for front, back, plated through-hole and internal board lands.
-    pub board_front: Color32,
-    pub board_back: Color32,
-    pub board_through: Color32,
-    pub board_inner: Color32,
-    /// Alternate internal copper key; individual layer overrides live in editor appearance settings.
-    pub board_inner_alt: Color32,
     /// Symbol ink on the Parts library's raised preview tiles.
     pub catalog_symbol: Color32,
     /// Home page: page fill, card surface and border, and secondary text. These and the rail and
@@ -242,21 +227,10 @@ impl Tokens {
             schematic_wire: Color32::from_rgb(20, 112, 75),
             schematic_no_connect: Color32::from_rgb(30, 90, 190),
             schematic_highlight: Color32::from_rgb(145, 88, 12),
-            board_canvas: Color32::from_rgb(0, 16, 32),
-            board_ink: Color32::from_rgb(213, 221, 221),
-            board_silkscreen: Color32::from_rgb(245, 235, 145),
             stack_copper: Color32::from_rgb(177, 104, 54),
             stack_copper_highlight: Color32::from_rgb(231, 170, 110),
             stack_dielectric: Color32::from_rgb(177, 202, 192),
             stack_dielectric_weave: Color32::from_rgb(143, 176, 163),
-            board_grid: Color32::from_rgb(96, 112, 128),
-            board_highlight: Color32::from_rgb(245, 195, 91),
-            route_collision: Color32::from_rgb(83, 234, 153),
-            board_front: Color32::from_rgb(255, 48, 48),
-            board_back: Color32::from_rgb(64, 96, 255),
-            board_through: Color32::from_rgb(224, 188, 50),
-            board_inner: Color32::from_rgb(178, 169, 207),
-            board_inner_alt: Color32::from_rgb(115, 190, 136),
             catalog_symbol: Color32::from_rgb(55, 95, 130),
             // Placeholders until `with_home` derives them from the colours above.
             file_background: Color32::PLACEHOLDER,
@@ -429,9 +403,10 @@ impl Tokens {
 
     /// PCBcraft's palette for `dark` with a shared theme's interface colours: panels, text,
     /// accents, fields, the Home page and paged windows take the theme's tokens. The schematic,
-    /// board, stackup material and icon colours stay PCBcraft's own for that base, so layer
-    /// colours keep their meaning under any theme. The title bar keeps the theme's colour only
-    /// when the theme's text reads on it; otherwise it uses the panel header.
+    /// stackup material and icon colours stay PCBcraft's own for that base; the board canvas has
+    /// its own [`crate::canvas_scheme`], so layer colours keep their meaning under any theme. The
+    /// title bar keeps the theme's colour only when the theme's text reads on it; otherwise it
+    /// uses the panel header.
     pub fn themed(dark: bool, theme: &solidcraft_theme::Tokens) -> Self {
         let mut t = if dark { Self::dark() } else { Self::light() };
         t.panel = theme.panel;
@@ -575,7 +550,6 @@ mod tests {
             assert!(contrast(t.ribbon_tab_text, t.accent_soft) >= 4.5);
             assert!(contrast(t.text_dim, t.panel) >= 4.5);
             assert!(contrast(t.canvas_ink, t.canvas) >= 3.0);
-            assert!(contrast(t.board_grid, t.board_canvas) >= 3.0);
             assert!(contrast(t.schematic_highlight, t.canvas) >= 4.5);
             // The same schematic ink reads on the paper and on the canvas around it.
             for surface in [t.canvas, t.schematic_paper] {
@@ -648,12 +622,6 @@ mod tests {
                     t.schematic_wire,
                     t.schematic_no_connect,
                     t.schematic_highlight,
-                    t.board_canvas,
-                    t.board_ink,
-                    t.board_front,
-                    t.board_back,
-                    t.board_inner,
-                    t.board_grid,
                     t.stack_copper,
                     t.stack_dielectric,
                     t.icon_ink,
@@ -687,8 +655,8 @@ mod tests {
     }
 
     /// A theme's accent colours the interface only: a selected board drawing and the board
-    /// marquee keep PCBcraft's own accent, so selection reads the same against layer colours
-    /// under any theme.
+    /// marquee use the canvas scheme's selection colour (the classic scheme's, which is the dark
+    /// palette's accent), so selection reads the same against layer colours under any theme.
     #[test]
     fn board_selection_keeps_the_plain_accent_under_a_theme() {
         let ctx = egui::Context::default();

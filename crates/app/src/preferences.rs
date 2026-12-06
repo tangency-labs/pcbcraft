@@ -1402,7 +1402,8 @@ mod tests {
         preferences.select_theme("nord").unwrap();
         let nord = apply(&preferences);
         assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
-        assert_eq!((nord.board_canvas, nord.canvas, nord.board_front), (plain.board_canvas, plain.canvas, plain.board_front), "canvas colours stay");
+        assert_eq!(nord.canvas, plain.canvas, "the schematic canvas stays");
+        assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *pcbcraft_chrome::canvas_scheme::classic(), "a dark theme keeps the classic board canvas");
         preferences.import_theme(BENCH).unwrap();
         cancel(&window.kept, &mut preferences);
         assert_eq!((preferences.theme_id(), preferences.custom_themes.len()), ("dark", 1));

@@ -1699,7 +1699,7 @@ fn layer_color(view: BoardView<'_>, appearance: &Appearance, layer: &str) -> egu
     Uuid::try_parse(layer)
         .ok()
         .and_then(|id| view.setup()?.layers().iter().find(|record| record.id == id))
-        .map_or_else(|| pcbcraft_chrome::Tokens::get().board_ink, |record| appearance.color(view, record))
+        .map_or_else(|| pcbcraft_chrome::canvas_scheme::active().text, |record| appearance.color(view, record))
 }
 
 /// Find the parts of a screen-space circle sweep inside the stroke-expanded viewport.
@@ -1911,7 +1911,7 @@ pub(super) fn paint(
                     &painter,
                     [camera.screen(*a, rect), camera.screen(*b, rect)],
                     width_px(camera, rect, committed.width_nm),
-                    pcbcraft_chrome::Tokens::plain().text_dim,
+                    pcbcraft_chrome::canvas_scheme::active().route_preview,
                     false,
                     true,
                 );
@@ -1956,7 +1956,7 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
     let dragged = state.displayed_drag_paths();
     let (paths, moved_vias) = state.displacements();
     let (tracks, vias) = (view.tracks(), view.vias());
-    let color = pcbcraft_chrome::Tokens::get().route_collision;
+    let color = pcbcraft_chrome::canvas_scheme::active().collision;
     for id in collisions.iter().filter_map(|address| Uuid::try_parse(address).ok()) {
         if let Ok(index) = tracks.binary_search_by_key(&id, |track| track.id) {
             let track = &tracks[index];

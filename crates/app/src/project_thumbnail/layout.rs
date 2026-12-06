@@ -27,13 +27,13 @@ enum Ink {
 }
 
 impl Ink {
-    /// Resolve the saved layer role in the current board theme.
+    /// Resolve the saved layer role in the current canvas scheme.
     fn color(self) -> Color32 {
         match self {
             Self::Copper(side) => board::copper_color(side.map(|side| side == Side::Front)),
-            Self::Through => Tokens::get().board_through,
+            Self::Through => pcbcraft_chrome::canvas_scheme::active().through_hole_pad,
             Self::Technical(style) => board::graphic_color(style),
-            Self::Outline => Tokens::get().board_ink,
+            Self::Outline => pcbcraft_chrome::canvas_scheme::active().outline,
         }
     }
 }
@@ -252,7 +252,7 @@ impl Thumbnail {
         let scale = (target.width() / bounds.width()).min(target.height() / bounds.height());
         let screen = |at: Pos2| target.center() + scale * (at - bounds.center());
         let painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
-        painter.rect_filled(rect, 0, t.board_canvas);
+        painter.rect_filled(rect, 0, pcbcraft_chrome::canvas_scheme::active().background);
         for path in &self.paths {
             path.paint(&painter, scale, screen);
         }

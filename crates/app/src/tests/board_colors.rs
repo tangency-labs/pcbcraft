@@ -60,17 +60,17 @@ fn swatch(h: &mut Harness<'_, PcbApp>, name: &str) {
 fn copper_uses_membership_visibility_and_per_layer_colors() {
     let mut h = board();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     click(&mut h, "Activate layer Bottom");
-    assert_eq!(lands(&h, Tokens::get().board_front), 2);
-    assert_eq!(lands(&h, Tokens::get().board_back), 2);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 2);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_back), 2);
     click(&mut h, "Show layer Bottom");
-    assert_eq!(lands(&h, Tokens::get().board_back), 0);
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_back), 0);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     click(&mut h, "Show layer Bottom");
     click(&mut h, "Isolate active");
-    assert_eq!(lands(&h, Tokens::get().board_front), 0);
-    assert_eq!(lands(&h, Tokens::get().board_back), 2);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 0);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_back), 2);
     click(&mut h, "Show all");
     let inner: Vec<_> = h
         .state()
@@ -100,7 +100,9 @@ fn copper_uses_membership_visibility_and_per_layer_colors() {
                 .map(|record| record.id.to_string())
         })
         .collect();
-    for (id, color) in inner.iter().zip([Tokens::get().board_inner, Tokens::get().board_inner_alt]) {
+    for (id, color) in
+        inner.iter().zip([pcbcraft_chrome::canvas_scheme::active().copper_inner[0], pcbcraft_chrome::canvas_scheme::active().copper_inner[1]])
+    {
         h.state_mut().views.active.board.set_layer(id, true, None);
         h.run();
         click(&mut h, "Isolate active");
@@ -133,7 +135,7 @@ fn plated_pad_labels_keep_contrast_when_top_is_hidden() {
                     })
                     && shapes.iter().any(|shape| {
                         matches!(shape, egui::Shape::Text(text)
-                    if text.galley.job.text == number && text.override_text_color == Some(Tokens::get().board_canvas))
+                    if text.galley.job.text == number && text.override_text_color == Some(pcbcraft_chrome::canvas_scheme::active().background))
                     })
             }),
             "plated pad {number} should have bright text with a contrasting outline"
@@ -152,7 +154,7 @@ fn swatches_apply_cancel_reset_and_persist_locally() {
     hex_field(&mut h, "#29B6C8");
     click(&mut h, "Cancel");
     assert_eq!(h.state().views.active.board.active_layer, active);
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     swatch(&mut h, "Top");
     hex_field(&mut h, "#29B6C8");
     click(&mut h, "Apply color");
@@ -169,7 +171,7 @@ fn swatches_apply_cancel_reset_and_persist_locally() {
     click(&mut h, "Cancel");
     swatch(&mut h, "Top");
     click(&mut h, "Reset to default");
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     assert_eq!(h.state().session.inspect(), before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
@@ -242,7 +244,7 @@ fn zone_net_color_follows_copper_and_restores_layer_colors() {
     assert_eq!(mesh_count(&h, chosen), 2);
     assert_eq!(outlines(&h, chosen), 2);
     assert_eq!(lands(&h, chosen), 2);
-    assert_eq!(lands(&h, Tokens::get().board_front), 2);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 2);
     assert!(track_has_color(&h, chosen));
 
     let saved = h.state().board_appearance.storage_text();
@@ -266,9 +268,9 @@ fn zone_net_color_follows_copper_and_restores_layer_colors() {
     }
     click(&mut h, "Net colors");
     assert_eq!(mesh_count(&h, chosen), 0);
-    assert_eq!(mesh_count(&h, Tokens::get().board_front), 1);
-    assert_eq!(mesh_count(&h, Tokens::get().board_back), 1);
-    assert!(track_has_color(&h, Tokens::get().board_front));
+    assert_eq!(mesh_count(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 1);
+    assert_eq!(mesh_count(&h, pcbcraft_chrome::canvas_scheme::active().copper_back), 1);
+    assert!(track_has_color(&h, pcbcraft_chrome::canvas_scheme::active().copper_front));
     assert_eq!(h.state().board_appearance.storage_text(), saved);
     click(&mut h, "Net colors");
     assert_eq!(mesh_count(&h, chosen), 2);
@@ -394,10 +396,10 @@ fn live_color_changes_share_palette_and_refuse_bad_addresses() {
     h.state_mut().run_window_command(&ctx, "view.set_layer_color", &json!({"view":view,"layer":top,"color":"#F4F4F4"})).unwrap();
     h.run();
     let canvas = h.get_by_label("PCB canvas").rect();
-    assert!(h.output().shapes.iter().any(|shape|shape.clip_rect==canvas && matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text.lines().next()==Some("1") && text.fallback_color==Tokens::get().board_canvas)),"bright copper must retain legible pad labels");
+    assert!(h.output().shapes.iter().any(|shape|shape.clip_rect==canvas && matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text.lines().next()==Some("1") && text.fallback_color==pcbcraft_chrome::canvas_scheme::active().background)),"bright copper must retain legible pad labels");
     h.state_mut().run_window_command(&ctx, "view.set_layer_color", &json!({"view":view,"layer":top,"color":null})).unwrap();
     h.run();
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     assert_eq!(h.state().session.inspect(), before);
 }
 

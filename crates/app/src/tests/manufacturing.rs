@@ -81,7 +81,7 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     let layer = state["package"]["layers"].as_array().unwrap().iter().find(|layer| layer["role"] == "top_copper").unwrap();
     assert!(h.query_by_label("Top copper").is_some());
     let has_copper = |h: &egui_kittest::Harness<'_, PcbApp>| {
-        let color = pcbcraft_chrome::Tokens::get().board_front;
+        let color = pcbcraft_chrome::canvas_scheme::active().copper_front;
         let canvas = h.get_by_label("Fabrication canvas").rect();
         h.output().shapes.iter().any(|shape| {
             shape.clip_rect.intersect(canvas).width() > canvas.width() / 2.0

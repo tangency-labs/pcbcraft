@@ -634,7 +634,7 @@ fn inspected_pad_highlights_its_copper_instead_of_drawing_a_ring() {
         pad: pcbcraft_engine::board::Pad::parse(&footprint.id, &pad.number).unwrap().on_board(board.target.board),
     });
     let at = h.state().views.active.camera.screen(pad.center, h.get_by_label("PCB canvas").rect());
-    let base = pcbcraft_chrome::Tokens::get().board_front;
+    let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let highlight = pcbcraft_chrome::board::copper_emphasis(base, Some(true));
     let fills = |h: &Harness<'_, PcbApp>, color| {
         h.output().shapes.iter().filter(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.closed && path.fill==color && egui::Rect::from_points(&path.points).contains(at))).count()

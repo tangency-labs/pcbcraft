@@ -96,11 +96,10 @@ pub(super) enum Tool {
         revision: u64,
     },
 }
-/// Grid colour for a definition kind: the PCB grid colour on a footprint's board canvas and the
-/// schematic grid colour on a symbol's canvas, matching the workspaces that use them.
+/// Grid colour for a definition kind: the canvas scheme's grid on a footprint's board canvas and
+/// the schematic grid colour on a symbol's canvas, matching the workspaces that use them.
 pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
-    let t = Tokens::plain();
-    if kind == Kind::Footprint { t.board_grid } else { t.canvas_grid }
+    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().grid } else { Tokens::plain().canvas_grid }
 }
 
 /// Use the existing drawing-tool glyphs in Browser rows, without deriving identity from labels.
@@ -834,7 +833,7 @@ impl Document {
         let extents = extents.chain(self.reference_images.extents(&item));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
-        painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
+        painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { pcbcraft_chrome::canvas_scheme::active().background });
         self.reference_images.paint(&item, &painter, &self.camera, area);
         let origin = self.camera.screen(Point { x_nm: 0, y_nm: 0 }, area);
         if let Some(color) = grid::color(grid_ink(item.kind), grid.0) {
@@ -1343,7 +1342,7 @@ impl Document {
                 &path.triangles,
                 path.closed,
                 path.stroke_nm as f32 * scale,
-                Tokens::plain().text_dim,
+                pcbcraft_chrome::canvas_scheme::active().user,
             );
         }
         for slot in item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
@@ -1353,11 +1352,11 @@ impl Document {
         let outlines = item.outline_cutouts.iter().map(|ring| (ring, true)).chain(item.outline_segments.iter().map(|line| (line, false)));
         for (points, closed) in outlines {
             let points = points.iter().map(|&point| self.camera.screen(point, area)).collect();
-            board::drawing(&painter, points, closed, None, false, false, Tokens::plain().board_ink);
+            board::drawing(&painter, points, closed, None, false, false, pcbcraft_chrome::canvas_scheme::active().outline);
         }
         for ring in item.rule_areas.iter().flat_map(|rule| rule.rings()) {
             let points = ring.iter().map(|&point| self.camera.screen(point, area)).collect();
-            board::drawing(&painter, points, true, None, false, false, Tokens::plain().route_collision.gamma_multiply(0.65));
+            board::drawing(&painter, points, true, None, false, false, pcbcraft_chrome::canvas_scheme::active().collision.gamma_multiply(0.65));
         }
         if item.kind == Kind::Symbol && self.show_pin_types {
             paint_pin_type_labels(&painter, &shown, &self.camera, area);
@@ -1402,7 +1401,8 @@ impl Document {
             );
         }
         if let Some(bad) = drag_invalid {
-            painter.circle_stroke(self.camera.screen(bad, area), courtyard::VERTEX_HANDLE_RADIUS + 3.0, egui::Stroke::new(2.0, t.error));
+            let error = if item.kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().drc_error } else { t.error };
+            painter.circle_stroke(self.camera.screen(bad, area), courtyard::VERTEX_HANDLE_RADIUS + 3.0, egui::Stroke::new(2.0, error));
         }
         if let Some(paths) = &reference {
             let width = pcbcraft_engine::board::silkscreen::Settings::default().stroke_width_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32
@@ -1614,12 +1614,13 @@ fn paint(
     match primitive {
         Primitive::Graphic { graphic } => paint_graphic(graphic),
         Primitive::Artwork { artwork } => {
+            let scheme = pcbcraft_chrome::canvas_scheme::active();
             let ink = match artwork.purpose {
-                GraphicPurpose::Silkscreen => t.board_ink,
-                GraphicPurpose::Fabrication => t.text_dim,
-                GraphicPurpose::Courtyard => t.icon_active_2,
+                GraphicPurpose::Silkscreen => scheme.silkscreen.front,
+                GraphicPurpose::Fabrication => scheme.fabrication.front,
+                GraphicPurpose::Courtyard => scheme.courtyard.front,
             };
-            crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, t.board_canvas);
+            crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, scheme.background);
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
@@ -1666,7 +1667,11 @@ fn paint(
             board::footprint(
                 painter,
                 &[board::PadDrawing {
-                    color: Some(if pad.copper == CopperBinding::AllCopper { Tokens::plain().board_through } else { board::copper_color(Some(true)) }),
+                    color: Some(if pad.copper == CopperBinding::AllCopper {
+                        pcbcraft_chrome::canvas_scheme::active().through_hole_pad
+                    } else {
+                        board::copper_color(Some(true))
+                    }),
                     number: pad.number.clone(),
                     center: at(pad.center),
                     copper: land.as_ref().map(|land| land.corners.map(at)),

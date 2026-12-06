@@ -236,7 +236,7 @@ impl Preview {
             points.fold(min_radius.max(1), |radius, point| radius.max((point.x_nm - origin.x_nm).abs()).max((point.y_nm - origin.y_nm).abs()));
         let scale = rect.width().min(rect.height()) * 0.40 / radius as f32;
         board::canvas(&painter, rect, center, 0.5, 0, pcbcraft_chrome::grid::Style::Lines);
-        let axis = Stroke::new(1., Tokens::get().board_ink.gamma_multiply(0.35));
+        let axis = Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.35));
         painter.hline(rect.x_range(), center.y, axis);
         painter.vline(center.x, rect.y_range(), axis);
         Self { painter: painter.with_clip_rect(rect), origin, center, scale }
@@ -270,8 +270,8 @@ impl Preview {
             self.painter.circle(
                 self.point(center),
                 diameter as f32 * self.scale / 2.,
-                Tokens::get().board_canvas,
-                Stroke::new(1., Tokens::get().board_ink),
+                pcbcraft_chrome::canvas_scheme::active().plated_hole,
+                Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().text),
             );
         }
     }
@@ -282,9 +282,9 @@ impl Preview {
         let a = self.point(a);
         let b = self.point(b);
         let width = slot.width_nm() as f32 * self.scale;
-        self.painter.line_segment([a, b], Stroke::new(width, Tokens::get().board_canvas));
+        self.painter.line_segment([a, b], Stroke::new(width, pcbcraft_chrome::canvas_scheme::active().plated_hole));
         for center in [a, b] {
-            self.painter.circle_filled(center, width / 2., Tokens::get().board_canvas);
+            self.painter.circle_filled(center, width / 2., pcbcraft_chrome::canvas_scheme::active().plated_hole);
         }
     }
 }
@@ -309,7 +309,7 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
         preview.slot(slot);
     }
     if let Some(aperture) = aperture {
-        preview.painter.add(board::pad_outline(&preview.pad_drawing(aperture), Stroke::new(1.5, tokens.board_ink)));
+        preview.painter.add(board::pad_outline(&preview.pad_drawing(aperture), Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().text)));
     }
 }
 
@@ -344,7 +344,7 @@ fn footprint_preview(
     let tokens = Tokens::get();
     for graphic in &footprint.graphics {
         let points = graphic.points.iter().map(|&point| preview.point(point)).collect();
-        let stroke = Stroke::new(1., tokens.board_ink);
+        let stroke = Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().text);
         preview.painter.add(if graphic.closed { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
     }
     for pad in &footprint.pads {

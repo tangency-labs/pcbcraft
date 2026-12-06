@@ -1365,8 +1365,12 @@ impl PcbApp {
         let t = pcbcraft_chrome::Tokens::get();
         let plain = || vec![egui::Shape::rect_filled(area, 0, t.canvas)];
         let Some(view) = self.views.view(id) else { return plain() };
-        if view.manufacturing.is_some() || view.render.is_some() {
-            return vec![egui::Shape::rect_filled(area, 0, t.board_canvas)];
+        if view.manufacturing.is_some() {
+            return vec![egui::Shape::rect_filled(area, 0, pcbcraft_chrome::canvas_scheme::active().background)];
+        }
+        if view.render.is_some() {
+            // The 3D view keeps its own fixed palette, which starts from the classic canvas.
+            return vec![egui::Shape::rect_filled(area, 0, pcbcraft_chrome::canvas_scheme::classic().background)];
         }
         if view.unavailable() || view.library.is_some() {
             return plain();
@@ -1376,11 +1380,12 @@ impl PcbApp {
             // The margin continues the editor's own grid: same colour, opacity and style.
             let kind = self.library_kind(definition).unwrap_or(pcbcraft_engine::authoring::Kind::Symbol);
             let footprint = kind == pcbcraft_engine::authoring::Kind::Footprint;
-            let fill = if footprint { t.board_canvas } else { t.canvas };
+            let fill = if footprint { pcbcraft_chrome::canvas_scheme::active().background } else { t.canvas };
             let (opacity, style) = self.preferences.definition_grid();
             (camera, fill, crate::library_editors::grid_ink(kind), opacity, style)
         } else if view.workspace == Workspace::Board {
-            (&view.camera, t.board_canvas, t.board_grid, self.preferences.grid_opacity(true), self.preferences.board_grid_style)
+            let scheme = pcbcraft_chrome::canvas_scheme::active();
+            (&view.camera, scheme.background, scheme.grid, self.preferences.grid_opacity(true), self.preferences.board_grid_style)
         } else if let Some(canvas) = view.camera.schematic_rect()
             && let Some(project) = view.snapshot(&self.session)
         {
@@ -1912,7 +1917,7 @@ impl PcbApp {
                             covered[2],
                             &path,
                             &count,
-                            [pcbcraft_chrome::Tokens::get().board_ink; 2],
+                            [pcbcraft_chrome::canvas_scheme::active().text; 2],
                         );
                     } else {
                         workspace::sheet_heading(ui.painter(), canvas, covered[0], &path, &count);

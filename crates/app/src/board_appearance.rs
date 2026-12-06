@@ -176,7 +176,14 @@ impl FootprintColors {
             })
             .map(|layer| (layer.id, appearance.color(view, &layer)))
             .collect();
-        Self { technical, copper, user, active, component: board::copper_color(Some(true)), through: pcbcraft_chrome::Tokens::get().board_through }
+        Self {
+            technical,
+            copper,
+            user,
+            active,
+            component: board::copper_color(Some(true)),
+            through: pcbcraft_chrome::canvas_scheme::active().through_hole_pad,
+        }
     }
 
     /// Preserve component-side fallback and membership order; active visible copper wins.
@@ -364,7 +371,7 @@ impl Appearance {
     ) -> Option<egui::Color32> {
         if view.setup().is_none() {
             return match purpose {
-                LayerPurpose::Silkscreen => Some(board::graphic_color(board::GraphicStyle::Silkscreen)),
+                LayerPurpose::Silkscreen => Some(pcbcraft_chrome::canvas_scheme::active().silkscreen.side(side == Side::Front)),
                 LayerPurpose::Fabrication | LayerPurpose::Courtyard => None,
                 _ => None,
             };
@@ -391,7 +398,7 @@ impl Appearance {
         match membership {
             CopperLayers::Unconfigured { binding } => Some(match binding {
                 pcbcraft_engine::board::definition::CopperBinding::ComponentSide => board::copper_color(Some(true)),
-                pcbcraft_engine::board::definition::CopperBinding::AllCopper => pcbcraft_chrome::Tokens::get().board_through,
+                pcbcraft_engine::board::definition::CopperBinding::AllCopper => pcbcraft_chrome::canvas_scheme::active().through_hole_pad,
             }),
             CopperLayers::Resolved { layers, .. } => {
                 let visible = |id: &_| !hidden.contains(&format!("{id}"));
@@ -416,21 +423,28 @@ fn valid_id(id: &str) -> bool {
         )
 }
 
-/// Defaults follow layer purpose and side; alternating internal copper keys remain distinct.
+/// The canvas scheme's colour for a layer without a personal override: technical layers by
+/// purpose and side (a layer without a side takes the front colour), and copper by its position
+/// in the stack, counting inner layers from Inner 1 below the front.
 pub(super) fn default_color(view: BoardView<'_>, layer: &Layer) -> egui::Color32 {
+    let scheme = pcbcraft_chrome::canvas_scheme::active();
+    let front = layer.side != Some(Side::Back);
     if layer.purpose != LayerPurpose::Copper {
         return match layer.purpose {
-            LayerPurpose::Silkscreen => board::graphic_color(board::GraphicStyle::Silkscreen),
-            LayerPurpose::Mask => board::SOLDER_MASK_GREEN,
-            LayerPurpose::Fabrication => board::graphic_color(board::GraphicStyle::Fabrication),
-            LayerPurpose::Courtyard => board::graphic_color(board::GraphicStyle::Courtyard),
-            LayerPurpose::Outline | LayerPurpose::Mechanical | LayerPurpose::User => pcbcraft_chrome::Tokens::get().board_ink,
-            _ => pcbcraft_chrome::Tokens::plain().text_dim,
+            LayerPurpose::Silkscreen => scheme.silkscreen.side(front),
+            LayerPurpose::Mask => scheme.mask.side(front),
+            LayerPurpose::Paste => scheme.paste.side(front),
+            LayerPurpose::Adhesive => scheme.adhesive.side(front),
+            LayerPurpose::Fabrication => scheme.fabrication.side(front),
+            LayerPurpose::Courtyard => scheme.courtyard.side(front),
+            LayerPurpose::Outline => scheme.outline,
+            LayerPurpose::Mechanical => scheme.mechanical,
+            LayerPurpose::User | LayerPurpose::Copper => scheme.user,
         };
     }
     match layer.side {
-        Some(Side::Front) => board::copper_color(Some(true)),
-        Some(Side::Back) => board::copper_color(Some(false)),
+        Some(Side::Front) => scheme.copper_front,
+        Some(Side::Back) => scheme.copper_back,
         None => {
             let inner = view
                 .setup()
@@ -447,7 +461,7 @@ pub(super) fn default_color(view: BoardView<'_>, layer: &Layer) -> egui::Color32
                         .unwrap_or(0)
                 })
                 .unwrap_or(0);
-            if inner.is_multiple_of(2) { pcbcraft_chrome::Tokens::get().board_inner } else { pcbcraft_chrome::Tokens::get().board_inner_alt }
+            scheme.inner(inner)
         }
     }
 }

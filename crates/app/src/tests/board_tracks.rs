@@ -21,7 +21,7 @@ fn walkaround_preview_does_not_disappear_inside_an_obstacle() {
     h.key_press(Key::X);
     h.run();
     click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -5_080_000 });
-    let tint = pcbcraft_chrome::Tokens::get().board_front.lerp_to_gamma(egui::Color32::WHITE, 0.35);
+    let tint = pcbcraft_chrome::canvas_scheme::active().copper_front.lerp_to_gamma(egui::Color32::WHITE, 0.35);
     for x_nm in [2_540_000, 3_810_000, 4_000_000, 4_190_000, 7_620_000, 4_000_000, 2_540_000] {
         h.hover_at(at(&h, Point { x_nm, y_nm: -5_080_000 }));
         h.run_steps(200);
@@ -418,7 +418,7 @@ fn preview_ends_at(h: &Harness<'_, PcbApp>, color: egui::Color32, end: egui::Pos
 
 /// The collision color belongs to the stationary obstacle's actual screen geometry.
 fn collision_track_ends_at(h: &Harness<'_, PcbApp>, end: egui::Pos2) -> bool {
-    let color = pcbcraft_chrome::Tokens::get().route_collision;
+    let color = pcbcraft_chrome::canvas_scheme::active().collision;
     h.output().shapes.iter().any(|shape| {
         matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
         if stroke.color == color && points[1].distance(end) < 0.001)
@@ -449,10 +449,10 @@ fn highlight_collisions_distinguishes_blocked_route_preview() {
     click_route(&mut h, bend);
     h.hover_at(at(&h, blocked));
     h.run_steps(100);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let via_collides = |h: &Harness<'_, PcbApp>| {
         let center = at(h, via);
-        let collision = pcbcraft_chrome::Tokens::get().route_collision;
+        let collision = pcbcraft_chrome::canvas_scheme::active().collision;
         h.output()
             .shapes
             .iter()
@@ -489,7 +489,7 @@ fn warm_walkaround_preview_follows_continuous_pointer_input() {
         let end = at(&h, Point { x_nm, y_nm: -5_080_000 });
         h.hover_at(end);
         h.step();
-        assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, end), "warm preview trails pointer at x={x_nm}");
+        assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, end), "warm preview trails pointer at x={x_nm}");
     }
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
@@ -510,7 +510,11 @@ fn route_preview_color_does_not_flash_while_preparation_catches_up() {
             click_route(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 });
             for x_nm in [3_810_000, 5_080_000, 6_350_000] {
                 let end = at(&h, Point { x_nm, y_nm: 2_540_000 });
-                let color = if layer == "Top" { pcbcraft_chrome::Tokens::get().board_front } else { pcbcraft_chrome::Tokens::get().board_back };
+                let color = if layer == "Top" {
+                    pcbcraft_chrome::canvas_scheme::active().copper_front
+                } else {
+                    pcbcraft_chrome::canvas_scheme::active().copper_back
+                };
                 h.hover_at(end);
                 h.step();
                 assert_ne!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
@@ -663,7 +667,7 @@ fn classified_route_uses_defaults_halo_and_shared_undo() {
         h.hover_at(end);
         h.run_steps(20);
         let radius = at(&h, Point { x_nm: 950000, y_nm: 0 }).distance(at(&h, Point { x_nm: 0, y_nm: 0 }));
-        let ink = pcbcraft_chrome::Tokens::get().board_ink.gamma_multiply(0.19);
+        let ink = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
         assert!(
             h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Path(path)
             if path.fill==ink && path.points.iter().any(|point|(point.distance(end)-radius).abs()<0.01))),
@@ -782,7 +786,7 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     h.run();
     let grid = Point { x_nm: 5_080_000, y_nm: 2_540_000 };
     let grid_screen = at(&h, grid);
-    let ink = pcbcraft_chrome::Tokens::get().accent;
+    let ink = pcbcraft_chrome::canvas_scheme::active().cursor;
     for started in [false, true] {
         if started {
             click_route(&mut h, Point { x_nm: 2_540_000, y_nm: grid.y_nm });
@@ -798,7 +802,7 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
                 if stroke.color == ink && points[0].distance(right_arm) < 0.001)));
             assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
                 if circle.radius == WIRE_CURSOR_SNAP_RADIUS && circle.center.distance(grid_screen) < 0.001)));
-            assert_eq!(started, preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, grid_screen));
+            assert_eq!(started, preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, grid_screen));
         }
     }
     let step = h.state().views.active.camera.snap_step();
@@ -806,9 +810,9 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     assert!(off_grid.distance(grid_screen) > 8.0);
     h.hover_at(off_grid);
     h.run();
-    let front = pcbcraft_chrome::Tokens::get().board_front;
+    let front = pcbcraft_chrome::canvas_scheme::active().copper_front;
     assert!(preview_ends_at(&h, front, off_grid));
-    let halo_color = pcbcraft_chrome::Tokens::get().board_ink.gamma_multiply(0.19);
+    let halo_color = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
     let thickness = h.state().views.active.board.tracks.width_nm / 2 + pcbcraft_engine::board::drc::DEFAULT_CLEARANCE_NM;
     let radius = at(&h, Point { x_nm: thickness, y_nm: 0 }).distance(at(&h, Point { x_nm: 0, y_nm: 0 }));
     h.hover_at(grid_screen);
@@ -850,7 +854,7 @@ fn ctrl_bypasses_the_routing_grid_but_keeps_copper_contacts() {
         }
         h.run_steps(20);
     };
-    let copper = pcbcraft_chrome::Tokens::get().board_front;
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
 
     h.key_press(Key::X);
     h.run();
@@ -906,7 +910,7 @@ fn snap_off_routes_free_vertices_and_vias_at_the_pointer() {
     assert_eq!(camera.snap(corner_screen, rect), corner);
     assert_ne!(corner.x_nm % spacing, 0);
     assert_ne!(via.x_nm % spacing, 0);
-    let copper = pcbcraft_chrome::Tokens::get().board_front;
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
 
     h.key_press(Key::X);
     h.run();
@@ -1142,9 +1146,9 @@ fn pad_stack_renders_drill_without_copper_on_the_active_layer() {
     let center = at(&h, point);
     let radius = center.distance(at(&h, Point { x_nm: point.x_nm + properties.drill_nm.unwrap(), ..point })) / 2.;
     assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
-        if circle.center == center && (circle.radius - radius).abs() < 0.01 && circle.fill == pcbcraft_chrome::Tokens::get().board_canvas)));
+        if circle.center == center && (circle.radius - radius).abs() < 0.01 && circle.fill == pcbcraft_chrome::canvas_scheme::active().background)));
     assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-        if path.fill == pcbcraft_chrome::Tokens::get().board_front && egui::Rect::from_points(&path.points).contains(center))));
+        if path.fill == pcbcraft_chrome::canvas_scheme::active().copper_front && egui::Rect::from_points(&path.points).contains(center))));
 }
 
 /// A visible via in the gap between actual copper pads can be selected and cycled with its owner footprint.
@@ -1282,7 +1286,7 @@ fn v_places_vias_and_switches_layers_mid_route() {
     let tail = at(&h, Point { x_nm: 5_080_000, y_nm: -2_540_000 });
     h.hover_at(tail);
     h.run();
-    assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, at(&h, via)));
+    assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, at(&h, via)));
     assert!(preview_ends_at(&h, egui::Color32::from_rgb(custom_rgb[0], custom_rgb[1], custom_rgb[2]), tail));
     click_route(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
     via_at(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
@@ -2670,7 +2674,7 @@ fn backtick_highlights_the_net_under_the_pointer() {
     h.run();
     assert_eq!(highlighted_net(&h), Some(net.as_str()));
     assert!(h.query_by_label_contains(&format!("Net {net} highlighted")).is_some());
-    let front = pcbcraft_chrome::Tokens::get().board_front;
+    let front = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let bright = pcbcraft_chrome::board::copper_emphasis(front, Some(true));
     let dim = pcbcraft_chrome::board::copper_emphasis(front, Some(false));
     assert!(track_has_color(&h, [path[1], path[2]], bright));
@@ -2722,9 +2726,9 @@ fn net_highlight_respects_copper_layer_visibility() {
     let highlighted = highlighted_net(&h).map(str::to_owned);
     assert!(highlighted.is_some());
     let emphasized = |h: &Harness<'_, PcbApp>| {
-        let tokens = pcbcraft_chrome::Tokens::get();
-        let layer_colors = [tokens.board_front, tokens.board_back].map(|color| pcbcraft_chrome::board::copper_emphasis(color, Some(true)));
-        let via_color = pcbcraft_chrome::board::copper_emphasis(tokens.board_through, Some(true));
+        let layer_colors = [pcbcraft_chrome::canvas_scheme::active().copper_front, pcbcraft_chrome::canvas_scheme::active().copper_back]
+            .map(|color| pcbcraft_chrome::board::copper_emphasis(color, Some(true)));
+        let via_color = pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().via, Some(true));
         let canvas = h.get_by_label("PCB canvas").rect();
         h.output().shapes.iter().filter(|shape| shape.clip_rect == canvas).fold((0, 0, 0), |(pads, tracks, vias), shape| match &shape.shape {
             egui::Shape::Path(path) if layer_colors.contains(&path.fill) => (pads + 1, tracks, vias),
@@ -2765,7 +2769,7 @@ fn routing_from_an_unassigned_track_emphasizes_its_island() {
     let before = h.state().session.snapshot().unwrap();
     let contact = Point { x_nm: 5_080_000, y_nm: start[0].y_nm };
     let pointer = at(&h, contact) + egui::vec2(0.0, 3.0);
-    let front = pcbcraft_chrome::Tokens::get().board_front;
+    let front = pcbcraft_chrome::canvas_scheme::active().copper_front;
     h.key_press(Key::X);
     h.run();
     click_canvas_at(&mut h, pointer);
@@ -3661,7 +3665,7 @@ fn review408_via_uses_latched_preview_target_until_release() {
         let expected = if offset <= 12. { endpoint } else { free };
         h.hover_at(pointer);
         h.run_steps(30);
-        assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, at(&h, expected)));
+        assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, at(&h, expected)));
         h.key_press_modifiers(Modifiers::CTRL, Key::PageDown);
         h.run_steps(30);
         assert_eq!(h.state().message, None);
@@ -3712,7 +3716,7 @@ fn review408_via_at_fixed_head_validates_adopted_geometry() {
         click_route(&mut h, head);
         h.hover_at(at(&h, old_target));
         h.run_steps(30);
-        assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, at(&h, old_target)));
+        assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, at(&h, old_target)));
         via_at(&mut h, head);
         h.run_steps(30);
         let state = &h.state().views.active.board;
@@ -3764,7 +3768,7 @@ fn shove_menu_preview_cancel_and_atomic_publication() {
         h.run_steps(200);
         assert_eq!(h.state().message, None);
         assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
-        let base = pcbcraft_chrome::Tokens::get().board_front;
+        let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
         assert!(!track_has_color(&h, [a, b], base), "the displaced original was still painted");
         assert!(preview_ends_at(&h, base, at(&h, end)), "missing incoming shove preview");
         if cancel {
@@ -3835,14 +3839,14 @@ fn shove_via_menu_previews_and_publishes_the_displayed_center() {
             let center = at(h, point);
             h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.fill == color && c.center.distance(center) < 0.05))
         };
-        let tokens = pcbcraft_chrome::Tokens::get();
-        assert!(ring_at(&h, target, tokens.accent.gamma_multiply(0.6)));
-        assert!(!ring_at(&h, original, tokens.board_through));
+        let scheme = pcbcraft_chrome::canvas_scheme::active();
+        assert!(ring_at(&h, target, scheme.route_preview.gamma_multiply(0.6)));
+        assert!(!ring_at(&h, original, scheme.via));
         assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
         if cancel {
             h.key_press(Key::Escape);
             h.run();
-            assert!(ring_at(&h, original, tokens.board_through));
+            assert!(ring_at(&h, original, scheme.via));
             assert_eq!(h.state().session.revision(), revision);
         } else {
             click_route(&mut h, end);
@@ -5144,7 +5148,7 @@ fn shove_preview_stays_displaced_at_the_top_of_the_channel() {
     h.hover_at(at(&h, beyond));
     h.run_steps(300);
     assert_eq!(h.state().views.active.board.tracks.displacement_preview(), 2, "retain the last valid shove instead of walking around");
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let retained = if preview_ends_at(&h, ink, at(&h, beyond)) { beyond } else { stopped };
     let forbidden = p(8_128_000, -3_683_000);
     h.hover_at(at(&h, forbidden));
@@ -5194,7 +5198,7 @@ fn lateral_shove_preview_preserves_the_branch_return_corridor() {
     click(&mut h, "Shove tracks");
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
     click_route(&mut h, start);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for x in [11_176_000, 12_192_000, 13_208_000, 13_970_000] {
         let target = p(x, -1_016_000);
         h.hover_at(at(&h, target));
@@ -5237,7 +5241,7 @@ fn shove_return_preview_does_not_form_a_long_hairpin() {
     click(&mut h, "Shove tracks");
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
     click_route(&mut h, start);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for x in [12_954_000, 13_208_000, 13_462_000] {
         let target = p(x, 254_000);
         h.hover_at(at(&h, target));
@@ -5283,7 +5287,7 @@ fn walkaround_preview_and_placement_use_the_visible_boundary() {
     click(&mut h, "Walk around obstacles");
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
     click_route(&mut h, head);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for y in [1_016_000, 2_032_000, 3_048_000, 4_064_000] {
         let target = p(-1_524_000, y);
         h.hover_at(at(&h, target));
@@ -5336,7 +5340,7 @@ fn walkaround_preview_follows_both_axes_in_the_pad_gap() {
     click(&mut h, "Walk around obstacles");
     click_route(&mut h, start);
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
-    let base = pcbcraft_chrome::Tokens::get().board_front;
+    let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for y in [-508_000, -254_000, 254_000] {
         for x in [-127_000, 0, 127_000] {
             let target = p(x, y);
@@ -5428,7 +5432,7 @@ fn walkaround_pad_bend_and_inside_corner_remain_placeable() {
         click(&mut h, "Walk around obstacles");
         h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
         click_route(&mut h, origin);
-        let ink = pcbcraft_chrome::Tokens::get().board_front;
+        let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
         let above = p(-660_000, -900_000);
         h.hover_at(at(&h, above));
         h.run_steps(300);
@@ -5507,7 +5511,7 @@ fn shove_from_a_bent_prefix_advances_through_both_rails() {
         assert_eq!(h.state().message, None);
     }
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for y in [6_858_000, 6_604_000, 6_350_000, 6_096_000, 5_842_000, 5_588_000, 5_334_000, 5_080_000] {
         let target = p(7_874_000, y);
         h.hover_at(at(&h, target));
@@ -5655,7 +5659,7 @@ fn net_highlight_cross_probes_both_ways_and_matches_live_mcp() {
     assert_eq!(from_schematic["counterpart"], "matched");
     assert!(inspect(&h, board.0)["highlighted_net"]["board_membership"].is_number());
     let tokens = pcbcraft_chrome::Tokens::get();
-    let copper_color = pcbcraft_chrome::board::copper_emphasis(tokens.board_front, Some(true));
+    let copper_color = pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().copper_front, Some(true));
     assert!(h.output().shapes.iter().any(
         |shape| shape.clip_rect == board_rect && matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == copper_color)
     ));
