@@ -89,6 +89,11 @@ fn present_category<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
     Option::deserialize(deserializer).map(Some)
 }
 
+/// Preserve the distinction between an omitted assembly label update and an explicit null.
+fn present_assembly_label<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Box<Option<footprint::AssemblyLabel>>>, D::Error> {
+    Option::deserialize(deserializer).map(|label| Some(Box::new(label)))
+}
+
 /// Generated reference settings owned by the footprint definition, independent of board instances.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -268,6 +273,10 @@ pub struct Item {
     pub reference_font: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
+    /// Optional assembly label defaults: position, rotation and text size. An optional record in
+    /// every footprint editor format, so adding or removing it never changes the format.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::board::reference::present")]
+    pub assembly_label: Option<footprint::AssemblyLabel>,
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
     pub original_source: Option<footprint::Source>,
     /// A footprint flag the library check uses to report pads drawn without a courtyard.
@@ -474,6 +483,10 @@ pub enum Action {
         /// Footprints only: set or clear the flag that makes the library check require a courtyard.
         #[serde(default)]
         courtyard_required: Option<bool>,
+        /// Omission preserves the assembly label settings; an explicit null resets them to the defaults.
+        /// Boxed so this rare edit does not enlarge every action.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_assembly_label")]
+        assembly_label: Option<Box<Option<footprint::AssemblyLabel>>>,
     },
     /// Replace the footprint-local layer catalog and its artwork in one undoable edit.
     SetUserArtwork {
@@ -528,6 +541,12 @@ pub enum Action {
 }
 
 impl Item {
+    /// The library-item document format this draft carries (read by tests outside this module).
+    #[cfg(test)]
+    pub(crate) fn format(&self) -> &str {
+        &self.format
+    }
+
     /// Resolve an authored symbol through the same native parser used for pinned copies.
     /// Footprint documents return an error rather than producing a placeholder symbol.
     pub fn symbol(&self) -> Result<Arc<SymbolDefinition>, String> {
@@ -543,6 +562,15 @@ impl Item {
             return Err("This document is a symbol.".into());
         }
         serde_json::from_value(self.native()?).map_err(|e| e.to_string())
+    }
+
+    /// Resolve a footprint draft for editor previews and defaults through draft validation, so a
+    /// draft that has no pads or holes yet still resolves. Export and pinned copies use `footprint`.
+    pub fn draft_footprint(&self) -> Result<footprint::FootprintDefinition, String> {
+        if self.kind != Kind::Footprint {
+            return Err("This document is a symbol.".into());
+        }
+        serde_json::from_value(self.native_mode(true)?).map_err(|e| e.to_string())
     }
 
     /// Create an original starting definition with a fresh portable identity.
@@ -569,6 +597,7 @@ impl Item {
             other_units: BTreeMap::new(),
             reference_font: None,
             reference_offset: None,
+            assembly_label: None,
             original_source: None,
             courtyard_required: false,
             user_layers: Vec::new(),
@@ -774,6 +803,7 @@ impl Item {
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
         item.courtyard_required = definition.courtyard_required;
+        item.assembly_label = definition.assembly_label;
         item.original_source = Some(definition.source.clone());
         item.user_layers.clone_from(&definition.user_layers);
         item.layer_artwork.clone_from(&definition.layer_artwork);
@@ -990,46 +1020,15 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let has_height = self.courtyard_required
-                || artwork.iter().any(footprint::Artwork::has_height)
-                || graphics.iter().any(footprint::GraphicRect::has_height);
-            if pads.iter().any(|pad| pad.pad_stack.is_some()) {
-                for pad in &mut pads {
-                    pad.adopt_legacy_stack();
-                }
+            // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
+            // format 22; an invalid pad carrying both representations stays untouched for validation.
+            for pad in &mut pads {
+                pad.adopt_legacy_stack();
             }
-            let format = if has_height {
-                footprint::COURTYARD_HEIGHT_FORMAT
-            } else if pads.iter().any(footprint::RectPad::has_paste_openings) {
-                footprint::WINDOWED_PASTE_FORMAT
-            } else if !self.user_layers.is_empty()
-                || !self.layer_artwork.is_empty()
-                || !self.fields.is_empty()
-                || self.process.is_some()
-                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
-                || non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
-                || !self.outline_cutouts.is_empty()
-                || !self.outline_segments.is_empty()
-                || !self.mechanical_slots.is_empty()
-                || !self.net_ties.is_empty()
-                || !self.jumper_groups.is_empty()
-                || !self.rule_areas.is_empty()
-                || !self.assets.is_empty()
-                || !self.imported_body_models.is_empty()
-                || !self.reference_images.is_empty()
-            {
-                footprint::USER_ARTWORK_FORMAT
-            } else if pads.iter().any(footprint::RectPad::has_polygon) {
-                footprint::POLYGON_PAD_FORMAT
-            } else if pads.iter().any(|pad| pad.pad_stack.is_some()) {
-                footprint::LAYER_PADSTACK_FORMAT
-            } else if pads.iter().any(|pad| pad.opposite_copper.is_some()) {
-                footprint::PADSTACK_FORMAT
-            } else {
-                footprint::CURRENT_FORMAT
-            };
             let definition = footprint::FootprintDefinition {
-                format: format.into(),
+                // Every footprint the editor writes is a new revision in the current format, including
+                // a fork of a footprint saved in an earlier one. Existing files keep their format.
+                format: footprint::CURRENT_FORMAT.into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -1057,6 +1056,7 @@ impl Item {
                 reference: self.reference_font.clone(),
                 reference_offset: self.reference_offset,
                 orientation: None,
+                assembly_label: self.assembly_label,
                 courtyard_required: self.courtyard_required,
             };
             if draft {
@@ -1122,6 +1122,8 @@ impl Item {
                     || !self.assets.is_empty()
                     || !self.imported_body_models.is_empty()
                     || !self.reference_images.is_empty()))
+            || (self.kind == Kind::Symbol && self.assembly_label.is_some())
+            || self.assembly_label.is_some_and(|label| label.validate().is_err())
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1460,6 +1462,7 @@ impl Session {
                         symbol_settings,
                         footprint_reference,
                         courtyard_required,
+                        assembly_label,
                     } => {
                         next.name = name;
                         next.license = license;
@@ -1493,6 +1496,16 @@ impl Session {
                                 return Err("A courtyard requirement needs a footprint document.".into());
                             }
                             next.courtyard_required = required;
+                        }
+                        if let Some(label) = assembly_label.map(|label| *label) {
+                            if next.kind != Kind::Footprint && label.is_some() {
+                                return Err("Assembly label settings require a footprint document.".into());
+                            }
+                            // Empty settings mean the defaults, which are stored by omission.
+                            next.assembly_label = label.filter(|label| *label != footprint::AssemblyLabel::default());
+                            if let Some(label) = &next.assembly_label {
+                                label.validate()?;
+                            }
                         }
                     }
                     Action::SetUserArtwork { user_layers, layer_artwork } => {
@@ -1674,6 +1687,10 @@ impl Item {
         }
         if self.reference_font.is_some() {
             self.reference_offset = Some(transform.point(self.reference_offset.unwrap_or(crate::board::DEFAULT_REFERENCE_OFFSET))?);
+        }
+        // An explicit label position moves with the body; an omitted one keeps following the body centre.
+        if let Some(position) = self.assembly_label.as_mut().and_then(|label| label.position.as_mut()) {
+            *position = transform.point(*position)?;
         }
         for at in self.outline_cutouts.iter_mut().chain(&mut self.outline_segments).flatten() {
             *at = transform.point(*at)?;
@@ -1873,6 +1890,33 @@ mod tests {
         assert_eq!(restored.layer_artwork, before.layer_artwork);
     }
 
+    /// An explicit assembly label position moves with the body when the origin is rebased, an
+    /// omitted one stays omitted, and a move past the offset limit is refused before commit.
+    #[test]
+    fn set_origin_moves_an_explicit_assembly_label_position() {
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.assembly_label = Some(footprint::AssemblyLabel { position: Some(point(3_000_000, -1_000_000)), rotation: Some(90), size: None });
+        item.format = item.footprint_format().into();
+        let mut session = Session::new(item.clone(), true).unwrap();
+        session.execute(0, Action::SetOrigin { at: point(2_000_000, 4_000_000) }).unwrap();
+        let label = session.snapshot().assembly_label.unwrap();
+        assert_eq!(label.position, Some(point(1_000_000, -5_000_000)), "the explicit position moves with the body");
+        assert_eq!(label.rotation, Some(90), "other settings are kept");
+
+        item.assembly_label = Some(footprint::AssemblyLabel { position: None, rotation: Some(90), size: None });
+        let mut session = Session::new(item.clone(), true).unwrap();
+        session.execute(0, Action::SetOrigin { at: point(2_000_000, 4_000_000) }).unwrap();
+        assert_eq!(session.snapshot().assembly_label.unwrap().position, None, "an omitted position keeps following the body centre");
+
+        item.assembly_label = Some(footprint::AssemblyLabel { position: Some(point(90_000_000, 0)), rotation: None, size: None });
+        let mut session = Session::new(item, true).unwrap();
+        let before = session.snapshot();
+        assert!(session.execute(0, Action::SetOrigin { at: point(-20_000_000, 0) }).is_err(), "the moved label would pass the offset limit");
+        assert_eq!(session.snapshot().assembly_label, before.assembly_label, "a refused move commits nothing");
+        assert_eq!(session.revision(), 0);
+    }
+
     #[test]
     fn pad_stack_features_follow_authoring_transform() {
         use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
@@ -1930,7 +1974,7 @@ mod tests {
         let stack = PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() };
         current.pad_stack = Some(Box::new(stack.clone()));
         let exported = draft.native().unwrap();
-        assert_eq!(exported["format"], footprint::LAYER_PADSTACK_FORMAT);
+        assert_eq!(exported["format"], footprint::CURRENT_FORMAT);
         assert_eq!(exported["pads"][0]["pad_stack"]["copper"][0]["layer"]["side"], "opposite");
         assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
 
@@ -1939,8 +1983,8 @@ mod tests {
         assert!(draft.native().is_err());
     }
 
-    /// Combining a pad stack with courtyard metadata uses library-item/12 and footprint/16,
-    /// while clearing the courtyard metadata restores library-item/9 and footprint/9.
+    /// Combining a pad stack with courtyard metadata uses library-item/12 and footprint/22,
+    /// while clearing the courtyard metadata restores library-item/9 and keeps footprint/22.
     #[test]
     fn pad_stack_with_courtyard_height_uses_current_formats_and_reverts_when_cleared() {
         use crate::board::padstack::{LayerFeature, PadStack};
@@ -1951,24 +1995,26 @@ mod tests {
         pad.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
         draft.refresh_footprint_format();
         assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
-        assert_eq!(draft.export_native().unwrap()["format"], footprint::LAYER_PADSTACK_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
 
         draft.courtyard_required = true;
+        draft.assembly_label = Some(footprint::AssemblyLabel { rotation: Some(90), ..Default::default() });
         draft.refresh_footprint_format();
         assert_eq!(draft.format, COURTYARD_HEIGHT_ITEM_FORMAT);
         let exported = draft.export_native().unwrap();
-        assert_eq!(exported["format"], footprint::COURTYARD_HEIGHT_FORMAT);
+        assert_eq!(exported["format"], footprint::CURRENT_FORMAT);
         assert_eq!(exported["courtyard_required"], true);
+        assert_eq!(exported["assembly_label"], serde_json::json!({"rotation": 90}));
         assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
         let parsed = footprint::read_saved(&serde_json::to_vec(&exported).unwrap()).unwrap();
-        assert!(parsed.has_padstacks() && parsed.has_height_content());
+        assert!(parsed.has_padstacks() && parsed.has_height_content() && parsed.assembly_label.is_some());
         let reopened = Item::edit_footprint(&parsed).unwrap();
         assert_eq!(reopened.format, COURTYARD_HEIGHT_ITEM_FORMAT);
 
         draft.courtyard_required = false;
         draft.refresh_footprint_format();
         assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
-        assert_eq!(draft.export_native().unwrap()["format"], footprint::LAYER_PADSTACK_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
     }
 
     /// Opening the wrong PCBcraft file names what it is and the next step instead of the parser's

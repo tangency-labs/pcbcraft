@@ -3,7 +3,7 @@ use crate::{
     PLACE_RESISTOR,
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
-        definition::{CURRENT_FORMAT, LEGACY_FORMAT, MIXED_HOLES_FORMAT, NPTH_FORMAT, basic_components, read_saved, write_saved},
+        definition::{CURRENT_FORMAT, LEGACY_FORMAT, MIXED_HOLES_FORMAT, NPTH_FORMAT, ORIENTATION_FORMAT, basic_components, read_saved, write_saved},
     },
     library::sources::LOAD,
     persistence::{decode_documents, encode_documents, test_board_path},
@@ -25,8 +25,8 @@ fn orientation_marked(definition: &FootprintDefinition) -> bool {
 }
 
 /// A test package copied from a bundled footprint under a new library identity, with an
-/// optional orientation statement. Use the current format for the statement; without
-/// one the bundled package's historical format is kept.
+/// optional orientation statement. Use the current format 22 when adding a statement (formats 7
+/// through 10, 14, 15 and 21 also support it); without one the bundled package's historical format is kept.
 fn package(base: &str, id: &str, orientation: Option<Value>) -> Value {
     let mut definition = serde_json::to_value(basic_components(base).unwrap().as_ref()).unwrap();
     definition["library"] = json!(LIBRARY);
@@ -545,20 +545,16 @@ fn orientation_reader() {
     let mut historical = good.clone();
     historical["format"] = json!(MIXED_HOLES_FORMAT);
     refused(read_saved(historical.to_string().as_bytes()), "for a definition with an orientation statement");
-    historical["format"] = json!(CURRENT_FORMAT);
-    let read = read_saved(historical.to_string().as_bytes()).unwrap();
-    assert_eq!(serde_json::to_value(read.as_ref()).unwrap(), historical);
 }
 
-/// A plain current package reads and writes back exactly. A historical format 6 copy
-/// keeps its format through read, write and a pinned project save/reopen, but a new
-/// editor export uses the current format.
+/// Formats 6 and 7 retain their original bytes when read or pinned. An editor export
+/// writes format 22 even when no optional assembly or courtyard record is present.
 #[test]
 fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     let mut plain = package("resistor-0402", "plain-current", None);
-    plain["format"] = json!(CURRENT_FORMAT);
+    plain["format"] = json!(ORIENTATION_FORMAT);
     let parsed = read_saved(plain.to_string().as_bytes()).unwrap();
-    assert_eq!(parsed.format, CURRENT_FORMAT);
+    assert_eq!(parsed.format, ORIENTATION_FORMAT);
     assert!(parsed.orientation.is_none());
     let written: Value = serde_json::from_slice(&write_saved(&parsed).unwrap()).unwrap();
     assert_eq!(written, plain, "round trip is exact");
@@ -587,12 +583,16 @@ fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     assert_eq!(exported["non_plated_holes"], historical["non_plated_holes"]);
 }
 
-/// An oriented package with a circular non-plated hole keeps both features
-/// through read, write and a pinned project save/reopen; formats 1 and 4 refuse it.
+/// An oriented format 22 package keeps its circular non-plated hole and label settings
+/// through read, write and project pinning. Older formats reject unsupported fields.
 #[test]
 fn oriented_footprint_with_npth_round_trip() {
     let mut mounted = package("resistor-0402", "diode-mounted", Some(json!({"polarized":true,"pin_1":"1","zero":"ipc-7351"})));
     mounted["non_plated_holes"] = json!([{"center":{"x_nm":0,"y_nm":2 * MM},"diameter_nm":MM / 2}]);
+    mounted["assembly_label"] = json!({"rotation": 90});
+    let mut old_oriented = mounted.clone();
+    old_oriented["format"] = json!(ORIENTATION_FORMAT);
+    refused(read_saved(old_oriented.to_string().as_bytes()), "assembly label settings require footprint format 21 or 22");
     let parsed = read_saved(mounted.to_string().as_bytes()).unwrap();
     assert_eq!(parsed.non_plated_holes.len(), 1);
     assert_eq!(parsed.orientation.as_ref().unwrap().pin_1.as_deref(), Some("1"));
@@ -600,6 +600,9 @@ fn oriented_footprint_with_npth_round_trip() {
     assert_eq!(written, mounted, "round trip is exact");
     for format in [LEGACY_FORMAT, NPTH_FORMAT] {
         let mut downgraded = mounted.clone();
+        if let Some(fields) = downgraded.as_object_mut() {
+            fields.remove("assembly_label");
+        }
         downgraded["format"] = json!(format);
         refused(read_saved(downgraded.to_string().as_bytes()), "for a definition with an orientation statement");
     }
@@ -609,6 +612,7 @@ fn oriented_footprint_with_npth_round_trip() {
     assert_eq!(saved["format"], json!(CURRENT_FORMAT));
     assert_eq!(saved["non_plated_holes"], mounted["non_plated_holes"]);
     assert_eq!(saved["orientation"], mounted["orientation"]);
+    assert_eq!(saved["assembly_label"], mounted["assembly_label"]);
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
 }
 
@@ -639,12 +643,13 @@ fn oriented_footprint_preserves_plated_slots() {
 /// open it rather than drop the statement.
 #[test]
 fn pinned_copy_round_trip() {
-    let diode = package("resistor-0402", "diode-0402", Some(json!({"polarized":true,"pin_1":"1"})));
+    let mut diode = package("resistor-0402", "diode-0402", Some(json!({"polarized":true,"pin_1":"1"})));
+    diode["format"] = json!(ORIENTATION_FORMAT);
     let s = fixture(&[diode, json!("resistor-0402")]);
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
     let pinned = &documents[&format!("library/footprints/{LIBRARY}/diode-0402.r1.json")];
     let saved: Value = serde_json::from_slice(pinned).unwrap();
-    assert_eq!(saved["format"], json!(CURRENT_FORMAT));
+    assert_eq!(saved["format"], json!(ORIENTATION_FORMAT));
     assert_eq!(saved["orientation"], json!({"polarized":true,"pin_1":"1"}));
     let bundled: Value = serde_json::from_slice(&documents["library/footprints/basic-components/resistor-0402.r4.json"]).unwrap();
     assert_eq!(bundled["format"], json!(LEGACY_FORMAT));

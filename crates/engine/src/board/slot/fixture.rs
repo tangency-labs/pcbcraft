@@ -251,7 +251,7 @@ fn banded_slot_footprints_keep_slot_envelopes_and_the_fabrication_refusal() {
     artwork.height_max_nm = Some(3_000_000);
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
     let item = editor.snapshot();
-    assert_eq!(item.footprint().unwrap().format, crate::board::definition::COURTYARD_HEIGHT_FORMAT);
+    assert_eq!(item.footprint().unwrap().format, crate::board::definition::CURRENT_FORMAT);
     assert_eq!(serde_json::to_value(item.as_ref()).unwrap()["format"], "pcbcraft-library-item/12");
     let mut session = place(&item, "Synthetic banded slotted package");
     check_placed(&session);

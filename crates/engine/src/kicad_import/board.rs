@@ -253,6 +253,7 @@ fn convert(
             reference: None,
             reference_offset: None,
             orientation: None,
+            assembly_label: None,
             courtyard_required: false,
         };
         let unresolved_models = definition.imported_body_models.iter().filter(|model| model.asset.is_none()).count();
@@ -497,29 +498,6 @@ fn convert(
                 &format!("footprint {:?}: artwork on an unsupported layer or outside native drawing limits left out", footprint.reference),
                 omitted_artwork,
             );
-        }
-        if !definition.layer_artwork.is_empty()
-            || !definition.fields.is_empty()
-            || definition.process.is_some()
-            || definition
-                .pads
-                .iter()
-                .any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
-            || definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
-            || !definition.outline_cutouts.is_empty()
-            || !definition.outline_segments.is_empty()
-            || !definition.mechanical_slots.is_empty()
-            || !definition.rule_areas.is_empty()
-            || !definition.net_ties.is_empty()
-            || !definition.jumper_groups.is_empty()
-            || !definition.imported_body_models.is_empty()
-            || !definition.reference_images.is_empty()
-        {
-            definition.format = definition::USER_ARTWORK_FORMAT.into();
-        } else if definition.pads.iter().any(RectPad::has_polygon) {
-            definition.format = definition::POLYGON_PAD_FORMAT.into();
-        } else if definition.has_padstacks() {
-            definition.format = definition::LAYER_PADSTACK_FORMAT.into();
         }
         if owner.is_none()
             && definition.pads.is_empty()
@@ -2447,7 +2425,7 @@ mod tests {
         let project = crate::persistence::decode_packed(&bytes).unwrap().project;
         assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
         let definition = project.board.definitions.values().next().unwrap();
-        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, definition::CURRENT_FORMAT);
         let editor = crate::authoring::Item::from_footprint(definition).unwrap();
         assert!(editor.footprint().unwrap().pads[0].shape.needs_concave_format());
         let board = project.boards().next().unwrap();
@@ -2503,7 +2481,7 @@ mod tests {
             (pad "2" smd rect (at 3 0) (size 1 1) (layers "F.Cu" "F.Mask") (thermal_gap 0.45))))"#;
         let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Thermal fixture").unwrap(), source).unwrap();
         let definition = imported.project.board.definitions.values().next().unwrap();
-        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, definition::CURRENT_FORMAT);
         let footprint = definition.process.unwrap();
         assert_eq!(
             footprint,
@@ -3784,7 +3762,7 @@ mod tests {
         let reopened = decode_packed(&packed).unwrap().project;
         assert_eq!(encode_packed(reopened.clone()).unwrap(), packed);
         let definition = reopened.board.definitions.values().find(|definition| !definition.layer_artwork.is_empty()).unwrap();
-        assert_eq!(definition.format, "pcbcraft-footprint/14");
+        assert_eq!(definition.format, "pcbcraft-footprint/22");
         assert_eq!(definition.layer_artwork.len(), 6);
         let fills: Vec<_> = definition.layer_artwork.iter().flat_map(|item| item.paths()).filter(|path| !path.triangles.is_empty()).collect();
         assert_eq!(fills.len(), 2);
@@ -3986,7 +3964,7 @@ mod tests {
         let footprint = board.footprints().next().unwrap();
         assert_eq!(footprint.user_graphics.len(), 1);
         assert_eq!(footprint.user_graphics[0].triangles.len(), 2);
-        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, definition::CURRENT_FORMAT);
         assert!(board.fabrication_outputs().unwrap_err().contains("Accept the PCB connectivity baseline"));
         assert!(board.copper_shorts().unwrap_err().contains("Accept the PCB connectivity baseline"));
     }
@@ -4306,7 +4284,7 @@ mod tests {
         let hole = &definition.non_plated_holes[0];
         assert_eq!(hole.diameter_nm, 1_000_000);
         assert_eq!(hole.machining, [Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 2_000_000, depth_nm: 250_000 }]);
-        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, definition::CURRENT_FORMAT);
         let editor = crate::authoring::Item::from_footprint(definition).unwrap().footprint().unwrap();
         assert_eq!(editor.pads[0].machining, pad.machining);
         assert_eq!(editor.non_plated_holes[0], *hole);

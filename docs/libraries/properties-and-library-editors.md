@@ -163,6 +163,22 @@ plan area if their height bands are disjoint or only touch. For unsupported
 shapes such as circles, the checker compares combined plan bounds and enclosing
 height bands instead, so it can warn even when no individual bands overlap.
 
+The same properties show the assembly label. By default it sits at the body
+centre with no rotation and the default text size. **Custom label position**,
+**Custom label rotation** and **Custom label size** each replace one default with
+typed values, starting from the current default. Clearing a custom setting and
+enabling it again in the same edit also starts from the default, not from the
+value it replaced. **Reset assembly label** returns
+every setting to its default. The canvas previews `REF` at the resolved
+position, rotation and size on the fabrication layer. The settings are an
+optional record: changing them leaves the authoring format unchanged, and
+exports write [`pcbcraft-footprint/22`](footprint-schema.md#assembly-label).
+Live MCP sets them with the `app.library_edit` `metadata` action's optional
+`assembly_label` member. Omitting it keeps the current settings, while `null`
+or `{}` resets them to the defaults. An object sets the settings with the members
+and limits of the published record: `position` and `size` must be objects rather than
+positional lists, and `rotation` takes whole degrees 0 to 359. Unlike the published record, the edit accepts an empty object.
+
 Footprints support SMD/plated through-hole rectangular, rounded, circular and oval
 pads. Pad numbers accept the same 1–8 alphanumeric/`+`/`-`/`_` spelling as terminal
 identifiers. Through-hole selection supplies a drill default and validates a
@@ -231,15 +247,9 @@ leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
 Export Native Definition writes a new standalone file. Exports and new
-published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols.
-Footprints use [`pcbcraft-footprint/7`](footprint-schema.md) for ordinary
-footprints, `pcbcraft-footprint/8` for opposite-face copper lands,
-`pcbcraft-footprint/9` for per-layer pad stacks, `pcbcraft-footprint/10` for
-convex polygon pads, `pcbcraft-footprint/14` for extended user-layer and cutout
-records, `pcbcraft-footprint/15` for windowed paste openings, and
-`pcbcraft-footprint/16` when a footprint carries courtyard height bands or
-`courtyard_required: true`; removing courtyard metadata returns the next
-export to the lowest format needed for its remaining features. Older published and project-pinned revisions
+published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
+[`pcbcraft-footprint/22`](footprint-schema.md) for footprints, including after
+optional records are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through

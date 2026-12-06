@@ -422,7 +422,8 @@ impl PcbApp {
         }
     }
 
-    /// A native library form is metadata, followed by a host-owned unused-folder selection.
+    /// A native library form is metadata, followed by a host-owned folder selection: an empty
+    /// folder becomes the library and an occupied one is refused.
     pub(crate) fn new_library_dialog(&mut self, ctx: &Context, mut draft: NewLibrary) {
         let mut valid = engine::new_library(&draft.id, &draft.name, &draft.license);
         if valid.is_ok() && self.session.libraries().inspect().as_array().into_iter().flatten().any(|source| source["library"] == draft.id) {
@@ -454,7 +455,7 @@ impl PcbApp {
         );
         if action.primary {
             let result = engine::new_library(&draft.id, &draft.name, &draft.license)
-                .and_then(|manifest| self.create_native_library(ctx, manifest, &draft.id, draft.return_to.clone()));
+                .and_then(|manifest| self.create_native_library(ctx, manifest, draft.return_to.clone()));
             if let Err(error) = result {
                 draft.error = Some(error);
                 self.dialog = Dialog::NewLibrary(draft);
@@ -576,17 +577,13 @@ impl PcbApp {
         }
     }
 
-    /// Start one create worker after validating capacity; cancellation registers nothing.
-    pub(crate) fn create_native_library(
-        &mut self,
-        ctx: &Context,
-        manifest: String,
-        folder_name: &str,
-        return_to: Option<Box<Draft>>,
-    ) -> Result<(), String> {
+    /// Start one create worker after validating capacity. The worker asks for a folder: an empty
+    /// one becomes the library, an occupied one is refused with nothing written, and cancelling
+    /// the picker registers nothing.
+    pub(crate) fn create_native_library(&mut self, ctx: &Context, manifest: String, return_to: Option<Box<Draft>>) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (ctx, manifest, folder_name, return_to);
+            let _ = (ctx, manifest, return_to);
             Err("Native library creation is desktop-only.".into())
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -600,9 +597,10 @@ impl PcbApp {
             }
             let source = self.library_sources.next_source(&self.session);
             let generation = self.session.libraries().generation();
-            let name = folder_name.to_owned();
             let result = self.library_editors.publisher.start(ctx, move |_| {
-                let Some(path) = rfd::FileDialog::new().set_title("Create library in a new folder").set_file_name(name).save_file() else {
+                // A folder picker, so an empty folder the person picks becomes the library itself
+                // and a new one can be made in the picker (#728); `create` refuses occupied folders.
+                let Some(path) = rfd::FileDialog::new().set_title("Choose an empty folder for the new library").pick_folder() else {
                     return Ok(Completion::Cancelled(return_to));
                 };
                 let locator = path.to_str().filter(|s| s.len() <= 4096).ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();

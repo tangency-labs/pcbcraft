@@ -574,19 +574,19 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// Format 16 carries courtyard height bands and requirement flags alongside pad stacks; older
-/// formats refuse courtyard metadata and format 16 requires it.
+/// Format 22 carries optional courtyard height bands, requirement flags, assembly labels and
+/// pad stacks; format 21 and earlier formats refuse courtyard metadata.
 #[test]
-fn courtyard_height_format_sixteen_is_checked() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::board::definition::{Artwork, COURTYARD_HEIGHT_FORMAT, GraphicPurpose};
+fn courtyard_height_format_twenty_two_is_checked() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{ASSEMBLY_LABEL_FORMAT, Artwork, GraphicPurpose};
     use crate::library_graphics::{Fill, Geometry, Graphic};
 
     let mut fixture = fixture();
     let catalog = Catalog::default();
 
-    let mut v16: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    v16["format"] = json!(COURTYARD_HEIGHT_FORMAT);
-    v16["courtyard_required"] = json!(true);
+    let mut v22: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v22["format"] = json!(CURRENT_FORMAT);
+    v22["courtyard_required"] = json!(true);
     let geometry = Geometry::Rectangle { min: Point { x_nm: -1_000_000, y_nm: -1_000_000 }, max: Point { x_nm: 1_000_000, y_nm: 1_000_000 } };
     let artwork = Artwork {
         purpose: GraphicPurpose::Courtyard,
@@ -594,27 +594,65 @@ fn courtyard_height_format_sixteen_is_checked() -> Result<(), Box<dyn std::error
         height_min_nm: Some(0),
         height_max_nm: Some(2_000_000),
     };
-    v16["artwork"] = serde_json::to_value(vec![artwork])?;
-    let v16_docs = edited(&fixture, |_| v16.to_string());
-    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v16_docs}))?["findings"], json!([]));
+    v22["artwork"] = serde_json::to_value(vec![artwork])?;
+    let v22_docs = edited(&fixture, |_| v22.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v22_docs}))?["findings"], json!([]));
 
-    let mut v16_stack = v16.clone();
-    v16_stack["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
-    let v16_stack_docs = edited(&fixture, |_| v16_stack.to_string());
-    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v16_stack_docs}))?["findings"], json!([]));
+    let mut v22_stack = v22.clone();
+    v22_stack["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let v22_stack_docs = edited(&fixture, |_| v22_stack.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v22_stack_docs}))?["findings"], json!([]));
 
-    let mut v16_missing: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    v16_missing["format"] = json!(COURTYARD_HEIGHT_FORMAT);
-    assert_eq!(
-        Capture::from_documents(&edited(&fixture, |_| v16_missing.to_string()), &catalog),
-        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: COURTYARD_HEIGHT_FORMAT.into() })
-    );
+    let mut v22_plain: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v22_plain["format"] = json!(CURRENT_FORMAT);
+    let v22_plain_docs = edited(&fixture, |_| v22_plain.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v22_plain_docs}))?["findings"], json!([]));
 
-    let mut older = v16;
-    older["format"] = json!(CURRENT_FORMAT);
+    let mut older = v22;
+    older["format"] = json!(ASSEMBLY_LABEL_FORMAT);
     assert_eq!(
         Capture::from_documents(&edited(&fixture, |_| older.to_string()), &catalog),
-        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: CURRENT_FORMAT.into() })
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ASSEMBLY_LABEL_FORMAT.into() })
+    );
+    Ok(())
+}
+
+/// Footprint formats 21 and 22 accept optional assembly label settings and per-layer pad stacks;
+/// earlier footprint formats refuse `assembly_label`.
+#[test]
+fn transported_footprint_assembly_label_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{ASSEMBLY_LABEL_FORMAT, LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT};
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    for format in [ASSEMBLY_LABEL_FORMAT, CURRENT_FORMAT] {
+        let mut current: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        current["format"] = json!(format);
+        current["assembly_label"] = json!({"rotation": 90});
+        current["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+        let current_docs = edited(&fixture, |_| current.to_string());
+        assert_eq!(fixture.session.execute(CHECK, &json!({"documents":current_docs}))?["findings"], json!([]));
+    }
+
+    let mut current: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    current["format"] = json!(CURRENT_FORMAT);
+    current["assembly_label"] = json!({"rotation": 90});
+    current["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+
+    let mut v9 = current.clone();
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+
+    let mut v7 = current;
+    v7["format"] = json!(ORIENTATION_FORMAT);
+    v7["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("pad_stack");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v7.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ORIENTATION_FORMAT.into() })
     );
     Ok(())
 }

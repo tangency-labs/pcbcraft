@@ -39,6 +39,76 @@ class FootprintSchemaTests(unittest.TestCase):
         for invalid in ([], None, [dict(hole, number="1")], [dict(hole, diameter_nm=0)], [hole] * 129):
             self.assertFalse(validator.is_valid(dict(value, non_plated_holes=invalid)))
 
+    def test_assembly_label_is_optional_in_format_21(self):
+        """Accept format 21 with or without assembly label settings and keep the record closed."""
+        schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (4, 5, 6, 7, 8, 9, 10, 14, 15, 21)]
+        registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in [self.schema, *schemas])
+        validator = Draft202012Validator(schemas[-1], registry=registry)
+        value = dict(self.definition, format="pcbcraft-footprint/21")
+        validator.validate(value)
+        orientation = {"polarized": True, "pin_1": value["pads"][0]["number"], "zero": "ipc-7351"}
+        validator.validate(dict(value, orientation=orientation, assembly_label={"rotation": 90}))
+        stacked = copy.deepcopy(value)
+        stacked["pads"][0]["pad_stack"] = {"mounting_mask": {"kind": "omitted"}}
+        validator.validate(dict(stacked, assembly_label={"rotation": 90}))
+        self.assertFalse(validator.is_valid(dict(value, orientation={"polarized": True, "zero": "unknown"})))
+        v7 = Draft202012Validator(schemas[3], registry=registry)
+        earlier = dict(value, format="pcbcraft-footprint/7", orientation=orientation)
+        v7.validate(earlier)
+        self.assertFalse(v7.is_valid(dict(earlier, assembly_label={"rotation": 90})))
+        v9 = Draft202012Validator(schemas[5], registry=registry)
+        earlier_v9 = dict(stacked, format="pcbcraft-footprint/9")
+        v9.validate(earlier_v9)
+        self.assertFalse(v9.is_valid(dict(earlier_v9, assembly_label={"rotation": 90})))
+        polygon = copy.deepcopy(value)
+        polygon["pads"][0].pop("corner_radius_nm", None)
+        polygon["pads"][0]["shape"] = {"polygon": {"points": [
+            {"x_nm": -200, "y_nm": -200}, {"x_nm": 200, "y_nm": -200}, {"x_nm": 0, "y_nm": 200},
+        ], "stroke_nm": 0}}
+        validator.validate(dict(polygon, assembly_label={"rotation": 90}))
+        v10 = Draft202012Validator(schemas[6], registry=registry)
+        earlier_v10 = dict(polygon, format="pcbcraft-footprint/10")
+        v10.validate(earlier_v10)
+        self.assertFalse(v10.is_valid(dict(earlier_v10, assembly_label={"rotation": 90})))
+        slot = {"center": {"x_nm": 0, "y_nm": 2000000}, "width_nm": 1000000, "length_nm": 3000000, "rotation_mdeg": 0}
+        validator.validate(dict(value, mechanical_slots=[slot], assembly_label={"rotation": 90}))
+        v14 = Draft202012Validator(schemas[7], registry=registry)
+        earlier_v14 = dict(value, format="pcbcraft-footprint/14", mechanical_slots=[slot])
+        v14.validate(earlier_v14)
+        self.assertFalse(v14.is_valid(dict(earlier_v14, assembly_label={"rotation": 90})))
+        opposite = copy.deepcopy(earlier_v14)
+        opposite["pads"][0]["opposite_copper"] = {"width_nm": 300000, "height_nm": 300000, "rotation": 0, "shape": "rectangle"}
+        v14.validate(opposite)
+        self.assertFalse(validator.is_valid(dict(opposite, format="pcbcraft-footprint/21")))
+        groups = [{"id": "bridge", "pads": [pad["number"] for pad in value["pads"][:2]]}]
+        for key in ("net_ties", "jumper_groups"):
+            v14.validate(dict(value, format="pcbcraft-footprint/14", **{key: groups}))
+            validator.validate(dict(value, assembly_label={"rotation": 90}, **{key: groups}))
+            self.assertFalse(validator.is_valid(dict(value, **{key: []})))
+        asset = {"id": "photo", "sha256": "0" * 64, "media_type": "image/png", "storage": "library_relative", "path": "images/photo.png"}
+        image = {"asset": "photo", "center": {"x_nm": 0, "y_nm": 0}, "width_nm": 2000000, "height_nm": 4000000}
+        bare = {key: item for key, item in value.items() if key not in ("artwork", "silkscreen")}
+        image_only = dict(bare, pads=[], graphics=[], assets=[asset], reference_images=[image])
+        v14.validate(dict(image_only, format="pcbcraft-footprint/14"))
+        validator.validate(image_only)
+        self.assertFalse(validator.is_valid(dict(bare, pads=[], graphics=[], assets=[asset])))
+        size = {"height_nm": 800000, "stroke_width_nm": 120000}
+        for label in ({"size": size}, {"rotation": 90}, {"position": {"x_nm": 0, "y_nm": 0}},
+                      {"position": {"x_nm": 300000, "y_nm": -200000}, "rotation": 359, "size": size}):
+            validator.validate(dict(value, assembly_label=label))
+        self.assertFalse(self.validator.is_valid(dict(self.definition, assembly_label={"rotation": 90})))
+        for invalid in (
+            {},
+            None,
+            {"text": "R1"},
+            {"rotation": 360},
+            {"rotation": -1},
+            {"position": {"x_nm": 100000001, "y_nm": 0}},
+            {"size": {"height_nm": 0, "stroke_width_nm": 1}},
+            {"size": {"height_nm": 10000001, "stroke_width_nm": 1}},
+        ):
+            self.assertFalse(validator.is_valid(dict(value, assembly_label=invalid)))
+
     def test_format_6_schema_accepts_any_supported_mix(self):
         """Historical format 6 reads any supported pad and hole mix while format 5 keeps its slot rule."""
         npth, slots, current = [
@@ -66,26 +136,25 @@ class FootprintSchemaTests(unittest.TestCase):
         self.assertFalse(historical.is_valid(dict(plain, format="pcbcraft-footprint/5")))
 
     def test_courtyard_heights_require_new_format_and_courtyard_purpose(self):
-        """Accept bounded courtyard bands and the courtyard flag only in format 16."""
-        names = tuple(f"footprint-v{n}" for n in (1, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16))
+        """Accept bounded courtyard bands and the courtyard flag only in format 22."""
+        names = tuple(f"footprint-v{n}" for n in (1, 4, 5, 6, 7, 8, 9, 10, 14, 15, 21, 22))
         schemas = [json.loads((ROOT / f"docs/schemas/{name}.schema.json").read_text()) for name in names]
         registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
         by_fmt = {schema["properties"]["format"]["const"]: Draft202012Validator(schema, registry=registry) for schema in schemas}
-        validator = by_fmt["pcbcraft-footprint/16"]
+        validator = by_fmt["pcbcraft-footprint/22"]
         square = {"type": "rectangle", "min": {"x_nm": -1000000, "y_nm": -1000000}, "max": {"x_nm": 1000000, "y_nm": 1000000}}
         courtyard = {"purpose": "courtyard", "graphic": {"geometry": square, "stroke_nm": 50000, "fill": "none"}}
         banded = dict(courtyard, height_min_nm=0, height_max_nm=1200000)
-        plain = dict(self.definition, format="pcbcraft-footprint/16")
-        value = dict(plain, artwork=[banded, dict(courtyard, height_min_nm=1200000)], orientation={"polarized": False})
+        plain = dict(self.definition, format="pcbcraft-footprint/22")
+        value = dict(plain, artwork=[banded, dict(courtyard, height_min_nm=1200000)], orientation={"polarized": False}, assembly_label={"rotation": 90})
+        validator.validate(plain)
         validator.validate(value)
         validator.validate(dict(plain, courtyard_required=True))
-        # Format 16 requires courtyard_required: true or at least one courtyard height band.
-        self.assertFalse(validator.is_valid(plain))
         self.assertFalse(validator.is_valid(dict(plain, courtyard_required=False)))
         self.assertFalse(validator.is_valid(dict(plain, courtyard_required=None)))
         historical = by_fmt["pcbcraft-footprint/7"]
         self.assertFalse(historical.is_valid(dict(value, format="pcbcraft-footprint/7")))
-        for fmt in ("pcbcraft-footprint/8", "pcbcraft-footprint/9", "pcbcraft-footprint/10", "pcbcraft-footprint/14", "pcbcraft-footprint/15"):
+        for fmt in ("pcbcraft-footprint/8", "pcbcraft-footprint/9", "pcbcraft-footprint/10", "pcbcraft-footprint/14", "pcbcraft-footprint/15", "pcbcraft-footprint/21"):
             self.assertFalse(by_fmt[fmt].is_valid(dict(value, format=fmt)))
         hole = {"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 1000000}
         slot_pad = dict(plain["pads"][0], copper="all_copper",
@@ -112,6 +181,7 @@ class FootprintSchemaTests(unittest.TestCase):
             ("pcbcraft-footprint/8", dict(header, format="pcbcraft-footprint/8", pads=[header["pads"][0], opp_pad])),
             ("pcbcraft-footprint/9", dict(plain, format="pcbcraft-footprint/9", pads=[stacked_pad, plain["pads"][1]])),
             ("pcbcraft-footprint/15", dict(plain, format="pcbcraft-footprint/15", pads=[windowed_pad, plain["pads"][1]])),
+            ("pcbcraft-footprint/21", dict(plain, format="pcbcraft-footprint/21")),
         )
         for fmt, base in historical_bases:
             old_validator = by_fmt[fmt]
@@ -120,6 +190,7 @@ class FootprintSchemaTests(unittest.TestCase):
                 self.assertFalse(old_validator.is_valid(dict(base, courtyard_required=flag)))
         validator.validate(dict(value, pads=[stacked_pad, plain["pads"][1]]))
         validator.validate(dict(value, pads=[windowed_pad, plain["pads"][1]]))
+        self.assertFalse(validator.is_valid(dict(header, format="pcbcraft-footprint/22", pads=[header["pads"][0], opp_pad])))
         for invalid in (
             dict(banded, purpose="silkscreen"),
             dict(banded, height_min_nm=-1),
@@ -134,6 +205,7 @@ class FootprintSchemaTests(unittest.TestCase):
         validator.validate(dict(plain, graphics=[banded_rectangle]))
         validator.validate(dict(plain, graphics=[dict(rectangle, height_min_nm=1000000.0, height_max_nm=2000000.0)]))
         self.assertFalse(historical.is_valid(dict(plain, format="pcbcraft-footprint/7", graphics=[banded_rectangle])))
+        self.assertFalse(by_fmt["pcbcraft-footprint/21"].is_valid(dict(plain, format="pcbcraft-footprint/21", graphics=[banded_rectangle])))
         for invalid in (
             dict(banded_rectangle, purpose="silkscreen"),
             dict(banded_rectangle, height_min_nm=-1),
@@ -478,7 +550,7 @@ class Footprint14CandidateTests(unittest.TestCase):
         self.assertNotEqual(self.check(document, enable=False).returncode, 0)
 
     def test_native_footprint_windowed_paste_openings(self):
-        """Accept 2 to 64 simple paste openings per face in format 15 only, never beside a single opening."""
+        """Accept 2 to 64 simple paste openings per face in format 15 (format 21 is tested below), never beside a single opening."""
         document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
         window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
                   "offset": {"x_nm": -130000, "y_nm": 0}}
@@ -500,6 +572,29 @@ class Footprint14CandidateTests(unittest.TestCase):
         ):
             document["pads"][0]["pad_stack"] = invalid
             self.assertNotEqual(self.check(document, enable=False).returncode, 0, invalid)
+
+    def test_format_21_accepts_windowed_paste_openings_without_requiring_them(self):
+        """Formats 21 and 22 carry the format 15 paste openings as optional pad stack members with the same limits."""
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
+                  "offset": {"x_nm": -130000, "y_nm": 0}}
+        for fmt in ("pcbcraft-footprint/21", "pcbcraft-footprint/22"):
+            doc = copy.deepcopy(document)
+            doc["format"] = fmt
+            result = self.check(doc, enable=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stack = doc["pads"][0]["pad_stack"] = {
+                "mounting_paste_openings": [window, dict(window, offset={"x_nm": 130000, "y_nm": 0})],
+            }
+            result = self.check(dict(doc, assembly_label={"rotation": 90}), enable=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for invalid in (
+                {"mounting_paste_openings": [window]},
+                {"mounting_paste_openings": [window] * 65},
+                dict(stack, mounting_paste={"kind": "omitted"}),
+            ):
+                doc["pads"][0]["pad_stack"] = invalid
+                self.assertNotEqual(self.check(doc, enable=False).returncode, 0, invalid)
 
     def test_native_footprint_windowed_paste_needs_same_face_copper(self):
         """Mirror the engine: windows need copper on their own face, so no omitted same-face override and no opposite list on a component-side pad."""
