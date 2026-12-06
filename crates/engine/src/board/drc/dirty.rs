@@ -350,9 +350,13 @@ fn same_contour(left: &Contour, right: &Contour) -> bool {
     left == right
 }
 
-/// Compare two matched objects by footprint, layers, mechanical flag, and via drill size.
+/// Compare two matched objects by geometry, layers, mechanical flag, clearance and via drill size.
 fn object_changed(before: &Object, after: &Object, before_vias: &BTreeMap<String, i64>, after_vias: &BTreeMap<String, i64>) -> bool {
-    if !same_contour(&before.contour, &after.contour) || before.layers != after.layers || before.mechanical != after.mechanical {
+    if !same_contour(&before.contour, &after.contour)
+        || before.layers != after.layers
+        || before.mechanical != after.mechanical
+        || before.local_clearance_nm != after.local_clearance_nm
+    {
         return true;
     }
     before.kind == ObjectKind::Via && before_vias.get(&before.name) != after_vias.get(&after.name)

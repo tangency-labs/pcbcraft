@@ -1,5 +1,5 @@
 {
-  "format": "pcbcraft-board/15",
+  "format": "pcbcraft-board/59",
   "setup": {
     "layers": [
     {"id":"0a692149-7896-4205-b29b-9f1909999a2e","name":"Back mask","purpose":"mask","side":"back"}
@@ -54,10 +54,10 @@
     }
   },
   "baseline": {
-    "format": "pcbcraft-board-baseline/1",
+    "format": "pcbcraft-board-baseline/4",
     "project": "19c9b4d6-180f-4c57-bcd1-1b9fd1ababd3",
     "board": "8debb428-8ca1-4d03-8435-8eec9ed98c8f",
-    "source": {"capture_id":"7808d3b6-9db6-4b83-a428-eb675846f76d","content_digest":"3492032e6e6c6f26af7e3636eaf2b1f424e70aa59ffb1a8cf3c608ced81d47af"},
+    "source": {"capture_id":"3fc7fce1-d6d3-431d-b079-75f5e3d65a33","content_digest":"347c911bef663c70ee70b9359a884487c4de532715e389d412b95bf3e12bdeb1"},
     "components": {
       "2":{"library":"basic-components","definition":"connector","revision":4,"reference":"J1","value":"3.3 V input","terminals":["1","2"],"package":{"library":"basic-components","definition":"header-1x02-254","revision":3,"mapping":{"1":"1","2":"2"}}}
       ,
@@ -67,13 +67,13 @@
       ,
       "9":{"library":"basic-components","definition":"led","revision":2,"reference":"D1","value":"Green","terminals":["1","2"],"package":{"library":"basic-components","definition":"led-0402","revision":4,"mapping":{"1":"2","2":"1"}}}
       ,
-      "11":{"library":"basic-components","definition":"npn","revision":1,"reference":"Q1","value":"PMBT3904","terminals":["1","2","3"],"package":{"library":"basic-components","definition":"sot23","revision":4,"mapping":{"1":"1","2":"2","3":"3"}}}
+      "11":{"library":"basic-components","definition":"npn","revision":1,"reference":"Q1","value":"PMBT3904","terminals":["1","2","3"],"package":{"library":"basic-components","definition":"sot23","revision":5,"mapping":{"1":"1","2":"2","3":"3"}}}
       ,
       "14":{"library":"basic-components","definition":"resistor","revision":3,"reference":"R2","value":"470","terminals":["1","2"],"package":{"library":"basic-components","definition":"resistor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
       ,
       "16":{"library":"basic-components","definition":"led","revision":2,"reference":"D2","value":"Amber","terminals":["1","2"],"package":{"library":"basic-components","definition":"led-0402","revision":4,"mapping":{"1":"2","2":"1"}}}
       ,
-      "18":{"library":"basic-components","definition":"npn","revision":1,"reference":"Q2","value":"PMBT3904","terminals":["1","2","3"],"package":{"library":"basic-components","definition":"sot23","revision":4,"mapping":{"1":"1","2":"2","3":"3"}}}
+      "18":{"library":"basic-components","definition":"npn","revision":1,"reference":"Q2","value":"PMBT3904","terminals":["1","2","3"],"package":{"library":"basic-components","definition":"sot23","revision":5,"mapping":{"1":"1","2":"2","3":"3"}}}
       ,
       "20":{"library":"basic-components","definition":"resistor-iec","revision":1,"reference":"R3","value":"100k","terminals":["1","2"],"package":{"library":"basic-components","definition":"resistor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
       ,
@@ -88,21 +88,21 @@
       "30":{"library":"basic-components","definition":"capacitor","revision":3,"reference":"C4","value":"10uF","terminals":["1","2"],"package":{"library":"basic-components","definition":"capacitor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
     },
     "nets": [
-      {"terminals":[{"component":2,"terminal":"1"},{"component":7,"terminal":"1"},{"component":14,"terminal":"1"},{"component":20,"terminal":"1"},{"component":22,"terminal":"1"},{"component":28,"terminal":"1"},{"component":30,"terminal":"1"}],"names":["+3V3"]}
+      {"display_name":"+3V3","terminals":[{"component":2,"terminal":"1"},{"component":7,"terminal":"1"},{"component":14,"terminal":"1"},{"component":20,"terminal":"1"},{"component":22,"terminal":"1"},{"component":28,"terminal":"1"},{"component":30,"terminal":"1"}],"names":["+3V3"]}
       ,
-      {"terminals":[{"component":2,"terminal":"2"},{"component":11,"terminal":"2"},{"component":18,"terminal":"2"},{"component":28,"terminal":"2"},{"component":30,"terminal":"2"}],"names":["GND"]}
+      {"display_name":"GND","terminals":[{"component":2,"terminal":"2"},{"component":11,"terminal":"2"},{"component":18,"terminal":"2"},{"component":28,"terminal":"2"},{"component":30,"terminal":"2"}],"names":["GND"]}
       ,
-      {"terminals":[{"component":5,"terminal":"1"},{"component":9,"terminal":"2"},{"component":11,"terminal":"3"},{"component":24,"terminal":"1"}],"names":["COL_A"]}
+      {"display_name":"COL_A","terminals":[{"component":5,"terminal":"1"},{"component":9,"terminal":"2"},{"component":11,"terminal":"3"},{"component":24,"terminal":"1"}],"names":["COL_A"]}
       ,
-      {"terminals":[{"component":5,"terminal":"2"},{"component":16,"terminal":"2"},{"component":18,"terminal":"3"},{"component":26,"terminal":"1"}],"names":["COL_B"]}
+      {"display_name":"COL_B","terminals":[{"component":5,"terminal":"2"},{"component":16,"terminal":"2"},{"component":18,"terminal":"3"},{"component":26,"terminal":"1"}],"names":["COL_B"]}
       ,
-      {"terminals":[{"component":7,"terminal":"2"},{"component":9,"terminal":"1"}],"names":["LED_A"]}
+      {"display_name":"LED_A","terminals":[{"component":7,"terminal":"2"},{"component":9,"terminal":"1"}],"names":["LED_A"]}
       ,
-      {"terminals":[{"component":11,"terminal":"1"},{"component":20,"terminal":"2"},{"component":26,"terminal":"2"}],"names":["BASE_A"]}
+      {"display_name":"BASE_A","terminals":[{"component":11,"terminal":"1"},{"component":20,"terminal":"2"},{"component":26,"terminal":"2"}],"names":["BASE_A"]}
       ,
-      {"terminals":[{"component":14,"terminal":"2"},{"component":16,"terminal":"1"}],"names":["LED_B"]}
+      {"display_name":"LED_B","terminals":[{"component":14,"terminal":"2"},{"component":16,"terminal":"1"}],"names":["LED_B"]}
       ,
-      {"terminals":[{"component":18,"terminal":"1"},{"component":22,"terminal":"2"},{"component":24,"terminal":"2"}],"names":["BASE_B"]}
+      {"display_name":"BASE_B","terminals":[{"component":18,"terminal":"1"},{"component":22,"terminal":"2"},{"component":24,"terminal":"2"}],"names":["BASE_B"]}
     ]
   },
   "graphics": {
@@ -391,6 +391,48 @@
     ,
     {"id":"c36ef9cb-b389-40c9-9065-74245e8cb82f","at":{"x_nm":-8000000,"y_nm":4000000},"diameter_nm":600000,"drill_nm":300000}
   ],
+  "assignments": [
+    {"component":2,"library":"basic-components","definition":"header-1x02-254","definition_revision":3,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":5,"library":"basic-components","definition":"header-1x02-254","definition_revision":3,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":7,"library":"basic-components","definition":"resistor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":9,"library":"basic-components","definition":"led-0402","definition_revision":4,"mapping":{"1":"2","2":"1"}}
+
+    ,
+    {"component":11,"library":"basic-components","definition":"sot23","definition_revision":5,"mapping":{"1":"1","2":"2","3":"3"}}
+
+    ,
+    {"component":14,"library":"basic-components","definition":"resistor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":16,"library":"basic-components","definition":"led-0402","definition_revision":4,"mapping":{"1":"2","2":"1"}}
+
+    ,
+    {"component":18,"library":"basic-components","definition":"sot23","definition_revision":5,"mapping":{"1":"1","2":"2","3":"3"}}
+
+    ,
+    {"component":20,"library":"basic-components","definition":"resistor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":22,"library":"basic-components","definition":"resistor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":24,"library":"basic-components","definition":"capacitor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":26,"library":"basic-components","definition":"capacitor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":28,"library":"basic-components","definition":"capacitor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":30,"library":"basic-components","definition":"capacitor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+  ],
   "footprints": [
     {"id":121,"component":2,"definition":"header-1x02-254","definition_revision":3,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":-15000000,"y_nm":9000000}
 
@@ -410,10 +452,10 @@
     {"id":129,"component":14,"definition":"resistor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":9000000,"y_nm":-6000000,"rotation":90}
 
     ,
-    {"id":131,"component":11,"definition":"sot23","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2","3":"3"},"x_nm":-6000000,"y_nm":1000000,"reference_offset":{"x_nm":-2400000,"y_nm":0}}
+    {"id":131,"component":11,"definition":"sot23","definition_revision":5,"library":"basic-components","mapping":{"1":"1","2":"2","3":"3"},"x_nm":-6000000,"y_nm":1000000,"reference_offset":{"x_nm":-2400000,"y_nm":0}}
 
     ,
-    {"id":133,"component":18,"definition":"sot23","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2","3":"3"},"x_nm":6000000,"y_nm":1000000,"reference_offset":{"x_nm":2400000,"y_nm":0}}
+    {"id":133,"component":18,"definition":"sot23","definition_revision":5,"library":"basic-components","mapping":{"1":"1","2":"2","3":"3"},"x_nm":6000000,"y_nm":1000000,"reference_offset":{"x_nm":2400000,"y_nm":0}}
 
     ,
     {"id":135,"component":20,"definition":"resistor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":-3000000,"y_nm":-5000000,"rotation":90}

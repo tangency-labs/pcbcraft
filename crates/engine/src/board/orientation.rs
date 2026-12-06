@@ -9,19 +9,19 @@
 //! neither gets one warning.
 use super::{
     Footprint,
-    definition::{CopperBinding, FootprintDefinition, GraphicPurpose, Key, PadShape, RectPad},
+    definition::{CopperBinding, FootprintDefinition, GraphicPurpose, Key, PadShape},
     fabrication::DEFAULT_SILK_NM,
-    silkscreen::{self, Settings},
+    silkscreen::Settings,
     view::BoardView,
 };
 use crate::{
     CommandError, Session,
     library_graphics::{Fill, Geometry},
-    schematic::{Point, TextAlign},
+    schematic::TextAlign,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Report polarized packages whose placement orientation cannot be checked. Edits nothing.
 pub const CHECK_ASSEMBLY: &str = "pcb.check_assembly";
@@ -67,39 +67,6 @@ impl Frame {
     fn point(&self, x: i64, y: i64) -> Doubled {
         (2 * i128::from(x) - self.pivot.0, 2 * i128::from(y) - self.pivot.1)
     }
-
-    /// The same doubled offset as a board point, for the shared silkscreen clipping. Definition
-    /// offsets are bounded far below a quarter of the `i64` range, so the value always fits.
-    fn local(&self, point: Point) -> Point {
-        let (x, y) = self.point(point.x_nm, point.y_nm);
-        Point { x_nm: x as i64, y_nm: y as i64 }
-    }
-
-    /// The definition's lands scaled into the doubled frame, for clipping in that frame.
-    fn pads(&self, definition: &FootprintDefinition) -> Vec<RectPad> {
-        definition
-            .pads
-            .iter()
-            .map(|pad| RectPad { center: self.local(pad.center), width_nm: 2 * pad.width_nm, height_nm: 2 * pad.height_nm, ..pad.clone() })
-            .collect()
-    }
-}
-
-/// Clip silkscreen centerlines in the doubled frame exactly as the board does, with the
-/// clearance and the stroke that sets the clipping margin both doubled to match. Clipping
-/// about the pivot keeps a drawing that is symmetric on the board symmetric here. Return the
-/// visible nonzero segments, and whether clipping removed any part of the paths.
-fn clipped(paths: Vec<Vec<Point>>, pads: &[RectPad], style: Settings, stroke_nm: i64) -> (Vec<(Doubled, Doubled)>, bool) {
-    let whole: Vec<_> = paths.iter().flat_map(|path| path.windows(2).filter(|pair| pair[0] != pair[1]).map(<[Point]>::to_vec)).collect();
-    let style = Settings { stroke_width_nm: 2 * stroke_nm, pad_clearance_nm: 2 * style.pad_clearance_nm, ..style };
-    // Clipping returns visible polylines; compare and report them as nonzero segments.
-    let visible: Vec<_> = silkscreen::clipped(paths, pads, style)
-        .iter()
-        .flat_map(|path| path.windows(2).filter(|pair| pair[0] != pair[1]).map(<[Point]>::to_vec).collect::<Vec<_>>())
-        .collect();
-    let changed = visible != whole;
-    let doubled = |point: Point| (i128::from(point.x_nm), i128::from(point.y_nm));
-    (visible.into_iter().map(|pair| (doubled(pair[0]), doubled(pair[1]))).collect(), changed)
 }
 
 /// Put a rectangle's size and rotation in one form: width at most height, and the rotation
@@ -112,24 +79,32 @@ fn rectangle_form(width: i64, height: i64, rotation: u32) -> (i64, i64, u32) {
 /// A plated opening's finished width, length and axis in millidegrees modulo a half turn.
 type OpeningForm = (i64, i64, u32);
 
-/// One land, including the shape and orientation of its copper and any plated opening.
-type PadForm = (Doubled, u8, u8, Option<OpeningForm>, i64, (i64, i64, u32));
+/// The comparable shape and orientation of copper and any plated opening.
+type CopperForm = (u8, u8, Option<OpeningForm>, i64, (i64, i64, u32), Vec<(i64, i64)>);
+
+/// Analytic lands contribute their centers, with their copper form left unresolved.
+type PadForm = (Doubled, Option<CopperForm>);
 
 /// Return every land of the definition turned by `q` quarter turns about the frame's pivot,
 /// sorted by form, with its pad number. Circles and equal-dimension ovals share a contour
-/// and ignore rotation; other shapes add the turn.
+/// and ignore rotation. Analytic outlines only contribute the center to this comparison.
 fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> Vec<(PadForm, &'d str)> {
     let mut forms: Vec<_> = definition
         .pads
         .iter()
         .map(|pad| {
             const CIRCULAR: u8 = 2;
+            let center = turn(frame.point(pad.center.x_nm, pad.center.y_nm), q);
             let shape = match pad.shape {
                 PadShape::Rectangle => 0,
                 PadShape::RoundedRectangle => 1,
                 PadShape::Circle => CIRCULAR,
                 PadShape::Oval if pad.width_nm == pad.height_nm => CIRCULAR,
                 PadShape::Oval => 3,
+                PadShape::Polygon { .. } => 4,
+                PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+                    return ((center, None), pad.number.as_str());
+                }
             };
             let copper = match pad.copper {
                 CopperBinding::ComponentSide => 0,
@@ -144,19 +119,32 @@ fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> V
                     Some((width, length, axis))
                 },
             );
-            let form = (
-                turn(frame.point(pad.center.x_nm, pad.center.y_nm), q),
-                shape,
-                copper,
-                opening,
-                pad.corner_radius_nm,
-                rectangle_form(pad.width_nm, pad.height_nm, rotation),
-            );
-            (form, pad.number.as_str())
+            let polygon = if let PadShape::Polygon { points, stroke_nm } = &pad.shape {
+                let mut projected: Vec<_> = points.iter().map(|p| super::rotate(p.x_nm, p.y_nm, (rotation % 360) as u16)).collect();
+                projected.sort_unstable();
+                projected.push((*stroke_nm, 0));
+                projected
+            } else {
+                Vec::new()
+            };
+            let form = (shape, copper, opening, pad.corner_radius_nm, rectangle_form(pad.width_nm, pad.height_nm, rotation), polygon);
+            ((center, Some(form)), pad.number.as_str())
         })
         .collect();
     forms.sort();
     forms
+}
+
+/// A change in pad centers or in known copper at a center can distinguish this turn.
+/// Where either pose has analytic copper, shape equality at that center is unknown.
+fn pads_distinguish_turn(base: &[(PadForm, &str)], turned: &[(PadForm, &str)]) -> bool {
+    let uncertain: BTreeSet<_> = base.iter().chain(turned).filter_map(|((center, copper), _)| copper.is_none().then_some(*center)).collect();
+    if uncertain.is_empty() {
+        return base == turned || base.iter().map(|(form, _)| form).ne(turned.iter().map(|(form, _)| form));
+    }
+    base.iter()
+        .map(|((center, copper), _)| (center, copper.as_ref().filter(|_| !uncertain.contains(center))))
+        .ne(turned.iter().map(|((center, copper), _)| (center, copper.as_ref().filter(|_| !uncertain.contains(center)))))
 }
 
 /// One piece of drawing, in a form that is equal exactly when two pieces are drawn alike: the
@@ -272,22 +260,17 @@ fn normalize_marks(inked: Vec<(Ink, Mark)>) -> Vec<(Ink, Mark)> {
 
 /// Collect the silkscreen and fabrication drawing of a definition turned by `q` quarter turns,
 /// each piece with its ink. The assembly drawing comes from the fabrication layer, so a mark
-/// there counts as much as one in the silkscreen. Courtyards mark nothing. Silkscreen paths
-/// and artwork are taken as printed: the board's pad clearance clips them first, so a stroke
-/// that the board removes from the print cannot mark the part.
+/// there counts as much as one in the silkscreen. Courtyards mark nothing. Complete legend
+/// ink is retained; solder-mask clearance is checked separately by board DRC.
 fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings) -> Vec<(Ink, Mark)> {
     let at = |x: i64, y: i64| turn(frame.point(x, y), q);
-    let pads = frame.pads(definition);
-    let closed_path = |points: &[Point], closed: bool| {
-        let mut points: Vec<_> = points.iter().map(|point| frame.local(*point)).collect();
-        if closed && points.first() != points.last() {
-            points.push(points[0]);
-        }
-        points
-    };
-    let paths: Vec<_> = definition.silkscreen.iter().map(|silk| closed_path(&silk.points, silk.closed)).collect();
-    let (visible, _) = clipped(paths, &pads, style, style.stroke_width_nm);
-    let mut inked: Vec<_> = visible.into_iter().map(|(a, b)| ((0, style.stroke_width_nm, 0), segment(turn(a, q), turn(b, q)))).collect();
+    let mut inked = Vec::new();
+    for silk in &definition.silkscreen {
+        let points: Vec<_> = silk.points.iter().map(|point| at(point.x_nm, point.y_nm)).collect();
+        let mut marks = Vec::new();
+        path(&points, silk.closed, &mut marks);
+        inked.extend(marks.into_iter().map(|mark| ((0, style.stroke_width_nm, 0), mark)));
+    }
     for rect in &definition.graphics {
         let Some(layer) = marking_layer(rect.purpose) else { continue };
         let mut marks = Vec::new();
@@ -313,16 +296,6 @@ fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings
             Fill::Solid => 1,
             Fill::Background => 2,
         };
-        if artwork.purpose == GraphicPurpose::Silkscreen {
-            let paths = artwork.graphic.paths().iter().map(|points| closed_path(points, artwork.graphic.closed())).collect();
-            // A clipped drawing is compared by its visible segments; whole ones keep their
-            // exact form below.
-            if let (visible, true) = clipped(paths, &pads, style, artwork.graphic.stroke_nm) {
-                let ink = (layer, artwork.graphic.stroke_nm, fill);
-                inked.extend(visible.into_iter().map(|(a, b)| (ink, segment(turn(a, q), turn(b, q)))));
-                continue;
-            }
-        }
         match &artwork.graphic.geometry {
             Geometry::Line { from, to } => marks.push(segment(at(from.x_nm, from.y_nm), at(to.x_nm, to.y_nm))),
             Geometry::Rectangle { min, max } => {
@@ -364,10 +337,10 @@ fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings
 /// of the pad centres lands every pad on an identical pad and moves at least one pad onto a
 /// differently numbered one. For each such turn the silkscreen or the fabrication drawing must
 /// change under the same turn, as a cathode bar or a pin 1 dot does. Courtyards do not count.
-/// The test is exact: lengths stay integer nanometres.
+/// The test uses exact centers and ordinary pad forms. Where analytic lands make a shape
+/// comparison uncertain, it looks for another pad cue or a printed mark.
 ///
-/// Silkscreen counts as the board prints it with `silkscreen`, its effective settings: a
-/// stroke that pad clearance clips away does not mark the part.
+/// Silkscreen uses the effective board stroke width. Clearance violations belong to board DRC.
 ///
 /// A definition without pads shows nothing and is not marked.
 pub fn orientation_marked(definition: &FootprintDefinition, silkscreen: Settings) -> bool {
@@ -379,10 +352,7 @@ pub fn orientation_marked(definition: &FootprintDefinition, silkscreen: Settings
     let printed = marks(definition, &frame, 0, silkscreen);
     (1..4).all(|q| {
         let turned = pad_forms(definition, &frame, q);
-        if turned.iter().map(|(form, _)| form).ne(base.iter().map(|(form, _)| form)) || turned == base {
-            return true;
-        }
-        marks(definition, &frame, q, silkscreen) != printed
+        pads_distinguish_turn(&base, &turned) || marks(definition, &frame, q, silkscreen) != printed
     })
 }
 
@@ -472,3 +442,49 @@ impl Session {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn mixed_analytic_pads_keep_independent_orientation_cues() {
+    use super::{
+        compound_pad::{Anchor, CompoundPad, Primitive},
+        definition::{RectPad, SilkPath, USER_ARTWORK_FORMAT, basic_components},
+    };
+
+    let mut definition = basic_components("resistor-0402").unwrap().as_ref().clone();
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.silkscreen.clear();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    let point = |x_nm, y_nm| crate::schematic::Point { x_nm, y_nm };
+    let ordinary =
+        RectPad { center: point(-2_000_000, 0), shape: PadShape::Circle, width_nm: 500_000, height_nm: 500_000, ..definition.pads[0].clone() };
+    let right = RectPad { number: "2".into(), center: point(2_000_000, 0), ..ordinary.clone() };
+    let analytic = RectPad {
+        number: "3".into(),
+        center: point(0, 0),
+        shape: PadShape::Compound {
+            geometry: std::sync::Arc::new(CompoundPad {
+                anchor: Anchor::Circle,
+                primitives: vec![Primitive::Circle { center: point(0, 0), end: point(250_000, 0), stroke_nm: 0, filled: true }],
+            }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        },
+        ..ordinary.clone()
+    };
+    definition.pads = vec![ordinary.clone(), right, analytic.clone()];
+    let style = Settings::default();
+    assert!(!orientation_marked(&definition, style), "matched circles remain ambiguous");
+
+    definition.pads[1].shape = PadShape::Rectangle;
+    assert!(orientation_marked(&definition, style), "circle and rectangle distinguish a half turn");
+    definition.pads[1].shape = PadShape::Circle;
+    definition.pads[2].center.y_nm = 3_000_000;
+    assert!(orientation_marked(&definition, style), "asymmetric centers distinguish every turn");
+
+    definition.pads = vec![ordinary, RectPad { center: point(2_000_000, 0), ..analytic }];
+    assert!(!orientation_marked(&definition, style), "a compound land may match the ordinary circle");
+    definition.silkscreen.push(SilkPath { points: vec![point(-3_000_000, -1_000_000), point(-3_000_000, 1_000_000)], closed: false });
+    assert!(orientation_marked(&definition, style), "an asymmetric mark resolves the remaining ambiguity");
+}

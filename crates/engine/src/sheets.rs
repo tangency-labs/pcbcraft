@@ -175,6 +175,48 @@ impl Project {
         }
     }
 
+    /// Find the one sheet holding the symbols of the terminals named by `names` in `params`,
+    /// for a command that addresses symbol terminals without a sheet. Symbol IDs are unique
+    /// across the project and a sheet document has at most one use, so the sheet is the
+    /// terminals' only possible target. Only the symbol part of each terminal is checked here;
+    /// the command still validates the terminal itself on the chosen sheet.
+    ///
+    /// # Errors
+    /// `InvalidParams` when a terminal is malformed, its symbol is on no sheet, the terminals'
+    /// symbols are on different sheets, or a symbol is found on more than one sheet (reported
+    /// as the ambiguous omission it is: `sheet` is then required).
+    pub(crate) fn sheet_for_terminals(&self, params: &Value, names: [&str; 2]) -> Result<SheetTarget, CommandError> {
+        let [first, second] = names;
+        let (first_symbol, sheet) = self.terminal_sheet(params, first)?;
+        let (second_symbol, other) = self.terminal_sheet(params, second)?;
+        if sheet.sheet_id != other.sheet_id {
+            return Err(CommandError::InvalidParams(format!(
+                "`{first}` symbol symbol-{first_symbol} is on sheet \"{}\" and `{second}` symbol symbol-{second_symbol} is on sheet \"{}\"; a wire joins terminals on one sheet",
+                sheet.sheet_name, other.sheet_name
+            )));
+        }
+        Ok(SheetTarget { project: self.id, sheet: sheet.sheet_id })
+    }
+
+    /// Return the symbol ID of the terminal named `name` in `params` and the one sheet holding
+    /// that symbol, using each sheet's sorted placement IDs.
+    ///
+    /// # Errors
+    /// `InvalidParams` when the terminal is malformed, its symbol is on no sheet, or the symbol
+    /// is on more than one sheet, which leaves the omitted `sheet` ambiguous.
+    fn terminal_sheet(&self, params: &Value, name: &str) -> Result<(u64, &SchematicSheet), CommandError> {
+        let terminal = Terminal::parse(&params[name])
+            .ok_or_else(|| CommandError::InvalidParams(format!("`{name}` must reference an existing symbol terminal")))?;
+        let mut holders = self.sheets.iter().filter(|sheet| sheet.symbols.binary_search_by_key(&terminal.symbol, |unit| unit.ordinal).is_ok());
+        let sheet = holders
+            .next()
+            .ok_or_else(|| CommandError::InvalidParams(format!("`{name}` symbol symbol-{} is not on any sheet of the project", terminal.symbol)))?;
+        if holders.next().is_some() {
+            return Err(CommandError::InvalidParams("sheet is required when a project has multiple sheets".into()));
+        }
+        Ok((terminal.symbol, sheet))
+    }
+
     /// All units in project order, used for project-wide physical correspondence and validation.
     pub fn all_symbols(&self) -> impl Iterator<Item = &SymbolPlacement> {
         self.sheets.iter().flat_map(|sheet| sheet.symbols.iter())
@@ -218,21 +260,28 @@ impl Project {
 }
 
 /// Authored schematic geometry takes a sheet target; portable text preparation is independent
-/// of any project/sheet. Logical no-connect intent, sheet lifecycle and board setup remain
+/// of any project/sheet. Logical no-connect intent, the project-wide symbol overlap check,
+/// sheet lifecycle and board setup remain
 /// project operations; their targets do not depend on the current sheet projection.
 pub fn scoped_command(id: &str) -> bool {
-    (id.starts_with("schematic.") && !matches!(id, crate::clipboard_text::LABELS | crate::no_connect::SET | crate::no_connect::CHECK))
+    (id.starts_with("schematic.")
+        && !matches!(id, crate::clipboard_text::LABELS | crate::no_connect::SET | crate::no_connect::CHECK | crate::schematic::overlaps::CHECK))
         || id == PLACE_FOOTPRINT
 }
 
 impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
     /// no-op preserves the exact canonical snapshot and history; success commits once project-wide.
+    /// `schematic.connect_pins` without `sheet` in a multi-sheet project targets the sheet
+    /// holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
         check_params(command, params)?;
         let project = self.open_project()?;
-        let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
+        let target = match params.get("sheet").and_then(Value::as_str) {
+            None if id == CONNECT_PINS && project.sheets.len() > 1 => project.sheet_for_terminals(params, ["from", "to"])?,
+            sheet => project.resolve_sheet(sheet)?,
+        };
         let projected = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
         let mut transaction = Self {
             project: Some(Arc::new(projected)),

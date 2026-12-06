@@ -1,8 +1,12 @@
-name: Prepare release
-run-name: "Prepare release from ${{ github.sha }}"
+name: Release PCBcraft
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release and create its version tag (otherwise stage a draft)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -13,22 +17,17 @@ concurrency:
 jobs:
   version:
     name: Read workspace version
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
-      - name: Require main
-        run: |
-          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
-            echo "Run Prepare release on main." >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          ref: release
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -40,14 +39,88 @@ jobs:
           import os
           import re
           import tomllib
+          import subprocess
 
           with open("Cargo.toml", "rb") as manifest:
               version = tomllib.load(manifest)["workspace"]["package"]["version"]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
+          number = r"(?:0|[1-9][0-9]*)"
+          if not re.fullmatch(rf"{number}\.{number}\.{number}(?:-rc\.[1-9][0-9]*)?", version):
               raise SystemExit(f"Invalid workspace release version: {version}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print(f"version={version}", file=output)
+              print("sha=" + subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(), file=output)
           PY
+
+  tests:
+    name: Test ${{ matrix.platform }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: blacksmith-8vcpu-ubuntu-2404
+            jobs: '8'
+          - platform: windows
+            runner: blacksmith-8vcpu-windows-2025
+            jobs: '8'
+          - platform: macos
+            runner: blacksmith-6vcpu-macos-15
+            jobs: '6'
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+      CI_MODE: full
+    steps:
+      - name: Use Git for Windows checkout line endings
+        if: matrix.platform == 'windows'
+        run: git config --global core.autocrlf true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          prefix-key: ci-profile-v2
+          shared-key: ${{ matrix.platform }}-native
+          cache-workspace-crates: false
+          save-if: true
+      - name: Install schema validator
+        if: matrix.platform != 'macos'
+        run: python -m pip install 'jsonschema==4.23.0'
+      - name: Repository script regressions
+        if: matrix.platform != 'macos'
+        run: python -B -m unittest discover -s scripts -p 'test_*.py'
+      - name: Browser diagnostic-page regressions
+        if: matrix.platform != 'macos'
+        run: node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
+      - name: Linux repository checks
+        if: matrix.platform == 'linux'
+        run: |
+          cargo fmt --all --check
+          python -B scripts/check-markdown-links.py
+          python -B scripts/check-library-schemas.py
+          python -B scripts/check-footprint-schemas.py
+          node scripts/test-native-library-picker.cjs
+      - name: Full Linux workspace tests and Clippy
+        if: matrix.platform == 'linux'
+        run: python -B scripts/ci/native.py
+      - name: Full Windows workspace tests and Clippy
+        if: matrix.platform == 'windows'
+        run: python -X utf8 -B scripts/ci/windows.py --artifacts ci-artifacts
+      - name: Full macOS workspace tests
+        if: matrix.platform == 'macos'
+        run: cargo test --locked --profile ci --workspace
 
   packages:
     needs: version
@@ -56,17 +129,23 @@ jobs:
     uses: ./.github/workflows/desktop-preview.yml
     with:
       artifact-prefix: pcbcraft-release
+      ref: ${{ needs.version.outputs.sha }}
 
   draft:
     name: Stage draft release
-    needs: [version, packages]
-    runs-on: ubuntu-latest
+    needs: [version, tests, packages]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
       contents: write
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_SHA: ${{ needs.version.outputs.sha }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: pcbcraft-release-*
@@ -79,6 +158,7 @@ jobs:
           done
           mkdir release
           cp -- \
+            "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.AppImage" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.tar.gz" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.deb" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.rpm" \
@@ -86,34 +166,29 @@ jobs:
             "packages/pcbcraft-release-macos-aarch64/pcbcraft-$RELEASE_VERSION-macos-aarch64.dmg" \
             release/
           (cd release && sha256sum -- * > SHA256SUMS.txt)
-      - name: Tag the built commit and stage the draft
-        shell: bash
+      - name: Stage the draft for the built commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="v$RELEASE_VERSION"
-          ref="refs/tags/$tag"
-          existing_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
-            jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .ref')"
-          if [[ -z "$existing_ref" ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" > /dev/null
-          fi
-          current_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)"
-          if [[ "$current_sha" != "$GITHUB_SHA" ]]; then
-            echo "Release tag $tag points to $current_sha instead of $GITHUB_SHA." >&2
-            exit 1
-          fi
-          if is_draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"; then
-            if [[ "$is_draft" != true ]]; then
-              echo "Release $tag is already published." >&2
-              exit 1
-            fi
-            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber release/*
-          else
-            prerelease=()
-            if [[ "${tag%%+*}" == *-* ]]; then
-              prerelease=(--prerelease)
-            fi
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --draft "${prerelease[@]}" --title "PCBcraft $tag" --generate-notes release/*
-          fi
+        run: bash scripts/ci/stage-release.sh
+
+  publish:
+    name: Publish release and version tag
+    needs: [version, draft]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_SHA: ${{ needs.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - name: Publish the built revision and dispatch the browser deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/publish-release.sh

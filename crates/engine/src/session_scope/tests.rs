@@ -162,6 +162,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
+            | crate::schematic::overlaps::CHECK
             | sheets::page::LIST_TEMPLATES
             | netlist::EXPORT_NETLIST
             | CHECK_DESIGN
@@ -208,12 +209,45 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
+            board::power::TRACK_CAPACITY => {
+                // A read: the derived target resolves identically on both hosts, never by
+                // scope. Here it has no board counterpart; the successful runs are in
+                // board::power::tests.
+                let params = json!({"target":net,"current":{"value":"1","unit":"A"},"temperature_rise":{"value":"10","unit":"K"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::power::VOLTAGE_DROP => {
+                // A read with the same derivation story; the source and load pads address
+                // real copper on the fixture's nets.
+                let params = json!({"target":net,"source":{"footprint":"footprint-2","pad":"1"},"loads":[{"target":{"footprint":"footprint-3","pad":"1"},"current":{"value":"1","unit":"A"}}],"temperature_rise":{"value":"10","unit":"K"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::power::VOLTAGE_DROP_CONTEXT => {
+                let params = json!({"board":board,"track":uuid::Uuid::from_u128(42)});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             net_classes::RESOLVE => json!({"classes":[]}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
+            sources::READ_SYMBOL => json!({"symbol":symbol.id()}),
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
@@ -468,4 +502,73 @@ fn prepared_copper_uses_the_same_scope() {
     assert!((0..100).any(|_| job.step(128)), "small fixture must finish");
     assert_eq!(reader.commit_copper_edit(job.take_result().unwrap().unwrap()).unwrap_err().code(), ErrorCode::OutOfScope);
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+}
+
+/// Prepared differential pair edits enforce the same read-only session scope as `Session::apply`,
+/// leaving read-only state, revision, encoded documents and history completely intact.
+#[test]
+fn prepared_pair_edits_use_the_same_scope() {
+    let mut editor = fixture();
+    for (index, name) in ["DP_P", "DP_N"].iter().enumerate() {
+        editor
+            .apply(
+                crate::net_labels::ADD,
+                &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":25_400_000,"expected_revision":editor.revision()}),
+            )
+            .unwrap();
+    }
+    let project = editor.snapshot().unwrap();
+    let positive = project.net_registry.records[0].id;
+    let negative = project.net_registry.records[1].id;
+    let pair = nets::new_pair_id().unwrap();
+    let params =
+        |revision, dry_run| json!({"pair":pair,"name":"DP","positive":positive,"negative":negative,"expected_revision":revision,"dry_run":dry_run});
+
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let before_revision = reader.revision();
+    let before_inspect = reader.inspect();
+    let before_docs = encode_documents(project.clone()).unwrap();
+    let before_undo = reader.undo.len();
+    let before_redo = reader.redo.len();
+
+    for dry_run in [false, true] {
+        let refused = reader.prepare_pair_edit(nets::CREATE_PAIR, &params(reader.revision(), dry_run)).err().unwrap();
+        assert_eq!(refused.code(), ErrorCode::OutOfScope);
+        let refused = reader.prepare_pair_edit(nets::UPDATE_PAIR, &params(reader.revision(), dry_run)).err().unwrap();
+        assert_eq!(refused.code(), ErrorCode::OutOfScope);
+        let refused =
+            reader.prepare_pair_edit(nets::REMOVE_PAIR, &json!({"pair":pair,"expected_revision":reader.revision(),"dry_run":dry_run})).err().unwrap();
+        assert_eq!(refused.code(), ErrorCode::OutOfScope);
+    }
+
+    for (dry_run, inspect) in [(false, false), (false, true), (true, false)] {
+        let mut job = editor.prepare_pair_edit(nets::CREATE_PAIR, &params(editor.revision(), dry_run)).unwrap();
+        assert!((0..256).any(|_| job.step(128)), "small pair fixture must finish");
+        let prepared = job.take_result().unwrap().unwrap();
+        assert_eq!(reader.complete_pair_edit(prepared, inspect).unwrap_err().code(), ErrorCode::OutOfScope);
+    }
+
+    editor.apply(nets::CREATE_PAIR, &params(editor.revision(), false)).unwrap();
+    for (dry_run, inspect) in [(false, false), (false, true), (true, false)] {
+        let update =
+            json!({"pair":pair,"name":"DP_RENAMED","positive":positive,"negative":negative,"expected_revision":editor.revision(),"dry_run":dry_run});
+        let remove = json!({"pair":pair,"expected_revision":editor.revision(),"dry_run":dry_run});
+        for (command, edit) in [(nets::UPDATE_PAIR, update), (nets::REMOVE_PAIR, remove)] {
+            let mut job = editor.prepare_pair_edit(command, &edit).unwrap();
+            assert!((0..256).any(|_| job.step(128)), "small pair fixture must finish");
+            let prepared = job.take_result().unwrap().unwrap();
+            assert_eq!(reader.complete_pair_edit(prepared, inspect).unwrap_err().code(), ErrorCode::OutOfScope);
+            assert_eq!(reader.revision(), before_revision);
+            assert_eq!(reader.inspect(), before_inspect);
+            assert_eq!((reader.undo.len(), reader.redo.len()), (before_undo, before_redo));
+            assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+        }
+    }
+
+    assert_eq!(reader.revision(), before_revision);
+    assert_eq!(reader.inspect(), before_inspect);
+    assert_eq!((reader.undo.len(), reader.redo.len()), (before_undo, before_redo));
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), before_docs);
 }

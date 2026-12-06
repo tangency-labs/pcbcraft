@@ -43,6 +43,9 @@ canvases publish targets; specialized widgets may still require coordinates.
 `ui.project` turns a model point in a schematic, PCB or definition view into
 window coordinates for a click. `ui.resize` requests a reproducible native window
 size before a recording, and `ui.window` reports the measured result.
+`ui.screenshot` returns a size-bounded PNG of the main editor window, or one view
+cropped from it, as MCP image content with the view's model-to-pixel mapping;
+rendering without the editor window remains open ([#638](https://github.com/tangency-labs/pcbcraft/issues/638)).
 Pointer, key, text and scroll operations use normal UI handling and report
 completion or cancellation through a bounded ticket. Input supports the original
 native window, its split panes and detached editor windows. This does not record

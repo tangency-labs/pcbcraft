@@ -33,7 +33,9 @@ checks path shape and requires `library.json` for nonempty document maps. Use
 using its project-pinned definition. Supply `component`, `unit`, `x_nm`, `y_nm`,
 `expected_revision` and `sheet` when the project contains multiple sheets.
 Schematic inspection reports `available_units` and `display_reference`; the
-base `reference` stays shared by the part. The library authoring transaction
+base `reference` stays shared by the part. Symbols, components and board
+footprints report `display_value`, the value text as drawn, such as `1 µF` for
+a stored `0.000001 F` (see [canonical quantities](../libraries/part-schema.md#canonical-quantities)). The library authoring transaction
 accepts `select_unit` and `add_unit` actions. See the
 [multi-unit contract](../libraries/symbol-schema.md#multiple-schematic-units).
 

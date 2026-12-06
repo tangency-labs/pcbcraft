@@ -30,12 +30,17 @@ mod board_views;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
+// Command search runs through the live MCP dispatcher, which the browser build has not.
+#[cfg(not(target_arch = "wasm32"))]
+mod command_search;
 mod component_table;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
 mod display_units;
 mod editor_views;
+#[cfg(not(target_arch = "wasm32"))]
+mod example_projects;
 mod footprint_assignment;
 mod grab;
 mod grid_snap;
@@ -43,6 +48,8 @@ mod grid_spacing;
 mod hierarchy;
 mod inspection_selection;
 mod issue_report;
+#[cfg(not(target_arch = "wasm32"))]
+mod kicad_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod manufacturing;
 mod mirror;
@@ -141,6 +148,14 @@ pub(super) fn dual_led_copy() -> (tempfile::TempDir, std::path::PathBuf) {
 pub(super) fn click(harness: &mut Harness<'_, PcbApp>, label: &str) {
     queue_click(harness, label);
     harness.run();
+}
+
+/// Toggle the Net Inspector from its home on the View tab's Panels group, then return to the
+/// first ribbon tab.
+pub(super) fn toggle_net_inspector(harness: &mut Harness<'_, PcbApp>) {
+    click(harness, "View");
+    click(harness, "Toggle Net Inspector");
+    click(harness, "Capture");
 }
 
 /// Hover a point, then press and release the primary button there in one frame, as a native
@@ -260,20 +275,23 @@ fn the_empty_workspace_reports_no_project() {
 }
 
 /// The first frame shows the Home actions, and cancelling Open does not enter the empty editor.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     let mut harness = startup_harness();
+    harness.get_by_label(&format!("v{}", display_version()));
     new_project_tile(&harness);
     harness.get_by_label("Open Project");
     assert!(harness.state().session().project().is_none());
-    assert!(harness.query_by_label("Toggle Net Inspector").is_none());
+    assert!(harness.query_by_label("Fit schematic").is_none());
     assert!(harness.query_by_label("Close Parts Catalog").is_none());
     assert!(harness.query_by_label("No project open. Choose File, then New Project.").is_none());
     assert!(harness.get_by_label("Save").accesskit_node().is_disabled());
 
     click(&mut harness, "Open Project");
-    harness.get_by_label("Project file or archive…");
-    click(&mut harness, "Cancel");
+    recent_projects::finish_file(&mut harness);
+    assert_eq!(harness.state().files.inspect(harness.state().session())["last"]["status"], "cancelled");
+    assert!(matches!(harness.state().dialog, Dialog::None));
     new_project_tile(&harness);
     assert!(harness.state().home);
     assert!(harness.state().session().project().is_none());
@@ -287,7 +305,7 @@ fn startup_new_project_enters_the_workspace() {
     new_project_tile(&harness).click();
     harness.run();
     assert!(matches!(harness.state().dialog, Dialog::None));
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
     assert!(harness.query_by_label("Close Parts Catalog").is_none());
     harness.key_press(Key::A);
     harness.run();
@@ -326,13 +344,11 @@ fn the_empty_workspace_stays_centered_after_undo_with_the_inspector_open() {
     let mut harness = harness();
     let empty = "No project open. Choose File, then New Project.";
     let original = harness.get_by_label(empty).rect().center();
-    harness.get_by_label("Toggle Net Inspector").click();
-    harness.run();
+    toggle_net_inspector(&mut harness);
     assert!(harness.query_by_label("Collapse Net Inspector").is_none());
 
     new_project(&mut harness);
-    harness.get_by_label("Toggle Net Inspector").click();
-    harness.run();
+    toggle_net_inspector(&mut harness);
     harness.get_by_label("Collapse Net Inspector");
     click(&mut harness, "Undo");
 
@@ -401,14 +417,14 @@ fn home_hides_the_workspace_and_returns_to_the_same_project() {
     new_project(&mut harness);
     let revision = harness.state().session().revision();
     open_home(&mut harness);
-    assert!(harness.query_by_label("Toggle Net Inspector").is_none());
+    assert!(harness.query_by_label("Fit schematic").is_none());
     assert!(harness.query_all_by_label("Start").any(|node| node.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)));
     harness.get_by_label("Unsaved changes");
 
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!harness.state().home);
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
 
     open_home(&mut harness);
     click(&mut harness, "Back to Untitled");
@@ -448,7 +464,7 @@ fn home_new_project_tile_creates_the_project_and_returns_to_it() {
     assert!(!harness.state().home);
     assert!(matches!(harness.state().dialog, Dialog::None), "nothing to lose, so no question");
     assert_eq!(harness.state().session().project().unwrap().name, "Untitled");
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
     let first = harness.state().session().snapshot().unwrap();
 
     open_home(&mut harness);
@@ -887,6 +903,10 @@ fn preferences_change_the_palette_and_the_scale_and_the_about_box_opens() {
     assert!(matches!(harness.state().dialog, Dialog::None));
     assert_eq!(harness.state().preferences().scale_percent, 125);
     choose(&mut harness, "Help", "About PCBCraft");
+    harness.get_by_label(&format!("PCBCraft {}", display_version()));
+    if let Some(revision) = BUILD_SHA {
+        harness.get_by_label(&format!("Commit {revision}"));
+    }
     harness.get_by_label("Close").click();
     harness.run();
     assert!(harness.query_by_label("Close").is_none());
@@ -1484,13 +1504,12 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
     assert_eq!(wired["project"]["schematic"]["wires"].as_array().unwrap().len(), 1);
 
     let full_width = harness.get_by_label("Schematic canvas").rect().width();
-    harness.get_by_label("Toggle Net Inspector").click();
-    harness.run();
+    toggle_net_inspector(&mut harness);
     harness.get_by_label("R1.2");
     harness.get_by_label("D1.1");
     let canvas = harness.get_by_label("Schematic canvas").rect();
     assert_eq!(canvas.width(), full_width, "the inspector floats without resizing the canvas");
-    click(&mut harness, "Toggle Net Inspector");
+    toggle_net_inspector(&mut harness);
     assert_eq!(harness.state().session().inspect(), wired);
 }
 
@@ -1890,7 +1909,7 @@ mod live_mcp {
         let settings = &config["mcpServers"]["pcbcraft-live"];
         let port: u16 = settings["args"][2].as_str().unwrap().parse().unwrap();
         let token = settings["env"][TOKEN_ENV].as_str().unwrap();
-        assert_eq!(settings["args"], json!(["mcp", "--connect", port.to_string()]));
+        assert_eq!(settings["args"], json!(["mcp", "--connect", port.to_string(), "--wait", "630"]));
         click(&mut harness, "Close");
 
         let connection = (port, token);
@@ -2375,9 +2394,10 @@ mod live_mcp {
         harness.state_mut().open_preferences();
         harness.run();
         let blocked = tool(&mut harness, connection, "execute", json!({"command": "view.fit", "params": {"view": 0}}));
-        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("Finish the current dialog"), "{blocked}");
+        let text = blocked["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("The Preferences dialog is open") && text.contains("`preferences:cancel`"), "{blocked}");
         let blocked = tool(&mut harness, connection, "execute", json!({"command": pcbcraft_engine::DELETE_ITEMS, "params": {}}));
-        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("Finish the current dialog"), "{blocked}");
+        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("The Preferences dialog is open"), "{blocked}");
         harness.state_mut().dialog = Dialog::None;
         harness.run();
         let mut after = payload(tool(&mut harness, connection, "inspect_editor", json!({})));
@@ -2569,19 +2589,12 @@ fn assert_equivalent_sessions(actual: &Session, expected: &Session) {
     assert_eq!(a, b);
 }
 
-/// File and folder choices stay visible on narrow windows without opening an OS picker.
+/// Save As choices stay visible on narrow windows without opening an OS picker.
 #[test]
-fn project_location_and_save_choices_fit_a_narrow_window() {
+fn project_save_choices_fit_a_narrow_window() {
     let mut harness = harness();
     harness.set_size(egui::vec2(320.0, 520.0));
     harness.run();
-    harness.state_mut().dialog = Dialog::OpenLocation;
-    harness.run();
-    for label in ["Project file or archive…", "Project folder…", "Cancel"] {
-        let rect = harness.get_by_label(label).rect();
-        assert!(rect.left() >= 0.0 && rect.right() <= 320.0);
-    }
-    click(&mut harness, "Cancel");
     harness.state_mut().dialog = Dialog::SaveEncoding;
     harness.run();
     for label in ["Project folder…", "Packed project (.pc)…", "Cancel"] {

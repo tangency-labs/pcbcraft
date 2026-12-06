@@ -45,6 +45,14 @@ struct SizeRequest {
     height: f32,
 }
 
+impl Measured {
+    /// Whether the platform reports the window minimized, when it presents no frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn minimized(&self) -> bool {
+        self.minimized == Some(true)
+    }
+}
+
 impl super::Automation {
     /// Whether `host` waits for a requested size; its geometry is stale until then.
     pub(super) fn resize_pending(&self, host: HostId) -> bool {

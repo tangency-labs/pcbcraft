@@ -73,6 +73,7 @@ pub struct PackedEncoder {
     documents: Documents,
     paths: Vec<String>,
     parts: Vec<Part>,
+    assets: Vec<Part>,
     index: usize,
     offset: usize,
     hash: Sha256,
@@ -91,7 +92,18 @@ impl PackedEncoder {
     fn with_method(documents: Documents, method: CompressionMethod) -> Result<Self, String> {
         super::documents::check_documents(&documents)?;
         let paths = documents.keys().cloned().collect();
-        Ok(Self { documents, paths, parts: Vec::new(), index: 0, offset: 0, hash: Sha256::new(), writer: None, finished: false, method })
+        Ok(Self {
+            documents,
+            paths,
+            parts: Vec::new(),
+            assets: Vec::new(),
+            index: 0,
+            offset: 0,
+            hash: Sha256::new(),
+            writer: None,
+            finished: false,
+            method,
+        })
     }
 
     /// Hash or copy one chunk, emitting a deterministic manifest and fixed ZIP metadata.
@@ -108,8 +120,12 @@ impl PackedEncoder {
                 self.finished = true;
                 return Ok(Some(bytes));
             }
-            let manifest = serde_json::to_vec(&Manifest { format: FORMAT.to_owned(), parts: std::mem::take(&mut self.parts), assets: Vec::new() })
-                .map_err(error)?;
+            let manifest = serde_json::to_vec(&Manifest {
+                format: FORMAT.to_owned(),
+                parts: std::mem::take(&mut self.parts),
+                assets: std::mem::take(&mut self.assets),
+            })
+            .map_err(error)?;
             if manifest.len() > MANIFEST_LIMIT {
                 return Err("project manifest exceeds its size limit".to_owned());
             }
@@ -131,11 +147,12 @@ impl PackedEncoder {
         } else {
             self.hash.update(&bytes[self.offset..end]);
             if end == bytes.len() {
-                self.parts.push(Part {
-                    path: path.clone(),
-                    size_bytes: bytes.len(),
-                    sha256: format!("{:x}", std::mem::take(&mut self.hash).finalize()),
-                });
+                let record = Part { path: path.clone(), size_bytes: bytes.len(), sha256: format!("{:x}", std::mem::take(&mut self.hash).finalize()) };
+                if super::assets::is_asset_path(path) {
+                    self.assets.push(record);
+                } else {
+                    self.parts.push(record);
+                }
             }
         }
         self.offset = end;
@@ -176,13 +193,47 @@ pub fn decode_legacy_packed(bytes: &[u8]) -> Result<PackedProject, String> {
 }
 
 /// Check a manifest's container format before its fields are read. A format from a newer
-/// release is refused by name; any other format than `format` is refused as unsupported.
+/// release is refused by name. A manifest that names no PCBCraft container format, such as the
+/// one in a fabrication ZIP, means the ZIP is not a PCBCraft project and is refused as such; any
+/// other container format than `format` is refused as unsupported.
 fn check_manifest_format(header: &serde_json::Value, format: &str) -> Result<(), String> {
-    super::documents::refuse_newer_format(MANIFEST, header["format"].as_str().unwrap_or_default(), FORMAT)?;
-    if header["format"].as_str() != Some(format) {
-        return Err(format!("manifest.json: unsupported container format {}; expected {format}", header["format"]));
+    let found = header["format"].as_str();
+    super::documents::refuse_newer_format(MANIFEST, found.unwrap_or_default(), FORMAT)?;
+    let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
+    match found {
+        Some(found) if found == format => Ok(()),
+        None => Err(format!("{NOT_A_PROJECT}: its manifest.json does not name a PCBCraft container format.")),
+        // JSON escaping keeps a raw line break in a foreign tag out of the one-line diagnostic.
+        Some(found) if family(found) != family(FORMAT) => Err(format!("{NOT_A_PROJECT}: its manifest.json names the format {}.", header["format"])),
+        Some(_) => Err(format!("manifest.json: unsupported container format {}; expected {format}", header["format"])),
     }
-    Ok(())
+}
+
+/// The start of every refusal of a ZIP that holds no PCBCraft project.
+const NOT_A_PROJECT: &str = "This ZIP is not a PCBCraft project";
+
+/// Explain an archive with no entry point at its top level or in one top-level folder. A
+/// manifest at the top level (already checked) or alone in one top-level folder that names
+/// `format` identifies a damaged project, so the refusal says it is incomplete and names the
+/// missing file at its expected path. A wrapper manifest that is not JSON or names another
+/// format fails as the early manifest check would. With no identifying manifest, the ZIP is
+/// refused as not a PCBCraft project.
+fn missing_entry_point(entries: &Documents, format: &str, entry_point: &str) -> Result<String, String> {
+    let wrapped: Vec<_> = entries.keys().filter_map(|name| name.strip_suffix(&format!("/{MANIFEST}"))).filter(|root| !root.contains('/')).collect();
+    let root = if entries.contains_key(MANIFEST) {
+        String::new()
+    } else if let [root] = wrapped[..] {
+        check_manifest_format(&serde_json::from_slice(&entries[&format!("{root}/{MANIFEST}")]).map_err(manifest_not_json)?, format)?;
+        format!("{root}/")
+    } else {
+        return Ok(format!("{NOT_A_PROJECT}: it has no {entry_point} at its top level or in one top-level folder."));
+    };
+    Ok(format!("This PCBCraft project is incomplete: {root}{entry_point} is missing."))
+}
+
+/// Refuse a manifest that is not JSON in words a person can act on, keeping the parser's detail.
+fn manifest_not_json(error: serde_json::Error) -> String {
+    format!("This ZIP is not a readable PCBCraft project: its manifest.json is not valid JSON ({error}).")
 }
 
 /// Share ZIP bounds, safe-path and integrity validation across explicit layout boundaries.
@@ -247,7 +298,7 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     // Establish the container boundary before root discovery: neither an old entry point nor
     // a missing new entry point may disguise a present unsupported or malformed manifest.
     if let Some(manifest) = entries.get(MANIFEST) {
-        check_manifest_format(&serde_json::from_slice(manifest).map_err(error)?, format)?;
+        check_manifest_format(&serde_json::from_slice(manifest).map_err(manifest_not_json)?, format)?;
     }
     // Any manifest prevents metadata filtering, including malformed or misplaced manifests.
     // Filter before root discovery so Apple's sidecar tree cannot masquerade as a second root.
@@ -261,6 +312,9 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     } else {
         let roots: Vec<_> =
             entries.keys().filter_map(|name| name.strip_suffix(&format!("/{entry_point}"))).filter(|root| !root.contains('/')).collect();
+        if roots.is_empty() {
+            return Err(missing_entry_point(&entries, format, entry_point)?);
+        }
         if roots.len() != 1 {
             return Err(format!("{entry_point}: ZIP must contain one project root"));
         }
@@ -283,15 +337,18 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     let manifest = documents.remove(MANIFEST);
     if let Some(bytes) = &manifest {
         // A manifest under one top-level folder reaches this point without the early check.
-        let header: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("manifest.json: {e}"))?;
+        let header: serde_json::Value = serde_json::from_slice(bytes).map_err(manifest_not_json)?;
         check_manifest_format(&header, format)?;
         // Decode the original bytes so duplicate fields still fail typed validation.
         let manifest: Manifest = serde_json::from_slice(bytes).map_err(|e| format!("manifest.json: {e}"))?;
-        if !manifest.assets.is_empty() {
-            return Err("manifest.json: bundled assets are not yet supported".to_owned());
+        if format != FORMAT && !manifest.assets.is_empty() {
+            return Err("manifest.json: project assets require the current container format".into());
         }
         let mut listed = BTreeSet::new();
-        for part in manifest.parts {
+        for (is_asset, part) in manifest.parts.into_iter().map(|part| (false, part)).chain(manifest.assets.into_iter().map(|part| (true, part))) {
+            if super::assets::is_asset_path(&part.path) != is_asset {
+                return Err(format!("{}: manifest entry is in the wrong payload list", part.path));
+            }
             if !listed.insert(part.path.clone()) {
                 return Err(format!("manifest.json: duplicate part {}", part.path));
             }

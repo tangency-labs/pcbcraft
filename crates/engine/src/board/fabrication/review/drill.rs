@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 /// Read the writer's absolute metric Excellon drill hits and tool declarations.
 /// Require one TYPE declaration and agreement with any XNC file function.
-/// Legacy files lack XNC attributes. Motion modes for routing or slots are unsupported.
+/// Accept the writer’s bounded linear slot cycle and legacy files without XNC attributes.
 pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateFrame), String> {
     let mut lines = text.lines();
     if lines.next() != Some("M48") {
@@ -66,9 +66,21 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
             }
             active = Some(number);
         } else {
-            let center = xy(record, decimal)?;
             let tool = active.and_then(|id| tools.get_mut(&id)).ok_or("No active drill tool")?;
-            add(&mut marks, Mark::Stroke { ends: [center; 2], diameter_nm: tool.diameter_nm }, budget)?;
+            let ends = if let Some(start) = record.strip_prefix("G00") {
+                let start = xy(start, decimal)?;
+                if lines.next() != Some("M15") {
+                    return Err("Expected tool down for a linear slot".into());
+                }
+                let end = xy(lines.next().and_then(|line| line.strip_prefix("G01")).ok_or("Missing linear slot endpoint")?, decimal)?;
+                if start == end || lines.next() != Some("M16") || lines.next() != Some("G05") {
+                    return Err("Invalid linear slot or missing return to drill mode".into());
+                }
+                [start, end]
+            } else {
+                [xy(record, decimal)?; 2]
+            };
+            add(&mut marks, Mark::Stroke { ends, diameter_nm: tool.diameter_nm }, budget)?;
             tool.hits += 1;
         }
     }
@@ -79,7 +91,7 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     Ok((layer, frame.unwrap_or(CoordinateFrame::Legacy)))
 }
 
-/// Recognize the writer's round through-hole file functions, including the copper layer span.
+/// Recognize the writer's drill and rout through-hole file functions, including the copper layer span.
 fn file_function(value: &str) -> Result<LayerRole, String> {
     let fields: Vec<_> = value.splitn(5, ',').collect();
     let [plating, "1", last, kind] = fields.as_slice() else {

@@ -329,7 +329,7 @@ impl PcbApp {
                     });
                 }
             });
-            close = controls::button(ui, "Close").clicked();
+            close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
         });
         if current && let Some(target) = remove {
             self.set_no_connect(inspection.source, target, false);

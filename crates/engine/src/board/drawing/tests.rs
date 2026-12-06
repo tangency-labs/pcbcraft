@@ -278,3 +278,33 @@ fn filled_silkscreen_survives_storage_and_fabrication() {
     assert!(changed[0].name.contains("Silkscreen_Top"));
     assert!(changed[0].contents.contains("G36*"));
 }
+
+#[test]
+fn non_square_text_aligns_the_physical_stroke_with_its_anchor() {
+    use crate::schematic::TextAlign;
+    let anchor = Point { x_nm: 2_000_000, y_nm: 4_000_000 };
+    let radius = 75_000;
+    let mut drawing = Drawing {
+        id: Uuid::nil(),
+        layer: Uuid::nil(),
+        points: vec![anchor],
+        closed: false,
+        filled: false,
+        stroke_nm: Some(2 * radius),
+        text: Some(Text {
+            content: "Ω".into(),
+            height_nm: 1_000_000,
+            width_nm: 2_000_000,
+            rotation_mdeg: 0,
+            horizontal: TextAlign::Start,
+            vertical: VerticalAlign::Top,
+            mirrored: false,
+        }),
+    };
+    let ohm = drawing.text_paths();
+    assert_eq!(ohm.iter().flatten().map(|point| point.x_nm).min(), Some(anchor.x_nm + radius));
+    drawing.text.as_mut().unwrap().content = "?".into();
+    assert_ne!(ohm, drawing.text_paths());
+    drawing.text.as_mut().unwrap().horizontal = TextAlign::End;
+    assert_eq!(drawing.text_paths().iter().flatten().map(|point| point.x_nm).max(), Some(anchor.x_nm - radius));
+}

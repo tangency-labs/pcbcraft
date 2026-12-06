@@ -3,9 +3,10 @@ name: Triage labels
 on:
   issues:
     types: [opened, reopened]
-  # Run from the base workflow for fork PRs. Never check out the PR branch.
-  pull_request_target:
-    types: [opened, reopened]
+  # Run this trusted workflow when PR CI is requested, including from public forks.
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
 
 permissions:
   issues: write
@@ -13,6 +14,7 @@ permissions:
 
 jobs:
   label:
+    if: github.event_name == 'issues' || github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -69,12 +71,49 @@ jobs:
                               numbers.add(number)
                               yield number
 
+          repository = os.environ["GITHUB_REPOSITORY"]
+
+          def pull_request_for_run(event):
+              """Resolve a unique, still-open PR for this CI run's exact source."""
+              run = event["workflow_run"]
+              if run["event"] != "pull_request" or run["path"] != ".github/workflows/ci.yml":
+                  return None
+              source = run.get("head_repository")
+              branch = run.get("head_branch")
+              if not source or not branch:
+                  return None
+
+              # Fork runs can have an empty pull_requests list. Query the base repo by head.
+              # Treat the branch as an API parameter; never check out or use PR artifacts.
+              head = f"{source['owner']['login']}:{branch}"
+              result = subprocess.run(
+                  ["gh", "api", "-X", "GET", f"repos/{repository}/pulls",
+                   "-f", "state=open", "-f", f"head={head}", "-F", "per_page=100"],
+                  stdout=subprocess.PIPE, text=True, check=True,
+              )
+              candidates = json.loads(result.stdout)
+              if len(candidates) >= 100:
+                  return None
+              associated = {pr["number"] for pr in run.get("pull_requests", [])}
+              matches = [
+                  pr for pr in candidates
+                  if pr["state"] == "open"
+                  and pr["base"]["repo"]["id"] == event["repository"]["id"]
+                  and (pr["head"].get("repo") or {}).get("id") == source["id"]
+                  and pr["head"]["ref"] == branch
+                  and pr["head"]["sha"] == run["head_sha"]
+                  and (not associated or pr["number"] in associated)
+              ]
+              return matches[0] if len(matches) == 1 else None
+
           with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
               event = json.load(source)
-          pr = event.get("pull_request")
-          item = pr if pr is not None else event["issue"]
+          pr = pull_request_for_run(event) if "workflow_run" in event else None
+          item = pr or event.get("issue")
+          if item is None:
+              print("No unique open pull request matched the CI run.")
+              raise SystemExit(0)
           number = int(item["number"])
-          repository = os.environ["GITHUB_REPOSITORY"]
           title = item["title"].lower()
           existing = {label["name"] for label in item["labels"]}
           closing_labels = set()

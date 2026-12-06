@@ -2,7 +2,7 @@
 
 use std::{
     fmt::Write as _,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
@@ -10,9 +10,10 @@ use std::{
 use serde_json::Value;
 use subtle::ConstantTimeEq as _;
 
-use crate::{Frame, read_frame};
+use crate::{Frame, read_frame, write_frame};
 
-const AUTH_LIMIT: usize = 64 * 1024;
+/// Maximum serialized byte count for the legacy authenticated request, excluding its final LF.
+pub const AUTH_LIMIT: usize = 64 * 1024;
 const GENERATED_TOKEN_BYTES: usize = 32;
 
 /// A launch credential. Its text is available for distribution through a private app channel.
@@ -130,6 +131,18 @@ impl Connection {
         self.reader.get_mut().socket.write_all(&line)
     }
 
+    /// Send already serialized single-line JSON bytes followed by LF, without copying the body.
+    /// The caller supplies the byte budget and must not include a line ending in `bytes`.
+    /// One timeout covers the whole frame. Drop the connection on error: the peer may have
+    /// received part or all of the frame.
+    pub fn send_frame(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let deadline = self.frame_deadline()?;
+        let socket = &mut self.reader.get_mut().socket;
+        let result = write_frame(&mut SocketOutput { socket, deadline }, bytes);
+        let restore_timeout = socket.set_write_timeout(Some(self.timeout));
+        result.and(restore_timeout)
+    }
+
     /// Check for an observed peer shutdown without waiting for another frame. The caller must
     /// own this connection exclusively: the nonblocking setting is restored before returning.
     /// Buffered or pending input means the peer has not yet been observed closed.
@@ -165,8 +178,7 @@ impl Connection {
     /// A stalled frame returns `io::ErrorKind::TimedOut` on every platform.
     /// Drop the connection on error because some of the frame may already have been consumed.
     pub fn receive(&mut self, limit: usize) -> io::Result<Option<Value>> {
-        self.reader.get_mut().deadline =
-            Instant::now().checked_add(self.timeout).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "control timeout is too large"))?;
+        self.reader.get_mut().deadline = self.frame_deadline()?;
         // Close on oversized socket input. Stdio can drain a line to recover, but a socket
         // peer could keep sending indefinitely.
         let mut bounded = (&mut self.reader).take(limit.saturating_add(1) as u64);
@@ -177,10 +189,69 @@ impl Connection {
         }
     }
 
+    /// Read exactly `content_bytes` of single-line JSON followed by one LF (not CRLF).
+    /// The caller must supply a trusted `limit` for the byte count, excluding the LF. A count
+    /// over that limit is rejected before allocation or reading. Early EOF is `UnexpectedEof`;
+    /// a wrong terminator, line ending inside the body, or invalid JSON is `InvalidData`.
+    /// Socket reads for the body and LF share one deadline. Following bytes remain available
+    /// to the connection. Drop it on error because it may have consumed part of the frame.
+    pub fn receive_exact(&mut self, content_bytes: usize, limit: usize) -> io::Result<Value> {
+        self.reader.get_mut().deadline = self.frame_deadline()?;
+        read_exact_json(&mut self.reader, content_bytes, limit)
+    }
+
+    /// Start a fresh absolute deadline for one I/O stage.
+    fn frame_deadline(&self) -> io::Result<Instant> {
+        Instant::now().checked_add(self.timeout).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "control timeout is too large"))
+    }
+
     /// Apply the socket write timeout and create the reader used for per-frame deadlines.
     fn new(socket: TcpStream, timeout: Duration) -> io::Result<Self> {
         socket.set_write_timeout(Some(timeout))?;
         Ok(Self { reader: BufReader::new(SocketInput { socket, deadline: Instant::now() }), timeout })
+    }
+}
+
+/// Validate the declaration before reading, and consume at most its body and one delimiter.
+/// Reject embedded line endings during the read rather than waiting for the full declaration.
+fn read_exact_json(input: &mut impl BufRead, content_bytes: usize, limit: usize) -> io::Result<Value> {
+    if content_bytes > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "declared control frame is too large"));
+    }
+    let mut body = Vec::new();
+    body.try_reserve_exact(content_bytes).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    while body.len() < content_bytes {
+        let chunk = input.fill_buf()?;
+        if chunk.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed before completing the control body"));
+        }
+        let count = chunk.len().min(content_bytes - body.len());
+        let part = &chunk[..count];
+        if part.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "line ending inside the declared control body"));
+        }
+        body.extend_from_slice(part);
+        input.consume(count);
+    }
+    let mut delimiter = [0];
+    input.read_exact(&mut delimiter)?;
+    if delimiter != *b"\n" {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "declared control body must be followed by LF"));
+    }
+    serde_json::from_slice(&body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Return the remaining I/O budget, or `TimedOut` rather than setting a zero socket timeout.
+fn remaining_frame_time(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { Err(io::ErrorKind::TimedOut.into()) } else { Ok(remaining) }
+}
+
+/// Normalize socket timeout errors from platforms that report `WouldBlock` for blocking I/O.
+fn normalize_timeout<T>(result: io::Result<T>) -> io::Result<T> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
+        result => result,
     }
 }
 
@@ -191,16 +262,29 @@ struct SocketInput {
 
 impl Read for SocketInput {
     /// Use the remaining frame budget for each socket read so partial input cannot renew it.
-    /// Normalize the timeout from this blocking socket to match an expired frame deadline.
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        self.socket.set_read_timeout(Some(remaining))?;
-        match self.socket.read(buffer) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
-            result => result,
-        }
+        self.socket.set_read_timeout(Some(remaining_frame_time(self.deadline)?))?;
+        normalize_timeout(self.socket.read(buffer))
     }
 }
+
+struct SocketOutput<'a> {
+    socket: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Write for SocketOutput<'_> {
+    /// Use the same deadline for partial writes and the final LF.
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(remaining_frame_time(self.deadline)?))?;
+        normalize_timeout(self.socket.write(buffer))
+    }
+
+    /// The socket has no userspace output buffer to flush.
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests;

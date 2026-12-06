@@ -64,7 +64,7 @@ fn later_copper_never_leaves_a_partial_track_name() {
             let mut labels = TrackLabels::new(p.clone());
             let ends = [pos2(40., 300.), pos2(1360., 300.)];
             track(p, ends, 55., Color32::RED, false, false);
-            labels.track(ends, 55., "+3V3", Color32::RED);
+            labels.track(ends, 55., "+3V3", Color32::RED, false);
             match cover {
                 0..=2 => {
                     let ends = match cover {
@@ -99,7 +99,7 @@ fn later_copper_never_leaves_a_partial_track_name() {
 fn nearby_copper_preserves_uncovered_names() {
     let text = text_shapes(|p| {
         let mut labels = TrackLabels::new(p.clone());
-        labels.track([pos2(80., 80.), pos2(700., 80.)], 24., "COL_A", Color32::BLUE);
+        labels.track([pos2(80., 80.), pos2(700., 80.)], 24., "COL_A", Color32::BLUE, false);
         labels.cover_track([pos2(100., 100.), pos2(700., 500.)], 24.);
         labels.cover_disc(pos2(400., 150.), 15.);
         labels.cover_rect(Rect::from_min_max(pos2(500., 150.), pos2(600., 200.)));
@@ -249,8 +249,8 @@ fn later_copper_removes_the_entire_via_annotation() {
     for cover in 0..4 {
         let text = text_shapes(|p| {
             let mut labels = TrackLabels::new(p.clone());
-            labels.via(pos2(200., 200.), 100., "ALERT_N");
-            labels.via(pos2(400., 200.), 100., "GND");
+            labels.via(pos2(200., 200.), 100., "ALERT_N", false);
+            labels.via(pos2(400., 200.), 100., "GND", false);
             match cover {
                 0 => labels.cover_disc(pos2(225., 200.), 10.),
                 1 => labels.cover_rect(Rect::from_min_max(pos2(222., 190.), pos2(235., 210.))),
@@ -260,5 +260,22 @@ fn later_copper_removes_the_entire_via_annotation() {
         });
         assert_eq!(text.iter().filter(|text| text.galley.job.text == "GND").count(), 5);
         assert_eq!(text.iter().filter(|text| text.galley.job.text == "ALERT_N").count(), if cover == 3 { 5 } else { 0 });
+    }
+}
+
+/// Drag context dims both kinds of net annotation while working copper labels stay legible.
+#[test]
+fn drag_context_dims_track_and_via_labels() {
+    let text = text_shapes(|p| {
+        let mut labels = TrackLabels::new(p.clone());
+        labels.track([pos2(40., 120.), pos2(700., 120.)], 40., "CONTEXT", Color32::RED, true);
+        labels.track([pos2(40., 220.), pos2(700., 220.)], 40., "WORKING", Color32::RED, false);
+        labels.via(pos2(150., 400.), 100., "FIXED", true);
+        labels.via(pos2(400., 400.), 100., "CONTACT", false);
+    });
+    for (name, factor) in [("CONTEXT", CONTEXT_OPACITY), ("WORKING", 1.0), ("FIXED", CONTEXT_OPACITY), ("CONTACT", 1.0)] {
+        let mut matching = text.iter().filter(|shape| shape.galley.job.text == name).peekable();
+        assert!(matching.peek().is_some(), "missing {name} annotation");
+        assert!(matching.all(|shape| shape.fallback_color.a() == Color32::WHITE.gamma_multiply(factor).a()));
     }
 }

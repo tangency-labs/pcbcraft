@@ -13,10 +13,21 @@ the relevant guide or the map when a new document needs a reading path.
 Before implementing an issue, check its discussion and open PRs, then leave a
 `claimed` comment stating the scope you will work on. Follow the
 [issue claim policy](CONTRIBUTING.md#claim-the-issue-before-starting): the first
-claimant has merge priority, subject to review and verification. Coordinate with
-an existing claimant rather than starting a competing implementation; do not
-treat an unresolved or quiet claim as released without a maintainer's recorded
-decision. Comment on the issue when releasing your own claim.
+claimant has merge priority, subject to review and verification. Coordinate
+with an existing claimant before starting a separate implementation. When a
+claim goes quiet, follow the notice and response periods in the claim policy
+and wait for a maintainer to record the release on the issue before taking
+over. Comment on the issue if you release your own claim.
+
+## Re-review flagged PRs
+
+Only maintainers add `review: needs follow-up`. Before claiming new work,
+check your open PRs for the label. If a maintainer has flagged a PR, re-review
+the latest commit against unresolved review threads and CodeRabbit's review
+summary, including findings outside the diff. Address actionable findings
+within your scope and report anything that still needs a maintainer's decision.
+Summarize the fixes and verification on the PR so a maintainer can clear the
+label once the follow-up is complete.
 
 ## Opening issues
 

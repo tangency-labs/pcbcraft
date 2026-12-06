@@ -159,9 +159,20 @@ impl Pours {
     /// Write this layer's pours, each with the zone net's object attribute.
     pub(super) fn write(&self, gerber: &mut Gerber, layer: Uuid, nets: &RoutedNets) {
         for pour in self.layers.get(&layer).into_iter().flatten() {
-            gerber.object(nets.zone(pour.net), |gerber| region(&mut gerber.body, &pour.contours));
+            gerber.object(nets.zone(pour.net), |gerber| region(&mut gerber.body, &pour.contours, ApertureFunction::Conductor));
         }
     }
+}
+
+/// Reuse the exact, polarity-independent boundary writer for authored pad material.
+pub(super) fn write_material(gerber: &mut Gerber, material: &Regions, function: ApertureFunction) -> Result<(), String> {
+    let mut stats = Stats::default();
+    let boundaries = material.boundaries().map_err(|error| error.to_string())?;
+    for boundary in boundaries {
+        let segments = contour(&boundary, gerber.frame, &mut stats)?;
+        region(&mut gerber.body, &[segments], function);
+    }
+    Ok(())
 }
 
 /// Grow the voids of the shared board material by the effective edge clearance.
@@ -938,11 +949,11 @@ fn nearest<'a>(loops: &[Vec<Segment>], candidates: impl Iterator<Item = &'a (usi
 /// Write one island as one region: a contour per region of the island, tagged as conductor
 /// copper (§5.6.10). `G75` precedes the region when it has arcs, because only D01, D02 and G01–G03
 /// may appear inside one (§4.10.2); linear mode is restored before it ends.
-fn region(body: &mut String, contours: &[Vec<Segment>]) {
+fn region(body: &mut String, contours: &[Vec<Segment>], function: ApertureFunction) {
     if contours.iter().flatten().any(|segment| segment.shape != Shape::Line) {
         body.push_str("G75*\n");
     }
-    ApertureFunction::Conductor.set(body);
+    function.set(body);
     body.push_str("G36*\n");
     let mut mode = "G01*";
     for contour in contours {
