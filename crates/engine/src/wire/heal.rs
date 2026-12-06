@@ -226,12 +226,20 @@ impl Edit {
         graph.net_index_for_endpoint(a).is_some_and(|net| graph.net_index_for_endpoint(b) == Some(net))
     }
 
+    /// Whether two endpoints are already on one net through wires or a shared name, such as
+    /// a contact label or power terminal at the point.
+    pub(super) fn named_joined(&self, a: WireEndpoint, b: WireEndpoint) -> bool {
+        let graph = self.project.named_connectivity(false);
+        graph.net_index_for_endpoint(a).is_some_and(|net| graph.net_index_for_endpoint(b) == Some(net))
+    }
+
     /// Join two touching pins with a zero-length wire, the same edge `schematic.connect_pins`
-    /// and KiCad import store for coincident terminals. Pins already on one net gain no wire.
-    /// A no-connect marker at the point refuses the edit, as for any other new wire. The wire
-    /// is not marked as touched, so route cleanup never tries to merge the two fixed pins.
+    /// and KiCad import store for coincident terminals. Pins already on one net, through wires
+    /// or a shared name, gain no wire. A no-connect marker at the point refuses the edit, as
+    /// for any other new wire. The wire is not marked as touched, so route cleanup never tries
+    /// to merge the two fixed pins.
     pub(super) fn link_pins(&mut self, a: WireEndpoint, b: WireEndpoint, at: Point) -> Result<(), CommandError> {
-        if a == b || self.joined(a, b) {
+        if a == b || self.named_joined(a, b) {
             return Ok(());
         }
         self.attachments.check(at)?;
@@ -286,7 +294,9 @@ impl Edit {
                     continue;
                 }
                 self.compare()?;
-                if path.windows(2).any(|s| on_segment(at, s[0], s[1])) {
+                // A pin where the drawn route crosses itself is ambiguous there; leave it alone
+                // even after other pins split the route into pieces that each pass it once.
+                if path.windows(2).any(|s| on_segment(at, s[0], s[1])) && locate(&path, at).is_ok() {
                     hits.push((pin, at));
                 }
             }
@@ -323,8 +333,6 @@ impl Edit {
                         self.merge(end, pin)?;
                     }
                     Some(_) => {}
-                    // A route crossing itself on the pin is ambiguous there; leave the pin alone.
-                    None if locate(&path, at).is_err() => {}
                     None => {
                         let before = self.project.wires.len();
                         let node = self.split(piece, at)?;

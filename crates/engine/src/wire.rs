@@ -452,7 +452,9 @@ impl Session {
         }
         let mut edit = heal::Edit::new(project, revision);
         let ends = [edit.resolve(anchors[0])?, edit.resolve(anchors[1])?];
-        if ends[0] == ends[1] || edit.joined(ends[0], ends[1]) {
+        // Two pins may already share a net through a contact label or power name.
+        let pins = matches!(ends, [WireEndpoint::Terminal(_), WireEndpoint::Terminal(_)]);
+        if ends[0] == ends[1] || edit.joined(ends[0], ends[1]) || (pins && edit.named_joined(ends[0], ends[1])) {
             return Err(CommandError::InvalidParams("these endpoints are already connected".to_owned()));
         }
         let at = edit.project.endpoint_position(ends[0]).ok_or_else(|| CommandError::NotFound("wire endpoint does not exist".to_owned()))?;
@@ -1105,5 +1107,58 @@ mod tests {
         let at = |x: i64, y: i64| json!({"x_nm":pin.x_nm + x * GRID_NM,"y_nm":pin.y_nm + y * GRID_NM});
         let route = json!({"from":at(-2, 0),"to":at(0, -4),"bends":[at(2, 0),at(2, 4),at(0, 4)],"expected_revision":session.revision()});
         session.apply(DRAW_WIRE, &route).unwrap();
+    }
+
+    /// A route that crosses itself on one pin of a resistor and passes the other pin once
+    /// attaches only the single-hit pin, even when that pin splits the route first, so the
+    /// resistor is not shorted with healing off (#967).
+    #[test]
+    fn a_self_crossing_on_a_pin_after_an_earlier_split_does_not_short_the_part() {
+        let mut session = empty();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let symbol = session.snapshot().unwrap().symbols[0].clone();
+        let mut pins: Vec<_> = symbol.terminals().into_iter().zip(symbol.pins()).collect();
+        pins.sort_by_key(|(_, at)| at.x_nm);
+        let [(left, near), (right, pin)] = [pins[0], pins[1]];
+        assert_eq!((near.x_nm - pin.x_nm, near.y_nm - pin.y_nm), (-8 * GRID_NM, 0));
+        let at = |x: i64, y: i64| json!({"x_nm":pin.x_nm + x * GRID_NM,"y_nm":pin.y_nm + y * GRID_NM});
+        let bends = json!([at(2, 0), at(2, 4), at(-8, 4), at(-8, -4), at(0, -4)]);
+        let route = json!({"from":at(-2, 0),"to":at(0, 2),"bends":bends,"auto_heal":false,"expected_revision":session.revision()});
+        session.apply(DRAW_WIRE, &route).unwrap();
+        let nets = &session.project().unwrap().connectivity().nets;
+        assert!(nets.iter().any(|net| net.contains(&left)), "the single-hit pin attaches: {nets:?}");
+        assert!(!nets.iter().any(|net| net.contains(&left) && net.contains(&right)), "the resistor is shorted: {nets:?}");
+    }
+
+    /// Touching pins already on one net through a contact label are already connected: a
+    /// zero-length draw between them is refused and adds no wire (#967).
+    #[test]
+    fn touching_pins_joined_by_a_label_gain_no_wire() {
+        let mut session = empty();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let first = session.snapshot().unwrap().symbols[0].clone();
+        let mut pins: Vec<_> = first.terminals().into_iter().zip(first.pins()).collect();
+        pins.sort_by_key(|(_, at)| at.x_nm);
+        let span = pins[1].1.x_nm - pins[0].1.x_nm;
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":span,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let at = pins[1].1;
+        let label = json!({"name":"SIG","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()});
+        session.apply(crate::net_labels::ADD, &label).unwrap();
+        let project = session.snapshot().unwrap();
+        let touching: Vec<_> = project
+            .symbols
+            .iter()
+            .flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()))
+            .filter(|(_, pin)| *pin == at)
+            .map(|(terminal, _)| terminal)
+            .collect();
+        assert_eq!(touching.len(), 2);
+        let nets = &session.project().unwrap().connectivity().nets;
+        assert!(nets.iter().any(|net| net.contains(&touching[0]) && net.contains(&touching[1])), "the label joins them: {nets:?}");
+        let before = session.inspect();
+        let [a, b] = [touching[0], touching[1]].map(|terminal| WireEndpoint::Terminal(terminal).inspect());
+        let joined = session.apply(DRAW_WIRE, &json!({"from":a,"to":b,"bends":[],"expected_revision":session.revision()}));
+        assert!(matches!(joined, Err(CommandError::InvalidParams(ref message)) if message.contains("already connected")), "{joined:?}");
+        assert_eq!(session.inspect(), before);
     }
 }
