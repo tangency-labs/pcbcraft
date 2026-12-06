@@ -9097,6 +9097,67 @@
         "type": "object"
       }
     },
+    "pcb.place_near_pad": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "anchor_footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "anchor_pad": {
+            "pattern": "^[A-Za-z0-9_+\\-]{1,8}$",
+            "type": "string"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "direction": {
+            "enum": [
+              "auto",
+              "left",
+              "right",
+              "above",
+              "below"
+            ],
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "gap_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rotation": {
+            "maximum": 359,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "side": {
+            "enum": [
+              "front",
+              "back"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "footprint",
+          "anchor_footprint",
+          "anchor_pad",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.plan_route": {
       "params": {
         "additionalProperties": false,

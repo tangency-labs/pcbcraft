@@ -112,6 +112,9 @@
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
   [fixed-reference alignment](../pcb/align-to-reference-footprint.md) available through MCP.
+- `pcb.place_near_pad` places a footprint next to a named pad of another footprint, with a
+  courtyard gap and orientation, and refuses a spot that is blocked or off the board
+  ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
