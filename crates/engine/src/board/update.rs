@@ -27,6 +27,8 @@ mod codec;
 mod commands;
 pub(crate) use codec::BaselineEncoding;
 pub(crate) use commands::CachedPlan;
+#[cfg(test)]
+pub(crate) use commands::MAX_PREVIEW_BYTES;
 pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE};
 
 /// Persisted accepted-input vocabulary; future shapes require an explicit migration.
@@ -633,7 +635,11 @@ impl crate::Session {
 /// of equal input have equal digests without recursively including their new ID.
 pub(crate) fn capture_source(project: &Project) -> Result<SourceCapture, crate::CommandError> {
     use sha2::{Digest, Sha256};
+    #[cfg(test)]
+    super::relations::probes::hit(super::relations::probes::Op::SourceEncode);
     let documents = crate::persistence::encode_documents(Arc::new(project.clone())).map_err(crate::CommandError::InvalidParams)?;
+    #[cfg(test)]
+    super::relations::probes::hit(super::relations::probes::Op::SourceDigest);
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft-board-source-bundle/1\0");
     for (path, bytes) in &documents {
@@ -772,6 +778,8 @@ fn shown_nets(baseline: &Baseline) -> Vec<ShownNet<'_>> {
 /// placements are refused without a partial candidate. A compatible revision
 /// keeps its board-local pad overrides, and an incompatible one is refused.
 pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseline) -> Result<(Project, Baseline), String> {
+    #[cfg(test)]
+    super::relations::probes::hit(super::relations::probes::Op::BuildEco);
     let target = project.boards().next().map(|board| board.target).ok_or("no physical board is available")?;
     if target.project != proposed.project || target.board != proposed.board {
         return Err("board update target is not the current board".into());

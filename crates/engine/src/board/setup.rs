@@ -811,9 +811,9 @@ impl Session {
         self.check_revision(params)?;
         self.validate_board_setup_token(params)?;
         if let Some(project) = self.board_setup_candidate(params)? {
-            let (project, highest) = self.prepare_change(project)?;
+            let prepared = self.prepare_change(project)?;
             authorize()?;
-            self.publish_prepared_change(project, highest);
+            self.publish(prepared);
             self.report_committed(SET_BOARD_SETUP, params);
         } else if self.setup_preview.is_some() {
             authorize()?;

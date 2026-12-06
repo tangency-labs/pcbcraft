@@ -176,7 +176,7 @@ the no-connect check (`no_connect`) and per-net [pin-type and interface conflict
 (`pin_conflict`, evaluated from type counts against the documented default table).
 Analyze → Run electrical rules check displays pin conflicts and no-connect findings from the same report returned by the commands.
 Project-file table storage and editing, unspecified-pin library warnings, GUI grid editing, net-level
-driver/power rules and incremental scheduling remain with #47/#245.
+driver/power rules and incremental scheduling remain with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

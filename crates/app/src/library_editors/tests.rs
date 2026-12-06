@@ -131,6 +131,134 @@ fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
     assert!(h.query_by_label(warning).is_none(), "moving back out clears the warning");
 }
 
+/// The assembly label controls in definition properties: a Custom checkbox inserts the current
+/// default and unticking removes it, a typed value applies, re-enabling a cleared override starts
+/// from the default again, and Reset returns to the defaults.
+#[test]
+fn footprint_definition_properties_set_and_reset_the_assembly_label() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let draft = |h: &Harness<'_, PcbApp>| h.state().library_editors.documents[&id].draft.as_ref().unwrap().value()["assembly_label"].clone();
+    let field = "Assembly label rotation (°)";
+    assert_eq!(draft(&h), serde_json::json!({}));
+    assert!(h.query_by_label(field).is_none());
+    assert!(h.query_by_label("Reset assembly label").is_none());
+
+    crate::tests::click(&mut h, "Custom label size");
+    let size = pcbcraft_engine::board::definition::AssemblyLabel::DEFAULT_SIZE;
+    assert_eq!(draft(&h), serde_json::json!({"size": size}), "a custom setting starts from its default");
+    assert!(h.query_by_label("Assembly label height (mm)").is_some());
+    crate::tests::click(&mut h, "Custom label size");
+    assert_eq!(draft(&h), serde_json::json!({}), "unticking removes the setting");
+    assert!(h.query_by_label("Assembly label height (mm)").is_none());
+
+    crate::tests::click(&mut h, "Custom label rotation");
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 0}));
+    h.get_by_label(field).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label(field).type_text("90");
+    h.run();
+    crate::tests::click(&mut h, "Apply");
+    let applied = h.state().library_editors.documents[&id].session.snapshot();
+    assert_eq!(applied.assembly_label.and_then(|label| label.rotation), Some(90));
+    assert_eq!(applied.export_native().unwrap()["assembly_label"], serde_json::json!({"rotation": 90}));
+
+    // Starting from the stored override, clearing and re-enabling it in one draft restores the
+    // stated default rather than the old custom value.
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 90}));
+    crate::tests::click(&mut h, "Custom label rotation");
+    assert_eq!(draft(&h), serde_json::json!({}));
+    crate::tests::click(&mut h, "Custom label rotation");
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 0}), "a re-enabled rotation starts from 0");
+    crate::tests::click(&mut h, "Custom label size");
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 0, "size": size}));
+
+    crate::tests::click(&mut h, "Reset assembly label");
+    assert_eq!(draft(&h), serde_json::json!({}));
+    crate::tests::click(&mut h, "Apply");
+    let reset = h.state().library_editors.documents[&id].session.snapshot();
+    assert_eq!(reset.assembly_label, None);
+    let native = reset.export_native().unwrap();
+    assert_eq!(native["format"], "pcbcraft-footprint/21");
+    assert!(native.get("assembly_label").is_none());
+    assert!(h.query_by_label("Reset assembly label").is_none());
+}
+
+/// The assembly label checkboxes, fields and reset button publish stable live MCP targets
+/// discoverable through `ui.handles` and usable through named UI input.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn named_assembly_label_controls_publish_and_apply_through_ui_handles() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 950.0));
+    crate::tests::resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let finish = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut input = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut input);
+            *h.input_mut() = input;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    let click_handle = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+        finish(h);
+        h.run();
+    };
+
+    let view = h.state().views.active.id().0;
+    let id = h.state().library_editors.active.unwrap();
+    let base = format!("definition_properties:{view}:main:definition");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{base}:assembly_label:")}));
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    for key in ["position", "rotation", "size"] {
+        assert!(names.contains(&format!("{base}:assembly_label:{key}").as_str()), "missing {key} handle in {names:?}");
+    }
+    assert!(!names.contains(&format!("{base}:assembly_label:reset").as_str()), "reset handle appears only with custom settings");
+
+    click_handle(&mut h, &format!("{base}:assembly_label:rotation"));
+    click_handle(&mut h, &format!("{base}:field:assembly_label.rotation"));
+    command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
+    finish(&mut h);
+    command(&mut h, "ui.text", json!({"window":0,"text":"90"}));
+    finish(&mut h);
+    h.run();
+    click_handle(&mut h, &format!("{base}:apply"));
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().assembly_label.and_then(|label| label.rotation), Some(90));
+
+    click_handle(&mut h, &format!("{base}:assembly_label:reset"));
+    click_handle(&mut h, &format!("{base}:apply"));
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().assembly_label, None);
+}
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
 #[test]
@@ -367,7 +495,7 @@ fn footprint_editor_draws_a_numbered_polygon_pad() {
     };
     assert_eq!(pad.number, "3");
     assert_eq!((pad.width_nm, pad.height_nm), (1_200_000, 1_200_000));
-    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/10");
+    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/21");
 }
 
 /// The rendered canvas selects copper ahead of an enclosing unfilled graphic, commits a move

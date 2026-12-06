@@ -68,13 +68,15 @@ invalid targets, stale requests and canceled preparation do not change history.
 GUI, live MCP and headless MCP share these commands.
 
 Board inspection includes `net_assignment` when authored, `assignment_mode`,
-`net_state`, resolved `net` and `connected_to_pad`. The latter describes physical
-pad contact; an assignment alone never makes it true. A conflicting island has
-no single resolved display net, while DRC retains its complete conflicting intent.
-On a board with circular copper records, geometry is unsupported: authored
+`net_state`, resolved `net`, `net_id`, `net_status` and `connected_to_pad`, the last four
+shared with tracks and arcs (see [resolved nets of routed copper](../automation/board-commands.md#resolved-nets-of-routed-copper)).
+`connected_to_pad` describes physical pad contact; an assignment alone never
+makes it true. A conflicting island has no single resolved display net
+(`net_status: conflict`), while DRC retains its complete conflicting intent.
+On a board with teardrop records, geometry is unsupported: authored
 assignment and registry state remain inspectable, but `net` and `connected_to_pad`
 are null with a `geometry_error`. Neither a false disconnection nor a partial
-straight-only membership is reported.
+membership is reported.
 
 Saves use the [current board format](../formats/native-project-storage.md#current-board-records).
 A via's optional `net_assignment` contains `project`, `scope` and `net`.
@@ -89,6 +91,9 @@ duplication and relocation within the same board preserve those addresses. Forei
 saved scopes are refused rather than silently reusing IDs; cross-project net
 remapping is not implemented. Native Undo/Redo and folder/archive codecs preserve
 authored intent, including unresolved historical targets.
+
+Whether a via is open, tented, plugged or filled is a separate property; see
+[via protection](via-protection.md).
 
 An anchored chooser for overlapping zones and a preview of the zone that will
 be used (#370), filled-zone connections (#232), plane defaults
