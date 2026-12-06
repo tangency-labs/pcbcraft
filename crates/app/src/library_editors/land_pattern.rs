@@ -782,6 +782,7 @@ mod tests {
         loop {
             h.step();
             if matches!(&h.state().dialog, Dialog::LibraryLandPattern(draft) if draft.report().is_some()) {
+                h.run();
                 break;
             }
             assert!(std::time::Instant::now() < until, "no checker reply");
@@ -790,7 +791,7 @@ mod tests {
     }
 
     fn rerun(h: &mut Harness<'_, PcbApp>) {
-        h.step();
+        h.run();
         assert!(matches!(&h.state().dialog, Dialog::LibraryLandPattern(draft) if draft.report().is_none() && draft.pending.is_none()));
         click(h, "Run check");
         await_report(h);
@@ -873,6 +874,7 @@ mod tests {
         if let Dialog::LibraryLandPattern(draft) = &mut h.state_mut().dialog {
             draft.tolerance_mm.clear();
         }
+        h.run();
 
         // Switching to SOIC-8 preset updates the report cleanly (6 missing pads on a 2-pad chip).
         click(&mut h, "SOIC-8 example");
