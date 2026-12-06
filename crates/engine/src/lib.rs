@@ -2164,7 +2164,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: sheet_split::PREVIEW_MERGE,
         title: "Preview Merge into Parent Sheet",
-        summary: "Review merging a single-use child sheet back into its parent sheet without editing: the symbols, part instances, wires and labels that move with their IDs, the ports removed, any placement offset applied when a child anchor coincides with a parent object (including coincident anchors split across the boundary), any sheet-local name or designator conflicts, and any preparation refusal.",
+        summary: "Review merging a single-use child sheet back into its parent sheet without editing. Reports the symbols, part instances, wires and labels that move with their IDs, the ports removed, any placement offset applied when a child anchor coincides with a parent object (including coincident anchors split across the boundary), any sheet-local name or designator conflicts, and any preparation refusal.",
         params: &[sheets::SHEET, Param { required: false, ..EXPECTED_REVISION }],
     },
     Command {
