@@ -2508,20 +2508,22 @@ fn routed_secondary_click_cancels_text_placement() {
     let ctx = egui::Context::default();
     let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
     let mut without_routed = None;
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    let mut output = ctx.run_ui(Default::default(), |ui| {
         let response = ui.allocate_rect(rect, egui::Sense::click());
         without_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
     });
+    output.textures_delta.clear();
     assert!(matches!(without_routed, Some(None)), "idle frame keeps text placement active");
 
     let mut with_routed = None;
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    let mut output = ctx.run_ui(Default::default(), |ui| {
         let response = ui.allocate_rect(rect, egui::Sense::click());
         assert!(!response.secondary_clicked());
         let key = crate::editor_workspace::routed_click_key(ui.ctx());
         ui.data_mut(|data| data.insert_temp(key, rect.center()));
         with_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
     });
+    output.textures_delta.clear();
     assert!(matches!(with_routed, Some(Some(crate::schematic_canvas::Click::TextCancel))), "routed secondary click cancels Tool::Text placement");
 }
 
