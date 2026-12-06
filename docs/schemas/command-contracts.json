@@ -443,6 +443,14 @@
             "additionalProperties": false,
             "maxProperties": 64,
             "properties": {
+              "footprint.courtyard.missing": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
               "package.pad.not_in_footprint": {
                 "enum": [
                   "error",

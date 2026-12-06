@@ -356,6 +356,11 @@ pub struct GraphicView {
     pub exact: bool,
     /// This path belongs to the generated reference text rather than fixed footprint artwork.
     pub reference: bool,
+    /// The vertical space a courtyard claims; the default band for every other graphic.
+    pub height: super::definition::HeightBand,
+    /// Whether the authored graphic explicitly recorded a height bound, even if it matches the
+    /// default band from 0 mm up.
+    pub height_explicit: bool,
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
@@ -1020,6 +1025,8 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             closed: true,
             exact: true,
             reference: false,
+            height: g.height_band(),
+            height_explicit: g.has_height(),
         })
         .collect();
     for artwork in &definition.artwork {
@@ -1041,6 +1048,8 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                     crate::library_graphics::Geometry::Rectangle { .. } | crate::library_graphics::Geometry::Polyline { closed: true, .. }
                 ),
                 reference: false,
+                height: artwork.height_band(),
+                height_explicit: artwork.has_height(),
             });
         }
     }
@@ -1052,6 +1061,8 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         closed: path.closed,
         exact: false,
         reference: false,
+        height: Default::default(),
+        height_explicit: false,
     }));
     result.extend(reference_graphics(project, footprint, reference, footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET)));
     result
@@ -1080,6 +1091,8 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             closed: false,
             exact: false,
             reference: true,
+            height: Default::default(),
+            height_explicit: false,
         })
         .collect()
 }

@@ -44,6 +44,8 @@ const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
 /// A version-9 symbol draft, which may carry the symbol's own `source` provenance record.
 const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/12";
+/// Library item format 11 plus courtyard height bands or a courtyard requirement.
+const COURTYARD_HEIGHT_ITEM_FORMAT: &str = "pcbcraft-library-item/13";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -217,6 +219,8 @@ impl Primitive {
                         mirror_y: false,
                     })?,
                     purpose: artwork.purpose,
+                    height_min_nm: artwork.height_min_nm,
+                    height_max_nm: artwork.height_max_nm,
                 },
             },
             Self::Pin { number, name, electrical_type, alternates, at: p, appearance } => Self::Pin {
@@ -290,6 +294,9 @@ pub struct Item {
     /// For a symbol it is the definition's own `source` record, kept across edits and forks and
     /// written back only by the version-9 symbol format.
     pub original_source: Option<footprint::Source>,
+    /// A footprint flag the library check uses to report pads drawn without a courtyard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "footprint::present_true")]
+    pub courtyard_required: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_layers: Vec<crate::board::user_artwork::Layer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -318,7 +325,6 @@ pub struct Item {
     pub imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
-
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -489,6 +495,9 @@ pub enum Action {
         symbol_settings: Option<SymbolSettings>,
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
+        /// Footprints only: set or clear the flag that makes the library check require a courtyard.
+        #[serde(default)]
+        courtyard_required: Option<bool>,
         /// Omission preserves the assembly label settings; an explicit null resets them to the defaults.
         /// Boxed so this rare edit does not enlarge every action.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_assembly_label")]
@@ -605,6 +614,7 @@ impl Item {
             reference_offset: None,
             assembly_label: None,
             original_source: None,
+            courtyard_required: false,
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             fields: Vec::new(),
@@ -679,6 +689,8 @@ impl Item {
                         width_nm: 1_600_000,
                         height_nm: 800_000,
                         rotation: 0,
+                        height_min_nm: None,
+                        height_max_nm: None,
                     },
                 },
             );
@@ -807,6 +819,7 @@ impl Item {
         item.license = definition.license.clone();
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
+        item.courtyard_required = definition.courtyard_required;
         item.assembly_label = definition.assembly_label;
         item.original_source = Some(definition.source.clone());
         item.user_layers.clone_from(&definition.user_layers);
@@ -847,10 +860,30 @@ impl Item {
         }
     }
 
+    /// Whether the draft contains at least one courtyard outline or courtyard artwork primitive.
+    pub(crate) fn has_courtyard(&self) -> bool {
+        self.objects.values().any(courtyard::is_courtyard_primitive)
+    }
+
+    /// Whether the draft records a courtyard height band or requires a courtyard; only
+    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`] carries these fields.
+    fn has_courtyard_height_content(&self) -> bool {
+        self.courtyard_required
+            || self.objects.values().any(|object| match object {
+                Primitive::Artwork { artwork } => artwork.has_height(),
+                Primitive::Outline { graphic } => graphic.has_height(),
+                _ => false,
+            })
+    }
+
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
-    /// Separate paste openings select format 11, which keeps every format 10 feature.
+    /// Courtyard height content selects format 13 (keeping every format 11 feature); separate paste openings select
+    /// format 11 (keeping every format 10 feature), so drafts without either keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
+        if self.has_courtyard_height_content() {
+            return COURTYARD_HEIGHT_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.has_paste_openings())) {
             return WINDOWED_PASTE_ITEM_FORMAT;
         }
@@ -1014,7 +1047,7 @@ impl Item {
                 }
             }
             // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
-            // format 21; an invalid pad carrying both representations stays untouched for validation.
+            // format 22; an invalid pad carrying both representations stays untouched for validation.
             for pad in &mut pads {
                 pad.adopt_legacy_stack();
             }
@@ -1050,6 +1083,7 @@ impl Item {
                 reference_offset: self.reference_offset,
                 orientation: None,
                 assembly_label: self.assembly_label,
+                courtyard_required: self.courtyard_required,
             };
             if draft {
                 definition.validate_draft()?;
@@ -1089,14 +1123,20 @@ impl Item {
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
                 | USER_ARTWORK_ITEM_FORMAT
-                | SOURCED_SYMBOL_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
+                | SOURCED_SYMBOL_FORMAT
+                | COURTYARD_HEIGHT_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol && self.original_source.is_some() && self.format != SOURCED_SYMBOL_FORMAT)
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
-                    NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT | WINDOWED_PASTE_ITEM_FORMAT
+                    NPTH_FORMAT
+                        | SLOT_FORMAT
+                        | PADSTACK_ITEM_FORMAT
+                        | USER_ARTWORK_ITEM_FORMAT
+                        | WINDOWED_PASTE_ITEM_FORMAT
+                        | COURTYARD_HEIGHT_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
@@ -1139,7 +1179,7 @@ impl Item {
             || self.reference_prefix.len() > 4
             || self.default_value.len() > 256
             || self.unit.len() > 64
-            || (self.kind == Kind::Symbol && self.reference_offset.is_some())
+            || (self.kind == Kind::Symbol && (self.reference_offset.is_some() || self.courtyard_required))
             || serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?.len() >= MAX_BYTES
         {
             return Err("Invalid or oversized native library item.".into());
@@ -1153,7 +1193,11 @@ impl Item {
         if bytes.len() > MAX_BYTES {
             return Err("Library item exceeds the 1 MiB limit.".into());
         }
+        let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if scope.saw_null() && (item.kind != Kind::Footprint || item.format != COURTYARD_HEIGHT_ITEM_FORMAT) {
+            return Err("Invalid or oversized native library item.".into());
+        }
         if item.unit_order.is_empty() && !item.other_units.is_empty() {
             item.unit_order = std::iter::once(item.unit.clone()).chain(item.other_units.keys().cloned()).collect();
             item.unit_order.sort();
@@ -1456,6 +1500,7 @@ impl Session {
                         default_value,
                         symbol_settings,
                         footprint_reference,
+                        courtyard_required,
                         assembly_label,
                     } => {
                         next.name = name;
@@ -1490,6 +1535,12 @@ impl Session {
                                 next.reference_font = None;
                                 next.reference_offset = None;
                             }
+                        }
+                        if let Some(required) = courtyard_required {
+                            if next.kind != Kind::Footprint {
+                                return Err("A courtyard requirement needs a footprint document.".into());
+                            }
+                            next.courtyard_required = required;
                         }
                         if let Some(label) = assembly_label.map(|label| *label) {
                             if next.kind != Kind::Footprint && label.is_some() {
@@ -1977,6 +2028,40 @@ mod tests {
         let Primitive::Pad { pad: conflicting } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
         conflicting.pad_stack = Some(Box::new(stack));
         assert!(draft.native().is_err());
+    }
+
+    /// Combining a pad stack with courtyard metadata uses library-item/13 and footprint/22,
+    /// while clearing the courtyard metadata restores library-item/9 and keeps footprint/22.
+    #[test]
+    fn pad_stack_with_courtyard_height_uses_current_formats_and_reverts_when_cleared() {
+        use crate::board::padstack::{LayerFeature, PadStack};
+
+        let definition = footprint::basic_components("header-1x02-254").unwrap();
+        let mut draft = Item::from_footprint(&definition).unwrap();
+        let Primitive::Pad { pad } = draft.objects.get_mut(&2).unwrap() else { panic!("expected pad") };
+        pad.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
+
+        draft.courtyard_required = true;
+        draft.assembly_label = Some(footprint::AssemblyLabel { rotation: Some(90), ..Default::default() });
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, COURTYARD_HEIGHT_ITEM_FORMAT);
+        let exported = draft.export_native().unwrap();
+        assert_eq!(exported["format"], footprint::CURRENT_FORMAT);
+        assert_eq!(exported["courtyard_required"], true);
+        assert_eq!(exported["assembly_label"], serde_json::json!({"rotation": 90}));
+        assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
+        let parsed = footprint::read_saved(&serde_json::to_vec(&exported).unwrap()).unwrap();
+        assert!(parsed.has_padstacks() && parsed.has_height_content() && parsed.assembly_label.is_some());
+        let reopened = Item::edit_footprint(&parsed).unwrap();
+        assert_eq!(reopened.format, COURTYARD_HEIGHT_ITEM_FORMAT);
+
+        draft.courtyard_required = false;
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
     }
 
     /// Opening the wrong PCBcraft file names what it is and the next step instead of the parser's

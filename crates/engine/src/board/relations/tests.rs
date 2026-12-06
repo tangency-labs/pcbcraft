@@ -1787,6 +1787,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
+            crate::library::check::CHECK => {
+                assert!(props["severity"]["properties"].as_object_mut().unwrap().remove("footprint.courtyard.missing").is_some());
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");

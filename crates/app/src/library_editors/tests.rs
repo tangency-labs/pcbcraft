@@ -183,7 +183,7 @@ fn footprint_definition_properties_set_and_reset_the_assembly_label() {
     let reset = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(reset.assembly_label, None);
     let native = reset.export_native().unwrap();
-    assert_eq!(native["format"], "pcbcraft-footprint/21");
+    assert_eq!(native["format"], "pcbcraft-footprint/22");
     assert!(native.get("assembly_label").is_none());
     assert!(h.query_by_label("Reset assembly label").is_none());
 }
@@ -495,7 +495,7 @@ fn footprint_editor_draws_a_numbered_polygon_pad() {
     };
     assert_eq!(pad.number, "3");
     assert_eq!((pad.width_nm, pad.height_nm), (1_200_000, 1_200_000));
-    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/21");
+    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/22");
 }
 
 /// The rendered canvas selects copper ahead of an enclosing unfilled graphic, commits a move
@@ -567,7 +567,7 @@ fn symbol_and_footprint_polygons_share_the_canvas_path_editor() {
             if kind == Kind::Symbol {
                 Primitive::Graphic { graphic: graphic(points) }
             } else {
-                Primitive::Artwork { artwork: Artwork { purpose: GraphicPurpose::Silkscreen, graphic: graphic(points) } }
+                Primitive::Artwork { artwork: Artwork::new(GraphicPurpose::Silkscreen, graphic(points)) }
             }
         };
         let mut app = PcbApp::default();
@@ -2483,6 +2483,119 @@ fn definition_menus_separate_file_operations_from_library_actions() {
             assert_eq!(h.query_by_label(label).is_some(), kind == Kind::Symbol, "{label}");
         }
     }
+}
+
+/// `app.library_edit` aligns courtyard height inputs across dry-run and apply: integral JSON
+/// numbers (`1000000` and `1000000.0`) normalize to canonical integers, while fractional,
+/// non-numeric, negative, above-100 mm, inverted, and non-courtyard height inputs are refused
+/// on both paths without changing snapshot, revision, or Undo/Redo history.
+#[test]
+fn courtyard_height_command_aligns_integral_numbers_and_refusals_across_dry_run_and_apply() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run_window_command(&ctx, "app.library_new", &json!({"kind": "footprint"})).unwrap();
+    let id = app.library_editors.active.unwrap();
+
+    // Object 3 is the seeded outline primitive; replace it with a courtyard outline.
+    let courtyard_id = 3_u64;
+    assert!(matches!(
+        app.library_editors.documents[&id].session.snapshot().objects.get(&courtyard_id),
+        Some(pcbcraft_engine::authoring::Primitive::Outline { .. })
+    ));
+
+    let outline_replace = |purpose: &str, min: Value, max: Value| {
+        json!({
+            "operation": "replace",
+            "object": courtyard_id,
+            "primitive": {
+                "type": "outline",
+                "graphic": {
+                    "purpose": purpose,
+                    "center": {"x_nm": 0, "y_nm": 0},
+                    "width_nm": 2_000_000,
+                    "height_nm": 1_000_000,
+                    "rotation": 0,
+                    "height_min_nm": min,
+                    "height_max_nm": max
+                }
+            }
+        })
+    };
+
+    // Dry-run with an integral float succeeds without mutating revision or snapshot.
+    let valid_float = outline_replace("courtyard", serde_json::from_str("1000000.0").unwrap(), serde_json::from_str("2500000.0").unwrap());
+    let snap0 = app.library_editors.documents[&id].session.snapshot();
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 0, "action": valid_float, "dry_run": true}))
+        .unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 0);
+    assert_eq!(app.library_editors.documents[&id].session.snapshot(), snap0);
+
+    // Apply with the same integral float canonicalizes to plain integer nanometers.
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 0, "action": valid_float})).unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 1);
+    let snap1 = app.library_editors.documents[&id].session.snapshot();
+    let exported = snap1.export_native().unwrap();
+    let exported_text = serde_json::to_string(&exported).unwrap();
+    assert!(exported_text.contains("\"height_min_nm\":1000000"), "{exported_text}");
+    assert!(exported_text.contains("\"height_max_nm\":2500000"), "{exported_text}");
+    assert!(!exported_text.contains("1000000.0") && !exported_text.contains("2500000.0"), "{exported_text}");
+
+    // Undo once to build a live Redo stack, then verify every invalid height input is refused
+    // on both dry-run and apply while leaving snapshot, revision, and Undo/Redo intact.
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 1, "action": {"operation": "undo"}})).unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 2);
+    let snap_before_refusals = app.library_editors.documents[&id].session.snapshot();
+
+    let invalid_actions = [
+        outline_replace("courtyard", serde_json::from_str("1000000.5").unwrap(), Value::Null),
+        outline_replace("courtyard", json!("1000000"), Value::Null),
+        outline_replace("courtyard", json!(-1), Value::Null),
+        outline_replace("courtyard", serde_json::from_str("-1.0").unwrap(), Value::Null),
+        outline_replace("courtyard", Value::Null, json!(100_000_001)),
+        outline_replace("courtyard", Value::Null, serde_json::from_str("100000001.0").unwrap()),
+        outline_replace("courtyard", json!(2_000_000), json!(1_000_000)),
+        outline_replace("silkscreen", json!(0), json!(1_000_000)),
+    ];
+    for action in &invalid_actions {
+        for dry_run in [true, false] {
+            assert!(
+                app.run_window_command(
+                    &ctx,
+                    "app.library_edit",
+                    &json!({"document": id, "expected_revision": 2, "action": action, "dry_run": dry_run})
+                )
+                .is_err(),
+                "expected refusal for dry_run={dry_run}: {action}"
+            );
+            assert_eq!(app.library_editors.documents[&id].session.revision(), 2);
+            assert_eq!(app.library_editors.documents[&id].session.snapshot(), snap_before_refusals);
+        }
+    }
+
+    // Redo still restores revision 1's canonical banded courtyard cleanly after all refusals.
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 2, "action": {"operation": "redo"}})).unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 3);
+    assert_eq!(app.library_editors.documents[&id].session.snapshot(), snap1);
+
+    // `metadata` supports `courtyard_required` on both dry-run and apply with Undo/Redo.
+    let meta_action = json!({
+        "operation": "metadata",
+        "name": snap1.name,
+        "license": snap1.license,
+        "source": snap1.source,
+        "reference_prefix": snap1.reference_prefix,
+        "default_value": snap1.default_value,
+        "courtyard_required": true
+    });
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 3, "action": meta_action, "dry_run": true}))
+        .unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 3);
+    assert!(!app.library_editors.documents[&id].session.snapshot().courtyard_required);
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 3, "action": meta_action})).unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 4);
+    assert!(app.library_editors.documents[&id].session.snapshot().courtyard_required);
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 4, "action": {"operation": "undo"}})).unwrap();
+    assert!(!app.library_editors.documents[&id].session.snapshot().courtyard_required);
 }
 
 /// Deleting the selection with Delete on the canvas is a successful edit that bypasses the

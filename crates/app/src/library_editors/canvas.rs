@@ -735,7 +735,7 @@ impl Document {
             return Ok(if item.kind == Kind::Symbol {
                 Primitive::Graphic { graphic }
             } else {
-                Primitive::Artwork { artwork: foot::Artwork { purpose: self.drawing_purpose, graphic } }
+                Primitive::Artwork { artwork: foot::Artwork { purpose: self.drawing_purpose, graphic, height_min_nm: None, height_max_nm: None } }
             });
         }
         primitive(item, kind, start, end)
@@ -1468,7 +1468,7 @@ fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: Graphic
         stroke_nm,
         fill: if closed && kind == Kind::Symbol { drawing_fill } else { Fill::None },
     };
-    if kind == Kind::Symbol { Primitive::Graphic { graphic } } else { Primitive::Artwork { artwork: foot::Artwork { purpose, graphic } } }
+    if kind == Kind::Symbol { Primitive::Graphic { graphic } } else { Primitive::Artwork { artwork: foot::Artwork::new(purpose, graphic) } }
 }
 
 /// Allocate the lowest electrical number no unit uses through the engine's shared allocator, so
@@ -2438,6 +2438,8 @@ mod tests {
             width_nm: 1_600_000,
             height_nm: 800_000,
             rotation: 0,
+            height_min_nm: None,
+            height_max_nm: None,
         };
         doc.execute(1, Action::Insert { primitive: Primitive::Outline { graphic: body } }).unwrap();
         let item = doc.session.snapshot();

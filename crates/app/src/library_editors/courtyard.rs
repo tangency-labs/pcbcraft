@@ -365,6 +365,7 @@ impl Document {
 
         if let Some(draft) = self.draft.as_mut() {
             enter_apply |= draft.show_courtyard_stroke(ui, &scope);
+            enter_apply |= draft.show_courtyard_heights(ui, &scope);
         }
 
         let pending = self.pending();
@@ -2521,6 +2522,8 @@ mod tests {
             artwork: Artwork {
                 purpose: GraphicPurpose::Fabrication,
                 graphic: Graphic { geometry: Geometry::Polyline { points: body_points, closed: true }, stroke_nm: 150_000, fill: Fill::None },
+                height_min_nm: None,
+                height_max_nm: None,
             },
         });
         let rev = session.execute(0, Action::Paste { primitives, offset: Point { x_nm: 0, y_nm: 0 } }).unwrap();
@@ -2556,6 +2559,91 @@ mod tests {
             uncached_elapsed.as_secs_f64() * 1_000.0,
             cached_60_elapsed.as_secs_f64() * 1_000.0,
         );
+    }
+
+    /// Edit the bundled format-1 rectangle without redrawing it. Reopen the standalone
+    /// export through the native library loader and use it in the real board DRC.
+    #[test]
+    fn legacy_courtyard_rectangle_height_edit_round_trips_into_drc() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL};
+        use serde_json::{Value, json};
+
+        let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../libraries/basic-components/footprints/resistor-0402.json"));
+        let legacy: Value = serde_json::from_slice(bytes).unwrap();
+        let definition = serde_json::from_slice(bytes).unwrap();
+        let fork = Item::from_footprint(&definition).unwrap();
+        let rect = legacy["graphics"].as_array().unwrap().iter().position(|g| g["purpose"] == "courtyard").unwrap();
+
+        let mut app = PcbApp::default();
+        let id = app.library_editors.open(fork, false).unwrap();
+        app.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        crate::tests::click(&mut h, "Select courtyard");
+        assert!(
+            h.get_by_label("Minimum height (mm)").rect().min.y < h.get_by_label("Maximum height (mm)").rect().min.y,
+            "Minimum height must render above Maximum height in Properties"
+        );
+        for (label, text) in [("Minimum height (mm)", "0.2"), ("Maximum height (mm)", "0.8")] {
+            h.get_by_label(label).click();
+            h.run();
+            h.get_by_label(label).type_text(text);
+            h.run();
+        }
+        crate::tests::click(&mut h, "Apply");
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.error, None);
+        let exported = doc.session.snapshot().export_native().unwrap();
+        assert_eq!(exported["format"], "pcbcraft-footprint/22");
+        let mut expected = legacy["graphics"].clone();
+        expected[rect]["height_min_nm"] = json!(200_000);
+        expected[rect]["height_max_nm"] = json!(800_000);
+        assert_eq!(exported["graphics"], expected, "only the bounds change; no rectangle is redrawn or duplicated");
+        assert_eq!(exported.get("artwork"), legacy.get("artwork"));
+
+        let overlaps = |mut low: Value| {
+            let mut raised = exported.clone();
+            for (definition, name) in [(&mut low, "low"), (&mut raised, "raised")] {
+                definition["id"] = json!(name);
+                definition["library"] = json!("height-regression");
+            }
+            raised["graphics"][rect]["height_min_nm"] = json!(800_000);
+            raised["graphics"][rect]["height_max_nm"] = json!(2_000_000);
+            let manifest = json!({"format":pcbcraft_engine::library::LIBRARY_FORMAT,"id":"height-regression",
+                "name":"Height regression","license":legacy["license"]});
+            let mut s = pcbcraft_engine::Session::default();
+            s.apply("project.new", &json!({"create_board":true})).unwrap();
+            s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+            s.execute(
+                "library.load_source",
+                &json!({"source":"height-regression","documents":{
+                "library.json":manifest.to_string(),"footprints/low.json":low.to_string(),"footprints/raised.json":raised.to_string()}}),
+            )
+            .unwrap();
+            let restored = s.libraries().footprint("height-regression", "low", low["revision"].as_u64().unwrap().try_into().unwrap()).unwrap();
+            let reopened = Item::edit_footprint(&restored).unwrap().export_native().unwrap();
+            assert_eq!(reopened["graphics"], low["graphics"]);
+            for x in [0, 20_000_000] {
+                s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            }
+            let components: Vec<_> = s.project().unwrap().components().map(|component| component.id()).collect();
+            for (component, definition) in components.iter().zip([&low, &raised]) {
+                s.apply(
+                    ASSIGN_FOOTPRINT,
+                    &json!({"component":component,"library":definition["library"],"definition":definition["id"],
+                    "definition_revision":definition["revision"],"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+                )
+                .unwrap();
+            }
+            s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+            for (component, x) in components.iter().zip([0, 500_000]) {
+                s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            }
+            let report = s.check_design(&json!({})).unwrap();
+            report["violations"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "courtyard_overlap").count()
+        };
+        assert_eq!(overlaps(legacy.clone()), 1, "unbanded fixture shares vertical space with the raised part");
+        assert_eq!(overlaps(exported.clone()), 0, "the same rectangles now only touch in Z");
     }
 
     /// Loading a valid saved footprint with a 500 nm courtyard stroke lets a Properties vertex
@@ -2640,5 +2728,136 @@ mod tests {
         let Dialog::LibraryCourtyard(dialog) = &h.state().dialog else { panic!("expected courtyard dialog") };
         assert_eq!(dialog.error.as_deref(), Some(range_message));
         assert_eq!(doc_state(h.state(), id), before);
+    }
+
+    /// Courtyard Outline rectangles and non-polygon courtyard Artwork rendered through the
+    /// generic Properties form (`Draft::show`) must show Purpose, then Minimum height, then
+    /// Maximum height. Polygon courtyards use their own panel, which lists Stroke and then the
+    /// two heights and shows Purpose only when expanded; its height fields are covered by
+    /// `polygon_courtyard_panel_sets_and_clears_the_height_band`.
+    #[test]
+    fn courtyard_properties_render_minimum_height_above_maximum_height() {
+        use pcbcraft_engine::{
+            authoring::Primitive,
+            board::definition::{Artwork, GraphicPurpose},
+            library_graphics::{Fill, Geometry, Graphic},
+        };
+
+        let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../libraries/basic-components/footprints/resistor-0402.json"));
+        let definition = serde_json::from_slice(bytes).unwrap();
+        let fork = Item::from_footprint(&definition).unwrap();
+
+        let mut app = PcbApp::default();
+        let id = app.library_editors.open(fork, false).unwrap();
+        let rev = app.library_editors.documents[&id].session.revision();
+        app.library_editors
+            .edit(
+                id,
+                rev,
+                Action::Insert {
+                    primitive: Primitive::Artwork {
+                        artwork: Artwork {
+                            purpose: GraphicPurpose::Courtyard,
+                            graphic: Graphic {
+                                geometry: Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 1_000_000 },
+                                stroke_nm: courtyard::DEFAULT_STROKE_NM,
+                                fill: Fill::None,
+                            },
+                            height_min_nm: None,
+                            height_max_nm: None,
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        let snap = app.library_editors.documents[&id].session.snapshot();
+        let outline_id = *snap
+            .objects
+            .iter()
+            .find(|(_, primitive)| matches!(primitive, Primitive::Outline { graphic } if graphic.purpose == GraphicPurpose::Courtyard))
+            .unwrap()
+            .0;
+        let circle_id = *snap
+            .objects
+            .iter()
+            .find(|(_, primitive)| {
+                matches!(
+                    primitive,
+                    Primitive::Artwork { artwork }
+                        if artwork.purpose == GraphicPurpose::Courtyard && matches!(artwork.graphic.geometry, Geometry::Circle { .. })
+                )
+            })
+            .unwrap()
+            .0;
+
+        app.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+
+        for (label, object_id) in [("courtyard Outline rectangle", outline_id), ("non-polygon courtyard Artwork circle", circle_id)] {
+            h.state_mut().library_editors.documents.get_mut(&id).unwrap().select(Some(object_id)).unwrap();
+            h.run();
+            let purpose_rect = h.get_by_label("Purpose").rect();
+            let min_rect = h.get_by_label("Minimum height (mm)").rect();
+            let max_rect = h.get_by_label("Maximum height (mm)").rect();
+            assert!(
+                purpose_rect.min.y < min_rect.min.y && min_rect.min.y < max_rect.min.y,
+                "{label} expected Purpose < Minimum height < Maximum height, got purpose={purpose_rect:?}, min={min_rect:?}, max={max_rect:?}"
+            );
+        }
+    }
+
+    /// The height fields of the polygon courtyard panel (`show_courtyard_heights`), the panel
+    /// generated and hand-drawn outlines use, set a band on Apply without moving a vertex or
+    /// changing the stroke. Emptying both fields and applying again removes the saved keys.
+    /// The draft envelope follows the band, from `/1` to `/13` and back.
+    #[test]
+    fn polygon_courtyard_panel_sets_and_clears_the_height_band() {
+        use pcbcraft_engine::authoring::Primitive;
+        let (mut h, id, cy_id) = harness_with_generated_courtyard();
+        let artwork_of = |h: &Harness<'_, PcbApp>| {
+            let snap = h.state().library_editors.documents[&id].session.snapshot();
+            let Primitive::Artwork { artwork } = &snap.objects[&cy_id] else { panic!("expected courtyard artwork") };
+            (artwork.clone(), serde_json::to_value(snap.as_ref()).unwrap())
+        };
+        let (before, envelope) = artwork_of(&h);
+        assert!(courtyard::courtyard_polygon(&Primitive::Artwork { artwork: before.clone() }).is_some(), "a closed polygon outline");
+        assert_eq!((before.height_min_nm, before.height_max_nm), (None, None));
+        assert_eq!(envelope["format"], "pcbcraft-library-item/1");
+        assert!(
+            h.get_by_label("Minimum height (mm)").rect().min.y < h.get_by_label("Maximum height (mm)").rect().min.y,
+            "Minimum height must render above Maximum height in the polygon panel"
+        );
+        let revision = h.state().library_editors.documents[&id].session.revision();
+
+        type_into(&mut h, "Minimum height (mm)", "0.2");
+        type_into(&mut h, "Maximum height (mm)", "0.8");
+        crate::tests::click(&mut h, "Apply");
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.error, None);
+        assert_eq!(doc.session.revision(), revision + 1, "one undoable edit");
+        assert!(doc.session.can_undo());
+        let (banded, envelope) = artwork_of(&h);
+        assert_eq!((banded.height_min_nm, banded.height_max_nm), (Some(200_000), Some(800_000)));
+        assert_eq!(banded.graphic, before.graphic, "points and stroke stay as drawn");
+        assert_eq!(banded.purpose, before.purpose);
+        assert_eq!(envelope["format"], "pcbcraft-library-item/13");
+
+        for label in ["Minimum height (mm)", "Maximum height (mm)"] {
+            h.get_by_label(label).click();
+            h.run();
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.key_press(egui::Key::Backspace);
+            h.run();
+        }
+        crate::tests::click(&mut h, "Apply");
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.error, None);
+        assert_eq!(doc.session.revision(), revision + 2);
+        let (cleared, envelope) = artwork_of(&h);
+        assert_eq!(cleared, before, "the band is gone and nothing else changed");
+        let saved = &envelope["objects"][cy_id.to_string()]["artwork"];
+        assert!(saved.get("height_min_nm").is_none() && saved.get("height_max_nm").is_none(), "{saved}");
+        assert_eq!(envelope["format"], "pcbcraft-library-item/1");
     }
 }
