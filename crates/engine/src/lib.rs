@@ -4125,9 +4125,9 @@ impl Project {
         self.connectivity.get_or_init(|| self.named_connectivity(false))
     }
 
-    /// Inspect the schematic in the shared command format, without including the board. Each
-    /// object reports its persistent `uuid` beside its handle, and each symbol reports its
-    /// stored `value` and the `display_value` drawn on the sheet.
+    /// Inspect the schematic in the shared command format, without including the board.
+    /// Each object reports its persistent `uuid` beside its handle, and each symbol reports
+    /// its stored `value` and the `display_value` drawn on the sheet.
     pub fn inspect_schematic(&self) -> Value {
         json!({
             "symbols": self.symbols.iter().map(|symbol| {

@@ -58,7 +58,7 @@ fn indexed_compare_visits_only_sparse_neighbors() {
         .collect();
     for size in [1_024, 8_192, count] {
         let start = std::time::Instant::now();
-        let (members, candidates) = comparison_islands(&[], &tracks[..size], &[]);
+        let (members, candidates) = comparison_islands(&[], &tracks[..size], &[], &DirectPadTies::default());
         eprintln!("{size} straight segments: {candidates} candidate pairs in {:?}", start.elapsed());
         assert_eq!(candidates, size / 2);
         assert_eq!(members.len(), size / 2);
@@ -83,7 +83,7 @@ fn indexed_compare_is_sparse_at_native_track_limit() {
     }
     let board = view(&session);
     assert_eq!(board.tracks().len(), MAX_TRACKS);
-    let (members, candidates) = comparison_islands(&[], board.tracks(), board.vias());
+    let (members, candidates) = comparison_islands(&[], board.tracks(), board.vias(), &DirectPadTies::default());
     assert_eq!(candidates, MAX_TRACKS - rows);
     assert_eq!(members.len(), rows);
 }
@@ -113,11 +113,53 @@ fn indexed_compare_matches_mixed_copper_contact_oracle() {
     let tracks = board.tracks();
     let vias = board.vias();
     let (_, expected) = build_islands(CopperItems { lands: &lands, tracks, vias, arcs: &[] }, Some(&DirectPadTies::default())).unwrap();
-    let (actual, _) = comparison_islands(&lands, tracks, vias);
+    let (actual, _) = comparison_islands(&lands, tracks, vias, &DirectPadTies::default());
     assert_eq!(actual, expected);
     assert!(actual.iter().any(|nodes| nodes.contains(&0) && nodes.contains(&(lands.len() - 2))));
     assert!(actual.contains(&vec![lands.len() - 1]));
     assert!(actual.contains(&vec![lands.len(), lands.len() + 1, lands.len() + 2]));
+}
+
+/// Direct pad contact inside a verified placed net-tie group stays separate in revision-comparison
+/// islands, while an actual routed track bridging those pads still joins them into one island.
+#[test]
+fn indexed_compare_respects_direct_pad_ties_and_joins_routed_bridges() {
+    use super::super::pad_groups::Group;
+    use std::sync::Arc;
+    let session = routed_fixture();
+    let mut project = session.project().unwrap().clone();
+    let target = project.board_target().unwrap();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    definition.pads[0].width_nm = 1_000_000;
+    definition.pads[1].width_nm = 1_000_000;
+    definition.pads[0].center = Point { x_nm: -500_000, y_nm: 0 };
+    definition.pads[1].center = Point { x_nm: 500_000, y_nm: 0 };
+    let board = project.board_view(target).unwrap();
+    let ties = DirectPadTies::capture(board);
+    let lands = lands(board);
+    let first_index = lands
+        .windows(2)
+        .position(|pair| allows_direct_pad_tie(ties.member(&pair[0].key), ties.member(&pair[1].key)))
+        .expect("fixture has a verified placed net tie between distinct intended nets");
+    let second_index = first_index + 1;
+    let bridge = Track {
+        id: Uuid::from_u128(1),
+        layer: lands[first_index].layers[0],
+        start: lands[first_index].center,
+        end: lands[second_index].center,
+        width_nm: 100_000,
+        locked: false,
+    };
+    let tracks = [bridge];
+    for (tracks, should_join) in [([].as_slice(), false), (tracks.as_slice(), true)] {
+        let (_, expected) = build_islands(CopperItems { lands: &lands, tracks, vias: &[], arcs: &[] }, Some(&ties)).unwrap();
+        let (actual, _) = comparison_islands(&lands, tracks, &[], &ties);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.iter().any(|nodes| nodes.contains(&first_index) && nodes.contains(&second_index)), should_join);
+    }
 }
 
 /// Three placed 0402 resistors whose first terminals share the accepted net ACCEPTED and whose

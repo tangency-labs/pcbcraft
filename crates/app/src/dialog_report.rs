@@ -208,6 +208,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::PartReference(_) => ("part_reference", None, fixed("part_reference_picker:cancel")),
         Dialog::NewLibrary(_) => ("new_library", Some("New library"), fixed("new_native_library:cancel")),
         Dialog::SaveChanges(_) => ("save_changes", None, fixed("file:unsaved:cancel")),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::CompareBoards => ("compare_boards", Some("Compare Boards"), fixed(dialog_target!("compare_boards", "close"))),
         Dialog::SaveEncoding => {
             ("save_as", Some(if crate::IN_BROWSER { "Download Project" } else { "Save Project As" }), fixed("file:save_as:cancel"))
         }
@@ -339,7 +341,9 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
+            Dialog::CompareBoards | Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => {
+                Checked::Constructed
+            }
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::NoConnects(_)
@@ -402,6 +406,7 @@ mod tests {
         dialogs.push(Dialog::Updates);
         #[cfg(not(target_arch = "wasm32"))]
         dialogs.extend([
+            Dialog::CompareBoards,
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into())),
             Dialog::ArchiveFolder { trash_source: false },
             Dialog::LocalMcp { error: None, copied: false },

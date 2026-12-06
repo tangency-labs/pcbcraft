@@ -258,6 +258,7 @@ type Opener = fn(&mut Harness<'static, PcbApp>);
 const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("about", |h| h.state_mut().dialog = crate::Dialog::About),
     ("save_as", |h| h.state_mut().dialog = crate::Dialog::SaveEncoding),
+    ("compare_boards", |h| h.state_mut().dialog = crate::Dialog::CompareBoards),
     ("rename_project", |h| {
         h.state_mut().dialog = crate::Dialog::Name { command: "project.rename", text: String::new(), error: None, focused: false };
     }),

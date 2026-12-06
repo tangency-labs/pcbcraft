@@ -93,6 +93,32 @@ pub(crate) fn assert_same_content(expected: &Arc<pcbcraft_engine::Project>, actu
     assert_eq!(actual, expected);
 }
 
+/// Compare two independent opens of the same bundled archive whose adopted random object UUIDs
+/// differ between opens, while verifying identical object keys, watermark monotonicity, and content.
+pub(crate) fn assert_same_content_ignoring_object_uuids(expected: &Arc<pcbcraft_engine::Project>, actual: &Arc<pcbcraft_engine::Project>) {
+    assert_eq!(expected.saves_object_ids(), actual.saves_object_ids());
+    assert_eq!(expected.object_keys().collect::<Vec<_>>(), actual.object_keys().collect::<Vec<_>>());
+    let mut expected = pcbcraft_engine::persistence::encode_documents(expected.clone()).unwrap();
+    let mut actual = pcbcraft_engine::persistence::encode_documents(actual.clone()).unwrap();
+    let normalize = |documents: &mut pcbcraft_engine::persistence::Documents| {
+        let mut entry: Value = serde_json::from_slice(&documents["project.json"]).unwrap();
+        let watermark = entry.as_object_mut().unwrap().remove("numeric_id_high_water").and_then(|value| value.as_u64()).unwrap_or(0);
+        clear_object_uuids(&mut entry);
+        documents.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
+        let sheet_paths: Vec<_> = documents.keys().filter(|path| path.starts_with("sheets/")).cloned().collect();
+        for path in sheet_paths {
+            let mut sheet: Value = serde_json::from_slice(&documents[&path]).unwrap();
+            clear_object_uuids(&mut sheet);
+            documents.insert(path, serde_json::to_vec(&sheet).unwrap());
+        }
+        watermark
+    };
+    let previous_watermark = normalize(&mut expected);
+    let current_watermark = normalize(&mut actual);
+    assert!(current_watermark >= previous_watermark);
+    assert_eq!(actual, expected);
+}
+
 /// Start editor-control fixtures in explicit one-shot placement without the filter overlay.
 /// Tool-mode tests exercise shipped repeating defaults separately.
 /// Filter tests opt in explicitly; startup tests exercise the real constructor and visible defaults.
