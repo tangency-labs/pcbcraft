@@ -1364,8 +1364,9 @@ fn short_for_edit(project: &Project, added: &BTreeSet<Uuid>, footprints: &BTreeS
 }
 
 /// Apply the short policy to completed contact groups across pads, tracks, vias and circular
-/// arcs, without recomputing islands. The first shorted island holding edited copper names
-/// its first two nets and is kept to locate the join. `pad` narrows the edited lands of
+/// arcs, without recomputing islands. Of the shorted islands holding edited copper, the first
+/// whose join can be located is kept, so an island that was already shorted does not hide a
+/// new join elsewhere; when none can be located, the first one names its first two nets. `pad` narrows the edited lands of
 /// `footprints` to that pad number for the refusal. `pad_ties` is the direct pad policy the
 /// groups were built with, `None` when they include no direct pad contacts.
 fn short_from_members(
@@ -1390,7 +1391,7 @@ fn short_from_members(
     };
     let intent = project.board_intent_memberships();
     let intrinsic = super::via_nets::node_membership_with_arcs(project, items, &intent);
-    members.iter().filter(|island| island.iter().any(|node| is_added(*node))).find_map(|island| {
+    let shorted = members.iter().filter(|island| island.iter().any(|node| is_added(*node))).filter_map(|island| {
         let mut nets = island.iter().filter_map(|node| intrinsic[*node]);
         let first = nets.next()?;
         let second = nets.find(|net| *net != first)?;
@@ -1405,7 +1406,15 @@ fn short_from_members(
         let names = island.iter().filter_map(|node| intrinsic[*node]).collect::<BTreeSet<_>>().into_iter().map(|id| (id, name(id))).collect();
         let is_edited = |node: usize| is_added(node) && pad.is_none_or(|pad| lands.get(node).is_none_or(|land| land.key.1 == pad));
         Some(NetJoin::locate((name(first), name(second)), names, items, island, is_edited, &intrinsic, pad_ties))
-    })
+    });
+    let mut first = None;
+    for join in shorted {
+        if join.is_located() {
+            return Some(join);
+        }
+        first.get_or_insert(join);
+    }
+    first
 }
 
 /// Name two different intrinsic nets on the same already-selected physical island.

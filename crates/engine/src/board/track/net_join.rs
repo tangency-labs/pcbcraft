@@ -144,6 +144,12 @@ impl NetJoin {
         Self { nets, names, objects, group_nets, touches }
     }
 
+    /// Whether some touch of the edited copper joins two nets on its own, so [`Self::refuse`] can
+    /// name it. False for an island the edit only touches after it was already shorted.
+    pub(super) fn is_located(&self) -> bool {
+        self.joining_in(&RouteIndex::new()).is_some()
+    }
+
     /// The refusal for this join, with `message` built from the two joined nets for people, and as
     /// `details` the first touch that joins two nets when the edited objects are added back one
     /// at a time. Objects placed by `route` go in route order, and the edited object reports its
