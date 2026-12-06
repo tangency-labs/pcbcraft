@@ -234,9 +234,9 @@ Mixed Delete and Cut are one undo step and retain schematic components.
 Track/via lock flags survive Copy, Duplicate and Paste on the new object IDs.
 Existing source copper remains protected, and Cut/Delete refuse the whole
 selection if removing a locked track or via would be required. Without curved
-drawings, filled silkscreen polygons or higher-format pinned definitions, board fragments with locked copper use `pcbcraft-clipboard/3` unless they have explicit via
+drawings, standalone silkscreen text, filled silkscreen polygons or higher-format pinned definitions, board fragments with locked copper use `pcbcraft-clipboard/3` unless they have explicit via
 targets, which require `pcbcraft-clipboard/4` and can also carry copper locks.
-Without curved drawings or filled silkscreen polygons, a board fragment whose circuit embeds a rated schematic fragment uses the board
+Without curved drawings, standalone silkscreen text or filled silkscreen polygons, a board fragment whose circuit embeds a rated schematic fragment uses the board
 format `pcbcraft-clipboard/9`, or `/11` when it also carries plated slots.
 Both formats can carry the previously supported board content.
 Older readers do not support the newer envelopes. Via assignments are scoped to
@@ -297,7 +297,7 @@ connected named-net boundaries and related excluded native power annotations;
 it does not flatten sheets or carry unrelated components. Source and destination
 projects need no shared library installation. The same 8 MiB bound applies.
 Pinned footprint geometry and device supply ranges select the clipboard format
-below; the board column assumes no filled silkscreen polygons or curved drawings.
+below; the board column assumes no filled silkscreen polygons, standalone silkscreen text or curved drawings.
 
 | Copied features | Schematic | Board |
 | --- | --- | --- |

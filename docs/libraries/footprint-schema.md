@@ -481,9 +481,11 @@ readers refuse unknown footprint versions.
 Slot-bearing editor drafts use `pcbcraft-library-item/4`. Schematic and board
 clipboard envelopes carrying slots use `pcbcraft-clipboard/7` and `/8`
 respectively, and `/10` and `/11` with device supply ranges in the same
-fragment, provided the board fragment has no filled silkscreen polygons or
-copied drawing arcs. A board fragment with filled silkscreen polygons and no
-curved drawings uses `/12`, and one containing curved drawings uses `/13`;
+fragment, provided the board fragment has no filled silkscreen polygons,
+standalone silkscreen text or copied drawing arcs. A board fragment with
+filled silkscreen polygons (and no standalone silkscreen text or curved
+drawings) uses `/12`, one with standalone silkscreen text (and no curved
+drawings) uses `/13`, and one containing curved drawings uses `/14`;
 the schematic formats are unchanged.
 These checks follow the actual slot geometry in the pinned definition.
 The board-local appearance fields above extend the first format-15 implementation

@@ -964,7 +964,8 @@ currently displays, hit-tests and fits curved drawings using their straight
 chords and moves them as whole shapes, preserving and translating their arc
 centers. Fabrication export refuses curved drawings on any layer. Exact and
 display 3D substrate generation refuse curved **Board Outline** drawings only;
-curved artwork elsewhere does not block a valid straight substrate.
+curved artwork elsewhere does not block a valid straight substrate, and 3D
+solder-mask and silkscreen surfaces render curved strokes along their circular arcs.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,

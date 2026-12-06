@@ -24,8 +24,11 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 /// Gaps `<= 1e-6` nm count as contact; linear [`Contour::gap`] predicates use no epsilon.
 pub const CONTACT_TOLERANCE_NM: f64 = 1e-6;
 
-/// Validated circular arc centerline with round copper expansion in board nanometers
-/// (X right, Y down). Always constructed through [`ArcGeometry::from_track`].
+/// Validated circular arc centerline with round expansion in board nanometers
+/// (X right, Y down), where `half_width` is copper expansion or drawing stroke
+/// half-width (0 for unexpanded outline edges). Always constructed through
+/// [`ArcGeometry::from_track`], [`ArcGeometry::from_stroke`], [`ArcGeometry::from_edge`],
+/// or [`ArcGeometry::from_edge_with_radius`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArcGeometry {
     center: (f64, f64),
@@ -53,6 +56,16 @@ impl ArcGeometry {
     pub fn from_track(arc: &ArcTrack) -> Result<Self, String> {
         arc.validate()?;
         Self::from_validated(arc.center, arc.start, arc.end, arc.direction, arc.width_nm as f64 / 2.0)
+    }
+
+    /// Derive exact circular geometry with a caller-supplied stroke width (in nanometers) from
+    /// validated arc endpoints, center, and traversal direction.
+    pub fn from_stroke(center: Point, start: Point, end: Point, direction: Direction, width_nm: i64) -> Result<Self, String> {
+        if !(MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&width_nm) {
+            return Err(format!("an arc stroke width must lie between {MIN_WIDTH_NM} and {MAX_WIDTH_NM} nm"));
+        }
+        super::validate_arc_geometry(center, start, end)?;
+        Self::from_validated(center, start, end, direction, width_nm as f64 / 2.0)
     }
 
     /// Derive exact unexpanded circular geometry from a validated drawing [`ArcEdge`].
@@ -165,7 +178,8 @@ impl ArcGeometry {
         self.direction
     }
 
-    /// Copper half-width (`width_nm / 2.0`) in board nanometers.
+    /// Round expansion half-width (copper or drawing stroke half-width, or 0 for unexpanded edges)
+    /// in board nanometers.
     pub fn half_width(&self) -> f64 {
         self.half_width
     }

@@ -649,3 +649,102 @@ fn non_square_text_aligns_the_physical_stroke_with_its_anchor() {
     drawing.text.as_mut().unwrap().horizontal = TextAlign::End;
     assert_eq!(drawing.text_paths().iter().flatten().map(|point| point.x_nm).max(), Some(anchor.x_nm - radius));
 }
+
+/// Copying standalone board silkscreen text (`/13`) together with a curved drawing promotes
+/// the clipboard envelope to `pcbcraft-clipboard/14`, round-trips cleanly, and pastes both
+/// items with transformed coordinates and arc centers.
+#[test]
+fn clipboard_14_coexists_with_13_standalone_board_text() {
+    use crate::{
+        board::clipboard::{BoardFragment, BoardSelection, PASTE},
+        schematic::TextAlign,
+    };
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let layers = s.project().unwrap().boards().next().unwrap().layers();
+    let silk = layers.iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+
+    let label = Text {
+        content: "U1 TOP".into(),
+        height_nm: 1_200_000,
+        width_nm: 1_000_000,
+        rotation_mdeg: 0,
+        horizontal: TextAlign::Start,
+        vertical: VerticalAlign::Middle,
+        mirrored: false,
+    };
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": silk,
+            "points": [{"x_nm": 10_000_000, "y_nm": 10_000_000}],
+            "closed": false,
+            "stroke_nm": 150_000,
+            "text": label,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let text_id = s.project().unwrap().boards().next().unwrap().drawings()[0].id;
+
+    // Text alone uses pcbcraft-clipboard/13 and round-trips cleanly.
+    let text_only =
+        BoardFragment::capture(s.project().unwrap(), &BoardSelection { drawings: [text_id].into(), ..Default::default() }, false)
+            .unwrap()
+            .to_text()
+            .unwrap();
+    let text_clip: Value = serde_json::from_str(&text_only).unwrap();
+    assert_eq!(text_clip["format"], "pcbcraft-clipboard/13");
+    assert_eq!(BoardFragment::from_text(&text_only).unwrap().to_text().unwrap(), text_only);
+
+    // Add a curved drawing; copying both uses pcbcraft-clipboard/14 and round-trips cleanly.
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "points": [{"x_nm": 15_000_000, "y_nm": 10_000_000}, {"x_nm": 25_000_000, "y_nm": 10_000_000}],
+            "closed": true,
+            "arcs": [
+                {"edge": 0, "center": {"x_nm": 20_000_000, "y_nm": 10_000_000}, "direction": "clockwise"},
+                {"edge": 1, "center": {"x_nm": 20_000_000, "y_nm": 10_000_000}, "direction": "clockwise"}
+            ],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let curved_id = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.id != text_id).unwrap().id;
+
+    let combined = BoardFragment::capture(
+        s.project().unwrap(),
+        &BoardSelection { drawings: [text_id, curved_id].into(), ..Default::default() },
+        false,
+    )
+    .unwrap()
+    .to_text()
+    .unwrap();
+    let combined_clip: Value = serde_json::from_str(&combined).unwrap();
+    assert_eq!(combined_clip["format"], "pcbcraft-clipboard/14");
+    assert_eq!(BoardFragment::from_text(&combined).unwrap().to_text().unwrap(), combined);
+
+    // Pasting the /14 fragment restores both the standalone text drawing and the curved drawing
+    // with rotated/translated coordinates and arc centers.
+    s.apply(PASTE, &json!({"text": combined, "x_nm": 50_000_000, "y_nm": 20_000_000, "rotation": 90, "expected_revision": s.revision()})).unwrap();
+    let drawings = s.project().unwrap().boards().next().unwrap().drawings();
+    assert_eq!(drawings.len(), 4);
+    let pasted_text = drawings.iter().find(|d| d.id != text_id && d.text.is_some()).unwrap();
+    let pasted_curved = drawings.iter().find(|d| d.id != curved_id && !d.arcs.is_empty()).unwrap();
+    assert_eq!(pasted_text.layer, silk);
+    assert_eq!(pasted_text.stroke_nm, Some(150_000));
+    assert_eq!(pasted_text.text.as_ref().unwrap().content, "U1 TOP");
+    assert_eq!(pasted_text.text.as_ref().unwrap().height_nm, 1_200_000);
+    assert_eq!(pasted_text.text.as_ref().unwrap().width_nm, 1_000_000);
+    assert_eq!(pasted_text.points.len(), 1);
+    assert_ne!(pasted_text.points[0], Point { x_nm: 10_000_000, y_nm: 10_000_000 });
+    assert_eq!(pasted_curved.layer, outline);
+    assert_eq!(pasted_curved.arcs.len(), 2);
+    assert_eq!(pasted_curved.arcs[0].center, pasted_curved.arcs[1].center);
+    assert_ne!(pasted_curved.arcs[0].center, Point { x_nm: 20_000_000, y_nm: 10_000_000 });
+}
