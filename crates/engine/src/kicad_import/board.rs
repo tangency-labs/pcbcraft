@@ -546,9 +546,13 @@ fn convert(
         {
             // Nothing electrical depends on a footprint without a schematic owner, so leave out
             // only this one instead of refusing the board.
-            imported
-                .report
-                .note(&format!("footprint {:?}: board-only footprint has no supported pads, holes, or artwork; left out", footprint.reference));
+            // A 3D model alone is not enough: definition validation refuses a footprint without
+            // pads, holes or artwork, so keeping it would refuse the whole board.
+            let model = if definition.imported_body_models.is_empty() { "" } else { " (its 3D model is left out too)" };
+            imported.report.note(&format!(
+                "footprint {:?}: board-only footprint has no supported pads, holes, or artwork; left out{model}",
+                footprint.reference
+            ));
             continue;
         }
         definition.validate().map_err(error)?;
