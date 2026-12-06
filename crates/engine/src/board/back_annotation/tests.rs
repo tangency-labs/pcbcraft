@@ -245,12 +245,13 @@ fn refuses_board_only_footprints_without_claiming_pending_removal() {
     let (mut session, board, footprint, _) = fixture();
     let mut project = (*session.snapshot().unwrap()).clone();
     let mut board_only = project.board_view(project.board_target().unwrap()).unwrap().placement(&footprint).unwrap().clone();
-    board_only.id += 1;
+    board_only.id = project.allocation_high_water() + 1;
     board_only.component = 0;
     board_only.board_reference = Some("H1".into());
     board_only.mapping = Some(Default::default());
     board_only.unconnected_pads = vec!["1".into(), "2".into()];
     let board_only_id = format!("footprint-{}", board_only.id);
+    project.numeric_id_high_water = Some(board_only.id);
     Arc::make_mut(&mut project.board).append_saved(board_only).unwrap();
     let bytes = encode_documents(Arc::new(project)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
