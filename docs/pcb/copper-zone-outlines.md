@@ -118,7 +118,9 @@ A thermal zone whose minimum width exceeds its spoke width is still accepted,
 but Properties shows a warning beside the field and fill inspection lists it
 under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The
 warning compares the zone's own spoke width; a pad or footprint override wider
-than the minimum width keeps that pad's spokes.
+than the minimum width keeps that pad's spokes. It says the fill can remove the
+other spokes rather than that it will: on an island trimmed with a smaller
+radius (above), a spoke up to 6 µm narrower than the width can remain.
 The default of 0 leaves existing fills unchanged.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
