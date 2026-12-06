@@ -373,7 +373,9 @@ The command uses the same probe handler and **Follow selection** preference as
 the canvas. It preserves zoom, focus, edit selection, revision and history.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
-Headless sessions refuse window commands with a reason.
+Headless sessions refuse window commands with a reason. The exception is
+`file.save_as`, which an editable `pcbcraft-cli mcp` session runs to write its
+snapshot as a new project; see [saving a headless copy](automation/headless-mcp.md#save-a-headless-copy).
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
 `ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and

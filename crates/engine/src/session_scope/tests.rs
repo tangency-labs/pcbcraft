@@ -162,6 +162,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
+            | erc::RUN
+            | erc::REPORT
             | crate::schematic::overlaps::CHECK
             | sheets::page::LIST_TEMPLATES
             | netlist::EXPORT_NETLIST

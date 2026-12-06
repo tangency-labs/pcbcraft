@@ -25,31 +25,33 @@ pub(crate) const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
 const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 /// Historical format for any supported mix of holes, without an orientation statement.
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
-/// Native format for all newly authored footprints: format 6 plus an optional orientation statement.
-pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
-/// Format for definitions with at least one distinct opposite-side copper land.
+/// Historical format 6 plus an optional assembly orientation statement.
+pub(crate) const ORIENTATION_FORMAT: &str = "pcbcraft-footprint/7";
+/// Historical format for definitions with at least one distinct opposite-side copper land.
 pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
-/// General per-layer copper lands and independent process apertures.
+/// Historical format for per-layer copper lands and independent process apertures.
 pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
-/// Format for definitions with polygonal copper lands.
+/// Historical format for definitions with polygonal copper lands or process apertures.
 pub(crate) const POLYGON_PAD_FORMAT: &str = "pcbcraft-footprint/10";
 /// Footprint-local named user layers with shapes and literal stroke text.
 pub(crate) const USER_ARTWORK_FORMAT: &str = "pcbcraft-footprint/14";
-/// Format 14 plus separate (windowed) paste openings on a pad face. Written only when a pad
-/// carries a paste opening list, so other definitions keep their earlier format and bytes.
+/// Historical format 14 plus separate (windowed) paste openings on a pad face, which it requires.
 pub(crate) const WINDOWED_PASTE_FORMAT: &str = "pcbcraft-footprint/15";
+/// The sole write format: all earlier footprint features plus optional assembly label settings.
+pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/21";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 10] = [
+pub(crate) const FORMATS: [&str; 11] = [
     LEGACY_FORMAT,
     NPTH_FORMAT,
     SLOT_FORMAT,
     MIXED_HOLES_FORMAT,
-    CURRENT_FORMAT,
+    ORIENTATION_FORMAT,
     PADSTACK_FORMAT,
     LAYER_PADSTACK_FORMAT,
     POLYGON_PAD_FORMAT,
     USER_ARTWORK_FORMAT,
     WINDOWED_PASTE_FORMAT,
+    CURRENT_FORMAT,
 ];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
@@ -347,6 +349,92 @@ impl CircularNpth {
     }
 }
 
+/// Optional defaults for the assembly label. The label's text is always the component's reference
+/// designator; omitted settings resolve to the footprint body centre, no rotation and the default size.
+/// It decodes only from an object, as does each of its records, never from a positional array.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AssemblyLabel {
+    /// Local position of the centre of the lettering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<Point>,
+    /// Counterclockwise whole degrees, 0 through 359.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<super::reference::Size>,
+}
+
+/// The fields of an assembly label record, with the position and size records object-only.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssemblyLabelRecord {
+    #[serde(default, deserialize_with = "present_object")]
+    position: Option<Point>,
+    #[serde(default, deserialize_with = "super::reference::present")]
+    rotation: Option<u16>,
+    #[serde(default, deserialize_with = "present_object")]
+    size: Option<super::reference::Size>,
+}
+
+impl<'de> Deserialize<'de> for AssemblyLabel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let AssemblyLabelRecord { position, rotation, size } = object(deserializer)?;
+        Ok(Self { position, rotation, size })
+    }
+}
+
+/// Decode a record only from an object: a derived decoder also reads a positional sequence.
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+    struct Record<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Record<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Record(std::marker::PhantomData))
+}
+
+/// A present optional record, which must be an object; `null` is refused as for other settings.
+fn present_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    object(deserializer).map(Some)
+}
+
+/// Assembly label settings with every default applied, in footprint-local coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedAssemblyLabel {
+    pub position: Point,
+    pub rotation: u16,
+    pub size: super::reference::Size,
+}
+
+impl AssemblyLabel {
+    /// The default size matches the default silkscreen reference.
+    pub const DEFAULT_SIZE: super::reference::Size = super::reference::Size { height_nm: 1_000_000, stroke_width_nm: 150_000 };
+
+    /// Refuse an empty record, which is written by omitting the field, and out-of-range settings.
+    pub fn validate(&self) -> Result<(), String> {
+        if self == &Self::default() {
+            return Err("Omit empty assembly label settings to use the defaults.".into());
+        }
+        if self.position.is_some_and(|position| !super::valid_reference_offset(position)) {
+            return Err("Assembly label position must stay within the reference offset limit.".into());
+        }
+        if self.rotation.is_some_and(|rotation| rotation >= 360) {
+            return Err("Assembly label rotation must be from 0 through 359 degrees.".into());
+        }
+        if self.size.is_some_and(|size| !(1..=10_000_000).contains(&size.height_nm) || !(1..=size.height_nm / 2).contains(&size.stroke_width_nm)) {
+            return Err("Assembly label height must be positive and at most 10 mm, with stroke width at most half the height.".into());
+        }
+        Ok(())
+    }
+}
+
 /// Absence is the only encoding for an empty list. In particular, older formats
 /// must not accept a `non_plated_holes` field disguised as an empty array.
 fn nonempty_mechanical_holes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<CircularNpth>, D::Error> {
@@ -410,8 +498,11 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement. Only format 7 can carry it; historical formats
-    /// read without one keep their format and bytes.
+    /// Optional assembly label defaults; only format 21 carries them.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::reference::present")]
+    pub assembly_label: Option<AssemblyLabel>,
+    /// Optional assembly orientation statement. Formats 7 through 10, 14, 15 and 21 can carry it; earlier
+    /// formats read without one keep their format and bytes.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
 }
@@ -547,7 +638,7 @@ impl RectPad {
             || self.pad_stack.as_ref().is_some_and(|stack| stack.has_concave_polygon())
     }
 
-    /// Whether a face carries separate paste openings, which need footprint format 15.
+    /// Whether a face carries separate paste openings, which need footprint format 15 or 21.
     pub(crate) fn has_paste_openings(&self) -> bool {
         self.pad_stack.as_ref().is_some_and(|stack| stack.has_paste_openings())
     }
@@ -783,6 +874,119 @@ impl FootprintDefinition {
         super::valid_reference_offset(offset).then_some(offset)
     }
 
+    /// The centre of the footprint body: the bounding box of its fabrication graphics and artwork,
+    /// including shapes on either fabrication layer, or of its pads, holes and non-plated slots
+    /// when it has none, or the origin of an empty draft. Pads are bounded
+    /// by the copper contour they have on the mounting face (a mounting-face override when they
+    /// have one, the base land otherwise, nothing when that copper is omitted), so rounded ends
+    /// and corners of rotated pads are taken into account.
+    /// The result is clamped to the definition offset limit so defaults stay valid explicit values.
+    pub fn body_centre(&self) -> Point {
+        let corners = |center: Point, width: i64, height: i64, rotation: u16| {
+            let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
+            [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(rx, ry)| {
+                let (x, y) = (rx * width as f64, ry * height as f64);
+                Point { x_nm: center.x_nm + (x * cos + y * sin).round() as i64, y_nm: center.y_nm + (y * cos - x * sin).round() as i64 }
+            })
+        };
+        let body: Vec<Point> = self
+            .graphics
+            .iter()
+            .filter(|graphic| graphic.purpose == GraphicPurpose::Fabrication)
+            .flat_map(|graphic| corners(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation))
+            .chain(
+                self.artwork
+                    .iter()
+                    .filter(|artwork| artwork.purpose == GraphicPurpose::Fabrication)
+                    .flat_map(|artwork| artwork.graphic.paths().into_iter().flatten()),
+            )
+            .chain(
+                self.layer_artwork
+                    .iter()
+                    .filter_map(|artwork| match artwork {
+                        super::user_artwork::Artwork::Shape {
+                            layer: super::user_artwork::LayerRef::Technical { purpose: super::user_artwork::TechnicalPurpose::Fabrication, .. },
+                            shape,
+                        } => Some(shape),
+                        _ => None,
+                    })
+                    .flat_map(|shape| shape.paths().into_iter().flatten()),
+            )
+            .collect();
+        let body = if body.is_empty() {
+            self.pads
+                .iter()
+                .filter_map(|pad| pad.mounting_land()?.place(pad.center, &|point| point))
+                .flat_map(|land| {
+                    let [left, top, right, bottom] = land.contour().bounds().map(|bound| bound.round() as i64);
+                    [Point { x_nm: left, y_nm: top }, Point { x_nm: right, y_nm: bottom }]
+                })
+                .chain(self.non_plated_holes.iter().flat_map(|hole| corners(hole.center, hole.diameter_nm, hole.diameter_nm, 0)))
+                .chain(self.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)).flat_map(|slot| {
+                    let radius = (slot.width_nm() + 1) / 2;
+                    slot.cap_centres().into_iter().flat_map(move |p| {
+                        [Point { x_nm: p.x_nm - radius, y_nm: p.y_nm - radius }, Point { x_nm: p.x_nm + radius, y_nm: p.y_nm + radius }]
+                    })
+                }))
+                .collect()
+        } else {
+            body
+        };
+        let (Some(left), Some(right)) = (body.iter().map(|p| p.x_nm).min(), body.iter().map(|p| p.x_nm).max()) else {
+            return Point { x_nm: 0, y_nm: 0 };
+        };
+        let (Some(top), Some(bottom)) = (body.iter().map(|p| p.y_nm).min(), body.iter().map(|p| p.y_nm).max()) else {
+            return Point { x_nm: 0, y_nm: 0 };
+        };
+        Point {
+            x_nm: (left + (right - left) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
+            y_nm: (top + (bottom - top) / 2).clamp(-MAX_OFFSET_NM, MAX_OFFSET_NM),
+        }
+    }
+
+    /// Apply the defaults to the stored assembly label settings.
+    pub fn assembly_label(&self) -> ResolvedAssemblyLabel {
+        let label = self.assembly_label.unwrap_or_default();
+        ResolvedAssemblyLabel {
+            position: label.position.unwrap_or_else(|| self.body_centre()),
+            rotation: label.rotation.unwrap_or(0),
+            size: label.size.unwrap_or(AssemblyLabel::DEFAULT_SIZE),
+        }
+    }
+
+    /// Resolve the assembly label strokes for a reference designator in local coordinates: the
+    /// lettering is centred on the label position, then rotated about it. It uses the definition's
+    /// reference font and is not clipped by pads.
+    pub fn assembly_label_paths(&self, text: &str) -> Vec<Vec<Point>> {
+        let label = self.assembly_label();
+        if text.is_empty() || self.assembly_label.is_some_and(|label| label.validate().is_err()) {
+            return Vec::new();
+        }
+        let style =
+            super::silkscreen::Settings { text_height_nm: label.size.height_nm, stroke_width_nm: label.size.stroke_width_nm, pad_clearance_nm: 0 };
+        let lettering =
+            if self.reference.as_deref() == Some("pcbcraft-stroke-1") { super::silkscreen::legacy_lettering } else { super::silkscreen::lettering };
+        let mut paths = lettering(text, 0, style);
+        let points = || paths.iter().flatten();
+        let (Some(left), Some(right)) = (points().map(|p| p.x_nm).min(), points().map(|p| p.x_nm).max()) else { return Vec::new() };
+        let (Some(top), Some(bottom)) = (points().map(|p| p.y_nm).min(), points().map(|p| p.y_nm).max()) else { return Vec::new() };
+        let (cx, cy) = (left + (right - left) / 2, top + (bottom - top) / 2);
+        // Quarter turns stay exact; 90 degrees maps local (x, y) to (y, -x).
+        let (sin, cos) = match label.rotation {
+            0 => (0.0, 1.0),
+            90 => (1.0, 0.0),
+            180 => (0.0, -1.0),
+            270 => (-1.0, 0.0),
+            degrees => f64::from(degrees).to_radians().sin_cos(),
+        };
+        for point in paths.iter_mut().flatten() {
+            let (x, y) = ((point.x_nm - cx) as f64, (point.y_nm - cy) as f64);
+            point.x_nm = label.position.x_nm + (x * cos + y * sin).round() as i64;
+            point.y_nm = label.position.y_nm + (y * cos - x * sin).round() as i64;
+        }
+        paths
+    }
+
     /// Return the exact identity used by placements and pinned project copies.
     pub(crate) fn key(&self) -> Key {
         (self.library.clone(), self.id.clone(), self.revision)
@@ -798,7 +1002,7 @@ impl FootprintDefinition {
         self.pads.iter().any(|pad| pad.plated_slot.is_some())
     }
 
-    /// Whether any physical pad has a distinct opposite-face land.
+    /// Whether any physical pad has a distinct opposite-face land or per-layer pad stack.
     pub fn has_padstacks(&self) -> bool {
         self.pads.iter().any(|pad| {
             #[cfg(test)]
@@ -807,13 +1011,20 @@ impl FootprintDefinition {
         })
     }
 
-    /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and later. Versions 7, 8 and 9 allow orientation. Version 8 is used only when a pad
-    /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
-    /// Version 15 is format 14 plus separate paste openings, and is used exactly when a pad
-    /// carries a paste opening list, so an older header with a list is refused.
-    /// Pad and hole dimensions are validated separately.
+    /// Keep historical feature requirements while allowing any supported mix in formats 6 and
+    /// later. Formats 7 through 10, 14, 15 and 21 allow orientation; format 8 requires legacy opposite
+    /// copper; format 9 requires a per-layer pad stack; format 10 requires convex polygon geometry;
+    /// format 14 accepts the extended records and either land representation; format 15 is
+    /// format 14 that requires separate paste openings on a pad face. Format 21 is the current
+    /// write format: format 15 content, with paste openings optional and per-layer pad stacks in
+    /// place of legacy opposite copper, plus optional assembly label settings.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
+        if !FORMATS.contains(&self.format.as_str()) {
+            return Err(format!("unsupported footprint format {}", self.format));
+        }
+        if self.assembly_label.is_some() && self.format != CURRENT_FORMAT {
+            return Err("assembly label settings require footprint format 21".into());
+        }
         let has_format_14_content = !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
@@ -833,37 +1044,42 @@ impl FootprintDefinition {
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty();
         let has_paste_openings = self.pads.iter().any(RectPad::has_paste_openings);
-        if (self.format == WINDOWED_PASTE_FORMAT) != has_paste_openings {
+        if (self.format == WINDOWED_PASTE_FORMAT && !has_paste_openings)
+            || (has_paste_openings && !matches!(self.format.as_str(), WINDOWED_PASTE_FORMAT | CURRENT_FORMAT))
+        {
             return Err(format!(
-                "separate paste openings require {WINDOWED_PASTE_FORMAT}, and {WINDOWED_PASTE_FORMAT} requires a pad with separate paste openings"
+                "separate paste openings require {WINDOWED_PASTE_FORMAT} or {CURRENT_FORMAT}, and {WINDOWED_PASTE_FORMAT} requires a pad with separate paste openings"
             ));
         }
         if matches!(self.format.as_str(), USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT) {
             return Ok(());
         }
-        if has_format_14_content {
+        if has_format_14_content && self.format != CURRENT_FORMAT {
             return Err(format!(
-                "extended footprint artwork, concave pads, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT}"
+                "extended footprint artwork, concave pads, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT} or {CURRENT_FORMAT}"
             ));
         }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
-        if (self.format == POLYGON_PAD_FORMAT) != has_polygon {
-            return Err("footprint format does not match its polygon pad geometry".into());
+        if self.format == POLYGON_PAD_FORMAT {
+            // Historical polygon definitions also permit either representation of the other lands.
+            return if has_polygon { Ok(()) } else { Err("footprint format does not match its polygon pad geometry".into()) };
         }
-        if has_polygon {
-            return Ok(());
+        if has_polygon && self.format != CURRENT_FORMAT {
+            return Err("footprint format does not match its polygon pad geometry".into());
         }
         let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
         let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
-        if (self.format == PADSTACK_FORMAT) != has_legacy_stack || (self.format == LAYER_PADSTACK_FORMAT) != has_layer_stack {
+        if (self.format == PADSTACK_FORMAT) != has_legacy_stack
+            || (has_layer_stack && !matches!(self.format.as_str(), LAYER_PADSTACK_FORMAT | CURRENT_FORMAT))
+            || (self.format == LAYER_PADSTACK_FORMAT && !has_layer_stack)
+        {
             return Err("footprint format does not match its authored pad stack".into());
         }
         let matches_content = match self.format.as_str() {
-            CURRENT_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
-                return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
+                return Err(format!("footprint format must be {ORIENTATION_FORMAT} or later for a definition with an orientation statement"));
             }
-            MIXED_HOLES_FORMAT => true,
+            MIXED_HOLES_FORMAT | ORIENTATION_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT | CURRENT_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             NPTH_FORMAT => !self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             SLOT_FORMAT => self.has_plated_slots(),
@@ -905,6 +1121,9 @@ impl FootprintDefinition {
         super::footprint_rule_area::validate(&self.rule_areas)?;
         super::footprint_assets::validate(&self.assets, &self.imported_body_models, &self.reference_images)?;
         super::cutouts::validate(&self.outline_cutouts, &self.outline_segments)?;
+        if let Some(label) = &self.assembly_label {
+            label.validate()?;
+        }
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
         }
@@ -939,7 +1158,7 @@ impl FootprintDefinition {
                 && self.reference_images.is_empty()
                 && (self.layer_artwork.is_empty()
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
-                    && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT)
+                    && (!matches!(self.format.as_str(), ORIENTATION_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT | CURRENT_FORMAT)
                         || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
