@@ -59,21 +59,27 @@ atomic conditional `unlinkat`; snapshot therefore enforces fail-closed detection
 at bounded verification points rather than atomic prevention of concurrent
 external renames. Specifically, snapshot verifies the open destination's path
 and upward `..` ancestry (re-confirming every climbed directory's immediate `..`
-parent after reaching root so a move during the upward walk still fails closed)
-before creation, immediately after creation (before writing PNG bytes), and
-after writing. Moves detected before creation create no file. A concurrent move
-racing in the syscall window between the pre-create check's final confirmation
-and `openat` can still create an empty file in the moved directory; the
-immediate post-create check detects it before writing bytes and returns an
-error. On any post-create failure (write failure on any platform, or
-post-create/post-write move on Unix), snapshot leaves the created entry in place
-rather than unlinking it by name (avoiding a check-to-removal race that could
-delete a replacement file placed by another process) and reports that cleanup
-limitation in the error. A concurrent move after the final post-write check's
-last confirmation syscall happens after the PNG was already written while
-verified outside the project, which on POSIX is indistinguishable from moving
-the output directory into the project after `pcbcraft-cli snapshot` exits. Each
-side may be 1 to 4096 pixels; the default is 800 × 600.
+parent top-down after reaching root so a move during the upward walk still fails
+closed) before creation, immediately after creation (before writing PNG bytes),
+and after writing. Moves detected before creation create no file. Because each
+`..` confirmation step is a separate POSIX syscall, an intermediate ancestor
+renamed after its own `..` confirmation step (before the remaining descendant
+confirmations finish) is not re-observed within that same check: in the
+pre-create check (or between it and `openat`) an empty file can still be created
+and is caught by the immediate post-create check before any PNG bytes are
+written; in the post-create check (or between it and writing) bytes can be
+written and are caught by the final post-write check. On any post-create failure
+(write failure on any platform, or post-create/post-write move on Unix),
+snapshot leaves the created entry in place rather than unlinking it by name
+(avoiding a check-to-removal race that could delete a replacement file placed by
+another process) and reports that cleanup limitation in the error. In the final
+post-write check, a concurrent rename of an ancestor after its own `..`
+confirmation step (between confirmation steps) or any move after the last
+confirmation syscall is unprotected and may return success, because creation and
+writing already completed while that ancestor was verified outside the project —
+which on POSIX is indistinguishable from moving the directory into the project
+after `pcbcraft-cli snapshot` exits. Each side may be 1 to 4096 pixels; the
+default is 800 × 600.
 
 In headless MCP (`pcbcraft-cli mcp`, including `--read-only`), the read-only
 `pcb.render_snapshot` command takes `view` plus optional `board`, `width` and

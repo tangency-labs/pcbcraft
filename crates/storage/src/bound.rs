@@ -29,11 +29,12 @@ thread_local! {
     pub(crate) static DENY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test seam for [`ExternalOutput::write_new`]: tests may interleave filesystem changes or
     /// inject failures at `after_open_parent` (Unix only, inside `check_parent_chain`, after
-    /// `openat("..")` opens the next parent), `after_walk` (inside `verify_location`, after
-    /// `Self::walk` returns and before the directory-identity comparison), `before_create` (after
-    /// the pre-check, before creation), `before_write` (after creation and post-create location
-    /// check, before writing), and `after_write` (Unix only, after writing and before the final
-    /// location check).
+    /// `openat("..")` opens the next parent during the upward walk), `after_confirm_parent` (Unix
+    /// only, inside `check_parent_chain`, after each top-down `openat("..")` confirmation step),
+    /// `after_walk` (inside `verify_location`, after `Self::walk` returns and before the
+    /// directory-identity comparison), `before_create` (after the pre-check, before creation),
+    /// `before_write` (after creation and post-create location check, before writing), and
+    /// `after_write` (Unix only, after writing and before the final location check).
     static OUTPUT_CHECKPOINT: std::cell::RefCell<Option<OutputCheckpoint>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -461,7 +462,9 @@ impl ExternalOutput {
     /// Bound the walk by the selected path depth and fail closed if a move makes it deeper.
     /// After reaching root, re-confirm each climbed directory's immediate `..` parent (top-down,
     /// finishing with `self.parent`) so a concurrent move after `openat("..")` during the upward
-    /// walk fails closed instead of returning success along the stale parent chain.
+    /// walk fails closed instead of returning success along the stale parent chain. Because each
+    /// confirmation step is a separate `openat("..")` syscall, an ancestor renamed after its own
+    /// confirmation step is not re-checked within this same call (see [`Self::write_new`]).
     #[cfg(unix)]
     fn check_parent_chain(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -492,6 +495,8 @@ impl ExternalOutput {
                     if current_parent_id != expected_parent {
                         return Err(io::Error::other("snapshot output ancestry changed"));
                     }
+                    #[cfg(test)]
+                    output_checkpoint("after_confirm_parent")?;
                 }
                 return Ok(());
             }
@@ -554,24 +559,32 @@ impl ExternalOutput {
     ///   verification points** rather than atomic prevention of concurrent external renames:
     ///   1. `verify_location` runs before creation, immediately after creation (before writing
     ///      bytes), and after writing, and each upward `check_parent_chain` re-confirms every
-    ///      climbed directory's immediate `..` parent after reaching root.
+    ///      climbed directory's immediate `..` parent top-down after reaching root.
     ///   2. Moves detected before creation (steady-state paths, symlinks, and moves after `bind`,
-    ///      after `Self::walk`, or during the upward `..` walk before confirmation finishes) fail
-    ///      closed without creating a file.
-    ///   3. A concurrent move in the syscall window between the pre-create check's final
-    ///      confirmation syscall and `openat(O_CREAT | O_EXCL)` can still create an empty file in
-    ///      the moved directory; the immediate post-create check detects it before any PNG bytes
-    ///      are written and fails closed. Because neither POSIX `unlinkat` nor safe
-    ///      `std::fs::remove_file` can conditionally remove a path only when it still refers to
-    ///      the created file, any post-create failure (write failure on any platform, or
-    ///      post-create/post-write location failure on Unix) leaves the created entry in place
-    ///      rather than unlinking by name (avoiding deletion of a replacement placed by another
-    ///      process) and reports that cleanup limitation in the error.
-    ///   4. A concurrent move after the final post-write check's last `..` confirmation syscall
-    ///      occurs after creation and writing already completed while verified outside the
-    ///      project; on POSIX this is indistinguishable from another process moving the output
-    ///      directory into the project after `write_new` returns and is outside the supported
-    ///      protection boundary.
+    ///      after `Self::walk`, or during the upward `..` walk before that ancestor's own
+    ///      confirmation step runs) fail closed without creating a file.
+    ///   3. Because each `..` confirmation step is a separate POSIX syscall, an intermediate
+    ///      ancestor moved after its own `..` parent is confirmed (and before the remaining
+    ///      descendant confirmation steps finish) is not re-observed within that same
+    ///      `check_parent_chain` call:
+    ///      - In the pre-create check (or between that check and `openat(O_CREAT | O_EXCL)`), an
+    ///        empty file can still be created in the moved directory; the immediate post-create
+    ///        `verify_location` detects the move before any PNG bytes are written and fails closed.
+    ///      - In the post-create check (or between that check and writing), bytes can be written;
+    ///        the final post-write `verify_location` detects the move and fails closed.
+    ///      - Because neither POSIX `unlinkat` nor safe `std::fs::remove_file` can conditionally
+    ///        remove a path only when it still refers to the created file, any post-create failure
+    ///        (write failure on any platform, or post-create/post-write location failure on Unix)
+    ///        leaves the created entry in place rather than unlinking by name (avoiding deletion of
+    ///        a replacement placed by another process) and reports that cleanup limitation in the
+    ///        error.
+    ///   4. In the final post-write `check_parent_chain`, once an ancestor's `..` confirmation
+    ///      syscall succeeds, creation and writing have already completed while that ancestor was
+    ///      verified outside the project. A concurrent rename of that already-confirmed ancestor
+    ///      between confirmation steps (or any rename after the final confirmation syscall) is
+    ///      unprotected and may return `Ok(())` with the output now under the moved ancestor; on
+    ///      POSIX this is indistinguishable from another process moving that directory into the
+    ///      project after `write_new` returns and is outside the supported protection boundary.
     pub fn write_new(self, bytes: &[u8]) -> io::Result<()> {
         self.verify_location()?;
         #[cfg(test)]
@@ -967,6 +980,80 @@ mod tests {
             assert!(message.contains("snapshot output ancestry changed"), "{message}");
             assert!(message.contains("left in place"), "{message}");
             assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"png-bytes");
+        }
+    }
+
+    /// Regression test for moving an intermediate ancestor (`mid -> project/mid`) immediately
+    /// after `mid/..` is confirmed in `check_parent_chain`'s top-down confirmation pass and before
+    /// `export/..` is confirmed. Because POSIX cannot confirm multiple ancestors atomically across
+    /// separate `openat("..")` syscalls, that inter-confirmation window is unprotected within a
+    /// single `check_parent_chain` call:
+    /// - During `pre_create`, the immediate post-create `verify_location` catches the move before
+    ///   any PNG bytes are written and leaves only the empty entry in place.
+    /// - During `post_create`, the final post-write `verify_location` catches the move and fails
+    ///   closed with the entry left in place.
+    /// - During the final `post_write` confirmation pass, creation and writing already completed
+    ///   while `mid` was verified outside `project`, so `write_new` returns `Ok(())` (outside the
+    ///   POSIX protection boundary documented on [`ExternalOutput::write_new`]).
+    #[cfg(unix)]
+    #[test]
+    fn external_output_intermediate_ancestor_move_between_confirmation_steps_matches_contract() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for (phase, target_walk) in [("pre_create", 1usize), ("post_create", 2usize), ("post_write", 3usize)] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let mid = dir.path().join("mid");
+            let export = mid.join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir_all(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            // `climbed` holds every non-root ancestor from `export` up to the top directory under `/`,
+            // so top-down confirmation checks `climbed.len() == resolved.ancestors().count() - 1`
+            // entries: `mid/..` is second-to-last (`total_confirms - 1`), immediately before `export/..`.
+            let total_confirms = bound.resolved.ancestors().count() - 1;
+            let mid_confirm_index = total_confirms - 1;
+            let moved_mid = project.join("mid");
+            let (from, to) = (mid.clone(), moved_mid.clone());
+            let walks = Arc::new(AtomicUsize::new(0));
+            let confirms_after_walk = Arc::new(AtomicUsize::new(0));
+            let moved_once = Arc::new(AtomicBool::new(false));
+            let hook_walks = walks.clone();
+            let hook_confirms = confirms_after_walk.clone();
+            let hook_moved = moved_once.clone();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == "after_walk" {
+                    hook_walks.fetch_add(1, Ordering::Relaxed);
+                } else if step == "after_confirm_parent"
+                    && hook_walks.load(Ordering::Relaxed) == target_walk
+                    && hook_confirms.fetch_add(1, Ordering::Relaxed) + 1 == mid_confirm_index
+                    && !hook_moved.swap(true, Ordering::Relaxed)
+                {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let result = bound.write_new(b"png-bytes");
+            assert!(moved_once.load(Ordering::Relaxed), "{phase}: inter-confirmation move hook did not fire");
+            assert_eq!(confirms_after_walk.load(Ordering::Relaxed), total_confirms, "{phase}: export/.. confirmation did not finish");
+            let output_path = moved_mid.join("export").join("image.png");
+            if phase == "pre_create" {
+                let message = result.unwrap_err().to_string();
+                assert_eq!(walks.load(Ordering::Relaxed), 1, "{phase}: expected post-create pre-walk check to catch move");
+                assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+                assert!(message.contains("left in place"), "{phase}: {message}");
+                assert!(std::fs::read(&output_path).unwrap().is_empty(), "{phase}: bytes must not be written");
+            } else if phase == "post_create" {
+                let message = result.unwrap_err().to_string();
+                assert_eq!(walks.load(Ordering::Relaxed), 2, "{phase}: expected post-write pre-walk check to catch move");
+                assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+                assert!(message.contains("left in place"), "{phase}: {message}");
+                assert_eq!(std::fs::read(&output_path).unwrap(), b"png-bytes", "{phase}: bytes should match");
+            } else {
+                assert!(result.is_ok(), "{phase}: expected Ok(()) for post-write inter-confirmation move, got {result:?}");
+                assert_eq!(walks.load(Ordering::Relaxed), 3);
+                assert_eq!(std::fs::read(&output_path).unwrap(), b"png-bytes", "{phase}: bytes should match");
+            }
         }
     }
 
