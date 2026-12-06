@@ -78,7 +78,13 @@ pub(crate) mod chains;
 mod locks;
 mod merge;
 pub mod preparation;
+pub(in crate::board) mod profile_connectivity;
+#[cfg(test)]
+mod profile_connectivity_tests;
+pub(in crate::board) mod profile_material;
+pub(in crate::board) mod profile_pieces;
 pub mod replacements;
+pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1084,14 +1090,32 @@ impl IslandBuilder {
         self.advance(self.parent.len(), budget)
     }
 
-    /// Join each remaining node before `end` to every lower-numbered node whose copper touches it on a
-    /// shared layer. Each pair is decided once, from its higher node, by the same predicate
-    /// whatever the index returns, so the islands do not depend on the lookup strategy.
+    /// Advance the authored/contact projection with its existing pad-tie and tangency rules.
     fn advance(&mut self, end: usize, budget: usize) -> bool {
+        match self.advance_with(end, budget, 0.0, |builder, i, j| {
+            Ok::<_, std::convert::Infallible>(
+                builder.routed_contact(i, j)
+                    && (i >= builder.direct_pad_ties.len() || !allows_direct_pad_tie(builder.direct_pad_ties[i], builder.direct_pad_ties[j])),
+            )
+        }) {
+            Ok(done) => done,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Enumerate each lower-numbered candidate once and join only contacts admitted by the caller.
+    /// A refusal aborts this disposable build rather than exposing the partly joined roots.
+    fn advance_with<E>(
+        &mut self,
+        end: usize,
+        budget: usize,
+        margin: f64,
+        mut contact: impl FnMut(&Self, usize, usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         for _ in 0..budget {
             let i = self.node;
             if i >= end {
-                return true;
+                return Ok(true);
             }
             // In tests count the same work envelope as the scheduler's budget: lookup,
             // every visited branch/leaf (including pruned visits), and end-of-source steps.
@@ -1102,7 +1126,7 @@ impl IslandBuilder {
             let next = match (&mut self.nearby, &self.index) {
                 (Nearby::Lookup, index) => {
                     if let Some(index) = index {
-                        index.begin(&mut self.search, 0.);
+                        index.begin(&mut self.search, margin);
                     }
                     self.nearby = Nearby::Active(i);
                     continue;
@@ -1123,9 +1147,7 @@ impl IslandBuilder {
             {
                 self.walk_work.candidates += 1;
             }
-            if self.routed_contact(i, j)
-                && (i >= self.direct_pad_ties.len() || !allows_direct_pad_tie(self.direct_pad_ties[i], self.direct_pad_ties[j]))
-            {
+            if contact(self, i, j)? {
                 join(&mut self.parent, i, j);
                 #[cfg(test)]
                 {
@@ -1133,7 +1155,7 @@ impl IslandBuilder {
                 }
             }
         }
-        self.node >= end
+        Ok(self.node >= end)
     }
 
     /// Test one pair in node order (`i > j`). Through vias span all copper layers. The

@@ -9,6 +9,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Assign selected vias to one current scoped net, or return them to automatic mode.
@@ -77,7 +78,11 @@ impl BoardView<'_> {
     /// Each via reports its authored `protection` (null follows the board default) and the
     /// `effective_protection` it is manufactured with (null when unspecified).
     /// Unsupported teardrop geometry leaves derived fields null and reports its error, while
-    /// retaining the authored assignment and its registry state.
+    /// retaining the authored assignment and its registry state. On boards with an authored
+    /// Board Outline, `connected_to_pad` comes from the board-profile-clipped physical model
+    /// instead: zone copper is omitted without a current Ready fill (a proven connection stays
+    /// proven; an apparent disconnect it could heal stays unknown), and a refusal to resolve
+    /// the physical geometry leaves the field null with `geometry_error`.
     pub fn inspect_vias(self) -> Vec<Value> {
         if self.vias().is_empty() {
             return Vec::new();
@@ -147,11 +152,91 @@ impl BoardView<'_> {
                     value["net_state"] = json!(via.net_assignment.map(|a| self.project().via_net_state(a)).unwrap_or("automatic"));
                     value["protection"] = json!(via.protection);
                     value["effective_protection"] = json!(self.via_protection(via));
-                    resolve(value, via.id)
+                    let mut value = resolve(value, via.id);
+                    self.apply_profile_contacts(&mut value, via.id, membership.is_ok());
+                    value
                 })
                 .collect(),
         }
     }
+
+    /// Answer `connected_to_pad` from copper clipped to the resolved Board Outline whenever the
+    /// board has one, sharing one physical report per board snapshot and fill observation so an
+    /// ordinary repeated inspection never rebuilds the contact graph. The authored channel
+    /// decides the whole row when it cannot resolve; footprint-owned cutouts cannot exist
+    /// without an authored outline, while footprint-owned outline segments can, so both count
+    /// towards the physical gate.
+    fn apply_profile_contacts(self, value: &mut Value, via: Uuid, authored_ok: bool) {
+        if !authored_ok || self.authored_outline().is_empty() && self.footprint_outline().next().is_none() {
+            return;
+        }
+        match self.profile_contact_report() {
+            Some(Ok(answers)) => {
+                value["connected_to_pad"] = match answers.get(&via) {
+                    Some(Some(true)) => json!(true),
+                    Some(Some(false)) => json!(false),
+                    // Unknown includes boundary ambiguity and, without a current fill, a
+                    // disconnect that unseen zone copper could heal.
+                    _ => Value::Null,
+                };
+            }
+            Some(Err(message)) => {
+                value["connected_to_pad"] = Value::Null;
+                value["geometry_error"] = json!(message);
+            }
+            None => {}
+        }
+    }
+
+    /// The retained physical via-contact report for this snapshot, keyed by the fill
+    /// observation it was computed from: absent, failed with its message, or the exact fill.
+    /// The slot is set at most once per snapshot, so the fill's identity distinguishes every
+    /// observation, and a refill or edit makes a new snapshot with an empty cache.
+    fn profile_contact_report(self) -> Option<ContactReport> {
+        // The cache is shared by every snapshot cloned from the one that filled it, so the key
+        // names the exact board allocation as well as the fill observation: an edit makes a new
+        // board, a refill makes a new fill, and only an unchanged snapshot and observation hits.
+        let board = std::sync::Arc::as_ptr(&self.project().board) as usize;
+        let observation = match self.filled_zones() {
+            None => FillObservation::Absent,
+            Some(Err(message)) => FillObservation::Failed(message),
+            Some(Ok(fill)) => FillObservation::Ready(std::sync::Arc::as_ptr(&fill) as usize),
+        };
+        let mut cache = self.project().via_contacts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref().filter(|cached| cached.board == board && cached.observation == observation) {
+            return Some(cached.report.clone());
+        }
+        let fill = self.filled_zones().and_then(Result::ok);
+        let report = match (&fill, &observation) {
+            (Some(fill), _) => super::track::profile_pad_connections(self, Some(fill), || Ok(())),
+            (None, FillObservation::Failed(message)) => Err(message.clone()),
+            (None, _) => super::track::profile_pad_connections(self, None, || Ok(())),
+        }
+        .map(Arc::new);
+        *cache = Some(ViaContactCache { board, observation, report: report.clone() });
+        Some(report)
+    }
+}
+
+/// One physical via-contact report: every via's definite, disconnected or unknown pad contact.
+pub(crate) type ContactReport = Result<Arc<BTreeMap<Uuid, Option<bool>>>, String>;
+
+/// Which fill observation a retained physical via-contact report was computed from. A pointer
+/// identifies the exact fill within one snapshot; it is never dereferenced.
+#[derive(Debug, PartialEq)]
+pub(crate) enum FillObservation {
+    Absent,
+    Failed(String),
+    Ready(usize),
+}
+
+/// One cached physical via-contact report with the board allocation and fill observation it
+/// was computed from, so only an unchanged snapshot and observation can reuse it.
+#[derive(Debug)]
+pub(crate) struct ViaContactCache {
+    board: usize,
+    observation: FillObservation,
+    report: Result<Arc<BTreeMap<Uuid, Option<bool>>>, String>,
 }
 
 /// Map each naming membership index to its active persistent net and that net's accepted name,
