@@ -1,5 +1,10 @@
 # Headless MCP
 
+Each headless process is its own session: the project `revision` its results
+report, and that `expected_revision` checks, is that process's own counter and
+is not saved with the project, so it cannot be compared across sessions
+([command API](command-api.md#error-codes)).
+
 `nets.promote` and `nets.resolve_ambiguity` use the shared revision-checked
 transactions in headless and live sessions. Both take `expected_revision` and
 an `anchor`, using an existing terminal/label/port endpoint or a complete typed
@@ -17,6 +22,13 @@ for scope and version details. There are no new editor controls in this slice.
 transactions as PCB Layout. A derived typed net target is promoted in the same
 undo step as creation; inspection reports authored zone records and current net
 identity state. These commands do not create conductive fill.
+
+`pcb.inspect_zone_fill` reports the current fill without starting a pour. With
+`geometry: true` it also returns each zone's filled copper as outer loops and
+holes in board nanometres, with lines and exact arcs. Optional `zones` and
+`region` filters and a `max_points` limit bound the vertices, and `truncated`
+reports omitted islands. In the live editor a complete reply over the 16 MiB
+frame limit is refused as `cap_exceeded`. See [fill geometry](../pcb/copper-zone-outlines.md#fill-geometry).
 
 `pcb.move_items` takes `board`, `expected_revision`, a mixed `items` selection
 and integer `dx_nm`/`dy_nm` displacements. It translates the complete selection in
@@ -45,7 +57,9 @@ route tool. Each takes `board` and `expected_revision`. Routing also takes a cop
 2–256 ordered `points`; each neighboring pair becomes one straight segment, all in
 one undo step. Optional `layer_changes`, a list of `{at, layer}` in increasing
 vertex order after the first, places a through via at `points[at]` and continues on
-that copper layer; a change at the last vertex ends the route on a via. Omitted
+that copper layer; a change at the last vertex ends the route on a via. The route
+starts on `layer`, so no change may sit at vertex 0; a refusal names the change,
+its vertex and the vertices it could use. Omitted
 width, via diameter and drill use the board routing preferences, including layer
 changes; explicit drills must be smaller than their pads.
 
@@ -75,7 +89,17 @@ object's reference point for a zone-to-object clearance. Saved board defaults ap
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
-`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance` and `courtyard_overlap`.
+`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap` and
+`silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
+not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
+entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
+component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
+and its message names the net, such as "Unrouted connection on net GND". When the net has no
+resolvable name, its `name` is empty and the message stays "Unrouted connection". An
+`unconnected` finding for an assigned via island with no pad connection lists the via's net
+without terminals and names it in the message. When the via's net index cannot be resolved,
+the finding has no `nets` entry; when the index resolves but its name does not, the `nets`
+entry has an empty `name`. In both cases the message names no net.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
 disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains
@@ -154,8 +178,8 @@ than 15 MiB is refused with `cap_exceeded` before anything changes, dry run or n
 the reply always fits the live editor's limit; merge fewer tracks at a time.
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
-`via_drill_nm`, in one undo step, refusing a second via at the same position or a pad
-that would join two nets. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
+`via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
+that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
@@ -164,7 +188,9 @@ undo step, checks shorts for the copper it changes, and is not an edit when noth
 changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
 and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,
 neighbors repeat, the layer is not copper in the board setup, or its copper would
-join pads on two different nets (the error names both). Only copper the new route
+join pads on two different nets (the error names both). A route is also refused when a
+new track or via enters a footprint rule area that forbids it on that layer; the error
+names the area and its footprint, such as `(owner footprint-27)`. Only copper the new route
 touches is checked, so a short left by an earlier edit does not block unrelated routes.
 Copper connects where it overlaps on a shared layer, a via joins the copper it overlaps
 on every layer, and the board ratsnest drops airwires between terminals already joined
@@ -184,8 +210,8 @@ vias and their attached track ends. Submit the reached plan's `replacements`
 and `via_moves` together with the route and its captured revision. For a
 connected drag, `pcb.reshape_tracks` accepts the same shove modes and computes
 the displacements during preparation. A shove drag accepts up to 256 directly
-dragged segments. If the board has an authored zone, `pcb.plan_route` keeps vias
-fixed in `shove_vias` mode and `pcb.reshape_tracks` rejects both shove modes. See the
+dragged segments. With pours enabled, `pcb.plan_route` keeps vias fixed.
+Connected drags can shove eligible tracks and vias on the same board. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
 
 Live `view.set_layer` uses the same Layers handler for `active` and `visible` changes on an addressed view; those
@@ -245,7 +271,15 @@ pcbcraft-cli mcp --read-only --project path/to/project.pc
 The host sets this scope at startup; no MCP request can widen it. `inspect_project`
 reports `scope: "read_only"`. `describe_command` and `list_commands` report it
 in `structuredContent` and the second text part. The first text part keeps the
-unchanged command descriptor or catalog list.
+catalog's command descriptors, except that every command the session would
+refuse with `out_of_scope` carries `"allowed": false`, in the detailed and
+compact lists and in `describe_command`. Commands the session admits carry no
+`allowed` field, so an edit session's descriptors stay identical to the catalog.
+Pass `"allowed_only": true` to `list_commands` to list only the commands this
+session can run. The mark comes from the same check `execute` applies, and
+`catalog_revision` still covers the unmarked catalog. The result also includes
+the descriptor or filtered list in `structuredContent.command` or
+`structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available; project edits,
 Undo/Redo, Cut and library-source changes return `out_of_scope` without changing
 the snapshot or the file. Startup does not recover an interrupted folder save;
@@ -259,7 +293,11 @@ filesystem permissions. It does not grant read-only access to a live editor:
 
 An MCP client can use `schematic.connect_pins` to join two terminals from
 `inspect_project`. Describe the command for its input shape, and send the current
-project revision with the two endpoints. The wire never touches a pin, label or
+project revision with the two endpoints. In a project with several sheets,
+`sheet` may be omitted: the wire goes on the sheet that holds both symbols. The
+command is refused with `invalid_params` naming the cause when a symbol is on no
+sheet, a symbol is on more than one sheet (pass `sheet`), or the two symbols are on
+different sheets; a given `sheet` must hold both. The wire never touches a pin, label or
 wire of another net: when the direct route would, it takes the shortest clear
 route with one or two bends on the grid, and when none exists the command is
 refused with `unavailable`; draw that wire with `bends` instead. Project inspection returns the wires,
@@ -277,7 +315,8 @@ and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
 inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state.
 
-Library authoring actions now include atomic `replace_many`, group `transform`,
+Library authoring actions now include atomic `replace_many`, `edit_pins` (symbol
+pins of any unit changed, added and deleted in one step, numbers unchanged), group `transform`,
 `duplicate`, typed-primitives `paste` and rectangular `array`, alongside the
 existing insert/replace/delete/history operations. They all require the current
 library document revision. Array row/column vectors and transform pivot/offset

@@ -144,7 +144,7 @@ impl PcbApp {
             ));
             ui.horizontal(|ui| {
                 submit = controls::button(ui, "Delete library").clicked();
-                cancel = controls::button(ui, "Cancel").clicked();
+                cancel = controls::named_button(ui, true, "Cancel", crate::dialog_target!("delete_library", "cancel")).clicked();
             });
         });
         if submit {

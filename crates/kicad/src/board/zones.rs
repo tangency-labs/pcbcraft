@@ -21,6 +21,23 @@ pub struct Zone {
     pub cached_fill: CachedFill,
 }
 
+/// A source rule area with supported restrictions and preserved diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PourKeepout {
+    pub label: String,
+    pub name: Option<String>,
+    pub layers: Vec<String>,
+    pub points: Vec<Point>,
+    pub holes: Vec<Vec<Point>>,
+    pub pours: bool,
+    pub tracks: bool,
+    pub vias: bool,
+    pub pads: bool,
+    pub footprints: bool,
+    /// Additional KiCad restrictions that PCBcraft does not enforce.
+    pub unsupported_rules: Vec<String>,
+}
+
 /// Read-only evidence from saved fill. Only a complete polygon cache can be compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CachedFill {
@@ -66,28 +83,8 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
     if node.child("keepout").is_some() {
         return Err("keepout rules are unsupported");
     }
-    let layer = unique(node, "layer")?;
-    let layers = unique(node, "layers")?;
-    let layers = match (layer, layers) {
-        (Some(row), None) if row.args().len() == 1 => row.args(),
-        (None, Some(row)) if (1..=64).contains(&row.args().len()) => row.args(),
-        _ => return Err("expected one layer or a list of copper layers"),
-    }
-    .iter()
-    .map(|layer| layer.word().filter(|name| !name.is_empty()).map(str::to_owned).ok_or("invalid layer name"))
-    .collect::<Result<Vec<_>, _>>()?;
-    let mut polygons = node.args().iter().filter(|child| child.head() == Some("polygon"));
-    let points = vertices(polygons.next().ok_or("missing outline")?, 256)?;
-    let mut remaining = 256 - points.len();
-    let mut holes = Vec::new();
-    for polygon in polygons {
-        if remaining < 3 {
-            return Err("zone exterior and holes exceed 256 vertices");
-        }
-        let ring = vertices(polygon, remaining)?;
-        remaining -= ring.len();
-        holes.push(ring);
-    }
+    let layers = read_layers(node)?;
+    let (points, holes) = read_outline(node)?;
 
     let net_name = optional_word(node, "net_name")?.filter(|name| !name.is_empty());
     let net = match (read_net(node)?, net_name) {
@@ -140,6 +137,79 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         omissions,
         cached_fill,
     })
+}
+
+/// Decode rule areas with a copper-pour prohibition and record any additional restrictions.
+pub(super) fn read_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout, &'static str> {
+    read_keepout_rules(node, label, false)
+}
+
+/// Read footprint-local copper restrictions for later transformation with the placement.
+pub(super) fn read_footprint_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout, &'static str> {
+    read_keepout_rules(node, label, true)
+}
+
+/// Decode layer membership and restrict the result to supported all-net keepout rules.
+fn read_keepout_rules(node: &Node<'_>, label: String, footprint: bool) -> Result<PourKeepout, &'static str> {
+    let rules = unique(node, "keepout")?.ok_or("missing keepout rules")?;
+    let pours = optional_word(rules, "copperpour")? == Some("not_allowed");
+    let tracks = footprint && optional_word(rules, "tracks")? == Some("not_allowed");
+    let vias = footprint && optional_word(rules, "vias")? == Some("not_allowed");
+    let pads = footprint && optional_word(rules, "pads")? == Some("not_allowed");
+    let footprints = footprint && optional_word(rules, "footprints")? == Some("not_allowed");
+    if !pours && !tracks && !vias && !pads && !footprints {
+        return Err(if footprint { "no supported keepout restrictions" } else { "keepout rules are unsupported without a copper-pour prohibition" });
+    }
+    let mut unsupported_rules = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for rule in rules.args() {
+        let name = rule.head().ok_or("malformed keepout rule")?;
+        if !seen.insert(name) || rule.args().len() != 1 {
+            return Err("duplicate or malformed keepout rule");
+        }
+        let value = rule.text(0).ok_or("missing keepout rule value")?;
+        if !matches!(value, "allowed" | "not_allowed") {
+            return Err("unknown keepout rule value");
+        }
+        if value == "not_allowed" && name != "copperpour" && !(footprint && matches!(name, "tracks" | "vias" | "pads" | "footprints")) {
+            unsupported_rules.push(name.to_owned());
+        }
+    }
+    let layers = read_layers(node)?;
+    let (points, holes) = read_outline(node)?;
+    let name = unique(node, "name")?.and_then(super::single_word).filter(|name| !name.is_empty()).map(str::to_owned);
+    Ok(PourKeepout { label, name, layers, points, holes, pours, tracks, vias, pads, footprints, unsupported_rules })
+}
+
+/// Read the layer set shared by authored zones and pour keepouts.
+fn read_layers(node: &Node<'_>) -> Result<Vec<String>, &'static str> {
+    let layer = unique(node, "layer")?;
+    let layers = unique(node, "layers")?;
+    match (layer, layers) {
+        (Some(row), None) if row.args().len() == 1 => row.args(),
+        (None, Some(row)) if (1..=64).contains(&row.args().len()) => row.args(),
+        _ => return Err("expected one layer or a list of copper layers"),
+    }
+    .iter()
+    .map(|layer| layer.word().filter(|name| !name.is_empty()).map(str::to_owned).ok_or("invalid layer name"))
+    .collect::<Result<Vec<_>, _>>()
+}
+
+/// Read an exterior and its enclosed hole candidates under one contour budget.
+fn read_outline(node: &Node<'_>) -> Result<(Vec<Point>, Vec<Vec<Point>>), &'static str> {
+    let mut polygons = node.args().iter().filter(|child| child.head() == Some("polygon"));
+    let points = vertices(polygons.next().ok_or("missing outline")?, 256)?;
+    let mut remaining = 256 - points.len();
+    let mut holes = Vec::new();
+    for polygon in polygons {
+        if remaining < 3 {
+            return Err("zone exterior and holes exceed 256 vertices");
+        }
+        let ring = vertices(polygon, remaining)?;
+        remaining -= ring.len();
+        holes.push(ring);
+    }
+    Ok((points, holes))
 }
 
 /// Read line-only contours, stripping a redundant closing vertex when present.

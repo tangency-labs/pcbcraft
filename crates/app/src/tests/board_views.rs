@@ -2265,3 +2265,52 @@ fn pcb_box_selection_cancels_and_respects_filters() {
     board_box_release(&mut h, to, Primary, Modifiers::NONE);
     assert!(h.state().views.active.board.selection.is_empty());
 }
+
+/// The editor-only reference grows with zoom, and the visibility cull uses that grown size: a
+/// footprint pushed just below the canvas still paints the part of its label that reaches in.
+#[test]
+fn zoomed_editor_reference_grows_and_stays_painted_at_the_canvas_edge() {
+    let mut h = board_harness();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let footprint = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+    assert!(!footprint.physical_reference, "the fixture must use the editor-only reference label");
+    let (text, position) = (footprint.reference.to_string(), footprint.position);
+    let label = |h: &Harness<'_, PcbApp>| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let rects: Vec<egui::Rect> = h
+            .output()
+            .shapes
+            .iter()
+            .filter(|shape| shape.clip_rect == canvas)
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            })
+            .collect();
+        assert!(rects.len() <= 1, "one editor reference label, found {rects:?}");
+        rects.first().copied()
+    };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(position);
+    h.run();
+    let far = label(&h).expect("the label is painted at far zoom");
+    h.state_mut().views.active.camera.set_zoom(6.0);
+    h.state_mut().views.active.camera.center_on(position);
+    h.run();
+    let near = label(&h).expect("the label is painted at close zoom");
+    assert!(near.height() > far.height() * 1.5, "close zoom must enlarge the label: {far:?} -> {near:?}");
+
+    // Move the view so the label's bottom sits 60% of its height below the canvas: the body is
+    // off-canvas and only the label's upper part reaches in. A cull using the far-zoom size
+    // would skip this footprint.
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let down = canvas.bottom() + near.height() * 0.6 - near.bottom();
+    let scale = h.state().views.active.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    let center = h.state().views.active.camera.center();
+    h.state_mut().views.active.camera.center_on(Point { x_nm: center.x_nm, y_nm: center.y_nm - (down / scale).round() as i64 });
+    h.run();
+    let edge = label(&h).expect("a label reaching into the canvas must be painted");
+    assert!(edge.top() < canvas.bottom() && edge.bottom() > canvas.bottom(), "the label straddles the canvas edge: {edge:?} vs {canvas:?}");
+    assert!((edge.height() - near.height()).abs() < 0.01, "panning keeps the zoomed size");
+}
