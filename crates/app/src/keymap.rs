@@ -763,7 +763,7 @@ impl Keymap {
         let local_query = self.filter.trim().to_lowercase();
 
         // Collect matching commands grouped by section in catalog order.
-        let mut groups: Vec<(&'static str, Vec<(&'static ShortcutSpec, Vec<String>)>)> = Vec::new();
+        let mut groups = Vec::new();
         for &section in SECTIONS {
             let mut rows = Vec::new();
             for spec in entries_in_section(section) {
@@ -1625,11 +1625,17 @@ mod tests {
 
     #[test]
     fn recorder_modifier_preview_and_settle_complete() {
+        let input_at = |time: f64, modifiers: egui::Modifiers| {
+            let mut input = egui::InputState::default();
+            input.time = time;
+            input.modifiers = modifiers;
+            input
+        };
         let mut rec = Recorder::default();
         assert_eq!(rec.preview(), None);
 
         // Holding modifiers alone previews them without starting the settle timer.
-        let mut input = egui::InputState { time: 1.0, modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, ..Default::default() };
+        let mut input = input_at(1.0, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
         input.events.push(egui::Event::Key {
             key: egui::Key::ControlLeft,
             physical_key: Some(egui::Key::ControlLeft),
@@ -1642,13 +1648,13 @@ mod tests {
         assert_eq!(rec.preview().as_deref(), Some(format!("{}…", shortcuts::chord_label("Ctrl+Shift+")).as_str()));
 
         // Releasing modifiers before an ordinary key clears the preview and never completes.
-        let release_mods = egui::InputState { time: 5.0, ..Default::default() };
+        let release_mods = input_at(5.0, egui::Modifiers::NONE);
         assert_eq!(rec.update_on(&release_mods, false), Recording::Waiting);
         assert_eq!(rec.preview(), None);
 
         // Pressing an ordinary key with Ctrl+Shift starts the settle timer.
         let mods = egui::Modifiers { ctrl: true, command: true, shift: true, ..egui::Modifiers::NONE };
-        let mut press = egui::InputState { time: 10.0, modifiers: mods, ..Default::default() };
+        let mut press = input_at(10.0, mods);
         press.keys_down.insert(egui::Key::J);
         press.events.push(egui::Event::Key {
             key: egui::Key::J,
@@ -1662,25 +1668,31 @@ mod tests {
         assert_eq!(rec.hint(&press), "Release keys…");
 
         // While keys are still held even past 1.0 s, it stays Waiting.
-        let mut still_held = egui::InputState { time: 12.0, modifiers: mods, ..Default::default() };
+        let mut still_held = input_at(12.0, mods);
         still_held.keys_down.insert(egui::Key::J);
         assert_eq!(rec.update_on(&still_held, false), Recording::Waiting);
 
         // Immediately after release (< 1.0 s from changed_at), stays Waiting.
-        let before_settle = egui::InputState { time: 10.5, ..Default::default() };
+        let before_settle = input_at(10.5, egui::Modifiers::NONE);
         assert_eq!(rec.update_on(&before_settle, false), Recording::Waiting);
         assert_eq!(rec.hint(&before_settle), "Saving shortcut…");
 
         // Once all keys and modifiers are released and >= RECORD_SETTLE_SECONDS has elapsed -> Complete.
-        let settled = egui::InputState { time: 10.0 + RECORD_SETTLE_SECONDS, ..Default::default() };
+        let settled = input_at(10.0 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE);
         assert_eq!(rec.update_on(&settled, false), Recording::Complete("Ctrl+Shift+J".to_owned()));
     }
 
     #[test]
     fn recorder_cancels_on_escape_and_focus_loss_and_rejects_multiple_keys() {
+        let input_at = |time: f64| {
+            let mut input = egui::InputState::default();
+            input.time = time;
+            input
+        };
+
         // Escape cancels recording.
         let mut rec = Recorder::default();
-        let mut esc = egui::InputState { time: 1.0, ..Default::default() };
+        let mut esc = input_at(1.0);
         esc.events.push(egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: Some(egui::Key::Escape),
@@ -1692,13 +1704,13 @@ mod tests {
 
         // Window focus loss cancels recording.
         let mut rec = Recorder::default();
-        let mut blur = egui::InputState { time: 1.0, ..Default::default() };
+        let mut blur = input_at(1.0);
         blur.events.push(egui::Event::WindowFocused(false));
         assert_eq!(rec.update_on(&blur, false), Recording::Cancelled);
 
         // Two distinct non-modifier keys return MultipleKeys.
         let mut rec = Recorder::default();
-        let mut multi = egui::InputState { time: 1.0, ..Default::default() };
+        let mut multi = input_at(1.0);
         multi.events.push(egui::Event::Key {
             key: egui::Key::A,
             physical_key: Some(egui::Key::A),
