@@ -138,45 +138,47 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
     });
     let reveal = returning.then(|| choices.iter().position(|c| c.id == selected)).flatten();
     let arrows = kit::PageLabels { previous: "Previous color schemes", next: "Next color schemes" };
-    kit::theme_browser(ui, "pcbcraft_canvas_scheme_picker", choices.len(), true, reveal, &arrows, |ui, index, width| {
-        let Some(choice) = choices.get(index) else { return };
-        let note = match choice.source {
-            Source::Follow => "Interface theme",
-            Source::BuiltIn => "Built in",
-            Source::Saved => "Saved",
-        };
-        let radius = (f32::from(t.radius_lg) - 2.0).max(0.0);
-        let response = kit::picture_card(
-            ui,
-            &kit::Card {
-                label: &choice.name,
-                sub: Some(note),
-                selected: choice.id == selected,
-                enabled: true,
-                options: None,
-                check: false,
-                aspect: 124.0 / 76.0,
-                figure: &|p, r| paint_sample(p, r, &choice.scheme, radius),
-            },
-            width,
-        );
-        // The interface theme cards on the same page share names such as Dark and Light, so the
-        // accessible name says these are PCB colours.
-        let selected_card = choice.id == selected;
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected_card, format!("{} PCB colors", choice.name)));
-        let handle = format!("preferences:canvas_scheme:{}", choice.id);
-        crate::automation::publish(ui, &response, handle.clone());
-        if response.clicked() {
-            action = Some(Action::Choose(choice.id.clone()));
-        }
-        if choice.source == Source::Saved {
-            crate::menu::context(&response, |ui| {
-                let remove = format!("{handle}:remove");
-                if crate::menu::MenuItem::new("Remove").named(&remove).show(ui) {
-                    action = Some(Action::Remove(choice.id.clone()));
-                }
-            });
-        }
+    crate::theme_picker::with_browser_room(ui, |ui| {
+        kit::theme_browser(ui, "pcbcraft_canvas_scheme_picker", choices.len(), true, reveal, &arrows, |ui, index, width| {
+            let Some(choice) = choices.get(index) else { return };
+            let note = match choice.source {
+                Source::Follow => "Interface theme",
+                Source::BuiltIn => "Built in",
+                Source::Saved => "Saved",
+            };
+            let radius = (f32::from(t.radius_lg) - 2.0).max(0.0);
+            let response = kit::picture_card(
+                ui,
+                &kit::Card {
+                    label: &choice.name,
+                    sub: Some(note),
+                    selected: choice.id == selected,
+                    enabled: true,
+                    options: None,
+                    check: false,
+                    aspect: 124.0 / 76.0,
+                    figure: &|p, r| paint_sample(p, r, &choice.scheme, radius),
+                },
+                width,
+            );
+            // The interface theme cards on the same page share names such as Dark and Light, so the
+            // accessible name says these are PCB colours.
+            let selected_card = choice.id == selected;
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected_card, format!("{} PCB colors", choice.name)));
+            let handle = format!("preferences:canvas_scheme:{}", choice.id);
+            crate::automation::publish(ui, &response, handle.clone());
+            if response.clicked() {
+                action = Some(Action::Choose(choice.id.clone()));
+            }
+            if choice.source == Source::Saved {
+                crate::menu::context(&response, |ui| {
+                    let remove = format!("{handle}:remove");
+                    if crate::menu::MenuItem::new("Remove").named(&remove).show(ui) {
+                        action = Some(Action::Remove(choice.id.clone()));
+                    }
+                });
+            }
+        })
     });
     action
 }

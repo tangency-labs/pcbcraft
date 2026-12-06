@@ -77,6 +77,25 @@ fn high_contrast(t: &SharedTokens) -> bool {
 /// hover and accessibility, and goes under the note. Each card publishes
 /// `preferences:theme:<id>`, the import button `preferences:theme_import`, and an imported
 /// card's context menu `preferences:theme:<id>:remove`. The selected card is scrolled into view
+
+/// Give a card browser the room it is drawn for, wherever it sits on a scrolled page.
+///
+/// The toolkit's grid browser takes at most two and a half rows of cards but never more than the
+/// height still available, and inside a scrolled settings page that is only what is left of the
+/// visible area below it. A browser lower on the page was squeezed to a slit; this lays it out
+/// in a child with that full height, so it is the same size as at the top of the page. Only the
+/// height the browser uses is allocated.
+pub(crate) fn with_browser_room<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = SharedTokens::get();
+    let width = ui.available_width();
+    let gap = t.space_8;
+    // The same card size as `theme_browser`'s grid, plus its frame and inner padding.
+    let card_width = ((width - t.space_10 * 2.0 - gap * 4.0) / 5.0).max(1.0);
+    let card_height = (card_width - t.space_8) * 76.0 / 124.0 + t.space_16 + t.space_14 + t.space_8 + t.space_6;
+    let height = (card_height + gap) * 2.5 + t.space_10 * 4.0;
+    ui.allocate_ui(egui::vec2(width, height), add).inner
+}
+
 /// whenever the picker comes back into view.
 pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
     let t = SharedTokens::get();
@@ -120,43 +139,45 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
     });
     let reveal = returning.then(|| choices.iter().position(|c| c.id == selected)).flatten();
     let arrows = kit::PageLabels { previous: "Previous themes", next: "Next themes" };
-    kit::theme_browser(ui, "pcbcraft_theme_picker", choices.len(), true, reveal, &arrows, |ui, index, width| {
-        let Some(choice) = choices.get(index) else { return };
-        let high = high_contrast(&choice.palette);
-        let source = match choice.source {
-            Source::Mode => "PCBCraft",
-            Source::BuiltIn => "Built in",
-            Source::Imported => "Imported file",
-        };
-        let note = if high { format!("{source} · High contrast") } else { source.to_owned() };
-        let response = kit::theme_card(
-            ui,
-            &kit::ThemeCard {
-                name: &choice.name,
-                note: &note,
-                options: None,
-                sample: kit::ThemeSample::from_tokens(&choice.palette),
-                selected: choice.id == selected,
-                dark: choice.dark,
-                high,
-                day: false,
-                night: false,
-            },
-            width,
-        );
-        let handle = format!("preferences:theme:{}", choice.id);
-        crate::automation::publish(ui, &response, handle.clone());
-        if response.clicked() {
-            action = Some(Action::Choose(choice.id.clone()));
-        }
-        if choice.source == Source::Imported {
-            crate::menu::context(&response, |ui| {
-                let remove = format!("{handle}:remove");
-                if crate::menu::MenuItem::new("Remove").named(&remove).show(ui) {
-                    action = Some(Action::Remove(choice.id.clone()));
-                }
-            });
-        }
+    with_browser_room(ui, |ui| {
+        kit::theme_browser(ui, "pcbcraft_theme_picker", choices.len(), true, reveal, &arrows, |ui, index, width| {
+            let Some(choice) = choices.get(index) else { return };
+            let high = high_contrast(&choice.palette);
+            let source = match choice.source {
+                Source::Mode => "PCBCraft",
+                Source::BuiltIn => "Built in",
+                Source::Imported => "Imported file",
+            };
+            let note = if high { format!("{source} · High contrast") } else { source.to_owned() };
+            let response = kit::theme_card(
+                ui,
+                &kit::ThemeCard {
+                    name: &choice.name,
+                    note: &note,
+                    options: None,
+                    sample: kit::ThemeSample::from_tokens(&choice.palette),
+                    selected: choice.id == selected,
+                    dark: choice.dark,
+                    high,
+                    day: false,
+                    night: false,
+                },
+                width,
+            );
+            let handle = format!("preferences:theme:{}", choice.id);
+            crate::automation::publish(ui, &response, handle.clone());
+            if response.clicked() {
+                action = Some(Action::Choose(choice.id.clone()));
+            }
+            if choice.source == Source::Imported {
+                crate::menu::context(&response, |ui| {
+                    let remove = format!("{handle}:remove");
+                    if crate::menu::MenuItem::new("Remove").named(&remove).show(ui) {
+                        action = Some(Action::Remove(choice.id.clone()));
+                    }
+                });
+            }
+        })
     });
     action
 }
