@@ -201,11 +201,15 @@ Escape or a right click cancels it, and a zero width, height or radius is refuse
 Resizing a rectangle also moves the symbol pins attached to each side that moves,
 in the same undo step and in the live preview. A pin is attached when one end of
 its lead lies on that side and the lead points outward. Each side's pins move by
-that side's change, so a corner moves the pins of both its sides; pins on other
-sides, in other rectangles and in other units stay put. A pin that would fall
-off a shortened side stays where it is, and the usual pin checks then apply.
-Pins without an integrated lead never move. Hold Alt while dragging to resize
-only the shape. Over MCP, the `app.library_edit` action `resize_rectangle` with
+that side's change, so a corner moves the pins of both its sides. Attachment
+depends only on where the lead ends, so a pin whose lead ends on a resized side
+moves even if it also lies inside another rectangle; pins on sides that do not
+move and pins in other units stay put. A pin that would fall off a shortened side
+stays where it is, and the usual pin checks then apply. Pins without an
+integrated lead never move. A pin on the 1.27 mm grid stays on it: a resize that
+would carry it off the grid is refused. Dragging a handle past the opposite side
+flips the rectangle and moves no pins. Hold Alt while dragging to resize only the
+shape. Over MCP, the `app.library_edit` action `resize_rectangle` with
 `object`, `min` and `max` moves the attached pins the same way by default;
 `shape_only: true` resizes only the shape, and `replace` still swaps one
 primitive alone.

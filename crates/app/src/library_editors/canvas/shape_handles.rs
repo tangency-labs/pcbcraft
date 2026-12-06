@@ -132,8 +132,11 @@ pub(crate) fn resized(original: &Primitive, handle: Handle, at: Point) -> Result
 
 /// The edit one handle drag commits and every primitive it replaces, keyed by ID, for the
 /// preview. A rectangle handle uses `resize_rectangle`, so symbol pins attached to a moving side
-/// follow it unless `shape_only` is set; a circle handle replaces the circle alone. Errors are
-/// those of [`resized`] and of the engine's resize plan, so the caller keeps the original.
+/// follow it unless `shape_only` is set; a circle handle replaces the circle alone. A handle
+/// dragged past the opposite side flips the rectangle, and the engine plan, which sees only the
+/// new bounds, would assign the pin moves to the wrong sides, so a crossing drag resizes the
+/// shape alone. Errors are those of [`resized`] and of the engine's resize plan, so the caller
+/// keeps the original.
 pub(crate) fn resize_edit(
     item: &Item,
     object: u64,
@@ -144,12 +147,26 @@ pub(crate) fn resize_edit(
 ) -> Result<(Action, BTreeMap<u64, Primitive>), String> {
     let primitive = resized(original, handle, at)?;
     match (handle, rectangle_resize::corners(&primitive)) {
-        (Handle::Rectangle { .. }, Some((min, max))) => {
+        (Handle::Rectangle { x, y }, Some((min, max))) => {
+            let shape_only = shape_only || crosses(original, x, y, at);
             let changes = rectangle_resize::plan(item, object, min, max, shape_only)?;
             Ok((Action::ResizeRectangle { object, min, max, shape_only }, changes))
         }
         _ => Ok((Action::Replace { object, primitive: primitive.clone() }, BTreeMap::from([(object, primitive)]))),
     }
+}
+
+/// Whether dragging the rectangle handle naming sides `x`/`y` to `at` carries a moving side past
+/// the opposite one of `original`, read with its corners in either order. Any other primitive
+/// never crosses.
+fn crosses(original: &Primitive, x: i8, y: i8, at: Point) -> bool {
+    let Some((a, b)) = rectangle_resize::corners(original) else { return false };
+    let past = |side: i8, to: i64, a: i64, b: i64| match side {
+        -1 => to > a.max(b),
+        1 => to < a.min(b),
+        _ => false,
+    };
+    past(x, at.x_nm, a.x_nm, b.x_nm) || past(y, at.y_nm, a.y_nm, b.y_nm)
 }
 
 #[cfg(test)]
@@ -191,6 +208,33 @@ mod tests {
         assert_eq!(graphic.geometry, Geometry::Rectangle { min: p(-10, 0), max: p(0, 20) });
         assert!(resized(&rectangle(), Handle::Rectangle { x: 1, y: 0 }, p(0, 5)).is_err());
         assert!(resized(&rectangle(), Handle::Radius(0), p(0, 5)).is_err());
+    }
+
+    /// A side handle carries the pins attached to its side; dragged past the opposite side, it
+    /// resizes the shape alone, so no pin moves with the flipped bounds.
+    #[test]
+    fn crossing_drag_resizes_the_shape_alone() {
+        use pcbcraft_engine::authoring::Kind;
+        use pcbcraft_engine::schematic::{ElectricalType, PinAppearance, PinOrientation};
+        const S: i64 = 2_540_000;
+        let pin = |x_nm, orientation| Primitive::Pin {
+            number: "1".into(),
+            name: None,
+            electrical_type: ElectricalType::Passive,
+            alternates: Vec::new(),
+            at: p(x_nm, 0),
+            appearance: Some(PinAppearance { orientation, ..Default::default() }),
+        };
+        let body = Primitive::Rectangle { min: p(-2 * S, -2 * S), max: p(2 * S, 2 * S) };
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.objects = BTreeMap::from([(1, body.clone()), (2, pin(-3 * S, PinOrientation::Right)), (3, pin(3 * S, PinOrientation::Left))]);
+        let left = Handle::Rectangle { x: -1, y: 0 };
+        let (action, changes) = resize_edit(&item, 1, &body, left, p(-3 * S, 0), false).unwrap();
+        assert!(matches!(action, Action::ResizeRectangle { shape_only: false, .. }));
+        assert_eq!(changes[&2].anchor(), p(-4 * S, 0));
+        let (action, changes) = resize_edit(&item, 1, &body, left, p(3 * S, 0), false).unwrap();
+        assert!(matches!(action, Action::ResizeRectangle { shape_only: true, .. }));
+        assert_eq!(changes.keys().copied().collect::<Vec<_>>(), vec![1], "no pin follows a crossing drag");
     }
 
     /// A circle keeps its centre and takes the rounded distance as radius; zero is refused.

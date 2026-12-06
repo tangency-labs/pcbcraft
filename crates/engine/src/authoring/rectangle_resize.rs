@@ -4,7 +4,7 @@
 //! preview exactly what [`Action::ResizeRectangle`](super::Action::ResizeRectangle) commits.
 use super::{Item, Point, Primitive, footprint};
 use crate::library_graphics::Geometry;
-use crate::schematic::PinAppearance;
+use crate::schematic::{GRID_NM, PinAppearance};
 use std::collections::BTreeMap;
 
 /// The corners of a resizable rectangle primitive, or `None` for any other primitive.
@@ -80,13 +80,19 @@ fn attached_side(at: Point, appearance: &PinAppearance, min: Point, max: Point) 
 /// pins of both sides and pins on unchanged sides stay put. A pin whose position along the side
 /// falls outside the resized side is left in place; the rectangle is still resized and the usual
 /// document validation judges the result. Other rectangles and other units are never touched.
+/// Stored corners in either order are read as the same rectangle, so a legacy rectangle with
+/// reversed corners classifies its pins like an ordered one.
 ///
 /// # Errors
 /// Refuses an unknown object, a primitive that is not a resizable rectangle, corners without
-/// width or height, and coordinate overflow.
+/// width or height, coordinate overflow, and a resize that would move a pin whose coordinate
+/// on the moving axis lies on the schematic grid ([`GRID_NM`]) by a step off that grid; the
+/// caller can then move the side by whole grid steps or resize the shape alone.
 pub fn plan(item: &Item, object: u64, min: Point, max: Point, shape_only: bool) -> Result<BTreeMap<u64, Primitive>, String> {
     let original = item.objects.get(&object).ok_or("Unknown primitive ID.")?;
-    let (old_min, old_max) = corners(original).ok_or("Only a rectangle can be resized by its sides.")?;
+    let (a, b) = corners(original).ok_or("Only a rectangle can be resized by its sides.")?;
+    let old_min = Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) };
+    let old_max = Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) };
     if min.x_nm >= max.x_nm || min.y_nm >= max.y_nm {
         return Err("A rectangle needs a width and a height, with min below max.".into());
     }
@@ -101,13 +107,20 @@ pub fn plan(item: &Item, object: u64, min: Point, max: Point, shape_only: bool) 
         (false, false) => max.y_nm.checked_sub(old_max.y_nm),
     };
     for (&id, primitive) in &item.objects {
-        let Primitive::Pin { at, appearance: Some(appearance), .. } = primitive else { continue };
+        let Primitive::Pin { number, at, appearance: Some(appearance), .. } = primitive else { continue };
         let Some(side) = attached_side(*at, appearance, old_min, old_max) else { continue };
         let step = delta(side).ok_or("Coordinate overflow.")?;
         // Keep pins that would leave the shortened side where they are.
         let (along, span) = if side.vertical { (at.y_nm, (min.y_nm, max.y_nm)) } else { (at.x_nm, (min.x_nm, max.x_nm)) };
         if step == 0 || !(span.0..=span.1).contains(&along) {
             continue;
+        }
+        // A pin on the grid stays on it: an edge that started off the grid cannot carry it off.
+        let across = if side.vertical { at.x_nm } else { at.y_nm };
+        if across % GRID_NM == 0 && step % GRID_NM != 0 {
+            return Err(format!(
+                "Resizing would move pin {number} off the 1.27 mm schematic grid. Move the side by whole grid steps, or resize the shape alone."
+            ));
         }
         let offset = if side.vertical { Point { x_nm: step, y_nm: 0 } } else { Point { x_nm: 0, y_nm: step } };
         changes.insert(id, primitive.translated(offset)?);
@@ -216,6 +229,21 @@ mod tests {
         assert!(plan(&item, 2, p(0, 0), p(STEP, STEP), false).is_err());
         assert!(plan(&item, 1, p(0, 0), p(0, STEP), false).is_err());
         assert!(plan(&item, 99, p(0, 0), p(STEP, STEP), false).is_err());
+    }
+
+    /// Reversed stored corners classify pins like ordered ones, and an off-grid edge step that
+    /// would carry an on-grid pin off the grid is refused unless only the shape is resized.
+    #[test]
+    fn reversed_corners_and_off_grid_steps() {
+        let s = session();
+        let mut item = Item::clone(&s.snapshot());
+        item.objects.insert(1, Primitive::Rectangle { min: p(2 * STEP, 3 * STEP), max: p(-2 * STEP, -3 * STEP) });
+        let changes = plan(&item, 1, p(-3 * STEP, -3 * STEP), p(2 * STEP, 3 * STEP), false).unwrap();
+        assert_eq!(changes[&3].anchor(), p(-4 * STEP, 0), "left pin of a reversed rectangle follows");
+        let off = p(-2 * STEP - GRID_NM / 2, -3 * STEP);
+        let error = plan(&item, 1, off, p(2 * STEP, 3 * STEP), false).unwrap_err();
+        assert!(error.contains("off the 1.27 mm schematic grid"), "{error}");
+        assert_eq!(plan(&item, 1, off, p(2 * STEP, 3 * STEP), true).unwrap().len(), 1);
     }
 
     /// A pin whose connection end sits on the edge with its lead pointing outward is attached;

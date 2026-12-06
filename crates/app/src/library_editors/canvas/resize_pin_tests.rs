@@ -58,6 +58,8 @@ fn anchors(h: &Harness, id: u64) -> BTreeMap<u64, Point> {
 }
 
 /// Drag handle `index` of the body by `steps` snap steps in X and Y while `modifiers` are held.
+/// The modifiers are let go in the same input batch as the release, so the edit must follow the
+/// release event's own modifiers rather than the frame's final state.
 fn drag_handle(h: &mut Harness, f: &Fixture, index: usize, steps: (i64, i64), modifiers: egui::Modifiers) -> i64 {
     use egui_kittest::kittest::Queryable;
     let area = h.get_by_label("Library canvas").rect();
@@ -76,7 +78,6 @@ fn drag_handle(h: &mut Harness, f: &Fixture, index: usize, steps: (i64, i64), mo
     h.hover_at(to);
     h.run();
     h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers });
-    h.run();
     h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     h.run();
     step
@@ -117,7 +118,8 @@ fn corner_drag_moves_pins_of_both_sides() {
     assert_eq!(after[&f.right], before[&f.right]);
 }
 
-/// Holding Alt resizes the body alone, as before: no pin moves.
+/// Holding Alt resizes the body alone, as before: no pin moves, even though Alt is let go in
+/// the same batch as the release.
 #[test]
 fn alt_drag_resizes_only_the_shape() {
     let (mut h, f) = fixture();
