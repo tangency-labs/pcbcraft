@@ -142,16 +142,15 @@ impl Session {
         let prepared = if changes.is_empty() {
             None
         } else {
-            let (candidate, highest) = self.prepare_change(candidate)?;
-            let candidate = self.retain_allocation_watermark(Arc::new(candidate));
-            crate::persistence::encode_documents(candidate.clone()).map_err(CommandError::InvalidParams)?;
-            (params["dry_run"].as_bool() != Some(true)).then_some((candidate, highest))
+            let prepared = self.prepare_change(candidate)?;
+            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+            (params["dry_run"].as_bool() != Some(true)).then_some(prepared)
         };
-        let revision = prepared.as_ref().map_or(self.revision, |(_, highest)| (self.revision + 1).max(*highest));
+        let revision = prepared.as_ref().map_or(self.revision, |prepared| (self.revision + 1).max(prepared.highest));
         let reply = json!({"revision": revision, "changes": changes});
         check_reply(&reply, prepared.is_some())?;
-        if let Some((candidate, highest)) = prepared {
-            self.publish_change(candidate, highest);
+        if let Some(prepared) = prepared {
+            self.publish(prepared);
             self.report_committed(SET_FIELDS, params);
         }
         Ok(reply)
@@ -223,6 +222,7 @@ impl Session {
             libraries: self.libraries.clone(),
             revision: self.revision,
             history_root_revision: self.history_root_revision,
+            relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
         for edit in edits {

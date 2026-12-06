@@ -326,7 +326,15 @@ impl Session {
     pub(crate) fn align_footprints(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
         let (next, dragged) = self.aligned_footprints(params)?;
         if let Some(next) = next {
-            self.change(next)?;
+            // Disclose the selected footprints and the fixed reference even when passed separately.
+            let poses = params["footprints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .chain(params["reference_footprint"].as_str())
+                .filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-"));
+            self.change_with_native_poses(next, poses)?;
         }
         Ok(dragged)
     }
@@ -435,7 +443,8 @@ impl Session {
     pub(crate) fn set_footprint_transform(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
         let (next, dragged) = self.transformed_footprint(params)?;
         if let Some(next) = next {
-            self.change(next)?;
+            let pose = params["footprint"].as_str().and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-"));
+            self.change_with_native_poses(next, pose)?;
         }
         Ok(dragged)
     }

@@ -622,6 +622,16 @@ are refused. Diagnostic single-file encoding refuses zone intent; folders,
 archives and recovery use the production split codec. Deleting the last zone removes the extension without dropping the
 registry's retained identities.
 
+### Reference-only board relations
+
+Any supported board header may carry a nonempty `relations` record for stored
+reference-only dimensions. The record is omitted when the last relation is
+removed and does not select a format. Native folder and packed saves use the
+current board write format, and a board can store both `relations` and `test_points`.
+Readers without relation support reject the unknown field rather than dropping
+it. The single-document diagnostic encoder also refuses relations. As with other
+non-teardrop board edits, relation edits are refused while teardrops exist.
+
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
