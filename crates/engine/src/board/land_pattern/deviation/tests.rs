@@ -151,7 +151,7 @@ fn matching_footprint(pattern: &LandPattern) -> FootprintDefinition {
 }
 
 /// Typed footprints can bypass the saved-format geometry checks. Refuse out-of-range
-/// differences in either direction, including sizes projected after rotation.
+/// differences in either direction, including positive sizes projected after rotation.
 #[test]
 fn typed_extreme_geometry_refuses_unrepresentable_deltas() -> Result<(), Box<dyn std::error::Error>> {
     let pattern = calculate(&chip_0603())?;
@@ -165,12 +165,121 @@ fn typed_extreme_geometry_refuses_unrepresentable_deltas() -> Result<(), Box<dyn
     footprint.pads[0].center.x_nm = i64::MAX;
     assert_eq!(deviation(&footprint, &pattern), overflow("1", "centre X"));
     footprint.pads[0].center.x_nm = left.center.x_nm;
+    let mut wide_pattern = pattern.clone();
     footprint.pads[0].rotation = 90;
-    footprint.pads[0].height_nm = i64::MIN;
-    assert_eq!(deviation(&footprint, &pattern), overflow("1", "extent X"));
+    footprint.pads[0].height_nm = i64::MAX;
+    assert_eq!(deviation(&footprint, &pattern)?.lands[0], expected("1", 0, 0, i64::MAX - left.width_nm, left.width_nm - left.height_nm));
+    wide_pattern.lands[0].width_nm = -1;
+    assert_eq!(deviation(&footprint, &wide_pattern), overflow("1", "extent X"));
+    wide_pattern.lands[0].width_nm = left.width_nm;
+    wide_pattern.lands[0].height_nm = -1;
     footprint.pads[0].height_nm = left.width_nm;
-    footprint.pads[0].width_nm = i64::MIN;
-    assert_eq!(deviation(&footprint, &pattern), overflow("1", "extent Y"));
+    footprint.pads[0].width_nm = i64::MAX;
+    assert_eq!(deviation(&footprint, &wide_pattern), overflow("1", "extent Y"));
+    Ok(())
+}
+
+/// Typed footprints carrying invalid simple mounting copper (non-positive dimensions,
+/// non-circular circle axes, or out-of-range corner radii) are refused instead of
+/// returning deviations or false zero-deviation matches.
+#[test]
+fn invalid_simple_mounting_copper_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack};
+
+    let pattern = calculate(&chip_0603())?;
+    let left = &pattern.lands[0];
+    let invalid = |fp: &FootprintDefinition| {
+        assert!(matches!(deviation(fp, &pattern), Err(DeviationError::InvalidMountingCopper { ref number, .. }) if number == "1"));
+    };
+
+    // Rectangle: zero/negative dimensions or non-zero corner radius.
+    for (width_nm, height_nm, corner_radius_nm) in [
+        (0, left.height_nm, 0),
+        (left.width_nm, 0, 0),
+        (-1, left.height_nm, 0),
+        (left.width_nm, -1, 0),
+        (i64::MIN, left.height_nm, 0),
+        (left.width_nm, i64::MIN, 0),
+        (left.width_nm, left.height_nm, 1),
+        (left.width_nm, left.height_nm, -1),
+    ] {
+        let mut fp = matching_footprint(&pattern);
+        fp.pads[0].width_nm = width_nm;
+        fp.pads[0].height_nm = height_nm;
+        fp.pads[0].corner_radius_nm = corner_radius_nm;
+        invalid(&fp);
+    }
+
+    // Circle: unequal axes matching 0603 land, zero dimensions, or non-zero corner radius.
+    let mut fp = matching_footprint(&pattern);
+    fp.pads[0].shape = PadShape::Circle;
+    assert_ne!(fp.pads[0].width_nm, fp.pads[0].height_nm);
+    invalid(&fp);
+    fp.pads[0].width_nm = 0;
+    fp.pads[0].height_nm = 0;
+    invalid(&fp);
+    fp.pads[0].width_nm = left.width_nm;
+    fp.pads[0].height_nm = left.width_nm;
+    fp.pads[0].corner_radius_nm = 1;
+    invalid(&fp);
+    fp.pads[0].corner_radius_nm = 0;
+    assert_eq!(deviation(&fp, &pattern)?.lands[0], expected("1", 0, 0, 0, left.width_nm - left.height_nm));
+
+    // Rounded rectangle: corner radius must lie in 1..=min(width, height) / 2.
+    let max_radius = left.width_nm.min(left.height_nm) / 2;
+    for (width_nm, height_nm, corner_radius_nm) in
+        [(left.width_nm, left.height_nm, 0), (left.width_nm, left.height_nm, -1), (left.width_nm, left.height_nm, max_radius + 1), (1, 1, 1)]
+    {
+        let mut fp = matching_footprint(&pattern);
+        fp.pads[0].shape = PadShape::RoundedRectangle;
+        fp.pads[0].width_nm = width_nm;
+        fp.pads[0].height_nm = height_nm;
+        fp.pads[0].corner_radius_nm = corner_radius_nm;
+        invalid(&fp);
+    }
+    for radius in [1, max_radius] {
+        let mut fp = matching_footprint(&pattern);
+        fp.pads[0].shape = PadShape::RoundedRectangle;
+        fp.pads[0].corner_radius_nm = radius;
+        assert!(deviation(&fp, &pattern)?.within(0));
+    }
+
+    // Oval: positive dimensions and zero corner radius; unequal axes are valid.
+    let mut fp = matching_footprint(&pattern);
+    fp.pads[0].shape = PadShape::Oval;
+    assert!(deviation(&fp, &pattern)?.within(0));
+    fp.pads[0].corner_radius_nm = 1;
+    invalid(&fp);
+    fp.pads[0].corner_radius_nm = 0;
+    fp.pads[0].width_nm = 0;
+    invalid(&fp);
+
+    // Padstack mounting override with invalid simple geometry is also refused.
+    for bad_geometry in [
+        LandGeometry { width_nm: 0, ..matching_footprint(&pattern).pads[0].land() },
+        LandGeometry { shape: PadShape::Circle, ..matching_footprint(&pattern).pads[0].land() },
+    ] {
+        let mut fp = matching_footprint(&pattern);
+        fp.pads[0].pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride {
+                layer: CopperSelector::Mounting,
+                feature: LayerFeature::Shape { land: OffsetLand { geometry: bad_geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
+            }],
+            ..PadStack::default()
+        }));
+        invalid(&fp);
+    }
+
+    // Non-rounded-rectangle analytic and polygon lands also refuse a non-zero corner radius.
+    let mut fp = matching_footprint(&pattern);
+    fp.pads[0].shape = PadShape::Trapezoid { delta_nm: [0, 0], offset_nm: 0 };
+    fp.pads[0].corner_radius_nm = 10_000;
+    invalid(&fp);
+    fp.pads[0].shape = PadShape::Polygon {
+        points: [Point { x_nm: -100_000, y_nm: -100_000 }, Point { x_nm: 100_000, y_nm: -100_000 }, Point { x_nm: 0, y_nm: 100_000 }].into(),
+        stroke_nm: 0,
+    };
+    invalid(&fp);
     Ok(())
 }
 

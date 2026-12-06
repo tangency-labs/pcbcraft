@@ -260,11 +260,25 @@ fn compare(pad: &RectPad, land: &Land) -> Result<LandDeviation, DeviationError> 
         .ok_or_else(|| DeviationError::UnsupportedRotation { number: pad.number.clone(), rotation: geometry.rotation })?;
     let out_of_range = |dimension| DeviationError::DeltaOutOfRange { number: pad.number.clone(), dimension };
     let invalid_copper = |reason: String| DeviationError::InvalidMountingCopper { number: pad.number.clone(), reason };
+    if !matches!(geometry.shape, PadShape::RoundedRectangle) && geometry.corner_radius_nm != 0 {
+        return Err(invalid_copper("corner radius is only valid on rounded-rectangle lands".into()));
+    }
     let base_cx = i128::from(pad.center.x_nm) + i128::from(mounting.offset.x_nm) - i128::from(land.center.x_nm);
     let base_cy = i128::from(pad.center.y_nm) + i128::from(mounting.offset.y_nm) - i128::from(land.center.y_nm);
 
     match &geometry.shape {
         PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval => {
+            if geometry.width_nm <= 0 || geometry.height_nm <= 0 {
+                return Err(invalid_copper("mounting land dimensions must be positive".into()));
+            }
+            if matches!(geometry.shape, PadShape::Circle) && geometry.width_nm != geometry.height_nm {
+                return Err(invalid_copper("circular land must have equal width and height".into()));
+            }
+            if matches!(geometry.shape, PadShape::RoundedRectangle)
+                && !(1..=geometry.width_nm.min(geometry.height_nm) / 2).contains(&geometry.corner_radius_nm)
+            {
+                return Err(invalid_copper("rounded-rectangle corner radius must be between 1 nm and half the shorter side".into()));
+            }
             let (width_nm, height_nm) = match turn {
                 QuarterTurn::Zero | QuarterTurn::OneEighty => (geometry.width_nm, geometry.height_nm),
                 QuarterTurn::Ninety | QuarterTurn::TwoSeventy => (geometry.height_nm, geometry.width_nm),
