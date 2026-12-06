@@ -638,3 +638,83 @@ fn board_excluded_components_never_leak_into_unbaselined_intent() {
     );
     assert!(report.unmatched.is_empty() && report.physical_only.is_empty(), "{report:?}");
 }
+
+/// Verified direct-contact net ties keep both intended nets separate during electrical
+/// comparison so real length and split/join deltas are reported, while an actual routed
+/// track bridging the tie still reports `ConflictingNetIntent`.
+#[test]
+fn direct_pad_tie_keeps_nets_separate_until_bridged_by_a_track() {
+    use crate::board::{definition::CURRENT_FORMAT, pad_groups::Group, track::Track};
+
+    let mut session = routed_fixture();
+    let mut tied = session.snapshot().unwrap();
+    let board_mut = Arc::make_mut(&mut Arc::make_mut(&mut tied).board);
+    let key = board_mut.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board_mut.definitions.get_mut(&key).unwrap());
+    definition.format = CURRENT_FORMAT.to_owned();
+    definition.pads[0].width_nm = 1_000_000;
+    definition.pads[1].width_nm = 1_000_000;
+    definition.pads[0].center = Point { x_nm: -500_000, y_nm: 0 };
+    definition.pads[1].center = Point { x_nm: 500_000, y_nm: 0 };
+    definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    session.open_snapshot(tied);
+
+    let before = session.snapshot().unwrap();
+    let board = before.board_target().unwrap();
+    let layer = copper_layers(&session)[0];
+    let footprints: Vec<_> = view(&session).footprints().collect();
+    let pad_center = |footprint_idx: usize, number: &str| footprints[footprint_idx].pads.iter().find(|pad| pad.number == number).unwrap().center;
+    let net_address = |symbol_idx: usize, terminal: &str| {
+        let component = before.symbols()[symbol_idx].component;
+        let pin = before.component_terminal(component, terminal).unwrap();
+        let row = before.electrical_connectivity().net_index_for(pin).unwrap();
+        NetAddress { project: board.project, scope: before.net_scope(), net: before.persistent_net_ids().unwrap()[row].unwrap() }
+    };
+    let net_a = net_address(1, "1"); // pad "2" on footprints[1] and footprints[2]
+    let net_b = net_address(1, "2"); // pad "1" on footprints[1] and footprints[2]
+    assert_ne!(net_a, net_b);
+
+    let a1 = pad_center(1, "2");
+    let a2 = pad_center(2, "2");
+    let b1 = pad_center(1, "1");
+    let y_below = a1.y_nm - 2_000_000;
+    route(&mut session, layer, &[a1, Point { x_nm: a1.x_nm, y_nm: y_below }, Point { x_nm: a2.x_nm, y_nm: y_below }, a2]).unwrap();
+    route(&mut session, layer, &[b1, Point { x_nm: b1.x_nm, y_nm: b1.y_nm + 3_000_000 }]).unwrap();
+    let after = session.snapshot().unwrap();
+    let net_a_mm = ((a1.x_nm - a2.x_nm).abs() + 4_000_000) as f64 / 1_000_000.;
+    let mut expected_join = vec![
+        NetChange { net: net_a, before_length_mm: 0., after_length_mm: net_a_mm, length_delta_mm: net_a_mm, split_islands: 0, joined_islands: 1 },
+        NetChange { net: net_b, before_length_mm: 0., after_length_mm: 3., length_delta_mm: 3., split_islands: 0, joined_islands: 0 },
+    ];
+    expected_join.sort_unstable_by_key(|change| change.net.net);
+
+    let forward = compare(&before, &after, board).unwrap();
+    assert_eq!(forward.changes, expected_join);
+    assert!(forward.unmatched.is_empty() && forward.physical_only.is_empty(), "{forward:?}");
+
+    let mut expected_split = vec![
+        NetChange { net: net_a, before_length_mm: net_a_mm, after_length_mm: 0., length_delta_mm: -net_a_mm, split_islands: 1, joined_islands: 0 },
+        NetChange { net: net_b, before_length_mm: 3., after_length_mm: 0., length_delta_mm: -3., split_islands: 0, joined_islands: 0 },
+    ];
+    expected_split.sort_unstable_by_key(|change| change.net.net);
+    let reverse = compare(&after, &before, board).unwrap();
+    assert_eq!(reverse.changes, expected_split);
+    assert!(reverse.unmatched.is_empty() && reverse.physical_only.is_empty(), "{reverse:?}");
+
+    // An actual routed track bridging the tie joins both nets into one conflicting island.
+    let mut bridged = after.as_ref().clone();
+    let bridge_id = Uuid::from_u128(0xdead_beef);
+    let tracks = &mut Arc::make_mut(&mut bridged.board).tracks;
+    tracks.push(Track { id: bridge_id, layer, start: b1, end: a1, width_nm: 100_000, locked: false });
+    tracks.sort_unstable_by_key(|track| track.id);
+    let bridged = decode_documents(&encode_documents(Arc::new(bridged)).unwrap()).unwrap();
+    let short_report = compare(&before, &bridged, board).unwrap();
+    assert_eq!(
+        short_report.changes,
+        [NetChange { net: net_a, before_length_mm: 0., after_length_mm: 0., length_delta_mm: 0., split_islands: 0, joined_islands: 1 }]
+    );
+    assert!(short_report.unmatched.is_empty(), "{short_report:?}");
+    assert_eq!(short_report.physical_only.len(), 5, "{short_report:?}");
+    assert!(short_report.physical_only.iter().all(|p| p.side == RevisionSide::After && p.reason == PhysicalOnlyReason::ConflictingNetIntent));
+    assert!(short_report.physical_only.iter().any(|item| item.id == bridge_id && item.length_mm == Some(1.)));
+}

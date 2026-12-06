@@ -4,6 +4,7 @@ use super::{NetChange, PhysicalOnlyCopper, PhysicalOnlyReason, RevisionSide, int
 use crate::{
     board::{
         Pad,
+        pad_groups::DirectPadTies,
         track::{Track, comparison_islands, lands},
         view::BoardView,
     },
@@ -53,7 +54,8 @@ pub(super) fn measure(
         })
         .collect();
     let mut metrics: Vec<_> = (0..nets.len()).map(|_| Metrics::default()).collect();
-    let (islands, _) = comparison_islands(&lands, tracks, vias);
+    let ties = DirectPadTies::capture(view);
+    let (islands, _) = comparison_islands(&lands, tracks, vias, &ties);
     let start = fallback.len();
     for (island, members) in islands.into_iter().enumerate() {
         let mut local = BTreeSet::new();
