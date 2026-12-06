@@ -3,10 +3,12 @@
 //! The pinned toolkit's `Container::modal` builds egui's modal area with
 //! `Modal::default_area`, which is anchored to the viewport centre, and `ModalHost` exposes
 //! neither that area nor a position. Its movable `Window` path is not modal. Rather than fork
-//! the host, this adapter gives it a frameless body and draws the dialog's own frame inside that
-//! body at the dragged offset. Transparent padding on the opposite side keeps the host's centred
-//! area around the moved card, so the host still draws the backdrop and owns focus, Escape and
-//! input shielding, and every widget keeps its real screen position for automation targets.
+//! the host, this adapter gives it a frameless body that spans the whole viewport and draws the
+//! dialog's own frame inside that body at the dragged offset. Because the host's area always
+//! covers the viewport, its centred anchor resolves to the viewport origin and the card's
+//! position depends only on the card itself. The host still draws the backdrop and owns focus,
+//! Escape and input shielding, and every widget keeps its real screen position for automation
+//! targets.
 use egui::emath::GuiRounding;
 use egui::{Context, Frame, Id, ModalResponse, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use solidcraft_ui_kit::{self as kit, Container, Surface};
@@ -20,49 +22,40 @@ struct Placement {
     size: Option<Vec2>,
     /// The current press began on a control inside the title band, so it must not move the card.
     blocked: bool,
-}
-
-/// Where a card of a given size sits for a requested offset.
-#[derive(Debug, PartialEq)]
-struct Layout {
-    /// The visible card.
+    /// Where the card was drawn in the latest pass.
     card: Rect,
-    /// The card plus the transparent padding that centres it in the host's area.
-    padded: Rect,
-    /// The offset after clamping.
-    offset: Vec2,
 }
 
 /// Clamp a card on one axis of the `lo..hi` viewport span.
 ///
-/// A card at least as large as the span keeps the host's leading-edge placement with no offset.
-/// Otherwise the offset is limited so the card stays inside the span. Returns the card's start,
-/// the padded band's start and end, and the clamped offset.
-fn axis(lo: f32, hi: f32, size: f32, offset: f32) -> (f32, f32, f32, f32) {
+/// A card at least as large as the span, or with a NaN size, keeps a leading-edge placement with
+/// no offset. Otherwise the offset is limited so the card stays inside the span, and a non-finite
+/// offset resets to the centre. Returns the card's start and the clamped offset.
+fn axis(lo: f32, hi: f32, size: f32, offset: f32) -> (f32, f32) {
     let span = hi - lo;
     if size.is_nan() || size >= span {
-        return (lo, lo, lo + size.max(0.0), 0.0);
+        return (lo, 0.0);
     }
     let limit = (span - size) / 2.0;
     let offset = if offset.is_finite() { offset.clamp(-limit, limit) } else { 0.0 };
-    let centre = (lo + hi) / 2.0;
-    (centre - size / 2.0 + offset, centre - size / 2.0 - offset.abs(), centre + size / 2.0 + offset.abs(), offset)
+    ((lo + hi) / 2.0 - size / 2.0 + offset, offset)
 }
 
 /// Place a card of `size` in `viewport` at the requested centre `offset`, clamped on both axes.
-fn layout(viewport: Rect, size: Vec2, offset: Vec2) -> Layout {
-    let (x, x0, x1, dx) = axis(viewport.min.x, viewport.max.x, size.x, offset.x);
-    let (y, y0, y1, dy) = axis(viewport.min.y, viewport.max.y, size.y, offset.y);
-    Layout { card: Rect::from_min_size(pos2(x, y), size), padded: Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)), offset: vec2(dx, dy) }
+/// Returns the card rectangle and the clamped offset.
+fn layout(viewport: Rect, size: Vec2, offset: Vec2) -> (Rect, Vec2) {
+    let (x, dx) = axis(viewport.min.x, viewport.max.x, size.x, offset.x);
+    let (y, dy) = axis(viewport.min.y, viewport.max.y, size.y, offset.y);
+    (Rect::from_min_size(pos2(x, y), size), vec2(dx, dy))
 }
 
-/// The parts of `padded` outside `card`: up to one strip per side.
-fn padding_strips(padded: Rect, card: Rect) -> impl Iterator<Item = Rect> {
+/// The parts of `bounds` outside `card`: up to one strip per side.
+fn outside_strips(bounds: Rect, card: Rect) -> impl Iterator<Item = Rect> {
     [
-        Rect::from_min_max(padded.min, pos2(card.min.x, padded.max.y)),
-        Rect::from_min_max(pos2(card.max.x, padded.min.y), padded.max),
-        Rect::from_min_max(padded.min, pos2(padded.max.x, card.min.y)),
-        Rect::from_min_max(pos2(padded.min.x, card.max.y), padded.max),
+        Rect::from_min_max(bounds.min, pos2(card.min.x, bounds.max.y)),
+        Rect::from_min_max(pos2(card.max.x, bounds.min.y), bounds.max),
+        Rect::from_min_max(bounds.min, pos2(bounds.max.x, card.min.y)),
+        Rect::from_min_max(pos2(bounds.min.x, card.max.y), bounds.max),
     ]
     .into_iter()
     .filter(|strip| strip.width() > 0.0 && strip.height() > 0.0)
@@ -75,25 +68,29 @@ fn padding_strips(padded: Rect, card: Rect) -> impl Iterator<Item = Rect> {
 /// fills. A press there drags the card unless it starts on a control inside the band, such as
 /// the header's close button; fields and buttons in the body never move it. The card stays inside
 /// the viewport, including after the window shrinks, and a card larger than the viewport on an
-/// axis keeps the host's leading-edge placement there. The offset is kept per `id` in egui's
-/// temporary memory for the session, so a reopened dialog returns where it was left; it is not
-/// saved to disk.
+/// axis keeps a leading-edge placement there. The offset is kept per `id` in egui's temporary
+/// memory for the session, so a reopened dialog returns where it was left; it is not saved to
+/// disk.
 ///
-/// The host still draws the backdrop and owns focus, Escape and input shielding. A click in the
-/// transparent padding beside a moved card is reported as `backdrop_response`, so callers that
-/// dismiss on backdrop clicks behave as before.
+/// The card is positioned from its size in the previous pass. When the measured size changes,
+/// such as on first open or after the window or content resizes, the pass is discarded and a
+/// repaint is requested so the card is redrawn at its settled position.
+///
+/// The host still draws the backdrop and owns focus, Escape and input shielding. A click outside
+/// the card is reported as `backdrop_response`, so callers that dismiss on backdrop clicks behave
+/// as before.
 pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(&mut Ui) -> T) -> ModalResponse<T> {
     let key = id.with("movable_modal");
     let viewport = ctx.content_rect();
     let pixels = ctx.pixels_per_point();
     let mut placement = ctx.data(|data| data.get_temp::<Placement>(key)).unwrap_or_default();
-    let mut padding_click = None;
+    let mut outside_click = None;
     let mut modal = Container::new(ctx, Surface::Window).modal(id).frame(Frame::NONE).show(ctx, |ui| {
         let card_min = match placement.size {
             Some(size) => {
-                let before = layout(viewport, size, placement.offset);
+                let (before, offset) = layout(viewport, size, placement.offset);
                 // Registered before the content, so the header's own controls stay on top of it.
-                let band = Rect::from_min_size(before.card.min, vec2(size.x, kit::header_height().min(size.y)));
+                let band = Rect::from_min_size(before.min, vec2(size.x, kit::header_height().min(size.y)));
                 let title = ui.interact(band, key.with("title"), Sense::drag());
                 if ui.input(|input| input.pointer.primary_pressed()) {
                     let layer = ui.layer_id();
@@ -104,14 +101,14 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
                             .is_some_and(|hit| hit.layer_id == layer && hit.interact_rect.intersects(band) && !hit.interact_rect.contains_rect(band))
                     });
                 }
-                let mut offset = before.offset;
+                let mut offset = offset;
                 if title.dragged() && !placement.blocked {
                     offset += title.drag_delta();
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
-                let after = layout(viewport, size, offset);
-                placement.offset = after.offset;
-                after.card.min.round_to_pixels(pixels).round_ui()
+                let (after, offset) = layout(viewport, size, offset);
+                placement.offset = offset;
+                after.min.round_to_pixels(pixels).round_ui()
             }
             None => ui.max_rect().min,
         };
@@ -120,25 +117,34 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
             ui.new_child(UiBuilder::new().id_salt("movable_modal_card").max_rect(Rect::from_min_size(card_min, size)).layout(*ui.layout()));
         let shown = Container::show_backing(&mut card_ui, frame, content);
         let card = shown.response.rect;
-        let padded = layout(viewport, card.size(), placement.offset).padded.union(card);
-        ui.expand_to_include_rect(padded);
-        for (index, strip) in padding_strips(padded, card).enumerate() {
-            let response = ui.interact(strip, key.with(("padding", index)), Sense::click());
+        // Spanning the viewport pins the host's centred area to the viewport origin.
+        let bounds = viewport.union(card);
+        ui.expand_to_include_rect(bounds);
+        for (index, strip) in outside_strips(bounds, card).enumerate() {
+            let response = ui.interact(strip, key.with(("outside", index)), Sense::click());
             if response.clicked() {
-                padding_click = Some(response);
+                outside_click = Some(response);
             }
         }
+        placement.card = card;
         if placement.size != Some(card.size()) {
             placement.size = Some(card.size());
+            ctx.request_discard("movable dialog size changed");
             ctx.request_repaint();
         }
         shown.inner
     });
-    if let Some(response) = padding_click {
+    if let Some(response) = outside_click {
         modal.backdrop_response = response;
     }
     ctx.data_mut(|data| data.insert_temp(key, placement));
     modal
+}
+
+/// The card rectangle drawn for dialog `id` in the latest pass, if it has been shown.
+#[cfg(test)]
+pub(crate) fn card_rect(ctx: &Context, id: Id) -> Option<Rect> {
+    ctx.data(|data| data.get_temp::<Placement>(id.with("movable_modal"))).map(|placement| placement.card)
 }
 
 #[cfg(test)]
@@ -149,31 +155,31 @@ mod tests {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0))
     }
 
-    /// A centred card has no padding, and a moved card is padded on the opposite side.
+    /// A zero offset centres the card, an offset moves it, and the area outside it is covered.
     #[test]
-    fn offset_moves_the_card_and_pads_the_other_side() {
-        let centred = layout(viewport(), vec2(400.0, 200.0), Vec2::ZERO);
-        assert_eq!(centred.card, Rect::from_min_size(pos2(300.0, 300.0), vec2(400.0, 200.0)));
-        assert_eq!(centred.padded, centred.card);
-        let moved = layout(viewport(), vec2(400.0, 200.0), vec2(100.0, -50.0));
-        assert_eq!(moved.card.min, pos2(400.0, 250.0));
-        assert_eq!(moved.padded.center(), viewport().center());
-        assert!(moved.padded.contains_rect(moved.card));
-        assert_eq!(padding_strips(moved.padded, moved.card).count(), 2);
+    fn offset_moves_the_card() {
+        let (centred, _) = layout(viewport(), vec2(400.0, 200.0), Vec2::ZERO);
+        assert_eq!(centred, Rect::from_min_size(pos2(300.0, 300.0), vec2(400.0, 200.0)));
+        let (moved, offset) = layout(viewport(), vec2(400.0, 200.0), vec2(100.0, -50.0));
+        assert_eq!(moved.min, pos2(400.0, 250.0));
+        assert_eq!(offset, vec2(100.0, -50.0));
+        let area: f32 = outside_strips(viewport(), moved).map(|strip| strip.area()).sum();
+        assert!(area >= viewport().area() - moved.area(), "strips cover everything outside the card");
+        assert!(outside_strips(viewport(), moved).all(|strip| !strip.intersects(moved.shrink(0.5))));
     }
 
     /// The card cannot leave the viewport, and an oversized axis keeps the leading edge.
     #[test]
     fn offset_is_clamped_to_the_viewport() {
-        let far = layout(viewport(), vec2(400.0, 200.0), vec2(5000.0, -5000.0));
-        assert_eq!(far.offset, vec2(300.0, -300.0));
-        assert_eq!(far.card.max.x, 1000.0);
-        assert_eq!(far.card.min.y, 0.0);
-        let wide = layout(viewport(), vec2(1200.0, 200.0), vec2(80.0, 40.0));
-        assert_eq!(wide.offset, vec2(0.0, 40.0));
-        assert_eq!(wide.card.min.x, 0.0);
-        let broken = layout(viewport(), vec2(f32::NAN, 200.0), vec2(f32::NAN, f32::INFINITY));
-        assert_eq!(broken.offset, Vec2::ZERO);
+        let (far, offset) = layout(viewport(), vec2(400.0, 200.0), vec2(5000.0, -5000.0));
+        assert_eq!(offset, vec2(300.0, -300.0));
+        assert_eq!(far.max.x, 1000.0);
+        assert_eq!(far.min.y, 0.0);
+        let (wide, offset) = layout(viewport(), vec2(1200.0, 200.0), vec2(80.0, 40.0));
+        assert_eq!(offset, vec2(0.0, 40.0));
+        assert_eq!(wide.min.x, 0.0);
+        let (_, offset) = layout(viewport(), vec2(f32::NAN, 200.0), vec2(f32::NAN, f32::INFINITY));
+        assert_eq!(offset, Vec2::ZERO);
     }
 
     /// What one pass of the test dialog reports.
@@ -199,8 +205,7 @@ mod tests {
             close = solidcraft_ui_registry::handle_at("dialog:close");
         });
         output.textures_delta.clear();
-        let placement = ctx.data(|data| data.get_temp::<Placement>(Id::unique("movable_modal_test").with("movable_modal"))).unwrap_or_default();
-        let card = layout(ctx.content_rect(), placement.size.unwrap_or_default(), placement.offset).card;
+        let card = card_rect(ctx, Id::unique("movable_modal_test")).unwrap_or(Rect::NOTHING);
         Pass { field, card, close, action: action.expect("dialog shown") }
     }
 
@@ -259,7 +264,7 @@ mod tests {
         let narrow = pass(&ctx, vec2(600.0, 500.0), Vec::new());
         assert!(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)).contains_rect(narrow.card), "dialog kept inside a narrower window");
 
-        // The dialog sits at the bottom-right, so the top-left corner is padding, not backdrop.
+        // The dialog sits at the bottom-right; a click up and to its left lands outside the card.
         let outside = click(&ctx, vec2(600.0, 500.0), pos2(narrow.card.left() - 40.0, narrow.card.top() - 40.0).max(pos2(2.0, 2.0)));
         assert!(outside.action.close, "a click beside the moved dialog dismisses it");
     }

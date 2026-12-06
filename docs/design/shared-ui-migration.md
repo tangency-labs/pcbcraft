@@ -234,13 +234,15 @@ saved, so a reopened dialog returns where it was left.
 The pinned `ModalHost` anchors egui's modal area at the viewport centre and
 exposes neither the area nor a position, and the toolkit's movable `Window` is
 not modal. `crates/chrome/src/movable_modal.rs` therefore gives the host a
-frameless body and draws the dialog's frame inside it at the dragged offset, with
-transparent padding on the opposite side so the host's centred area still
-contains the card. The host keeps drawing the backdrop and owns focus, Escape and
-input shielding. A click in the padding beside a moved card is reported as a
-backdrop click. Widgets keep their real screen positions, so `ui.handles` targets
-stay correct after a move. A position option on `ModalHost` upstream would let
-the adapter drop the padding.
+frameless body that spans the viewport and draws the dialog's frame inside it at
+the dragged offset. Because the host's area always covers the viewport, its
+centred anchor resolves to the viewport origin and the card's position depends
+only on the card. The host keeps drawing the backdrop and owns focus, Escape and
+input shielding. A click outside the card is reported as a backdrop click. When
+the card's measured size changes, the pass is discarded so the card is redrawn
+at its settled position. Widgets keep their real screen positions, so
+`ui.handles` targets stay correct after a move. A position option on `ModalHost`
+upstream would let the adapter drop the full-viewport body.
 
 Ordinary command buttons and checkboxes use the shared toolkit through the
 chrome control adapter, including Assistant permissions/configuration, library

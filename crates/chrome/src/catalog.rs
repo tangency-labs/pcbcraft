@@ -550,7 +550,7 @@ mod tests {
         let output = frame(vec2(760., 640.));
         assert_eq!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay, std::time::Duration::ZERO);
         let _ = frame(vec2(760., 640.));
-        let rect = egui::AreaState::load(&ctx, egui::Id::unique("board_setup_form")).unwrap().rect();
+        let rect = crate::movable_modal::card_rect(&ctx, egui::Id::unique("board_setup_form")).unwrap();
         assert!(rect.left() >= 0. && rect.right() <= 760., "{rect:?}");
         assert!((rect.center().x - 380.).abs() < 2., "{rect:?}");
     }
