@@ -5024,10 +5024,16 @@ impl Session {
     }
 
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
-    /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
-    /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// clients that asked for none. Creating a differential pair answers `{"revision","pair"}`
+    /// with the stored record in the inspection shape. Footprint moves (see
+    /// [`reports_dragged_tracks`]) answer `{"revision","dragged_tracks"}`; every other command
+    /// answers `{"revision"}` from [`Self::apply`]. Scope and stale-revision refusals come first,
+    /// as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == nets::CREATE_PAIR && params["dry_run"].as_bool() != Some(true) {
+            let revision = self.apply(id, params)?;
+            return Ok(json!({"revision":revision,"pair":self.created_pair_reply(params)?}));
+        }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
         }
