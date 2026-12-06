@@ -1031,9 +1031,9 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
     assert!(Arc::ptr_eq(&wbefore, &sw.snapshot().unwrap()));
 }
 
-/// Build a validated multi-sheet project populated with `labels_per_sheet` net labels on
-/// every sibling sheet and time `PREVIEW_MERGE` and `MERGE` of a port-connected child sheet.
-fn measure_multi_sheet_label_merge(sheet_count: usize, labels_per_sheet: usize) -> (std::time::Duration, std::time::Duration) {
+/// Build a validated multi-sheet project populated with `labels_per_sheet` paired net labels
+/// (`labels_per_sheet / 2` derived nets) on every sibling sheet plus a port-connected child sheet.
+fn build_multi_sheet_label_fixture(sheet_count: usize, labels_per_sheet: usize) -> (Session, SheetTarget, String, String) {
     use crate::net_labels::{Label as NetLabel, Style};
     use crate::sheets::CREATE_SHEET;
 
@@ -1073,6 +1073,13 @@ fn measure_multi_sheet_label_merge(sheet_count: usize, labels_per_sheet: usize) 
     proj.numeric_id_high_water = Some(next_id);
     let docs = encode_documents(Arc::new(proj)).unwrap();
     s.open_snapshot(decode_documents(&docs).unwrap());
+    (s, child, parent_r, child_r)
+}
+
+/// Build a validated multi-sheet project populated with `labels_per_sheet` net labels on
+/// every sibling sheet and time `PREVIEW_MERGE` and `MERGE` of a port-connected child sheet.
+fn measure_multi_sheet_label_merge(sheet_count: usize, labels_per_sheet: usize) -> (std::time::Duration, std::time::Duration) {
+    let (mut s, child, parent_r, child_r) = build_multi_sheet_label_fixture(sheet_count, labels_per_sheet);
 
     let t0 = std::time::Instant::now();
     let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
@@ -1242,4 +1249,185 @@ fn merge_carries_authored_net_properties_across_relocated_label_without_terminal
     assert_eq!(restored.class_bindings.len(), 1);
     assert_eq!(restored.class_bindings[0].class, class_id);
     assert_eq!(undone.for_sheet(child).unwrap().wire_appearances().unwrap().get(&wire_id), Some(&expected));
+}
+
+/// When preexisting coincident anchors (such as two notes at the same coordinate) are split
+/// across parent and child, preview reports the rightward overlap offset and apply shifts
+/// moved child objects by that exact offset while keeping identities and connectivity intact.
+#[test]
+fn merge_offsets_split_sheet_when_coincident_anchors_were_split() {
+    use crate::sheet_text::ADD as ADD_TEXT;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let r1 = resistor(&mut s, main, 0, 0);
+    let r2 = resistor(&mut s, main, 40 * GRID_NM, 0);
+    connect(&mut s, main, pin(&r1, "2"), pin(&r2, "1"));
+    let shared_anchor = Point { x_nm: 10 * GRID_NM, y_nm: 10 * GRID_NM };
+    apply(&mut s, ADD_TEXT, json!({"sheet":main.id(),"text":"Stay","x_nm":shared_anchor.x_nm,"y_nm":shared_anchor.y_nm}));
+    apply(&mut s, ADD_TEXT, json!({"sheet":main.id(),"text":"Move","x_nm":shared_anchor.x_nm,"y_nm":shared_anchor.y_nm}));
+    let staying_note_id = s.project().unwrap().texts()[0].id;
+    let moved_note_id = s.project().unwrap().texts()[1].id;
+
+    apply(
+        &mut s,
+        SPLIT,
+        json!({"sheet":main.id(),"items":{"symbols":[r1.clone()],"wires":[],"texts":[format!("text-{moved_note_id}")]},"name":"Child"}),
+    );
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(true));
+    let dx = preview["offset"]["x_nm"].as_i64().unwrap();
+    assert!(dx > 0 && dx % GRID_NM == 0, "expected positive grid offset for coincident anchors, got {preview}");
+    assert_eq!(preview["offset"]["y_nm"], json!(0));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    assert_eq!(merged.sheets().len(), 1);
+    let staying = merged.texts().iter().find(|note| note.id == staying_note_id).unwrap();
+    let moved = merged.texts().iter().find(|note| note.id == moved_note_id).unwrap();
+    let moved_r1 = merged.symbols().iter().find(|sym| sym.id() == r1).unwrap();
+    assert_eq!(staying.at, shared_anchor);
+    assert_eq!(moved.at, Point { x_nm: shared_anchor.x_nm + dx, y_nm: shared_anchor.y_nm });
+    assert_eq!(moved_r1.position, Point { x_nm: dx, y_nm: 0 });
+    let graph = merged.electrical_connectivity();
+    let net_a = graph.net_index_for_endpoint(terminal(&r1, "2")).expect("r1:2 must stay connected");
+    let net_b = graph.net_index_for_endpoint(terminal(&r2, "1")).expect("r2:1 must stay connected");
+    assert_eq!(net_a, net_b);
+}
+
+/// A child port net connected to only one surviving terminal (with an unwired parent sheet
+/// pin and no other label) cannot retain a net after removing the port. Preview omits it from
+/// `renamed_nets` and reports the same refusal that Apply returns.
+#[test]
+fn merge_preview_and_apply_refuse_single_terminal_port_only_net() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Child");
+    let child_r = resistor(&mut s, child, 40 * GRID_NM, 0);
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":20 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    draw_fixture_wire(&mut s, child, WireEndpoint::Label(port_id), terminal(&child_r, "1"));
+
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(false));
+    assert_eq!(preview["renamed_nets"], json!([]), "refused single-terminal port must not be listed in renamed_nets: {preview}");
+    let refusal = preview["refusal"].as_str().expect("preview must state the refusal reason");
+    assert!(refusal.contains("SIG") && refusal.contains("single-terminal"), "{refusal}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":rev})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert_eq!(err.to_string(), refusal);
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// A child port net connected to one resistor terminal (parent sheet pin unwired) plus a
+/// separate wire from that terminal to a free junction would become an unnamed single-terminal
+/// stub that the net registry treats as non-meaningful and silently retires. Preview and Apply
+/// both refuse instead of retiring the persistent net record, while wiring a second terminal
+/// makes the ordinary two-terminal merge valid and preserves the persistent record.
+#[test]
+fn merge_refuses_single_terminal_port_net_with_free_junction_instead_of_retiring_record() {
+    use crate::nets::{Anchor, AnchorKind, Appearance, ClassTarget, SET_APPEARANCE, State};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let parent_r = resistor(&mut s, main, 0, 0);
+    let child = add_child(&mut s, main, "Child");
+    let child_r = resistor(&mut s, child, 40 * GRID_NM, 0);
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":20 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    let pin_end = terminal(&child_r, "1");
+    draw_fixture_wire(&mut s, child, WireEndpoint::Label(port_id), pin_end);
+    let pin_at = s.project().unwrap().for_sheet(child).unwrap().endpoint_position(pin_end).unwrap();
+    apply(
+        &mut s,
+        DRAW_WIRE,
+        json!({"sheet":child.id(),"from":pin_end.inspect(),"to":{"x_nm":pin_at.x_nm,"y_nm":pin_at.y_nm + 4 * GRID_NM},"bends":[]}),
+    );
+
+    // Persist an explicit net record on SIG so silent retirement would be directly observable.
+    let before_proj = s.project().unwrap();
+    let child_occ = before_proj.sheet_occurrence(child).unwrap().id;
+    let target = serde_json::to_value(ClassTarget::Derived {
+        anchor: Anchor {
+            kind: AnchorKind::Port,
+            project: before_proj.id(),
+            scope: before_proj.net_scope(),
+            occurrence: child_occ,
+            object: port_id,
+            terminal: String::new(),
+        },
+    })
+    .unwrap();
+    let expected = Appearance { color: Some([90, 20, 140]), width_cp: Some(220) };
+    apply(&mut s, SET_APPEARANCE, json!({"target":target,"appearance":serde_json::to_value(expected).unwrap()}));
+    let net_id = s.project().unwrap().net_registry.records[0].id;
+
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(false));
+    assert_eq!(preview["renamed_nets"], json!([]), "unrepresentable single-terminal net must not claim a rename: {preview}");
+    let refusal = preview["refusal"].as_str().expect("preview must refuse");
+    assert!(refusal.contains("SIG") && refusal.contains("single-terminal"), "{refusal}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":rev})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert_eq!(err.to_string(), refusal);
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.project().unwrap().net_registry.record(net_id).unwrap().state, State::Active {});
+
+    // Connect a second terminal on the parent sheet pin -> ordinary two-terminal merge succeeds
+    // and keeps the active persistent net record and its generated name.
+    draw_fixture_wire(&mut s, main, terminal(&parent_r, "2"), WireEndpoint::SheetPin(port_id));
+    let valid_preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(valid_preview["can_merge"], json!(true), "{valid_preview}");
+    assert_eq!(valid_preview["renamed_nets"], json!([{"port":"SIG","net":"SIG"}]));
+    assert!(valid_preview.get("refusal").is_none());
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    let record = merged.net_registry.record(net_id).expect("persistent net record must survive two-terminal merge");
+    assert_eq!(record.state, State::Active {});
+    assert_eq!(record.appearance, Some(expected));
+    let graph = merged.electrical_connectivity();
+    let net_a = graph.net_index_for_endpoint(terminal(&parent_r, "2")).expect("parent terminal must belong to a net");
+    let net_b = graph.net_index_for_endpoint(pin_end).expect("child terminal must belong to a net");
+    assert_eq!(net_a, net_b);
+    assert!(graph.borrowed_net_name(net_a).is_some_and(|name| name.starts_with("Net-")), "{:?}", graph.borrowed_net_name(net_a));
+}
+
+/// Preview runs the same non-publishing net reconciliation and publication checks as Apply,
+/// so a 64-sheet project with 134 paired labels per sibling (4,154 derived sibling nets,
+/// exceeding the 4,096-record net registry limit) reports `can_merge: false` with the
+/// registry refusal in preview instead of enabling merge and failing on apply.
+#[test]
+fn merge_preview_runs_publication_checks_and_refuses_registry_capacity_overflow() {
+    let (mut s, child, _, _) = build_multi_sheet_label_fixture(64, 134);
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(false), "preview must refuse when net registry capacity would be exceeded");
+    let refusal = preview["refusal"].as_str().expect("preview must report the registry capacity refusal");
+    assert!(refusal.contains("Net identity registry is full."), "{refusal}");
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":rev})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unavailable);
+    assert_eq!(err.to_string(), refusal);
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }

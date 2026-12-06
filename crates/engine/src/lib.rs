@@ -2164,13 +2164,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: sheet_split::PREVIEW_MERGE,
         title: "Preview Merge into Parent Sheet",
-        summary: "Review merging a single-use child sheet back into its parent sheet without editing: the symbols, part instances, wires and labels that move with their IDs, the ports removed, any placement offset, and any sheet-local name or designator conflicts.",
+        summary: "Review merging a single-use child sheet back into its parent sheet without editing: the symbols, part instances, wires and labels that move with their IDs, the ports removed, any placement offset applied when a child anchor coincides with a parent object (including coincident anchors split across the boundary), any sheet-local name or designator conflicts, and any preparation refusal.",
         params: &[sheets::SHEET, Param { required: false, ..EXPECTED_REVISION }],
     },
     Command {
         id: sheet_split::MERGE,
         title: "Merge into Parent Sheet",
-        summary: "Merge a single-use child sheet back into its parent sheet as one undo step. Retained objects keep their IDs and terminal connectivity is preserved; boundary ports and the sheet symbol are removed, wires attached to removed ports may be replaced, and a port-derived net name may be lost. Refuses root sheets, multi-use sheets, sheets with children, and sheet-local name or designator conflicts.",
+        summary: "Merge a single-use child sheet back into its parent sheet as one undo step. Retained objects keep their IDs and terminal connectivity is preserved; child objects shift right when any child anchor coincides with a parent object (including coincident anchors split across the boundary), boundary ports and the sheet symbol are removed, wires attached to removed ports may be replaced, and a port-derived net name may be lost. Refuses root sheets, multi-use sheets, sheets with children, sheet-local name or designator conflicts, and merges that cannot preserve netlist or persistent net identity.",
         params: &[sheets::SHEET, EXPECTED_REVISION],
     },
     Command {
@@ -6462,6 +6462,24 @@ impl Session {
         self.change_with_native_poses(project, [])
     }
 
+    /// Prepare a candidate with caller-supplied anchor relocations without publishing it.
+    /// Runs the same net reconciliation, relation finalization, snapshot size check, and
+    /// disclosure decision check that [`Self::change_with_relocated_anchors`] runs on Apply.
+    pub(crate) fn prepare_change_with_relocated_anchors(
+        &self,
+        project: Project,
+        relocated: &BTreeMap<nets::Anchor, nets::Anchor>,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        let prepared = if relocated.is_empty() {
+            self.prepare_with(project, &board::relations::RelationInput::default())?
+        } else {
+            let reconcile = |candidate: &mut Project, before: Option<&Project>| candidate.reconcile_nets_with_anchors(before, relocated);
+            self.prepare_with_reconcile(project, &board::relations::RelationInput::default(), reconcile)?
+        };
+        prepared.disclosure.require_no_decisions()?;
+        Ok(prepared)
+    }
+
     /// Publish or capture a candidate while carrying caller-supplied old-to-new anchor
     /// relocations into net reconciliation. Inside a deferred sheet transaction, stash the
     /// relocations so `apply_to_sheet` applies them when reconciling against the canonical project.
@@ -6475,19 +6493,19 @@ impl Session {
             self.relocated_net_anchors = relocated;
             return Ok(());
         }
-        if relocated.is_empty() {
-            return self.change(project);
-        }
-        let reconcile = |candidate: &mut Project, before: Option<&Project>| candidate.reconcile_nets_with_anchors(before, &relocated);
         if let Some((input, prior)) = self.relation_capture.take() {
             if prior.is_some() {
                 return Err(CommandError::InvalidParams("preview intent attempted more than one publication".into()));
             }
-            let prepared = self.prepare_with_reconcile(project, &input, reconcile)?;
+            let prepared = if relocated.is_empty() {
+                self.prepare_with(project, &input)?
+            } else {
+                let reconcile = |candidate: &mut Project, before: Option<&Project>| candidate.reconcile_nets_with_anchors(before, &relocated);
+                self.prepare_with_reconcile(project, &input, reconcile)?
+            };
             self.relation_capture = Some((input, Some(prepared)));
         } else {
-            let prepared = self.prepare_with_reconcile(project, &board::relations::RelationInput::default(), reconcile)?;
-            prepared.disclosure.require_no_decisions()?;
+            let prepared = self.prepare_change_with_relocated_anchors(project, &relocated)?;
             self.publish(prepared);
         }
         Ok(())

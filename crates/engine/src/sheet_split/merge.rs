@@ -22,7 +22,7 @@ use crate::{
     hierarchy::Direction,
     nets::{Anchor, AnchorKind},
     no_connect::Attachment,
-    schematic::{Connectivity, GRID_NM, MAX_CENTER_NM, Point, Wire, WireEndpoint},
+    schematic::{Connectivity, GRID_NM, MAX_CENTER_NM, Point, Wire, WireEndpoint, wiring::Terminal},
 };
 
 use super::{EndpointNets, MovedSymbol, SheetEndpoints, forget_connectivity, unreached};
@@ -137,10 +137,11 @@ fn snap_up_grid(delta: i64) -> i64 {
 /// Choose the grid-aligned placement offset for child objects moving onto `parent`.
 ///
 /// When no child symbol, junction, net label or text note shares an exact coordinate with a
-/// parent object (always true right after `schematic.split_sheet`), objects keep their
-/// coordinates (`(0, 0)`). Otherwise the child's bounding box is shifted right of the
-/// parent's objects with a `4 * GRID_NM` margin so manually placed child sheets do not stack
-/// on parent parts.
+/// parent object (the normal case right after `schematic.split_sheet` when staying and moved
+/// objects had distinct anchors), objects keep their coordinates (`(0, 0)`). Otherwise—including
+/// when preexisting coincident anchors were split across parent and child—the child's bounding
+/// box is shifted right of the parent's objects with a `4 * GRID_NM` margin so merged child
+/// objects do not stack on parent objects.
 fn placement_offset(project: &Project, parent_index: usize, child_index: usize) -> Result<Point, CommandError> {
     let Some(parent) = project.sheets.get(parent_index) else {
         return Err(CommandError::NotFound("unknown parent sheet".into()));
@@ -274,16 +275,42 @@ fn designator_clashes(project: &Project, parent_index: usize, child_index: usize
     clashes
 }
 
-/// Identify nets whose only name comes from a hierarchical port on `child_index`, so
-/// removing that port reverts the net to its generated number.
+/// Map each placed symbol ordinal to its owning part-instance (component) ID across all sheets.
+fn symbol_components(project: &Project) -> BTreeMap<u64, u64> {
+    project.sheets.iter().flat_map(|sheet| sheet.symbols.iter().map(|symbol| (symbol.ordinal, symbol.component))).collect()
+}
+
+/// Whether `terminals` spans at least two distinct logical terminals `(component_id, pin_number)`,
+/// which is the minimum unnamed terminal set the net registry retains as a meaningful net.
+fn has_multiple_logical_terminals(components: &BTreeMap<u64, u64>, terminals: &[Terminal]) -> bool {
+    let mut first = None;
+    for terminal in terminals {
+        let Some(&component) = components.get(&terminal.symbol) else {
+            continue;
+        };
+        let key = (component, terminal.number());
+        match first {
+            None => first = Some(key),
+            Some(existing) if existing != key => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// Identify nets whose only name comes from a hierarchical port on `child_index` and that
+/// still retain a meaningful multi-terminal net after merge, so removing that port reverts
+/// the net to its generated number. Single-terminal port-only nets cannot keep a persistent
+/// net identity without a name and are refused during merge preparation instead.
 fn renamed_port_only_nets(project: &Project, child_index: usize) -> Vec<RenamedNet> {
     let Some(child) = project.sheets.get(child_index) else {
         return Vec::new();
     };
     let graph = project.borrowed_electrical_connectivity();
+    let components = symbol_components(project);
     let mut named_elsewhere = BTreeSet::new();
     for (sheet_idx, sheet) in project.sheets.iter().enumerate() {
-        for label in sheet.net_labels.iter() {
+        for label in sheet.net_labels.iter().filter(|label| label.style.contact()) {
             if let Some(net) = graph.overview_net_index(WireEndpoint::NetLabel(label.id)) {
                 named_elsewhere.insert(net);
             }
@@ -314,13 +341,46 @@ fn renamed_port_only_nets(project: &Project, child_index: usize) -> Vec<RenamedN
             continue;
         };
         if !named_elsewhere.contains(&net)
-            && graph.nets.get(net).is_some_and(|terminals| !terminals.is_empty())
+            && graph.nets.get(net).is_some_and(|terminals| has_multiple_logical_terminals(&components, terminals))
             && seen.insert((net, label.name.clone()))
         {
             renamed.push(RenamedNet { port: label.name.clone(), net: graph.net_name(net) });
         }
     }
     renamed
+}
+
+/// Identify removed child port names on terminal-bearing nets that would become unnamed with
+/// fewer than two distinct logical terminals after merge. Removing such a port either drops
+/// the terminal from connectivity or leaves an unnamed single-terminal stub that the net
+/// registry treats as non-meaningful and would silently retire.
+fn dropped_single_terminal_port_nets(
+    project: &Project,
+    before: &Connectivity,
+    after: &Connectivity,
+    removed_ports_by_net: &BTreeMap<usize, BTreeSet<String>>,
+) -> Vec<String> {
+    if removed_ports_by_net.is_empty() {
+        return Vec::new();
+    }
+    let components = symbol_components(project);
+    let mut dropped = BTreeSet::new();
+    for (&index, ports) in removed_ports_by_net {
+        let Some(terminals) = before.nets.get(index) else {
+            continue;
+        };
+        if terminals.is_empty() || has_multiple_logical_terminals(&components, terminals) {
+            continue;
+        }
+        if before.net_names(index).iter().any(|name| !ports.contains(name)) {
+            continue;
+        }
+        if terminals.first().and_then(|terminal| after.net_index_for(*terminal)).is_some_and(|other| !after.net_names(other).is_empty()) {
+            continue;
+        }
+        dropped.extend(ports.iter().cloned());
+    }
+    dropped.into_iter().collect()
 }
 
 /// Build the shared merge plan used by both [`PREVIEW_MERGE`] and [`MERGE`].
@@ -814,7 +874,15 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
             _ => None,
         })
         .collect();
-    if !same_merged_netlist(before_graph, next.borrowed_electrical_connectivity(), &removed_ports_by_net, &child_label_ids, &surviving_junctions) {
+    let after_graph = next.borrowed_electrical_connectivity();
+    let dropped_ports = dropped_single_terminal_port_nets(project, before_graph, after_graph, &removed_ports_by_net);
+    if !dropped_ports.is_empty() {
+        return Err(CommandError::InvalidParams(format!(
+            "Merging this sheet would change the netlist: removing port(s) {} leaves a single-terminal net that cannot retain a persistent net identity; add a net label or connect another terminal before merging.",
+            dropped_ports.join(", ")
+        )));
+    }
+    if !same_merged_netlist(before_graph, after_graph, &removed_ports_by_net, &child_label_ids, &surviving_junctions) {
         return Err(CommandError::InvalidParams("Merging this sheet would change the netlist.".into()));
     }
     next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
@@ -823,19 +891,37 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
 }
 
 impl Session {
+    /// Build the candidate merged project and its relocated label anchors for `plan`.
+    /// Shared by [`Self::preview_merge`] and [`Self::merge_sheet`].
+    fn build_merge_candidate(&self, project: &Project, plan: &MergePreview) -> Result<(Project, BTreeMap<Anchor, Anchor>), CommandError> {
+        let relocated = relocated_label_anchors(project, plan);
+        let mut cursor = self.next_object_id()?;
+        let next = merge(project, plan, &mut cursor)?;
+        if next.components.len() > crate::schematic::MAX_SYMBOLS
+            || next.sheets.iter().map(|sheet| sheet.wires.len()).sum::<usize>() > crate::schematic::wiring::MAX_WIRES
+        {
+            return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
+        }
+        Ok((next, relocated))
+    }
+
     /// Report what merging a child sheet back into its parent sheet would move, remove and
-    /// conflict with, at the current revision. Nothing changes.
+    /// conflict with, at the current revision. Runs the same non-publishing preparation as
+    /// Apply (including net reconciliation with relocated anchors and relation checks) and
+    /// publishes nothing.
     pub(crate) fn preview_merge(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
         let mut preview = merge_plan(project, target.id())?;
         if preview.can_merge {
-            // Run the same edit Apply runs, on a copy, so can_merge promises only what Apply does.
-            let mut cursor = self.next_object_id()?;
-            match merge(project, &preview, &mut cursor) {
-                Ok(next) => {
+            // Run the same candidate construction and non-publishing preparation that Apply runs,
+            // so can_merge promises only what Apply will accept and publish.
+            let prepared =
+                self.build_merge_candidate(project, &preview).and_then(|(next, relocated)| self.prepare_change_with_relocated_anchors(next, &relocated));
+            match prepared {
+                Ok(prepared) => {
                     let new_parent_index = if preview.child_index < preview.parent_index { preview.parent_index - 1 } else { preview.parent_index };
-                    if let Some(parent_after) = next.sheets.get(new_parent_index) {
+                    if let Some(parent_after) = prepared.snapshot.sheets.get(new_parent_index) {
                         preview.junctions.retain(|id| {
                             id.strip_prefix("junction-")
                                 .and_then(|raw| raw.parse::<u64>().ok())
@@ -863,9 +949,7 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
         let plan = merge_plan(project, target.id())?;
-        let relocated = relocated_label_anchors(project, &plan);
-        let mut cursor = self.next_object_id()?;
-        let next = merge(project, &plan, &mut cursor)?;
+        let (next, relocated) = self.build_merge_candidate(project, &plan)?;
         self.change_with_relocated_anchors(next, relocated)
     }
 }
