@@ -1216,7 +1216,6 @@ impl LiveEditor<'_> {
     /// The dialog, file job or project action that holds `command`, as the GUI disables its
     /// controls. `file.abandon` is how a client releases a stalled file job, so nothing holds it;
     /// the library item deletion and pin remap reviews let their own command act on their dialog.
-    /// The ERC dialog also permits reading its report, without bypassing other owners.
     fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
         if command == "file.abandon" {
             return None;
@@ -1224,6 +1223,7 @@ impl LiveEditor<'_> {
         let app = &*self.app;
         let item_delete_review = matches!(&app.dialog, Dialog::DeleteLibraryItem(draft) if draft.command() == command);
         let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
+        // Reading the displayed ERC report exempts only its dialog, not a pending file or project action.
         let erc_report = command == pcbcraft_engine::erc::REPORT && matches!(app.dialog, Dialog::NoConnects(_));
         app.editor_blocker(item_delete_review || pin_remap_review || erc_report)
     }
@@ -1291,7 +1291,6 @@ impl Editor for LiveEditor<'_> {
     /// Hold commands while an inline edit, dialog, file operation or project close owns the editor, as the
     /// GUI disables its controls. Catalog mode/panel commands can use its own modal controls,
     /// including closing the catalog through the same panel command that opened it.
-    /// The ERC dialog also permits reading its report, without bypassing other owners.
     /// New Project waits for unsaved changes to be saved or
     /// discarded in the editor, which is where the GUI asks.
     fn refusal(&self, command: &str) -> Option<String> {
