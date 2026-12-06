@@ -2499,11 +2499,11 @@ fn process_overrides_windowed_paste_and_extended_shapes_are_measured() -> Result
     // closing margin suppresses paste, positive margin restores 0.25 mm to 0.40 mm (clean), and
     // footprint-level process is inherited by pads without per-pad overrides (changing digest).
     let mut digests = BTreeSet::new();
-    let process_cases: [(Option<Value>, Value, i64, Vec<(String, i64)>); 4] = [
-        (None, json!({"paste_margin_nm": -75_000}), 400_000, vec![("1".into(), 500)]),
+    let process_cases = [
+        (None, json!({"paste_margin_nm": -75_000}), 400_000, vec![("1".to_owned(), 500)]),
         (None, json!({"paste_margin_nm": -125_000}), 250_000, vec![]),
         (None, json!({"paste_margin_nm": 75_000}), 250_000, vec![]),
-        (Some(json!({"paste_margin_nm": -75_000})), json!(null), 400_000, vec![("1".into(), 500)]),
+        (Some(json!({"paste_margin_nm": -75_000})), json!(null), 400_000, vec![("1".to_owned(), 500)]),
     ];
     for (fp_proc, pad_proc, size_nm, expected) in process_cases {
         let mut def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
