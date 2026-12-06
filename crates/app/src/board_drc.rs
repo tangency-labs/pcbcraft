@@ -391,9 +391,7 @@ mod tests {
 
         for accept in [false, true] {
             if accept {
-                session
-                    .apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision": session.revision()}))
-                    .unwrap();
+                session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
             }
             let mut drc = Drc::default();
             drc.run(&session, target).unwrap();

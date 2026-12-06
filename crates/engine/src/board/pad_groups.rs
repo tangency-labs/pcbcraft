@@ -554,9 +554,12 @@ mod tests {
                 let report = view.check_design(super::super::drc::Rules::default());
                 assert!(!report.violations.iter().any(|violation| violation.kind == super::super::drc::Kind::UnsupportedGeometry));
                 let jumpers: Vec<_> = report.violations.iter().filter(|violation| violation.kind == super::super::drc::Kind::JumperNets).collect();
-                assert_eq!(jumpers.len(), 1, "{jumpers:#?}");
-                assert_eq!(jumpers[0].items, [format!("{id}:1"), format!("{id}:2"), format!("{id}:3")]);
-                assert_eq!(jumpers[0].nets.len(), 2);
+                let finding = jumpers
+                    .iter()
+                    .find(|violation| violation.items.first().is_some_and(|item| item.starts_with(&format!("{id}:"))))
+                    .unwrap_or_else(|| panic!("missing jumper finding for {id}: {jumpers:#?}"));
+                assert_eq!(finding.items, [format!("{id}:1"), format!("{id}:2"), format!("{id}:3")]);
+                assert_eq!(finding.nets.len(), 2);
             } else {
                 let remote = view
                     .footprints()

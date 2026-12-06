@@ -446,8 +446,11 @@ fn jumper_definition_pads_are_indexed_once_per_definition() {
     assert_eq!(JUMPER_PAD_INDEX_VISITS.with(|v| v.get()), 0);
 
     let pad_names: Vec<String> = (1..=128).map(|i| i.to_string()).collect();
-    let pad_specs: Vec<(&str, i64, i64)> =
-        pad_names.iter().enumerate().map(|(i, name)| (name.as_str(), i64::try_from(i).unwrap() * 2_000_000, 0)).collect();
+    let pad_specs: Vec<(&str, i64, i64)> = pad_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i64::try_from(i % 16).unwrap() * 2_000_000, i64::try_from(i / 16).unwrap() * 2_000_000))
+        .collect();
     let group_members: Vec<&str> = pad_names.iter().map(String::as_str).collect();
     let wide = footprint_def("jumper-fixture", "jumper-128", &pad_specs, &[("wide", &group_members)]);
     let session = fixture(&wide, &[["GND_A", "GND_B"], ["GND_A", "GND_A"]], true, true);
