@@ -57,6 +57,10 @@ fn actions(ui: &mut Ui, handle: &str, id: u64, count: usize) -> Option<Intent> {
     intent
 }
 
+/// The live target of the form's Cancel button. The host reports it as the arrangement
+/// dialog's dismiss target; the button keeps its generic `button:Cancel` name too.
+pub const DISMISS: &str = "dialog:arrangement:cancel";
+
 /// A naming or removal form, retained independently of menus and pointer position.
 #[derive(Debug)]
 pub struct Form {
@@ -125,7 +129,7 @@ impl Form {
             }
             ui.horizontal(|ui| {
                 submit |= crate::controls::button(ui, submit_label).clicked();
-                cancel = crate::controls::button(ui, "Cancel").clicked();
+                cancel = crate::controls::named_button(ui, true, "Cancel", DISMISS).clicked();
             });
         });
         if cancel || dismissed {

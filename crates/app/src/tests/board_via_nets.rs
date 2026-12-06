@@ -66,6 +66,44 @@ fn place(h: &mut Harness<'_, PcbApp>) {
     h.run();
 }
 
+/// An Automatic click in a zone takes the net class's dimensions when no size was chosen.
+#[test]
+fn automatic_via_uses_inherited_zone_net_dimensions() {
+    let mut h = routable();
+    let project = h.state().session.project().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let target = json!({"kind":"derived","anchor":registry["nets"][0]["anchor"]});
+    let layer = h.state().views.active.board.active_layer.clone().unwrap();
+    let run = |h: &mut Harness<'_, PcbApp>, command, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(command, &params);
+        assert_eq!(h.state().message, None);
+    };
+    run(
+        &mut h,
+        pcbcraft_engine::net_classes::CREATE,
+        json!({"name":"Ground vias","rules":{"min_via_diameter_nm":800_000,"preferred_via_diameter_nm":1_000_000,"preferred_via_drill_nm":400_000}}),
+    );
+    let class = h.state().session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Ground vias").unwrap().id;
+    run(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    run(
+        &mut h,
+        pcbcraft_engine::board::zones::ADD_ZONE,
+        json!({"layer":layer,"target":target,"points":[
+            {"x_nm":3_000_000,"y_nm":3_000_000},{"x_nm":8_000_000,"y_nm":3_000_000},
+            {"x_nm":8_000_000,"y_nm":8_000_000},{"x_nm":3_000_000,"y_nm":8_000_000}
+        ]}),
+    );
+    h.run();
+    click(&mut h, "Place vias");
+    assert_eq!(h.get_by_label("Via placement net").value().as_deref(), Some("Automatic"));
+    place(&mut h);
+    let via = &vias(&h)[0];
+    let view = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(via.net_assignment.unwrap().net, view.zones()[0].net);
+    assert_eq!((via.diameter_nm, via.drill_nm), (1_000_000, 400_000));
+}
+
 /// Choosing a placement net authors nothing until the click; Properties clears/sets one undo step.
 #[test]
 fn via_assignment_controls_place_clear_and_restore_history() {

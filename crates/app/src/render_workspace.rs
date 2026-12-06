@@ -14,10 +14,14 @@ mod raytrace;
 mod scene;
 #[cfg(not(target_arch = "wasm32"))]
 mod surfaces;
+#[cfg(not(target_arch = "wasm32"))]
+mod thumbnail;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use native::wait_for_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use native::{Browse, State, Worker};
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use thumbnail::Thumbnail;
 
 /// The browser build keeps the workspace unavailable until its geometry backend is qualified.
 #[cfg(target_arch = "wasm32")]
