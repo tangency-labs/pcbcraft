@@ -884,10 +884,25 @@ fn region_inspection_shares_live_and_headless_pages() {
     assert_eq!(headless.call("engine.execute", query).unwrap_err(), refusal);
 }
 
-#[test]
-fn voltage_drop_shares_live_and_headless_reports() {
+/// Two placed resistors on one 35 µm two-layer board, with their connected pads
+/// joined by a three-segment front route that detours above the pads. Returns the
+/// snapshot, its board, the net's persistent target, the source and load pads, the
+/// pad centers and the detour height.
+struct RoutedPair {
+    project: Arc<pcbcraft_engine::Project>,
+    board: Value,
+    target: Value,
+    source: Value,
+    load: Value,
+    start: pcbcraft_engine::schematic::Point,
+    end: pcbcraft_engine::schematic::Point,
+    above: i64,
+}
+
+/// Build the [`RoutedPair`] fixture through the ordinary shared command path.
+fn routed_pair() -> RoutedPair {
     use pcbcraft_engine::{
-        ADD_TRACKS, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_BOARD_SETUP, board::power,
+        ADD_TRACKS, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_BOARD_SETUP,
         board::setup::LayerPurpose,
     };
     let mut setup = Session::default();
@@ -962,6 +977,13 @@ fn voltage_drop_shares_live_and_headless_reports() {
         let net = registry["nets"].as_array().unwrap().iter().find(|net| net["id"].is_string()).unwrap()["id"].clone();
         json!({"kind":"persistent","project":project.id(),"scope":project.net_scope(),"net":net})
     };
+    RoutedPair { project, board: json!(board), target, source, load, start, end, above }
+}
+
+#[test]
+fn voltage_drop_shares_live_and_headless_reports() {
+    use pcbcraft_engine::board::power;
+    let RoutedPair { project, board, target, source, load, start, end, above } = routed_pair();
     let query = json!({"command":power::VOLTAGE_DROP,"inspect":false,"params":{
         "target":target,
         "source":source,
@@ -1002,4 +1024,33 @@ fn voltage_drop_shares_live_and_headless_reports() {
     let drop: f64 = analysis["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
     assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
     assert_eq!(analysis["edges"].as_array().unwrap().len(), 3);
+}
+
+/// Route length is one engine command on both hosts: live and headless MCP list it
+/// and return the same report with inspection suppressed, and the live revision is
+/// unchanged by the read.
+#[test]
+fn route_length_shares_live_and_headless_reports() {
+    use pcbcraft_engine::board::route_length::MEASURE_ROUTES;
+    let RoutedPair { project, target, source, load, start, end, above, .. } = routed_pair();
+    let query = json!({"command":MEASURE_ROUTES,"inspect":false,"params":{"target":target,"from":source,"to":load}});
+    let mut headless = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(project.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == MEASURE_ROUTES).expect("route length is discoverable");
+        assert_eq!(command["params"]["required"], json!(["target"]));
+    }
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    assert_eq!(report["revision"], revision);
+    let path = &report["route_length"]["path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+    assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
+    assert_eq!(report["route_length"]["totals"]["tracks"], 3);
 }
