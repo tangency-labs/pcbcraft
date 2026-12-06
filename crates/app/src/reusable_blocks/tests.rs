@@ -210,10 +210,10 @@ fn click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
 /// Right-click a visible named UI handle to open its real context menu.
 fn right_click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
     let handles = ui_handles(harness);
-    let (_, _, center) = handles
+    let center = handles
         .iter()
         .find(|(name, _, _)| name == handle)
-        .copied()
+        .map(|(_, _, center)| *center)
         .unwrap_or_else(|| {
             let names: Vec<_> = handles.iter().map(|(n, _, _)| n.as_str()).collect();
             panic!("missing ui handle `{handle}`; available: {names:?}");
