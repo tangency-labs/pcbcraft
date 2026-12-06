@@ -293,7 +293,7 @@ and pinned footprint paths.
 
 ## Silkscreen settings
 
-Open **Layout → Board → Board setup** (or **Board setup…** in the Layers panel)
+Open **Layout → Board → Setup** (or **Board setup…** in the Layers panel)
 and choose the **Silkscreen** page to set text height, stroke width and pad
 clearance. Fields accept the current display unit or an explicit suffix such as
 `1 mm` or `6 mil`. **Apply board setup** makes one shared, undoable board edit,
