@@ -214,20 +214,30 @@ fn enlarge_sheet_symbols(schematic: &mut Schematic, report: &mut Report) {
         report.note(&note);
         grown.push((index, name, at, size, native));
     }
-    let meets = |a: Point, b: Point, c: Point, d: Point| {
-        a.x_nm <= c.x_nm + d.x_nm && c.x_nm <= a.x_nm + b.x_nm && a.y_nm <= c.y_nm + d.y_nm && c.y_nm <= a.y_nm + b.y_nm
+    // Whether two bodies, each given by its corner and size, share interior area.
+    let overlaps = |a: Point, b: Point, c: Point, d: Point| {
+        a.x_nm < c.x_nm + d.x_nm && c.x_nm < a.x_nm + b.x_nm && a.y_nm < c.y_nm + d.y_nm && c.y_nm < a.y_nm + b.y_nm
     };
     for (index, name, at, size, native) in &grown {
         let inside = |point: pcbcraft_kicad::Point| {
             let (x, y) = (point.x_nm - at.x_nm, point.y_nm - at.y_nm);
             (0..=native.x_nm).contains(&x) && (0..=native.y_nm).contains(&y) && !((0..=size.x_nm).contains(&x) && (0..=size.y_nm).contains(&y))
         };
-        // Another sheet symbol the grown body reaches but the authored one didn't.
+        // A wire piece crosses the grown area when its part within the enlarged body isn't
+        // wholly within the authored body. Source wires are horizontal or vertical.
+        let crosses = |a: pcbcraft_kicad::Point, b: pcbcraft_kicad::Point| {
+            let (x0, x1) = (a.x_nm.min(b.x_nm).max(at.x_nm), a.x_nm.max(b.x_nm).min(at.x_nm + native.x_nm));
+            let (y0, y1) = (a.y_nm.min(b.y_nm).max(at.y_nm), a.y_nm.max(b.y_nm).min(at.y_nm + native.y_nm));
+            x0 <= x1 && y0 <= y1 && !(x1 <= at.x_nm + size.x_nm && y1 <= at.y_nm + size.y_nm)
+        };
+        // Another sheet symbol whose final body the grown body reaches when the authored bodies
+        // were apart.
         let others = schematic.sheets.iter().enumerate().filter(|(other, _)| other != index).any(|(_, other)| {
             let (a, b) = (native_point(other.at), native_point(other.size));
-            meets(a, b, *at, *native) && !meets(a, b, *at, *size)
+            overlaps(a, enlarged_size(b), *at, *native) && !overlaps(a, b, *at, *size)
         });
         let covers = others
+            || schematic.wires.iter().flat_map(|wire| wire.points.windows(2)).any(|piece| crosses(piece[0], piece[1]))
             || schematic.wires.iter().flat_map(|wire| wire.points.iter().copied()).any(inside)
             || schematic.symbols.iter().any(|symbol| inside(symbol.at))
             || schematic.labels.iter().any(|label| inside(label.at))

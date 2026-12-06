@@ -605,3 +605,30 @@ fn thin_sheet_symbol_keeps_pins_on_their_edges_and_connected() {
         .collect::<BTreeSet<_>>();
     assert_eq!(groups, BTreeSet::from([BTreeSet::from(["X1".to_owned(), "X4".to_owned()]), BTreeSet::from(["X2".to_owned(), "X3".to_owned()])]));
 }
+
+/// The overlap note compares final extents: two small symbols that meet only once both grow, and
+/// a wire whose ends lie outside but which crosses the grown area, are both flagged.
+#[test]
+fn enlarged_sheet_symbol_overlaps_compare_final_extents_and_wire_pieces() {
+    let block = |id: &str, name: &str, at: &str, size: &str| {
+        format!(r#"(sheet (uuid "{id}") (at {at}) (size {size}) (property "Sheetname" "{name}") (property "Sheetfile" "{name}.kicad_sch"))"#)
+    };
+    let overlap = |name: &str| format!("enlarged sheet symbol {name:?} now overlaps other items on its sheet; check its placement");
+    let notes_for = |items: String| {
+        let root = project(&items);
+        let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { "(kicad_sch)".to_owned() });
+        let imported = import(&load("root.kicad_sch", read).unwrap(), "Overlaps").unwrap();
+        imported.report.notes().map(|(what, count)| (what.to_owned(), count)).collect::<Vec<_>>()
+    };
+
+    let notes = notes_for(format!("{} {}", block(A, "Left", "10 20", "2 2"), block(B, "Right", "15 15", "2 2")));
+    for name in ["Left", "Right"] {
+        assert!(notes.contains(&(overlap(name), 1)), "{notes:?}");
+    }
+
+    let notes = notes_for(format!("{} (wire (pts (xy 5 25.08) (xy 40 25.08)))", block(A, "Strip", "10 20", "22.86 3.81")));
+    assert!(notes.contains(&(overlap("Strip"), 1)), "{notes:?}");
+
+    let notes = notes_for(format!("{} (wire (pts (xy 5 30) (xy 40 30)))", block(A, "Strip", "10 20", "22.86 3.81")));
+    assert!(!notes.iter().any(|(what, _)| what.contains("overlaps")), "{notes:?}");
+}
