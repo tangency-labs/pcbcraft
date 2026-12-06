@@ -8,8 +8,8 @@ use crate::{
     },
     persistence::{
         BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURRENT_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
-        POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, decode_documents,
-        encode_documents, has_current_write_formats,
+        POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
+        decode_documents, encode_documents, has_current_write_formats,
     },
     schematic::Point,
 };
@@ -356,6 +356,44 @@ fn stitch_groups_coexist_with_windowed_paste_overrides() {
     assert_eq!(board_document(&after_remove).1["format"], WINDOWED_PASTE_BOARD_FORMAT);
 }
 
+/// Format 77 carries stitch groups together with format 68 via protection (both per-via
+/// protection and board default), and steps back down to 68 when the last stitch group is cleared
+/// or removed.
+#[test]
+fn stitch_groups_coexist_with_via_protection() {
+    use crate::board::via_protection::{SET_VIA_PROTECTION, ViaProtection};
+
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x6877);
+
+    run(&mut s, SET_VIA_PROTECTION, json!({"board_default": true, "protection": "filled"})).unwrap();
+    run(&mut s, SET_VIA_PROTECTION, json!({"vias": [vias[0]], "protection": "plugged"})).unwrap();
+    let with_protection = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&with_protection).1["format"], VIA_PROTECTION_BOARD_FORMAT);
+    assert!(has_current_write_formats(&with_protection, &s.snapshot().unwrap()));
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&combined).1["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(has_current_write_formats(&combined, &s.snapshot().unwrap()));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    assert_eq!(reopened.board.via_protection, Some(ViaProtection::Filled));
+    assert_eq!(reopened.board.vias.iter().find(|via| via.id == vias[0]).unwrap().protection, Some(ViaProtection::Plugged));
+
+    s.open_snapshot(reopened);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    let stepped_down = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&stepped_down).1["format"], VIA_PROTECTION_BOARD_FORMAT);
+    assert_eq!(stepped_down, with_protection);
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
+    let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&after_remove).1["format"], VIA_PROTECTION_BOARD_FORMAT);
+}
+
 /// Grouped vias need format 77, a board setup and a non-nil group UUID.
 /// An explicit null group is not omission, even under format 77.
 #[test]
@@ -377,6 +415,7 @@ fn decode_refuses_groups_outside_their_format() {
         BOARD_TEXT_FORMAT,
         LOCAL_NETS_BOARD_FORMAT,
         WINDOWED_PASTE_BOARD_FORMAT,
+        VIA_PROTECTION_BOARD_FORMAT,
     ] {
         let mut smuggled = value.clone();
         smuggled["format"] = json!(format);
@@ -386,7 +425,7 @@ fn decode_refuses_groups_outside_their_format() {
         assert!(matches!(decode_documents(&bad), Err(error) if error.contains("via stitch groups require board format")), "{format}");
     }
     // Older feature formats without their required record keep their own refusals (not reported as
-    // newer than 77), and skipped formats 58 and 68 stay unsupported.
+    // newer than 77), and skipped formats 58 and 69 stay unsupported.
     {
         let mut bare_filled = value.clone();
         bare_filled["format"] = json!(FILLED_DRAWING_BOARD_FORMAT);
@@ -436,6 +475,14 @@ fn decode_refuses_groups_outside_their_format() {
         assert!(err.contains("format 67 requires one") && !err.contains("newer"), "unexpected format 67 refusal: {err}");
     }
     {
+        let mut bare_protection = value.clone();
+        bare_protection["format"] = json!(VIA_PROTECTION_BOARD_FORMAT);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&bare_protection).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("format 68 requires a via protection") && !err.contains("newer"), "unexpected format 68 refusal: {err}");
+    }
+    {
         let mut empty_keepouts = value.clone();
         empty_keepouts["format"] = json!(STITCH_GROUP_BOARD_FORMAT);
         empty_keepouts["pour_keepouts"] = json!([]);
@@ -453,7 +500,7 @@ fn decode_refuses_groups_outside_their_format() {
         let err = decode_documents(&bad).unwrap_err();
         assert!(err.contains("local net table") && !err.contains("newer"), "unexpected empty local_nets refusal on 77: {err}");
     }
-    for skipped_format in ["pcbcraft-board/58", "pcbcraft-board/68"] {
+    for skipped_format in ["pcbcraft-board/58", "pcbcraft-board/69"] {
         let mut skipped = value.clone();
         skipped["format"] = json!(skipped_format);
         let mut bad = plain.clone();
@@ -473,6 +520,7 @@ fn decode_refuses_groups_outside_their_format() {
         BOARD_TEXT_FORMAT,
         LOCAL_NETS_BOARD_FORMAT,
         WINDOWED_PASTE_BOARD_FORMAT,
+        VIA_PROTECTION_BOARD_FORMAT,
         STITCH_GROUP_BOARD_FORMAT,
     ] {
         let mut smuggled = value.clone();

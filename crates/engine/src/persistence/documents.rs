@@ -129,6 +129,9 @@ pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
 /// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
 /// only when such an override exists, so boards without one keep their earlier format.
 pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+/// Format 67 vocabulary plus via protection on a via or as the board default. Written only
+/// when protection is present, so boards without it keep their earlier format.
+pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 /// Via stitch groups tag vias that belong together so they can be removed as one.
@@ -175,8 +178,15 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
     has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
         && snapshot.board_document_path().is_none_or(|path| {
-            let has_stitch_groups = snapshot.board.vias.iter().any(|via| via.stitch_group.is_some());
-            let format = board_write_format(&snapshot.board, has_stitch_groups, || {
+            let (mut has_stitch_groups, mut has_via_protection) = (false, false);
+            for via in &snapshot.board.vias {
+                has_stitch_groups |= via.stitch_group.is_some();
+                has_via_protection |= via.protection.is_some();
+                if has_stitch_groups {
+                    break;
+                }
+            }
+            let format = board_write_format(&snapshot.board, has_stitch_groups, has_via_protection, || {
                 let mut placements = BoardPlacementFormat::default();
                 for footprint in snapshot.board.footprints() {
                     placements.observe(footprint);
@@ -449,6 +459,8 @@ struct BoardDocument {
     relations: Option<Box<serde_json::value::RawValue>>,
     #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
+    #[serde(default, deserialize_with = "present")]
+    via_protection: Option<crate::board::via_protection::ViaProtection>,
     #[serde(default, deserialize_with = "present")]
     arcs: Option<Vec<crate::board::arc::ArcTrack>>,
     #[serde(default, deserialize_with = "present")]
@@ -1163,6 +1175,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             format: BOARD_FORMAT.into(),
             relations: None,
             local_nets: None,
+            via_protection: None,
             zones: None,
             pour_keepouts: None,
             rules: None,
@@ -1193,13 +1206,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if board.setup.is_none() && has_stitch_groups {
         return Err("board.json: via stitch groups require a board setup.".into());
     }
-    let supports_windowed_paste = supports_stitch_groups || board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    let supports_via_protection = supports_stitch_groups || board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let has_via_protection =
+        board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
+    if (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) || (!supports_via_protection && has_via_protection) {
+        return Err("board.json: via protection requires board format 68 or later, and format 68 requires a via protection or board default".into());
+    }
+    let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
     let has_windowed_paste =
         board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
-    if (board.format == WINDOWED_PASTE_BOARD_FORMAT && !has_windowed_paste) || (!supports_windowed_paste && has_windowed_paste) {
-        return Err("board.json: separate paste openings in a pad override require board format 67, and format 67 requires one".into());
+    if (windowed_paste && !has_windowed_paste) || (!windowed_paste && !supports_via_protection && has_windowed_paste) {
+        return Err("board.json: separate paste openings in a pad override require board format 67 or later, and format 67 requires one".into());
     }
-    let supports_local_nets = supports_windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
+    let supports_local_nets = supports_via_protection || windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
     let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
     if (board.format == LOCAL_NETS_BOARD_FORMAT && !has_local_nets)
         || (!supports_local_nets && has_local_nets)
@@ -1548,6 +1567,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             STITCH_GROUP_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1564,6 +1584,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             STITCH_GROUP_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1672,7 +1693,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V8)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V9)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -1874,6 +1895,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
+    Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
     Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
@@ -2952,7 +2974,8 @@ impl DocumentsEncoder {
                 31 => {
                     if self.board_checks.step(&self.project)? {
                         let checks = &self.board_checks;
-                        let format = board_write_format(&self.project.board, checks.has_stitch_groups, || checks.placement_format);
+                        let format =
+                            board_write_format(&self.project.board, checks.has_stitch_groups, checks.has_via_protection, || checks.placement_format);
                         board_metadata_header(&mut self.bytes, &self.project, format)?;
                         if self.project.board.relations.is_some() {
                             self.bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
@@ -3473,7 +3496,8 @@ impl BoardSizeCheck {
                 }
                 SIZE_HEADER => {
                     let stitch = self.checks.has_stitch_groups;
-                    let format = *self.format.get_or_insert_with(|| board_write_format(board, stitch, || self.checks.placement_format));
+                    let protection = self.checks.has_via_protection;
+                    let format = *self.format.get_or_insert_with(|| board_write_format(board, stitch, protection, || self.checks.placement_format));
                     let done = self.header.step(&mut self.bytes, project, format)?;
                     self.unit(&mut budget);
                     if done {
@@ -3749,6 +3773,9 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
     if let Some(outline) = &board.outline {
         writeln!(bytes, "  \"outline\": {},", serde_json::to_string(outline).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
+    if let Some(protection) = board.via_protection {
+        writeln!(bytes, "  \"via_protection\": \"{}\",", protection.as_str()).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -3770,6 +3797,7 @@ struct BoardChecks {
     definition_cursor: Option<crate::board::definition::Key>,
     padstack_definitions: BTreeSet<crate::board::definition::Key>,
     has_stitch_groups: bool,
+    has_via_protection: bool,
     placement_format: BoardPlacementFormat,
 }
 
@@ -3792,11 +3820,19 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Metered writers supply stitch-group and
+/// header needs keeps its earlier format and bytes. Metered writers supply via-feature and
 /// placement facts from their existing via and footprint passes without rescanning.
-fn board_write_format(board: &Board, has_stitch_groups: bool, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
+fn board_write_format(
+    board: &Board,
+    has_stitch_groups: bool,
+    has_via_protection: bool,
+    placement_format: impl FnOnce() -> BoardPlacementFormat,
+) -> &'static str {
     if has_stitch_groups {
         return STITCH_GROUP_BOARD_FORMAT;
+    }
+    if board.via_protection.is_some() || has_via_protection {
+        return VIA_PROTECTION_BOARD_FORMAT;
     }
     let placements = placement_format();
     if placements.has_windowed_overrides {
@@ -3872,7 +3908,7 @@ impl BoardChecks {
                     self.advance();
                     if !self.needs_copper_ids(board) {
                         // Only arc and teardrop checks use copper identities; skip tracks, and skip
-                        // vias too when none are present to carry stitch groups.
+                        // vias too when none are present to carry stitch groups or via protection.
                         self.phase = if board.vias.is_empty() { 7 } else { 3 };
                     }
                 }
@@ -3893,6 +3929,7 @@ impl BoardChecks {
                     if needs_copper_ids {
                         self.copper_ids.insert(via.id);
                     }
+                    self.has_via_protection |= via.protection.is_some();
                     if via.stitch_group.is_some() {
                         if board.setup.is_none() {
                             return Err("board.json: via stitch groups require a board setup.".into());

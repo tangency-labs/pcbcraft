@@ -213,6 +213,9 @@ pub struct Via {
     /// Omitted for vias outside any group; copies and pastes drop it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_stitch_group")]
     pub stitch_group: Option<Uuid>,
+    /// Authored fabrication protection; omission follows the board default. An explicit null is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_protection::stored")]
+    pub protection: Option<super::via_protection::ViaProtection>,
     pub at: Point,
     pub diameter_nm: i64,
     pub drill_nm: i64,
@@ -1894,6 +1897,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                     net_assignment: None,
                     locked: false,
                     stitch_group: None,
+                    protection: None,
                     at: pair[0],
                     diameter_nm,
                     drill_nm,
@@ -1913,6 +1917,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 net_assignment: None,
                 locked: false,
                 stitch_group: None,
+                protection: None,
                 at: points[change.at],
                 diameter_nm,
                 drill_nm,
@@ -1933,6 +1938,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             net_assignment: promoted.as_ref().map(|(_, a)| *a),
             locked: false,
             stitch_group: None,
+            protection: None,
             at,
             diameter_nm,
             drill_nm,

@@ -84,6 +84,7 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
             stitch_group: None,
             locked: false,
             net_assignment: None,
+            protection: None,
             at: at((k as i64 * 3_300_000) % (20 * MM), (k as i64 * 7 % 20) * MM + 500_000),
             diameter_nm: 600_000,
             drill_nm: 300_000,
@@ -208,6 +209,7 @@ fn board_validation_names_the_track_and_via_limits() {
         stitch_group: None,
         locked: false,
         net_assignment: None,
+        protection: None,
         at: at(0, k as i64 * MM),
         diameter_nm: 600_000,
         drill_nm: 300_000,
@@ -477,6 +479,7 @@ fn classified_capacity_board(track_count: usize) -> (Project, Value, Point, [Uui
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
         drill_nm: DEFAULT_VIA_DRILL_NM,
         net_assignment: None,
+        protection: None,
     }));
     board.vias.sort_by_key(|via| via.id);
     (project, target, source, [front, back])

@@ -66,6 +66,15 @@ or removed by a save. Other unknown files under `sheets/`, `library/` and `asset
 Only the exact registered board and instance files are read under the selected board area;
 unregistered folders and related user files are left alone and are not packaged.
 
+The desktop editor's Save and an editable headless `pcbcraft-cli mcp --project`
+session's `file.save` share one implementation in `pcbcraft-storage`
+(`in_place`): opening records the documents (or archive bytes) as the save
+baseline, and Save publishes only changed documents through the journaled folder
+save or an atomic archive replacement after checking, under the save lock, that
+the disk still matches that baseline. Neither holds the lock between saves, so a
+project saved by one of them is refused by the other's next Save rather than
+overwritten.
+
 ```text
 my-board/
   project.json
@@ -365,6 +374,18 @@ same historical records.
 
 ### Current board records
 
+Boards with [via protection](../pcb/via-protection.md#storage) use
+`pcbcraft-board/68`. A via record may carry `protection`, and the board may
+carry a top-level `via_protection` default; each is one of `open`,
+`tented_top`, `tented_bottom`, `tented`, `plugged`, `filled` or
+`filled_capped`. Absence means the board default for a via and an unspecified
+default for the board; explicit null and unknown values are refused. Format 68
+requires at least one of these fields and accepts all format 67 records,
+including windowed paste openings and an optional local net table. Earlier
+formats refuse both fields. Boards without via protection retain their
+existing storage format, and clearing the last protection returns the board to
+it.
+
 Boards with a board-local pad override that lists
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
 use `pcbcraft-board/67`. The override's `pad_stack` carries
@@ -411,14 +432,14 @@ placement stores its designator in `board_reference` and omits `component`.
 It pins a footprint definition, has an empty terminal mapping, and lists all
 its physical pads as unconnected. Reviewed schematic updates leave these
 placements on the board.
-Boards with via stitch groups use `pcbcraft-board/77`, retaining windowed paste
-openings (format 67), board-owned local nets (format 66), standalone silkscreen
-text (format 65), copper-pour keepouts (format 64), copper-zone holes
-(format 63), filled silkscreen polygons (format 62), board-only footprints
-(format 61), pad overrides (format 60) and all format 59 records. Removing or
-clearing the last stitch group returns the board header to format 67, 66, 65,
-64, 63, 62, 61, 60 or 59 according to the remaining records. See
-[via stitch groups](#via-stitch-groups).
+Boards with via stitch groups use `pcbcraft-board/77`, retaining via protection
+(format 68), windowed paste openings (format 67), board-owned local nets
+(format 66), standalone silkscreen text (format 65), copper-pour keepouts
+(format 64), copper-zone holes (format 63), filled silkscreen polygons
+(format 62), board-only footprints (format 61), pad overrides (format 60) and
+all format 59 records. Removing or clearing the last stitch group returns the
+board header to format 68, 67, 66, 65, 64, 63, 62, 61, 60 or 59 according to
+the remaining records. See [via stitch groups](#via-stitch-groups).
 Format 59 retains the board/43 vocabulary, including optional
 [test-point marks](#test-point-records), and adds an explicit
 `remove_unconnected_islands` boolean to each zone's options. Format 42 remains
@@ -458,23 +479,23 @@ least one named group in `setup.stackup.layer_groups`. It retains every earlier 
 circular copper and footprint locks. Within `setup.stackup`, `layer_groups` stores
 only authored named groups (group UUID, name and copper-layer UUIDs); derived
 groups are computed and never stored. Earlier headers reject `layer_groups`, even
-when empty. In formats 42, 43, 59, 60, 61, 62, 63, 64, 65, 66, 67 and 77 the field is optional and disappears when the last
-group is removed. Formats 27–33, 36, 38–40, 44–58 and 68–76 remain unsupported.
+when empty. In formats 42, 43, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68 and 77 the field is optional and disappears when the last
+group is removed. Formats 27–33, 36, 38–40, 44–58 and 69–76 remain unsupported.
 
 ### Via stitch groups
 
 In format 77, a via may store `stitch_group` as a non-nil UUID string. Equal
 UUIDs identify the vias of one group on the same board. Omit the member for
 ungrouped vias; explicit `null` and nil UUIDs are refused. A board with grouped
-vias needs a setup. Earlier board formats, including formats 59–67, do not
+vias needs a setup. Earlier board formats, including formats 59–68, do not
 accept the member. Format 77 also preserves format 60 pad overrides, format 61
 board-only footprints, format 62 filled silkscreen polygons, format 63
 copper-zone holes, format 64 copper-pour keepouts, format 65 standalone
-silkscreen text, format 66 board-owned local nets and format 67 windowed paste
-openings; removing or clearing the last stitch group returns to format 67, 66,
-65, 64, 63, 62, 61, 60 or 59 according to the remaining records. Clipboard text
-never carries or accepts it. See [via stitch groups](../pcb/stitch-groups.md)
-for the edit commands.
+silkscreen text, format 66 board-owned local nets, format 67 windowed paste
+openings and format 68 via protection; removing or clearing the last stitch
+group returns to format 68, 67, 66, 65, 64, 63, 62, 61, 60 or 59 according to
+the remaining records. Clipboard text never carries or accepts it. See
+[via stitch groups](../pcb/stitch-groups.md) for the edit commands.
 
 ### Straight-via teardrop intents
 
@@ -693,7 +714,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `project.json` | `pcbcraft-project/68` | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (`/60` with pad overrides, `/61` with board-only footprints, `/62` with filled silkscreen polygons, `/63` with copper-zone holes, `/64` with copper-pour keepouts, `/65` with standalone silkscreen text, `/66` with board-owned local nets, `/67` with windowed paste openings, `/77` with via stitch groups; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds optional pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds authored copper-zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds board-owned local nets; version 67 adds windowed paste openings in pad overrides; version 77 adds optional via stitch groups |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (`/60` with pad overrides, `/61` with board-only footprints, `/62` with filled silkscreen polygons, `/63` with copper-zone holes, `/64` with copper-pour keepouts, `/65` with standalone silkscreen text, `/66` with board-owned local nets, `/67` with windowed paste openings, `/68` with via protection, `/77` with via stitch groups; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds optional pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds authored copper-zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds board-owned local nets; version 67 adds windowed paste openings in pad overrides; version 68 adds optional via protection and board default; version 77 adds optional via stitch groups |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |

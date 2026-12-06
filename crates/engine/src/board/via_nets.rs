@@ -74,6 +74,8 @@ impl BoardView<'_> {
     }
 
     /// Inspect authored intent independently of resolved island membership and physical pad contact.
+    /// Each via reports its authored `protection` (null follows the board default) and the
+    /// `effective_protection` it is manufactured with (null when unspecified).
     /// Unsupported teardrop geometry leaves derived fields null and reports its error, while
     /// retaining the authored assignment and its registry state.
     pub fn inspect_vias(self) -> Vec<Value> {
@@ -88,6 +90,8 @@ impl BoardView<'_> {
                 let mut value = via.inspect();
                 value["assignment_mode"] = json!(if via.net_assignment.is_some() { "explicit" } else { "automatic" });
                 value["net_state"] = json!(via.net_assignment.map(|a| self.project().via_net_state(a)).unwrap_or("automatic"));
+                value["protection"] = json!(via.protection);
+                value["effective_protection"] = json!(self.via_protection(via));
                 match &membership {
                     Ok((copper, nets)) => {
                         value["net"] = json!(nets.get(&via.id));
