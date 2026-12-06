@@ -68,7 +68,8 @@ pub(crate) struct Draft {
     pub(crate) error: Option<String>,
 }
 
-/// Native library creation asks for portable metadata before invoking the host folder picker.
+/// Native library creation asks for portable metadata before invoking the host folder picker,
+/// or before writing into a folder already chosen through Add library.
 #[derive(Debug)]
 pub(crate) struct NewLibrary {
     id: String,
@@ -76,17 +77,36 @@ pub(crate) struct NewLibrary {
     pub(crate) license: String,
     error: Option<String>,
     pub(crate) return_to: Option<Box<Draft>>,
+    /// An empty folder chosen through Add library (#728). When set, confirming creates the
+    /// library in exactly this folder without opening a picker.
+    pub(crate) folder: Option<String>,
 }
 impl NewLibrary {
     /// Return the newly created destination to either kind of captured publication dialog.
     pub(crate) fn returning(license: String, draft: Draft) -> Self {
         Self { license, return_to: Some(Box::new(draft)), ..Default::default() }
     }
+
+    /// **Create a library here** for an empty folder picked through Add library. The name
+    /// starts as the folder's name and the ID follows it until edited; nothing is written
+    /// until the person confirms.
+    pub(crate) fn in_folder(folder: String) -> Self {
+        let mut draft = Self::default();
+        if let Some(name) = std::path::Path::new(&folder).file_name().and_then(|name| name.to_str()).filter(|name| !name.trim().is_empty()) {
+            let id = collection_id(name);
+            if !id.is_empty() {
+                draft.name = name.to_owned();
+                draft.id = id;
+            }
+        }
+        draft.folder = Some(folder);
+        draft
+    }
 }
 impl Default for NewLibrary {
     /// Original libraries start with the application's native authoring license, editable by the user.
     fn default() -> Self {
-        Self { id: "my-library".into(), name: "My library".into(), license: "MIT OR Apache-2.0".into(), error: None, return_to: None }
+        Self { id: "my-library".into(), name: "My library".into(), license: "MIT OR Apache-2.0".into(), error: None, return_to: None, folder: None }
     }
 }
 
@@ -422,7 +442,9 @@ impl PcbApp {
         }
     }
 
-    /// A native library form is metadata, followed by a host-owned unused-folder selection.
+    /// A native library form is metadata, followed by a host-owned folder selection. When the
+    /// draft already names a folder from Add library, the form shows it and the primary action
+    /// reads **Create library here**; cancelling writes nothing either way.
     pub(crate) fn new_library_dialog(&mut self, ctx: &Context, mut draft: NewLibrary) {
         let mut valid = engine::new_library(&draft.id, &draft.name, &draft.license);
         if valid.is_ok() && self.session.libraries().inspect().as_array().into_iter().flatten().any(|source| source["library"] == draft.id) {
@@ -433,9 +455,14 @@ impl PcbApp {
             "new_native_library",
             "New library",
             452.0,
-            "Choose folder…",
+            if draft.folder.is_some() { "Create library here" } else { "Choose folder…" },
             valid.is_ok(),
             |ui| {
+                if let Some(folder) = &draft.folder {
+                    properties::field(ui, "Folder", |ui| {
+                        ui.add(egui::Label::new(folder).truncate()).on_hover_text(folder);
+                    });
+                }
                 let previous_name = draft.name.clone();
                 if properties::named_text(ui, "Name", &mut draft.name, "new_library:name").changed() && draft.id == collection_id(&previous_name) {
                     draft.id = collection_id(&draft.name);
@@ -454,7 +481,7 @@ impl PcbApp {
         );
         if action.primary {
             let result = engine::new_library(&draft.id, &draft.name, &draft.license)
-                .and_then(|manifest| self.create_native_library(ctx, manifest, &draft.id, draft.return_to.clone()));
+                .and_then(|manifest| self.create_native_library(ctx, manifest, draft.folder.clone(), draft.return_to.clone()));
             if let Err(error) = result {
                 draft.error = Some(error);
                 self.dialog = Dialog::NewLibrary(draft);
@@ -576,17 +603,20 @@ impl PcbApp {
         }
     }
 
-    /// Start one create worker after validating capacity; cancellation registers nothing.
+    /// Start one create worker after validating capacity. Without a `folder` the worker asks for
+    /// one; with a folder already chosen through Add library it writes there directly. An empty
+    /// folder becomes the library, an occupied one is refused with nothing written, and
+    /// cancelling the picker registers nothing.
     pub(crate) fn create_native_library(
         &mut self,
         ctx: &Context,
         manifest: String,
-        folder_name: &str,
+        folder: Option<String>,
         return_to: Option<Box<Draft>>,
     ) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (ctx, manifest, folder_name, return_to);
+            let _ = (ctx, manifest, folder, return_to);
             Err("Native library creation is desktop-only.".into())
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -600,10 +630,15 @@ impl PcbApp {
             }
             let source = self.library_sources.next_source(&self.session);
             let generation = self.session.libraries().generation();
-            let name = folder_name.to_owned();
             let result = self.library_editors.publisher.start(ctx, move |_| {
-                let Some(path) = rfd::FileDialog::new().set_title("Create library in a new folder").set_file_name(name).save_file() else {
-                    return Ok(Completion::Cancelled(return_to));
+                // A folder picker, so an empty folder the person picks becomes the library itself
+                // and a new one can be made in the picker (#728); `create` refuses occupied folders.
+                let path = match folder {
+                    Some(folder) => std::path::PathBuf::from(folder),
+                    None => match rfd::FileDialog::new().set_title("Choose an empty folder for the new library").pick_folder() {
+                        Some(path) => path,
+                        None => return Ok(Completion::Cancelled(return_to)),
+                    },
                 };
                 let locator = path.to_str().filter(|s| s.len() <= 4096).ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();
                 let parsed = pcbcraft_storage::library::publishing::create(&path, &manifest)?;

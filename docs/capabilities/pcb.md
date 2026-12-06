@@ -59,6 +59,10 @@
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
   Properties choosers with bounded result pages, automatic contact inheritance, unresolved-target
   diagnostics and same-board clipboard preservation.
+- [Via protection](../pcb/via-protection.md) marks vias open, tented on one or both faces,
+  plugged, filled, or filled and capped (IPC-4761 types), per via in Properties or as a board
+  default through `pcb.set_via_protection`. Mask openings and a fabrication schedule follow it.
+  A via-in-pad design check and a board-default control are not included yet.
 - Box, U and click select tracks and vias in lighter copper colors matching pads. Picking favors
   active-layer tracks, and Shift+Space cycles through overlapping visible objects.
 - [Arrow nudges](../pcb/board-keyboard-shortcuts.md#selection-and-editing-keys) use the
@@ -80,6 +84,10 @@
   relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
   unknown, and the read-only report is identical headless and live; see
   [Track current capacity](../pcb/track-capacity.md).
+- `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
+  meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose
+  continuations are tied to one revision; see
+  [region inspection](../automation/board-commands.md#region-inspection).
 - One command accumulates the DC voltage drop of one addressed net from a source
   pad to load pads over the routed tree: straight and arc tracks at true lengths,
   via barrels bounded by the published plating range with both bounds reported,
@@ -248,9 +256,10 @@ containing arcs, as do default fabrication exports and recipes that select
 copper layers.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
-undo step and native save/reopen. Geometry consumers refuse boards with these
-records until teardrop support is integrated; there is no drawing tool or
-fabrication output for them yet.
+undo step and native save/reopen. Shared native track and via edits regenerate or
+remove these intents in the same undo step; browser copper edits refuse active
+intents. PCB rendering, routing queries,
+connectivity, board DRC and fabrication still refuse boards with active intents.
 [Walkaround route planning](../pcb/route-planning.md) (`pcb.plan_route`) uses the same query
 on arc-free boards to plan single-layer H/V/45° routes round existing copper with
 class-aware widths, clearances and board-edge clearance without editing. The route
@@ -267,8 +276,9 @@ UUIDs and neutral numbers for meaningful nets, with bounded anchors, split/merge
 lineage and explicit ambiguity resolution through shared headless/live MCP
 commands. It survives undo, save/reopen and first-board creation without storing
 a second connectivity graph. [Differential pair records](../formats/net-registry-storage.md#differential-pair-records)
-retain explicit positive and negative net UUIDs and stored review intent. This
-is storage and inspection only, not pair authoring or routing.
+retain explicit positive and negative net UUIDs and stored review intent.
+[Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
+edit and remove them, with one Undo per change. Pairs do not affect routing yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
@@ -300,9 +310,10 @@ unavailable endpoints. The Update PCB dialog reviews those typed changes from
 either workspace in a scrollable change report, with category filters, unfiltered
 warning/error totals and clipboard export. Activating a review message highlights
 its affected symbols and existing footprints without approving the update or
-selecting objects for editing. Current DRC rows highlight the owners of reported
-pads and footprints; findings without linked parts still center the PCB on the
-marker. The review resolves missing choices through the package chooser and, by
+selecting objects for editing. Current DRC rows select and frame their reported
+footprints, tracks, vias, zones and board graphics in the owning view and highlight
+linked schematic parts; findings without bounded objects center the PCB on the
+marker, and out-of-date rows do not navigate. The review resolves missing choices through the package chooser and, by
 default, hands accepted unplaced parts to a spaced cursor group for one-click
 placement, with quarter-turn rotation and cancellation. Package assignment refreshes the review
 directly; compatible pad numbers are preselected for named and unnamed terminals, with
