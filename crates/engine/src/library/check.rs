@@ -403,9 +403,9 @@ impl Rule {
 }
 
 /// The built-in rules, in report order. Strict loading and publication refuse each map and
-/// repetition defect, so those are required errors. Annular-ring and paste area-ratio limits are
-/// design guidance the native format accepts, so they are warnings an override may lower or
-/// raise. Every rule runs at every stage.
+/// repetition defect, so those are required errors. Annular-ring, paste area-ratio, courtyard,
+/// silkscreen and pin-1 rules are design guidance the native format accepts, so they are warnings
+/// an override may lower or raise. Every rule runs at every stage.
 pub const RULES: &[Rule] = &[
     Rule { id: RuleId::PadNumberRepeated, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::PackageTerminalUnmapped, severity: Severity::Error, stages: ALL_STAGES, required: true },
@@ -1814,7 +1814,7 @@ impl ClosedRegion {
                     edge_min = edge_min.min(signed_dist_segment_to_pad(a, b, pad, work)?);
                 }
                 let anchor_min = pad.anchor_points().into_iter().map(|pt| polygon_signed_margin(vertices, pt)).fold(f64::INFINITY, f64::min);
-                if anchor_min >= 0. && edge_min >= 0. {
+                if anchor_min > 0. && edge_min >= 0. {
                     Ok(edge_min)
                 } else {
                     let samples = pad_boundary_points(pad);
@@ -1960,7 +1960,12 @@ fn pad_boundary_points(pad: &MeasuredLand) -> Vec<(f64, f64)> {
         }
         MeasuredLand::Polygon { vertices, radius_nm } => {
             if *radius_nm <= 0. {
-                return vertices.clone();
+                let mut points = Vec::with_capacity(vertices.len().saturating_mul(2));
+                for (a, b) in polygon_edges(vertices) {
+                    points.push(a);
+                    points.push(((a.0 + b.0) / 2., (a.1 + b.1) / 2.));
+                }
+                return points;
             }
             let signed_twice: f64 = polygon_edges(vertices).into_iter().map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
             let ccw = signed_twice >= 0.;
@@ -1978,11 +1983,17 @@ fn pad_boundary_points(pad: &MeasuredLand) -> Vec<(f64, f64)> {
             points
         }
         MeasuredLand::Analytic { outer_edges, .. } => {
-            let mut points = Vec::with_capacity(outer_edges.len().saturating_mul(2));
+            let mut points = Vec::with_capacity(outer_edges.len().saturating_mul(4));
             for &edge in outer_edges {
                 points.push(edge.endpoints()[0]);
-                if matches!(edge, LandBoundaryEdge::Arc { .. }) {
-                    points.push(edge.midpoint());
+                points.push(edge.midpoint());
+                if let LandBoundaryEdge::Arc { center, radius, start_angle, sweep } = edge
+                    && sweep.abs() > std::f64::consts::FRAC_PI_2
+                {
+                    for fraction in [0.25, 0.75] {
+                        let angle = start_angle + sweep * fraction;
+                        points.push((center.0 + radius * angle.cos(), center.1 + radius * angle.sin()));
+                    }
                 }
             }
             points
@@ -2230,7 +2241,7 @@ fn union_pad_margin(shapes: &[ClosedRegion], exposed: &[ExposedBoundary], pad: &
     let anchors = pad.anchor_points();
     work.charge(union_units.saturating_mul(anchors.len().max(17)))?;
     let anchor_min = anchors.into_iter().map(|pt| union_courtyard_margin(shapes, pt)).fold(f64::INFINITY, f64::min);
-    if anchor_min >= 0. && edge_min >= 0. {
+    if anchor_min > 0. && edge_min >= 0. {
         Ok(edge_min)
     } else {
         let samples = pad_boundary_points(pad);

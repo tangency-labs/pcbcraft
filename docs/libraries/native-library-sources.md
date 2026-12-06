@@ -433,8 +433,10 @@ module records.
 ## Check library items
 
 `library.check` explains footprint and package-map defects that strict loading,
-the editors and publication refuse, and measures each land against the
-annular-ring and paste area-ratio limits of the published standards. It takes
+the editors and publication refuse, and checks footprint lands, courtyards,
+silkscreen overlaps and pin-1 markers against the published standards
+(annular-ring, paste area-ratio, courtyard enclosure, silkscreen clearance and
+pin-1 identification limits). It takes
 transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,

@@ -3523,3 +3523,206 @@ fn polygon_compound_chamfered_and_trapezoid_pads_use_native_geometry_for_courtya
     );
     assert_eq!(rules(&check(&Capture::from_item(&trap_hit).unwrap())), [RuleId::PadSilkscreenOverlap]);
 }
+
+/// Polygon and analytic (`Trapezoid`, `ChamferedRectangle`, `Compound`) pads that sit outside a
+/// polygon or multi-shape courtyard while touching its boundary at their anchor vertex must still
+/// fail `footprint.courtyard.enclosure`, while inside-touching pads remain clean at 0 nm.
+#[test]
+fn outside_boundary_touching_polygon_and_analytic_pads_fail_courtyard_enclosure() {
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive as CompoundPrim};
+
+    let cy_verts = [(0., 0.), (1_000_000., 0.), (1_000_000., 1_000_000.), (0., 1_000_000.)];
+    let build = |pad1: RectPad, multi_shape: bool| {
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.objects.insert(1, Primitive::Pad { pad: pad1 });
+        let mut pad2 = land("2", 300_000, (200_000, 200_000), PadShape::Circle, None);
+        pad2.center = Point { x_nm: 300_000, y_nm: 500_000 };
+        item.objects.insert(2, Primitive::Pad { pad: pad2 });
+        let fab = GraphicRect {
+            purpose: GraphicPurpose::Fabrication,
+            center: Point { x_nm: 500_000, y_nm: 500_000 },
+            width_nm: 100_000,
+            height_nm: 100_000,
+            rotation: 0,
+        };
+        item.objects.insert(3, Primitive::Outline { graphic: fab });
+        if multi_shape {
+            // Two overlapping courtyard rectangles spanning [0, 1_000_000] x [0, 1_000_000].
+            item.objects.insert(
+                4,
+                Primitive::Outline {
+                    graphic: GraphicRect {
+                        purpose: GraphicPurpose::Courtyard,
+                        center: Point { x_nm: 300_000, y_nm: 500_000 },
+                        width_nm: 600_000,
+                        height_nm: 1_000_000,
+                        rotation: 0,
+                    },
+                },
+            );
+            item.objects.insert(
+                5,
+                Primitive::Outline {
+                    graphic: GraphicRect {
+                        purpose: GraphicPurpose::Courtyard,
+                        center: Point { x_nm: 700_000, y_nm: 500_000 },
+                        width_nm: 600_000,
+                        height_nm: 1_000_000,
+                        rotation: 0,
+                    },
+                },
+            );
+        } else {
+            item.objects.insert(
+                4,
+                Primitive::Artwork {
+                    artwork: Artwork {
+                        purpose: GraphicPurpose::Courtyard,
+                        graphic: Graphic {
+                            geometry: Geometry::Polyline {
+                                points: vec![
+                                    Point { x_nm: 0, y_nm: 0 },
+                                    Point { x_nm: 1_000_000, y_nm: 0 },
+                                    Point { x_nm: 1_000_000, y_nm: 1_000_000 },
+                                    Point { x_nm: 0, y_nm: 1_000_000 },
+                                ],
+                                closed: true,
+                            },
+                            stroke_nm: 50_000,
+                            fill: Fill::None,
+                        },
+                    },
+                },
+            );
+        }
+        item
+    };
+    let anchor_of = |pad: &RectPad| {
+        let mut work = Budget::work(MAX_WORK);
+        let raw = pad.mounting_land().unwrap();
+        let measured = MeasuredLand::from_offset(pad, raw, &mut work).unwrap().unwrap();
+        measured.anchor_points()[0]
+    };
+
+    // 1. Polygon pad (stroke_nm = 0) completely outside [0, 1_000_000]^2 with anchor vertex on x = 1_000_000.
+    let poly_outside = land(
+        "1",
+        0,
+        (500_000, 500_000),
+        PadShape::Polygon {
+            points: vec![
+                Point { x_nm: 1_000_000, y_nm: 200_000 },
+                Point { x_nm: 1_500_000, y_nm: 200_000 },
+                Point { x_nm: 1_500_000, y_nm: 700_000 },
+                Point { x_nm: 1_000_000, y_nm: 700_000 },
+            ]
+            .into(),
+            stroke_nm: 0,
+        },
+        None,
+    );
+    assert!(polygon_signed_margin(&cy_verts, anchor_of(&poly_outside)).abs() <= 1e-6);
+    for multi in [false, true] {
+        let report = check(&Capture::from_item(&build(poly_outside.clone(), multi)).unwrap());
+        assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure], "polygon multi={multi}");
+        assert_eq!(report.findings()[0].measured.value, -500_000, "polygon multi={multi}");
+        assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    }
+    // Positive control: inside-touching polygon pad with anchor on x = 1_000_000 stays clean.
+    let poly_inside = land(
+        "1",
+        0,
+        (500_000, 500_000),
+        PadShape::Polygon {
+            points: vec![
+                Point { x_nm: 1_000_000, y_nm: 200_000 },
+                Point { x_nm: 1_000_000, y_nm: 700_000 },
+                Point { x_nm: 500_000, y_nm: 700_000 },
+                Point { x_nm: 500_000, y_nm: 200_000 },
+            ]
+            .into(),
+            stroke_nm: 0,
+        },
+        None,
+    );
+    assert!(polygon_signed_margin(&cy_verts, anchor_of(&poly_inside)).abs() <= 1e-6);
+    for multi in [false, true] {
+        let report = check(&Capture::from_item(&build(poly_inside.clone(), multi)).unwrap());
+        assert!(report.is_clean(), "inside-touching polygon multi={multi}: {:?}", report.findings());
+    }
+
+    // 2. Analytic pads (Trapezoid, ChamferedRectangle, Compound) shifted so their outer anchor
+    //    vertex touches a side of [0, 1_000_000]^2 while the entire pad lies outside.
+    let analytic_cases: [(&str, RectPad); 3] = [
+        ("trapezoid", land("1", 0, (500_000, 500_000), PadShape::Trapezoid { delta_nm: [100_000, 0], offset_nm: 0 }, None)),
+        (
+            "chamfered",
+            land(
+                "1",
+                0,
+                (500_000, 500_000),
+                PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true; 4], offset_nm: 0 },
+                None,
+            ),
+        ),
+        (
+            "compound",
+            land(
+                "1",
+                0,
+                (400_000, 400_000),
+                PadShape::Compound {
+                    geometry: Arc::new(CompoundPad {
+                        anchor: Anchor::Rectangle,
+                        primitives: vec![CompoundPrim::Line {
+                            start: Point { x_nm: 0, y_nm: 0 },
+                            end: Point { x_nm: 200_000, y_nm: 0 },
+                            stroke_nm: 400_000,
+                        }],
+                    }),
+                    offset_nm: 0,
+                    paste_anchor_height_nm: None,
+                },
+                None,
+            ),
+        ),
+    ];
+    for (label, base_pad) in analytic_cases {
+        let mut work = Budget::work(MAX_WORK);
+        let raw = base_pad.mounting_land().unwrap();
+        let measured = MeasuredLand::from_offset(&base_pad, raw, &mut work).unwrap().unwrap();
+        let (ax, ay) = measured.anchor_points()[0];
+        let pts = pad_boundary_points(&measured);
+        let min_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).round() as i64;
+        let max_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).round() as i64;
+        let min_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).round() as i64;
+        let max_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).round() as i64;
+
+        let mut outside = base_pad.clone();
+        let (center, expected_margin) = if (ax - min_x as f64).abs() <= 1. {
+            (Point { x_nm: 1_000_000 - min_x, y_nm: 500_000 }, -(max_x - min_x))
+        } else if (ax - max_x as f64).abs() <= 1. {
+            (Point { x_nm: -max_x, y_nm: 500_000 }, -(max_x - min_x))
+        } else if (ay - min_y as f64).abs() <= 1. {
+            (Point { x_nm: 500_000, y_nm: 1_000_000 - min_y }, -(max_y - min_y))
+        } else {
+            (Point { x_nm: 500_000, y_nm: -max_y }, -(max_y - min_y))
+        };
+        outside.center = center;
+        assert!(polygon_signed_margin(&cy_verts, anchor_of(&outside)).abs() <= 1e-3, "{label} anchor should lie on courtyard boundary");
+        for multi in [false, true] {
+            let report = check(&Capture::from_item(&build(outside.clone(), multi)).unwrap());
+            assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure], "{label} outside multi={multi}");
+            assert_eq!(report.findings()[0].measured.value, expected_margin, "{label} outside multi={multi}");
+            assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+        }
+
+        // Positive control: same analytic pad placed inside [0, 1_000_000]^2 touching x = 1_000_000 stays clean.
+        let mut inside = base_pad;
+        inside.center = Point { x_nm: 1_000_000 - max_x, y_nm: 500_000 };
+        for multi in [false, true] {
+            let report = check(&Capture::from_item(&build(inside.clone(), multi)).unwrap());
+            assert!(report.is_clean(), "{label} inside multi={multi}: {:?}", report.findings());
+        }
+    }
+}
