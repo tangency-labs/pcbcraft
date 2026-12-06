@@ -802,3 +802,37 @@ fn stitch_group_command_schemas_reject_nil_uuid() {
         assert_eq!(group_schema, expected, "{id} `group` schema should exclude the nil UUID");
     }
 }
+
+/// `pcb.set_via_stitch_group` publishes the mutually exclusive choice between `group` and
+/// `clear: true`, matching the runtime `InvalidParams` checks.
+#[test]
+fn set_via_stitch_group_schema_requires_group_or_clear_true() {
+    let params = crate::command(SET_VIA_STITCH_GROUP).unwrap().to_json()["params"].clone();
+    let expected = json!([
+        {"required": ["group"], "not": {"required": ["clear"]}},
+        {"required": ["clear"], "properties": {"clear": {"const": true}}, "not": {"required": ["group"]}},
+    ]);
+    assert_eq!(params["oneOf"], expected);
+    assert!(crate::command(REMOVE_STITCH_GROUP).unwrap().to_json()["params"].get("oneOf").is_none());
+
+    let matches_branch = |branch: &Value, candidate: &Value| {
+        let obj = candidate.as_object().unwrap();
+        let req_ok = branch["required"].as_array().is_none_or(|keys| keys.iter().all(|k| obj.contains_key(k.as_str().unwrap())));
+        let not_ok = branch["not"]["required"].as_array().is_none_or(|keys| !keys.iter().all(|k| obj.contains_key(k.as_str().unwrap())));
+        let props_ok = branch["properties"].as_object().is_none_or(|p| p.iter().all(|(k, r)| obj.get(k).is_none_or(|v| v == &r["const"])));
+        req_ok && not_ok && props_ok
+    };
+    let branches = params["oneOf"].as_array().unwrap();
+    let group = Uuid::from_u128(77);
+    for (candidate, expected_valid) in [
+        (json!({"group": group}), true),
+        (json!({"clear": true}), true),
+        (json!({}), false),
+        (json!({"clear": false}), false),
+        (json!({"group": group, "clear": true}), false),
+        (json!({"group": group, "clear": false}), false),
+    ] {
+        let matched = branches.iter().filter(|branch| matches_branch(branch, &candidate)).count();
+        assert_eq!(matched == 1, expected_valid, "{candidate} matched {matched} branch(es)");
+    }
+}

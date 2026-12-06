@@ -1236,6 +1236,12 @@ impl Command {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
+        if self.id == SET_VIA_STITCH_GROUP {
+            schema["oneOf"] = json!([
+                {"required": ["group"], "not": {"required": ["clear"]}},
+                {"required": ["clear"], "properties": {"clear": {"const": true}}, "not": {"required": ["group"]}},
+            ]);
+        }
         schema
     }
 }
