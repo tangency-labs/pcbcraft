@@ -59,6 +59,7 @@ pub mod region;
 pub(crate) mod relations;
 pub mod route;
 pub mod route_length;
+pub mod route_quality;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]

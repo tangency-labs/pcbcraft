@@ -104,6 +104,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
+            | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN
             | CHECK_ASSEMBLY

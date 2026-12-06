@@ -98,6 +98,12 @@
   per layer pair, and the routed path between two of its pads with stubs listed separately.
   Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
   carries `length_nm`. See [Route length](../pcb/route-length.md).
+- `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
+  distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
+  layer and via pairs that hop to another layer and back, each with object IDs and a location.
+  It is read-only and bounded by `limit`. A net filter limits the report to one net; a region
+  filter keeps only findings located inside it, while net rows and their per-net finding counts
+  still cover the whole net. See [Route quality report](../pcb/route-quality.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
