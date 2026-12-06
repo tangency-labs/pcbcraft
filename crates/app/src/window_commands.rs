@@ -3317,6 +3317,7 @@ mod live {
         /// unknown ID or a malformed file changes nothing.
         #[test]
         fn preferences_choose_and_import_themes_by_id() {
+            pcbcraft_chrome::theme::install_themes();
             let defaults = Preferences::default();
             let nord = updated_preferences(defaults.clone(), &json!({"theme_file": "nord"})).unwrap();
             assert_eq!((nord.theme, nord.theme_id()), (ThemeChoice::Dark, "nord"));

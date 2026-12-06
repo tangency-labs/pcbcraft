@@ -2812,6 +2812,7 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
 /// puts the previous theme back, and Apply keeps a chosen one.
 #[test]
 fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
+    pcbcraft_chrome::theme::install_themes();
     let mut h = ready();
     h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
     h.run();

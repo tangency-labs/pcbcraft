@@ -1217,6 +1217,7 @@ mod tests {
     /// imported files come back; an ID no longer offered falls back to its saved base.
     #[test]
     fn theme_ids_and_imported_themes_survive_a_round_trip_and_older_files_still_load() {
+        pcbcraft_chrome::theme::install_themes();
         for (saved, theme) in [("System", ThemeChoice::System), ("Dark", ThemeChoice::Dark), ("Light", ThemeChoice::Light)] {
             let older = Preferences::parse(&format!("{{\"theme\":\"{saved}\",\"scale_percent\":125}}"));
             assert_eq!((older.theme, older.theme_file.as_deref(), older.scale_percent), (theme, None, 125), "{saved}");
@@ -1254,6 +1255,7 @@ mod tests {
     /// theme in use leaves its base.
     #[test]
     fn importing_a_theme_file_uses_it_and_refuses_malformed_ones() {
+        pcbcraft_chrome::theme::install_themes();
         let mut preferences = Preferences::default();
         for bad in ["not json", r#"{"format":"solidcraft-theme/1"}"#, r#"{"format":"other","name":"X"}"#] {
             assert!(preferences.import_theme(bad).is_err(), "{bad}");
@@ -1276,6 +1278,7 @@ mod tests {
     /// back, Apply keeps the new one, and an imported file stays imported either way.
     #[test]
     fn theme_choices_follow_cancel_and_apply() {
+        pcbcraft_chrome::theme::install_themes();
         let ctx = egui::Context::default();
         let apply = |preferences: &Preferences| {
             let dark = preferences.is_dark(None);

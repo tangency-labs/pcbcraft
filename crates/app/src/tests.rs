@@ -1017,11 +1017,13 @@ fn narrow_preferences_keep_theme_choices_available() {
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
     h.run();
-    for label in ["System", "Dark", "Light", "Import theme file…"] {
-        let button = egui::accesskit::Role::Button;
-        h.get_by_role_and_label(button, label).scroll_to_me();
+    // Theme cards are radio choices; the import action is a button.
+    let radio = egui::accesskit::Role::RadioButton;
+    let targets = [(radio, "System"), (radio, "Dark"), (radio, "Light"), (egui::accesskit::Role::Button, "Import theme file…")];
+    for (role, label) in targets {
+        h.get_by_role_and_label(role, label).scroll_to_me();
         h.run();
-        let rect = h.get_by_role_and_label(button, label).rect();
+        let rect = h.get_by_role_and_label(role, label).rect();
         assert!(rect.width() > 0.0 && rect.left() >= 0.0 && rect.right() <= 340.0, "{label} at {rect:?}");
     }
     click(&mut h, "Light");
