@@ -135,10 +135,12 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
 }
 
 /// Require structural and semantic equality aside from the revision, name and default value.
+/// Attribution, including the symbol's own `source`, must also match.
 /// Even a default change leaves the instance's already-authored value alone.
 fn same_symbol_structure(old: &SymbolDefinition, next: &SymbolDefinition) -> bool {
     old.format_version == next.format_version
         && old.provenance == next.provenance
+        && old.source == next.source
         && old.behavior == next.behavior
         && old.defaults == next.defaults
         && old.category == next.category
