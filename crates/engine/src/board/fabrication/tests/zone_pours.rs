@@ -1198,3 +1198,49 @@ fn the_design_check_yields_between_trimmed_islands_and_can_be_dropped() {
     assert!(after_last_island, "the job yielded between the last trimmed island and the connection check");
     assert_eq!(json!(next.take_report().unwrap()), s.check_design(&json!({})).unwrap());
 }
+
+/// Review of #855: thermal spokes exactly as wide as the zone's minimum width survive export.
+/// The middles of the thermal gaps beside the `ACCEPTED` pads that hold spoke copper in the
+/// top copper file at width 0 still do with the width equal to the spoke width; DRC reports
+/// no trim disconnect, export succeeds and leaves no island out.
+#[test]
+fn a_minimum_width_equal_to_the_spoke_width_keeps_the_spokes_in_export() {
+    use crate::board::drc::Kind::FabricationTrimDisconnects;
+    let mut s = pour_board(Connection::Thermal);
+    let front = copper_layers(&s)[0];
+    let options = view(&s).zones().iter().find(|zone| zone.layer == front).unwrap().options.clone();
+    let (spoke, gap) = (options.spoke_width_nm, options.thermal_gap_nm);
+    let probes: Vec<Point> = view(&s)
+        .footprints()
+        .flat_map(|footprint| footprint.pads)
+        .filter(|pad| pad.net.as_deref() == Some("ACCEPTED"))
+        .filter_map(|pad| pad.copper)
+        .flat_map(|corners| {
+            let (x0, x1) = (corners.iter().map(|c| c.x_nm).min().unwrap(), corners.iter().map(|c| c.x_nm).max().unwrap());
+            let (y0, y1) = (corners.iter().map(|c| c.y_nm).min().unwrap(), corners.iter().map(|c| c.y_nm).max().unwrap());
+            let (cx, cy) = ((x0 + x1) / 2, (y0 + y1) / 2);
+            [at(x1 + gap / 2, cy), at(x0 - gap / 2, cy), at(cx, y1 + gap / 2), at(cx, y0 - gap / 2)]
+        })
+        .collect();
+    let written = |s: &Session| -> Vec<Point> {
+        let output = view(s).fabrication().unwrap();
+        assert!(output.trimmed_islands.is_empty(), "{:?}", output.trimmed_islands);
+        let frame = output.origin.frame();
+        let (pours, _) = read_copper(s, &copper(&output.files, true), frame);
+        probes
+            .iter()
+            .copied()
+            .filter(|&p| {
+                let p = frame.to_output(p);
+                pours.iter().any(|(contours, _)| inside(contours, [p.x_nm as f64, p.y_nm as f64]))
+            })
+            .collect()
+    };
+    let spokes = written(&s);
+    assert!(!spokes.is_empty(), "the thermal pads have spokes on top copper");
+
+    set_min_width(&mut s, spoke);
+    assert!(view(&s).zones().iter().all(|zone| zone.options.warnings().is_empty()), "a width equal to the spoke width does not warn");
+    assert!(findings_of(&s, FabricationTrimDisconnects).is_empty(), "{:#?}", findings_of(&s, FabricationTrimDisconnects));
+    assert_eq!(written(&s), spokes, "every spoke is still written");
+}
