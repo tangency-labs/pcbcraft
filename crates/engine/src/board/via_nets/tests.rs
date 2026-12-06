@@ -107,6 +107,61 @@ fn prepared_array_inspection_matches_ordinary_via_intent_projection() {
     }
 }
 
+/// Effectful copper edits that add no copper (such as deletions) still capture prepared
+/// inspection on the bounded worker path, while no-op edits leave inspection unset and fail
+/// before publication.
+#[test]
+fn prepared_deletion_and_noop_inspection_follow_effectful_contract() {
+    for explicit in [false, true] {
+        let mut s = routed_fixture();
+        let target = explicit.then(|| targets(&s).remove(0));
+        let first = via(&mut s, None, -30_000_000);
+        let second = via(&mut s, target.as_ref(), -26_000_000);
+        let prepare = |s: &Session, command: &str, params: &Value| {
+            let mut job = s.prepare_copper_edit(command, params).unwrap().with_via_inspection();
+            while !job.step(1) {}
+            job.take_result().unwrap().unwrap()
+        };
+
+        let delete_one = json!({"board":view(&s).target.board,"vias":[first],"expected_revision":s.revision()});
+        let prepared = prepare(&s, crate::DELETE_TRACKS, &delete_one);
+        assert!(prepared.is_effectful());
+        let result = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(result, s.inspect());
+        let vias = result["project"]["boards"][0]["vias"].as_array().unwrap();
+        assert_eq!(vias.len(), 1);
+        assert_eq!(vias[0]["id"], json!(second));
+        assert_eq!(vias[0]["assignment_mode"], if explicit { "explicit" } else { "automatic" });
+
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        let noop = json!({"board":view(&s).target.board,"vias":[second],"dx_nm":0,"dy_nm":0,"expected_revision":revision});
+        let prepared = prepare(&s, crate::MOVE_TRACKS, &noop);
+        assert!(!prepared.is_effectful());
+        let err = s.commit_copper_edit_with_via_inspection(prepared).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
+        assert!(err.to_string().contains("via inspection was not prepared"));
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+
+        let remaining_tracks: Vec<_> = view(&s).tracks().iter().map(|track| track.id).collect();
+        let remaining_vias: Vec<_> = view(&s).vias().iter().map(|via| via.id).collect();
+        let mut delete_all = json!({"board":view(&s).target.board,"expected_revision":s.revision()});
+        if !remaining_tracks.is_empty() {
+            delete_all["tracks"] = json!(remaining_tracks);
+        }
+        if !remaining_vias.is_empty() {
+            delete_all["vias"] = json!(remaining_vias);
+        }
+        let prepared = prepare(&s, crate::DELETE_TRACKS, &delete_all);
+        assert!(prepared.is_effectful());
+        let result = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(result, s.inspect());
+        assert!(result["project"]["boards"][0]["tracks"].as_array().unwrap().is_empty());
+        assert!(result["project"]["boards"][0]["vias"].as_array().unwrap().is_empty());
+    }
+}
+
 /// Automatic mode stays unassigned in free space and clearing intent is one revision-checked edit.
 #[test]
 fn automatic_clear_noop_and_rejected_requests_are_atomic() {
