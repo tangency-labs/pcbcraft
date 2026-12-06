@@ -92,9 +92,30 @@ impl Session {
         self.setup_preview.as_ref().filter(|preview| preview.matches(self)).map(|preview| &preview.report)
     }
 
-    /// Validate a candidate using Apply's checks, bound its report, then replace one runtime
-    /// capability. A refusal is review data; malformed candidates and stale revisions are errors.
-    pub(crate) fn preview_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {
+    /// Return the ordinary `pcb.preview_board_setup` reply, replacing the cached preview only
+    /// after `authorize` succeeds. The synchronous callback runs after validating and bounding
+    /// the report, just before publishing the session-local token. If the host refuses, the
+    /// prior preview remains current. A successful review never edits the authored project.
+    pub fn preview_board_setup_with_commit<E: From<CommandError>>(
+        &mut self,
+        params: &Value,
+        authorize: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Value, E> {
+        self.cache_board_setup_preview(params, authorize)?;
+        Ok(json!({"revision":self.revision(),"board_setup_preview":self.board_setup_preview()}))
+    }
+
+    /// Validate and bound the report using Apply's checks before authorizing the runtime cache
+    /// replacement. An Apply refusal is review data; malformed candidates and stale revisions
+    /// return errors before authorization. Revision-only dispatch need not build a JSON reply.
+    pub(crate) fn cache_board_setup_preview<E: From<CommandError>>(
+        &mut self,
+        params: &Value,
+        authorize: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.authorize_command(PREVIEW_BOARD_SETUP)?;
+        self.refuse_stale(PREVIEW_BOARD_SETUP, params)?;
+        self.validate_project_command(PREVIEW_BOARD_SETUP, params)?;
         self.check_revision(params)?;
         let (setup, pruned) = super::groups::candidate(self.open_project()?, &params["setup"])?;
         let request = setup_request(&setup, params)?;
@@ -119,6 +140,7 @@ impl Session {
         };
         serde_json::to_writer(ReportSize::new(MAX_REPORT_BYTES), &report)
             .map_err(|e| CommandError::Unavailable(format!("board setup preview is too large to review: {e}")))?;
+        authorize()?;
         self.setup_preview = Some(CachedPreview { snapshot, opening: self.history_root_revision, request, report });
         Ok(())
     }

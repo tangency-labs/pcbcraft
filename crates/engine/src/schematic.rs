@@ -7,6 +7,7 @@ mod designator_tests;
 pub(crate) mod wiring;
 
 pub mod fields;
+pub mod overlaps;
 pub mod pins;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 
@@ -411,9 +412,10 @@ impl PartInstance {
     }
 
     /// Publish component-owned fields independently of schematic placement geometry.
+    /// `value` is the stored text; `display_value` is the presentation text from [`Self::display_value`].
     pub(crate) fn inspect(&self) -> Value {
         let mut value = json!({"id": self.id(), "definition": self.definition.id, "definition_revision": self.definition.revision(),
-            "reference": self.reference, "value": self.value, "designator_locked": self.designator_locked, "metadata": self.metadata});
+            "reference": self.reference, "value": self.value, "display_value": self.display_value(),"designator_locked": self.designator_locked, "metadata": self.metadata});
         if let Some(part) = &self.part {
             value["part"] = part.inspect();
         }

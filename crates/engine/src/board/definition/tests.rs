@@ -24,6 +24,23 @@ fn assign(s: &mut Session, symbol: &str, definition: &str, mapping: Value) -> St
     s.inspect()["project"]["board"]["footprints"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().into()
 }
 
+/// The native SMD pad anchor must be on the finished land, including its authored stroke.
+#[test]
+fn native_smd_polygon_contains_its_anchor() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = POLYGON_PAD_FORMAT.into();
+    let points = [Point { x_nm: 100, y_nm: -200 }, Point { x_nm: 300, y_nm: -200 }, Point { x_nm: 100, y_nm: 200 }];
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 0 };
+    definition.pads[0].corner_radius_nm = 0;
+    let raw = serde_json::to_vec(&definition).unwrap();
+    assert!(read_saved(&raw).is_err());
+    assert!(definition.validate().is_err());
+
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 202 };
+    let raw = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&raw).unwrap(), definition);
+}
+
 /// Isolate footprint codec boundaries from the editor and project integration.
 #[test]
 fn circular_npth_native_codec_is_lazy_and_closed() {
@@ -35,7 +52,11 @@ fn circular_npth_native_codec_is_lazy_and_closed() {
     assert_eq!(legacy_value["format"], "pcbcraft-footprint/1");
     assert!(legacy_value.get("non_plated_holes").is_none());
 
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM }, diameter_nm: MAX_OFFSET_NM });
+    definition.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM },
+        diameter_nm: MAX_OFFSET_NM,
+        machining: Vec::new(),
+    });
     assert_eq!(write_saved(&definition).unwrap_err(), "footprint format does not match its authored hole content");
     definition.format = NPTH_FORMAT.into();
     let bytes = write_saved(&definition).unwrap();
@@ -110,7 +131,7 @@ fn place_mounting_fixture(item: &crate::authoring::Item, connected: bool) -> Ses
 fn mounting_route_fixture(connected: bool) -> Session {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 };
+    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     place_mounting_fixture(editor.snapshot().as_ref(), connected)
 }
@@ -156,7 +177,7 @@ fn mounting_route(s: &Session, distance_nm: i64, two_transitions: bool) -> Value
     let layers = copper_layers(s);
     let footprint = board.footprints().next().unwrap();
     let start = footprint.pads.iter().find(|pad| pad.number == "2").unwrap().center;
-    let hole = footprint.non_plated_holes[0];
+    let hole = &footprint.non_plated_holes[0];
     let end = Point { x_nm: hole.center.x_nm + distance_nm, y_nm: hole.center.y_nm };
     let mut points = vec![start, Point { x_nm: start.x_nm, y_nm: -3_000_000 }, Point { x_nm: end.x_nm, y_nm: -3_000_000 }, end];
     let mut changes = vec![json!({"at":3,"layer":layers[1]})];
@@ -233,7 +254,9 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
         editor
             .execute(
                 editor.revision(),
-                Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center, diameter_nm: 3_200_000 } } },
+                Action::Insert {
+                    primitive: Primitive::NonPlatedHole { hole: CircularNpth { center, diameter_nm: 3_200_000, machining: Vec::new() } },
+                },
             )
             .unwrap();
     }
@@ -246,7 +269,8 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
     wrong_envelope["format"] = json!("pcbcraft-library-item/1");
     assert_eq!(Item::decode(&serde_json::to_vec(&wrong_envelope).unwrap()).unwrap_err(), "Invalid or oversized native library item.");
     let current = editor.revision();
-    let invalid = Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0 } } };
+    let invalid =
+        Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0, machining: Vec::new() } } };
     for (revision, expected) in [
         (current - 1, "Library document changed; inspect it before editing."),
         (current, "invalid circular non-plated hole count, centre or finished diameter"),
@@ -358,7 +382,7 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
         pasted.non_plated_holes,
         transformed
             .iter()
-            .map(|hole| CircularNpth { center: Point { x_nm: hole.center.x_nm + 30_000_000, y_nm: hole.center.y_nm + 10_000_000 }, ..*hole })
+            .map(|hole| CircularNpth { center: Point { x_nm: hole.center.x_nm + 30_000_000, y_nm: hole.center.y_nm + 10_000_000 }, ..hole.clone() })
             .collect::<Vec<_>>()
     );
     let bytes = encode_documents(after_copy.clone()).unwrap();
@@ -699,7 +723,7 @@ fn zone_fill_clears_non_plated_openings_without_electrical_contact() {
     drc::tests::outline(&mut s);
     let v = view(&s);
     let footprint = v.footprints().next().unwrap();
-    let hole = footprint.non_plated_holes[0];
+    let hole = &footprint.non_plated_holes[0];
     let target = v.net_class_target_for_copper(&format!("{}:2", footprint.id)).unwrap().unwrap();
     let bounds = [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 35_000_000], [-5_000_000, 35_000_000]]
         .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
@@ -727,21 +751,13 @@ fn zone_fill_clears_non_plated_openings_without_electrical_contact() {
     }
 }
 
-/// The editor preview keeps the whole generated reference and reports when the default pad
-/// clearance would trim it: not at the default offset, but at +0.1 mm Y from the report (#613).
+/// The full reference survives a clearance concern at the +0.1 mm Y offset from #613.
 #[test]
-fn reference_preview_reports_when_the_pad_clearance_trims_it() {
+fn reference_preview_warns_without_trimming_the_ink() {
     use crate::authoring::{Item, Kind};
     let mut item = Item::new(Kind::Footprint).unwrap();
     item.reference_font = Some("pcbcraft-technical-1".into());
     let preview = |item: &Item| item.footprint().unwrap().reference_preview("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
-    let ink = |paths: &[Vec<Point>]| -> f64 {
-        paths
-            .iter()
-            .flat_map(|path| path.windows(2))
-            .map(|pair| ((pair[1].x_nm - pair[0].x_nm) as f64).hypot((pair[1].y_nm - pair[0].y_nm) as f64))
-            .sum()
-    };
     let (paths, trimmed) = preview(&item);
     assert!(!paths.is_empty());
     assert!(!trimmed, "the default offset clears the pads");
@@ -749,7 +765,7 @@ fn reference_preview_reports_when_the_pad_clearance_trims_it() {
     let (paths, trimmed) = preview(&item);
     assert!(trimmed, "+0.1 mm Y moves the reference into the clearance");
     let printed = item.footprint().unwrap().reference_paths("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
-    assert!(ink(&paths) > ink(&printed) + 1., "the preview keeps the strokes fabrication clips");
+    assert_eq!(paths, printed, "fabrication and the preview retain the same strokes");
     item.reference_offset = Some(Point { x_nm: 0, y_nm: -100_000 });
     assert!(!preview(&item).1, "moving out of the clearance clears the warning");
 }

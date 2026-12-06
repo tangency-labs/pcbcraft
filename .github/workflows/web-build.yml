@@ -1,0 +1,68 @@
+name: Build browser app
+
+on:
+  workflow_call:
+    inputs:
+      stage-pages:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  TRUNK_VERSION: v0.21.14
+
+jobs:
+  build:
+    runs-on: ${{ (github.ref == 'refs/heads/release' || inputs.stage-pages) && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: ${{ (github.ref == 'refs/heads/release' || inputs.stage-pages) && '8' || vars.CI_BUILD_JOBS || '4' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the release tag matches the workspace version
+        if: inputs.stage-pages
+        env:
+          PAGES_RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        shell: bash
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"$/\1/p}' Cargo.toml)"
+          number='(0|[1-9][0-9]*)'
+          if ! [[ "$PAGES_RELEASE_TAG" =~ ^v$number\.$number\.$number$ && "$PAGES_RELEASE_TAG" == "v$version" ]]; then
+            echo "Pages requires a stable release tag matching the workspace version." >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          prefix-key: ci-profile-v2
+          shared-key: web
+          cache-workspace-crates: false
+          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
+      - name: Check browser performance diagnostics
+        run: cargo check --locked --profile ci -p pcbcraft-app --features performance-harness --example board_perf_web --target wasm32-unknown-unknown
+      - name: Check browser geometry without and with the kernel
+        run: |
+          cargo check --locked --profile ci -p pcbcraft-geometry --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked --profile ci -p pcbcraft-geometry --target wasm32-unknown-unknown --no-default-features --features wasm-kernel
+      - name: Install trunk
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build the web app
+        working-directory: apps/pcbcraft-web
+        run: trunk build --release --locked
+      - name: Stage the tested site for Pages
+        if: inputs.stage-pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/web

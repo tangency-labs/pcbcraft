@@ -183,6 +183,14 @@ impl Wire {
     }
 }
 
+/// Incremental state for populating [`Connectivity::overview_interfaces`] within a frame budget.
+#[derive(Default)]
+pub(crate) struct OverviewIndexBuilder {
+    group: usize,
+    item: usize,
+    map: BTreeMap<WireEndpoint, usize>,
+}
+
 /// The typed connectivity of a project snapshot, derived from explicit edges and endpoints.
 #[derive(Clone, Debug)]
 pub struct Connectivity {
@@ -391,6 +399,44 @@ impl Connectivity {
             WireEndpoint::Junction(id) => self.junctions.iter().position(|group| group.contains(&id)),
             _ => self.interfaces.iter().position(|group| group.contains(&endpoint)),
         }
+    }
+    /// Report whether the shared interface endpoint lookup index is already populated.
+    pub(crate) fn has_overview_index(&self) -> bool {
+        self.overview_interfaces.get().is_some()
+    }
+    /// Populate [`Self::overview_interfaces`] incrementally, advancing at most `budget` interface
+    /// endpoints or empty groups per call. Returns `(used, ready)` where `ready` is `true` once
+    /// the cached index is available for indexed [`Self::overview_net_index`] lookups.
+    pub(crate) fn step_overview_index(&self, builder: &mut OverviewIndexBuilder, budget: usize) -> (usize, bool) {
+        if self.overview_interfaces.get().is_some() {
+            builder.map.clear();
+            return (0, true);
+        }
+        if self.interfaces.is_empty() {
+            let _ = self.overview_interfaces.set(Arc::new(BTreeMap::new()));
+            return (0, true);
+        }
+        let mut used = 0;
+        while used < budget && builder.group < self.interfaces.len() {
+            let group = &self.interfaces[builder.group];
+            if let Some(&endpoint) = group.get(builder.item) {
+                builder.map.insert(endpoint, builder.group);
+                builder.item += 1;
+                if builder.item >= group.len() {
+                    builder.item = 0;
+                    builder.group += 1;
+                }
+            } else {
+                builder.item = 0;
+                builder.group += 1;
+            }
+            used += 1;
+        }
+        if builder.group >= self.interfaces.len() {
+            let _ = self.overview_interfaces.set(Arc::new(std::mem::take(&mut builder.map)));
+            return (used, true);
+        }
+        (used, false)
     }
     /// Look up the overview's terminals, labels and sheet pins. Build the interface index once
     /// from the cached graph and share it between overview collection and anchor resolution.

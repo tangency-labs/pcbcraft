@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{io::Write, path::Path};
 
 /// Reserved root-level folders retain a native recovery library until trash or rollback completes.
+/// Symbol deletion uses the same prefix, so recovery folders left by earlier versions stay visible.
 pub(super) const RECOVERY_PREFIX: &str = "pcbcraft-deleted-part-";
 
 /// A bounded immutable disk capture, held with the root's verified directory handle.
@@ -157,7 +158,7 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
         let archive = Directory::open(&recovery).map_err(|e| e.to_string())?;
         return Err(restore(&archive, &archive_identity, &moved, &recovery, "System trash did not remove the recovery folder".into()));
     }
-    super::load(root).map_err(|e| format!("Part records were moved to trash, but refreshing the library failed: {e}"))
+    super::load(root).map_err(|e| format!("The records were moved to trash, but refreshing the library failed: {e}"))
 }
 /// Never overwrite a new source file during rollback. A failed restore preserves the private
 /// recovery directory for inspection instead of allowing a TempDir destructor to remove data.
@@ -627,13 +628,45 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(RECOVERY_PREFIX))
             .unwrap();
-        assert!(super::super::load(&root).unwrap().problems().iter().any(|problem| problem.contains("Pending part-deletion recovery")));
+        assert!(super::super::load(&root).unwrap().problems().iter().any(|problem| problem.contains("Pending item-deletion recovery")));
         for path in &plan.removal.files {
             assert_eq!(std::fs::read_to_string(recovery.join(path)).unwrap(), before[path]);
         }
         std::fs::rename(recovery, root.parent().unwrap().join("retained-recovery")).unwrap();
         let plan = prepare(&root, &key).unwrap();
         let after = execute(&root, &plan).unwrap();
+        assert_eq!(after.items().len(), 1);
+        for path in &plan.removal.files {
+            assert!(!root.join(path).exists());
+        }
+    }
+    /// Symbol deletion on Windows (#707) follows the same path as part deletion: through a
+    /// UNC path with no Recycle Bin every symbol revision is restored with a clear error, and
+    /// through the local path both revisions go to the real Recycle Bin as one recovery
+    /// library while the unrelated part stays. Run on demand:
+    /// `cargo test -p pcbcraft-storage -- --ignored windows_recycle_bin`. Needs `\\localhost\C$`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = r"uses the real Recycle Bin and the administrative share \\localhost\C$"]
+    fn windows_recycle_bin_or_restored_symbol_records() {
+        let (_temp, root, symbol, _) = symbol_fixture(false);
+        let before = super::super::read_documents(&root).unwrap().0;
+        let local = root.to_str().unwrap();
+        let unc = PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
+        let plan = prepare(&unc, &symbol).unwrap();
+        assert_eq!(plan.removal.files.len(), 2);
+        let error = execute(&unc, &plan).unwrap_err();
+        assert!(error.contains("Recycle Bin") && error.contains("restored"), "{error}");
+        assert_eq!(super::super::read_documents(&root).unwrap().0, before);
+        let recovery = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(RECOVERY_PREFIX))
+            .unwrap();
+        std::fs::rename(recovery, root.parent().unwrap().join("retained-recovery")).unwrap();
+        let plan = prepare(&root, &symbol).unwrap();
+        let after = execute(&root, &plan).unwrap();
+        assert!(after.items().iter().all(|item| item.key.kind != pcbcraft_engine::library::sources::Kind::Symbol));
         assert_eq!(after.items().len(), 1);
         for path in &plan.removal.files {
             assert!(!root.join(path).exists());
@@ -672,7 +705,7 @@ mod tests {
         let result = std::panic::catch_unwind(|| execute_with(&root, &plan, |_| panic!("simulated termination")));
         assert!(result.is_err());
         let loaded = super::super::load(&root).unwrap();
-        assert!(loaded.problems().iter().any(|problem| problem.contains("Pending part-deletion recovery")));
+        assert!(loaded.problems().iter().any(|problem| problem.contains("Pending item-deletion recovery")));
         let recovery = std::fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -721,12 +754,85 @@ mod tests {
             assert!(error.contains("Recovery folder retained"));
             assert!(error.contains(recovery.to_str().unwrap()));
             assert_eq!(super::super::read_documents(&root).unwrap().0, before);
-            assert!(super::super::load(&root).unwrap().problems().iter().any(|problem| problem.contains("Pending part-deletion recovery")));
+            assert!(super::super::load(&root).unwrap().problems().iter().any(|problem| problem.contains("Pending item-deletion recovery")));
             if marker_failure {
                 assert!(recovery.join("library.json").is_dir());
             } else {
                 assert_eq!(std::fs::read_to_string(recovery.join("external-note")).unwrap(), "preserved external contents");
             }
         }
+    }
+    /// Publish two revisions of one original symbol and a generic part. With `uses_symbol` the
+    /// part references the symbol's second revision; otherwise it has no symbol. Returns the
+    /// symbol and part keys.
+    #[allow(clippy::unwrap_used)]
+    fn symbol_fixture(uses_symbol: bool) -> (tempfile::TempDir, PathBuf, Key, Key) {
+        use pcbcraft_engine::authoring::{Item, Kind as EditorKind, publishing::prepare as prepare_item};
+        use pcbcraft_engine::library::sources::Kind;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let manifest = pcbcraft_engine::authoring::publishing::new_library("symbol-delete", "Symbol delete", "MIT OR Apache-2.0").unwrap();
+        super::super::publishing::create(&root, &manifest).unwrap();
+        let on_disk = || super::super::load(&root).unwrap();
+        let item = Arc::new(Item::new(EditorKind::Symbol).unwrap());
+        for latest in [0, 1] {
+            let prepared = prepare_item(item.clone(), &manifest, latest, Some(latest), false).unwrap().in_library(&on_disk()).unwrap();
+            super::super::publishing::publish(&root, &prepared).unwrap();
+        }
+        let symbol = on_disk().items().iter().find(|item| item.key.kind == Kind::Symbol && item.key.revision == 2).unwrap().key.clone();
+        let reference = uses_symbol.then(|| Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: 2 });
+        let mut catalog = Catalog::bundled();
+        catalog.install("local", Arc::new(on_disk())).unwrap();
+        let part = Session::new(Record::new_part(reference).unwrap(), false)
+            .unwrap()
+            .prepare(&catalog, &manifest, 0, false, false)
+            .unwrap()
+            .in_library(&on_disk())
+            .unwrap();
+        super::super::publishing::publish(&root, &part).unwrap();
+        let r = part.reference();
+        (temp, root, symbol, Key { library: r.library, id: r.id, revision: r.revision, kind: Kind::Part })
+    }
+    /// An unreferenced symbol is removed with all its revisions; the part stays (#707).
+    #[test]
+    fn unreferenced_symbol_deletion_removes_every_revision() {
+        let (_temp, root, symbol, part) = symbol_fixture(false);
+        let plan = prepare(&root, &symbol).unwrap();
+        assert_eq!(plan.removal.files.len(), 2);
+        assert_eq!(plan.removal.noun(), "symbol");
+        let after = execute_with(&root, &plan, |archive| std::fs::remove_dir_all(archive).map_err(|e| e.to_string())).unwrap();
+        assert!(after.items().iter().all(|item| item.key.id != symbol.id || item.key.kind != symbol.kind));
+        assert!(after.items().iter().any(|item| item.key == part));
+    }
+    /// A part in the same library, or in another loaded library, that references the symbol
+    /// blocks its deletion and is named in the error; nothing is moved (#707).
+    #[test]
+    fn parts_in_any_loaded_library_block_symbol_deletion() {
+        let (temp, root, symbol, _) = symbol_fixture(true);
+        let before = super::super::read_documents(&root).unwrap().0;
+        let error = prepare(&root, &symbol).unwrap_err();
+        assert!(error.contains("referenced by parts"), "{error}");
+        assert_eq!(super::super::read_documents(&root).unwrap().0, before);
+
+        // The referencing part lives in a second loaded library; the symbol's own folder is clean.
+        let (_temp, clean_root, clean_symbol, _) = symbol_fixture(false);
+        let mut catalog = Catalog::bundled();
+        catalog.install("local", Arc::new(super::super::load(&clean_root).unwrap())).unwrap();
+        let removal = catalog.item_removal("local", &clean_symbol).unwrap();
+        let manifest = pcbcraft_engine::authoring::publishing::new_library("other-symbol-user", "Other", "MIT OR Apache-2.0").unwrap();
+        let other = temp.path().join("other");
+        super::super::publishing::create(&other, &manifest).unwrap();
+        let reference = Reference { library: clean_symbol.library.clone(), id: clean_symbol.id.clone(), revision: 1 };
+        let mut record = Record::new_part(Some(reference)).unwrap();
+        let Record::Part(part) = &mut record else { panic!() };
+        part.name = "Uses the symbol".into();
+        let publication = Session::new(record, false).unwrap().prepare(&catalog, &manifest, 0, false, false).unwrap();
+        super::super::publishing::publish(&other, &publication).unwrap();
+        catalog.install("other", Arc::new(super::super::load(&other).unwrap())).unwrap();
+        let error = catalog.check_item_removal(&removal).unwrap_err();
+        assert!(error.contains("Uses the symbol") && error.contains("other-symbol-user"), "{error}");
+        assert!(catalog.item_removal("local", &clean_symbol).unwrap_err().contains("referenced by parts"));
+        // Disk preparation sees only its own folder, so the catalog check is what blocks here.
+        assert!(prepare(&clean_root, &clean_symbol).is_ok());
     }
 }

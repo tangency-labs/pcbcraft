@@ -459,6 +459,53 @@ mod tests {
         assert_eq!(graph.endpoints, built.endpoints);
     }
 
+    /// The shared builder preserves child-port aliases, terminals and isolated labels on a
+    /// warm snapshot, so native validation and sheet overview resolve the same anchors.
+    #[test]
+    fn warm_overview_reuses_endpoint_index_with_anchor_parity() -> Result<(), String> {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": false})).map_err(|err| err.to_string())?;
+        let root = session.project().ok_or("missing project")?.sheet_target();
+        apply(&mut session, crate::hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Power","x_nm":50_800_000,"y_nm":25_400_000}));
+        let child = session.project().ok_or("missing project")?.sheets().nth(1).ok_or("missing child sheet")?.target;
+        apply(&mut session, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"BUS","direction":"input","x_nm":0,"y_nm":0}));
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":root.id(),"name":"LOCAL","style":"local","x_nm":200_000_000,"y_nm":0}));
+        apply(&mut session, PLACE_RESISTOR, json!({"sheet":root.id(),"x_nm":0,"y_nm":0}));
+        let project = session.project().ok_or("missing project")?;
+        let own = project.for_sheet(root).ok_or("missing root sheet")?;
+        let block = own.sheet_symbols().first().ok_or("missing child block")?;
+        let parent_pin = own.sheet_pins(block).next().ok_or("missing parent pin")?;
+        let port_id = parent_pin.label.id;
+        let resistor = own.symbols().first().ok_or("missing resistor")?;
+        let terminal = resistor.terminals().into_iter().next().ok_or("missing terminal")?;
+        let pin = resistor.pins().into_iter().next().ok_or("missing pin")?;
+        let bend = crate::schematic::Point { x_nm: pin.x_nm, y_nm: parent_pin.at.y_nm };
+        let symbol = resistor.id();
+        let label_id = own.net_labels().first().ok_or("missing local label")?.id;
+        apply(
+            &mut session,
+            DRAW_WIRE,
+            json!({"sheet":root.id(),"from":{"symbol":symbol,"terminal":"1"},"to":{"sheet_pin":format!("label-{port_id}")},"bends":[bend]}),
+        );
+        let project = session.project().ok_or("missing project")?;
+        let connectivity = project.borrowed_electrical_connectivity();
+        let port = WireEndpoint::Label(port_id);
+        let terminal = WireEndpoint::Terminal(terminal);
+        let cached = connectivity.overview_net_index(port).ok_or("port is not connected")?;
+        assert_eq!(connectivity.overview_net_index(terminal), Some(cached));
+
+        let overview = Graph::build(project)?;
+        assert!(std::ptr::eq(connectivity, project.borrowed_electrical_connectivity()));
+        let port_anchor = overview.endpoint_anchor(child, port).ok_or("missing child port anchor")?;
+        let terminal_anchor = overview.endpoint_anchor(root, terminal).ok_or("missing terminal anchor")?;
+        let label_anchor = overview.endpoint_anchor(root, WireEndpoint::NetLabel(label_id)).ok_or("missing label anchor")?;
+        assert_eq!(overview.endpoint_anchor(root, WireEndpoint::SheetPin(port_id)), Some(port_anchor));
+        let connected = overview.network(port_anchor).ok_or("missing port network")?;
+        assert_eq!(overview.network(terminal_anchor), Some(connected));
+        assert_ne!(overview.network(label_anchor), Some(connected));
+        Ok(())
+    }
+
     /// A new connected group copies its connectivity names one per step: no step adds more
     /// than one name, and the built graph keeps every name.
     #[test]
