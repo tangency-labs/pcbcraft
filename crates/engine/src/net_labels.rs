@@ -229,7 +229,6 @@ impl Project {
         // One representative marker per coordinate is enough: coincident markers join it below.
         let mut by_xy = BTreeMap::new();
         let mut by_yx = BTreeMap::new();
-        let mut unjoined: BTreeMap<WireEndpoint, Vec<WireEndpoint>> = BTreeMap::new();
         let mut local = BTreeMap::new();
         for label in self.hierarchical_labels() {
             let end = WireEndpoint::Label(label.id);
@@ -256,12 +255,7 @@ impl Project {
             // wire crossings have no electrical effect away from these authored anchors.
             let representative = *by_xy.entry((at.x_nm, at.y_nm)).or_insert(end);
             if representative != end {
-                if contacts.contains_key(&(at.x_nm, at.y_nm)) {
-                    links.push([end, representative]);
-                } else {
-                    // Coincidence alone does not connect two named markers on empty space.
-                    unjoined.entry(representative).or_default().push(end);
-                }
+                links.push([end, representative]);
             } else {
                 by_yx.insert((at.y_nm, at.x_nm), end);
                 if let Some(ends) = contacts.get(&(at.x_nm, at.y_nm)) {
@@ -272,19 +266,13 @@ impl Project {
         if by_xy.is_empty() {
             return;
         }
-        let mut join_route = |end, target| {
-            links.push([end, target]);
-            if let Some(others) = unjoined.remove(&end) {
-                links.extend(others.into_iter().map(|other| [end, other]));
-            }
-        };
         for wire in self.wires() {
             let route = self.wire_path(wire);
             let target = wire.endpoints()[0];
             if let Some(first) = route.first()
                 && let Some(&end) = by_xy.get(&(first.x_nm, first.y_nm))
             {
-                join_route(end, target);
+                links.push([end, target]);
             }
             for segment in route.windows(2) {
                 let (a, b) = (segment[0], segment[1]);
@@ -296,7 +284,7 @@ impl Project {
                     continue;
                 };
                 for (_, &end) in index.range((line, lo)..=(line, hi)) {
-                    join_route(end, target);
+                    links.push([end, target]);
                 }
             }
         }
