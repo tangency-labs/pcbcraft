@@ -909,8 +909,9 @@ fn set_min_width(s: &mut Session, width_nm: i64) {
 }
 
 /// #855: a short foreign track parallel to a zone edge, with its clearance edge exactly on that
-/// edge, so its round ends touch the outline tangentially. DRC passes the fill and export
-/// refuses it; a 0.1 mm minimum width removes the cusps, and the same board then exports.
+/// edge, so its round ends touch the outline tangentially. DRC's export check reports the cusps
+/// and export refuses them; with a 0.1 mm minimum width export trims them, so DRC reports
+/// nothing and the same board exports, while the stored fill keeps them.
 #[test]
 fn a_minimum_width_lets_a_fill_touching_a_clearance_tangentially_export() {
     let mut s = notched_board();
@@ -925,34 +926,81 @@ fn a_minimum_width_lets_a_fill_touching_a_clearance_tangentially_export() {
     s.apply(ADD_ZONE, &json!({"target":pad_target(&s, true),"layer":front,"points":points,"options":options,"expected_revision":s.revision()}))
         .unwrap();
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert!(!fabrication_findings(&s).is_empty(), "DRC reports what export refuses");
     assert!(s.export_fabrication(&json!({})).is_err());
+    let untrimmed: Vec<_> = view(&s).filled_zones().unwrap().unwrap().zones[0].islands.iter().map(|island| island.region.clone()).collect();
 
     set_min_width(&mut s, 100_000);
-    let v = view(&s);
-    let fill = v.filled_zones().unwrap().unwrap();
-    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
-    assert!(!fill.zones[0].islands.is_empty());
-    s.export_fabrication(&json!({})).unwrap();
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    let stored: Vec<_> = fill.zones[0].islands.iter().map(|island| island.region.clone()).collect();
+    assert_eq!(stored, untrimmed, "refill keeps the fill as computed");
+    assert!(fabrication_findings(&s).is_empty(), "{:#?}", fabrication_findings(&s));
+    let report = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    assert!(report["fabrication"].get("trimmed_islands").is_none(), "{}", report["fabrication"]["trimmed_islands"]);
 }
 
-/// The 500 nm strip of the refusal test above is a neck narrower than the minimum width, so
-/// the fill drops it and the board exports; the wide copper on either side remains.
+/// The 500 nm strip of the refusal test above is a neck narrower than the minimum width. The
+/// stored fill and the editor keep it; export leaves it out of the copper file, keeps the wide
+/// copper on either side, and DRC's export check passes the board.
 #[test]
-fn a_minimum_width_removes_a_strip_export_would_refuse() {
-    let mut s = notched_board();
-    let front = copper_layers(&s)[0];
-    let v = view(&s);
-    let margin = v.effective_rules().values.clearance_nm + crate::board::fill::CLEARANCE_RESERVE_NM;
-    let width = v.tracks()[0].width_nm;
-    let x = 4 * MM + width + 2 * margin + 500;
-    route(&mut s, front, &[at(x, 0), at(x, 10 * MM)]).unwrap();
-    add_pours(&mut s, Connection::Solid, true);
+fn a_minimum_width_trims_a_strip_export_would_refuse() {
+    let (mut s, front, edge) = strip_board(500);
+    assert_eq!(fabrication_findings(&s).len(), 1);
     assert!(s.export_fabrication(&json!({})).is_err());
-    let strip = at(4 * MM + width / 2 + margin + 250, 5 * MM);
+    let strip = at(edge + 250, 5 * MM);
+    let wide = at(20 * MM, 30 * MM);
     set_min_width(&mut s, 100_000);
     let fill = view(&s).filled_zones().unwrap().unwrap();
     let front_islands: Vec<_> = fill.zones.iter().filter(|zone| zone.layer == front).flat_map(|zone| &zone.islands).collect();
-    assert!(front_islands.iter().all(|island| island.region.contains([strip.x_nm, strip.y_nm]).unwrap() != Some(true)));
-    assert!(front_islands.iter().any(|island| island.region.contains([20 * MM, 30 * MM]).unwrap() == Some(true)));
-    s.export_fabrication(&json!({})).unwrap();
+    let stored = |p: Point| front_islands.iter().any(|island| island.region.contains([p.x_nm, p.y_nm]).unwrap() == Some(true));
+    assert!(stored(strip), "the editor still shows the strip");
+    assert!(stored(wide));
+    assert!(fabrication_findings(&s).is_empty(), "{:#?}", fabrication_findings(&s));
+
+    let output = view(&s).fabrication().unwrap();
+    let frame = output.origin.frame();
+    let (pours, _) = read_copper(&s, &copper(&output.files, true), frame);
+    let written = |p: Point| {
+        let p = frame.to_output(p);
+        pours.iter().any(|(contours, _)| inside(contours, [p.x_nm as f64, p.y_nm as f64]))
+    };
+    assert!(!written(strip), "the exported zone has no strip");
+    assert!(written(wide));
+    assert!(output.trimmed_islands.is_empty(), "a trimmed neck leaves no island out: {:?}", output.trimmed_islands);
+}
+
+/// A zone with no part as wide as its minimum width keeps its island in the stored fill, but
+/// export leaves it out and reports it with the zone, net, layer, location and area.
+#[test]
+fn export_reports_an_island_the_minimum_width_leaves_out() {
+    let mut s = notched_board();
+    let back = copper_layers(&s)[1];
+    let points = [(19_000, 30_000), (21_000, 30_000), (21_000, 30_050), (19_000, 30_050)].map(|(x, y)| at(x * 1_000, y * 1_000));
+    let options = Options { connection: Connection::Solid, min_width_nm: 100_000, ..Options::default() };
+    let target = pad_target(&s, true);
+    s.apply(ADD_ZONE, &json!({"target":target,"layer":back,"points":points,"options":options,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let v = view(&s);
+    let zone = v.zones()[0].clone();
+    let fill = v.filled_zones().unwrap().unwrap();
+    assert_eq!(fill.zones[0].islands.len(), 1, "the stored fill keeps the narrow island");
+    let layer = v.layers().into_iter().find(|layer| layer.id == back).unwrap().name;
+    assert!(fabrication_findings(&s).is_empty(), "{:#?}", fabrication_findings(&s));
+
+    let report = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    let trimmed = report["fabrication"]["trimmed_islands"].as_array().unwrap();
+    let [island] = trimmed.as_slice() else { panic!("{trimmed:?}") };
+    assert_eq!(island["zone"], json!(zone.id));
+    assert_eq!(island["net"], json!(zone.net));
+    assert_eq!(island["layer"], json!(back));
+    assert!((island["at"]["x_nm"].as_i64().unwrap() - 20 * MM).abs() < 1_000, "{island}");
+    assert!((island["at"]["y_nm"].as_i64().unwrap() - 30_025_000).abs() < 1_000, "{island}");
+    assert!(island["area_nm2"].as_u64().unwrap() > 0);
+    let message = island["message"].as_str().unwrap();
+    for part in [layer.as_str(), &zone.id.to_string(), "0.1000 mm", "The editor still shows it."] {
+        assert!(message.contains(part), "{message} names {part:?}");
+    }
+    let files = report["fabrication"]["files"].as_array().unwrap();
+    let bottom = files.iter().find(|file| file["name"].as_str().unwrap().ends_with("-Bottom.gbr")).unwrap();
+    assert!(!bottom["contents"].as_str().unwrap().contains("G36*"), "the island is not written");
 }

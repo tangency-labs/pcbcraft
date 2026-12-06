@@ -1348,9 +1348,10 @@ fn minimum_width_of_zero_changes_nothing() {
     assert_eq!(islands, material.islands().collect::<Vec<_>>());
 }
 
-/// A thermal zone whose minimum width exceeds its spoke width loses every spoke, so its pads
-/// stay unconnected exactly as with no connection; the setting is still accepted, and fill
-/// inspection warns with a stable reason code. Spokes as wide as the width give no warning.
+/// A thermal zone whose minimum width exceeds its spoke width loses every spoke at fabrication
+/// export, so its pads would be unconnected on the board; the setting is still accepted, the
+/// stored fill keeps the spokes, and fill inspection warns with a stable reason code. Spokes as
+/// wide as the width give no warning.
 #[test]
 fn minimum_width_above_the_spoke_width_warns_that_spokes_are_removed() {
     use crate::board::zones::{SET_ZONE, SettingWarning};
@@ -1368,7 +1369,7 @@ fn minimum_width_above_the_spoke_width_warns_that_spokes_are_removed() {
     s.apply(SET_ZONE, &json!({"zone":zone.id,"options":narrow,"expected_revision":s.revision()})).unwrap();
     let v = view(&s);
     let filled = compute(v).unwrap();
-    assert_eq!(v.ratsnest_with_copper(&filled.copper).unwrap().lines.len(), v.ratsnest().unwrap().lines.len());
+    assert!(v.ratsnest_with_copper(&filled.copper).unwrap().lines.len() < v.ratsnest().unwrap().lines.len(), "the editor's fill keeps its spokes");
     let report = s.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
     let warning = &report["zone_fill"]["result"]["zones"][0]["warnings"][0];
     assert_eq!(warning["reason"], "min_width_exceeds_spoke_width");
@@ -1419,4 +1420,24 @@ fn minimum_width_storage_round_trips_and_is_refused_in_other_formats() {
 
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":zone.options,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
+}
+
+/// Interactive refill does not apply the minimum width: with a width that would cut every
+/// thermal spoke and round every convex corner, the computed fill is identical, island by
+/// island, to the fill without it, and no island is removed for it. Only fabrication output
+/// and DRC's export check trim, so refill costs the same with the option on.
+#[test]
+fn refill_keeps_the_fill_untrimmed_with_a_minimum_width() {
+    use crate::board::zones::SET_ZONE;
+    let mut s = fixture(Connection::Thermal, 0);
+    let regions = |s: &Session| -> Vec<Vec<Regions>> {
+        compute(view(s)).unwrap().zones.iter().map(|zone| zone.islands.iter().map(|island| island.region.clone()).collect()).collect()
+    };
+    let plain = regions(&s);
+    let zone = view(&s).zones()[0].clone();
+    let options = Options { min_width_nm: 400_000, ..zone.options.clone() };
+    s.apply(SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(regions(&s), plain);
+    let fill = compute(view(&s)).unwrap();
+    assert!(fill.zones.iter().flat_map(|zone| &zone.removed).all(|removed| removed.reason != RemovalReason::MinimumWidth));
 }

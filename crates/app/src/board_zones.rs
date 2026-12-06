@@ -218,12 +218,14 @@ pub(super) fn properties(
     })
 }
 
-/// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
+/// The optional fill minimum width, applied by fabrication export and not by refill, as the
+/// checkbox's hover text says: a checkbox enables it with a 0.1 mm starting value, and
 /// the length field then edits it within the shared dimension bounds. Clearing the checkbox
 /// stores 0, which turns the option off. Returns whether either control changed the width.
 fn minimum_width(ui: &mut egui::Ui, zone: uuid::Uuid, handle: &str, width_nm: &mut i64, unit: pcbcraft_chrome::units::Unit, revision: u64) -> bool {
     let mut enabled = *width_nm != 0;
-    let toggle = controls::checkbox(ui, &mut enabled, "Minimum width");
+    let toggle = controls::checkbox(ui, &mut enabled, "Minimum width")
+        .on_hover_text("Fabrication export trims copper narrower than this. The editor shows the fill untrimmed.");
     automation::publish(ui, &toggle, format!("{handle}:minimum_width_enabled"));
     if !enabled {
         *width_nm = 0;

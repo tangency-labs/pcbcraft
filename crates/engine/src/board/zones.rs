@@ -69,9 +69,10 @@ pub struct Options {
     /// Remove filled islands that touch no pad, via or track of the zone's net.
     #[serde(default)]
     pub remove_unconnected_islands: bool,
-    /// Minimum copper width of the fill in nanometres; 0 (the default, omitted when saved)
-    /// keeps every feature. When set, the fill drops necks, slivers and spikes narrower than
-    /// this width, and islands with no part at least this wide.
+    /// Minimum copper width of the fabricated fill in nanometres; 0 (the default, omitted when
+    /// saved) keeps every feature. When set, fabrication export and DRC's export check trim
+    /// necks, slivers and spikes narrower than this width, and islands with no part at least
+    /// this wide; the stored fill and the editor keep them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_width_nm: i64,
 }
@@ -118,7 +119,7 @@ impl Options {
 
     /// Non-blocking advice about valid settings that probably do not do what the user wants.
     /// A thermal zone whose minimum width exceeds its spoke width loses every spoke to the
-    /// width opening, so its thermal pads end up unconnected. Valid settings are still
+    /// width trim at fabrication export, so its thermal pads end up unconnected on the board. Valid settings are still
     /// accepted and filled as authored; an empty list means nothing to report.
     pub fn warnings(&self) -> Vec<SettingWarning> {
         let mut found = Vec::new();
@@ -133,7 +134,8 @@ impl Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingWarning {
-    /// The minimum width is larger than the thermal spoke width, so the fill removes every spoke.
+    /// The minimum width is larger than the thermal spoke width, so fabrication export removes
+    /// every spoke.
     MinWidthExceedsSpokeWidth,
 }
 
@@ -141,7 +143,7 @@ impl SettingWarning {
     /// A short, human-readable explanation shown beside the setting and in fill inspection.
     pub fn message(self) -> &'static str {
         match self {
-            Self::MinWidthExceedsSpokeWidth => "Minimum width is larger than the spoke width, so the fill removes every thermal spoke.",
+            Self::MinWidthExceedsSpokeWidth => "Minimum width is larger than the spoke width, so fabrication export removes every thermal spoke.",
         }
     }
 }

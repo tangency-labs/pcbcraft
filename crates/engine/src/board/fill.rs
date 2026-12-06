@@ -86,7 +86,8 @@ pub enum RemovalReason {
     MinimumArea,
     /// Touches no pad, via or track of the zone's net.
     Unconnected,
-    /// No part of the island is as wide as the zone's minimum width.
+    /// No part of the island is as wide as the zone's minimum width. Only fabrication output
+    /// trims to that width, so a stored fill never reports this reason.
     MinimumWidth,
 }
 
@@ -373,10 +374,10 @@ fn zone_fill(
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
         ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
-    let (islands, narrow) = open_to_width(&material, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;
-    result.dropped += narrow.len();
-    result.removed.extend(narrow);
-    for island in islands {
+    // The zone's minimum width is not applied here: interactive refill keeps the fill as
+    // computed, and fabrication output and its design-check preflight trim each island with
+    // [`open_to_width`] on the geometry they write or check.
+    for island in material.islands() {
         check_cancel(canceled)?;
         let mut contacts = Vec::new();
         let bounds = island.bounds_nm().ok_or("Retained island has no bounds.")?;
@@ -424,6 +425,9 @@ fn zone_fill(
 /// Islands with no part at least `width_nm` wide vanish and are returned as removed, with
 /// their area and bounds before the opening. A width of 0 returns the islands unchanged.
 ///
+/// The stored fill is never opened: fabrication export and the design check's export preflight
+/// call this on each retained island, so both see the same trimmed copper.
+///
 /// # Errors
 /// Returns a kernel refusal or cancellation; no partially opened material is returned.
 fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
@@ -452,6 +456,22 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
         }
     }
     Ok((kept, removed))
+}
+
+/// The copper fabrication output writes for one retained island of a zone whose minimum width
+/// is `width_nm`: the island itself, borrowed, when the width is 0; otherwise the pieces of its
+/// opening by [`open_to_width`], which may be several (a cut neck) or none (an island with no
+/// part that wide). Export and the design check's export preflight both call this, so they
+/// check and write the same copper; the stored fill and the editor keep the untrimmed island.
+///
+/// # Errors
+/// Returns the offset kernel's refusal; no partially trimmed copper is returned.
+pub(crate) fn fabrication_copper(island: &Regions, width_nm: i64) -> Result<std::borrow::Cow<'_, [Regions]>, String> {
+    if width_nm == 0 {
+        return Ok(std::borrow::Cow::Borrowed(std::slice::from_ref(island)));
+    }
+    let (pieces, _) = open_to_width(island, width_nm, None).map_err(|error| format!("Could not trim zone copper to its minimum width: {error}"))?;
+    Ok(std::borrow::Cow::Owned(pieces))
 }
 
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;
@@ -617,9 +637,10 @@ fn tighter_zone_violation(a: &Regions, b: &Regions, clearance_nm: i64) -> Result
 
 /// Keep analytic findings and the corresponding physical connectivity in one captured result.
 /// A failed fill yields an unavailable-zone finding and no conductive fallback material. Each
-/// retained island also goes through fabrication's Gerber contour conversion in the placement
-/// origin's frame; an island export would refuse becomes a [`ProblemKind::Fabrication`]
-/// finding at the offending feature or the centre of the island's bounds.
+/// retained island, trimmed to its zone's minimum width as export trims it, also goes through
+/// fabrication's Gerber contour conversion in the placement origin's frame; copper export would
+/// refuse becomes a [`ProblemKind::Fabrication`] finding at the offending feature or the centre
+/// of the piece's bounds.
 pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
@@ -684,8 +705,10 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         }
                     }
                 }
-                // Check the same island conversion export uses in this frame.
-                if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
+                // Check the same copper and conversion export uses in this frame: the island
+                // trimmed to the zone's minimum width, if it has one.
+                let written = fabrication_copper(&island.region, authored.options.min_width_nm)?;
+                for refusal in written.iter().filter_map(|piece| super::fabrication::check_pour_island(piece, frame).err()) {
                     problems.push(Problem {
                         kind: ProblemKind::Fabrication,
                         zone: zone.id,

@@ -85,9 +85,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let drc = view.check_design(view.effective_rules().values);
     let drc_ms = start.elapsed().as_secs_f64() * 1e3;
+    // Optional: time one fabrication export of the filled board, which trims zones that set a
+    // minimum width. A refusal is recorded as text rather than failing the run.
+    let export = if std::env::var_os("ZONE_EXPORT").is_some() {
+        let start = Instant::now();
+        let result = view.fabrication();
+        let export_ms = start.elapsed().as_secs_f64() * 1e3;
+        Some(match result {
+            Ok(fabrication) => json!({"export_ms":export_ms,"files":fabrication.files.len(),"trimmed_islands":fabrication.trimmed_islands.len()}),
+            Err(refusal) => json!({"export_ms":export_ms,"refused":refusal}),
+        })
+    } else {
+        None
+    };
     let report = json!({"debug_assertions":cfg!(debug_assertions),"fixture":path,"samples":samples,
         "footprints":view.footprints().count(),"pads":view.footprints().map(|f|f.pads.len()).sum::<usize>(),
-        "tracks":view.tracks().len(),"vias":view.vias().len(),"drc_ms":drc_ms,"drc_counts":drc.counts,
+        "tracks":view.tracks().len(),"vias":view.vias().len(),"drc_ms":drc_ms,"drc_counts":drc.counts,"export":export,
         "unchanged_native_and_revision":true});
     fs::write(output, serde_json::to_vec_pretty(&report)?)?;
     println!("{report}");
