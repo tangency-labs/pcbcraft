@@ -218,6 +218,20 @@ pub struct BoardFragment {
     vias: Vec<Via>,
 }
 
+/// Non-persisted engine result for authored relations omitted from native board clipboard data.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ClipboardNotice {
+    RelationsNotCarried { count: usize },
+}
+
+/// Native text and its optional advisory; the advisory is never encoded in the fragment.
+#[derive(Debug)]
+pub(crate) struct ClipboardResult {
+    pub(crate) text: String,
+    pub(crate) notice: Option<ClipboardNotice>,
+}
+
 /// A disposable physical preview caches the logical/package candidate once. Moving its ghost
 /// allocates no identities, recomputes no board acceptance and grants no commit authority.
 #[derive(Clone, Debug)]
@@ -378,7 +392,8 @@ impl BoardFragment {
     /// Capture selected physical objects plus their exact placed packages and closed logical
     /// component scope. Circuit fragments retain source sheet identities; no flattening is implicit.
     /// Selections containing zones and boards with unsupported copper are refused in full.
-    /// Cut also refuses marked test points.
+    /// Cut also refuses marked test points and vias with their own protection, which no board
+    /// clipboard format carries; Copy drops via protection instead.
     pub fn capture(project: &Project, selection: &BoardSelection, cut: bool) -> Result<Self, CommandError> {
         if !selection.zones.is_empty() {
             return Err(invalid("Zone clipboard copying is not supported yet. Deselect zones before copying or cutting."));
@@ -390,7 +405,7 @@ impl BoardFragment {
             project.board.footprints().iter().filter(|f| selection.footprints.contains(&format!("footprint-{}", f.id))).cloned().collect();
         let drawings: Vec<_> = view.drawings().into_iter().filter(|d| selection.drawings.contains(&d.id)).collect();
         let tracks: Vec<_> = view.tracks().iter().filter(|t| selection.tracks.contains(&t.id)).cloned().collect();
-        let vias: Vec<_> = view.vias().iter().filter(|v| selection.vias.contains(&v.id)).cloned().collect();
+        let mut vias: Vec<_> = view.vias().iter().filter(|v| selection.vias.contains(&v.id)).cloned().collect();
         if selection.is_empty()
             || footprints.len() != selection.footprints.len()
             || drawings.len() != selection.drawings.len()
@@ -401,6 +416,14 @@ impl BoardFragment {
         }
         if cut && (footprints.iter().any(|footprint| !footprint.test_points.is_empty()) || vias.iter().any(|via| !via.test_points.is_empty())) {
             return Err(invalid("Cut would discard test-point marks. Use Move to relocate marked objects."));
+        }
+        if cut && vias.iter().any(|via| via.protection.is_some()) {
+            return Err(invalid("Cut would discard via protection. Use Move to relocate protected vias."));
+        }
+        // No board clipboard format carries via protection yet: copies follow the destination's
+        // board default rather than writing a field older readers would refuse.
+        for via in &mut vias {
+            via.protection = None;
         }
         let components: BTreeSet<_> = footprints.iter().filter_map(Footprint::schematic_owner).collect();
         if footprints.iter().any(|footprint| footprint.schematic_owner().is_none()) {
@@ -600,6 +623,9 @@ impl BoardFragment {
         }
         for via in &envelope.vias {
             via.validate().map_err(invalid)?;
+            if via.protection.is_some() {
+                return Err(invalid("via protection is not supported by the board clipboard format"));
+            }
             if !uuids.insert(via.id) {
                 return Err(invalid("duplicate copied via"));
             }
@@ -925,20 +951,31 @@ impl Session {
         Ok((project, target, selection))
     }
     /// Export a revision-bound, explicitly addressed physical selection without an edit.
-    pub(crate) fn copy_board(&self, params: &Value) -> Result<String, CommandError> {
+    pub(crate) fn copy_board(&self, params: &Value) -> Result<ClipboardResult, CommandError> {
         crate::check_params(crate::command(COPY).ok_or_else(|| invalid("copy command unavailable"))?, params)?;
         let (project, _, selection) = self.board_clipboard_selection(params)?;
-        BoardFragment::capture(project, &selection, false)?.to_text()
+        Self::board_clipboard_result(project, &selection, false)
     }
     /// Encode and check the clipboard text before deleting anything, even for callers that only
     /// ask for the revision. Report the single edit only after the deletion is adopted.
-    pub(crate) fn cut_board(&mut self, params: &Value) -> Result<String, CommandError> {
+    pub(crate) fn cut_board(&mut self, params: &Value) -> Result<ClipboardResult, CommandError> {
         self.validate_project_command(CUT, params)?;
         let (project, target, selection) = self.board_clipboard_selection(params)?;
-        let text = BoardFragment::capture(project, &selection, true)?.to_text()?;
+        let result = Self::board_clipboard_result(project, &selection, true)?;
         self.publish_board_deletion(target, selection)?;
         self.report_committed(CUT, params);
-        Ok(text)
+        Ok(result)
+    }
+    /// Report only omitted rows relevant to this validated fragment; do not add a format field.
+    fn board_clipboard_result(project: &Project, selection: &BoardSelection, cut: bool) -> Result<ClipboardResult, CommandError> {
+        let fragment = BoardFragment::capture(project, selection, cut)?;
+        let notice = project.board.relations.as_ref().and_then(|rows| {
+            let carries_outline = project.board.placement_origin.as_ref().is_some_and(|o| o.anchor == super::origin::Anchor::OutlineLowerLeft)
+                && fragment.layers.iter().any(|l| l.purpose == LayerPurpose::Outline && fragment.drawings.iter().any(|d| d.layer == l.id));
+            let count = rows.omitted_by_copy(&selection.footprints, carries_outline);
+            (count != 0).then_some(ClipboardNotice::RelationsNotCarried { count })
+        });
+        Ok(ClipboardResult { text: fragment.to_text()?, notice })
     }
     /// Remove a selection without producing clipboard text or applying the clipboard byte limit.
     pub(crate) fn delete_board_items(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -956,6 +993,7 @@ impl Session {
             project: self.snapshot(),
             revision: self.revision,
             history_root_revision: self.history_root_revision,
+            relation_stage: super::relations::RelationStage::Raw,
             ..Self::default()
         };
         if !selection.footprints.is_empty() {

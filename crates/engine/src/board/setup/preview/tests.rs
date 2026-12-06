@@ -1,6 +1,7 @@
 //! Synthetic setup reviews through shared commands and the production codecs.
 use super::*;
-use crate::{ADD_TRACKS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, SET_BOARD_SETUP, persistence};
+use crate::{ADD_TRACKS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, SET_BOARD_SETUP, SessionScope, edits, persistence};
+use std::sync::Mutex;
 
 /// Configure a fresh synthetic board through the shared command path.
 fn session() -> Session {
@@ -290,6 +291,151 @@ fn setup_tokens_bind_candidate_and_opening_and_are_single_use() {
     unavailable(s.apply(SET_BOARD_SETUP, &json!({"setup":unchanged,"plan_token":report["plan_token"],"expected_revision":s.revision()})), "unknown");
 }
 
+/// Distinguish a host refusal from ordinary command validation failures.
+#[derive(Debug, PartialEq, Eq)]
+enum HostError {
+    Command(CommandError),
+    Refused,
+}
+
+impl From<CommandError> for HostError {
+    fn from(error: CommandError) -> Self {
+        Self::Command(error)
+    }
+}
+
+/// Capture the exact edit record that a recovery observer receives.
+#[derive(Debug, Default)]
+struct EditLog(Mutex<Vec<edits::CommittedEdit>>);
+
+impl edits::EditObserver for EditLog {
+    fn opened(&self, _: Arc<Project>) {}
+
+    fn committed(&self, edit: edits::CommittedEdit) {
+        self.0.lock().unwrap().push(edit);
+    }
+}
+
+/// Refusing a prepared setup preserves the current review and both histories. Retrying with
+/// authority publishes once, notifies the observer with normal command parameters, and Undoes.
+#[test]
+fn setup_commit_gate_preserves_state_on_refusal_and_reports_success_once() {
+    let mut s = session();
+    s.apply("project.rename", &json!({"name":"Redo target"})).unwrap();
+    s.apply("edit.undo", &json!({})).unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let candidate = reduced(&s);
+    let report = preview(&mut s, candidate.clone(), false);
+    assert_eq!(report["can_apply"], true);
+    let token = s.board_setup_preview().unwrap().plan_token;
+    let revision = s.revision();
+    let inspection = s.inspect();
+    assert_eq!(inspection["can_redo"], true);
+    let params = json!({"setup":candidate,"plan_token":token,"expected_revision":revision});
+    let log = Arc::new(EditLog::default());
+    s.observe_edits(Some(log.clone()));
+
+    assert_eq!(s.apply_board_setup_with_commit(&params, || Err(HostError::Refused)), Err(HostError::Refused));
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), inspection);
+    assert_eq!(s.board_setup_preview().unwrap().plan_token, token);
+    assert!(log.0.lock().unwrap().is_empty());
+
+    let mut granted = false;
+    let applied = s.apply_board_setup_with_commit(&params, || {
+        assert!(log.0.lock().unwrap().is_empty());
+        granted = true;
+        Ok::<_, HostError>(())
+    });
+    assert!(granted);
+    assert_eq!(applied, Ok(revision + 1));
+    let published = s.snapshot().unwrap();
+    assert_eq!(json!(published.board_setup().unwrap()), candidate);
+    assert!(s.board_setup_preview().is_none());
+    assert!(!s.available("edit.redo"));
+    {
+        let edits = log.0.lock().unwrap();
+        let [edit] = edits.as_slice() else { panic!("expected one committed edit, got {edits:?}") };
+        assert_eq!(edit.command, SET_BOARD_SETUP);
+        assert_eq!(edit.params, params);
+        assert_eq!(edit.revision, revision + 1);
+        assert!(Arc::ptr_eq(&published, &edit.project));
+    }
+    s.apply("edit.undo", &json!({})).unwrap();
+    crate::assert_same_content(&snapshot, &s.snapshot().unwrap());
+}
+
+/// Scope, stale revision and schema validation precede the gate. A no-op Apply grants only
+/// if it would clear a preview; it never advances revision, records an edit, or clears redo.
+#[test]
+fn setup_commit_gate_skips_validation_errors_and_gates_preview_cleanup() {
+    let mut s = session();
+    s.apply("project.rename", &json!({"name":"Redo target"})).unwrap();
+    s.apply("edit.undo", &json!({})).unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let unchanged = json!(snapshot.board_setup().unwrap());
+    let report = preview(&mut s, unchanged.clone(), false);
+    let revision = s.revision();
+    let log = Arc::new(EditLog::default());
+    s.observe_edits(Some(log.clone()));
+    let no_gate = || -> Result<(), HostError> { panic!("unexpected host authorization") };
+    let stale = json!({"unknown":null,"expected_revision":revision - 1});
+
+    let mut read_only = Session::with_scope(SessionScope::ReadOnly);
+    read_only.open_snapshot(snapshot.clone());
+    assert_eq!(
+        read_only.apply_board_setup_with_commit(&stale, no_gate),
+        Err(HostError::Command(CommandError::OutOfScope { command: SET_BOARD_SETUP })),
+    );
+    assert_eq!(s.apply_board_setup_with_commit(&stale, no_gate), Err(HostError::Command(CommandError::StaleRevision { current: revision })));
+    assert!(matches!(
+        s.apply_board_setup_with_commit(&json!({"unknown":null,"expected_revision":revision}), no_gate),
+        Err(HostError::Command(CommandError::InvalidParams(message))) if message.contains("has no parameter `unknown`")
+    ));
+    assert_eq!(json!(s.board_setup_preview().unwrap().plan_token), report["plan_token"]);
+    let params = json!({"setup":unchanged,"plan_token":report["plan_token"],"expected_revision":revision});
+    assert_eq!(s.apply_board_setup_with_commit(&params, || Err(HostError::Refused)), Err(HostError::Refused));
+    assert_eq!(json!(s.board_setup_preview().unwrap().plan_token), report["plan_token"]);
+    assert_eq!(s.apply_board_setup_with_commit(&params, || Ok::<_, HostError>(())), Ok(revision));
+    assert!(s.board_setup_preview().is_none());
+    let no_preview = json!({"setup":unchanged,"expected_revision":revision});
+    assert_eq!(s.apply_board_setup_with_commit(&no_preview, no_gate), Ok(revision));
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert!(s.available("edit.redo"));
+    assert!(log.0.lock().unwrap().is_empty());
+}
+
+/// A revoked request cannot install a new review or replace an existing token. The granted
+/// path returns the same reply shape and a current token without authoring an edit.
+#[test]
+fn setup_commit_gate_only_publishes_authorized_previews() {
+    let mut s = session();
+    let snapshot = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspection = s.inspect();
+    let params = json!({"setup":reduced(&s),"expected_revision":revision});
+    let log = Arc::new(EditLog::default());
+    s.observe_edits(Some(log.clone()));
+
+    assert_eq!(s.preview_board_setup_with_commit(&params, || Err(HostError::Refused)), Err(HostError::Refused));
+    assert!(s.board_setup_preview().is_none());
+    let prior = s.execute(PREVIEW_BOARD_SETUP, &params).unwrap();
+    assert_eq!(s.preview_board_setup_with_commit(&params, || Err(HostError::Refused)), Err(HostError::Refused));
+    assert_eq!(json!(s.board_setup_preview().unwrap()), prior["board_setup_preview"]);
+    let stale = json!({"setup":params["setup"],"expected_revision":revision - 1});
+    let no_gate = || -> Result<(), HostError> { panic!("unexpected host authorization") };
+    assert_eq!(s.preview_board_setup_with_commit(&stale, no_gate), Err(HostError::Command(CommandError::StaleRevision { current: revision })));
+    assert_eq!(json!(s.board_setup_preview().unwrap()), prior["board_setup_preview"]);
+
+    let reply = s.preview_board_setup_with_commit(&params, || Ok::<_, HostError>(())).unwrap();
+    let current = s.board_setup_preview().unwrap();
+    assert_ne!(reply["board_setup_preview"]["plan_token"], prior["board_setup_preview"]["plan_token"]);
+    assert_eq!(reply, json!({"revision":revision,"board_setup_preview":current}));
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), inspection);
+    assert!(log.0.lock().unwrap().is_empty());
+}
+
 /// Drawings and authored zone outlines are both listed, including when drawing validation
 /// refuses first. Without that removal, preview catches the zone refusal from Apply itself.
 #[test]
@@ -320,8 +466,13 @@ fn occupied_drawings_and_zone_outlines_are_reviewed_before_apply() {
     let candidate = reduced(&s);
     let report = preview(&mut s, candidate.clone(), false);
     assert!(report["refusal"]["message"].as_str().unwrap().starts_with("Zone needs a copper layer"));
-    let error = s.apply(SET_BOARD_SETUP, &json!({"setup":candidate,"expected_revision":s.revision()})).unwrap_err();
+    let params = json!({"setup":candidate,"expected_revision":s.revision()});
+    let error = s.apply(SET_BOARD_SETUP, &params).unwrap_err();
     assert_eq!(error.to_string(), report["refusal"]["message"].as_str().unwrap());
+    assert_eq!(
+        s.apply_board_setup_with_commit(&params, || -> Result<(), CommandError> { panic!("preparation has not validated the zone") }),
+        Err(error),
+    );
 }
 
 /// At the authored track limit and 64 copper layers, one complete review stays bounded.

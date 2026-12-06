@@ -19,6 +19,8 @@ pub struct Occurrence {
     pub parent: Option<(usize, usize)>,
     /// Reference and unit in source placement order, resolved for this occurrence.
     pub placements: Vec<(String, u32)>,
+    /// SHA-256 of the source text, which seeds the IDs [`import`] creates.
+    pub source_sha256: [u8; 32],
 }
 
 /// Load one root and its referenced sheets in parent-first order. The caller supplies source
@@ -28,7 +30,7 @@ pub fn load(root: &str, read: impl FnMut(&str, usize) -> Result<String, String>)
     let root = resolve("", root).ok_or_else(|| CommandError::InvalidParams("Invalid KiCad root schematic path.".into()))?;
     let mut loader =
         Loader { read, files: BTreeMap::new(), active: BTreeSet::new(), paths: BTreeSet::new(), occurrences: Vec::new(), remaining: MAX_TEXT_BYTES };
-    let source = loader.source(&root)?;
+    let (source, _) = loader.source(&root)?;
     let root_path = source.uuid.as_ref().map_or_else(String::new, |id| format!("/{id}"));
     if root_path.is_empty() && !source.sheets.is_empty() {
         return Err(CommandError::InvalidParams(format!("{root}: the root with subsheets needs a sheet UUID.")));
@@ -202,7 +204,15 @@ fn direction(shape: Option<&str>) -> Option<Direction> {
 
 /// Convert the loaded occurrences and verify the complete terminal partition before returning
 /// the native project.
+///
+/// New IDs are seeded by `name` and every occurrence's file, path and source digest, so the same
+/// hierarchy gives the same project.
 pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, CommandError> {
+    let mut seed: Vec<&[u8]> = vec![b"kicad-hierarchy".as_slice(), name.as_bytes()];
+    for occurrence in occurrences {
+        seed.extend([occurrence.file.as_bytes(), occurrence.instance_path.as_bytes(), &occurrence.source_sha256[..]]);
+    }
+    let _ids = crate::id_entropy::SeededScope::new(&seed);
     if let [root] = occurrences
         && root.source.sheets.is_empty()
     {
@@ -398,7 +408,7 @@ fn verify_nets(source: Vec<BTreeSet<Contact>>, project: &Project) -> Result<(), 
 
 struct Loader<F> {
     read: F,
-    files: BTreeMap<String, Arc<Schematic>>,
+    files: BTreeMap<String, (Arc<Schematic>, [u8; 32])>,
     active: BTreeSet<String>,
     paths: BTreeSet<String>,
     occurrences: Vec<Occurrence>,
@@ -406,9 +416,11 @@ struct Loader<F> {
 }
 
 impl<F: FnMut(&str, usize) -> Result<String, String>> Loader<F> {
-    fn source(&mut self, file: &str) -> Result<Arc<Schematic>, CommandError> {
-        if let Some(source) = self.files.get(file) {
-            return Ok(Arc::clone(source));
+    /// Read and parse `file` once, returning the shared parse and its text's SHA-256. A repeated
+    /// subsheet reuses the first read; a read beyond the remaining allowance is refused.
+    fn source(&mut self, file: &str) -> Result<(Arc<Schematic>, [u8; 32]), CommandError> {
+        if let Some((source, digest)) = self.files.get(file) {
+            return Ok((Arc::clone(source), *digest));
         }
         let text = (self.read)(file, self.remaining).map_err(|error| CommandError::InvalidParams(format!("{file}: {error}")))?;
         self.remaining = self
@@ -422,8 +434,9 @@ impl<F: FnMut(&str, usize) -> Result<String, String>> Loader<F> {
         if source.symbols.len() > super::MAX_SYMBOLS {
             return Err(CommandError::CapExceeded(format!("{file}: more than {} placed symbols.", super::MAX_SYMBOLS)));
         }
-        self.files.insert(file.to_owned(), Arc::clone(&source));
-        Ok(source)
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()).into();
+        self.files.insert(file.to_owned(), (Arc::clone(&source), digest));
+        Ok((source, digest))
     }
 
     fn visit(&mut self, file: String, path: String, parent: Option<(usize, usize)>) -> Result<(), CommandError> {
@@ -437,7 +450,7 @@ impl<F: FnMut(&str, usize) -> Result<String, String>> Loader<F> {
         if index >= crate::sheets::MAX_SHEETS {
             return Err(CommandError::CapExceeded(format!("{file}: the hierarchy exceeds {} sheet occurrences.", crate::sheets::MAX_SHEETS)));
         }
-        let source = self.source(&file)?;
+        let (source, source_sha256) = self.source(&file)?;
         let root_records = self.occurrences.first().map_or(&source.legacy_instances, |root| &root.source.legacy_instances);
         let root_path = self.occurrences.first().map_or(path.as_str(), |root| root.instance_path.as_str());
         let placements = source
@@ -446,7 +459,14 @@ impl<F: FnMut(&str, usize) -> Result<String, String>> Loader<F> {
             .map(|symbol| placement(symbol, &path, root_path, root_records, parent.is_none()))
             .collect::<Result<_, _>>()
             .map_err(|error| CommandError::InvalidParams(format!("{file} ({path}): {error}")))?;
-        self.occurrences.push(Occurrence { file: file.clone(), instance_path: path.clone(), source: Arc::clone(&source), parent, placements });
+        self.occurrences.push(Occurrence {
+            file: file.clone(),
+            instance_path: path.clone(),
+            source: Arc::clone(&source),
+            parent,
+            placements,
+            source_sha256,
+        });
         for (sheet, child) in source.sheets.iter().enumerate() {
             let child_file = resolve(&file, &child.file)
                 .ok_or_else(|| CommandError::InvalidParams(format!("{file}: invalid child path {:?} in sheet {:?}.", child.file, child.name)))?;

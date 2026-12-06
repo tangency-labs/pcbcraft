@@ -80,6 +80,37 @@ fn restore(storage: &dyn eframe::Storage) -> PcbApp {
     PcbApp::new(&cc)
 }
 
+/// Home opens both file formats directly, and only a successful picker open seeds the next
+/// Open Project directory. A different explicit path and the recent list have their own roles.
+#[test]
+fn open_project_picker_loads_each_format_and_remembers_its_own_directory() {
+    let (_folder, entry) = dual_led_copy();
+    let (_archive, archive_dir) = project_directory();
+    let archive = archive_dir.join("dual-led.pc");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc"), &archive).unwrap();
+    for path in [&entry, &archive] {
+        let mut h = startup_harness();
+        h.state_mut().files.open_project_source = Some(path.clone());
+        click(&mut h, "Open Project");
+        finish_file(&mut h);
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");
+        let directory = pcbcraft_storage::plain_path_if_equivalent(path.parent().unwrap().canonicalize().unwrap());
+        assert_eq!(h.state().files.open_picker_directory.as_deref(), Some(directory.as_path()));
+        let mut storage = Storage::default();
+        eframe::App::save(h.state_mut(), &mut storage);
+        assert_eq!(restore(&storage).files.open_picker_directory.as_deref(), Some(directory.as_path()));
+
+        let older = if path == &entry { &archive } else { &entry };
+        let ctx = h.ctx.clone();
+        let revision = h.state().session.revision();
+        h.state_mut().files.open_path(older.clone(), revision, &ctx).unwrap();
+        finish_file(&mut h);
+        assert_ne!(h.state().files.project_directory(h.state().session()), Some(directory.as_path()));
+        assert_eq!(h.state().files.open_picker_directory.as_deref(), Some(directory.as_path()));
+    }
+}
+
 /// Successful save and reopen are remembered across app launches, and folder/project.json opens
 /// converge on one row. Removing history leaves both the open session and disk data intact.
 #[test]

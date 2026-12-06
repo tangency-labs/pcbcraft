@@ -210,7 +210,7 @@ impl crate::PcbApp {
         let dismissed = pcbcraft_chrome::shell::dialog(ctx, "copper_pour", "Pouring copper", |ui| {
             ui.label(format!("{} of {} zones · {}:{:02} elapsed", pour.completed, pour.total, elapsed / 60, elapsed % 60));
             pcbcraft_chrome::controls::progress(ui, "copper_pour", fraction);
-            cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+            cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("copper_pour", "cancel")).clicked();
         });
         if cancel || dismissed {
             self.cancel_copper_pour(ctx, pour.target);

@@ -340,3 +340,27 @@ fn live_layer_navigation_targets_only_the_addressed_view() {
     assert!(h.state_mut().run_window_command(&ctx, "view.navigate_layer", &json!({"view":999,"direction":"next"})).is_err());
     assert_eq!(h.state().session.inspect(), before);
 }
+
+/// Initial setup promotes the temporary outline default to copper while honoring an explicit
+/// choice of the outline before setup. The stable outline ID is retained in both cases.
+#[test]
+fn board_setup_replaces_only_the_temporary_outline_selection() {
+    for explicit in [false, true] {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        h.run();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+        let outline = layer(&h, "Board Outline");
+        assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(outline.as_str()));
+        if explicit {
+            click(&mut h, "Activate layer Board Outline");
+        }
+        let revision = h.state().session.revision();
+        h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+        h.run();
+        assert_eq!(layer(&h, "Board Outline"), outline);
+        let expected = if explicit { outline } else { layer(&h, "Top") };
+        assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(expected.as_str()));
+    }
+}
