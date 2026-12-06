@@ -2027,10 +2027,7 @@ mod tests {
             "purpose": "user"
         }));
         session
-            .apply(
-                crate::SET_BOARD_SETUP,
-                &json!({"setup":setup,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
-            )
+            .apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
             .unwrap();
 
         let mut project = Project::clone(&session.snapshot().unwrap());
