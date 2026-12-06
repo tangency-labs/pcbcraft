@@ -226,7 +226,7 @@ fn file_menu_design_comparison_shows_one_value_change_without_editing() {
     edit(&mut input, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"22k"}));
     let schematic_bytes = save(&input, &schematic);
     let (mut editor, _) = session();
-    edit(&mut editor, "project.rename", json!({"name":"Keep this unsaved"}));
+    editor.apply("project.rename", &json!({"name":"Keep this unsaved"})).unwrap();
     let original = editor.snapshot().unwrap();
     let revision = editor.revision();
     let app = PcbApp { session: editor, ..PcbApp::default() };
