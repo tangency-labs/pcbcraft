@@ -1076,12 +1076,13 @@ impl PcbApp {
     /// [`TREE_ITEM_LIMIT`] rows followed by how many more the list has. Clicking a row selects
     /// that item for Items and Preview, as choosing it in the list does, clears the search so the
     /// list shows it, and shows Preview in a narrow pane. Each row publishes
-    /// `library_tree:<source>:<kind>:<id>`.
+    /// `library_tree:<source>:<kind>:item:<id>`; the fixed `item` segment keeps an item whose ID
+    /// is `fold` apart from the kind row's `library_tree:<source>:<kind>:fold` arrow.
     fn library_tree_items(ui: &mut egui::Ui, state: &mut State, source: &str, kind: usize, library: &str, items: &[TreeRow]) {
         let (slug, icon) = kind_slug(kind);
         for item in items.iter().take(TREE_ITEM_LIMIT) {
             let selected = state.tree_selects(source, &item.key);
-            let target = format!("library_tree:{source}:{slug}:{}", item.key.id);
+            let target = format!("library_tree:{source}:{slug}:item:{}", item.key.id);
             let (clicked, _) = chrome::tree(
                 ui,
                 ui.make_persistent_id((source, kind, &item.key.id)),

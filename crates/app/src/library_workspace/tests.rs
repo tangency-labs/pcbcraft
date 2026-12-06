@@ -65,8 +65,9 @@ fn browser_tree_lists_item_names_under_kind_rows() {
         "only symbols, ordered by name"
     );
 
-    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"library_tree:example-parts:symbol:"})).unwrap();
-    let target = "library_tree:example-parts:symbol:connector-4";
+    let handles =
+        h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"library_tree:example-parts:symbol:item:"})).unwrap();
+    let target = "library_tree:example-parts:symbol:item:connector-4";
     assert!(handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == target && item["enabled"] == true), "{handles}");
 
     let state = h.state_mut().views.active.library.as_mut().unwrap();
@@ -151,7 +152,7 @@ fn tree_targets(h: &mut Harness<'_, PcbApp>, prefix: &str) -> Vec<String> {
 fn tree_lists_at_most_500_items_per_kind() {
     let names: Vec<String> = (0..505).map(|index| format!("Symbol {index:03}")).collect();
     let mut h = tree_fixture("big", symbol_library("big", "Big", &names), 20_000.);
-    let rows: Vec<_> = tree_targets(&mut h, "library_tree:big:symbol:").into_iter().filter(|name| !name.ends_with(":fold")).collect();
+    let rows = tree_targets(&mut h, "library_tree:big:symbol:item:");
     assert_eq!(rows.len(), 500, "item rows stop at the limit");
     assert!(h.query_by_label("5 more in Items").is_some());
     assert!(h.query_by_label("Symbol 499 in Big").is_some() && h.query_by_label("Symbol 500 in Big").is_none(), "the first 500 by name");
@@ -174,7 +175,7 @@ fn tree_keeps_items_with_the_same_name_apart() {
     let ids: BTreeSet<String> = h.state().session.libraries().source_items("twins").iter().map(|item| item.key.id.clone()).collect();
     assert_eq!(ids.len(), 2);
     assert_eq!(h.get_all_by_label("Twin in Twins").count(), 2);
-    let rows: Vec<_> = tree_targets(&mut h, "library_tree:twins:symbol:").into_iter().filter(|name| !name.ends_with(":fold")).collect();
+    let rows = tree_targets(&mut h, "library_tree:twins:symbol:item:");
     assert_eq!(rows.iter().map(|name| name.rsplit(':').next().unwrap().to_owned()).collect::<BTreeSet<_>>(), ids);
     for row in rows {
         let ctx = h.ctx.clone();
@@ -189,6 +190,78 @@ fn tree_keeps_items_with_the_same_name_apart() {
         let selected = h.state().views.active.library.as_ref().unwrap().selected.as_ref().unwrap().id.clone();
         assert!(row.ends_with(&format!(":{selected}")), "{row} selects {selected}");
     }
+}
+
+/// Run `command` through the production live dispatcher with the endpoint's authority.
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn live(h: &mut Harness<'_, PcbApp>, command: &str, params: Value) -> Value {
+    let ctx = h.ctx.clone();
+    let answer = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
+    );
+    let live = h.state().live_control.as_ref().unwrap();
+    let owner = live.automation_owner(false, live.current());
+    h.state_mut().automation.authorize(owner);
+    answer.unwrap_or_else(|error| panic!("{command}: {error}"))
+}
+
+/// Send `ui.click` on a named target and drive the raw-input hook until the input has retired.
+#[allow(clippy::panic)]
+fn click_named(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    live(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+    let ctx = h.ctx.clone();
+    for _ in 0..32 {
+        let mut input = std::mem::take(h.input_mut());
+        h.state_mut().automation_input(&ctx, &mut input);
+        *h.input_mut() = input;
+        h.step();
+        let status = live(h, "ui.inspect", Value::Null);
+        if status["operation"]["state"] != "pending" {
+            assert_eq!(status["operation"]["state"], "completed", "ui.click {handle}: {status}");
+            h.run();
+            return;
+        }
+    }
+    panic!("ui.click {handle} did not retire");
+}
+
+/// An item whose native ID is `fold` keeps a live target apart from its kind row's fold arrow:
+/// each name resolves once, and named input selects the item and folds the kind independently
+/// (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_item_named_fold_stays_apart_from_the_kind_arrow() {
+    // Publishing assigns `item-…` IDs, so load the example header symbol under the ID `fold`.
+    let symbol = include_str!("../../../../examples/native-parts/symbols/connector-4.json");
+    assert_eq!(symbol.matches(r#""id": "connector-4""#).count(), 1);
+    let documents = sources::Documents::from([
+        ("library.json".to_owned(), pcbcraft_engine::authoring::publishing::new_library("fold-demo", "Fold demo", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/fold.json".to_owned(), symbol.replace(r#""id": "connector-4""#, r#""id": "fold""#)),
+    ]);
+    let mut h = tree_fixture("fold-demo", Arc::new(sources::NativeSource::load(&documents).unwrap()), 950.);
+    let ids: Vec<String> = h.state().session.libraries().source_items("fold-demo").iter().map(|item| item.key.id.clone()).collect();
+    assert_eq!(ids, ["fold"], "the fixture names its symbol ID fold");
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.run();
+    let (item, arrow) = ("library_tree:fold-demo:symbol:item:fold", "library_tree:fold-demo:symbol:fold");
+    let names = tree_targets(&mut h, "library_tree:fold-demo:symbol");
+    assert_eq!(names, ["library_tree:fold-demo:symbol", arrow, item], "each target is published once");
+    for handle in [item, arrow] {
+        h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap_or_else(|error| panic!("{handle}: {error}"));
+    }
+
+    click_named(&mut h, item);
+    let state = h.state().views.active.library.as_ref().unwrap();
+    assert_eq!(state.selected.as_ref().map(|key| (key.kind, key.id.as_str())), Some((Kind::Symbol, "fold")), "the item row selects the item");
+    assert!(state.opened_kinds.contains(&("fold-demo".to_owned(), 1)), "selecting the item leaves the kind open");
+
+    click_named(&mut h, arrow);
+    let state = h.state().views.active.library.as_ref().unwrap();
+    assert!(!state.opened_kinds.contains(&("fold-demo".to_owned(), 1)), "the arrow folds the kind");
+    assert_eq!(state.selected.as_ref().map(|key| key.id.as_str()), Some("fold"), "folding keeps the selected item");
+    assert!(tree_targets(&mut h, "library_tree:fold-demo:symbol:item:").is_empty(), "a folded kind publishes no item rows");
 }
 
 /// The tree reuses its sorted rows across frames until the catalog changes, then shows the
