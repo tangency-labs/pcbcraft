@@ -519,13 +519,13 @@ fn reopening_saved_file_after_allocation_stays_clean() {
     settle(&mut h);
     assert!(!h.state().files.dirty(h.state().session()));
     assert!(!h.state().files.needs_upgrade(h.state().session()));
-    let saved_highest = h.state().session().project().unwrap().highest_id();
 
     let revision = h.state().session().revision();
     h.state_mut().run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": revision}));
     h.run();
     assert!(h.state().files.dirty(h.state().session()));
-    assert!(h.state().session().project().unwrap().highest_id() > saved_highest);
+    assert_eq!(h.state().session().project().unwrap().symbols().len(), 2);
+    let discarded_symbol = h.state().session().project().unwrap().symbols()[1].id();
 
     h.state_mut().files.open_project_source = Some(path.clone());
     h.key_press_modifiers(Modifiers::COMMAND, Key::O);
@@ -541,12 +541,18 @@ fn reopening_saved_file_after_allocation_stays_clean() {
     assert!(request_close(&mut h), "closing an unedited reopened project must not ask to save again");
 
     let ctx = h.ctx.clone();
-    h.state_mut().run("project.rename", &json!({"name": "Saved after reopen"}));
+    let revision = h.state().session().revision();
+    h.state_mut().run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": revision}));
     h.run();
+    assert_ne!(
+        h.state().session().project().unwrap().symbols()[1].id(),
+        discarded_symbol,
+        "retained allocation watermark must prevent reusing discarded IDs"
+    );
     assert!(h.state().files.dirty(h.state().session()));
     h.state_mut().run_window_command(&ctx, "file.save", &json!({})).unwrap();
     h.state_mut().files.finish_stand_in(dir.path().join("unused"));
     settle(&mut h);
     assert!(!h.state().files.dirty(h.state().session()));
-    assert_eq!(pcbcraft_storage::open(&path).unwrap().name, "Saved after reopen");
+    assert_eq!(pcbcraft_storage::open(&path).unwrap().symbols().len(), 2);
 }
