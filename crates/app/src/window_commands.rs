@@ -1093,28 +1093,19 @@ mod live {
             id: crate::keymap::VIEW_PAN_MODE,
             title: "Pan Mode",
             summary: "Toggle or set pointer-motion Pan Mode on the addressed view.",
-            params: &[
-                VIEW,
-                Param { name: "on", summary: "Turn Pan Mode on or off; omit to toggle", required: false, kind: Kind::Bool },
-            ],
+            params: &[VIEW, Param { name: "on", summary: "Turn Pan Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
         },
         WindowCommand {
             id: crate::keymap::VIEW_ORBIT_MODE,
             title: "Orbit Mode",
             summary: "Toggle or set pointer-motion Orbit Mode on the addressed view (no-op on 2D canvases).",
-            params: &[
-                VIEW,
-                Param { name: "on", summary: "Turn Orbit Mode on or off; omit to toggle", required: false, kind: Kind::Bool },
-            ],
+            params: &[VIEW, Param { name: "on", summary: "Turn Orbit Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
         },
         WindowCommand {
             id: crate::keymap::VIEW_ZOOM_MODE,
             title: "Zoom Mode",
             summary: "Toggle or set pointer-motion Zoom Mode on the addressed view.",
-            params: &[
-                VIEW,
-                Param { name: "on", summary: "Turn Zoom Mode on or off; omit to toggle", required: false, kind: Kind::Bool },
-            ],
+            params: &[VIEW, Param { name: "on", summary: "Turn Zoom Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
         },
         WindowCommand {
             id: "view.set_render_orientation",

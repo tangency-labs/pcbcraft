@@ -169,7 +169,9 @@ impl State {
 
     /// Snapshot of the orbit camera once preview geometry is available: `(target, yaw, pitch, distance)`.
     pub(crate) fn camera_snapshot(&self) -> Option<([f64; 3], f64, f64, f64)> {
-        self.mesh.as_ref().map(|_| ([self.camera.target.x, self.camera.target.y, self.camera.target.z], self.camera.yaw, self.camera.pitch, self.camera.distance))
+        self.mesh
+            .as_ref()
+            .map(|_| ([self.camera.target.x, self.camera.target.y, self.camera.target.z], self.camera.yaw, self.camera.pitch, self.camera.distance))
     }
 
     /// Painted 3D canvas rectangle once preview geometry is available.

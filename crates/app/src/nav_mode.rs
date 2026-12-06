@@ -38,11 +38,8 @@ impl NavMode {
 }
 
 /// Ordered catalog of toggleable navigation command IDs and their modes.
-pub const TOGGLE_MODES: [(&str, NavMode); 3] = [
-    (keymap::VIEW_PAN_MODE, NavMode::Pan),
-    (keymap::VIEW_ORBIT_MODE, NavMode::Orbit),
-    (keymap::VIEW_ZOOM_MODE, NavMode::Zoom),
-];
+pub const TOGGLE_MODES: [(&str, NavMode); 3] =
+    [(keymap::VIEW_PAN_MODE, NavMode::Pan), (keymap::VIEW_ORBIT_MODE, NavMode::Orbit), (keymap::VIEW_ZOOM_MODE, NavMode::Zoom)];
 
 /// Map a command ID to its [`NavMode`] (ASCII case-insensitive).
 pub fn toggle_mode(command: &str) -> Option<NavMode> {
@@ -114,9 +111,7 @@ impl NavToggleState {
             return None;
         }
         let owns = enabled
-            && ctx.input(|input| {
-                input.focused && !input.pointer.any_down() && !input.pointer.any_pressed() && !input.pointer.any_released()
-            })
+            && ctx.input(|input| input.focused && !input.pointer.any_down() && !input.pointer.any_pressed() && !input.pointer.any_released())
             && !egui::Popup::is_any_open(ctx);
         let Some(pos) = hover.filter(|p| owns && p.is_finite()) else {
             self.last_pos = None;
@@ -152,7 +147,13 @@ mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput, pos2, vec2};
 
-    fn run_step(ctx: &egui::Context, input: RawInput, state: &mut NavToggleState, enabled: bool, allow_orbit: bool) -> (Option<(NavMode, Vec2)>, CursorIcon) {
+    fn run_step(
+        ctx: &egui::Context,
+        input: RawInput,
+        state: &mut NavToggleState,
+        enabled: bool,
+        allow_orbit: bool,
+    ) -> (Option<(NavMode, Vec2)>, CursorIcon) {
         let mut result = None;
         let mut output = ctx.run_ui(input, |ui| {
             let hover = ui.ctx().input(|i| i.pointer.hover_pos());

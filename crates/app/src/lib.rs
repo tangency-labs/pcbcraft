@@ -3615,7 +3615,11 @@ impl PcbApp {
                 && background_layer;
         }
         if let Some(doc_id) = active.definition {
-            return self.library_editors.view_camera(doc_id, active.id()).and_then(canvas_camera::Camera::painted_rect).is_some_and(|canvas| canvas.contains(pos))
+            return self
+                .library_editors
+                .view_camera(doc_id, active.id())
+                .and_then(canvas_camera::Camera::painted_rect)
+                .is_some_and(|canvas| canvas.contains(pos))
                 && !self.library_editors.view_covered_cards(doc_id, active.id()).iter().any(|card| card.contains(pos))
                 && !over_workspace_card
                 && background_layer;

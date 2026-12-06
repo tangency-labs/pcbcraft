@@ -140,11 +140,7 @@ fn nav_bar_zoom_in_pos(h: &Harness<'_, PcbApp>) -> Result<Pos2, String> {
 #[test]
 fn nav_mode_no_default_keys_and_assignable_in_preferences_shortcuts() -> TestResult {
     let default_app = PcbApp::default();
-    for (id, label) in [
-        (keymap::VIEW_PAN_MODE, "Pan Mode"),
-        (keymap::VIEW_ORBIT_MODE, "Orbit Mode"),
-        (keymap::VIEW_ZOOM_MODE, "Zoom Mode"),
-    ] {
+    for (id, label) in [(keymap::VIEW_PAN_MODE, "Pan Mode"), (keymap::VIEW_ORBIT_MODE, "Orbit Mode"), (keymap::VIEW_ZOOM_MODE, "Zoom Mode")] {
         let entry = keymap::SHORTCUTS.iter().find(|entry| entry.id == id).expect("shortcut registered");
         assert_eq!(entry.section, "View");
         assert_eq!(entry.label, label);
@@ -551,12 +547,7 @@ fn nav_mode_three_d_render_pan_orbit_and_zoom() -> TestResult {
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Zoom));
     move_pointer(&mut h, center + Vec2::new(70.0, -35.0));
     let after_zoom_in = h.state().active_render_camera().expect("3D camera");
-    assert!(
-        after_zoom_in.3 < after_orbit.3,
-        "3D Zoom Mode up should decrease camera distance: {} -> {}",
-        after_orbit.3,
-        after_zoom_in.3
-    );
+    assert!(after_zoom_in.3 < after_orbit.3, "3D Zoom Mode up should decrease camera distance: {} -> {}", after_orbit.3, after_zoom_in.3);
     assert_eq!(cursor_icon(&h), CursorIcon::ResizeVertical);
 
     // 4. Zoom Mode (reverse_zoom = true): moving up zooms out (larger distance).
