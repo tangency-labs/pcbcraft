@@ -683,6 +683,39 @@ mod tests {
         assert_eq!(solidcraft_theme::custom(), None);
     }
 
+    /// A theme's accent colours the interface only: a selected board drawing and the board
+    /// marquee keep PCBcraft's own accent, so selection reads the same against layer colours
+    /// under any theme.
+    #[test]
+    fn board_selection_keeps_the_plain_accent_under_a_theme() {
+        install_themes();
+        let ctx = egui::Context::default();
+        let nord = theme_files::find("nord", &[]).expect("Nord is built in");
+        apply_theme(&ctx, nord.base.is_dark(), Some(nord));
+        let plain = Tokens::plain().accent;
+        let themed = Tokens::get().accent;
+        assert_ne!(themed, plain, "the test needs a theme with its own accent");
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.))), ..Default::default() };
+        let out = ctx.run_ui(raw, |ui| {
+            let p = ui.painter();
+            crate::board::drawing(p, vec![egui::pos2(10., 10.), egui::pos2(90., 10.)], false, None, true, false, Color32::RED);
+            crate::selection::board_marquee(p, egui::Rect::from_min_max(egui::pos2(20., 20.), egui::pos2(80., 80.)), false, 1);
+        });
+        let colors: Vec<Color32> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { stroke, .. } => Some(stroke.color),
+                egui::Shape::Rect(rect) => Some(rect.stroke.color),
+                egui::Shape::Path(path) => Some(path.stroke.color),
+                _ => None,
+            })
+            .collect();
+        apply(&ctx, true);
+        assert!(colors.contains(&plain), "board selection uses the plain accent: {colors:?}");
+        assert!(!colors.contains(&themed), "the theme's accent stays off the board: {colors:?}");
+    }
+
     #[test]
     fn apply_sets_the_palette_and_the_widget_style() {
         let ctx = egui::Context::default();
