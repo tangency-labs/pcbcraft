@@ -355,6 +355,34 @@ pub struct CopperPresentation {
     pub net_memberships: Vec<Option<usize>>,
     /// Active persistent net per physical island. Unresolved or conflicting islands have no ID.
     pub net_ids: Vec<Option<Uuid>>,
+    /// Why a routed track, via or arc has no entry in `names` when its island reaches intent
+    /// that cannot name one net. Objects in islands that reach no net at all are absent.
+    pub net_gaps: BTreeMap<Uuid, NetGap>,
+    /// Intent membership index behind each routed object's entry in `names`, so a caller can
+    /// look up the persistent net of the same island without re-resolving it.
+    pub(crate) routed_members: BTreeMap<Uuid, usize>,
+    /// The membership table that indexed `routed_members` when it was the accepted persistent
+    /// memberships; `None` when board intent was empty and indices are raw net indices.
+    pub(crate) accepted_intent: Option<super::via_nets::Memberships>,
+}
+
+/// Why routed copper in a [`CopperPresentation`] has no single resolved display net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetGap {
+    /// The island's pads, board assignments or via targets name two or more nets.
+    Conflict,
+    /// An explicit via assignment on the island targets a net that is not active.
+    Unresolved,
+}
+
+impl NetGap {
+    /// The stable inspection spelling reported as `net_status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conflict => "conflict",
+            Self::Unresolved => "unresolved",
+        }
+    }
 }
 
 /// Resolved pad geometry and net membership used by connectivity, DRC and footprint edits.
@@ -473,37 +501,56 @@ impl<'a> BoardView<'a> {
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
         let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
         let members = if join_pads { with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(self)) } else { members };
+        let intent_is_accepted = include_ids || self.project().board_intent_is_accepted();
         let intent = if include_ids { self.project().accepted_net_memberships() } else { self.project().board_intent_memberships() };
         let intrinsic = super::via_nets::node_membership_with_arcs(self.project(), items, &intent);
+        let mut gaps = vec![None; members.len()];
         let island_net: Vec<_> = members
             .iter()
-            .map(|nodes| {
+            .zip(&mut gaps)
+            .map(|(nodes, gap)| {
                 let unresolved = nodes
                     .iter()
                     .filter_map(|n| n.checked_sub(lands.len() + tracks.len()).and_then(|i| vias.get(i)))
                     .any(|v| v.net_assignment.is_some_and(|a| self.project().via_net_state(a) != "active"));
                 let ids: BTreeSet<_> = nodes.iter().filter_map(|n| intrinsic[*n]).collect();
+                // Two named nets outrank an inactive target: the copper is shorted either way.
+                *gap = if ids.len() > 1 {
+                    Some(NetGap::Conflict)
+                } else if unresolved {
+                    Some(NetGap::Unresolved)
+                } else {
+                    None
+                };
                 if unresolved || ids.len() != 1 {
                     return None;
                 }
                 ids.first().copied()
             })
             .collect();
+        // Map a non-land node index back to the routed object's ID: tracks, then vias, then arcs.
+        let routed_id = |node: usize| {
+            let index = node.checked_sub(lands.len())?;
+            tracks
+                .get(index)
+                .map(|t| t.id)
+                .or_else(|| index.checked_sub(tracks.len()).and_then(|i| vias.get(i)).map(|v| v.id))
+                .or_else(|| index.checked_sub(tracks.len() + vias.len()).and_then(|i| arcs.get(i)).map(|a| a.id))
+        };
         let mut nets = BTreeMap::new();
-        for (nodes, &member) in members.iter().zip(&island_net) {
-            let name = member.and_then(|member| intent.names.get(&member).cloned().or_else(|| nodes.iter().find_map(|n| lands.get(*n)?.net.clone())));
+        let mut net_gaps = BTreeMap::new();
+        let mut routed_members = BTreeMap::new();
+        for ((nodes, &member), gap) in members.iter().zip(&island_net).zip(&gaps) {
+            if let Some(gap) = *gap {
+                net_gaps.extend(nodes.iter().filter_map(|&n| routed_id(n)).map(|id| (id, gap)));
+                continue;
+            }
+            let Some(member) = member else { continue };
+            let name = intent.names.get(&member).cloned().or_else(|| nodes.iter().find_map(|n| lands.get(*n)?.net.clone()));
             let Some(name) = name else { continue };
-            for node in nodes {
-                if let Some(index) = node.checked_sub(lands.len()) {
-                    let id = tracks
-                        .get(index)
-                        .map(|t| t.id)
-                        .or_else(|| index.checked_sub(tracks.len()).and_then(|i| vias.get(i)).map(|v| v.id))
-                        .or_else(|| index.checked_sub(tracks.len() + vias.len()).and_then(|i| arcs.get(i)).map(|a| a.id));
-                    if let Some(id) = id {
-                        nets.insert(id, name.clone());
-                    }
-                }
+            for id in nodes.iter().filter_map(|&n| routed_id(n)) {
+                nets.insert(id, name.clone());
+                routed_members.insert(id, member);
             }
         }
         let net_memberships = if let Some(representatives) = physical_representatives {
@@ -525,7 +572,8 @@ impl<'a> BoardView<'a> {
         } else {
             Vec::new()
         };
-        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids })
+        let accepted_intent = intent_is_accepted.then_some(intent);
+        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, net_gaps, routed_members, accepted_intent })
     }
 }
 
