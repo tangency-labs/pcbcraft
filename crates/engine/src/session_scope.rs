@@ -87,6 +87,7 @@ pub fn is_read_command(id: &str) -> bool {
             | parameters::RESOLVE
             | annotation::PREVIEW
             | sheet_split::PREVIEW
+            | sheet_split::PREVIEW_MERGE
             | crate::wire::cleanup::PREVIEW
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST

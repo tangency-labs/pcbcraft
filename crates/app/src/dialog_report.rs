@@ -171,6 +171,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Sheet(edit) => ("sheet", None, owned(edit.dismiss_target())),
         Dialog::Hierarchy(edit) => ("hierarchy", None, owned(edit.dismiss_target())),
         Dialog::SplitSheet(edit) => ("split_sheet", Some("Move to New Sheet"), owned(edit.dismiss_target())),
+        Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
         Dialog::NetLabel(_) => ("net_label", None, fixed("net_label_properties:cancel")),
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
@@ -360,6 +361,7 @@ mod tests {
             | Dialog::Arrangement(_)
             | Dialog::Hierarchy(_)
             | Dialog::SplitSheet(_)
+            | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)

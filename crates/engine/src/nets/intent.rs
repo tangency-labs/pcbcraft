@@ -405,6 +405,14 @@ impl IntentV1 {
     fn reference(&self) -> Option<Reference> {
         self.voltage.as_ref().map(|voltage| voltage.reference)
     }
+
+    /// Return the local reference net UUID named by this voltage intent, if any.
+    pub(crate) fn referenced_net(&self) -> Option<Uuid> {
+        match self.reference() {
+            Some(Reference::Net { net }) => Some(net),
+            _ => None,
+        }
+    }
 }
 
 /// Validate a presented net address against the project's current authority, without attaching it.
