@@ -1,12 +1,15 @@
 //! Find repeated copies of a placed source block on one board, as the first step of layout reuse.
 //!
 //! Matching reads only the board's accepted parts and connectivity (its baseline), so pending
-//! schematic edits cannot change which parts belong to a copy. Two parts can correspond when they
-//! have the same accepted library part, revision, value, terminals and package. Their terminals
-//! must land on corresponding nets: a net that stays inside the source block must correspond to a
-//! net that stays inside the target, and a net that also leaves the block (for example a shared
-//! ground) must correspond to a net that leaves the target too. A target net that touches the
-//! source block must be that same net. Schematic channel identity is not used.
+//! schematic edits on live symbols cannot change which parts belong to a copy. Deleting a symbol
+//! before accepting a board update is an exception: retiring it copies its last visible shared
+//! fields into the retained baseline record, so deleting a part after a pending value edit can
+//! change whether it matches. Two parts can correspond when they have the same accepted library
+//! part, revision, value, terminals and package. Their terminals must land on corresponding nets:
+//! a net that stays inside the source block must correspond to a net that stays inside the target,
+//! and a net that also leaves the block (for example a shared ground) must correspond to a net
+//! that leaves the target too. A target net that touches the source block must be that same net.
+//! Schematic channel identity is not used.
 //!
 //! Matching grows each copy from one anchored group of the source block through nets that map to
 //! a different net, such as the copy's own internal node or input. A part tied to that group

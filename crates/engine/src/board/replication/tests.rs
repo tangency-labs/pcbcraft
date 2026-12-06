@@ -662,3 +662,93 @@ fn pending_schematic_edits_and_unaccepted_placements_follow_baseline() {
     let error = session.execute(MATCH_BLOCK_TARGETS, &json!({"footprints":[ids[8]]})).unwrap_err();
     assert_eq!((error.code(), error.to_string().contains("no accepted component")), (ErrorCode::Unavailable, true), "{error}");
 }
+
+/// Block matching reads only accepted parts, pins, nets and references, so boards with circular
+/// tracks or active teardrops still match while parameter validation and board resolution run.
+#[test]
+fn matches_on_boards_with_circular_tracks_and_active_teardrops() {
+    use super::super::{
+        arc::{ArcTrack, Direction, SET_ARCS},
+        setup::LayerPurpose,
+        teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, ViaTeardrop},
+        track::tests::{copper_layers, view},
+    };
+    use crate::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, schematic::Point};
+
+    let mut with_arc = fixture(2, false, true);
+    let ids = footprints(&with_arc);
+    with_arc
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":with_arc.revision()}))
+        .unwrap();
+    let board_id = view(&with_arc).target.board;
+    let layer = copper_layers(&with_arc)[0];
+    let arc = ArcTrack {
+        id: uuid::Uuid::from_u128(0xa11c),
+        layer,
+        width_nm: 250_000,
+        center: Point { x_nm: 0, y_nm: 40_000_000 },
+        start: Point { x_nm: 5_000_000, y_nm: 40_000_000 },
+        end: Point { x_nm: 0, y_nm: 45_000_000 },
+        direction: Direction::Clockwise,
+    };
+    with_arc.apply(SET_ARCS, &json!({"board":board_id,"expected_revision":with_arc.revision(),"arcs":[arc]})).unwrap();
+    assert!(!with_arc.project().unwrap().board.arcs.is_empty());
+
+    let mut with_teardrop = fixture(2, false, true);
+    let teardrop_ids = footprints(&with_teardrop);
+    with_teardrop
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":with_teardrop.revision()}))
+        .unwrap();
+    let target = view(&with_teardrop).target;
+    let outline = view(&with_teardrop).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [(-10_000_000, -10_000_000), (60_000_000, -10_000_000), (60_000_000, 60_000_000), (-10_000_000, 60_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    with_teardrop
+        .apply(
+            ADD_DRAWING,
+            &json!({"board":target.board,"layer":outline,"points":corners,"closed":true,"expected_revision":with_teardrop.revision()}),
+        )
+        .unwrap();
+    let layer = copper_layers(&with_teardrop)[0];
+    let center = Point { x_nm: 0, y_nm: 50_000_000 };
+    let end = Point { x_nm: 600_000, y_nm: 50_000_000 };
+    with_teardrop
+        .apply(ADD_VIA, &json!({"at":center,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":with_teardrop.revision()}))
+        .unwrap();
+    with_teardrop
+        .apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":[center, end],"expected_revision":with_teardrop.revision()}))
+        .unwrap();
+    let board = view(&with_teardrop);
+    let intent = ViaTeardrop {
+        id: uuid::Uuid::from_u128(1),
+        board: target,
+        via: board.vias().iter().find(|via| via.at == center).unwrap().id,
+        track: board.tracks().iter().find(|track| track.start == center).unwrap().id,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    with_teardrop
+        .apply(
+            EDIT_TEARDROPS,
+            &json!({"board":target.board,"expected_revision":with_teardrop.revision(),"edits":{"add":[Record::from(intent)],"remove":[]}}),
+        )
+        .unwrap();
+    assert!(!with_teardrop.project().unwrap().board.teardrops.is_empty());
+
+    for (label, session, ids) in [("arc", &mut with_arc, &ids), ("teardrop", &mut with_teardrop, &teardrop_ids)] {
+        let revision = session.revision();
+        let snapshot = session.snapshot().unwrap();
+        let params = json!({"footprints":[ids[0], ids[1], ids[2]]});
+        let result = session.execute(MATCH_BLOCK_TARGETS, &params).unwrap();
+        let targets = result["block"]["targets"].as_array().unwrap();
+        assert_eq!(targets.len(), 1, "{label}: {result}");
+        assert_eq!(targets[0]["parts"][2]["target"], json!(ids[5]), "{label}: {result}");
+        assert_eq!(session.apply(MATCH_BLOCK_TARGETS, &params).unwrap(), revision, "{label}");
+        assert_eq!(session.revision(), revision, "{label}");
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()), "{label}");
+
+        let invalid = session.execute(MATCH_BLOCK_TARGETS, &json!({"footprints":[]})).unwrap_err();
+        assert_eq!(invalid.code(), ErrorCode::InvalidParams, "{label}: {invalid}");
+        let missing = session.execute(MATCH_BLOCK_TARGETS, &json!({"footprints":[ids[0]],"board":uuid::Uuid::from_u128(7)})).unwrap_err();
+        assert_eq!(missing.code(), ErrorCode::NotFound, "{label}: {missing}");
+    }
+}

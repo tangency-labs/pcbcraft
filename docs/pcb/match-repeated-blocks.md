@@ -7,6 +7,9 @@ state after the last board update), so pending schematic edits do not change the
 answer. It needs accepted connectivity: on a board that has none, it is
 refused with `unavailable`.
 
+Deleting a part keeps its last visible shared fields in the accepted state. A
+deletion after a pending value edit can therefore change the match.
+
 Two footprints can pair when their accepted part, revision, value, terminals and
 package agree, and each named terminal lands on a corresponding net (a two-pin
 part with swapped terminals does not match):
