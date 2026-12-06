@@ -36,6 +36,10 @@ pub(super) fn schedule(view: BoardView<'_>, frame: Frame) -> Result<Option<Strin
     for (protection, .., via) in rows {
         let at = frame.to_output(via.at);
         let (x, y) = (mm(at.x_nm, DRILL_COORDINATE_DECIMALS), mm(at.y_nm, DRILL_COORDINATE_DECIMALS));
+        // Exact nanometres and an integer output frame keep distinct board positions distinct,
+        // and pcb.add_via refuses a second via at an occupied point. Keep the refusal for any
+        // other path that leaves two protected vias coincident, rather than writing two rows the
+        // review would reject.
         if let Some(other) = written.insert((x.clone(), y.clone()), via.id) {
             return Err(format!(
                 "Vias {other} and {} both write position {x},{y} mm in the via protection schedule; move one of them apart.",
