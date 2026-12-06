@@ -522,7 +522,7 @@ fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<d
 /// authored pad-stack fields match the declared format, and refused when mismatched.
 #[test]
 fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::board::definition::{LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT};
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, PADSTACK_FORMAT};
 
     let mut fixture = fixture();
     let catalog = Catalog::default();
@@ -541,10 +541,10 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v8_docs}))?["findings"], json!([]));
 
     let mut v8_wrong = v8.clone();
-    v8_wrong["format"] = json!(ORIENTATION_FORMAT);
+    v8_wrong["format"] = json!(CURRENT_FORMAT);
     assert_eq!(
         Capture::from_documents(&edited(&fixture, |_| v8_wrong.to_string()), &catalog),
-        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ORIENTATION_FORMAT.into() })
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: CURRENT_FORMAT.into() })
     );
     let mut v8_missing = v8.clone();
     v8_missing["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("opposite_copper");
@@ -574,19 +574,19 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// Format 15 carries courtyard height bands and requirement flags alongside pad stacks; older
-/// formats refuse courtyard metadata.
+/// Format 16 carries courtyard height bands and requirement flags alongside pad stacks; older
+/// formats refuse courtyard metadata and format 16 requires it.
 #[test]
-fn courtyard_height_format_fifteen_is_checked() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::board::definition::{Artwork, GraphicPurpose, ORIENTATION_FORMAT};
+fn courtyard_height_format_sixteen_is_checked() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{Artwork, COURTYARD_HEIGHT_FORMAT, GraphicPurpose};
     use crate::library_graphics::{Fill, Geometry, Graphic};
 
     let mut fixture = fixture();
     let catalog = Catalog::default();
 
-    let mut v15: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
-    v15["format"] = json!(CURRENT_FORMAT);
-    v15["courtyard_required"] = json!(true);
+    let mut v16: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v16["format"] = json!(COURTYARD_HEIGHT_FORMAT);
+    v16["courtyard_required"] = json!(true);
     let geometry = Geometry::Rectangle { min: Point { x_nm: -1_000_000, y_nm: -1_000_000 }, max: Point { x_nm: 1_000_000, y_nm: 1_000_000 } };
     let artwork = Artwork {
         purpose: GraphicPurpose::Courtyard,
@@ -594,20 +594,27 @@ fn courtyard_height_format_fifteen_is_checked() -> Result<(), Box<dyn std::error
         height_min_nm: Some(0),
         height_max_nm: Some(2_000_000),
     };
-    v15["artwork"] = serde_json::to_value(vec![artwork])?;
-    let v15_docs = edited(&fixture, |_| v15.to_string());
-    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v15_docs}))?["findings"], json!([]));
+    v16["artwork"] = serde_json::to_value(vec![artwork])?;
+    let v16_docs = edited(&fixture, |_| v16.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v16_docs}))?["findings"], json!([]));
 
-    let mut v15_stack = v15.clone();
-    v15_stack["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
-    let v15_stack_docs = edited(&fixture, |_| v15_stack.to_string());
-    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v15_stack_docs}))?["findings"], json!([]));
+    let mut v16_stack = v16.clone();
+    v16_stack["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let v16_stack_docs = edited(&fixture, |_| v16_stack.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v16_stack_docs}))?["findings"], json!([]));
 
-    let mut older = v15;
-    older["format"] = json!(ORIENTATION_FORMAT);
+    let mut v16_missing: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v16_missing["format"] = json!(COURTYARD_HEIGHT_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v16_missing.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: COURTYARD_HEIGHT_FORMAT.into() })
+    );
+
+    let mut older = v16;
+    older["format"] = json!(CURRENT_FORMAT);
     assert_eq!(
         Capture::from_documents(&edited(&fixture, |_| older.to_string()), &catalog),
-        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ORIENTATION_FORMAT.into() })
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: CURRENT_FORMAT.into() })
     );
     Ok(())
 }
@@ -1212,7 +1219,7 @@ fn package_distinct_pad_limit_is_enforced_without_blocking_repeated_pads() {
 fn non_plated_holes_are_not_pad_occurrences() {
     let mut fixture = fixture();
     let editor = &mut fixture.footprint_editor;
-    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000 };
+    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let manifest = fixture.documents["library.json"].clone();

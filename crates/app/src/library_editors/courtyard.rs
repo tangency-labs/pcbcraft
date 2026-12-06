@@ -49,6 +49,12 @@ pub(crate) struct CourtyardDraft {
 }
 
 impl CourtyardDraft {
+    /// The dialog's Cancel target `courtyard_generate:<document>:cancel`, which
+    /// `editor.inspect` reports as its dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("courtyard_generate:{}:cancel", self.document)
+    }
+
     /// Capture the active footprint document, pane and revision so background changes cannot
     /// misdirect the generation transaction.
     pub(super) fn new(document: u64, view: crate::ViewId, doc: &Document) -> Self {
@@ -548,7 +554,7 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 apply |= controls::named_button(ui, true, "Generate", format!("{scope}:generate")).clicked();
-                cancel = controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
+                cancel = controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked();
             });
         });
         if apply {
@@ -1298,8 +1304,10 @@ mod tests {
                             corner_radius_nm: 0,
                             drill_nm: None,
                             plated_slot: None,
+                            machining: Vec::new(),
                             opposite_copper: None,
                             pad_stack: None,
+                            process: None,
                         },
                     },
                 },
@@ -2496,8 +2504,10 @@ mod tests {
                         corner_radius_nm: 0,
                         drill_nm: None,
                         plated_slot: None,
+                        machining: Vec::new(),
                         opposite_copper: None,
                         pad_stack: None,
+                        process: None,
                     },
                 });
             }
@@ -2584,7 +2594,7 @@ mod tests {
         let doc = &h.state().library_editors.documents[&id];
         assert_eq!(doc.error, None);
         let exported = doc.session.snapshot().export_native().unwrap();
-        assert_eq!(exported["format"], "pcbcraft-footprint/15");
+        assert_eq!(exported["format"], "pcbcraft-footprint/16");
         let mut expected = legacy["graphics"].clone();
         expected[rect]["height_min_nm"] = json!(200_000);
         expected[rect]["height_max_nm"] = json!(800_000);
@@ -2831,7 +2841,7 @@ mod tests {
         assert_eq!((banded.height_min_nm, banded.height_max_nm), (Some(200_000), Some(800_000)));
         assert_eq!(banded.graphic, before.graphic, "points and stroke stay as drawn");
         assert_eq!(banded.purpose, before.purpose);
-        assert_eq!(envelope["format"], "pcbcraft-library-item/14");
+        assert_eq!(envelope["format"], "pcbcraft-library-item/12");
 
         for label in ["Minimum height (mm)", "Maximum height (mm)"] {
             h.get_by_label(label).click();

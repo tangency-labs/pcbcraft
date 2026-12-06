@@ -170,8 +170,8 @@ impl Backend for Headless {
 /// Run an operation against the supplied session. Its owner controls execution policy.
 /// Window commands and editor inspection fail with a reason instead of silently succeeding,
 /// because a bare session has no window to act on. Clipboard/export queries, provisional
-/// property and annotation previews, connection unroute and the KiCad import's report retain
-/// their result data even when project inspection is suppressed.
+/// property, annotation and pair previews, connection unroute and the KiCad import's report
+/// retain their result data even when project inspection is suppressed.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) -> Result<Value, Failure> {
     serve_session(session, method, params, COMMAND_API_VERSION)
@@ -186,7 +186,9 @@ fn read_command_keeps_result(id: &str) -> bool {
 }
 
 /// Dispatch with the serving backend's version before invoking engine handlers.
-/// Symbol-field and net-label previews return the engine result even when inspection is disabled.
+/// Symbol-field, net-label, and pair previews return the engine result even when inspection is disabled.
+/// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
+/// plus `dragged_tracks` for footprint moves.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
@@ -198,7 +200,11 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             if !params["version"].is_null() && pcbcraft_engine::command(id).is_some() {
                 command_api::check_version(id, &params["version"], api_version)?;
             }
+            let pair_preview =
+                matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
+                    && params["params"]["dry_run"].as_bool() == Some(true);
             if params["inspect"].as_bool() == Some(false)
+                && !pair_preview
                 && !pcbcraft_engine::is_document_preview(id, &params["params"])
                 && !read_command_keeps_result(id)
                 && !matches!(
@@ -209,6 +215,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::nets::INSPECT_APPEARANCE
                         | pcbcraft_engine::board::class_rules::ROUTE_RULES
                         | pcbcraft_engine::board::power::TRACK_CAPACITY
+                        | pcbcraft_engine::board::power::VOLTAGE_DROP
                         | pcbcraft_engine::board::route::PLAN_ROUTE
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT
@@ -261,7 +268,13 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::check::CHECK
                 )
             {
-                session.apply(id, &params["params"]).map(|revision| json!({"revision": revision})).map_err(Failure::from)
+                let mut result = session.execute_without_inspection(id, &params["params"]).map_err(Failure::from)?;
+                if id == pcbcraft_engine::board::identity::CREATE_BOARD
+                    && let Some(next) = session.create_board_next()
+                {
+                    result["next"] = next;
+                }
+                Ok(result)
             } else {
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }
