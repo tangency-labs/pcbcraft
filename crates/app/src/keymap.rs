@@ -8,10 +8,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use pcbcraft_chrome::{
-    Tokens, automation, settings,
-    shortcuts::{self, BackingTooltipExt as _},
-};
+use pcbcraft_chrome::shortcuts::{self, BackingTooltipExt as _};
+use pcbcraft_chrome::{Tokens, automation, settings};
 use serde_json::{Value, json};
 
 /// Separate eframe storage key for sparse shortcut overrides, leaving `pcbcraft.preferences`
@@ -899,10 +897,7 @@ impl Keymap {
                 for (section, rows) in &groups {
                     let state = egui::Id::unique("pcbcraft_keymap_group").with(*section);
                     let (previous_query, mut open) = ui.data(|data| data.get_temp::<(String, bool)>(state)).unwrap_or((query_key.clone(), true));
-                    if previous_query != query_key
-                        || searching
-                        || rows.iter().any(|(spec, _)| self.capturing.as_deref() == Some(spec.id))
-                    {
+                    if previous_query != query_key || searching || rows.iter().any(|(spec, _)| self.capturing.as_deref() == Some(spec.id)) {
                         open = true;
                     }
                     table.group(ui, section, section, rows.len(), &mut open);
@@ -963,9 +958,7 @@ impl Keymap {
     /// unassigned or actively recording an alternate chord.
     fn shortcut_slots(&self, spec: &ShortcutSpec, keys: &[String]) -> Vec<(usize, String)> {
         let mut slots: Vec<_> = keys.iter().enumerate().map(|(slot, key)| (slot, shortcuts::chord_label(key))).collect();
-        if slots.is_empty()
-            || (spec.editable && slots.len() < MAX_KEYS && self.capturing.as_deref() == Some(spec.id) && self.slot == slots.len())
-        {
+        if slots.is_empty() || (spec.editable && slots.len() < MAX_KEYS && self.capturing.as_deref() == Some(spec.id) && self.slot == slots.len()) {
             slots.push((slots.len(), String::new()));
         }
         for (slot, text) in &mut slots {
@@ -1027,17 +1020,14 @@ impl Keymap {
                             ui.add_space(t.space_16);
                         }
                         let capture = if row_capturing && slot == self.slot {
-                            shortcuts::button(ui, &text, shortcuts::Button::Primary).backing_on_hover_text("Press a key combination, or Esc to cancel")
+                            shortcuts::button(ui, &text, shortcuts::Button::Primary)
+                                .backing_on_hover_text("Press a key combination, or Esc to cancel")
                         } else {
                             shortcuts::shortcut_binding(ui, &text, "Not assigned", spec.editable)
                                 .backing_on_hover_text(if spec.editable { "Click, then press the new key" } else { "Built-in shortcut" })
                         };
                         focused |= capture.has_focus();
-                        let name = if slot == 0 {
-                            format!("keymap:capture:{}", spec.id)
-                        } else {
-                            format!("keymap:capture:{}:{slot}", spec.id)
-                        };
+                        let name = if slot == 0 { format!("keymap:capture:{}", spec.id) } else { format!("keymap:capture:{}:{slot}", spec.id) };
                         automation::publish_enabled(ui, &capture, name, spec.editable);
                         if spec.editable && capture.clicked() {
                             capture.surrender_focus();

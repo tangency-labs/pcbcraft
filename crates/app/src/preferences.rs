@@ -488,10 +488,8 @@ impl PreferencesWindow {
         let native_page_defaults = false;
         let shortcuts_defaults = self.state.page == SHORTCUTS && !keymap.custom.is_empty();
         // Search results span pages, so there is no single page whose defaults to restore.
-        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES)
-            || shortcuts_defaults
-            || native_page_defaults)
-            && !settings::searching(&self.state.query);
+        let page_has_defaults = matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || native_page_defaults;
+        let defaults_enabled = (page_has_defaults || shortcuts_defaults) && !settings::searching(&self.state.query);
         #[cfg(not(target_arch = "wasm32"))]
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
         #[cfg(target_arch = "wasm32")]
