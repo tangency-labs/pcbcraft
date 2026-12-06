@@ -836,10 +836,73 @@ fn track_capacity_shares_live_and_headless_reports() {
     assert!(report["track_capacity"]["findings"].as_array().unwrap().is_empty());
 }
 
+/// Board region inspection is admitted by live editors, answers the same pages through live
+/// and headless dispatch with ordinary inspection suppressed, stays far below the live reply
+/// limit and refuses a stale continuation with the shared typed error.
 #[test]
-fn voltage_drop_shares_live_and_headless_reports() {
+fn region_inspection_shares_live_and_headless_pages() {
+    use pcbcraft_engine::{ADD_TRACKS, INITIALIZE_BOARD_SETUP, board::region, board::setup::LayerPurpose};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let board = setup.project().unwrap().board_target().unwrap().board;
+    let layer =
+        setup.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let points: Vec<_> = (0..121).map(|i| json!({"x_nm":50_000_000 + i * 500_000,"y_nm":50_000_000 + (i % 2) * 1_000_000})).collect();
+    apply(&mut setup, ADD_TRACKS, json!({"board":board,"layer":layer,"points":points,"width_nm":200_000}));
+    let project = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+
+    let catalog = call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap();
+    assert!(catalog.as_array().unwrap().iter().any(|command| command["id"] == region::INSPECT_REGION), "live discovery lists the query");
+
+    let bounds = json!({"min":{"x_nm":49_000_000,"y_nm":49_000_000},"max":{"x_nm":120_000_000,"y_nm":52_000_000}});
+    let mut query = json!({"command":region::INSPECT_REGION,"inspect":false,"params":{"board":board,"bounds":bounds,"kinds":["tracks"],"limit":50}});
+    let mut seen = Vec::new();
+    let first_revision = live.session.revision();
+    loop {
+        let page = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+        assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), page);
+        assert!(serde_json::to_vec(&page).unwrap().len() < crate::live::MAX_REPLY_BYTES / 100);
+        seen.extend(page["region"]["objects"].as_array().unwrap().iter().map(|o| o["id"].clone()));
+        let Some(next) = page["region"]["next"].as_object() else { break };
+        query["params"]["offset"] = next["offset"].clone();
+        query["params"]["expected_revision"] = next["expected_revision"].clone();
+    }
+    assert_eq!(seen.len(), 120);
+    assert_eq!(live.session.revision(), first_revision, "the query publishes nothing");
+    assert!((region::MAX_MAX_BYTES as usize) < crate::live::MAX_REPLY_BYTES / 8);
+
+    query["params"]["offset"] = json!(50);
+    query["params"]["expected_revision"] = json!(first_revision + 1);
+    let refusal = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap_err();
+    assert_eq!(refusal.code(), pcbcraft_engine::error_codes::ErrorCode::StaleRevision.as_str());
+    assert_eq!(headless.call("engine.execute", query).unwrap_err(), refusal);
+}
+
+/// Two placed resistors on one 35 µm two-layer board, with their connected pads
+/// joined by a three-segment front route that detours above the pads. Returns the
+/// snapshot, its board, the net's persistent target, the source and load pads, the
+/// pad centers and the detour height.
+struct RoutedPair {
+    project: Arc<pcbcraft_engine::Project>,
+    board: Value,
+    target: Value,
+    source: Value,
+    load: Value,
+    start: pcbcraft_engine::schematic::Point,
+    end: pcbcraft_engine::schematic::Point,
+    above: i64,
+}
+
+/// Build the [`RoutedPair`] fixture through the ordinary shared command path.
+fn routed_pair() -> RoutedPair {
     use pcbcraft_engine::{
-        ADD_TRACKS, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_BOARD_SETUP, board::power,
+        ADD_TRACKS, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_BOARD_SETUP,
         board::setup::LayerPurpose,
     };
     let mut setup = Session::default();
@@ -914,6 +977,13 @@ fn voltage_drop_shares_live_and_headless_reports() {
         let net = registry["nets"].as_array().unwrap().iter().find(|net| net["id"].is_string()).unwrap()["id"].clone();
         json!({"kind":"persistent","project":project.id(),"scope":project.net_scope(),"net":net})
     };
+    RoutedPair { project, board: json!(board), target, source, load, start, end, above }
+}
+
+#[test]
+fn voltage_drop_shares_live_and_headless_reports() {
+    use pcbcraft_engine::board::power;
+    let RoutedPair { project, board, target, source, load, start, end, above } = routed_pair();
     let query = json!({"command":power::VOLTAGE_DROP,"inspect":false,"params":{
         "target":target,
         "source":source,
@@ -954,4 +1024,33 @@ fn voltage_drop_shares_live_and_headless_reports() {
     let drop: f64 = analysis["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
     assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
     assert_eq!(analysis["edges"].as_array().unwrap().len(), 3);
+}
+
+/// Route length is one engine command on both hosts: live and headless MCP list it
+/// and return the same report with inspection suppressed, and the live revision is
+/// unchanged by the read.
+#[test]
+fn route_length_shares_live_and_headless_reports() {
+    use pcbcraft_engine::board::route_length::MEASURE_ROUTES;
+    let RoutedPair { project, target, source, load, start, end, above, .. } = routed_pair();
+    let query = json!({"command":MEASURE_ROUTES,"inspect":false,"params":{"target":target,"from":source,"to":load}});
+    let mut headless = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(project.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == MEASURE_ROUTES).expect("route length is discoverable");
+        assert_eq!(command["params"]["required"], json!(["target"]));
+    }
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    assert_eq!(report["revision"], revision);
+    let path = &report["route_length"]["path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+    assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
+    assert_eq!(report["route_length"]["totals"]["tracks"], 3);
 }

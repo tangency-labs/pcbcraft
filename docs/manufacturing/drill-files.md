@@ -38,6 +38,11 @@ slots (Ucamco XNC 2021.11 §§3.6–3.12): the tool for the slot's finished widt
 then `G00` to one end, `M15`, `G01` to the other end, `M16` and `G05` to return
 to drill mode. Plated slots use the width after plating, like plated holes. A slot
 whose length equals its width has one cap centre and is written as an ordinary
-drill hit. Export stops instead of writing a slot whose width rounds to zero, a
-or a longer slot whose cap centres fall on the same board grid point (possible
-at rotations other than quarter turns). Curved or general rout paths are not written.
+drill hit. Export stops instead of writing a slot whose width rounds to zero or
+a longer slot whose cap centres fall on the same board grid point (possible at
+rotations other than quarter turns). Curved or general rout paths are not written.
+
+Vias with a stated [via protection](../pcb/via-protection.md#fabrication-output)
+stay in `-PTH.drl` under their ordinary tool. The package lists them, with their
+IPC-4761 type, in `-Via-Protection.csv` at the same positions and drill sizes,
+and the Manufacturing review refuses a schedule row without a matching plated hit.
