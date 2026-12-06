@@ -4359,6 +4359,12 @@ pub enum CommandError {
     CopperCollision {
         blockers: std::collections::BTreeSet<String>,
     },
+    /// A copper edit would join two nets. `details` locate the join: the nets, the edited
+    /// object (with its route segment or vertex index when known), the obstacle, layer and point.
+    JoinsNets {
+        message: String,
+        details: Value,
+    },
     /// The command is real, but can't run in this state, like undo with nothing to undo.
     Unavailable(String),
     /// The edit was prepared against a revision different from `current`.
@@ -4405,7 +4411,7 @@ impl CommandError {
         use error_codes::ErrorCode;
         match self {
             Self::Unknown(_) => ErrorCode::UnknownCommand,
-            Self::InvalidParams(_) | Self::CopperCollision { .. } | Self::InvalidValue { .. } => ErrorCode::InvalidParams,
+            Self::InvalidParams(_) | Self::CopperCollision { .. } | Self::InvalidValue { .. } | Self::JoinsNets { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
@@ -4426,6 +4432,7 @@ impl CommandError {
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
+            Self::JoinsNets { details, .. } => details.clone(),
             _ => json!({}),
         }
     }
@@ -4436,9 +4443,12 @@ impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown(id) => write!(f, "unknown command `{id}`"),
-            Self::InvalidParams(m) | Self::Unavailable(m) | Self::NotFound(m) | Self::CapExceeded(m) | Self::InvalidValue { message: m, .. } => {
-                f.write_str(m)
-            }
+            Self::InvalidParams(m)
+            | Self::Unavailable(m)
+            | Self::NotFound(m)
+            | Self::CapExceeded(m)
+            | Self::InvalidValue { message: m, .. }
+            | Self::JoinsNets { message: m, .. } => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::RelationRefused { message, .. } => f.write_str(message),

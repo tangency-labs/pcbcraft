@@ -1,0 +1,281 @@
+//! Locate where an edit's copper joins two nets, so a refusal can name the edited object, the
+//! obstacle it touches, their layer and a contact point instead of only the two nets (#908).
+
+use super::{CopperItems, CopperShape, PadContour, find, join, shares_layer};
+use crate::{
+    CommandError,
+    board::{
+        arc::geometry::ArcGeometry,
+        pad_groups::{DirectPadTies, allows_direct_pad_tie},
+    },
+    schematic::Point,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+/// Where each object of a requested `pcb.add_tracks` route sits on it: `("segment", i)` for the
+/// track from point `i` to `i + 1`, `("vertex", i)` for a via at point `i`.
+pub(crate) type RouteIndex = BTreeMap<Uuid, (&'static str, usize)>;
+
+/// Most bounding-box pairs [`NetJoin::locate`] tests in one shorted island. Past it the join
+/// stays unlocated, so a refusal never costs more than this on a large island.
+/// shortcut: a fixed cap, not resumable work; make it resumable if large refused islands need details.
+const PAIR_BUDGET: usize = 50_000;
+
+/// Two nets an edit would join, with what is needed to say where: the island's copper grouped
+/// as it stands without the edit, and every touch of an edited object.
+pub(crate) struct NetJoin {
+    /// The first two distinct nets of the island, used when the join cannot be located.
+    pub(super) nets: (String, String),
+    /// Display names of the island's net indices.
+    names: BTreeMap<usize, String>,
+    /// Each island object, its group and its contact shape. Copper outside the edit is grouped
+    /// by its contacts; each edited object starts in its own group.
+    objects: Vec<(Item, usize, CopperShape)>,
+    /// Net indices carried by each group.
+    group_nets: Vec<Vec<usize>>,
+    /// Touches from an edited object (`from`) to any other island object (`to`).
+    touches: Vec<Touch>,
+}
+
+/// One touch between an edited object and another object of the island, by index into
+/// [`NetJoin::objects`]. `along` orders an edited track's touches from its start to its end.
+struct Touch {
+    from: usize,
+    to: usize,
+    layer: Option<Uuid>,
+    along: f64,
+}
+
+/// An addressed copper object: its ID as inspection reports it, its kind, whether the edit
+/// adds or moves it, the UUID that places a track or via in a route, and a track's ends and
+/// half width.
+struct Item {
+    id: String,
+    kind: &'static str,
+    edited: bool,
+    uuid: Option<Uuid>,
+    ends: Option<([Point; 2], f64)>,
+}
+
+impl NetJoin {
+    /// Record the shorted `island` (node indices in [`CopperItems`] order) for [`Self::refuse`].
+    /// `intrinsic` is each node's own net index and `names` their display names. Pad pairs
+    /// touch only when `pad_ties` is given, as in the validation pass that found the short,
+    /// and then not when the tie policy allows the pair; lands of one pad share a barrel.
+    pub(super) fn locate(
+        nets: (String, String),
+        names: BTreeMap<usize, String>,
+        items: CopperItems<'_>,
+        island: &[usize],
+        is_edited: impl Fn(usize) -> bool,
+        intrinsic: &[Option<usize>],
+        pad_ties: Option<&DirectPadTies>,
+    ) -> Self {
+        let nodes: Vec<_> = island.iter().filter_map(|&node| Some((item(items, node, is_edited(node))?, shape(items, node)?, node))).collect();
+        let land = |i: usize| items.lands.get(nodes[i].2);
+        let touch = |i: usize, j: usize| {
+            let ((_, (a, la, ba), _), (_, (b, lb, bb), _)) = (&nodes[i], &nodes[j]);
+            let pads_touch = match (land(i), land(j), pad_ties) {
+                (Some(a), Some(b), Some(ties)) => !allows_direct_pad_tie(ties.member(&a.key), ties.member(&b.key)),
+                (Some(_), Some(_), None) => false,
+                _ => true,
+            };
+            pads_touch
+                && shares_layer(la.as_ref(), lb.as_ref())
+                && ba[0] <= bb[2]
+                && bb[0] <= ba[2]
+                && ba[1] <= bb[3]
+                && bb[1] <= ba[3]
+                && a.touches(b)
+        };
+        let mut parent: Vec<usize> = (0..nodes.len()).collect();
+        // Lands of one pad are adjacent in node order.
+        for i in 1..nodes.len() {
+            if land(i - 1).zip(land(i)).is_some_and(|(a, b)| a.key == b.key) {
+                join(&mut parent, i - 1, i);
+            }
+        }
+        // Sweep the island by bounds so a large island does not test every pair.
+        let mut sweep: Vec<usize> = (0..nodes.len()).collect();
+        sweep.sort_by(|&i, &j| nodes[i].1.2[0].total_cmp(&nodes[j].1.2[0]));
+        let (mut touches, mut tested) = (Vec::new(), 0);
+        'sweep: for (p, &i) in sweep.iter().enumerate() {
+            for &j in sweep[p + 1..].iter().take_while(|&&j| nodes[j].1.2[0] <= nodes[i].1.2[2]) {
+                tested += 1;
+                if tested > PAIR_BUDGET {
+                    touches.clear();
+                    break 'sweep;
+                }
+                if !touch(i, j) {
+                    continue;
+                }
+                if !nodes[i].0.edited && !nodes[j].0.edited {
+                    join(&mut parent, i, j);
+                    continue;
+                }
+                let layer = common_layer(nodes[i].1.1.as_ref(), nodes[j].1.1.as_ref());
+                for (from, to) in [(i, j), (j, i)].into_iter().filter(|(from, _)| nodes[*from].0.edited) {
+                    touches.push(Touch { from, to, layer, along: along(nodes[from].0.ends, &nodes[to].1.0) });
+                }
+            }
+        }
+        touches.sort_by(|a, b| a.from.cmp(&b.from).then(a.along.total_cmp(&b.along)).then(a.to.cmp(&b.to)));
+        let mut group_nets = vec![Vec::new(); nodes.len()];
+        let mut objects = Vec::with_capacity(nodes.len());
+        for (i, (item, (shape, _, _), node)) in nodes.into_iter().enumerate() {
+            let group = find(&mut parent, i);
+            if let Some(net) = intrinsic.get(node).copied().flatten().filter(|net| !group_nets[group].contains(net)) {
+                group_nets[group].push(net);
+            }
+            objects.push((item, group, shape));
+        }
+        Self { nets, names, objects, group_nets, touches }
+    }
+
+    /// The refusal for this join, with `message` built from the two joined nets for people, and as
+    /// `details` the first touch that joins two nets when the edited objects are added back one
+    /// at a time. Objects placed by `route` go in route order, and the edited object reports its
+    /// `segment` or `vertex` index; other objects follow in board order. A track meets other
+    /// copper from its start to its end.
+    pub(crate) fn refuse(&self, message: impl FnOnce(&str, &str) -> String, route: &RouteIndex) -> CommandError {
+        let located = self.joining_in(route);
+        let (a, b) = located.as_ref().map_or((&self.nets.0, &self.nets.1), |(_, (a, b))| (a, b));
+        let message = message(a, b);
+        let Some((touch, _)) = located else {
+            return CommandError::InvalidParams(message);
+        };
+        let ((edited, _, edited_shape), (obstacle, _, obstacle_shape)) = (&self.objects[touch.from], &self.objects[touch.to]);
+        let mut edited_details = json!({"id": edited.id, "kind": edited.kind});
+        if let Some((key, index)) = edited.uuid.and_then(|id| route.get(&id)) {
+            edited_details[*key] = json!(index);
+        }
+        let details = json!({
+            "nets": [a, b],
+            "edited": edited_details,
+            "obstacle": {"id": obstacle.id, "kind": obstacle.kind},
+            "layer": touch.layer,
+            "at": contact_point(edited_shape, obstacle_shape),
+        });
+        CommandError::JoinsNets { message, details }
+    }
+
+    /// Add the edited objects back in route order, then board order, and return the first
+    /// touch that joins two groups carrying different nets and no net in common, with one net
+    /// from each side. Each object first attaches to edited objects already added, such as its
+    /// predecessor on a route, so an obstacle is never blamed on the route itself. Copper that
+    /// already joins two nets without the edit yields no touch on its own.
+    fn joining_in(&self, route: &RouteIndex) -> Option<(&Touch, (String, String))> {
+        let rank = |item: &Item| item.uuid.and_then(|id| route.get(&id)).map_or(usize::MAX, |(kind, i)| 2 * i + usize::from(*kind == "segment"));
+        let mut order: Vec<_> = (0..self.objects.len()).filter(|&i| self.objects[i].0.edited).collect();
+        order.sort_by_key(|&i| (rank(&self.objects[i].0), i));
+        let mut parent: Vec<usize> = (0..self.group_nets.len()).collect();
+        let mut nets = self.group_nets.clone();
+        let mut added = vec![false; self.objects.len()];
+        for &from in &order {
+            added[from] = true;
+            let start = self.touches.partition_point(|touch| touch.from < from);
+            let own = &self.touches[start..start + self.touches[start..].partition_point(|touch| touch.from == from)];
+            let predecessors = own.iter().filter(|touch| self.objects[touch.to].0.edited && added[touch.to]);
+            for touch in predecessors.chain(own.iter().filter(|touch| !self.objects[touch.to].0.edited)) {
+                let (a, b) = (find(&mut parent, self.objects[from].1), find(&mut parent, self.objects[touch.to].1));
+                if a == b {
+                    continue;
+                }
+                if let (Some(&x), Some(&y)) = (nets[a].first(), nets[b].first())
+                    && !nets[a].iter().any(|net| nets[b].contains(net))
+                {
+                    let name = |net: usize| self.names.get(&net).cloned().unwrap_or_else(|| format!("net {}", net + 1));
+                    return Some((touch, (name(x), name(y))));
+                }
+                let mut merged = nets[a].clone();
+                merged.extend(nets[b].iter().filter(|net| !nets[a].contains(net)));
+                join(&mut parent, a, b);
+                nets[a.min(b)] = merged;
+            }
+        }
+        None
+    }
+}
+
+/// The contact shape, layers (`None` for a through via) and bounds of one node, or `None` for
+/// an arc whose geometry does not validate.
+fn shape(items: CopperItems<'_>, node: usize) -> Option<(CopperShape, Option<Vec<Uuid>>, [f64; 4])> {
+    let (shape, layers) = if let Some(land) = items.lands.get(node) {
+        (CopperShape::Linear(land.contour()), Some(land.layers.clone()))
+    } else if let Some(track) = items.tracks.get(node - items.lands.len()) {
+        (CopperShape::Linear(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)), Some(vec![track.layer]))
+    } else if let Some(via) = items.vias.get(node - items.lands.len() - items.tracks.len()) {
+        (CopperShape::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)), None)
+    } else {
+        let arc = items.arcs.get(node - items.lands.len() - items.tracks.len() - items.vias.len())?;
+        (CopperShape::Arc(ArcGeometry::from_track(arc).ok()?), Some(vec![arc.layer]))
+    };
+    let bounds = shape.bounds();
+    Some((shape, layers, bounds))
+}
+
+/// The object a node stands for, addressed as inspection and DRC findings address it.
+fn item(items: CopperItems<'_>, node: usize, edited: bool) -> Option<Item> {
+    if let Some(land) = items.lands.get(node) {
+        return Some(Item { id: format!("{}:{}", land.key.0, land.key.1), kind: "pad", edited, uuid: None, ends: None });
+    }
+    let index = node - items.lands.len();
+    let (uuid, kind, ends) = if let Some(track) = items.tracks.get(index) {
+        (track.id, "track", Some(([track.start, track.end], track.width_nm as f64 / 2.)))
+    } else if let Some(via) = items.vias.get(index - items.tracks.len()) {
+        (via.id, "via", None)
+    } else {
+        (items.arcs.get(index - items.tracks.len() - items.vias.len())?.id, "arc_track", None)
+    };
+    Some(Item { id: uuid.to_string(), kind, edited, uuid: Some(uuid), ends })
+}
+
+/// The one copper layer a contact is on: the only layer both sides share, or the layered
+/// side's only layer against a through via. `None` when the contact spans several layers.
+fn common_layer(a: Option<&Vec<Uuid>>, b: Option<&Vec<Uuid>>) -> Option<Uuid> {
+    let mut shared: Vec<Uuid> = match (a, b) {
+        (Some(a), Some(b)) => a.iter().filter(|layer| b.contains(layer)).copied().collect(),
+        (Some(only), None) | (None, Some(only)) => only.clone(),
+        (None, None) => Vec::new(),
+    };
+    shared.pop().filter(|_| shared.is_empty())
+}
+
+/// A point on both shapes' copper: the middle of their nearest points, or else one of their
+/// defining points (track ends, arc ends and middle, pad core corners) that lies on both.
+fn contact_point(a: &CopperShape, b: &CopperShape) -> Option<Point> {
+    let on = |shape: &CopperShape, point: Point| CopperShape::Linear(PadContour::capsule(point, point, 0.)).touches(shape);
+    let defining = |shape: &CopperShape| match shape {
+        CopperShape::Linear(contour) => contour.vertices().to_vec(),
+        CopperShape::Arc(arc) => vec![arc.start_point(), arc.end_point(), arc.midpoint()],
+    };
+    std::iter::once(contour(a).gap_midpoint(&contour(b))).chain(defining(a)).chain(defining(b)).find(|&point| on(a, point) && on(b, point))
+}
+
+/// How far along a track (`ends`: centerline and half width) it first meets `obstacle`, as a
+/// fraction of its length; zero for objects that are not tracks. Where the exact interval is
+/// unavailable (arcs, resolved pads), the obstacle's nearest bounds corner along the track.
+fn along(ends: Option<([Point; 2], f64)>, obstacle: &CopperShape) -> f64 {
+    let Some(([start, end], half_width)) = ends else { return 0. };
+    if let CopperShape::Linear(contour) = obstacle
+        && let Some((first, _)) = contour.track_proximity([start, end], half_width)
+    {
+        return first;
+    }
+    let (dx, dy) = ((end.x_nm - start.x_nm) as f64, (end.y_nm - start.y_nm) as f64);
+    let [x0, y0, x1, y1] = obstacle.bounds();
+    [(x0, y0), (x0, y1), (x1, y0), (x1, y1)]
+        .map(|(x, y)| ((x - start.x_nm as f64) * dx + (y - start.y_nm as f64) * dy) / (dx * dx + dy * dy).max(1.))
+        .into_iter()
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The contour form of a contact shape, for locating the point where two shapes meet.
+fn contour(shape: &CopperShape) -> PadContour {
+    match shape {
+        CopperShape::Linear(contour) => contour.clone(),
+        CopperShape::Arc(arc) => PadContour::from_arc(*arc),
+    }
+}
