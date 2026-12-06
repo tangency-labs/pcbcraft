@@ -365,8 +365,7 @@ fn every_close_control_reaches_the_question() {
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Close)));
 }
 
-/// Open asks the same question as closing. Don't Save goes on to choose a location; Save opens
-/// only after the save succeeds.
+/// Both answers start the picker, with Save waiting for a successful write first.
 #[test]
 fn open_asks_the_same_question() {
     let dir = tempfile::tempdir().unwrap();
@@ -375,8 +374,9 @@ fn open_asks_the_same_question() {
     h.run();
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Open)));
     click(&mut h, "Don't Save");
-    assert!(matches!(h.state().dialog, Dialog::OpenLocation));
-    click(&mut h, "Cancel");
+    super::recent_projects::finish_file(&mut h);
+    assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
+    assert!(h.state().files.dirty(h.state().session()));
 
     h.key_press_modifiers(Modifiers::COMMAND, Key::O);
     h.run();
@@ -384,7 +384,9 @@ fn open_asks_the_same_question() {
     assert!(matches!(h.state().dialog, Dialog::None));
     h.state_mut().files.finish_stand_in(dir.path().join("before-open"));
     settle(&mut h);
-    assert!(matches!(h.state().dialog, Dialog::OpenLocation));
+    super::recent_projects::finish_file(&mut h);
+    assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
+    assert!(!h.state().files.dirty(h.state().session()));
 }
 
 /// New PCB carries its workspace choice through a successful Save; a cancelled or failed save
@@ -459,7 +461,8 @@ fn dont_save_waits_for_a_running_save() {
         settle(&mut h);
         match then {
             Then::Open => {
-                assert!(matches!(h.state().dialog, Dialog::OpenLocation));
+                super::recent_projects::finish_file(&mut h);
+                assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
                 assert!(!h.state().files.dirty(h.state().session()), "the finished save was recorded");
             }
             _ => {

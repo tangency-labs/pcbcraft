@@ -130,6 +130,9 @@ pub struct Context {
     pub objects: BTreeMap<String, usize>,
     #[serde(skip)]
     pub(crate) by_object: Vec<Option<usize>>,
+    /// Bridge spacing inherits member minima without treating the bridge as a net.
+    #[serde(skip)]
+    bridge_clearance: BTreeMap<usize, i64>,
 }
 
 impl Context {
@@ -149,12 +152,22 @@ impl Context {
     /// Broad-phase expansion covers every captured class requirement; narrow-phase decisions
     /// still use the independent requirements of their actual pair.
     pub(crate) fn max_clearance(&self, baseline: i64) -> i64 {
-        self.policies.iter().filter_map(|policy| policy.value(Property::ClearanceNm).ok()).fold(baseline, net_classes::pair_clearance)
+        self.policies
+            .iter()
+            .filter_map(|policy| policy.value(Property::ClearanceNm).ok())
+            .chain(self.bridge_clearance.values().copied())
+            .fold(baseline, net_classes::pair_clearance)
     }
 
     /// The same symmetric spacing rule as #300, without resolving unrelated route preferences.
     pub(crate) fn clearance(&self, left: Option<usize>, right: usize, baseline: i64) -> i64 {
-        let value = |index| self.object(index).and_then(|policy| policy.value(Property::ClearanceNm).ok()).unwrap_or(baseline);
+        let value = |index| {
+            self.bridge_clearance
+                .get(&index)
+                .copied()
+                .or_else(|| self.object(index).and_then(|policy| policy.value(Property::ClearanceNm).ok()))
+                .unwrap_or(baseline)
+        };
         net_classes::pair_clearance(left.map_or(baseline, value), value(right))
     }
 }
@@ -245,13 +258,26 @@ pub(crate) struct NetRules {
     clearances: BTreeMap<usize, i64>,
 }
 
+#[cfg(test)]
+thread_local! { pub(super) static VIA_TARGETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl NetRules {
     /// Unclassified snapshots skip graph/policy construction. Accepted physical membership
     /// remains authoritative while pending schematic changes retain their current class intent.
     pub(crate) fn new(view: BoardView<'_>, baseline: rules::Effective) -> Result<Option<Self>, CommandError> {
+        Self::with_via_assignments(view, baseline, view.vias().iter().filter_map(|via| via.net_assignment))
+    }
+
+    /// Prepare rules from the assigned vias already enumerated by a resumable caller.
+    pub(super) fn with_via_assignments(
+        view: BoardView<'_>,
+        baseline: rules::Effective,
+        assigned: impl Iterator<Item = NetAddress>,
+    ) -> Result<Option<Self>, CommandError> {
         let project = view.project();
         let terminals = project.classified_terminals()?;
-        if terminals.is_empty() && !view.vias().iter().any(|v| v.net_assignment.is_some()) {
+        let mut assigned = assigned.peekable();
+        if terminals.is_empty() && assigned.peek().is_none() {
             return Ok(None);
         }
         let accepted = project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
@@ -268,8 +294,12 @@ impl NetRules {
             }
         }
         let intent = project.board_intent_memberships();
-        for via in view.vias() {
-            if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) == "active")
+        for address in assigned {
+            #[cfg(test)]
+            VIA_TARGETS.set(VIA_TARGETS.get() + 1);
+            // The projection contains only active identities with a resolved primary.
+            if address.project == project.id
+                && address.scope == project.net_scope()
                 && let Some(member) = intent.ids.get(&address.net)
             {
                 by_membership.entry(*member).or_default().insert(address.net);
@@ -290,6 +320,21 @@ impl NetRules {
     /// Resolve only spacing for probe/overlay memberships without recomputing all dimensions.
     pub(crate) fn clearance(&self, members: &[usize]) -> i64 {
         members.iter().filter_map(|member| self.clearances.get(member).copied()).fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
+    }
+
+    /// The stricter of board clearance and every captured membership's hard spacing.
+    /// Combining memberships cannot increase this bound: pair clearance uses the maximum.
+    pub(super) fn max_clearance(&self) -> i64 {
+        self.clearances.values().copied().fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
+    }
+
+    /// Free at most `budget` captured memberships, returning the unused budget. A long-running
+    /// job calls this after its last query, so finishing it releases no whole table at once.
+    pub(super) fn release(&mut self, mut budget: usize) -> usize {
+        while budget > 0 && (self.by_membership.pop_first().is_some() || self.clearances.pop_first().is_some()) {
+            budget -= 1;
+        }
+        budget
     }
 
     /// Class sources follow stable terminal membership, including unions on conflicting copper
@@ -326,7 +371,11 @@ impl NetRules {
 
     /// Snapshot object indices refer to deduplicated policies in the result, not saved net IDs.
     pub(super) fn capture(&self, view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Context, CommandError> {
-        self.capture_named(view.project(), geometry.items.iter().map(|item| (item.name.clone(), item)))
+        let mut context = self.capture_named(view.project(), geometry.items.iter().map(|item| (item.name.clone(), item)))?;
+        for index in (0..geometry.items.len()).filter(|&index| geometry.is_tie_bridge(index)) {
+            context.bridge_clearance.insert(index, self.clearance(geometry.spacing_memberships(index)));
+        }
+        Ok(context)
     }
 
     /// Overlay identities remain separate from source geometry while sharing the same canonical
