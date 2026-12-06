@@ -121,10 +121,18 @@ pub fn is_rtl_code(code: &str) -> bool {
 pub fn resolve_preference(choice: LanguageChoice) -> &'static str {
     match choice {
         LanguageChoice::English => ENGLISH,
-        _ if !hebrew_font_available() => ENGLISH,
-        LanguageChoice::Hebrew => HEBREW,
         LanguageChoice::Portuguese => PORTUGUESE,
-        LanguageChoice::System => resolve_system_language(),
+        LanguageChoice::Hebrew => {
+            if hebrew_font_available() {
+                HEBREW
+            } else {
+                ENGLISH
+            }
+        }
+        LanguageChoice::System => {
+            let detected = resolve_system_language();
+            if detected == HEBREW && !hebrew_font_available() { ENGLISH } else { detected }
+        }
     }
 }
 
@@ -134,14 +142,18 @@ fn resolve_system_language() -> &'static str {
         return ENGLISH;
     }
     let detected = solidcraft_ui_text::system_language();
-    if detected == HEBREW {
+    let normalized = normalize_language_tag(detected);
+    let primary = normalized.split('-').next().unwrap_or_default();
+
+    if primary == HEBREW {
         return HEBREW;
     }
-    if detected == PORTUGUESE {
+    if primary == "pt" {
         return PORTUGUESE;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if detected == ENGLISH && resolve_posix_env_hebrew(|name| std::env::var(name).ok()) {
+    if primary == ENGLISH && resolve_posix_env_hebrew(|name| std::env::var(name).ok()) {
+        // POSIX fallback for Hebrew also checks font availability in resolve_preference
         return HEBREW;
     }
     ENGLISH
