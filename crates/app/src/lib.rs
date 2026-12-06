@@ -1824,10 +1824,8 @@ impl PcbApp {
         let mut cancel_pour = false;
         let mut reset_filters = false;
         let mut place_next_section = false;
-        let route_action_view = (!self.home
-            && self.views.active.workspace == Workspace::Board
-            && self.views.active.board.tracks.routing())
-        .then_some((self.views.active.id(), !self.views.active.board.tracks.committing()));
+        let route_action_view = (!self.home && self.views.active.workspace == Workspace::Board && self.views.active.board.tracks.routing())
+            .then_some((self.views.active.id(), !self.views.active.board.tracks.committing()));
         let grid_view = (!self.home && self.session.project().is_some()).then(|| self.views.active.id());
         let mut spacing = self.views.active.camera.snap_nm();
         let mut snap = self.views.active.camera.snap_enabled();
@@ -2046,12 +2044,7 @@ impl PcbApp {
                                 .on_hover_text("Place only the first previewed section (Space)")
                         })
                         .inner;
-                    pcbcraft_chrome::automation::publish_enabled(
-                        ui,
-                        &response,
-                        format!("route:{}:place_next_section", view_id.0),
-                        can_place,
-                    );
+                    pcbcraft_chrome::automation::publish_enabled(ui, &response, format!("route:{}:place_next_section", view_id.0), can_place);
                     place_next_section = response.clicked();
                 }
                 if let Some(point) = pointer {

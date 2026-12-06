@@ -203,13 +203,7 @@ impl Planning {
     /// Latch a next-section action onto the current hover preview when the pointer has moved off
     /// the canvas (for example to click the status-bar button). Returns false when no current
     /// preview matches `draft`.
-    pub(super) fn request_next_section_on_current(
-        &mut self,
-        draft: &Draft,
-        sizes: (i64, i64, i64),
-        flipped: bool,
-        finish_if_single: bool,
-    ) -> bool {
+    pub(super) fn request_next_section_on_current(&mut self, draft: &Draft, sizes: (i64, i64, i64), flipped: bool, finish_if_single: bool) -> bool {
         if self.committing() {
             return false;
         }
@@ -401,10 +395,8 @@ impl Planning {
                 && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. } | Action::NextSection { .. }));
             // In Highlight mode a multi-section preview can be blocked only on a later leg;
             // allow re-targeting to the first section so its own legality decides.
-            let highlight_first_leg = next_section
-                && ready.key.request.mode == Mode::Highlight
-                && !ready.plan.start_blocked
-                && ready.plan.points.len() >= 3;
+            let highlight_first_leg =
+                next_section && ready.key.request.mode == Mode::Highlight && !ready.plan.start_blocked && ready.plan.points.len() >= 3;
             if ready.plan.outcome != Outcome::Reached && !adjusted && !highlight_first_leg {
                 wanted.action = None;
                 return Some(Err(self.status().unwrap_or_default()));

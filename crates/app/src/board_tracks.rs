@@ -1265,9 +1265,7 @@ pub(super) fn interact(
                 draft.shove_prefix_dirty = draft.mode.shoves() && draft.points.len() >= 2;
             }
         }
-        if (next_section || action == Some(RouteAction::NextSection))
-            && state.draft.is_some()
-        {
+        if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {
             let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
             if let Some(pointer) = pointer {
                 let candidate = route_target(pointer, camera, rect, view, layer, snap_to_grid, false);

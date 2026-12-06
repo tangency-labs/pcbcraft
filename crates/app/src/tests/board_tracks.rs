@@ -5865,9 +5865,9 @@ fn place_next_section_commits_one_section_and_continues_routing() {
     );
     let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
     let revision = h.state().session.revision();
-    let target_board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
     h.state_mut()
-        .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target_board,"vias":[via],"locked":true,"expected_revision":revision}));
+        .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via],"locked":true,"expected_revision":revision}));
     h.run();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
@@ -5957,7 +5957,8 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
     assert!(h.state().views.active.board.tracks.routing());
     assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, mid].as_slice()));
 
-    // 2) One previewed section onto a destination pad finishes the route, matching a click.
+    // 2) Multi-section preview ending on a pad places only the first section and stays routing;
+    // the remaining single previewed section onto the pad finishes the route, matching a click.
     h.key_press(Key::Escape);
     h.run();
     let line = airwires(&h)[0].clone();
@@ -5965,13 +5966,26 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
     click_route(&mut h, a);
-    click_route_with_modifiers(&mut h, Point { x_nm: a.x_nm, y_nm: -2_540_000 }, Modifiers::CTRL);
-    click_route_with_modifiers(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 }, Modifiers::CTRL);
-    let fixed_before_finish = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
+    click_route(&mut h, Point { x_nm: a.x_nm, y_nm: -2_540_000 });
+    click_route(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
     h.hover_at(at(&h, b));
     h.run_steps(100);
-    let tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
-    assert_eq!(tail_preview.len(), fixed_before_finish + 1, "last leg to pad b is one straight section: {tail_preview:?}");
+    let mut fixed_len = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
+    let mut tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    while tail_preview.len() > fixed_len + 1 {
+        let next_vertex = tail_preview[fixed_len];
+        h.key_press(Key::Space);
+        h.run_steps(100);
+        assert_eq!(h.state().message, None);
+        assert!(h.state().views.active.board.tracks.routing(), "multi-section preview to a pad stays active after placing one section");
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&next_vertex));
+        assert_eq!(h.state().session.revision(), revision);
+        fixed_len += 1;
+        h.hover_at(at(&h, b));
+        h.run_steps(100);
+        tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    }
+    assert_eq!(tail_preview.len(), fixed_len + 1, "last leg to pad b is one straight section: {tail_preview:?}");
     h.key_press(Key::Space);
     h.run_steps(200);
     assert_eq!(h.state().message, None);
