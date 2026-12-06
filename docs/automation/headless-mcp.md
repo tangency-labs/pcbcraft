@@ -166,6 +166,15 @@ Copy/paste preserve locks on new identities; Cut of protected copper is refused.
 On a board with relations, locking or unlocking tracks or vias is a metadata-only
 edit and is never refused as `affected_short`.
 
+`pcb.set_via_protection` requires an explicit `board` UUID, `expected_revision`,
+`protection` (`open`, `tented_top`, `tented_bottom`, `tented`, `plugged`, `filled`,
+`filled_capped` or `null`) and exactly one of `vias` (a unique UUID array) or
+`board_default: true`. It sets the vias, or the board default, in one undo step;
+`null` returns vias to the board default or removes the default. Locked vias accept
+it. `project.boards[].vias[]` report `protection` and `effective_protection`, and
+`project.boards[].via_protection.default` the default. See
+[via protection](../pcb/via-protection.md).
+
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs) and merges the listed unlocked segments that share a layer and width and lie on
 one line: a segment that lies wholly within another (a stacked duplicate, or a shorter
@@ -361,9 +370,12 @@ session can run. The mark comes from the same check `execute` applies, and
 `catalog_revision` still covers the unmarked catalog. The result also includes
 the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
-Queries, data exports and transient previews remain available; project edits,
-Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return `out_of_scope`
-without changing the snapshot or writing a file. Startup does not recover an interrupted folder save;
+Queries, data exports and transient previews remain available, including
+`pcb.inspect_region` for one board rectangle
+([region inspection](board-commands.md#region-inspection)). Project edits,
+Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
+`out_of_scope` without changing the snapshot or writing a file. Startup does
+not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
 session can run it.
