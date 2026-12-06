@@ -1461,3 +1461,146 @@ fn refill_keeps_the_fill_untrimmed_with_a_minimum_width() {
     let fill = compute(view(&s)).unwrap();
     assert!(fill.zones.iter().flat_map(|zone| &zone.removed).all(|removed| removed.reason != RemovalReason::MinimumWidth));
 }
+
+/// A fill of one island per zone, all on `layer` and one net, for unit checks of
+/// [`trim_disconnects`]: each entry is a zone's island region and its contact nodes.
+fn synthetic_fill(s: &Session, layer: Uuid, zones: Vec<(Regions, Vec<usize>)>) -> Fill {
+    let mut fill = (*compute(view(s)).unwrap()).clone();
+    fill.zones = zones
+        .into_iter()
+        .enumerate()
+        .map(|(index, (region, contacts))| ZoneFill {
+            id: Uuid::from_u128(index as u128 + 1),
+            net: Uuid::from_u128(99),
+            layer,
+            islands: vec![Island { mesh: region.display_mesh(5_000).unwrap(), region, contacts }],
+            dropped: 0,
+            removed: Vec::new(),
+            clearance_nm: 0,
+        })
+        .collect();
+    fill
+}
+
+/// The axis-aligned box around `points`, grown by `margin`.
+fn box_around<'a>(points: impl IntoIterator<Item = &'a Point>, margin: i64) -> Regions {
+    let points: Vec<_> = points.into_iter().collect();
+    let x0 = points.iter().map(|p| p.x_nm).min().unwrap() - margin;
+    let x1 = points.iter().map(|p| p.x_nm).max().unwrap() + margin;
+    let y0 = points.iter().map(|p| p.y_nm).min().unwrap() - margin;
+    let y1 = points.iter().map(|p| p.y_nm).max().unwrap() + margin;
+    Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap()
+}
+
+/// Pads 1 and 2 of the first footprint whose two pads are on different nets, made rectangular
+/// with pad 2 overlapping pad 1 by 10 µm; with `tied` the footprint declares them a net tie.
+/// Returns the session, its prepared copper, the two pads' nodes and a copper layer of both.
+fn touching_pads(tied: bool) -> (Session, crate::board::clearance::BoardGeometry, usize, usize, Uuid) {
+    use crate::board::{
+        clearance::BoardGeometry,
+        definition::{PadShape, USER_ARTWORK_FORMAT},
+        pad_groups::Group,
+    };
+    let mut s = routed_fixture();
+    let index =
+        view(&s).footprints().position(|f| f.pads.len() == 2 && f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+    let mut project = s.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = board.footprints()[index].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.to_owned();
+    if tied {
+        definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    }
+    let first = definition.pads.iter().position(|pad| pad.number == "1").unwrap();
+    let second = definition.pads.iter().position(|pad| pad.number == "2").unwrap();
+    let lead = &mut definition.pads[first];
+    (lead.rotation, lead.shape, lead.corner_radius_nm) = (0, PadShape::Rectangle, 0);
+    let step = if lead.center.x_nm > 0 { 10_000 - lead.width_nm } else { lead.width_nm - 10_000 };
+    let mut touching = lead.clone();
+    touching.number = definition.pads[second].number.clone();
+    touching.center.x_nm += step;
+    definition.pads[second] = touching;
+    s.open_snapshot(project);
+    let geometry = BoardGeometry::try_with_arcs(view(&s)).unwrap();
+    let id = view(&s).footprints().nth(index).unwrap().id;
+    let node = |number: &str| geometry.items.iter().position(|item| item.name == format!("{id}:{number}")).unwrap();
+    let (p, q) = (node("1"), node("2"));
+    let layer = *geometry.lands[p].layers.iter().find(|layer| geometry.lands[q].layers.contains(*layer)).unwrap();
+    (s, geometry, p, q, layer)
+}
+
+/// One stored island touches pads 1 and 2, which touch each other directly; the trimmed copper
+/// is only the half of pad 1 away from pad 2. Returns what the trim check reports.
+fn trim_away_from_the_second_pad(tied: bool) -> Vec<TrimDisconnect> {
+    let (s, geometry, p, q, layer) = touching_pads(tied);
+    let (first, second) = (&geometry.lands[p].corners, &geometry.lands[q].corners);
+    let both = box_around(first.iter().chain(second), 200_000);
+    let centre = |corners: &[Point; 4]| corners.iter().map(|c| c.x_nm).sum::<i64>() / 4;
+    let (x0, x1) = (first.iter().map(|c| c.x_nm).min().unwrap(), first.iter().map(|c| c.x_nm).max().unwrap());
+    let (y0, y1) = (first.iter().map(|c| c.y_nm).min().unwrap(), first.iter().map(|c| c.y_nm).max().unwrap());
+    let middle = centre(first);
+    let (from, to) = if centre(second) > middle { (x0, middle) } else { (middle, x1) };
+    let piece = Regions::polygon(&[[from, y0], [to, y0], [to, y1], [from, y1]]).unwrap();
+    assert!(island_contacts_copper(&piece, &geometry.items[p]).unwrap(), "the written piece reaches pad 1");
+    assert!(!island_contacts_copper(&piece, &geometry.items[q]).unwrap(), "the written piece misses pad 2");
+    let fill = synthetic_fill(&s, layer, vec![(both, vec![p, q])]);
+    trim_disconnects(&fill, &[vec![Some(vec![piece])]], &geometry).unwrap()
+}
+
+/// Review of #855: pads joined by direct contact stay joined when the trim leaves the pour
+/// reaching only one of them, so nothing is reported; an approved net tie between the same
+/// pads is not such a join, so the pad the pour no longer reaches is reported.
+#[test]
+fn a_trim_keeps_direct_pad_contact_but_not_a_net_tie() {
+    let (_, geometry, p, q, _) = touching_pads(false);
+    let group = |node: usize| geometry.members.iter().position(|nodes| nodes.contains(&node));
+    assert_ne!(geometry.items[p].island, geometry.items[q].island, "the pads share no routed copper");
+    assert_eq!(group(p), group(q), "direct contact joins the pads");
+    assert_eq!(trim_away_from_the_second_pad(false), []);
+
+    let (_, geometry, p, q, _) = touching_pads(true);
+    let group = |node: usize| geometry.members.iter().position(|nodes| nodes.contains(&node));
+    assert_ne!(group(p), group(q), "an approved tie is not a logical join");
+    let lost = trim_away_from_the_second_pad(true);
+    let [contact] = lost.as_slice() else { panic!("{lost:?}") };
+    assert_eq!(contact.name, geometry.items[q].name);
+    assert_eq!(contact.zone, 0);
+}
+
+/// Review of #855: zones 0 and 1 each touch one `ACCEPTED` pad and join only through zone 2,
+/// a pour that touches no contact. Trimming zone 2 away disconnects the pads, and zone 2,
+/// the only trimmed zone, is blamed rather than the untrimmed zone the pad touches.
+#[test]
+fn a_contactless_trimmed_pour_that_bridged_two_others_is_blamed() {
+    let s = routed_fixture();
+    let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view(&s)).unwrap();
+    let mut pads: Vec<_> = view(&s)
+        .footprints()
+        .flat_map(|footprint| {
+            let id = footprint.id.clone();
+            footprint
+                .pads
+                .into_iter()
+                .filter(|pad| pad.net.as_deref() == Some("ACCEPTED"))
+                .map(move |pad| (format!("{id}:{}", pad.number), pad.center))
+        })
+        .collect();
+    pads.sort_by_key(|(_, center)| center.x_nm);
+    let node = |name: &str| geometry.items.iter().position(|item| item.name == name).unwrap();
+    let [(a_name, a), (b_name, b), ..] = &pads[..] else { panic!("{pads:?}") };
+    let (pa, pb) = (node(a_name), node(b_name));
+    let group = |node: usize| geometry.members.iter().position(|nodes| nodes.contains(&node));
+    assert_ne!(group(pa), group(pb), "no routed copper joins the pads");
+    let layer = copper_layers(&s)[0];
+    let around = |at: &Point| box_around([at], 1_500_000);
+    let bar =
+        Regions::polygon(&[[a.x_nm, a.y_nm - 500_000], [b.x_nm, a.y_nm - 500_000], [b.x_nm, a.y_nm + 500_000], [a.x_nm, a.y_nm + 500_000]]).unwrap();
+    let fill = synthetic_fill(&s, layer, vec![(around(a), vec![pa]), (around(b), vec![pb]), (bar, Vec::new())]);
+
+    assert_eq!(trim_disconnects(&fill, &[vec![None], vec![None], vec![None]], &geometry).unwrap(), [], "nothing trimmed");
+    let lost = trim_disconnects(&fill, &[vec![None], vec![None], vec![Some(Vec::new())]], &geometry).unwrap();
+    let [contact] = lost.as_slice() else { panic!("{lost:?}") };
+    assert_eq!(contact.name, *b_name);
+    assert_eq!(contact.zone, 2, "the bridging pour is blamed");
+}
