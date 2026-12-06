@@ -364,11 +364,10 @@ fn active_conductor_pour_nets(text: &str) -> Result<Vec<Option<String>>, &'stati
         .drawn
         .iter()
         .zip(&read.objects)
-        .filter_map(|(drawn, (function, object))| {
-            matches!(drawn, super::super::tests::Drawn::Pour(_)).then(|| {
-                assert_eq!(*function, Some("Conductor"));
-                object.net.clone()
-            })
+        .filter(|(drawn, _)| matches!(drawn, super::super::tests::Drawn::Pour(_)))
+        .map(|(_, (function, object))| {
+            assert_eq!(*function, Some("Conductor"));
+            object.net.clone()
         })
         .collect())
 }

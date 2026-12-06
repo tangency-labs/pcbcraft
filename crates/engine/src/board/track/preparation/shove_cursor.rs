@@ -159,7 +159,7 @@ impl Search {
         }
         self.candidate = next;
         self.paths = paths;
-        *job = Session::copper_job(job.defer_net_reconciliation, &job.context, RESHAPE_TRACKS, Arc::new(params));
+        *job = Session::copper_job(job.policy(), &job.context, RESHAPE_TRACKS, Arc::new(params));
         job.cursor = Some(self);
         false
     }

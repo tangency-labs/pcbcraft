@@ -1523,7 +1523,7 @@ fn report_value(fabrication: Fabrication, selected: bool) -> Value {
 
 /// Extract an explicit recipe ID, refusing combinations with an inline configuration.
 fn requested_recipe(params: &Value) -> Result<Option<Uuid>, CommandError> {
-    crate::check_params(crate::command(EXPORT_FABRICATION).expect("registered fabrication command"), params)?;
+    crate::check_params(crate::command(EXPORT_FABRICATION).ok_or_else(|| CommandError::Unknown(EXPORT_FABRICATION.into()))?, params)?;
     let Some(value) = params.get("recipe") else {
         return Ok(None);
     };

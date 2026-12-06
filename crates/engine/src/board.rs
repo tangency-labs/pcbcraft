@@ -55,6 +55,7 @@ pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
 pub mod reference;
+pub(crate) mod relations;
 pub mod route;
 pub mod rules;
 pub mod setup;
@@ -359,7 +360,7 @@ impl Footprint {
     /// Locate a real pad center from the pinned definition, or the legacy marker's known pitch.
     fn pad_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
         let local = if self.library.is_some() {
-            board.definition_for(self)?.pads.iter().find(|p| p.number == pad.as_str())?.center
+            board.definition_pad(self, pad.as_str())?.center
         } else {
             let x_nm = match pad.as_str() {
                 "1" => -HALF_PAD_PITCH_NM,
@@ -502,6 +503,7 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 /// Board-local placements and immutable definitions, indexed independently from view state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
+    pub(crate) relations: Option<Arc<relations::Relations>>,
     pub(crate) local_nets: Arc<local_nets::LocalNets>,
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
@@ -531,6 +533,55 @@ pub(crate) struct Board {
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
+    /// Return whether two boards have identical physical state, ignoring reference-only
+    /// `relations`. Exhaustively destructures `Board` so new physical fields are never missed.
+    pub(crate) fn same_physical(&self, other: &Self) -> bool {
+        let Self {
+            relations: _,
+            local_nets,
+            zones,
+            pour_keepouts,
+            ownership,
+            pad_override_format,
+            baseline,
+            assignments,
+            outline,
+            drawings,
+            setup,
+            silkscreen,
+            rules,
+            placement_origin,
+            assembly_profiles,
+            tracks,
+            vias,
+            arcs,
+            teardrops,
+            definitions,
+            footprints,
+            by_component,
+        } = self;
+        local_nets == &other.local_nets
+            && zones == &other.zones
+            && pour_keepouts == &other.pour_keepouts
+            && ownership == &other.ownership
+            && pad_override_format == &other.pad_override_format
+            && baseline == &other.baseline
+            && assignments == &other.assignments
+            && outline == &other.outline
+            && drawings == &other.drawings
+            && setup == &other.setup
+            && silkscreen == &other.silkscreen
+            && rules == &other.rules
+            && placement_origin == &other.placement_origin
+            && assembly_profiles == &other.assembly_profiles
+            && tracks == &other.tracks
+            && vias == &other.vias
+            && arcs == &other.arcs
+            && teardrops == &other.teardrops
+            && definitions == &other.definitions
+            && footprints == &other.footprints
+            && by_component == &other.by_component
+    }
     /// Return placement records in stable ID order for independently diffable saves.
     pub(crate) fn footprints(&self) -> &[Footprint] {
         &self.footprints
@@ -554,6 +605,12 @@ impl Board {
     /// Resolve only the exact pinned definition; missing revisions never use the current catalog.
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)
+    }
+    /// Resolve a single pad by name; bulk readers should iterate the pinned definition instead.
+    fn definition_pad(&self, footprint: &Footprint, number: &str) -> Option<&definition::RectPad> {
+        #[cfg(test)]
+        relations::probes::hit(relations::probes::Op::NamedPadLookup);
+        self.definition_for(footprint)?.pads.iter().find(|p| p.number == number)
     }
     /// List real pad identities, retaining the legacy two-marker definition only for old records.
     pub(crate) fn pad_numbers(&self, footprint: &Footprint) -> Vec<PinNumber> {

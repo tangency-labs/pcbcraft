@@ -124,7 +124,9 @@ revision. A marked pad must be a real land, not a legacy placeholder. Like other
 circular copper (`arcs`) or stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
 it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
-or generate a fixture report. [Native storage](../formats/native-project-storage.md#test-point-records)
+or generate a fixture report. On a board with relations, changing test-point marks
+is a metadata-only edit and is never refused as `affected_short`.
+[Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 
 ## Saved board defaults

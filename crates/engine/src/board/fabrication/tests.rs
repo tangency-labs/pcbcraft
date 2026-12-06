@@ -3991,7 +3991,9 @@ fn saved_recipe_with_assembly_layers_stamps_provenance_and_builds_archive_once()
     assert_eq!(archive_builds() - before, 3);
     let assembly = files.iter().find(|file| file.name == "kit-Assembly_Top.gbr").unwrap();
     let copper = files.iter().find(|file| file.name.ends_with(".gbr") && !file.name.contains("Assembly")).unwrap();
-    let same_coordinates = |text: &str| text.lines().find(|line| line.starts_with("%TF.SameCoordinates,")).unwrap();
+    fn same_coordinates(text: &str) -> &str {
+        text.lines().find(|line| line.starts_with("%TF.SameCoordinates,")).unwrap()
+    }
     assert_eq!(same_coordinates(&assembly.contents), same_coordinates(&copper.contents));
     let project_id =
         format!("%TF.ProjectId,{},{},{}*%", s.project().unwrap().name, view(&s).target.project, report["run"]["source_revision"].as_str().unwrap());
@@ -4108,7 +4110,8 @@ fn gerber_snapshot_attributes_refuse_invalid_capture_metadata() {
 fn recipe_drill_setting_covers_the_non_plated_drill_file() {
     use crate::board::definition::CircularNpth;
     const RECIPE: Uuid = Uuid::from_u128(0x5256);
-    let mut session = drill_fixture(&[CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 }]);
+    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
+    let mut session = drill_fixture(&[hole]);
     let board = view(&session);
     let copper = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
     let target = board.target.board;
