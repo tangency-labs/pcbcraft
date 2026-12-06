@@ -379,8 +379,9 @@ fn block_preserves_sheet_texts_no_connects_locks_and_long_utf8_names() {
     source.apply("project.new", &json!({"name":"Rich block"})).unwrap();
     let root = source.project().unwrap().sheet_target();
     apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol_id = source.project().unwrap().symbols()[0].id();
     let part_id = source.project().unwrap().components().next().unwrap().id();
-    apply(&mut source, crate::SET_SYMBOL_FIELDS, json!({"component":part_id,"designator_locked":true}));
+    apply(&mut source, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol_id,"designator_locked":true}));
     apply(&mut source, crate::no_connect::SET, json!({"target":{"part":part_id,"terminal":"2"},"marked":true}));
     apply(&mut source, sheet_text::ADD, json!({"sheet":root.id(),"text":"Filter note","x_nm":0,"y_nm":10*GRID_NM}));
     let long_utf8: String = std::iter::repeat_n('Ω', crate::MAX_NAME).collect();
@@ -832,11 +833,16 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
         (
             "assembly_profiles",
             tamper(&|s| {
+                let mut donor = Session::default();
+                donor.apply("project.new", &json!({"name":"Donor","create_board":true})).unwrap();
                 apply(
-                    s,
+                    &mut donor,
                     crate::SET_ASSEMBLY_PROFILE,
                     json!({"profile":Uuid::from_u128(0x456),"content":{"name":"Line A","revision":1,"provenance":{"kind":"authored"}}}),
                 );
+                let mut project = Project::clone(&s.snapshot().unwrap());
+                project.assembly_profiles = donor.snapshot().unwrap().assembly_profiles.clone();
+                s.open_snapshot(Arc::new(project));
             }),
         ),
         (
