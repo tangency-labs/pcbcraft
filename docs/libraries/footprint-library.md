@@ -293,10 +293,11 @@ and pinned footprint paths.
 
 ## Silkscreen settings
 
-In PCB **Properties → Silkscreen**, choose **Edit silkscreen settings** to set
-text height, stroke width and pad clearance. Fields accept the current display
-unit or an explicit suffix such as `1 mm` or `6 mil`. Apply makes one shared,
-undoable board edit; Cancel discards the draft. The settings travel with the
+Open **Layout → Board → Setup** (or **Board setup…** in the Layers panel)
+and choose the **Silkscreen** page to set text height, stroke width and pad
+clearance. Fields accept the current display unit or an explicit suffix such as
+`1 mm` or `6 mil`. **Apply board setup** makes one shared, undoable board edit,
+together with any staged layer or stackup edits; Cancel discards the draft. The settings travel with the
 project and apply across its PCB views, independently of application theme and
 zoom. An edit prepared against an older revision is refused.
 
