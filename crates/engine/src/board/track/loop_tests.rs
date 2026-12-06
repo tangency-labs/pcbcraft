@@ -2162,3 +2162,184 @@ fn long_unbranched_chain_yields_cooperatively_during_walk_and_merge() {
     assert_eq!(actual["removed_tracks"], expected["removed_tracks"]);
     assert_eq!(actual["removed_vias"], expected["removed_vias"]);
 }
+
+/// Regression for cooperative per-poll boundedness across:
+/// - many small disjoint islands (`island.len() < WORK_CHUNK`),
+/// - a single straight rail with hundreds of interior rung contacts (`PairIndex` + interior split + HDT), and
+/// - large non-added rings and long locked/wider chains reported without removal.
+#[test]
+fn bounded_cooperative_yields_across_small_islands_interior_rails_and_blocked_chains() {
+    let w = 100_000i64;
+
+    // 1) 400 small disjoint 2-track islands plus one tiny loop on the routed pads.
+    let build_many_small_islands = || -> (Session, Uuid, Vec<Point>) {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut push_track = |start: Point, end: Point| {
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+            next_id += 1;
+            board_data.tracks.push(Track { id, layer: front, width_nm: w, start, end, locked: false });
+        };
+
+        // Active 3-segment old route between pads `a` and `b`.
+        push_track(a, at(a.x_nm, 6 * MM));
+        push_track(at(a.x_nm, 6 * MM), at(b.x_nm, 6 * MM));
+        push_track(at(b.x_nm, 6 * MM), b);
+
+        // 400 disjoint 2-segment islands far from the routed pads.
+        for i in 0..400i64 {
+            let base_x = -80 * MM + (i % 40) * 3 * MM;
+            let base_y = 30 * MM + (i / 40) * 3 * MM;
+            push_track(at(base_x, base_y), at(base_x + MM, base_y));
+            push_track(at(base_x + MM, base_y), at(base_x + MM, base_y + MM));
+        }
+        board_data.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+        (s, front, detour(a, b, -4 * MM))
+    };
+
+    let (mut s_small_sync, f_small_sync, pts_small_sync) = build_many_small_islands();
+    let expected_small = reroute(&mut s_small_sync, f_small_sync, w, &pts_small_sync, false);
+    assert_eq!(expected_small["removed_tracks"].as_array().unwrap().len(), 3);
+
+    let (s_small_step, f_small_step, pts_small_step) = build_many_small_islands();
+    let small_params = json!({
+        "board": board(&s_small_step),
+        "layer": f_small_step,
+        "width_nm": w,
+        "points": pts_small_step,
+        "remove_loops": true,
+        "expected_revision": s_small_step.revision(),
+    });
+    let mut job = s_small_step.prepare_copper_edit(ADD_TRACKS, &small_params).unwrap();
+    let mut small_steps = 0usize;
+    while !job.step(1) {
+        if job.progress().stage == "Removing redundant loops" {
+            small_steps += 1;
+        }
+    }
+    assert!(small_steps >= 25, "expected cooperative yields across 400 small islands, got {small_steps}");
+    let actual_small = job.take_result().unwrap().unwrap().loop_removal().unwrap().report(board(&s_small_step), false);
+    assert_eq!(actual_small, expected_small);
+
+    // 2) Single straight added rail touching 300 comb rungs in its interior.
+    let (mut s_comb_sync, f_comb_sync, pts_comb_sync) = build_comb_board(300);
+    let expected_comb = reroute(&mut s_comb_sync, f_comb_sync, w, &pts_comb_sync, false);
+    assert_eq!(expected_comb["removed_tracks"].as_array().unwrap().len(), 600);
+
+    let (s_comb_step, f_comb_step, pts_comb_step) = build_comb_board(300);
+    let comb_params = json!({
+        "board": board(&s_comb_step),
+        "layer": f_comb_step,
+        "width_nm": w,
+        "points": pts_comb_step,
+        "remove_loops": true,
+        "expected_revision": s_comb_step.revision(),
+    });
+    let mut job = s_comb_step.prepare_copper_edit(ADD_TRACKS, &comb_params).unwrap();
+    let mut comb_steps = 0usize;
+    while !job.step(1) {
+        if job.progress().stage == "Removing redundant loops" {
+            comb_steps += 1;
+        }
+    }
+    assert!(comb_steps >= 150, "expected cooperative yields across interior rail splitting and PairIndex, got {comb_steps}");
+    let actual_comb = job.take_result().unwrap().unwrap().loop_removal().unwrap().report(board(&s_comb_step), false);
+    assert_eq!(actual_comb, expected_comb);
+
+    // 3) Large non-added ring + long locked chain and long wider chain reported without removal.
+    let build_blocked_chain = |locked: bool| -> (Session, Uuid, Vec<Point>) {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+        let segs = 300usize;
+        let dir = if b.x_nm >= a.x_nm { 1i64 } else { -1i64 };
+        let chain_w = if locked { w } else { w * 2 };
+        let chain_step = if locked { 200_000i64 } else { 300_000i64 };
+        let start_pt = at(a.x_nm, -6 * MM);
+        let end_pt = at(a.x_nm + dir * (segs as i64) * chain_step, -6 * MM);
+        let arch_y = -10 * MM;
+
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut push_track = |start: Point, end: Point, width_nm: i64, is_locked: bool| {
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+            next_id += 1;
+            board_data.tracks.push(Track { id, layer: front, width_nm, start, end, locked: is_locked });
+        };
+
+        // Pre-existing 602-segment ring hanging above pad `a` (non-added biconnected block).
+        let ring_y0 = 20 * MM;
+        let ring_y1 = 22 * MM;
+        let ring_dx = 200_000i64;
+        let ring_x0 = a.x_nm;
+        let ring_x1 = a.x_nm + dir * (segs as i64) * ring_dx;
+        push_track(a, at(ring_x0, ring_y0), w, false);
+        push_track(at(ring_x0, ring_y0), at(ring_x0, ring_y1), w, false);
+        for i in 0..segs {
+            let x0 = ring_x0 + dir * (i as i64) * ring_dx;
+            let x1 = ring_x0 + dir * ((i + 1) as i64) * ring_dx;
+            push_track(at(x0, ring_y0), at(x1, ring_y0), w, false);
+            push_track(at(x0, ring_y1), at(x1, ring_y1), w, false);
+        }
+        push_track(at(ring_x1, ring_y0), at(ring_x1, ring_y1), w, false);
+
+        // Long protected arch (302 segments) between `start_pt` and `end_pt`, attached to `a` and `b`.
+        push_track(a, start_pt, w, false);
+        push_track(start_pt, at(start_pt.x_nm, arch_y), chain_w, locked);
+        for i in 0..segs {
+            let x0 = start_pt.x_nm + dir * (i as i64) * chain_step;
+            let x1 = start_pt.x_nm + dir * ((i + 1) as i64) * chain_step;
+            push_track(at(x0, arch_y), at(x1, arch_y), chain_w, locked);
+        }
+        push_track(at(end_pt.x_nm, arch_y), end_pt, chain_w, locked);
+        push_track(end_pt, at(end_pt.x_nm, -3 * MM), w, false);
+        push_track(at(end_pt.x_nm, -3 * MM), at(b.x_nm, -3 * MM), w, false);
+        push_track(at(b.x_nm, -3 * MM), b, w, false);
+
+        board_data.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+        (s, front, vec![start_pt, end_pt])
+    };
+
+    for locked in [true, false] {
+        let (mut s_blk_sync, f_blk_sync, pts_blk_sync) = build_blocked_chain(locked);
+        let expected_blk = reroute(&mut s_blk_sync, f_blk_sync, w, &pts_blk_sync, false);
+        assert_eq!(expected_blk["changed"], false);
+        if locked {
+            assert_eq!(expected_blk["kept_locked"].as_array().unwrap().len(), 302);
+            assert_eq!(expected_blk["kept_narrower"].as_array().unwrap().len(), 0);
+        } else {
+            assert_eq!(expected_blk["kept_locked"].as_array().unwrap().len(), 0);
+            assert_eq!(expected_blk["kept_narrower"].as_array().unwrap().len(), 302);
+        }
+
+        let (s_blk_step, f_blk_step, pts_blk_step) = build_blocked_chain(locked);
+        let blk_params = json!({
+            "board": board(&s_blk_step),
+            "layer": f_blk_step,
+            "width_nm": w,
+            "points": pts_blk_step,
+            "remove_loops": true,
+            "expected_revision": s_blk_step.revision(),
+        });
+        let mut job = s_blk_step.prepare_copper_edit(ADD_TRACKS, &blk_params).unwrap();
+        let mut blk_steps = 0usize;
+        while !job.step(1) {
+            if job.progress().stage == "Removing redundant loops" {
+                blk_steps += 1;
+            }
+        }
+        assert!(blk_steps >= 60, "expected cooperative yields across non-added ring and blocked chain (locked={locked}), got {blk_steps}");
+        let actual_blk = job.take_result().unwrap().unwrap().loop_removal().unwrap().report(board(&s_blk_step), false);
+        assert_eq!(actual_blk, expected_blk);
+    }
+}

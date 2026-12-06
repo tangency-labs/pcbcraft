@@ -99,17 +99,37 @@ async fn remove_redundant_loops_async(
     members: Vec<Vec<usize>>,
     added: BTreeSet<Uuid>,
 ) -> (Arc<Project>, LoopRemovalReport) {
-    let added_tracks: BTreeSet<Uuid> = candidate.board.tracks.iter().filter(|t| added.contains(&t.id)).map(|t| t.id).collect();
-    let added_vias: BTreeSet<Uuid> = candidate.board.vias.iter().filter(|v| added.contains(&v.id)).map(|v| v.id).collect();
+    let mut added_tracks = BTreeSet::new();
+    let mut new_width_nm = None;
+    for (step, track) in candidate.board.tracks.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if added.contains(&track.id) {
+            if new_width_nm.is_none() {
+                new_width_nm = Some(track.width_nm);
+            }
+            added_tracks.insert(track.id);
+        }
+    }
+    let mut added_vias = BTreeSet::new();
+    for (step, via) in candidate.board.vias.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if added.contains(&via.id) {
+            added_vias.insert(via.id);
+        }
+    }
     let mut report = LoopRemovalReport {
-        added_tracks: added_tracks.iter().copied().collect(),
-        added_vias: added_vias.iter().copied().collect(),
+        added_tracks: collect_set_async(&added_tracks).await,
+        added_vias: collect_set_async(&added_vias).await,
         ..LoopRemovalReport::default()
     };
     if added_tracks.is_empty() {
         return (candidate, report);
     }
-    let new_width_nm = candidate.board.tracks.iter().find(|t| added_tracks.contains(&t.id)).map_or(0, |t| t.width_nm);
+    let new_width_nm = new_width_nm.unwrap_or(0);
     yield_unit().await;
 
     let n_lands = lands.len();
@@ -118,16 +138,22 @@ async fn remove_redundant_loops_async(
     let mut removed_vias = BTreeSet::new();
     let mut kept_narrower = BTreeSet::new();
     let mut kept_locked = BTreeSet::new();
+    let mut member_steps = 0usize;
 
     for island in &members {
+        member_steps = member_steps.saturating_add(1);
+        if member_steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
         let mut island_lands = Vec::new();
         let mut island_tracks = Vec::new();
         let mut island_vias = Vec::new();
         let mut has_added = false;
         let mut has_old_track = false;
 
-        for (step, &node) in island.iter().enumerate() {
-            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+        for &node in island {
+            member_steps = member_steps.saturating_add(1);
+            if member_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if node < n_lands {
@@ -167,27 +193,31 @@ async fn remove_redundant_loops_async(
             new_width_nm,
         };
         let outcome = ctx.solve_async().await;
-        removed_tracks.extend(outcome.removed_tracks);
-        removed_vias.extend(outcome.removed_vias);
-        kept_narrower.extend(outcome.kept_narrower);
-        kept_locked.extend(outcome.kept_locked);
+        extend_set_async(&mut removed_tracks, outcome.removed_tracks).await;
+        extend_set_async(&mut removed_vias, outcome.removed_vias).await;
+        extend_set_async(&mut kept_narrower, outcome.kept_narrower).await;
+        extend_set_async(&mut kept_locked, outcome.kept_locked).await;
     }
 
     let mut project = Arc::unwrap_or_clone(candidate);
     if !removed_tracks.is_empty() || !removed_vias.is_empty() {
         let board = Arc::make_mut(&mut project.board);
         if !removed_tracks.is_empty() {
-            board.tracks.retain(|track| !removed_tracks.contains(&track.id));
+            retain_vec_async(&mut board.tracks, |track| !removed_tracks.contains(&track.id)).await;
         }
         if !removed_vias.is_empty() {
-            board.vias.retain(|via| !removed_vias.contains(&via.id));
+            retain_vec_async(&mut board.vias, |via| !removed_vias.contains(&via.id)).await;
         }
     }
 
-    report.removed_tracks = removed_tracks.into_iter().collect();
-    report.removed_vias = removed_vias.into_iter().collect();
-    report.kept_narrower = kept_narrower.into_iter().collect();
-    report.kept_locked = kept_locked.into_iter().collect();
+    let removed_tracks_len = removed_tracks.len();
+    let removed_vias_len = removed_vias.len();
+    let kept_narrower_len = kept_narrower.len();
+    let kept_locked_len = kept_locked.len();
+    report.removed_tracks = into_vec_async(removed_tracks, removed_tracks_len).await;
+    report.removed_vias = into_vec_async(removed_vias, removed_vias_len).await;
+    report.kept_narrower = into_vec_async(kept_narrower, kept_narrower_len).await;
+    report.kept_locked = into_vec_async(kept_locked, kept_locked_len).await;
     (Arc::new(project), report)
 }
 
@@ -285,8 +315,15 @@ struct UnionFind {
 }
 
 impl UnionFind {
-    fn new(len: usize) -> Self {
-        Self { parent: (0..len).collect() }
+    async fn new_async(len: usize) -> Self {
+        let mut parent = Vec::with_capacity(len);
+        for i in 0..len {
+            if i > 0 && i.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            parent.push(i);
+        }
+        Self { parent }
     }
 
     fn alloc(&mut self) -> usize {
@@ -399,7 +436,7 @@ impl IslandContext<'_> {
 
         // Ports: [0..n_pads) pads, [n_pads..n_pads+n_vias) vias, then 2 ports per track (start, end).
         let track_port_base = n_pads + n_vias;
-        let mut uf = UnionFind::new(track_port_base + 2 * n_tracks);
+        let mut uf = UnionFind::new_async(track_port_base + 2 * n_tracks).await;
         let mut interior: Vec<Vec<(f64, usize)>> = vec![Vec::new(); n_tracks];
 
         // Separate copper groups of one per-layer padstack share one plated barrel,
@@ -587,8 +624,10 @@ impl IslandContext<'_> {
         // Build edges (splitting a track logically if interior contacts exist).
         let mut edges: Vec<Edge> = Vec::new();
         let mut sub_edge_count: Vec<usize> = vec![0; n_tracks];
+        let mut split_steps = 0usize;
         for (local_ti, &ti) in island_tracks.iter().enumerate() {
-            if local_ti > 0 && local_ti.is_multiple_of(WORK_CHUNK) {
+            split_steps = split_steps.saturating_add(1);
+            if split_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             let is_added = tracks.get(ti).is_some_and(|t| added_tracks.contains(&t.id));
@@ -596,8 +635,12 @@ impl IslandContext<'_> {
             let ve = vert_of(track_port_base + 2 * local_ti + 1, &mut uf, &mut verts);
             let mut seq = vec![vs];
             if let Some(slot) = interior.get_mut(local_ti) {
-                slot.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                sort_interior_async(slot, &mut split_steps).await;
                 for &(_, port) in slot.iter() {
+                    split_steps = split_steps.saturating_add(1);
+                    if split_steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
                     let vm = vert_of(port, &mut uf, &mut verts);
                     if is_added && let Some(vert) = verts.get_mut(vm) {
                         vert.has_added = true;
@@ -612,6 +655,10 @@ impl IslandContext<'_> {
             }
             let mut emitted = 0usize;
             for pair in seq.windows(2) {
+                split_steps = split_steps.saturating_add(1);
+                if split_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 if let [u, v] = *pair {
                     edges.push(Edge { u, v, track_local: local_ti, is_added });
                     emitted += 1;
@@ -646,8 +693,24 @@ impl IslandContext<'_> {
         }
         let blocks = biconnected_blocks_async(verts.len(), &adj).await;
 
+        let mut block_scan_steps = 0usize;
         for block in blocks {
-            if !block.iter().any(|&ei| edges.get(ei).is_some_and(|e| e.is_added)) {
+            block_scan_steps = block_scan_steps.saturating_add(1);
+            if block_scan_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let mut has_added = false;
+            for &ei in &block {
+                block_scan_steps = block_scan_steps.saturating_add(1);
+                if block_scan_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if edges.get(ei).is_some_and(|e| e.is_added) {
+                    has_added = true;
+                    break;
+                }
+            }
+            if !has_added {
                 continue;
             }
             self.solve_block_async(&block, &verts, &edges, &adj, &sub_edge_count, &is_old_bridge, &mut outcome).await;
@@ -794,7 +857,7 @@ impl IslandContext<'_> {
 
             // Compact tombstoned chains before rebuilding adjacency so `comp_edges` never grows
             // across passes.
-            comp_edges.retain(|ce| !ce.removed);
+            retain_vec_async(&mut comp_edges, |ce| !ce.removed).await;
 
             // Build adjacency over remaining edges in the compressed graph.
             let mut cadj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_cv];
@@ -830,8 +893,13 @@ impl IslandContext<'_> {
             }
             if needs_merge {
                 self.merge_deg2_comp_edges(&mut comp_edges, &cadj, &cv_pinned, &orig_v, verts, sub_edge_count).await;
-                comp_edges.retain(|ce| !ce.removed);
-                cadj.iter_mut().for_each(Vec::clear);
+                retain_vec_async(&mut comp_edges, |ce| !ce.removed).await;
+                for (cv, list) in cadj.iter_mut().enumerate() {
+                    if cv > 0 && cv.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    list.clear();
+                }
                 for (ci, ce) in comp_edges.iter().enumerate() {
                     if ci > 0 && ci.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
@@ -852,15 +920,26 @@ impl IslandContext<'_> {
             let mut cblock_steps = 0usize;
 
             for cblock in cblocks {
-                cblock_steps += 1;
+                cblock_steps = cblock_steps.saturating_add(1);
                 if cblock_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if !cblock.iter().any(|&ci| comp_edges.get(ci).is_some_and(|e| e.is_added)) {
+                let mut has_added = false;
+                for &ci in &cblock {
+                    cblock_steps = cblock_steps.saturating_add(1);
+                    if cblock_steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    if comp_edges.get(ci).is_some_and(|e| e.is_added) {
+                        has_added = true;
+                        break;
+                    }
+                }
+                if !has_added {
                     continue;
                 }
                 for &ci in &cblock {
-                    cblock_steps += 1;
+                    cblock_steps = cblock_steps.saturating_add(1);
                     if cblock_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
@@ -907,14 +986,20 @@ impl IslandContext<'_> {
             let mut any_removed = false;
             let mut blocked_locked: Vec<Uuid> = Vec::new();
             let mut blocked_narrower: Vec<Uuid> = Vec::new();
+            let mut added_block_steps = 0usize;
 
             for cblock in added_blocks {
+                added_block_steps = added_block_steps.saturating_add(1);
+                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 let mut local_verts: Vec<usize> = Vec::new();
                 let mut local_deg: Vec<usize> = Vec::new();
                 let mut local_adj: Vec<Vec<usize>> = Vec::new();
 
-                for (step, &ci) in cblock.iter().enumerate() {
-                    if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                for &ci in &cblock {
+                    added_block_steps = added_block_steps.saturating_add(1);
+                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let Some(ce) = comp_edges.get(ci) else { continue };
@@ -945,7 +1030,8 @@ impl IslandContext<'_> {
                 let local_n = local_verts.len();
                 let mut local_pinned = vec![false; local_n];
                 for (l_idx, &cv) in local_verts.iter().enumerate() {
-                    if l_idx > 0 && l_idx.is_multiple_of(WORK_CHUNK) {
+                    added_block_steps = added_block_steps.saturating_add(1);
+                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let deg = local_deg.get(l_idx).copied().unwrap_or(0);
@@ -957,11 +1043,12 @@ impl IslandContext<'_> {
 
                 // Build `added_uf` once per block: shared by both the fast linear pass and the
                 // inline tree-swap check.
-                let mut added_uf = UnionFind::new(local_n);
+                let mut added_uf = UnionFind::new_async(local_n).await;
                 let mut all_old_eligible = true;
                 let mut has_old = false;
-                for (step, &ci) in cblock.iter().enumerate() {
-                    if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                for &ci in &cblock {
+                    added_block_steps = added_block_steps.saturating_add(1);
+                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let Some(ce) = comp_edges.get(ci) else { continue };
@@ -984,8 +1071,9 @@ impl IslandContext<'_> {
                 let mut can_remove_all = has_old && all_old_eligible;
                 if can_remove_all {
                     let mut pinned_root: Option<usize> = None;
-                    for (l_idx, &cv) in local_verts.iter().enumerate() {
-                        if l_idx > 0 && l_idx.is_multiple_of(WORK_CHUNK) {
+                    'check_all: for (l_idx, &cv) in local_verts.iter().enumerate() {
+                        added_block_steps = added_block_steps.saturating_add(1);
+                        if added_block_steps.is_multiple_of(WORK_CHUNK) {
                             yield_unit().await;
                         }
                         if local_pinned.get(l_idx).copied().unwrap_or(true) {
@@ -998,20 +1086,25 @@ impl IslandContext<'_> {
                                 }
                                 Some(_) => {}
                             }
-                        } else if orig_v
-                            .get(cv)
-                            .and_then(|&ov| verts.get(ov))
-                            .is_some_and(|vert| vert.old_vias.iter().any(|&lv| self.is_protected_via(lv)))
-                        {
-                            can_remove_all = false;
-                            break;
+                        } else if let Some(vert) = orig_v.get(cv).and_then(|&ov| verts.get(ov)) {
+                            for &lv in &vert.old_vias {
+                                added_block_steps = added_block_steps.saturating_add(1);
+                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
+                                if self.is_protected_via(lv) {
+                                    can_remove_all = false;
+                                    break 'check_all;
+                                }
+                            }
                         }
                     }
                 }
 
                 if can_remove_all {
-                    for (step, &ci) in cblock.iter().enumerate() {
-                        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                    for &ci in &cblock {
+                        added_block_steps = added_block_steps.saturating_add(1);
+                        if added_block_steps.is_multiple_of(WORK_CHUNK) {
                             yield_unit().await;
                         }
                         let remove = if let Some(ce) = comp_edges.get_mut(ci)
@@ -1027,13 +1120,18 @@ impl IslandContext<'_> {
                         }
                     }
                     for (l_idx, &cv) in local_verts.iter().enumerate() {
-                        if l_idx > 0 && l_idx.is_multiple_of(WORK_CHUNK) {
+                        added_block_steps = added_block_steps.saturating_add(1);
+                        if added_block_steps.is_multiple_of(WORK_CHUNK) {
                             yield_unit().await;
                         }
                         if !local_pinned.get(l_idx).copied().unwrap_or(true)
                             && let Some(vert) = orig_v.get(cv).and_then(|&ov| verts.get(ov))
                         {
                             for &lv in &vert.old_vias {
+                                added_block_steps = added_block_steps.saturating_add(1);
+                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
                                 if let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi)) {
                                     outcome.removed_vias.insert(via.id);
                                 }
@@ -1056,8 +1154,9 @@ impl IslandContext<'_> {
                 let mut base_edges: Vec<(usize, usize)> = Vec::with_capacity(cblock.len());
                 let mut elig_heap: BinaryHeap<RemoveKey> = BinaryHeap::new();
 
-                for (step, &ci) in cblock.iter().enumerate() {
-                    if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                for &ci in &cblock {
+                    added_block_steps = added_block_steps.saturating_add(1);
+                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
                     let base_idx = base_edges.len();
@@ -1084,9 +1183,19 @@ impl IslandContext<'_> {
                     }
                     if let Some(ce) = comp_edges.get(ci) {
                         if !ce.locked_ids.is_empty() {
-                            blocked_locked.extend(ce.locked_ids.iter().copied());
+                            for &id in &ce.locked_ids {
+                                added_block_steps = added_block_steps.saturating_add(1);
+                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
+                                blocked_locked.push(id);
+                            }
                         } else if self.new_width_nm < max_width_nm {
                             for &lt in ce.track_counts.keys() {
+                                added_block_steps = added_block_steps.saturating_add(1);
+                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
                                 if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
                                     blocked_narrower.push(track.id);
                                 }
@@ -1153,7 +1262,7 @@ impl IslandContext<'_> {
                         if local_pinned.get(lw).copied().unwrap_or(true) || local_deg.get(lw).copied().unwrap_or(0) != 2 {
                             continue;
                         }
-                        let Some((c1, c2)) = live_two_edges(lw, &mut local_adj, &comp_edges) else {
+                        let Some((c1, c2)) = live_two_edges_async(lw, &mut local_adj, &comp_edges).await else {
                             continue;
                         };
                         if c1 == c2 {
@@ -1226,8 +1335,8 @@ impl IslandContext<'_> {
             }
 
             if !any_removed {
-                outcome.kept_locked.extend(blocked_locked);
-                outcome.kept_narrower.extend(blocked_narrower);
+                extend_set_async(&mut outcome.kept_locked, blocked_locked).await;
+                extend_set_async(&mut outcome.kept_narrower, blocked_narrower).await;
                 break;
             }
         }
@@ -1353,7 +1462,7 @@ impl IslandContext<'_> {
                     yield_unit().await;
                 }
                 if let Some(&ov) = orig_v.get(cv) {
-                    self.absorb_vertex_vias(&mut acc, ov, verts);
+                    self.absorb_vertex_vias_async(&mut acc, ov, verts).await;
                 }
             }
             acc.u = end_u;
@@ -1362,7 +1471,12 @@ impl IslandContext<'_> {
             merged_additions.push(acc);
         }
 
-        comp_edges.extend(merged_additions);
+        for (step, ce) in merged_additions.into_iter().enumerate() {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            comp_edges.push(ce);
+        }
     }
 
     /// Merge two old compressed chains across an eliminated vertex using small-to-large
@@ -1429,7 +1543,7 @@ impl IslandContext<'_> {
             }
         }
         if mid_ov != usize::MAX {
-            self.absorb_vertex_vias(&mut dst, mid_ov, verts);
+            self.absorb_vertex_vias_async(&mut dst, mid_ov, verts).await;
         }
 
         dst.u = new_u;
@@ -1447,9 +1561,12 @@ impl IslandContext<'_> {
     }
 
     /// Record any old vias at `orig_vert` into `ce.via_locals` and `ce.locked_ids`.
-    fn absorb_vertex_vias(&self, ce: &mut CompEdge, orig_vert: usize, verts: &[Vertex]) {
+    async fn absorb_vertex_vias_async(&self, ce: &mut CompEdge, orig_vert: usize, verts: &[Vertex]) {
         if let Some(vert) = verts.get(orig_vert) {
-            for &lv in &vert.old_vias {
+            for (step, &lv) in vert.old_vias.iter().enumerate() {
+                if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 if ce.via_locals.insert(lv)
                     && self.is_protected_via(lv)
                     && let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi))
@@ -1510,12 +1627,18 @@ impl IslandContext<'_> {
         }
 
         let mut via_locals = BTreeSet::new();
-        for (step, &iv) in internal_verts.iter().enumerate() {
-            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+        let mut via_steps = 0usize;
+        for &iv in internal_verts {
+            via_steps = via_steps.saturating_add(1);
+            if via_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             if let Some(vert) = verts.get(iv) {
                 for &lv in &vert.old_vias {
+                    via_steps = via_steps.saturating_add(1);
+                    if via_steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
                     if via_locals.insert(lv)
                         && self.is_protected_via(lv)
                         && let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi))
@@ -1595,11 +1718,135 @@ async fn clear_local_map_async(cv_to_local: &mut [usize], local_verts: &[usize])
 }
 
 /// Compact tombstoned entries from `local_adj[lv]` and return its two live incident edges.
-fn live_two_edges(lv: usize, local_adj: &mut [Vec<usize>], comp_edges: &[CompEdge]) -> Option<(usize, usize)> {
+async fn live_two_edges_async(lv: usize, local_adj: &mut [Vec<usize>], comp_edges: &[CompEdge]) -> Option<(usize, usize)> {
     let list = local_adj.get_mut(lv)?;
-    list.retain(|&ci| comp_edges.get(ci).is_some_and(|ce| !ce.removed));
+    retain_vec_async(list, |&ci| comp_edges.get(ci).is_some_and(|ce| !ce.removed)).await;
     let (&c1, &c2) = list.first().zip(list.get(1))?;
     Some((c1, c2))
+}
+
+/// Cooperatively extend a `BTreeSet` from an iterator, yielding every `WORK_CHUNK` insertions.
+async fn extend_set_async<T: Ord>(dst: &mut BTreeSet<T>, src: impl IntoIterator<Item = T>) {
+    for (step, item) in src.into_iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        dst.insert(item);
+    }
+}
+
+/// Cooperatively copy a `BTreeSet` into a `Vec` in sorted order, yielding every `WORK_CHUNK` items.
+async fn collect_set_async<T: Copy>(src: &BTreeSet<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(src.len());
+    for (step, &item) in src.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// Cooperatively collect an iterator into a `Vec`, yielding every `WORK_CHUNK` items.
+async fn into_vec_async<T>(src: impl IntoIterator<Item = T>, cap: usize) -> Vec<T> {
+    let mut out = Vec::with_capacity(cap);
+    for (step, item) in src.into_iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// Cooperatively retain matching elements of `vec` in order, yielding every `WORK_CHUNK` items.
+async fn retain_vec_async<T>(vec: &mut Vec<T>, mut keep: impl FnMut(&T) -> bool) {
+    let old = std::mem::take(vec);
+    let mut kept = Vec::with_capacity(old.len());
+    for (step, item) in old.into_iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if keep(&item) {
+            kept.push(item);
+        }
+    }
+    *vec = kept;
+}
+
+/// Cooperatively sort interior contact projections `(s, port)` by `(s, port)`, yielding
+/// every `WORK_CHUNK` merge or copy steps so a single rail touching many rungs stays bounded.
+async fn sort_interior_async(slot: &mut [(f64, usize)], steps: &mut usize) {
+    let n = slot.len();
+    if n <= 1 {
+        return;
+    }
+    if n <= WORK_CHUNK {
+        slot.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        return;
+    }
+    let mut scratch = vec![(0.0_f64, 0usize); n];
+    let mut width = 1usize;
+    while width < n {
+        let mut left = 0usize;
+        while left < n {
+            let mid = left.saturating_add(width).min(n);
+            let right = left.saturating_add(width.saturating_mul(2)).min(n);
+            let mut i = left;
+            let mut j = mid;
+            let mut k = left;
+            while i < mid && j < right {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let (Some(&a), Some(&b)) = (slot.get(i), slot.get(j)) else { break };
+                if a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).is_le() {
+                    if let Some(dst) = scratch.get_mut(k) {
+                        *dst = a;
+                    }
+                    i += 1;
+                } else {
+                    if let Some(dst) = scratch.get_mut(k) {
+                        *dst = b;
+                    }
+                    j += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let (Some(&a), Some(dst)) = (slot.get(i), scratch.get_mut(k)) {
+                    *dst = a;
+                }
+                i += 1;
+                k += 1;
+            }
+            while j < right {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let (Some(&b), Some(dst)) = (slot.get(j), scratch.get_mut(k)) {
+                    *dst = b;
+                }
+                j += 1;
+                k += 1;
+            }
+            left = right;
+        }
+        for (dst, &src) in slot.iter_mut().zip(scratch.iter()) {
+            *steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            *dst = src;
+        }
+        width = width.saturating_mul(2);
+    }
 }
 
 /// Sentinel index for a missing node in treap-backed Euler tour trees.
@@ -1643,10 +1890,14 @@ struct EttLevel {
 }
 
 impl EttLevel {
-    fn new(n_verts: usize, n_edges: usize, level_idx: usize) -> Self {
+    async fn new_async(n_verts: usize, n_edges: usize, level_idx: usize) -> Self {
         let level_seed = (level_idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
         let mut nodes = Vec::with_capacity(n_verts);
+        let mut nt_adj = Vec::with_capacity(n_verts);
         for v in 0..n_verts {
+            if v > 0 && v.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             nodes.push(EttNode {
                 prio: ett_prio(level_seed ^ (v as u64)),
                 left: ETT_NONE,
@@ -1656,8 +1907,9 @@ impl EttLevel {
                 payload: v as u32,
                 flags: ETT_IS_VERT,
             });
+            nt_adj.push(Vec::new());
         }
-        Self { nodes, edge_fwd: vec![ETT_NONE; n_edges], nt_adj: vec![Vec::new(); n_verts], level_seed }
+        Self { nodes, edge_fwd: vec![ETT_NONE; n_edges], nt_adj, level_seed }
     }
 
     fn pull(&mut self, idx: u32) {
@@ -2012,8 +2264,8 @@ impl HdtConnectivity {
         let edge_deleted = vec![false; n_edges];
         let mut edge_in_tree = vec![false; n_edges];
         let edge_level = vec![0usize; n_edges];
-        let mut level0 = EttLevel::new(n_verts, n_edges, 0);
-        let mut uf = UnionFind::new(n_verts);
+        let mut level0 = EttLevel::new_async(n_verts, n_edges, 0).await;
+        let mut uf = UnionFind::new_async(n_verts).await;
 
         for (e, &(u, v)) in edges.iter().enumerate() {
             if e > 0 && e.is_multiple_of(WORK_CHUNK) {
@@ -2037,11 +2289,12 @@ impl HdtConnectivity {
         Self { n_verts, edge_u, edge_v, edge_deleted, edge_in_tree, edge_level, levels: vec![level0] }
     }
 
-    fn ensure_level(&mut self, lvl: usize) {
+    async fn ensure_level_async(&mut self, lvl: usize) {
         let n_edges = self.edge_u.len();
         while self.levels.len() <= lvl {
             let idx = self.levels.len();
-            self.levels.push(EttLevel::new(self.n_verts, n_edges, idx));
+            let level = EttLevel::new_async(self.n_verts, n_edges, idx).await;
+            self.levels.push(level);
         }
     }
 
@@ -2105,7 +2358,7 @@ impl HdtConnectivity {
                 if let Some(slot) = self.edge_level.get_mut(te) {
                     *slot = lvl + 1;
                 }
-                self.ensure_level(lvl + 1);
+                self.ensure_level_async(lvl + 1).await;
                 let (tu, tv) = (self.edge_u.get(te).copied().unwrap_or(0), self.edge_v.get(te).copied().unwrap_or(0));
                 if let Some(next_ett) = self.levels.get_mut(lvl + 1) {
                     next_ett.link(te, tu, tv, true);
@@ -2152,7 +2405,7 @@ impl HdtConnectivity {
                     if let Some(slot) = self.edge_level.get_mut(f) {
                         *slot = lvl + 1;
                     }
-                    self.ensure_level(lvl + 1);
+                    self.ensure_level_async(lvl + 1).await;
                     if let Some(next_ett) = self.levels.get_mut(lvl + 1) {
                         next_ett.add_nt_edge(f, fu, fv);
                     }
@@ -2174,7 +2427,8 @@ async fn collect_contact_pairs_async(contours: &[PadContour], bounds: &[[f64; 4]
     let mut tested = 0usize;
 
     for i in 1..n {
-        if i.is_multiple_of(WORK_CHUNK) {
+        tested = tested.saturating_add(1);
+        if tested.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
         let Some(&bi) = bounds.get(i) else { continue };
@@ -2185,7 +2439,12 @@ async fn collect_contact_pairs_async(contours: &[PadContour], bounds: &[[f64; 4]
             idx.begin(&mut search, 0.);
             loop {
                 match idx.next(i, &mut search) {
-                    Hit::Pending => {}
+                    Hit::Pending => {
+                        tested = tested.saturating_add(1);
+                        if tested.is_multiple_of(WORK_CHUNK) {
+                            yield_unit().await;
+                        }
+                    }
                     Hit::Candidate(j) => {
                         tested = tested.saturating_add(1);
                         if test_contact_pair(i, j, bi, ci, li, contours, bounds, layers) {
@@ -2200,8 +2459,12 @@ async fn collect_contact_pairs_async(contours: &[PadContour], bounds: &[[f64; 4]
             }
         } else {
             for j in 0..i {
+                tested = tested.saturating_add(1);
                 if test_contact_pair(i, j, bi, ci, li, contours, bounds, layers) {
                     pairs.push((j, i));
+                }
+                if tested.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
                 }
             }
         }
@@ -2336,6 +2599,10 @@ async fn biconnected_blocks_async(n_verts: usize, adj: &[Vec<(usize, usize)>]) -
     }
 
     for start in 0..n_verts {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
         if disc.get(start).copied().unwrap_or(1) != 0 || adj.get(start).is_none_or(Vec::is_empty) {
             continue;
         }
@@ -2384,10 +2651,10 @@ async fn biconnected_blocks_async(n_verts: usize, adj: &[Vec<(usize, usize)>]) -
                 }
             } else {
                 let finished = stack.pop();
-                if let (Some(child), Some(parent)) = (finished, stack.last()) {
+                if let (Some(child), Some(parent_u)) = (finished, stack.last().map(|p| p.u)) {
                     let child_low = low.get(child.u).copied().unwrap_or(usize::MAX);
-                    let parent_disc = disc.get(parent.u).copied().unwrap_or(0);
-                    if let Some(pl) = low.get_mut(parent.u)
+                    let parent_disc = disc.get(parent_u).copied().unwrap_or(0);
+                    if let Some(pl) = low.get_mut(parent_u)
                         && child_low < *pl
                     {
                         *pl = child_low;
@@ -2397,6 +2664,10 @@ async fn biconnected_blocks_async(n_verts: usize, adj: &[Vec<(usize, usize)>]) -
                     {
                         let mut block = Vec::new();
                         while let Some(e) = edge_stack.pop() {
+                            steps = steps.saturating_add(1);
+                            if steps.is_multiple_of(WORK_CHUNK) {
+                                yield_unit().await;
+                            }
                             block.push(e);
                             if e == pe {
                                 break;
