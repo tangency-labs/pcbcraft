@@ -124,8 +124,20 @@ revision. A marked pad must be a real land, not a legacy placeholder. Like other
 circular copper (`arcs`) or stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
 it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
-or generate a fixture report. [Native storage](../formats/native-project-storage.md#test-point-records)
+or generate a fixture report. On a board with relations, changing test-point marks
+is a metadata-only edit and is never refused as `affected_short`.
+[Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
+
+## Via protection
+
+Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
+`protection` of `open`, `tented_top`, `tented_bottom`, `tented`, `plugged`,
+`filled`, `filled_capped` or `null`, and either `vias` or `board_default: true`.
+It is one undo step, a repeat does not advance the revision, and locked vias
+accept it. Like other `pcb.*` edits it is refused on boards with stored `arcs` or
+`teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
+the `-Via-Protection.csv` fabrication schedule and storage.
 
 ## Saved board defaults
 
@@ -179,6 +191,67 @@ also covers coordinate and wire/at aliases. Remove the mark through the same
 commands or Delete before connecting; saved conflicts from older projects are
 preserved and remain reportable.
 
+## Electrical rules check
+
+`schematic.run_erc` runs every rule in the ERC registry in a fixed order and
+keeps the result as the session's ERC report. Both ERC commands require an
+open project, take no parameters, work with `inspect:false` and do not change
+project data, revision or undo history. A successful run returns `revision`,
+`status` (set to `"current"`) and `erc_report`.
+
+The `erc_report` object contains `project`, the `revision` it ran on,
+`total_findings` and a `rules` array. Each entry has a stable `rule` id,
+`title`, `total_findings`, `truncated` and a `result` keyed by result kind.
+The only rule so far is `no_connect`; its `result.no_connect_check` matches
+what `schematic.check_no_connects` returns under that key. Two runs on one
+revision return identical bytes.
+
+`schematic.erc_report` reads the cached report without running anything.
+Before the first run it returns `status: "not_run"`. After an edit, Undo or
+Redo it returns `status: "stale"` and `report_revision`, with no findings.
+In both cases `rerun` names the command to run next. Closing, opening,
+creating or importing a project discards the previous project's report. The
+ERC dialog shows the same report and allows live MCP to read it while the
+dialog is open; edits remain blocked by the dialog.
+
+## Differential pairs
+
+`nets.create_pair`, `nets.update_pair` and `nets.remove_pair` take
+`expected_revision` and a `pair` UUID. Encode the revision as an unsigned
+64-bit JSON integer token without a fraction or exponent: for instance, `1`,
+not `1.0` or `1e0`. JSON Schema's `integer` type checks the numeric value, not
+its original token. Use a fresh UUID to create a pair, or read its saved UUID
+from `project.inspect` (`project.net_registry.pairs`) for updates and removal.
+Create and update also take `name`, `positive` and `negative`. A name must be
+trimmed, control-free, and contain 1–200 Unicode code points. UUIDs are non-nil
+hyphenated strings; the engine compares parsed identities regardless of letter
+case. The two members must be distinct persistent net UUIDs in the open
+project's registry and cannot belong to another pair; new pairs and changed
+endpoints require active (live) net members. Display names do not
+identify pairs or nets. Remove takes only the pair UUID and revision and leaves
+both member nets in place. Update preserves the pair UUID; renaming without
+changing endpoints keeps stored review state, while changing an endpoint or
+passing `reviewed: true` clears `NeedsReview` back to `Active` once both
+resulting member nets are active (passing `reviewed: true` when either member
+is inactive returns `invalid_params`). Identical edits do not advance the
+revision. All three commands
+require an edit-scoped session; read-only sessions return `out_of_scope` on both
+direct and prepared edit entry points.
+
+Set `dry_run: true` on any of the three commands to validate it and return a
+`pair_change` with `changed`, `before` and `after`, even with `inspect: false`.
+A missing record on either side is `null`. Dry runs do not publish state or add
+history. To apply the proposed edit, send the same parameters without `dry_run`.
+These commands honor the caller's command API version pin, including dry runs.
+For live MCP and Assistant requests, cancellation before the commit grant
+leaves the document and history unchanged. Previews and identical updates do
+not consume the grant.
+A stale revision returns `stale_revision`; a missing pair on update or removal
+returns `not_found`; exceeding the pair count, registry byte limit, or native
+per-file or project byte budget returns `cap_exceeded`. Each applied change has
+one Undo step, and none alters
+connectivity or copper. See the
+[native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
 
 ## Explicit net-class rules
 
@@ -308,8 +381,12 @@ otherwise `crossing`.
   it, the geometry is the default land, and a pad whose pad stack overrides
   copper adds `copper_overrides`: one `{layer, land}` per overridden layer, with
   `land` null where the override omits copper.
-- `track`, `arc` and `via`: the same record as in project inspection, plus
-  `net`.
+- `track` and `arc`: the corresponding geometry and identity fields from
+  project inspection, plus the resolved `net`.
+- `via`: its ID, position, diameter, drill, lock state and resolved `net`.
+  The record includes authored net assignment, test-point markings and
+  protection when present. Full project inspection reports the effective
+  protection and pad connectivity.
 - `zone`: the stored zone with `net_state`, as in project inspection.
 
 Straight tracks and vias are selected only when their round-ended copper
