@@ -49,7 +49,8 @@ built from `main` for testing the newest changes.
 
 The Windows files are unsigned and the macOS app is not notarized yet. On Windows, SmartScreen
 may warn: choose **More info**, then **Run anyway**. On macOS, if the first launch is blocked,
-choose **Open Anyway** in System Settings > Privacy & Security.
+choose **Open Anyway** in System Settings > Privacy & Security (System Preferences > Security &
+Privacy on macOS 11 and 12).
 
 ## What works
 
