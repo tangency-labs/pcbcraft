@@ -204,6 +204,11 @@ pub(super) fn properties(
     let remove_islands = controls::checkbox(ui, &mut options.remove_unconnected_islands, "Remove unconnected islands");
     automation::publish(ui, &remove_islands, format!("{handle}:remove_unconnected_islands"));
     changed |= remove_islands.changed();
+    changed |= minimum_width(ui, zone.id, &handle, &mut options.min_width_nm, unit, revision);
+    // Valid but probably unintended settings, such as a width that removes every spoke.
+    for warning in options.warnings() {
+        controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
+    }
     changed.then(|| {
         let mut params = json!({"zone":zone.id,"layer":layer,"options":options});
         if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {
@@ -211,6 +216,25 @@ pub(super) fn properties(
         }
         (pcbcraft_engine::board::zones::SET_ZONE, params)
     })
+}
+
+/// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
+/// the length field then edits it within the shared dimension bounds. Clearing the checkbox
+/// stores 0, which turns the option off. Returns whether either control changed the width.
+fn minimum_width(ui: &mut egui::Ui, zone: uuid::Uuid, handle: &str, width_nm: &mut i64, unit: pcbcraft_chrome::units::Unit, revision: u64) -> bool {
+    let mut enabled = *width_nm != 0;
+    let toggle = controls::checkbox(ui, &mut enabled, "Minimum width");
+    automation::publish(ui, &toggle, format!("{handle}:minimum_width_enabled"));
+    if !enabled {
+        *width_nm = 0;
+        return toggle.changed();
+    }
+    let current = if *width_nm == 0 { 100_000 } else { *width_nm };
+    ui.label("Minimum width");
+    let edited =
+        crate::board_panels::properties::zone_length(ui, ("Minimum width", zone, &format!("{handle}:minimum_width")), current, unit, revision);
+    *width_nm = edited.unwrap_or(current);
+    toggle.changed() || edited.is_some()
 }
 
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.

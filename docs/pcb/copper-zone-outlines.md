@@ -96,9 +96,33 @@ reach the remaining material. Solid connects pads directly; None leaves gaps.
 Minimum-area removal reports affected pad islands in DRC. **Remove unconnected
 islands** in zone Properties also removes any island that touches no pad, via or
 track of the zone's net, whatever its size; it is off by default. Fill inspection
-lists every removed island with its reason (`minimum_area` or `unconnected`),
-area and bounds. Retired or ambiguous
+lists every removed island with its reason (`minimum_area`, `unconnected` or
+`minimum_width`), area and bounds. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
+
+**Minimum width** in zone Properties (`min_width_nm`, 0 by default) removes
+every part of the fill narrower than that width. Each island is shrunk by half
+the width, grown back by the same distance and clipped to the island, so copper
+never moves toward an obstacle. Necks, slivers and spikes narrower than the
+width disappear, which also removes the narrow strips and near-folded corners
+that fabrication export refuses (see below). A removed neck can split an island
+in two; an island with no part that wide is removed with reason
+`minimum_width`. Convex corners of the fill become arcs of half the width;
+wider copper and inside corners are unchanged. Thermal spokes narrower than the
+minimum width are removed as well, so keep the spoke width at least as large.
+Copper exactly as wide as the minimum width is kept; at an odd width in
+nanometres, copper 1 nm narrower is kept too. Where such copper leaves
+the geometry kernel too thin a core to work with, that island is trimmed with a
+radius up to 3 µm smaller, so copper up to 6 µm narrower than the width can
+also stay there.
+A thermal zone whose minimum width exceeds its spoke width is still accepted,
+but Properties shows a warning beside the field and fill inspection lists it
+under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The
+warning compares the zone's own spoke width; a pad or footprint override wider
+than the minimum width keeps that pad's spokes. It says the fill can remove the
+other spokes rather than that it will: on an island trimmed with a smaller
+radius (above), a spoke up to 6 µm narrower than the width can remain.
+The default of 0 leaves existing fills unchanged.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
 one zone do not become electrically joined merely by sharing its UUID. DRC uses
@@ -215,9 +239,10 @@ snapshot and history unchanged.
 
 Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
-`min_island_area_nm2` and optional `remove_unconnected_islands`. Omitted options
-on creation use priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal
-connections, zero minimum area and no unconnected island removal.
+`min_island_area_nm2`, optional `remove_unconnected_islands` and optional
+`min_width_nm` (0, or 10000–10000000 nm). Omitted options on creation use
+priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal connections,
+zero minimum area, no unconnected island removal and no minimum width.
 An omitted `clearance_nm` within a replacement options object restores inherited
 clearance. Explicit stored null is not an alternate encoding.
 
@@ -228,7 +253,9 @@ and returns its pending state. `pcb.inspect_zone_fill` reports pending, ready, u
 unavailable without starting work; it is a query, so a read-only
 [headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone, its
 retained island count, `dropped` count and `removed` islands (`reason`,
-`area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). Neither command dirties native files or adds
+`area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
+whose settings are valid but probably unintended also lists `warnings`, each with
+a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
 
 ### Fill geometry
