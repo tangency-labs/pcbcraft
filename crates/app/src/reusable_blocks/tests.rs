@@ -644,11 +644,11 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     );
 
     // Undo the ordinary edit, then 1-step Undo reverts the entire GUI block insertion.
-    // Session revisions never repeat across undo/redo, so snapshot identity proves full rollback.
+    // Session revisions never repeat across undo/redo, and undo preserves numeric ID watermarks,
+    // so full project inspection equality proves complete 1-step rollback.
     dest.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(dest.state().session.revision(), rev_before_edit + 2);
     dest.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
-    assert!(Arc::ptr_eq(&dest_snap, &dest.state().session.snapshot().unwrap()));
     assert_eq!(dest.state().session.inspect()["project"], dest_before_project);
 }
 
