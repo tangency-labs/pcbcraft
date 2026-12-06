@@ -534,3 +534,58 @@ fn add_library_non_library_folder_and_relocate_keep_the_load_error() {
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), files);
     }
 }
+
+/// With no count cap, the saved registration list is bounded by the bytes `restore` accepts:
+/// a registration that would push it past that bound is refused and the saved list stays loadable.
+#[test]
+fn registrations_stop_at_the_saved_list_byte_bound() {
+    let mut manager = Sources::default();
+    let path = format!("/libraries/{}", "x".repeat(240));
+    let entry =
+        |index: usize| Registration { source: format!("folder-{index}"), path: path.clone(), name: format!("Library {index}"), writable: true };
+    let mut index = 0;
+    while manager.fits(&entry(index)) {
+        manager.registered.push(entry(index));
+        index += 1;
+    }
+    assert!(index > 32, "{index}");
+    assert!(manager.fits(&entry(0)), "replacing a registration keeps the list size");
+    let restored = Sources::restore(Some(manager.storage_text()));
+    assert_eq!(restored.registered.len(), index);
+}
+
+/// A refresh or relocation of a registered source whose new registration would not fit the
+/// saved list is refused before installing: the loaded catalog, its history and the saved
+/// registration all stay as they were.
+#[test]
+fn a_refresh_that_would_overflow_the_saved_list_is_refused_before_installing() {
+    let mut session = Session::default();
+    session.install_library_source("folder", Arc::new(NativeSource::load(&documents()).unwrap())).unwrap();
+    let mut manager = Sources::default();
+    manager.registered.push(Registration { source: "folder".into(), path: "/libraries/folder".into(), name: "Workshop".into(), writable: true });
+    let filler = format!("/libraries/{}", "x".repeat(240));
+    for index in 0.. {
+        let registration = Registration { source: format!("filler-{index}"), path: filler.clone(), name: format!("Library {index}"), writable: true };
+        if !manager.fits(&registration) {
+            break;
+        }
+        manager.registered.push(registration);
+    }
+    let generation = session.libraries().generation();
+    let (send, receive) = mpsc::channel();
+    let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
+    manager.job = Some(Job { installing: false, picked: None, empty: None, source: "folder".into(), previous_status, generation, receive });
+    let mut moved = documents();
+    let mut symbol: serde_json::Value = serde_json::from_str(&moved["symbols/resistor.json"]).unwrap();
+    symbol["name"] = json!("Moved resistor");
+    moved.insert("symbols/resistor.json".into(), symbol.to_string());
+    let refresh = Arc::new(NativeSource::load(&moved).unwrap());
+    send.send(Ok(Some((refresh, Some(format!("/libraries/{}", "y".repeat(1000))), true)))).unwrap();
+    manager.poll(&mut session, &egui::Context::default());
+
+    assert_eq!(manager.statuses["folder"], LIST_FULL_MESSAGE);
+    assert_eq!(session.libraries().search("Workshop resistor", Some(Kind::Symbol)).len(), 1);
+    assert!(session.libraries().search("Moved resistor", Some(Kind::Symbol)).is_empty());
+    assert_eq!(manager.registered.iter().find(|r| r.source == "folder").unwrap().path, "/libraries/folder");
+    assert_eq!(Sources::restore(Some(manager.storage_text())).registered.len(), manager.registered.len());
+}

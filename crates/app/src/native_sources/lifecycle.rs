@@ -73,7 +73,7 @@ impl PcbApp {
     /// Only a new folder addition (no existing `source`) offers **Create a library here** for an
     /// empty folder; reopening an existing source keeps the ordinary load error.
     pub(crate) fn acquire_library(&mut self, ctx: &egui::Context, source: Option<String>, folder: bool) -> Result<(), String> {
-        if self.library_sources.busy() || self.library_mutation_busy() || (source.is_none() && !self.library_sources.can_add(&self.session)) {
+        if self.library_sources.busy() || self.library_mutation_busy() || (source.is_none() && !self.library_sources.can_add()) {
             return Err("Finish the current library operation before adding another library".into());
         }
         let offer_create = source.is_none();

@@ -280,7 +280,7 @@ impl PcbApp {
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Add),
                 "Add library",
                 "Add library",
-                idle && self.library_sources.can_add(&self.session),
+                idle && self.library_sources.can_add(),
             ),
             (
                 Action::Refresh,

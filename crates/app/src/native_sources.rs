@@ -11,6 +11,11 @@ use std::sync::{
 };
 
 pub(super) const STORAGE_KEY: &str = "pcbcraft.native-library-sources.v1";
+/// Largest saved registration list `Sources::restore` accepts, in UTF-8 bytes. With no cap on the
+/// number of sources, this bound is what keeps the saved list loadable.
+const MAX_STORAGE_BYTES: usize = 64 * 1024;
+/// Status of a library that loaded but would push the saved list past `MAX_STORAGE_BYTES`.
+pub(crate) const LIST_FULL_MESSAGE: &str = "Too many library folders to remember; remove one before adding another";
 
 /// Personal locators never enter project documents. Browser registrations retain names only.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -85,18 +90,16 @@ impl Sources {
     /// Restore only a bounded, valid personal source list; disk reads start later on workers.
     pub(super) fn restore(text: Option<String>) -> Self {
         let registered = text
-            .filter(|text| text.len() <= 64 * 1024)
+            .filter(|text| text.len() <= MAX_STORAGE_BYTES)
             .and_then(|text| serde_json::from_str::<Vec<Registration>>(&text).ok())
             .filter(|entries| {
-                entries.len() <= sources::MAX_SOURCES
-                    && entries.iter().all(|r| {
-                        !r.source.is_empty()
-                            && r.source.len() <= 64
-                            && r.source.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                            && (cfg!(target_arch = "wasm32") || !r.path.is_empty())
-                            && r.path.len() <= 4096
-                    })
-                    && entries.iter().map(|r| &r.source).collect::<std::collections::BTreeSet<_>>().len() == entries.len()
+                entries.iter().all(|r| {
+                    !r.source.is_empty()
+                        && r.source.len() <= 64
+                        && r.source.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                        && (cfg!(target_arch = "wasm32") || !r.path.is_empty())
+                        && r.path.len() <= 4096
+                }) && entries.iter().map(|r| &r.source).collect::<std::collections::BTreeSet<_>>().len() == entries.len()
             })
             .unwrap_or_default();
         let pending = if cfg!(target_arch = "wasm32") { Vec::new() } else { registered.clone() };
@@ -110,6 +113,14 @@ impl Sources {
     /// Persist personal folder registrations on desktop and names/IDs on the browser; never cache definitions.
     pub(super) fn storage_text(&self) -> String {
         serde_json::to_string(&self.registered).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Whether the saved list stays within `MAX_STORAGE_BYTES` with `registration` added, or
+    /// replacing the registration of the same source.
+    pub(crate) fn fits(&self, registration: &Registration) -> bool {
+        let mut list: Vec<&Registration> = self.registered.iter().filter(|r| r.source != registration.source).collect();
+        list.push(registration);
+        serde_json::to_string(&list).is_ok_and(|text| text.len() <= MAX_STORAGE_BYTES)
     }
 
     /// Allocate a session source ID that cannot collide with restored or MCP-loaded registrations.
@@ -135,13 +146,9 @@ impl Sources {
             .unwrap_or(id)
     }
 
-    /// Include unavailable and pending registrations in the limit, so repeated failed additions
-    /// cannot grow personal settings or the manager list beyond the catalog's source bound.
-    pub(super) fn can_add(&self, session: &pcbcraft_engine::Session) -> bool {
-        let mut ids: std::collections::BTreeSet<String> =
-            self.registered.iter().map(|r| r.source.clone()).chain(self.statuses.keys().cloned()).collect();
-        ids.extend(session.libraries().inspect().as_array().into_iter().flatten().filter_map(|s| s["source"].as_str()).map(str::to_owned));
-        self.job.is_none() && self.mutation.is_none() && ids.len() < sources::MAX_SOURCES
+    /// Allow one folder or bundle read at a time; the number of registrations is not capped.
+    pub(super) fn can_add(&self) -> bool {
+        self.job.is_none() && self.mutation.is_none()
     }
 
     /// Start exactly one folder read. The same parsed snapshot is installed by the source command
@@ -349,39 +356,40 @@ impl Sources {
                         let picked = job.picked.as_ref().and_then(|picked| picked.get().cloned());
                         let empty = job.empty.as_ref().and_then(|empty| empty.get().cloned());
                         match result {
-                            Ok(Some((source, path, writable))) => match session.install_library_source(&job.source, source) {
-                                Ok(()) => {
-                                    self.failed_names.remove(&job.source);
-                                    self.statuses.insert(job.source.clone(), "Available".into());
-                                    let data = session.libraries().inspect();
-                                    let name = data
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .find(|s| s["source"] == job.source)
-                                        .and_then(|s| s["name"].as_str())
-                                        .unwrap_or(&job.source)
-                                        .to_owned();
-                                    if let Some(path) = path {
-                                        self.registered.retain(|r| r.source != job.source);
-                                        self.registered.push(Registration { source: job.source.clone(), path, name: name.clone(), writable });
-                                    }
-                                    #[cfg(target_arch = "wasm32")]
-                                    {
-                                        self.registered.retain(|r| r.source != job.source);
-                                        self.registered.push(Registration { source: job.source, path: String::new(), name, writable: false });
-                                    }
-                                }
-                                Err(error) => {
-                                    if !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
-                                        session.mark_library_unavailable(&job.source);
-                                    }
+                            Ok(Some((source, path, writable))) => {
+                                // Browser reads are pathless and read-only, but count against the same saved-list bound.
+                                let (path, writable) = if cfg!(target_arch = "wasm32") { (Some(String::new()), false) } else { (path, writable) };
+                                let registration =
+                                    path.map(|path| Registration { source: job.source.clone(), path, name: source.name().to_owned(), writable });
+                                if registration.as_ref().is_some_and(|registration| !self.fits(registration)) {
+                                    // Refused before installing, so the saved list stays loadable and a loaded
+                                    // source keeps its catalog, path and history.
                                     if let Some(name) = picked {
                                         self.failed_names.insert(job.source.clone(), name);
                                     }
-                                    self.statuses.insert(job.source, error.to_string());
+                                    self.statuses.insert(job.source, LIST_FULL_MESSAGE.into());
+                                } else {
+                                    match session.install_library_source(&job.source, source) {
+                                        Ok(()) => {
+                                            self.failed_names.remove(&job.source);
+                                            self.statuses.insert(job.source.clone(), "Available".into());
+                                            if let Some(registration) = registration {
+                                                self.registered.retain(|r| r.source != job.source);
+                                                self.registered.push(registration);
+                                            }
+                                        }
+                                        Err(error) => {
+                                            if !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
+                                                session.mark_library_unavailable(&job.source);
+                                            }
+                                            if let Some(name) = picked {
+                                                self.failed_names.insert(job.source.clone(), name);
+                                            }
+                                            self.statuses.insert(job.source, error.to_string());
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             Ok(None) => {
                                 if let Some(previous) = job.previous_status {
                                     self.statuses.insert(job.source, previous);

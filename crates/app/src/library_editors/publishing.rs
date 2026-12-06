@@ -625,7 +625,7 @@ impl PcbApp {
             if self.session.libraries().inspect().as_array().into_iter().flatten().any(|source| source["library"] == library) {
                 return Err("This library ID already exists. Choose a new ID, or add another copy of the existing library.".into());
             }
-            if self.library_editors.busy() || self.library_mutation_busy() || !self.library_sources.can_add(&self.session) {
+            if self.library_editors.busy() || self.library_mutation_busy() || !self.library_sources.can_add() {
                 return Err("Finish the current library operation first.".into());
             }
             let source = self.library_sources.next_source(&self.session);
@@ -793,18 +793,15 @@ impl PcbApp {
             return Err("Library sources changed while publishing.".into());
         }
         let parsed = refresh?;
+        let registration =
+            crate::native_sources::Registration { source: source.into(), path: path.into(), name: parsed.name().to_owned(), writable: true };
+        // Refused before installing, so the saved list stays loadable and the loaded source is untouched.
+        if !self.library_sources.fits(&registration) {
+            return Err(crate::native_sources::LIST_FULL_MESSAGE.into());
+        }
         self.session.install_library_source(source, parsed).map_err(|e| e.to_string())?;
-        let data = self.session.libraries().inspect();
-        let name = data
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|entry| entry["source"] == source)
-            .and_then(|entry| entry["name"].as_str())
-            .unwrap_or(source)
-            .to_owned();
         self.library_sources.registered.retain(|registration| registration.source != source);
-        self.library_sources.registered.push(crate::native_sources::Registration { source: source.into(), path: path.into(), name, writable: true });
+        self.library_sources.registered.push(registration);
         self.library_sources.statuses.insert(source.into(), "Available".into());
         Ok(())
     }

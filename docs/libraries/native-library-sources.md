@@ -146,8 +146,8 @@ native relative paths to UTF-8 file contents, validated with the same engine
 rules on both platforms. Press **A** in Schematic to use the existing Parts
 Catalog placement picker; Library browsing itself never places an item.
 
-The source loader accepts at most 32 registrations including the bundled libraries, 8,192 files per
-source, 1 MiB per file and 32 MiB of decoded UTF-8 content per source. Bundles are
+The source loader accepts any number of registrations. Each source is bounded to 8,192
+files, 1 MiB per file and 32 MiB of decoded UTF-8 content. Bundles are
 also bounded to 16 MiB before decoding. Folder reads reject symlinks, special
 files and nested item directories. Other root files, such as a library's license
 text, are not treated as native item documents; retain those notices with the
@@ -919,9 +919,9 @@ edits unchanged; they are not a project validation policy.
 The expanded catalog starts at about 70% of the window and remembers resizing
 through its lower-right corner. Its result cache tracks source and filter changes,
 while the existing list renderer draws only visible rows. Search covers all
-loaded libraries, part names/IDs and manufacturer/MPN metadata. Native source
-bounds allow 32 registrations including built-ins, 8,192 files per source and
-32 MiB per source, with the existing 1 MiB per-file limit.
+loaded libraries, part names/IDs and manufacturer/MPN metadata. The number of native
+sources is not capped; each source keeps its bounds of 8,192 files and 32 MiB,
+with the existing 1 MiB per-file limit.
 
 Expanded Parts Catalog results use a dense table with Part, Default value and
 Library source columns, with the selected symbol and package details on the
