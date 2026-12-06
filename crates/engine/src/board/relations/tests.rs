@@ -1787,6 +1787,18 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
+            crate::library::check::CHECK => {
+                let rules = props["severity"]["properties"].as_object_mut().unwrap();
+                for rule in ["pad.annular_ring.plated", "hole.annular_ring.non_plated", "pad.paste.area_ratio"] {
+                    assert!(rules.remove(rule).is_some(), "missing optional rule {rule}");
+                }
+            }
+            crate::board::arc::SET_ARCS => {
+                let fields = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
+                    assert!(fields.remove(field).is_some(), "missing optional arc field {field}");
+                }
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");

@@ -2512,6 +2512,8 @@ fn process_overrides_windowed_paste_and_extended_shapes_are_measured() -> Result
             def["process"] = proc;
         }
         let p0 = def["pads"][0].as_object_mut().ok_or("pad 0")?;
+        p0.remove("corner_radius_nm");
+        p0.insert("shape".into(), json!("rectangle"));
         p0.insert("width_nm".into(), json!(size_nm));
         p0.insert("height_nm".into(), json!(size_nm));
         if !pad_proc.is_null() {
