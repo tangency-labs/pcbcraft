@@ -871,8 +871,10 @@ impl StackedPad {
             corner_radius_nm,
             drill_nm: None,
             plated_slot: None,
+            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: None,
+            process: None,
         };
         pad.valid().then_some(pad)
     }

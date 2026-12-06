@@ -16,18 +16,19 @@ use crate::{
 };
 
 mod archive;
+pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
 mod documents;
-pub(crate) use documents::check_board_document_size;
+pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
 #[cfg(test)]
-pub(crate) use documents::historical_documents;
+pub(crate) use documents::{historical_documents, take_board_record_writes};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
     MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
-    encode_documents, is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root,
-    project_registered_board_id,
+    document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path,
+    project_layout_root, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -35,7 +36,9 @@ pub use packed::{
     PackedEncoder, PackedProject, decode_legacy_packed, decode_packed, encode_deflated_packed_documents, encode_packed, encode_packed_documents,
 };
 pub use power_migration::migrate_power_markers;
+mod retention;
 pub(crate) use power_migration::reject_duplicate_json_keys;
+pub use retention::retain_unchanged_documents;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
@@ -512,11 +515,17 @@ pub struct Encoder {
 impl Encoder {
     /// Begin incremental single-document encoding after rejecting unsupported document features.
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
-    /// drawings, rotation, active footprint and designator locks, test-point marks, occurrence IDs,
-    /// sheet paper, net classes, and part groups require split documents or an archive; refuse loss.
+    /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
+    /// occurrence IDs, sheet paper, net classes, and part groups require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
+        if !project.asset_payloads.is_empty() {
+            return Err("Binary project assets require split documents or a packed archive.".into());
+        }
         if project.board.has_test_points() {
             return Err("legacy diagnostic encoding cannot represent test-point marks; use split documents".into());
+        }
+        if project.board.relations.is_some() {
+            return Err("Board relations require native split documents or an archive.".into());
         }
         if project.components.values().any(|part| part.designator_locked) {
             return Err("Designator locks require split project format 51 or a packed archive.".into());
@@ -1112,12 +1121,14 @@ fn validate_with_hierarchy(
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
         named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         upgraded_from,
         layout: None,
         circuit_use: None,
         net_registry: Arc::default(),
+        net_records_proof: Default::default(),
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),

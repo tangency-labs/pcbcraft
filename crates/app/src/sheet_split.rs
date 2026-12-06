@@ -64,6 +64,16 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// The live target prefix `sheet_split:<view>:<sheet>` of this form's controls.
+    fn scope(&self) -> String {
+        format!("sheet_split:{}:{}", self.source.view().0, self.sheet.id())
+    }
+
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+
     /// Moving is offered only for a plan the engine accepted for the name now in the field.
     fn can_move(&self) -> bool {
         self.preview.is_ok() && self.previewed.as_ref().is_some_and(|(name, _)| *name == self.name) && !self.name.trim().is_empty()
@@ -137,7 +147,7 @@ impl PcbApp {
     /// engine refusals stay on screen and the name stays editable.
     pub(super) fn split_sheet_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         self.refresh_split_preview(&mut edit);
-        let scope = format!("sheet_split:{}:{}", edit.source.view().0, edit.sheet.id());
+        let scope = edit.scope();
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog(ctx, "split_sheet_dialog", "Move to New Sheet", |ui| {
             let label = ui.label("Name");
@@ -202,7 +212,7 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 submit |= pcbcraft_chrome::controls::named_button(ui, edit.can_move(), "Move to Sheet", format!("{scope}:ok")).clicked();
-                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
             });
         });
         // A changed name previews again on the next frame.

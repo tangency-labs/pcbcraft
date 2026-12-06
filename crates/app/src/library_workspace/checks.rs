@@ -168,7 +168,7 @@ fn format_mm(nm: i64) -> String {
     let abs = nm.unsigned_abs();
     let whole = abs / 1_000_000;
     let frac = abs % 1_000_000;
-    if frac % 1_000 == 0 {
+    if frac.is_multiple_of(1_000) {
         format!("{sign}{whole}.{:03} mm", frac / 1_000)
     } else {
         let decimals = format!("{frac:06}");

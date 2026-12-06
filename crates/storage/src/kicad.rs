@@ -1,0 +1,365 @@
+//! Native source loading shared by desktop and command-line KiCad import.
+
+mod model_refs;
+
+use pcbcraft_engine::kicad_import::Imported;
+use std::{fs::File, io::Read, path::Path};
+
+/// Convert a root schematic and its bounded hierarchy without writing any source or destination.
+/// Child paths must resolve to regular UTF-8 files under the root schematic directory.
+pub fn import_schematic(source: &Path) -> Result<Imported, String> {
+    let source = source.canonicalize().map_err(|error| format!("{}: {error}", source.display()))?;
+    let folder = source.parent().ok_or("the KiCad schematic has no parent directory")?;
+    let root = source.file_name().and_then(|name| name.to_str()).ok_or("the KiCad schematic filename is not UTF-8")?;
+    let occurrences = pcbcraft_engine::kicad_import::hierarchy::load(root, |file, remaining| {
+        let path = folder.join(file).canonicalize().map_err(|error| error.to_string())?;
+        if !path.starts_with(folder) || !path.is_file() {
+            return Err("sheet source is outside the project directory or is not a regular file".into());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
+        String::from_utf8(bytes).map_err(|_| "sheet source is not UTF-8 text".to_owned())
+    })
+    .map_err(|error| error.to_string())?;
+    let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
+    pcbcraft_engine::kicad_import::hierarchy::import(&occurrences, &name).map_err(|error| error.to_string())
+}
+
+/// Import a selected KiCad entry point into a new project. A project file supplies same-stem
+/// companions and project settings. An explicit board path remains available to CLI and MCP.
+pub fn import_project(source: &Path, board: Option<&Path>) -> Result<Imported, String> {
+    import_project_with_schematic(source, board, None)
+}
+
+/// The desktop can supply a root schematic chosen when the same-stem companion was missing.
+pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schematic: Option<&Path>) -> Result<Imported, String> {
+    if is_project_file(source) {
+        let read = |error: std::io::Error| format!("{}: {error}", source.display());
+        const MAX_PROJECT_BYTES: u64 = 4 << 20;
+        let mut bytes = Vec::new();
+        File::open(source).map_err(read)?.take(MAX_PROJECT_BYTES + 1).read_to_end(&mut bytes).map_err(read)?;
+        if bytes.len() as u64 > MAX_PROJECT_BYTES {
+            return Err("KiCad project settings exceed 4 MiB".into());
+        }
+        let settings: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| format!("Invalid KiCad project settings: {error}"))?;
+        if !settings.is_object() {
+            return Err("KiCad project settings must be a JSON object".into());
+        }
+        let adjacent_schematic = source.with_extension("kicad_sch");
+        let schematic = schematic.unwrap_or(&adjacent_schematic);
+        let pcb = source.with_extension("kicad_pcb");
+        let board = match board {
+            Some(board) => Some(board),
+            None => pcb.try_exists().map_err(read)?.then_some(pcb.as_path()),
+        };
+        let mut imported = import_paired(schematic, board, Some(&settings))?;
+        if board.is_none() {
+            imported.report.note("matching KiCad board file not found");
+        }
+        return Ok(imported);
+    }
+    if is_board_file(source) {
+        if board.is_some() || schematic.is_some() {
+            return Err("A standalone KiCad board does not take a companion path".into());
+        }
+        let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
+        return load_board(source, |text, resolve| pcbcraft_engine::kicad_import::board::import_standalone(&name, text, resolve));
+    }
+    import_paired(source, board, None)
+}
+
+/// Check only the selected entry-point extension; file content is validated separately.
+pub fn is_project_file(path: &Path) -> bool {
+    path.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("kicad_pro"))
+}
+
+/// Identify the standalone board entry point for import and initial workspace selection.
+pub fn is_board_file(path: &Path) -> bool {
+    path.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("kicad_pcb"))
+}
+
+/// Convert a schematic hierarchy and, when supplied, its matching routed board. Verify the
+/// board against the converted schematic before returning either document to the caller.
+fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde_json::Value>) -> Result<Imported, String> {
+    let mut imported = import_schematic(schematic)?;
+    let Some(board) = board else {
+        if let Some(settings) = settings {
+            pcbcraft_engine::kicad_import::project_settings::apply(&mut imported, settings).map_err(|error| error.to_string())?;
+        }
+        return Ok(imported);
+    };
+    load_board(board, |text, resolve| pcbcraft_engine::kicad_import::board::import_with_model_files(imported, text, settings, resolve))
+}
+
+/// Read one bounded board source and resolve model paths relative to that source.
+fn load_board(
+    board: &Path,
+    convert: impl FnOnce(
+        &str,
+        &mut dyn FnMut(&str) -> Option<pcbcraft_engine::board::footprint_assets::Asset>,
+    ) -> Result<Imported, pcbcraft_engine::CommandError>,
+) -> Result<Imported, String> {
+    use pcbcraft_engine::kicad_import::board::MAX_TEXT_BYTES;
+    let read = |error: std::io::Error| format!("{}: {error}", board.display());
+    let mut text = String::new();
+    File::open(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
+    let mut models = model_refs::ModelFiles::new(board);
+    convert(&text, &mut |path| models.resolve(path)).map_err(|error| format!("{}: {error}", board.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcbcraft_engine::persistence::{decode_packed, encode_documents, encode_packed};
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn import_links_local_model_identity_and_reopens_without_the_source() {
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path();
+        let schematic = folder.join("Board.kicad_sch");
+        let board = folder.join("Board.kicad_pcb");
+        let model_bytes = b"ISO-10303-21; local model fixture identity";
+        std::fs::write(folder.join("body.step"), model_bytes).unwrap();
+        std::fs::write(
+            &schematic,
+            r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
+               (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") (sheet_instances (path "/" (page "1"))))"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &board,
+            r#"(kicad_pcb (version 20260206)
+               (footprint "Original:Model" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+                 (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+                 (model "body.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+                 (model "../other.step") (model "body.step" (offset (xyz 0 0 0.25)))))"#,
+        )
+        .unwrap();
+        let imported = import_project(&schematic, Some(&board)).unwrap();
+        assert!(imported.report.notes().any(|(note, count)| note.contains("references retained without resolving model files") && count == 1));
+
+        let archive = encode_packed(imported.project).unwrap();
+        source.close().unwrap();
+        let project = decode_packed(&archive).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), archive);
+        let documents = encode_documents(project).unwrap();
+        let definition = documents
+            .values()
+            .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .find(|record| record["format"] == "pcbcraft-footprint/22")
+            .unwrap();
+        let assets = definition["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0]["path"], "body.step");
+        assert_eq!(assets[0]["sha256"], format!("{:x}", Sha256::digest(model_bytes)));
+        let references = definition["imported_body_models"].as_array().unwrap();
+        assert_eq!(references.len(), 3);
+        assert_eq!(references[0]["asset"], assets[0]["id"]);
+        assert!(references[1].get("asset").is_none());
+        assert_eq!(references[2]["asset"], assets[0]["id"]);
+        assert_eq!(references[2]["offset"]["z_nm"], 250_000);
+    }
+
+    /// Review of #896: identical schematic, board and model path with different local STEP
+    /// bytes give a different footprint library pin; identical bytes give identical archives.
+    #[test]
+    fn changed_local_model_bytes_change_the_footprint_pin() {
+        let import = |model_bytes: &[u8]| {
+            let source = tempfile::tempdir().unwrap();
+            let folder = source.path();
+            std::fs::write(folder.join("body.step"), model_bytes).unwrap();
+            std::fs::write(
+                folder.join("Board.kicad_sch"),
+                r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
+                   (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") (sheet_instances (path "/" (page "1"))))"#,
+            )
+            .unwrap();
+            std::fs::write(
+                folder.join("Board.kicad_pcb"),
+                r#"(kicad_pcb (version 20260206)
+                   (footprint "Original:Model" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+                     (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+                     (model "body.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))))"#,
+            )
+            .unwrap();
+            let project = import_project(&folder.join("Board.kicad_sch"), Some(&folder.join("Board.kicad_pcb"))).unwrap().project;
+            let archive = encode_packed(project.clone()).unwrap();
+            let pin = encode_documents(project)
+                .unwrap()
+                .values()
+                .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                .find(|record| record["format"] == "pcbcraft-footprint/22")
+                .map(|definition| definition["library"].clone())
+                .unwrap();
+            (pin, archive)
+        };
+        let (pin, archive) = import(b"ISO-10303-21; first model bytes");
+        assert_eq!((pin.clone(), archive), import(b"ISO-10303-21; first model bytes"));
+        assert_ne!(pin, import(b"ISO-10303-21; second model bytes").0);
+    }
+
+    /// The issue #875 demo: every random-ID source a paired import reaches.
+    const DEMO_SCHEMATIC: &str = r#"(kicad_sch
+  (version 20231120)
+  (generator "handwritten")
+  (generator_version "8.0")
+  (uuid "11111111-1111-4111-8111-000000000001")
+  (paper "A4")
+  (lib_symbols
+    (symbol "MWE:Conn2"
+      (property "Reference" "J")
+      (property "Value" "Conn2")
+      (symbol "Conn2_0_1"
+        (rectangle (start -2.54 -3.81) (end 0 3.81)))
+      (symbol "Conn2_1_1"
+        (pin passive line (at -3.81 2.54 0) (length 1.27) (name "1") (number "1"))
+        (pin passive line (at -3.81 -2.54 0) (length 1.27) (name "2") (number "2"))))
+    (symbol "MWE:R"
+      (property "Reference" "R")
+      (property "Value" "R")
+      (symbol "R_0_1"
+        (rectangle (start -2.54 -1.27) (end 2.54 1.27)))
+      (symbol "R_1_1"
+        (pin passive line (at -3.81 0 0) (length 1.27) (name "1") (number "1"))
+        (pin passive line (at 3.81 0 180) (length 1.27) (name "2") (number "2"))))
+    (symbol "MWE:LED"
+      (property "Reference" "D")
+      (property "Value" "LED")
+      (symbol "LED_0_1"
+        (rectangle (start -2.54 -1.27) (end 2.54 1.27)))
+      (symbol "LED_1_1"
+        (pin passive line (at -3.81 0 0) (length 1.27) (name "A") (number "1"))
+        (pin passive line (at 3.81 0 180) (length 1.27) (name "K") (number "2")))))
+  (symbol
+    (lib_id "MWE:Conn2")
+    (at 25.4 38.1 0)
+    (unit 1)
+    (uuid "11111111-1111-4111-8111-000000000101")
+    (property "Reference" "J1")
+    (property "Value" "HDR_2P")
+    (property "Footprint" "MWE:HDR_2P"))
+  (symbol
+    (lib_id "MWE:R")
+    (at 25.4 25.4 0)
+    (unit 1)
+    (uuid "11111111-1111-4111-8111-000000000102")
+    (property "Reference" "R1")
+    (property "Value" "1k")
+    (property "Footprint" "MWE:SMD_2P"))
+  (symbol
+    (lib_id "MWE:LED")
+    (at 40.64 25.4 0)
+    (unit 1)
+    (uuid "11111111-1111-4111-8111-000000000103")
+    (property "Reference" "D1")
+    (property "Value" "RED")
+    (property "Footprint" "MWE:SMD_2P"))
+  (wire (pts (xy 21.59 35.56) (xy 15.24 35.56) (xy 15.24 25.4) (xy 21.59 25.4))
+    (uuid "11111111-1111-4111-8111-000000000201"))
+  (wire (pts (xy 29.21 25.4) (xy 36.83 25.4))
+    (uuid "11111111-1111-4111-8111-000000000202"))
+  (wire (pts (xy 44.45 25.4) (xy 44.45 40.64) (xy 21.59 40.64))
+    (uuid "11111111-1111-4111-8111-000000000203"))
+  (label "VCC" (at 15.24 25.4 0)
+    (uuid "11111111-1111-4111-8111-000000000301"))
+  (label "LED_A" (at 33.02 25.4 0)
+    (uuid "11111111-1111-4111-8111-000000000302"))
+  (label "GND" (at 44.45 40.64 0)
+    (uuid "11111111-1111-4111-8111-000000000303"))
+  (sheet_instances
+    (path "/" (page "1"))))"#;
+    const DEMO_BOARD: &str = r#"(kicad_pcb
+  (version 20240108)
+  (generator "handwritten")
+  (generator_version "8.0")
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal))
+  (net 0 "")
+  (net 1 "VCC")
+  (net 2 "LED_A")
+  (net 3 "GND")
+  (gr_rect (start 0 0) (end 30 20) (stroke (width 0.1) (type default)) (layer "Edge.Cuts")
+    (uuid "22222222-2222-4222-8222-000000000010"))
+  (footprint "MWE:HDR_2P" (layer "F.Cu") (at 5 10)
+    (uuid "22222222-2222-4222-8222-000000000101")
+    (property "Reference" "J1")
+    (pad "1" thru_hole rect (at 0 -2) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask") (net 1 "VCC")
+      (uuid "22222222-2222-4222-8222-000000000111"))
+    (pad "2" thru_hole circle (at 0 2) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask") (net 3 "GND")
+      (uuid "22222222-2222-4222-8222-000000000112")))
+  (footprint "MWE:SMD_2P" (layer "F.Cu") (at 15 8)
+    (uuid "22222222-2222-4222-8222-000000000102")
+    (property "Reference" "R1")
+    (pad "1" smd rect (at -2 0) (size 1.0 1.2) (layers "F.Cu" "F.Mask" "F.Paste") (net 1 "VCC")
+      (uuid "22222222-2222-4222-8222-000000000121"))
+    (pad "2" smd rect (at 2 0) (size 1.0 1.2) (layers "F.Cu" "F.Mask" "F.Paste") (net 2 "LED_A")
+      (uuid "22222222-2222-4222-8222-000000000122")))
+  (footprint "MWE:SMD_2P" (layer "F.Cu") (at 25 10)
+    (uuid "22222222-2222-4222-8222-000000000103")
+    (property "Reference" "D1")
+    (pad "1" smd rect (at -2 0) (size 1.0 1.2) (layers "F.Cu" "F.Mask" "F.Paste") (net 2 "LED_A")
+      (uuid "22222222-2222-4222-8222-000000000131"))
+    (pad "2" smd rect (at 2 0) (size 1.0 1.2) (layers "F.Cu" "F.Mask" "F.Paste") (net 3 "GND")
+      (uuid "22222222-2222-4222-8222-000000000132")))
+  (segment (start 5 8) (end 13 8) (width 0.25) (layer "F.Cu") (net 1)
+    (uuid "22222222-2222-4222-8222-000000000201"))
+  (segment (start 17 8) (end 20 8) (width 0.25) (layer "F.Cu") (net 2)
+    (uuid "22222222-2222-4222-8222-000000000202"))
+  (via (at 20 8) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2)
+    (uuid "22222222-2222-4222-8222-000000000203"))
+  (segment (start 20 8) (end 23 10) (width 0.25) (layer "B.Cu") (net 2)
+    (uuid "22222222-2222-4222-8222-000000000204"))
+  (segment (start 5 12) (end 27 12) (width 0.25) (layer "F.Cu") (net 3)
+    (uuid "22222222-2222-4222-8222-000000000205"))
+  (segment (start 27 12) (end 27 10) (width 0.25) (layer "F.Cu") (net 3)
+    (uuid "22222222-2222-4222-8222-000000000206"))
+  (zone (net 3) (net_name "GND") (layer "F.Cu")
+    (uuid "22222222-2222-4222-8222-000000000301")
+    (connect_pads (clearance 0.2))
+    (min_thickness 0.2)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))
+    (polygon (pts (xy 2 13) (xy 28 13) (xy 28 18) (xy 2 18) (xy 2 13)))))"#;
+
+    /// Every regular file under `root`, by `/`-separated relative path.
+    fn tree(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let relative = path.strip_prefix(root).unwrap().components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>();
+                    files.insert(relative.join("/"), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    /// Two imports of the same KiCad schematic and board into fresh folders write the same
+    /// folder names, file names and bytes.
+    #[test]
+    fn reimporting_the_same_kicad_sources_writes_identical_trees() {
+        let source = tempfile::tempdir().unwrap();
+        let schematic = source.path().join("demo.kicad_sch");
+        let board = source.path().join("demo.kicad_pcb");
+        std::fs::write(&schematic, DEMO_SCHEMATIC).unwrap();
+        std::fs::write(&board, DEMO_BOARD).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let trees = ["out1", "out2"].map(|name| {
+            let destination = output.path().join(name);
+            let imported = import_project(&schematic, Some(&board)).unwrap();
+            crate::conversion::create(imported.project, &destination, crate::conversion::encoding_for(&destination)).unwrap();
+            tree(&destination)
+        });
+        assert!(trees[0].keys().any(|path| path.starts_with("boards/")));
+        assert_eq!(trees[0].keys().collect::<Vec<_>>(), trees[1].keys().collect::<Vec<_>>());
+        for (path, bytes) in &trees[0] {
+            assert!(trees[1][path] == *bytes, "{path} differs between identical imports");
+        }
+    }
+}

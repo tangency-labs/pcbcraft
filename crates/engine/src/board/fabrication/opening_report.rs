@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 /// Summarize a resolved opening's nominal dimensions and analytic area. A missing land
 /// is closed (including a negative expansion that closes the shape), not unknown.
-fn summarize(mode: OpeningMode, source: &str, land: Option<PadLand>) -> Result<(Value, Area), String> {
+fn summarize(mode: OpeningMode, source: &str, land: Option<&PadLand>) -> Result<(Value, Area), String> {
     let (geometry, area) = match land {
         Some(land) => (geometry_of(land), Area::of(land)?),
         None => (Value::Null, Area::ZERO),
@@ -17,9 +17,9 @@ fn summarize(mode: OpeningMode, source: &str, land: Option<PadLand>) -> Result<(
 }
 
 /// Describe the resolved shape before the output encoder snaps coordinates to its grid.
-fn geometry_of(land: PadLand) -> Value {
+fn geometry_of(land: &PadLand) -> Value {
     json!({
-        "shape":land.shape,
+        "shape":&land.shape,
         "center":land.center,
         "width_nm":land.size_nm.0,
         "height_nm":land.size_nm.1,
@@ -74,20 +74,20 @@ impl Session {
                 let opening = if mask { &stacked.stack.mask.component_side } else { &stacked.stack.paste.component_side };
                 let mode = opening.mode;
                 let source = if mode == OpeningMode::Rule { "default" } else { "pad" };
-                let resolved_land = pad.aperture_override(side, paste).unwrap_or(copper_land);
-                let (metrics, area) = summarize(mode, source, resolved_land).map_err(CommandError::Unavailable)?;
+                let resolved_land = pad.aperture_override(side, paste).unwrap_or_else(|| copper_land.clone());
+                let (metrics, area) = summarize(mode, source, resolved_land.as_ref()).map_err(CommandError::Unavailable)?;
                 return Ok((metrics, Some(area)));
             }
             match pad.aperture_override(side, paste) {
                 Some(Some(land)) => {
-                    let (metrics, area) = summarize(OpeningMode::Shapes, "pad", Some(land)).map_err(CommandError::Unavailable)?;
+                    let (metrics, area) = summarize(OpeningMode::Shapes, "pad", Some(&land)).map_err(CommandError::Unavailable)?;
                     Ok((metrics, Some(area)))
                 }
                 Some(None) => {
                     let (metrics, area) = summarize(OpeningMode::None, "pad", None).map_err(CommandError::Unavailable)?;
                     Ok((metrics, Some(area)))
                 }
-                None => match copper_land.filter(|_| mask || !pad.through_hole) {
+                None => match copper_land.as_ref().filter(|_| mask || !pad.through_hole) {
                     Some(land) => {
                         let (metrics, area) = summarize(OpeningMode::Rule, "default", Some(land)).map_err(CommandError::Unavailable)?;
                         Ok((metrics, Some(area)))
@@ -98,7 +98,7 @@ impl Session {
         };
         let (mask, _) = report(true)?;
         let (paste, paste_area) = report(false)?;
-        let coverage_ppm = match (paste_area, copper_land) {
+        let coverage_ppm = match (paste_area, copper_land.as_ref()) {
             (Some(area), Some(land)) => Some(Area::of(land).and_then(|copper| area.coverage_ppm(copper)).map_err(CommandError::Unavailable)?),
             _ => None,
         };

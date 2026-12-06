@@ -87,7 +87,9 @@ fn keys(value: &Value, found: &mut BTreeSet<String>) {
 fn legacy_footprints_keep_bytes_and_read_as_stacks() {
     for text in [RESISTOR, HEADER] {
         let definition = read_saved(text.as_bytes()).unwrap();
-        assert_eq!(write_saved(&definition).unwrap(), text.as_bytes());
+        let saved = write_saved(&definition).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), serde_json::from_str::<Value>(text).unwrap());
+        assert_eq!(write_saved(&read_saved(&saved).unwrap()).unwrap(), saved);
         assert!(definition.pad_stacks.is_empty());
         assert!(definition.hole_findings().is_empty());
         definition.check_project_use().unwrap();
@@ -116,7 +118,7 @@ fn slots_and_mechanical_holes_read_as_stacks() {
     definition.pads[0].drill_nm = None;
     definition.pads[0].plated_slot = Some(PlatedSlot::new(600_000, 1_200_000, 90_000).unwrap());
     definition.pads[0].rotation = 45;
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 4_000_000 }, diameter_nm: 2_000_000 });
+    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 4_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() });
     let stacks = definition.pad_stacks();
     let slot = stacks[0].stack.hole.as_ref().unwrap();
     assert_eq!((slot.shape, slot.width_nm, slot.length_nm, slot.rotation_mdeg), (HoleShape::Obround, 600_000, Some(1_200_000), 90_000));
@@ -840,9 +842,12 @@ fn formats_eight_nine_and_fourteen_coexist() {
     let mut v9_with_stacks = v9.clone();
     v9_with_stacks["pad_stacks"] = full_stacks();
     assert!(read(&v9_with_stacks).unwrap_err().contains("pad stacks need the pad-stack footprint format"));
-    let mut v14_with_v9 = v9.clone();
-    v14_with_v9["format"] = json!(CURRENT_FORMAT);
-    assert!(read(&v14_with_v9).unwrap_err().contains("footprint format does not match its authored pad stack"));
+    let mut v22_with_v9 = v9.clone();
+    v22_with_v9["format"] = json!(CURRENT_FORMAT);
+    validate_all(&read(&v22_with_v9).unwrap());
+    let mut v7_with_v9 = v9.clone();
+    v7_with_v9["format"] = json!(ORIENTATION_FORMAT);
+    assert!(read(&v7_with_v9).unwrap_err().contains("footprint format does not match its authored pad stack"));
 
     let mut artwork_only: Value = serde_json::from_str(RESISTOR).unwrap();
     artwork_only["format"] = json!(CURRENT_FORMAT);

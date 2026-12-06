@@ -203,7 +203,7 @@ impl PcbApp {
         let next = if let Some(part) = open_orderable {
             Record::new_orderable(self.session.libraries(), part).and_then(|record| self.library_editors.open_part(record, false, None)).map(Some)
         } else if let Some(record) = edit_orderable {
-            self.library_editors.open_part(record, true, None).map(Some)
+            self.edit_orderable_document(record).map(Some)
         } else {
             Ok(None)
         };
@@ -920,7 +920,7 @@ mod mapping_tests {
             .enumerate()
             .map(|(i, id)| {
                 json!({
-                    "number":id,"center":{"x_nm":i*100_000,"y_nm":0},"stack":{"lands":{
+                    "number":id,"center":{"x_nm":(i%32)*100_000,"y_nm":(i/32)*100_000},"stack":{"lands":{
                         "component_side":{"shape":"rect","size_x_nm":60_000,"size_y_nm":40_000},"inner":"none","opposite_side":"none"}}
                 })
             })
@@ -930,7 +930,7 @@ mod mapping_tests {
             ("library.json".into(), json!({"format":"pcbcraft-library/1","id":"index-test","name":"Index test","license":license}).to_string()),
             (
                 "footprints/grid.json".into(),
-                json!({"format":"pcbcraft-footprint/14","library":"index-test","id":"grid","revision":1,
+                json!({"format":"pcbcraft-footprint/22","library":"index-test","id":"grid","revision":1,
                 "name":"Grid","license":license,"source":{"kind":"original","reference":"Index test","locator":"synthetic"},
                 "pads":[],"pad_stacks":stacks,"graphics":[]})
                 .to_string(),

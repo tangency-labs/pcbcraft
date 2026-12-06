@@ -19,7 +19,7 @@ impl Area {
 
     /// Measure the nominal pad contour, independently of its placement and Gerber encoding.
     /// The diameter of a circular land and the cap diameter of an oval use the short side.
-    pub(super) fn of(land: PadLand) -> Result<Self, String> {
+    pub(super) fn of(land: &PadLand) -> Result<Self, String> {
         let (width, height) = land.size_nm;
         if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
             return Err("Pad opening dimensions are outside the supported range.".into());
@@ -33,6 +33,9 @@ impl Area {
             PadShape::RoundedRectangle => {
                 let diameter = 2 * i128::from(land.corner_radius_nm).clamp(0, short / 2);
                 w * h * SCALE - diameter * diameter * (SCALE - PI)
+            }
+            PadShape::Polygon { .. } | PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+                return Err("Pad opening shape is outside the supported range.".into());
             }
         };
         Ok(Self(scaled))
@@ -64,7 +67,7 @@ mod tests {
 
     fn land(shape: PadShape, size_nm: (i64, i64), corner_radius_nm: i64) -> PadLand {
         let origin = Point { x_nm: 0, y_nm: 0 };
-        PadLand { center: origin, corners: [origin; 4], size_nm, shape, corner_radius_nm, cardinal: true }
+        PadLand { center: origin, corners: [origin; 4], size_nm, shape, analytic: None, corner_radius_nm, cardinal: true }
     }
 
     /// Each simple land is measured analytically, not by the Gerber polygon approximation.
@@ -77,7 +80,7 @@ mod tests {
             (PadShape::RoundedRectangle, (1_000_000, 2_000_000), 100_000, 1_991_415_926_536),
             (PadShape::RoundedRectangle, (1_000_000, 2_000_000), 0, 2_000_000_000_000),
         ] {
-            assert_eq!(Area::of(land(shape, size, radius))?.nm2()?, expected);
+            assert_eq!(Area::of(&land(shape, size, radius))?.nm2()?, expected);
         }
         Ok(())
     }
@@ -85,18 +88,18 @@ mod tests {
     /// Even sub-nm² contours keep full precision; a larger opening can exceed 100%.
     #[test]
     fn coverage_uses_unrounded_area_and_does_not_cap_at_one_hundred_percent() -> Result<(), String> {
-        let tiny = Area::of(land(PadShape::Circle, (1, 1), 0))?;
-        let wider = Area::of(land(PadShape::Circle, (3, 3), 0))?;
-        let narrow = Area::of(land(PadShape::Rectangle, (1_000_000, 2_000_000), 0))?;
-        let wide = Area::of(land(PadShape::Rectangle, (1_100_000, 2_100_000), 0))?;
+        let tiny = Area::of(&land(PadShape::Circle, (1, 1), 0))?;
+        let wider = Area::of(&land(PadShape::Circle, (3, 3), 0))?;
+        let narrow = Area::of(&land(PadShape::Rectangle, (1_000_000, 2_000_000), 0))?;
+        let wide = Area::of(&land(PadShape::Rectangle, (1_100_000, 2_100_000), 0))?;
         assert_eq!(tiny.coverage_ppm(tiny)?, 1_000_000);
         assert_eq!(wider.coverage_ppm(tiny)?, 9_000_000);
         assert_eq!(wide.coverage_ppm(narrow)?, 1_155_000);
         assert_eq!(Area::ZERO.coverage_ppm(narrow)?, 0);
         assert_eq!(narrow.coverage_ppm(Area::ZERO).err().as_deref(), Some("Paste coverage needs a copper land on the requested side."));
-        assert_eq!(Area::of(land(PadShape::Rectangle, (0, 1), 0)).err().as_deref(), Some("Pad opening dimensions are outside the supported range."));
+        assert_eq!(Area::of(&land(PadShape::Rectangle, (0, 1), 0)).err().as_deref(), Some("Pad opening dimensions are outside the supported range."));
         assert_eq!(
-            Area::of(land(PadShape::Rectangle, (MAX_DIMENSION + 1, 1), 0)).err().as_deref(),
+            Area::of(&land(PadShape::Rectangle, (MAX_DIMENSION + 1, 1), 0)).err().as_deref(),
             Some("Pad opening dimensions are outside the supported range.")
         );
         Ok(())

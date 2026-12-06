@@ -17,7 +17,7 @@ pub(crate) enum ResolvedOpening<'a> {
 }
 
 /// Nominal local geometry resolved from a single-land surface pad stack's mask or paste opening.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ResolvedLandOpening {
     Default,
     Closed,
@@ -47,7 +47,7 @@ pub(crate) fn resolve_surface_opening(authored: &RectPad, stack: &PadStack, mask
         let radius = (authored.corner_radius_nm + margin).clamp(0, width_nm.min(height_nm) / 2);
         (if radius == 0 { PadShape::Rectangle } else { PadShape::RoundedRectangle }, radius)
     } else {
-        (authored.shape, authored.corner_radius_nm)
+        (authored.shape.clone(), authored.corner_radius_nm)
     };
     Ok(ResolvedLandOpening::Expanded(crate::board::padstack::LandGeometry {
         width_nm,
