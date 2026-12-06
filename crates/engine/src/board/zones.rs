@@ -115,6 +115,35 @@ impl Options {
         }
         Ok(())
     }
+
+    /// Non-blocking advice about valid settings that probably do not do what the user wants.
+    /// A thermal zone whose minimum width exceeds its spoke width loses every spoke to the
+    /// width opening, so its thermal pads end up unconnected. Valid settings are still
+    /// accepted and filled as authored; an empty list means nothing to report.
+    pub fn warnings(&self) -> Vec<SettingWarning> {
+        let mut found = Vec::new();
+        if self.connection == Connection::Thermal && self.min_width_nm > self.spoke_width_nm {
+            found.push(SettingWarning::MinWidthExceedsSpokeWidth);
+        }
+        found
+    }
+}
+
+/// A stable reason code for a zone setting that is valid but probably unintended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingWarning {
+    /// The minimum width is larger than the thermal spoke width, so the fill removes every spoke.
+    MinWidthExceedsSpokeWidth,
+}
+
+impl SettingWarning {
+    /// A short, human-readable explanation shown beside the setting and in fill inspection.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MinWidthExceedsSpokeWidth => "Minimum width is larger than the spoke width, so the fill removes every thermal spoke.",
+        }
+    }
 }
 
 /// A closed, implicitly joined simple polygon attached to a persistent net and copper layer.

@@ -1348,6 +1348,33 @@ fn minimum_width_of_zero_changes_nothing() {
     assert_eq!(islands, material.islands().collect::<Vec<_>>());
 }
 
+/// A thermal zone whose minimum width exceeds its spoke width loses every spoke, so its pads
+/// stay unconnected exactly as with no connection; the setting is still accepted, and fill
+/// inspection warns with a stable reason code. Spokes as wide as the width give no warning.
+#[test]
+fn minimum_width_above_the_spoke_width_warns_that_spokes_are_removed() {
+    use crate::board::zones::{SET_ZONE, SettingWarning};
+    let narrow = Options { min_width_nm: 400_000, spoke_width_nm: 300_000, ..Options::default() };
+    assert_eq!(narrow.warnings(), [SettingWarning::MinWidthExceedsSpokeWidth]);
+    assert!(Options { min_width_nm: 300_000, ..narrow.clone() }.warnings().is_empty());
+    assert!(Options { connection: Connection::Solid, ..narrow.clone() }.warnings().is_empty());
+    assert!(Options::default().warnings().is_empty());
+
+    let mut s = fixture(Connection::Thermal, 0);
+    let target = view(&s).target;
+    let plain = s.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    assert!(plain["zone_fill"]["result"]["zones"][0].get("warnings").is_none(), "{plain}");
+    let zone = view(&s).zones()[0].clone();
+    s.apply(SET_ZONE, &json!({"zone":zone.id,"options":narrow,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let filled = compute(v).unwrap();
+    assert_eq!(v.ratsnest_with_copper(&filled.copper).unwrap().lines.len(), v.ratsnest().unwrap().lines.len());
+    let report = s.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let warning = &report["zone_fill"]["result"]["zones"][0]["warnings"][0];
+    assert_eq!(warning["reason"], "min_width_exceeds_spoke_width");
+    assert_eq!(warning["message"], SettingWarning::MinWidthExceedsSpokeWidth.message());
+}
+
 /// A minimum width is stored only when set, in board format 68; a board without one keeps
 /// format 59 and its bytes. Older headers, a stored 0 and an unused format 68 are refused,
 /// and the command refuses a width outside the shared dimension bounds.

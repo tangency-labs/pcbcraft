@@ -205,6 +205,10 @@ pub(super) fn properties(
     automation::publish(ui, &remove_islands, format!("{handle}:remove_unconnected_islands"));
     changed |= remove_islands.changed();
     changed |= minimum_width(ui, zone.id, &handle, &mut options.min_width_nm, unit, revision);
+    // Valid but probably unintended settings, such as a width that removes every spoke.
+    for warning in options.warnings() {
+        controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
+    }
     changed.then(|| {
         let mut params = json!({"zone":zone.id,"layer":layer,"options":options});
         if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {

@@ -110,6 +110,9 @@ in two; an island with no part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
 wider copper and inside corners are unchanged. Thermal spokes narrower than the
 minimum width are removed as well, so keep the spoke width at least as large.
+A thermal zone whose minimum width exceeds its spoke width is still accepted,
+but Properties shows a warning beside the field and fill inspection lists it
+under the zone's `warnings` with reason `min_width_exceeds_spoke_width`.
 The default of 0 leaves existing fills unchanged.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
@@ -233,7 +236,9 @@ and returns its pending state. `pcb.inspect_zone_fill` reports pending, ready, u
 unavailable without starting work; it is a query, so a read-only
 [headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone, its
 retained island count, `dropped` count and `removed` islands (`reason`,
-`area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). Neither command dirties native files or adds
+`area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
+whose settings are valid but probably unintended also lists `warnings`, each with
+a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
 
 ### Fill geometry
