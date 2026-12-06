@@ -29,11 +29,19 @@ Each group belongs to one board and has:
     takes. The footprint ID is the placement's identity, kept through moves and
     re-annotation; reference designators are not used. `from` and `to` must
     differ, and their order is kept, so a path and its reverse are different
-    members.
+    members;
+  - `{"kind":"pair","pair":"<differential pair UUID>"}`: a differential pair
+    counted as one member, such as a USB or Ethernet pair in a bus. The UUID is
+    the pair's stable `id` from its
+    [record](net-registry-storage.md#differential-pair-records), as
+    [`nets.create_pair`](../automation/board-commands.md#differential-pairs)
+    stores it in the board's net registry; the pair's name is never used. Its
+    length is the mean of its two sides, and its intra-pair skew is reported
+    beside it (see [pair members](#pair-members)).
 
   Members are never matched by net name or position. They are kept in
   canonical order: net members by UUID first, then path members by `from` and
-  `to`.
+  `to`, then pair members by UUID.
 - `reference`: optional. When present it must be one of the members.
 - `tolerance`: one of
   - `{"kind":"absolute","length_nm":N}`: the longest and shortest members may
@@ -51,7 +59,9 @@ file are refused.
 **A net may belong to several groups.** Each group is a separate requirement on
 the lengths of its own members, so overlapping groups are not ambiguous: a data
 line can be matched within its byte lane and, in another group, against a
-strobe. Within one group a net appears at most once.
+strobe. Within one group a net appears at most once, and a pair cannot be
+listed with either of its own nets, because that net's length would count
+twice.
 
 A member whose net later retires or becomes ambiguous keeps its exact UUID; the
 group does not follow successors and is not changed automatically, as with
@@ -64,6 +74,17 @@ join their nets, chosen as `pcb.measure_signal_path` chooses it without
 `through`. Unrouted copper is allowed. A path whose footprint is later removed,
 or whose chain later becomes ambiguous, stays in the group and is reported as
 unmeasured.
+
+A pair member is checked when an edit adds it: the pair must be stored in the
+board's net registry and have active intent, not `needs_review`. The pair
+records live in the registry of the board the group belongs to, so a pair UUID
+from another board's or project's registry is `unknown_pair`. A pair that is
+later removed, or whose sides change, stays in the group by its UUID. A removed
+pair is listed under `historical_members` and reported as unmeasured; a pair
+that later needs review is still measured, with the review reason listed. Every
+create and update checks that no pair is listed with one of its own nets, so a
+group that a later pair edit made overlap must drop one of them at its next
+change.
 
 ## Commands
 
@@ -116,6 +137,9 @@ A refused edit changes nothing. Validation refusals use the code
 | `same_pad` | A path member starts and ends at the same pad. |
 | `unknown_pad` | A path member the edit adds names a pad that is not placed on the board. |
 | `pad_without_net` | A path member the edit adds names a pad on no net. |
+| `unknown_pair` | A pair member the edit adds is not a differential pair in the board's registry. |
+| `pair_needs_review` | A pair member the edit adds is marked `needs_review`. |
+| `pair_net_in_group` | The group lists a pair and one of that pair's own nets. |
 | `no_series_chain` | A path member the edit adds has no single chain of two-pad series parts between its pads: none, or a tie. The message carries the measurement's reasons. |
 | `reference_not_member` | The reference is not one of the members. |
 | `reference_required` | `relative_to_reference` without a reference. |
@@ -179,9 +203,10 @@ The reply carries `revision` and `matching_group_report` with `version` 1,
 | `members` | One row per member, in stored order. |
 
 Each member row has `member`, `reference` (whether it is the reference),
-`net_name` (`null` for a path), `status`, `reasons`, `pads`, `length_nm`,
-`with_vias_nm`, `stubs`, `series_parts` (footprint IDs a path crosses, in
-order; empty for a net), `deviation_nm` and `within_tolerance`.
+`net_name` (`null` for a path or a pair), `status`, `reasons`, `pads`,
+`length_nm`, `with_vias_nm`, `stubs`, `series_parts` (footprint IDs a path
+crosses, in order; empty otherwise), `pair` (`null` unless the member is a
+pair), `deviation_nm` and `within_tolerance`.
 
 **Member length.** A net member is measured between the net's only two pads,
 exactly as [`pcb.measure_routes`](../pcb/route-length.md#report) measures
@@ -192,7 +217,8 @@ the via barrels crossed and is reported but not compared.
 A path member is measured exactly as `pcb.measure_signal_path` measures it
 without `through`: each net crossed between the pads the path enters and leaves
 it by, plus the straight pad-centre span of each series part. `stubs` counts
-the stubs of every segment.
+the stubs of every segment. A pair member is the mean of its two sides; see
+[pair members](#pair-members).
 
 A member's `status` is `measured`, or one of:
 
@@ -241,6 +267,31 @@ measured members already exceed the tolerance.
 
 Each member is measured once per request, even when several groups share it.
 
+### Pair members
+
+A pair member's length is the **mean of its two sides**, each side measured as
+a net member between its two pads, rounded down to a whole nanometre.
+`with_vias_nm` is the mean of the sides' via-inclusive lengths. The mean is the
+length of the pair as a whole: the receiver sees the differential signal
+cross where both sides have arrived, roughly at the average of the two side
+delays. The longer side would fold the pair's own skew into the comparison with
+other members, and intra-pair skew is a separate requirement with a much
+smaller limit, so it is reported on its own instead.
+
+The row's `pair` object has the pair's `name`, `skew_nm` (the positive side's
+length minus the negative side's, signed) and a `positive` and a `negative`
+object with that side's `net`, `net_name`, `status`, `length_nm`,
+`with_vias_nm` and `reasons`. The skew is reported, not compared: pass and fail
+use only the member length, under the group's tolerance. `pads` lists the
+positive side's two pads, then the negative side's, and `stubs` adds both
+sides.
+
+The pair is `measured` only when both sides are. Otherwise it takes the first
+unmeasured side's status, positive side first, and has no length or skew. Its
+`reasons` prefix each side's reasons with `positive: ` or `negative: `. A
+pair that is no longer stored is `unavailable` with every `pair` field
+`null`.
+
 ## Storage
 
 A board with groups saves as `pcbcraft-board/71`, as `pcbcraft-board/72` when
@@ -250,16 +301,20 @@ and as `pcbcraft-board/75` when a zone also sets a fill minimum width. It stores
 `matching_groups` array in `board.json`, one group per line in UUID order.
 Boards without groups keep their earlier format and bytes. Removing the last
 group restores the format required by the board’s other records. Older builds
-identify a board saved with groups as a newer board format. Path members use
-the same array and formats. The reader applies the same rules as the commands,
-apart from those that check what an edit adds (`inactive_net`, `unknown_pad`,
-`pad_without_net` and `no_series_chain`), and also requires canonical member
-and group order. See
+identify a board saved with groups as a newer board format. Path and pair
+members use the same array and formats; a pair member stores only its `kind`
+and `pair` UUID. The reader applies the same rules as the commands, apart from
+those that check what an edit adds or depend on the pair records
+(`inactive_net`, `unknown_pad`, `pad_without_net`, `no_series_chain`,
+`unknown_pair`, `pair_needs_review` and `pair_net_in_group`), and also requires
+canonical member and group order. The reader does not require a pair member's
+pair to exist, so removing a pair through `nets.remove_pair` never makes a
+saved board unreadable. See
 [native project storage](native-project-storage.md#matching-groups).
 
 ## Next steps
 
 Members measured between chosen pads of a branched net, path members with
-explicitly named series parts, DRC findings, tuning
+explicitly named series parts, an intra-pair skew limit, DRC findings, tuning
 ([#85](https://github.com/tangency-labs/pcbcraft/issues/85)), pair classes and
 an editor panel are separate work.

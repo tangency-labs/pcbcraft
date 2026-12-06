@@ -332,7 +332,7 @@ retain explicit positive and negative net UUIDs and stored review intent.
 [Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
 edit and remove them, with one Undo per change. Pairs do not affect routing yet.
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
-persistent nets, or of signal paths through series parts, with an optional reference member and an absolute or reference-relative
+persistent nets, signal paths through series parts or differential pairs, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
 named refusals. They are saved in `board.json` without a format change.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each

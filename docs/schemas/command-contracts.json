@@ -1469,6 +1469,23 @@
                     "to"
                   ],
                   "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "pair"
+                    },
+                    "pair": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pair"
+                  ],
+                  "type": "object"
                 }
               ]
             },
@@ -1546,6 +1563,23 @@
                   "kind",
                   "from",
                   "to"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "pair"
+                  },
+                  "pair": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "pair"
                 ],
                 "type": "object"
               },
@@ -1736,6 +1770,23 @@
                     "to"
                   ],
                   "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "pair"
+                    },
+                    "pair": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pair"
+                  ],
+                  "type": "object"
                 }
               ]
             },
@@ -1813,6 +1864,23 @@
                   "kind",
                   "from",
                   "to"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "pair"
+                  },
+                  "pair": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "pair"
                 ],
                 "type": "object"
               },

@@ -1867,7 +1867,7 @@ const MATCHING_GROUP_NAME: Param =
 const MATCHING_GROUP_MEMBERS: Param = Param {
     required: true,
     name: "members",
-    summary: "Two to 128 distinct members, each {\"kind\":\"net\",\"net\":<persistent net UUID>}",
+    summary: "Two to 128 distinct members, each {\"kind\":\"net\",\"net\":<persistent net UUID>}, {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>} or {\"kind\":\"pair\",\"pair\":<differential pair UUID>}",
     kind: ParamKind::MatchingMembers,
 };
 const MATCHING_GROUP_REFERENCE: Param = Param {
@@ -5088,7 +5088,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::matching_groups::CREATE,
         title: "Create Matching Group",
-        summary: "Create a board length-matching group. Uses persistent nets, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
+        summary: "Create a board length-matching group. Uses persistent nets, signal paths or differential pairs, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5132,7 +5132,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::matching_groups::report::REPORT,
         title: "Matching Group Report",
-        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member net's routed length between its two pads, the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason.",
+        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member's routed length (a net between its two pads, a path through series parts, a differential pair as the mean of its sides with its skew), the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason.",
         params: &[
             BOARD,
             Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to evaluate every group" },

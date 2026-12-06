@@ -865,3 +865,90 @@ fn prepared_group_edits_are_bounded_and_refused_when_stale() {
     assert_eq!(session.execute(INSPECT, &json!({})).unwrap()["matching_groups"][0]["id"], reply["matching_group"]["id"]);
     assert_eq!(session.prepare_matching_group_edit(CREATE, &args).err(), Some(CommandError::StaleRevision { current: revision }));
 }
+
+/// Make a differential pair of two nets through `nets.create_pair` and return its UUID.
+fn make_pair(session: &mut Session, positive: Uuid, negative: Uuid) -> Uuid {
+    let pair = crate::nets::new_pair_id().unwrap();
+    apply(session, crate::nets::CREATE_PAIR, json!({"pair":pair,"name":"ETH_TX","positive":positive,"negative":negative}));
+    pair
+}
+
+fn pair_member(pair: Uuid) -> Value {
+    json!({"kind":"pair","pair":pair})
+}
+
+/// A group mixing a pair and a net saves the pair by its UUID, reopens byte for byte, and is
+/// one Undo step; saving again without a change writes the same bytes.
+#[test]
+fn pair_members_round_trip_by_uuid() {
+    let (mut session, nets, _) = board_with_nets(3);
+    let pair = make_pair(&mut session, nets[0], nets[1]);
+    let before = save(&session);
+    let mut args = group(&session, &nets[2..]);
+    args["members"] = json!([pair_member(pair), member(nets[2])]);
+    let created = session.execute(CREATE, &args).unwrap()["matching_group"].clone();
+    assert_eq!(created["members"], json!([member(nets[2]), pair_member(pair)]), "nets sort before pairs");
+    assert_eq!(created["historical_members"], json!([]));
+
+    let saved = save(&session);
+    assert!(board_text(&saved).contains(&pair.to_string()));
+    assert!(!board_text(&saved).contains("ETH_TX"), "the group stores the pair's UUID, not its name");
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(reopened.project().unwrap().board.matching_groups, session.project().unwrap().board.matching_groups);
+    assert_eq!(save(&reopened), saved, "a reopened pair member saves byte for byte");
+    assert_eq!(save(&session), saved, "an unchanged save is identical");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(save(&session), before);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(save(&session), saved);
+}
+
+/// Pair members are refused when the pair is unknown to this board (including a pair UUID
+/// from another project's registry), listed twice, listed with one of its own nets, or awaiting
+/// review. Each refusal is named and leaves the revision and history unchanged.
+#[test]
+fn pair_members_are_refused_by_name() {
+    let (mut session, nets, labels) = board_with_nets(5);
+    let pair = make_pair(&mut session, nets[0], nets[1]);
+    let review = make_pair(&mut session, nets[3], nets[4]);
+    let (mut elsewhere, other_nets, _) = board_with_nets(2);
+    let foreign = make_pair(&mut elsewhere, other_nets[0], other_nets[1]);
+    apply(&mut session, net_labels::DELETE, json!({"id":labels[4]}));
+    let stored = session.project().unwrap().differential_pairs().iter().find(|stored| stored.id == review).unwrap().clone();
+    assert!(matches!(stored.state, crate::nets::PairState::NeedsReview { .. }), "retiring a side asks for review");
+
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let cases = [
+        (json!([pair_member(Uuid::from_u128(0x5eed)), member(nets[2])]), "unknown_pair"),
+        (json!([pair_member(foreign), member(nets[2])]), "unknown_pair"),
+        (json!([pair_member(pair), pair_member(pair)]), "duplicate_member"),
+        (json!([pair_member(pair), member(nets[0])]), "pair_net_in_group"),
+        (json!([pair_member(pair), member(nets[1])]), "pair_net_in_group"),
+        (json!([pair_member(review), member(nets[2])]), "pair_needs_review"),
+    ];
+    for (members, expected) in cases {
+        let mut args = group(&session, &nets[2..3]);
+        args["members"] = members.clone();
+        args["reference"] = Value::Null;
+        args["tolerance"] = json!({"kind":"absolute","length_nm":1_000});
+        let error = session.execute(CREATE, &args).unwrap_err();
+        assert_eq!(error.code().as_str(), "invalid_params", "{members}");
+        assert_eq!(error.details()["reason"], json!(expected), "{members}: {error}");
+    }
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+
+    // An update that adds a pair's own net to a group holding the pair is refused too.
+    let mut args = group(&session, &nets[2..3]);
+    args["members"] = json!([pair_member(pair), member(nets[2])]);
+    args["reference"] = Value::Null;
+    args["tolerance"] = json!({"kind":"absolute","length_nm":1_000});
+    let id = session.execute(CREATE, &args).unwrap()["matching_group"]["id"].clone();
+    args["expected_revision"] = json!(session.revision());
+    args["group"] = id;
+    args["members"] = json!([pair_member(pair), member(nets[2]), member(nets[0])]);
+    assert_eq!(session.execute(UPDATE, &args).unwrap_err().details()["reason"], json!("pair_net_in_group"));
+}

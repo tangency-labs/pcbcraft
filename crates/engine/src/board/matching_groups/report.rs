@@ -3,13 +3,15 @@
 //! Each net member is measured between its two pads by
 //! [`crate::board::route_length::measure_two_pad_net_in`], the same path measurement
 //! `pcb.measure_routes` reports; each path member by
-//! [`crate::board::route_length::measure_path_member`], as `pcb.measure_signal_path` reports it. The comparison itself, [`evaluate`], is a pure function of the
+//! [`crate::board::route_length::measure_path_member`], as `pcb.measure_signal_path` reports it;
+//! each pair member by measuring both sides as net members and combining them with
+//! [`pair_length`]. The comparison itself, [`evaluate`], is a pure function of the
 //! group and its members' lengths, so it is tested without copper. A member that cannot be
 //! measured is listed with its reason and never guessed; it leaves the group `incomplete`
 //! unless the measured members already prove a mismatch.
 
 use super::{MatchingGroup, Member, Tolerance};
-use crate::{CommandError, Session, board::route_length::MemberLength};
+use crate::{CommandError, Session, board::route_length::MemberLength, nets::Pair, nets::PairState};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -78,6 +80,7 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
                 "with_vias_nm": measurement.and_then(|length| length.with_vias_nm),
                 "stubs": measurement.map_or(0, |length| length.stubs),
                 "series_parts": measurement.map_or_else(Vec::new, |length| length.series_parts.clone()),
+                "pair": measurement.and_then(|length| length.pair.clone()),
                 "deviation_nm": deviation,
                 "within_tolerance": within
             })
@@ -103,11 +106,84 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
     })
 }
 
+/// Combine a differential pair's two side measurements into one member length.
+///
+/// The member length is the mean of the sides' routed lengths, rounded down to a whole
+/// nanometre, and `with_vias_nm` the mean of their via-inclusive lengths when both are known.
+/// The member is `measured` only when both sides are; otherwise it takes the first unmeasured
+/// side's status, positive side first, and has no length. Reasons are prefixed with their side,
+/// and a pair that needs review is still measured with its review reason listed. `pads` lists
+/// the positive side's two pads, then the negative side's, and `stubs` adds both sides. The
+/// `pair` detail holds the pair's name, the signed skew (positive minus negative) when both
+/// sides are measured, and each side's net, name, status, lengths and reasons.
+pub(crate) fn pair_length(pair: &Pair, positive: MemberLength, negative: MemberLength) -> MemberLength {
+    let both = |side: fn(&MemberLength) -> Option<i64>| side(&positive).zip(side(&negative));
+    let lengths = both(|side| side.length_nm);
+    let status = [&positive, &negative].into_iter().map(|side| side.status).find(|status| *status != "measured").unwrap_or("measured");
+    let mut reasons = Vec::new();
+    if let PairState::NeedsReview { reason } = &pair.state {
+        reasons.push(format!("the pair needs review: {reason}"));
+    }
+    for (label, side) in [("positive", &positive), ("negative", &negative)] {
+        reasons.extend(side.reasons.iter().map(|reason| format!("{label}: {reason}")));
+    }
+    let side = |net: uuid::Uuid, side: &MemberLength| {
+        json!({"net": net, "net_name": side.name, "status": side.status, "length_nm": side.length_nm,
+            "with_vias_nm": side.with_vias_nm, "reasons": side.reasons})
+    };
+    let detail = json!({
+        "name": pair.name,
+        "skew_nm": lengths.map(|(p, n)| p - n),
+        "positive": side(pair.positive, &positive),
+        "negative": side(pair.negative, &negative),
+    });
+    let measured = status == "measured";
+    MemberLength {
+        name: None,
+        status,
+        reasons,
+        pads: positive.pads.iter().chain(&negative.pads).cloned().collect(),
+        length_nm: lengths.filter(|_| measured).map(|(p, n)| (p + n).div_euclid(2)),
+        with_vias_nm: both(|side| side.with_vias_nm).filter(|_| measured).map(|(p, n)| (p + n).div_euclid(2)),
+        stubs: positive.stubs + negative.stubs,
+        series_parts: Vec::new(),
+        pair: Some(detail),
+    }
+}
+
+/// Measure a pair member by its stable UUID, each side as a net member with the request's shared
+/// board `copper` and net `counterparts`. A pair no longer stored in the board's registry is
+/// `unavailable` with no sides; otherwise see [`pair_length`].
+fn measure_pair(
+    project: &crate::Project,
+    view: crate::board::view::BoardView<'_>,
+    copper: Result<&crate::board::power::voltage_drop::graph::BoardCopper<'_>, &CommandError>,
+    counterparts: &crate::board::view::NetCounterparts,
+    id: uuid::Uuid,
+) -> MemberLength {
+    let Some(pair) = super::find_pair(&project.net_registry, id) else {
+        return MemberLength {
+            name: None,
+            status: "unavailable",
+            reasons: vec!["the differential pair is no longer stored on this board".into()],
+            pads: Vec::new(),
+            length_nm: None,
+            with_vias_nm: None,
+            stubs: 0,
+            series_parts: Vec::new(),
+            pair: Some(json!({"name": null, "skew_nm": null, "positive": null, "negative": null})),
+        };
+    };
+    let measure = |net| crate::board::route_length::measure_two_pad_net_in(project, view, copper, counterparts, net);
+    pair_length(pair, measure(pair.positive), measure(pair.negative))
+}
+
 /// The stated comparison conventions, repeated in every report.
 fn conventions() -> Value {
     json!({
         "member_length": "a net member is the routed path between the net's only two pads, measured as pcb.measure_routes measures path; other pad counts are unsupported",
         "path_length": "a path member is measured as pcb.measure_signal_path measures it without through: each net crossed between its pads plus each series part's pad-centre span",
+        "pair_length": "a pair member is the mean of its two sides, each measured as a net member, rounded down to a whole nm; pair.skew_nm is the positive side minus the negative side and is reported, not compared",
         "compared_length": "routed track and arc length_nm; via barrels are reported in with_vias_nm but not compared",
         "absolute": "target is the longest measured member; deviation_nm is the member minus the target",
         "relative_to_reference": "target is the reference member's length; deviation_nm is the member minus the reference",
@@ -156,6 +232,7 @@ impl Session {
                         &from.geometry_name(),
                         &to.geometry_name(),
                     ),
+                    Member::Pair { pair } => measure_pair(project, view, copper.as_ref(), counterparts, pair),
                 }
             });
         }
