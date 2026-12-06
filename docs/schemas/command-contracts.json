@@ -496,6 +496,224 @@
         "type": "object"
       }
     },
+    "library.check_land_pattern_deviation": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "definition": false,
+              "definition_revision": false,
+              "library": false
+            },
+            "required": [
+              "item"
+            ]
+          },
+          {
+            "properties": {
+              "item": false
+            },
+            "required": [
+              "library",
+              "definition",
+              "definition_revision"
+            ]
+          }
+        ],
+        "properties": {
+          "definition": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "definition_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "input": {
+            "additionalProperties": false,
+            "else": {
+              "properties": {
+                "nominal_length_nm": false
+              },
+              "required": [
+                "pitch_nm",
+                "pin_count"
+              ]
+            },
+            "if": {
+              "properties": {
+                "family": {
+                  "const": "chip"
+                }
+              }
+            },
+            "properties": {
+              "body_width": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "min_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "min_nm",
+                  "max_nm"
+                ],
+                "type": "object"
+              },
+              "density": {
+                "enum": [
+                  "a",
+                  "b",
+                  "c"
+                ],
+                "type": "string"
+              },
+              "fabrication_tolerance_nm": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "family": {
+                "enum": [
+                  "chip",
+                  "gull_wing"
+                ],
+                "type": "string"
+              },
+              "lead_span": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "min_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "min_nm",
+                  "max_nm"
+                ],
+                "type": "object"
+              },
+              "nominal_length_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "pin_count": {
+                "maximum": 1024,
+                "minimum": 2,
+                "multipleOf": 2,
+                "type": "integer"
+              },
+              "pitch_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "placement_tolerance_nm": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "terminal_length": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "min_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "min_nm",
+                  "max_nm"
+                ],
+                "type": "object"
+              },
+              "terminal_width": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "min_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "min_nm",
+                  "max_nm"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "family",
+              "density",
+              "lead_span",
+              "terminal_length",
+              "terminal_width",
+              "fabrication_tolerance_nm",
+              "placement_tolerance_nm"
+            ],
+            "then": {
+              "properties": {
+                "body_width": false,
+                "pin_count": false,
+                "pitch_nm": false
+              },
+              "required": [
+                "nominal_length_nm"
+              ]
+            },
+            "type": "object"
+          },
+          "item": {
+            "type": "object"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "tolerance_nm": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "type": "object"
+      }
+    },
     "library.lifecycle_assertion": {
       "params": {
         "additionalProperties": false,

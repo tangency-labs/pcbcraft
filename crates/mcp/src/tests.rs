@@ -1059,6 +1059,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.apply_adoption",
         "library.available_revisions",
         "library.check",
+        "library.check_land_pattern_deviation",
         pcbcraft_engine::library::sources::lifecycle::LOOKUP,
         "library.list_sources",
         "library.load_source",
@@ -3764,4 +3765,87 @@ fn connected_shove_drag_over_mcp_matches_the_editor_command() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), dragged);
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// Land-pattern deviation checks run identically through headless, read-only and live MCP
+/// adapters (including `inspect: false`), without requiring an open project or mutating state.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn land_pattern_deviation_check_is_shared_by_headless_read_only_and_live_mcp() {
+    use crate::live::{Editor, call_editor};
+    use pcbcraft_engine::{Session, SessionScope, library::sources};
+
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _: &str, _: &Value) -> Result<(), crate::Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let chip_input = json!({
+        "family": "chip",
+        "density": "b",
+        "nominal_length_nm": 1_600_000,
+        "lead_span": {"min_nm": 1_500_000, "max_nm": 1_700_000},
+        "terminal_length": {"min_nm": 200_000, "max_nm": 500_000},
+        "terminal_width": {"min_nm": 700_000, "max_nm": 900_000},
+        "fabrication_tolerance_nm": 100_000,
+        "placement_tolerance_nm": 50_000
+    });
+    let params = json!({
+        "library": "basic-components",
+        "definition": "resistor-0603",
+        "definition_revision": 4,
+        "input": chip_input,
+        "tolerance_nm": 200_000
+    });
+
+    // Headless MCP (both default and read-only scope, including inspect: false)
+    let mut headless_server = Server::new(Box::new(Headless::default()));
+    let mut reader_server = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, None)));
+    let reply = call(&mut headless_server, "execute", json!({"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": params, "inspect": false}));
+    assert_ne!(reply["isError"], true, "{reply}");
+    let reply = body(&reply);
+    assert_eq!(reply["footprint"]["id"], "resistor-0603");
+    assert_eq!(reply["report"]["lands"].as_array().map(Vec::len), Some(2));
+    assert_eq!(reply["largest_deviation_nm"], 171_135);
+    assert_eq!(reply["within_tolerance"], true);
+    assert_eq!(reply["saved"], false);
+
+    let reader_reply =
+        call(&mut reader_server, "execute", json!({"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": params, "inspect": false}));
+    assert_ne!(reader_reply["isError"], true, "{reader_reply}");
+    assert_eq!(body(&reader_reply), reply);
+
+    // Live MCP adapter parity, preserving project state and revision.
+    let mut live_session = Session::default();
+    live_session.apply("project.new", &json!({})).unwrap();
+    let before = live_session.inspect();
+    let mut editor = OpenEditor(live_session);
+    let live_reply = call_editor(
+        &mut editor,
+        &json!({
+            "method": "engine.execute",
+            "params": {"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": params, "inspect": false}
+        }),
+    )
+    .unwrap();
+    assert_eq!(live_reply, reply);
+    assert_eq!(editor.0.inspect(), before);
+
+    // Invalid parameters are refused cleanly over MCP.
+    let bad = call(&mut reader_server, "execute", json!({"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": {"input": chip_input}}));
+    assert_eq!(bad["isError"], true);
 }

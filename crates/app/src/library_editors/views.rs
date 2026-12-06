@@ -22,6 +22,7 @@ pub(super) struct Presentation {
     drawing_fill: pcbcraft_engine::library_graphics::Fill,
     array_requested: bool,
     courtyard_requested: bool,
+    land_pattern_requested: bool,
     details_requested: bool,
     show_courtyard: bool,
     selected_vertex: Option<usize>,
@@ -44,6 +45,7 @@ impl Presentation {
             drawing_fill: doc.drawing_fill,
             array_requested: false,
             courtyard_requested: false,
+            land_pattern_requested: false,
             details_requested: false,
             show_courtyard: doc.show_courtyard,
             selected_vertex: None,
@@ -69,6 +71,7 @@ impl Presentation {
             drawing_fill: self.drawing_fill,
             array_requested: false,
             courtyard_requested: false,
+            land_pattern_requested: false,
             details_requested: false,
             show_courtyard: self.show_courtyard,
             selected_vertex: None,
@@ -90,6 +93,7 @@ impl Presentation {
         std::mem::swap(&mut self.drawing_fill, &mut doc.drawing_fill);
         std::mem::swap(&mut self.array_requested, &mut doc.array_requested);
         std::mem::swap(&mut self.courtyard_requested, &mut doc.courtyard_requested);
+        std::mem::swap(&mut self.land_pattern_requested, &mut doc.land_pattern_requested);
         std::mem::swap(&mut self.details_requested, &mut doc.details_requested);
         std::mem::swap(&mut self.show_courtyard, &mut doc.show_courtyard);
         std::mem::swap(&mut self.selected_vertex, &mut doc.selected_vertex);
@@ -412,10 +416,13 @@ impl PcbApp {
         let edited = doc.session.revision() != revision;
         let array = std::mem::take(&mut doc.array_requested).then(|| editing::ArrayDraft::new(id, view, doc));
         let courtyard_dialog = std::mem::take(&mut doc.courtyard_requested).then(|| courtyard::CourtyardDraft::new(id, view, doc));
+        let land_pattern_dialog = std::mem::take(&mut doc.land_pattern_requested).then(|| land_pattern::Draft::new(id, doc));
         if let Some(array) = array {
             self.dialog = Dialog::LibraryArray(Box::new(array));
         } else if let Some(draft) = courtyard_dialog {
             self.dialog = Dialog::LibraryCourtyard(Box::new(draft));
+        } else if let Some(draft) = land_pattern_dialog {
+            self.dialog = Dialog::LibraryLandPattern(Box::new(draft));
         }
         if edited {
             self.message = None;

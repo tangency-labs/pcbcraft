@@ -269,6 +269,22 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
+            sources::CHECK_LAND_PATTERN_DEVIATION => json!({
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "input": {
+                    "family": "chip",
+                    "density": "b",
+                    "nominal_length_nm": 1_600_000,
+                    "lead_span": {"min_nm": 1_500_000, "max_nm": 1_700_000},
+                    "terminal_length": {"min_nm": 200_000, "max_nm": 500_000},
+                    "terminal_width": {"min_nm": 700_000, "max_nm": 900_000},
+                    "fabrication_tolerance_nm": 100_000,
+                    "placement_tolerance_nm": 50_000
+                },
+                "tolerance_nm": 200_000
+            }),
             sources::WHERE_USED => where_used.clone(),
             sources::PREVIEW_FOOTPRINT_REVISION => {
                 // A read: this fixture has no library placement, so both hosts must give the same
@@ -346,6 +362,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["findings"], json!([]));
             assert_eq!(actual["can_accept"], true);
             assert_eq!(actual["created"], false);
+            assert_eq!(actual["saved"], false);
+        }
+        if id == sources::CHECK_LAND_PATTERN_DEVIATION {
+            assert_eq!(actual["report"]["lands"].as_array().map(Vec::len), Some(2));
+            assert_eq!(actual["within_tolerance"], true);
             assert_eq!(actual["saved"], false);
         }
         if id == sources::WHERE_USED {

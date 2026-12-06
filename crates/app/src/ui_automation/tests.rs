@@ -2186,6 +2186,30 @@ fn named_definition_library_menu_reaches_pin_table_and_publish() {
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
+/// Footprint Editor exposes Check land pattern through the Library menu and publishes live
+/// automation handles for its inputs, presets and close action.
+#[test]
+fn named_definition_library_menu_reaches_land_pattern_checker() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:land_pattern");
+    assert!(matches!(h.state().dialog, crate::Dialog::LibraryLandPattern(_)));
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"land_pattern:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    let close = names.iter().copied().find(|name| name.ends_with(":close")).expect("close handle");
+    let scope = close.strip_suffix(":close").unwrap();
+    for suffix in [":preset:chip_0603", ":preset:soic8", ":family", ":density", ":lead_span_min", ":tolerance"] {
+        let expected = format!("{scope}{suffix}");
+        assert!(names.contains(&expected.as_str()), "missing handle {expected} in {names:?}");
+    }
+    click_handle(&mut h, &format!("{scope}:preset:soic8"));
+    click_handle(&mut h, close);
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
 /// The Symbol Editor's Pin types view toggle is a named target that switches the labels.
 #[test]
 fn named_pin_types_toggle_switches_the_labels() {

@@ -112,6 +112,14 @@ grid-aligned unit body estimates. Staging keeps the validated plan in memory wit
 open symbol, without creating pins, altering symbol history or writing to disk; it is
 the input for multi-unit symbol generation, which with re-import diffing remains a
 subsequent step.
+Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
+and the Footprint Properties **Land pattern** section) and read-only
+`library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from
+package dimension limits and report per-land deviations in the footprint's drawn frame
+(existing minus computed centre and extents, missing/extra pads, and optional
+tolerance pass/fail). Both routes share the same validation, work without an open
+project and in read-only sessions (including live and headless MCP with
+`inspect: false`), and never alter footprint geometry or undo history.
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective
