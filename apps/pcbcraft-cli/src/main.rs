@@ -306,23 +306,28 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 /// Resolve `path` by canonicalizing its closest existing prefix (itself or an ancestor) and
-/// appending any remaining components lexically, so a possibly nonexistent recovery folder can
-/// be compared against an absolute `file.save_as` destination.
+/// appending any remaining normal components. A `..` after a component that does not exist (or
+/// cannot be canonicalized, such as a broken symlink or unreadable parent) returns `None`
+/// instead of folding lexically across unverified filesystem links.
 fn resolve_path(path: &Path) -> Option<PathBuf> {
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
     let (existing, mut resolved) =
         absolute.ancestors().find_map(|ancestor| std::fs::canonicalize(ancestor).ok().map(|canonical| (ancestor, canonical)))?;
     let suffix = absolute.strip_prefix(existing).ok()?;
+    let mut verified_missing = false;
     for component in suffix.components() {
         match component {
-            std::path::Component::Normal(part) => resolved.push(part),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !resolved.pop() {
-                    return None;
+            std::path::Component::Normal(part) => {
+                resolved.push(part);
+                if !verified_missing {
+                    match std::fs::symlink_metadata(&resolved) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => verified_missing = true,
+                        _ => return None,
+                    }
                 }
             }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
         }
     }
     Some(resolved)
@@ -331,9 +336,10 @@ fn resolve_path(path: &Path) -> Option<PathBuf> {
 /// Write a headless session's snapshot as a new project for `file.save_as`, through the storage
 /// creation path `import-kicad` uses. An existing destination, one inside the opened project
 /// folder (even under folders that don't exist yet), or one that overlaps a recovery session's
-/// store folder is refused with `invalid_params` and nothing is written. Any other
-/// failure, such as a missing parent folder or a destination created meanwhile, is `unavailable`;
-/// storage never replaces an existing file or folder.
+/// store folder is refused with `invalid_params` and nothing is written. Resolution failure for
+/// a recovery folder or destination also refuses before writing. Any other failure, such as a
+/// missing parent folder or a destination created meanwhile, is `unavailable`; storage never
+/// replaces an existing file or folder.
 fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, protected: Option<Protected<'_>>) -> Result<(), Failure> {
     let shown = destination.display();
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
@@ -351,18 +357,23 @@ fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, prot
             }
         }
         Some(Protected::RecoveryFolder(recovery_dir)) => {
-            if let Some(dir) = resolve_path(recovery_dir)
-                && let Some(dest) = resolve_path(destination)
-            {
-                if dest == dir {
-                    return Err(invalid(format!("{shown} is the recovery folder; choose a destination outside it.")));
-                }
-                if dest.starts_with(&dir) {
-                    return Err(invalid(format!("{shown} is inside the recovery folder; choose a destination outside it.")));
-                }
-                if dir.starts_with(&dest) {
-                    return Err(invalid(format!("{shown} contains the recovery folder; choose a destination outside it.")));
-                }
+            let Some(dir) = resolve_path(recovery_dir) else {
+                return Err(Failure::new(
+                    ErrorCode::Unavailable,
+                    format!("could not resolve the recovery folder to check {shown}; choose a valid recovery folder."),
+                ));
+            };
+            let Some(dest) = resolve_path(destination) else {
+                return Err(invalid(format!("{shown} could not be resolved against the recovery folder; choose a valid destination outside it.")));
+            };
+            if dest == dir {
+                return Err(invalid(format!("{shown} is the recovery folder; choose a destination outside it.")));
+            }
+            if dest.starts_with(&dir) {
+                return Err(invalid(format!("{shown} is inside the recovery folder; choose a destination outside it.")));
+            }
+            if dir.starts_with(&dest) {
+                return Err(invalid(format!("{shown} contains the recovery folder; choose a destination outside it.")));
             }
         }
         None => {}
@@ -608,6 +619,75 @@ mod tests {
         let written = save_as(&mut session, &sibling, "folder");
         assert_ne!(written["isError"], true, "{written}");
         assert!(sibling.join(ENTRY_POINT).is_file());
+    }
+
+    /// Recovery `file.save_as` refuses unresolvable paths (such as `..` after a missing component)
+    /// before creating any directory or file, while still allowing a valid destination outside an
+    /// existing recovery folder.
+    #[test]
+    fn recovery_save_as_fails_closed_on_unresolvable_paths_and_allows_other_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap().project;
+
+        let store = root.join("store");
+        let other = root.join("other");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::create_dir(&other).unwrap();
+
+        let traversal_store = root.join("missing").join("..").join("store");
+        let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(traversal_store));
+        let refused = save_as(&mut session, &store.join("copy"), "folder");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!store.join("copy").exists(), "refused save must write nothing inside store");
+        assert!(!root.join("missing").exists(), "refused save must not create missing parent");
+
+        let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(store.clone()));
+        let traversal_dest = root.join("missing").join("..").join("other").join("copy");
+        let refused_dest = save_as(&mut session, &traversal_dest, "folder");
+        assert_eq!(refused_dest["isError"], true, "{refused_dest}");
+        assert!(!other.join("copy").exists(), "refused save must write nothing");
+
+        let allowed = other.join("copy");
+        let written = save_as(&mut session, &allowed, "folder");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(allowed.join(ENTRY_POINT).is_file());
+    }
+
+    /// A `..` after a missing component reaching a symlink to the recovery store cannot bypass
+    /// the recovery folder check, and dangling symlinks also fail closed before writing.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_save_as_refuses_missing_parent_traversal_to_symlink_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap().project;
+
+        let store = root.join("store");
+        let other = root.join("other");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&store, root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("no-such-target"), root.join("dangling")).unwrap();
+
+        let alias_via_missing = root.join("missing").join("..").join("alias");
+        let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(alias_via_missing));
+        let refused = save_as(&mut session, &store.join("copy"), "folder");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!store.join("copy").exists(), "must not write inside the real recovery folder");
+        assert!(!root.join("missing").exists(), "must not create missing directories");
+
+        let mut dangling_session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(root.join("dangling")));
+        let refused = save_as(&mut dangling_session, &other.join("copy"), "folder");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!other.join("copy").exists(), "dangling recovery folder must fail closed");
+
+        let mut valid_session = Headless::with_project(project).with_save_as(recovery_save_as(store));
+        let written = save_as(&mut valid_session, &other.join("copy"), "folder");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(other.join("copy").join(ENTRY_POINT).is_file());
     }
 
     /// Run `project.rename` through the MCP `execute` tool and require success.

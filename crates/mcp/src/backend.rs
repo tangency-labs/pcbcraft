@@ -350,6 +350,12 @@ impl Headless {
         Self { api_version, deprecations, ..Self::default() }
     }
 
+    /// Open a validated snapshot in this existing session, preserving its monotonic revision
+    /// counter, scope, libraries and installed file writers.
+    pub fn open_snapshot(&mut self, project: std::sync::Arc<Project>) {
+        self.session.open_snapshot(project);
+    }
+
     /// Check occupancy without inspecting or traversing the open project.
     pub fn has_project(&self) -> bool {
         self.session.project().is_some()

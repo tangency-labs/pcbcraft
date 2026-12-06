@@ -336,3 +336,55 @@ fn recovery_sessions_write_save_as_copies_without_modifying_recovery_store() {
     assert_eq!(std::fs::read(store.join(format!("{id}.journal"))).unwrap(), journal_before);
     assert_eq!(pcbcraft_storage::recovery::offer::list(&store, None).unwrap()[0].id, id);
 }
+
+/// Opening a recovery entry in an already-used empty session (after `project.new` and Undo)
+/// advances the existing session's monotonic revision counter instead of restarting it at a
+/// lower number, rejects earlier `expected_revision` values, and keeps `file.save_as` installed.
+#[test]
+fn recovery_preserves_monotonic_revision_and_save_as_after_undo_to_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let store = root.join("recovery");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Recovered small project"})).unwrap();
+    let project = session.snapshot().unwrap();
+    let id = new_entry_id(&project);
+    drop(pcbcraft_storage::recovery::EditJournal::create(&store, &id, encode_documents(project).unwrap()).unwrap());
+
+    let copy = root.join("monotonic-copy");
+    let stale_place = json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": 1});
+    let output = exchange(
+        &store,
+        &["mcp", "--recovery"],
+        [
+            call("execute", json!({"command": "project.new", "params": {"name": "Scratch"}, "inspect": false})),
+            call("execute", json!({"command": "project.rename", "params": {"name": "Scratch 2"}, "inspect": false})),
+            call("execute", json!({"command": "project.rename", "params": {"name": "Scratch 3"}, "inspect": false})),
+            call("execute", json!({"command": "edit.undo", "params": {}, "inspect": false})),
+            call("execute", json!({"command": "edit.undo", "params": {}, "inspect": false})),
+            call("execute", json!({"command": "edit.undo", "params": {}, "inspect": false})),
+            call("execute", json!({"command": "project.recover", "params": {"id": id}, "inspect": false})),
+            call("execute", json!({"command": "schematic.place_symbol", "params": stale_place, "inspect": false})),
+            call("execute", json!({"command": "file.save_as", "params": {"path": copy, "format": "folder"}})),
+            call("execute", json!({"command": "file.save_as", "params": {"path": store.join("blocked"), "format": "folder"}})),
+        ],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let replies: Vec<Value> = String::from_utf8(output.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies.len(), 10);
+    let body = |reply: &Value| -> Value { serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap() };
+
+    let rev_after_undo = body(&replies[5])["revision"].as_u64().unwrap();
+    let recovered = body(&replies[6]);
+    let recovered_rev = recovered["revision"].as_u64().unwrap();
+    assert!(
+        recovered_rev > rev_after_undo,
+        "recovered revision ({recovered_rev}) must stay strictly above pre-recovery revision ({rev_after_undo})"
+    );
+    assert_eq!(replies[7]["result"]["isError"], true, "{}", replies[7]);
+    assert_eq!(replies[7]["result"]["structuredContent"]["error"]["code"], "stale_revision", "{}", replies[7]);
+    assert!(replies[8]["result"]["isError"].is_null(), "{}", replies[8]);
+    assert_eq!(pcbcraft_storage::open(&copy).unwrap().name, "Recovered small project");
+    assert_eq!(replies[9]["result"]["structuredContent"]["error"]["code"], "invalid_params", "{}", replies[9]);
+    assert!(!store.join("blocked").exists());
+}

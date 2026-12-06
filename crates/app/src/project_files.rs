@@ -124,9 +124,10 @@ struct StandInSave {
 #[derive(Debug)]
 struct Saved {
     snapshot: Arc<Project>,
-    /// Worker-prepared opening upgrade; snapshot remains the original on-disk save baseline.
+    /// Installed open snapshot when it differs from `snapshot` (opening upgrade, sheet
+    /// normalization or retained allocation watermark); `snapshot` stays the on-disk baseline.
     opened: Option<Arc<Project>>,
-    /// What preparing `opened` changed, for the open notice.
+    /// What preparing `opened` changed, for the open notice and upgrade holdback.
     upgrades: Upgrades,
     #[cfg(not(target_arch = "wasm32"))]
     target: native::Target,
@@ -165,6 +166,12 @@ struct Upgrades {
 }
 
 impl Upgrades {
+    /// Whether opening prepared an in-memory migration or paper upgrade to write on Save.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn any(self) -> bool {
+        self.libraries || self.paper
+    }
+
     /// The open notice for these changes, or `None` when nothing changed.
     fn notice(self) -> Option<String> {
         let save = if crate::IN_BROWSER { "Download" } else { "Save" };
@@ -391,7 +398,7 @@ impl ProjectFiles {
         session.snapshot().is_some_and(|project| {
             self.saved
                 .as_ref()
-                .is_some_and(|saved| saved.snapshot.same_document(&project) && (saved.opened.is_some() || saved.target.needs_upgrade()))
+                .is_some_and(|saved| saved.snapshot.same_document(&project) && (saved.upgrades.any() || saved.target.needs_upgrade()))
         })
     }
 
@@ -694,8 +701,8 @@ impl ProjectFiles {
                 finished.status = "cancelled";
                 None
             }
-            Ok(Outcome::Opened(saved)) if session.revision() == revision => {
-                let opened = saved.opened.as_ref().unwrap_or(&saved.snapshot);
+            Ok(Outcome::Opened(mut saved)) if session.revision() == revision => {
+                let opened = Arc::clone(saved.opened.as_ref().unwrap_or(&saved.snapshot));
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     // The interactive Open is the only open job without a path up front.
@@ -705,10 +712,11 @@ impl ProjectFiles {
                     {
                         self.open_picker_directory = Some(directory.to_owned());
                     }
-                    self.recent.remember_project(Arc::clone(opened), saved.target.shown_path().to_owned());
+                    self.recent.remember_project(Arc::clone(&opened), saved.target.shown_path().to_owned());
                     finished.path = Some(saved.target.shown_path().display().to_string());
                 }
-                session.open_snapshot(Arc::clone(opened));
+                session.open_snapshot(opened);
+                saved.opened = session.snapshot().filter(|installed| !Arc::ptr_eq(installed, &saved.snapshot));
                 self.example_baseline = None;
                 self.saved = Some(saved);
                 Some(Update::Opened)
@@ -719,8 +727,8 @@ impl ProjectFiles {
             // Keep a clean exploration baseline while explicit Save still asks for a location.
             Ok(Outcome::Example(project)) if session.revision() == revision => {
                 self.release_project();
-                self.example_baseline = Some(Arc::clone(&project));
                 session.open_snapshot(project);
+                self.example_baseline = session.snapshot();
                 Some(Update::OpenedExample)
             }
             Ok(Outcome::Example(_)) => {

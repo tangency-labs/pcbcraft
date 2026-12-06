@@ -38,15 +38,16 @@ impl Workspace {
         Ok(json!({"entries": entries}))
     }
 
-    /// Open a separate in-memory session without overwriting or consuming the source. Refuse
-    /// to replace any project, so an agent cannot lose outstanding in-memory edits this way.
+    /// Open the recovered snapshot in the existing session without overwriting or consuming the
+    /// source. Refuse to replace any project, so an agent cannot lose outstanding in-memory edits
+    /// this way, while keeping the session's monotonic revision counter and Save As writer.
     pub(super) fn accept(&mut self, id: &str) -> Result<Opened, String> {
         if self._source.is_some() || self.headless.has_project() {
             return Err("Recovery requires an empty session. Start a separate recovery session.".into());
         }
         let (claim, recovered) = offer::recover(&self.dir, id)?;
         let partial = !matches!(recovered.stop, None | Some(Stop::OtherSnapshot));
-        self.headless = Headless::with_project(recovered.project).with_save_as(crate::recovery_save_as(self.dir.clone()));
+        self.headless.open_snapshot(recovered.project);
         self._source = Some(claim);
         Ok(Opened { partial, commands_replayed: recovered.commands.len() })
     }
