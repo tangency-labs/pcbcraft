@@ -327,8 +327,10 @@ The reported p50/p95 ratios are measurements on the named host, not CI gates.
 The 4x reference target applies to `envelope-v1` and `envelope-pour-v1` runs requesting
 eight workers on hosts with at least eight available logical cores. The latter adds
 one 4 × 3 mm copper zone crossing the routed grid. Each cold pour uses an independent
-fresh decode of identical bytes, excluding decode and comparison time. DRC uses a
-warm fill for both arms. Unzoned fixtures omit the pour ratio rather than timing a no-op.
+fresh decode of identical bytes, excluding decode and comparison time. Copper and
+ratsnest connectivity run before warming the fill cache so both arms measure island
+construction rather than cloning cached fill; DRC uses a warm fill for both arms.
+Unzoned fixtures omit the pour ratio rather than timing a no-op.
 
 ## Property-edit service-time diagnostic
 

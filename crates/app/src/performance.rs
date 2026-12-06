@@ -977,6 +977,83 @@ mod tests {
         }
     }
 
+    /// Extend `reference-v1` with a board outline and one front copper zone over the
+    /// discrete footprints so parallel tests exercise cold pour and cold copper scaling.
+    fn zoned_reference() -> String {
+        use pcbcraft_engine::board::{
+            drawing::ADD_DRAWING,
+            setup::{LayerPurpose, Side},
+            zones::ADD_ZONE,
+        };
+        let mut artifact = load_artifact(&generate("reference-v1", "test").unwrap()).unwrap();
+        let mut author = Session::default();
+        author.open_snapshot(decode_packed(&artifact.project).unwrap().project);
+        let (outline, front_copper, target) = {
+            let project = author.project().unwrap();
+            let view = project.board_view(artifact.board).unwrap();
+            let layers = view.layers();
+            let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+            let front_copper = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap().id;
+            let line = view.ratsnest().unwrap().lines[0].clone();
+            let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
+            let target = view.net_class_target_for_copper(&pad).unwrap().unwrap();
+            (outline, front_copper, target)
+        };
+        let board = artifact.board.board;
+        let outline_points = [(-10, -10), (130, -10), (130, 50), (-10, 50)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+        fixture::apply(&mut author, ADD_DRAWING, json!({"board":board,"layer":outline,"points":outline_points,"closed":true})).unwrap();
+        let zone_points = [(-4, -4), (24, -4), (24, 6), (-4, 6)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+        fixture::apply(&mut author, ADD_ZONE, json!({"board":board,"layer":front_copper,"points":zone_points,"target":target})).unwrap();
+        artifact.project = pcbcraft_engine::persistence::encode_packed(author.snapshot().unwrap()).unwrap();
+        artifact.project_sha256 = digest(&artifact.project);
+        artifact.recipe = "reference-v1-zoned".into();
+        serde_json::to_string(&artifact).unwrap()
+    }
+
+    /// Parallel scaling harness measures cold pour, cold copper/ratsnest connectivity and
+    /// warm DRC on zoned fixtures without letting a warmed fill cache short-circuit copper.
+    #[test]
+    fn parallel_harness_measures_cold_pour_and_cold_copper_on_zoned_fixture() {
+        let artifact_json = zoned_reference();
+        let artifact = load_artifact(&artifact_json).unwrap();
+        let project = decode_packed(&artifact.project).unwrap().project;
+        let view = project.board_view(artifact.board).unwrap();
+        assert!(view.filled_zones().is_none(), "zoned fixture must decode with a cold fill slot");
+        let cold_copper = view.copper_with_workers(1).unwrap();
+        assert_eq!(view.copper_with_workers(4).unwrap(), cold_copper);
+        let fill = view.fill_for_check(1).unwrap();
+        assert!(fill.zones.iter().any(|zone| !zone.islands.is_empty()), "zoned fixture must produce copper fill");
+        assert_ne!(fill.copper, cold_copper, "zoned fixture must distinguish cold copper from filled copper");
+
+        let report = parallel::run(&artifact_json, environment(), 2, 4).unwrap();
+        assert_eq!(report["schema"], "pcbcraft-parallel-performance/1");
+        assert_eq!(report["schema"], parallel::SCHEMA);
+        assert_eq!(report["geometry"]["zones"], 1);
+        assert_eq!(report["requested_threads"], 4);
+        assert_eq!(report["pour_fill"]["status"], "measured");
+        let scaling = report["scaling"].as_array().unwrap();
+        let operations: Vec<_> = scaling.iter().map(|row| row["operation"].as_str().unwrap()).collect();
+        assert_eq!(operations, vec!["drc", "connectivity.copper", "connectivity.ratsnest", "pour"]);
+        for row in scaling {
+            assert_eq!(row["identical_results"], true);
+            assert!(row["target_speedup"].is_null());
+        }
+        let metrics = report["metrics"].as_array().unwrap();
+        for id in [
+            "drc.1_thread",
+            "drc.multi_thread",
+            "connectivity.copper.1_thread",
+            "connectivity.copper.multi_thread",
+            "connectivity.ratsnest.1_thread",
+            "connectivity.ratsnest.multi_thread",
+            "pour.1_thread",
+            "pour.multi_thread",
+        ] {
+            let metric = metrics.iter().find(|metric| metric["id"] == id).unwrap_or_else(|| panic!("missing metric {id}"));
+            assert_eq!(metric["samples_ms"].as_array().unwrap().len(), 2, "expected two samples for {id}");
+        }
+    }
+
     /// Envelope-board 8-thread vs 1-thread scaling check; run in release mode to measure
     /// wall-clock speedup on the target host without gating debug CI.
     #[test]

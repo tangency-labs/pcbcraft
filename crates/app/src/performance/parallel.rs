@@ -10,7 +10,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 /// Schema identifier for parallel scaling reports.
-pub const SCHEMA: &str = "pcbcraft-parallel-performance/2";
+pub const SCHEMA: &str = "pcbcraft-parallel-performance/1";
 
 /// Target speedup ratio for 8-core vs 1-core runs on an `envelope-v1` board (reported as a
 /// target alongside the measured ratio, never assumed).
@@ -88,45 +88,13 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         session.open_snapshot(project.clone());
         let before_revision = session.revision();
         let view = project.board_view(artifact.board).ok_or("fixture board target does not exist")?;
-        if !view.zones().is_empty() {
-            let arms = [(1, "pour.1_thread"), (threads, "pour.multi_thread")];
-            let [a, b] = if iteration.is_multiple_of(2) { arms } else { [arms[1], arms[0]] };
-            let (first, elapsed) = cold_pour(&artifact, a.0)?;
-            samples.entry(a.1.into()).or_default().push(elapsed);
-            let (second, elapsed) = cold_pour(&artifact, b.0)?;
-            samples.entry(b.1.into()).or_default().push(elapsed);
-            if first != second {
-                return Err("parallel cold pour differs from single-threaded fill".into());
-            }
-            // Both DRC arms see completed material, independent of cold pour arm order.
-            view.fill_for_check(1)?;
+        if view.filled_zones().is_some() {
+            return Err("expected a cold fill slot before connectivity scaling".into());
         }
 
+        // Measure copper and ratsnest before warming the fill cache so both arms run island
+        // construction with their requested worker counts instead of cloning cached fill.
         // Alternate 1-thread and multi-thread order across iterations to reduce thermal drift.
-        let (drc_1, drc_n) = if iteration.is_multiple_of(2) {
-            let t0 = clock_ms();
-            let r1 = session.check_design_with_workers(&params, 1).map_err(|e| e.to_string())?;
-            samples.entry("drc.1_thread".into()).or_default().push(clock_ms() - t0);
-            let t1 = clock_ms();
-            let rn = session.check_design_with_workers(&params, threads).map_err(|e| e.to_string())?;
-            samples.entry("drc.multi_thread".into()).or_default().push(clock_ms() - t1);
-            (r1, rn)
-        } else {
-            let t1 = clock_ms();
-            let rn = session.check_design_with_workers(&params, threads).map_err(|e| e.to_string())?;
-            samples.entry("drc.multi_thread".into()).or_default().push(clock_ms() - t1);
-            let t0 = clock_ms();
-            let r1 = session.check_design_with_workers(&params, 1).map_err(|e| e.to_string())?;
-            samples.entry("drc.1_thread".into()).or_default().push(clock_ms() - t0);
-            (r1, rn)
-        };
-        if serde_json::to_string(&drc_1).map_err(|e| e.to_string())? != serde_json::to_string(&drc_n).map_err(|e| e.to_string())? {
-            return Err("parallel DRC report differs from single-threaded report".into());
-        }
-        if session.revision() != before_revision {
-            return Err("parallel DRC changed session revision".into());
-        }
-
         let (copper_1, copper_n) = if iteration.is_multiple_of(2) {
             let t0 = clock_ms();
             let c1 = view.copper_with_workers(1)?;
@@ -167,6 +135,47 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         };
         if ratsnest_1 != ratsnest_n {
             return Err("parallel ratsnest differs from single-threaded result".into());
+        }
+        if view.filled_zones().is_some() {
+            return Err("connectivity scaling unexpectedly populated the fill slot".into());
+        }
+
+        if !view.zones().is_empty() {
+            let arms = [(1, "pour.1_thread"), (threads, "pour.multi_thread")];
+            let [a, b] = if iteration.is_multiple_of(2) { arms } else { [arms[1], arms[0]] };
+            let (first, elapsed) = cold_pour(&artifact, a.0)?;
+            samples.entry(a.1.into()).or_default().push(elapsed);
+            let (second, elapsed) = cold_pour(&artifact, b.0)?;
+            samples.entry(b.1.into()).or_default().push(elapsed);
+            if first != second {
+                return Err("parallel cold pour differs from single-threaded fill".into());
+            }
+            // Both DRC arms see completed material, independent of cold pour arm order.
+            view.fill_for_check(1)?;
+        }
+
+        let (drc_1, drc_n) = if iteration.is_multiple_of(2) {
+            let t0 = clock_ms();
+            let r1 = session.check_design_with_workers(&params, 1).map_err(|e| e.to_string())?;
+            samples.entry("drc.1_thread".into()).or_default().push(clock_ms() - t0);
+            let t1 = clock_ms();
+            let rn = session.check_design_with_workers(&params, threads).map_err(|e| e.to_string())?;
+            samples.entry("drc.multi_thread".into()).or_default().push(clock_ms() - t1);
+            (r1, rn)
+        } else {
+            let t1 = clock_ms();
+            let rn = session.check_design_with_workers(&params, threads).map_err(|e| e.to_string())?;
+            samples.entry("drc.multi_thread".into()).or_default().push(clock_ms() - t1);
+            let t0 = clock_ms();
+            let r1 = session.check_design_with_workers(&params, 1).map_err(|e| e.to_string())?;
+            samples.entry("drc.1_thread".into()).or_default().push(clock_ms() - t0);
+            (r1, rn)
+        };
+        if serde_json::to_string(&drc_1).map_err(|e| e.to_string())? != serde_json::to_string(&drc_n).map_err(|e| e.to_string())? {
+            return Err("parallel DRC report differs from single-threaded report".into());
+        }
+        if session.revision() != before_revision {
+            return Err("parallel DRC changed session revision".into());
         }
     }
 

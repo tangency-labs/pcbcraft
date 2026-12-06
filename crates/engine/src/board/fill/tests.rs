@@ -135,6 +135,42 @@ fn cold_zoned_drc_honors_requested_workers_and_reuses_fill() {
     }
 }
 
+/// Cold fill payloads produced with 1 vs multiple workers encode identical comparison bytes,
+/// including removed islands, contacts and copper connectivity, and diverge when fill changes.
+#[test]
+fn cold_fill_comparison_bytes_match_across_worker_counts() {
+    use crate::persistence::{decode_packed, encode_packed};
+
+    let mut session = two_islands(true);
+    let target = view(&session).target;
+    let packed = encode_packed(session.snapshot().unwrap()).unwrap();
+    let cold_fill = |workers: usize| {
+        let project = decode_packed(&packed).unwrap().project;
+        let board = project.board_view(target).unwrap();
+        assert!(board.filled_zones().is_none(), "decoded project must start with a cold fill cache");
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        let fill = board.fill_for_check(workers).unwrap();
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), Some(workers));
+        fill
+    };
+    let single = cold_fill(1);
+    assert_eq!(single.zones[0].islands.len(), 1);
+    assert_eq!(single.zones[0].dropped, 1);
+    let single_bytes = single.comparison_bytes().unwrap();
+    assert!(!single_bytes.is_empty());
+    for workers in [2, 4] {
+        let multi = cold_fill(workers);
+        assert_eq!(multi.comparison_bytes().unwrap(), single_bytes, "fill comparison bytes diverged for workers={workers}");
+    }
+
+    let zone = view(&session).zones()[0].clone();
+    let options = Options { remove_unconnected_islands: false, ..zone.options };
+    session.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":session.revision()})).unwrap();
+    let kept = view(&session).fill_for_check(1).unwrap();
+    assert_eq!(kept.zones[0].islands.len(), 2);
+    assert_ne!(kept.comparison_bytes().unwrap(), single_bytes);
+}
+
 #[test]
 fn higher_priority_foreign_fill_reserves_the_larger_zone_clearance() {
     let mut s = fixture(Connection::Solid, 0);
