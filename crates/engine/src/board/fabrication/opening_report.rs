@@ -101,27 +101,29 @@ struct Provenance {
     applicable: bool,
 }
 
-fn resolve_provenance(
-    resolved: &ResolvedOpenings<'_>,
-    copper_land: Option<&PadLand>,
+/// Per-pad inputs needed to determine mask/paste provenance for one physical side.
+struct ProvenanceContext<'a> {
+    copper_land: Option<&'a PadLand>,
     through_hole: bool,
     mounting: bool,
-    paste: bool,
-    default_pad: Option<&RectPad>,
-    board_override: Option<&RectPad>,
+    default_pad: Option<&'a RectPad>,
+    board_override: Option<&'a RectPad>,
     fp_process: Process,
-) -> Provenance {
-    let effective_stack = board_override.or(default_pad).and_then(|pad| pad.pad_stack.as_deref());
-    let default_stack = default_pad.and_then(|pad| pad.pad_stack.as_deref());
+}
+
+fn resolve_provenance(resolved: &ResolvedOpenings<'_>, paste: bool, ctx: &ProvenanceContext<'_>) -> Provenance {
+    let effective_stack = ctx.board_override.or(ctx.default_pad).and_then(|pad| pad.pad_stack.as_deref());
+    let default_stack = ctx.default_pad.and_then(|pad| pad.pad_stack.as_deref());
 
     if matches!(resolved, ResolvedOpenings::Windows(_)) {
-        let from_override = board_override.is_some() && face_windows(effective_stack, mounting, true) != face_windows(default_stack, mounting, true);
+        let from_override =
+            ctx.board_override.is_some() && face_windows(effective_stack, ctx.mounting, true) != face_windows(default_stack, ctx.mounting, true);
         return Provenance { mode: Some("windows"), source: Some(if from_override { "board_override" } else { "pad_stack" }), applicable: true };
     }
 
-    if let Some(feature) = face_feature(effective_stack, mounting, paste) {
-        let from_override =
-            board_override.is_some() && face_feature(effective_stack, mounting, paste) != face_feature(default_stack, mounting, paste);
+    if let Some(feature) = face_feature(effective_stack, ctx.mounting, paste) {
+        let from_override = ctx.board_override.is_some()
+            && face_feature(effective_stack, ctx.mounting, paste) != face_feature(default_stack, ctx.mounting, paste);
         let mode = match (feature, resolved) {
             (LayerFeature::Omitted, _) | (_, ResolvedOpenings::Empty) => "omitted",
             (LayerFeature::Shape { .. }, _) => "shape",
@@ -129,12 +131,12 @@ fn resolve_provenance(
         return Provenance { mode: Some(mode), source: Some(if from_override { "board_override" } else { "pad_stack" }), applicable: true };
     }
 
-    if copper_land.is_none() || (paste && through_hole) {
+    if ctx.copper_land.is_none() || (paste && ctx.through_hole) {
         return Provenance { mode: None, source: None, applicable: false };
     }
 
-    let pad_process = default_pad.and_then(|pad| pad.process).unwrap_or_default();
-    let effective_process = pad_process.inherit(fp_process);
+    let pad_process = ctx.default_pad.and_then(|pad| pad.process).unwrap_or_default();
+    let effective_process = pad_process.inherit(ctx.fp_process);
     let process_active = if paste {
         effective_process.paste_margin_nm.unwrap_or(0) != 0 || effective_process.paste_ratio_ppm.unwrap_or(0) != 0
     } else {
@@ -142,7 +144,10 @@ fn resolve_provenance(
     };
     if process_active {
         let from_pad = if paste {
-            pad_process.paste_margin_nm.is_some() || pad_process.paste_ratio_ppm.is_some()
+            let pad_nonzero = pad_process.paste_margin_nm.unwrap_or(0) != 0 || pad_process.paste_ratio_ppm.unwrap_or(0) != 0;
+            let pad_clears_fp = (pad_process.paste_margin_nm == Some(0) && ctx.fp_process.paste_margin_nm.unwrap_or(0) != 0)
+                || (pad_process.paste_ratio_ppm == Some(0) && ctx.fp_process.paste_ratio_ppm.unwrap_or(0) != 0);
+            pad_nonzero || pad_clears_fp
         } else {
             pad_process.mask_margin_nm.is_some()
         };
@@ -210,11 +215,18 @@ impl Session {
         let fp_process = definition.and_then(|definition| definition.process).unwrap_or_default();
         let mounting = (side == Side::Back) == placement.bottom;
 
+        let ctx = ProvenanceContext {
+            copper_land: copper_land.as_ref(),
+            through_hole: pad.through_hole,
+            mounting,
+            default_pad,
+            board_override,
+            fp_process,
+        };
         let report_kind = |paste: bool| -> Result<(Value, Area, bool), CommandError> {
             let resolved = resolved_openings(pad, side, copper_layer, paste)
                 .map_err(|message| CommandError::Unavailable(format!("Pad opening could not be derived: {message}.")))?;
-            let provenance =
-                resolve_provenance(&resolved, copper_land.as_ref(), pad.through_hole, mounting, paste, default_pad, board_override, fp_process);
+            let provenance = resolve_provenance(&resolved, paste, &ctx);
             summarize(provenance, &resolved).map_err(CommandError::Unavailable)
         };
 
@@ -327,7 +339,13 @@ mod tests {
         definition.pads[0].pad_stack = Some(Box::new(PadStack {
             mounting_paste: Some(LayerFeature::Shape {
                 land: OffsetLand {
-                    geometry: LandGeometry { width_nm: 1_000_000, height_nm: 1_000_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+                    geometry: LandGeometry {
+                        width_nm: 1_000_000,
+                        height_nm: 1_000_000,
+                        rotation: 0,
+                        shape: PadShape::Rectangle,
+                        corner_radius_nm: 0,
+                    },
                     offset: Point { x_nm: 0, y_nm: 0 },
                 },
             }),
@@ -393,9 +411,9 @@ mod tests {
     }
 
     /// A board override changing only paste keeps mask provenance as `"pad_stack"` while reporting
-    /// `"board_override"` for paste; single-layer boards report back side as not applicable.
+    /// `"board_override"` for paste; the unpopulated back side of a front SMD pad is not applicable.
     #[test]
-    fn board_override_tracks_changed_face_and_single_layer_back_is_not_applicable() {
+    fn board_override_tracks_changed_face_and_opposite_side_is_not_applicable() {
         let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
         definition.library = "override-fixture".into();
         definition.id = "override-pad".into();
@@ -403,16 +421,23 @@ mod tests {
         definition.pads[0].pad_stack = Some(Box::new(PadStack {
             mounting_mask: Some(LayerFeature::Shape {
                 land: OffsetLand {
-                    geometry: LandGeometry { width_nm: 700_000, height_nm: 700_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+                    geometry: LandGeometry {
+                        width_nm: 700_000,
+                        height_nm: 700_000,
+                        rotation: 0,
+                        shape: PadShape::Rectangle,
+                        corner_radius_nm: 0,
+                    },
                     offset: Point { x_nm: 0, y_nm: 0 },
                 },
             }),
             ..PadStack::default()
         }));
 
-        let (mut s, board, footprint) = session_with_definition(definition, 1);
+        let (mut s, board, footprint) = session_with_definition(definition, 2);
         // Apply board-local override that preserves mounting_mask and omits mounting_paste.
-        let mut overridden = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap().pad_properties(&footprint, "1").unwrap().default.clone();
+        let board_target = s.project().unwrap().board_target().unwrap();
+        let mut overridden = s.project().unwrap().board_view(board_target).unwrap().pad_properties(&footprint, "1").unwrap().default.clone();
         overridden.pad_stack.as_mut().unwrap().mounting_paste = Some(LayerFeature::Omitted);
         s.apply(
             crate::board::padstack::SET_PAD_PROPERTIES,
@@ -420,7 +445,9 @@ mod tests {
         )
         .unwrap();
 
-        let front = s.execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":"1"},"side":"front"})).unwrap()["openings"].clone();
+        let front =
+            s.execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":"1"},"side":"front"})).unwrap()["openings"]
+                .clone();
         assert_eq!(front["mask"]["mode"], "shape");
         assert_eq!(front["mask"]["source"], "pad_stack");
         assert_eq!(front["mask"]["area_nm2"], 490_000_000_000u64);
@@ -430,7 +457,9 @@ mod tests {
         assert_eq!(front["paste"]["area_nm2"], 0);
         assert_eq!(front["paste_coverage_ppm"], 0);
 
-        let back = s.execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":"1"},"side":"back"})).unwrap()["openings"].clone();
+        let back =
+            s.execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":"1"},"side":"back"})).unwrap()["openings"]
+                .clone();
         assert!(back["mask"]["mode"].is_null());
         assert!(back["paste"]["mode"].is_null());
         assert!(back["paste_coverage_ppm"].is_null());

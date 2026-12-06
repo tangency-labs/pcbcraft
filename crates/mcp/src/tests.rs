@@ -3725,7 +3725,9 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
                 "mapping":{"1":"1","2":"2"},"unconnected_pads":["3","4","5","6"],"expected_revision":setup.revision()}),
         )
         .map_err(|e| e.to_string())?;
-    setup.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).map_err(|e| e.to_string())?;
+    setup
+        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":setup.revision()}))
+        .map_err(|e| e.to_string())?;
     let board = setup.project().and_then(|p| p.board_target()).ok_or("missing board")?;
     let footprint = setup.project().and_then(|p| p.board_view(board)).and_then(|v| v.footprint_ids().next()).ok_or("missing footprint")?.to_owned();
 
@@ -3762,8 +3764,8 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
         .map_err(|e| e.to_string())?;
 
     let snapshot = setup.snapshot().ok_or("missing snapshot")?;
+    let mut server = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()))));
     let resolved_fp = snapshot.board_view(board).and_then(|v| v.footprint(&footprint)).ok_or("missing resolved footprint")?;
-    let mut server = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot))));
     let before = body(&call(&mut server, "inspect_project", json!({})));
 
     let inspect = |server: &mut Server, pad: &str, side: &str| {

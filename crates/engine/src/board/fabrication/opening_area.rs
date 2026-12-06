@@ -17,29 +17,36 @@ pub(super) struct Area(i128);
 impl Area {
     pub(super) const ZERO: Self = Self(0);
 
+    fn basic_dims(land: &PadLand) -> Result<(i128, i128, i128), String> {
+        let (width, height) = land.size_nm;
+        if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
+            return Err("Pad opening dimensions are outside the supported range.".into());
+        }
+        let (w, h) = (i128::from(width), i128::from(height));
+        Ok((w, h, w.min(h)))
+    }
+
     /// Measure the nominal pad contour, independently of its placement and Gerber encoding.
     /// Basic shapes use exact fixed-point integer formulas; analytic and polygonal shapes use
     /// `pcbcraft_geometry::planar::Regions::area()`.
     pub(super) fn of(land: &PadLand) -> Result<Self, String> {
         match &land.shape {
-            PadShape::Rectangle | PadShape::Circle | PadShape::Oval | PadShape::RoundedRectangle => {
-                let (width, height) = land.size_nm;
-                if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
-                    return Err("Pad opening dimensions are outside the supported range.".into());
-                }
-                let (w, h) = (i128::from(width), i128::from(height));
-                let short = w.min(h);
-                let scaled = match land.shape {
-                    PadShape::Rectangle => w * h * SCALE,
-                    PadShape::Circle => short * short * PI,
-                    PadShape::Oval => (w.max(h) - short) * short * SCALE + short * short * PI,
-                    PadShape::RoundedRectangle => {
-                        let diameter = 2 * i128::from(land.corner_radius_nm).clamp(0, short / 2);
-                        w * h * SCALE - diameter * diameter * (SCALE - PI)
-                    }
-                    _ => unreachable!(),
-                };
-                Ok(Self(scaled))
+            PadShape::Rectangle => {
+                let (w, h, _) = Self::basic_dims(land)?;
+                Ok(Self(w * h * SCALE))
+            }
+            PadShape::Circle => {
+                let (_, _, short) = Self::basic_dims(land)?;
+                Ok(Self(short * short * PI))
+            }
+            PadShape::Oval => {
+                let (w, h, short) = Self::basic_dims(land)?;
+                Ok(Self((w.max(h) - short) * short * SCALE + short * short * PI))
+            }
+            PadShape::RoundedRectangle => {
+                let (w, h, short) = Self::basic_dims(land)?;
+                let diameter = 2 * i128::from(land.corner_radius_nm).clamp(0, short / 2);
+                Ok(Self(w * h * SCALE - diameter * diameter * (SCALE - PI)))
             }
             PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
                 let regions = land.analytic_material().ok_or_else(|| "Pad opening analytic material could not be resolved.".to_owned())?;
@@ -50,9 +57,7 @@ impl Area {
                 let area = if let Some(regions) = land.analytic_material() {
                     regions.area()
                 } else {
-                    land.contour()
-                        .planar_region(|point| [point.x_nm, point.y_nm], 0)
-                        .and_then(|regions| regions.area())
+                    land.contour().planar_region(|point| [point.x_nm, point.y_nm], 0).and_then(|regions| regions.area())
                 }
                 .map_err(|error| format!("Pad polygon area could not be resolved: {error}"))?;
                 Self::from_nm2_f64(area.value_nm2)
