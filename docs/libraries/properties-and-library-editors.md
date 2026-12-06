@@ -335,7 +335,8 @@ number cell opens for editing. It appears next to the row; in a sorted table it
 moves to its sorted place once an edit in the sorted column ends. While a cell is
 being edited, **Ctrl+Shift+=** (or **Ctrl+Plus**) inserts above the edited row,
 **Ctrl+=** inserts below it and **Ctrl+-** deletes it, moving the edit to the next
-row. While a cell is edited these keys do not change the interface zoom.
+row. While a cell is edited these keys do not change the interface zoom. With the
+row menu open, **Escape** closes the menu and leaves the cell edit as it is.
 
 **OK** applies all changed, added and deleted pins as one library transaction, so
 one Undo reverts the table. Name and electrical type stay the same in every unit

@@ -411,6 +411,9 @@ pub struct EditTable<'a> {
     /// Actions of the row context menu that a secondary click anywhere on a row opens, in
     /// order. An empty list gives the rows no menu.
     pub row_menu: &'a [RowMenuItem<'a>],
+    /// Display index of a row to build even when it is off screen and to scroll into view, such
+    /// as the row whose cell editor opens this frame, so the editor exists and takes the keyboard.
+    pub reveal: Option<usize>,
 }
 
 /// One action in an [`edit_table`]'s row context menu, drawn as a shared [`crate::MenuItem`].
@@ -453,7 +456,7 @@ pub fn edit_table(
     rows: &[String],
     mut cell: impl FnMut(&mut Ui, usize, usize),
 ) -> EditTableOutput {
-    let EditTable { id, headers, height, add_label, handle, row_menu } = layout;
+    let EditTable { id, headers, height, add_label, handle, row_menu, reveal } = layout;
     let mut columns: Vec<_> = headers.iter().map(|(label, min)| kit::Column::new(label, *min).flex().min_content_width(*min)).collect();
     columns.push(kit::Column::new("", Tokens::get().control_height).min_content_width(Tokens::get().control_height).icon_only());
     let mut output = EditTableOutput::default();
@@ -472,7 +475,8 @@ pub fn edit_table(
                 true
             });
             for (index, key) in rows.iter().enumerate() {
-                let response = table.row_visible(ui, key, false, false, |row| {
+                let force = reveal == Some(index);
+                let response = table.row_visible(ui, key, false, force, |row| {
                     for column in 0..headers.len() {
                         row.cell(|ui| cell(ui, index, column));
                     }
@@ -484,7 +488,10 @@ pub fn edit_table(
                         }
                     });
                 });
-                if let Some(action) = row_context_menu(ui, &response, &format!("{handle}:{key}:menu"), row_menu) {
+                if force {
+                    table.reveal_row(response.rect);
+                }
+                if let Some(action) = row_context_menu(ui, &response, handle, key, row_menu) {
                     output.row_action = Some((index, action));
                 }
             }
@@ -496,19 +503,40 @@ pub fn edit_table(
     output
 }
 
-/// Show a row's context menu at the pointer after a secondary click inside the row, including
-/// one on a cell widget that takes the click itself. Each item is the live MCP target
-/// `{scope}:{key}`. Returns the index of the picked item; the menu closes on a pick, a click
-/// elsewhere or Escape.
-fn row_context_menu(ui: &Ui, row: &egui::Response, scope: &str, items: &[RowMenuItem<'_>]) -> Option<usize> {
+/// The popup ID of the context menu of [`edit_table`] row `key` in the table named `handle`.
+fn row_menu_id(handle: &str, key: &str) -> egui::Id {
+    egui::Id::new((handle, key, "row_menu"))
+}
+
+/// Close the open context menu of any of the [`edit_table`] rows `keys` in the table named
+/// `handle`. Returns whether a menu was open. A host that reads Escape before the table draws
+/// calls this first, so Escape closes the menu instead of reaching the host's edit.
+pub fn close_row_menu<'k>(ctx: &egui::Context, handle: &str, keys: impl IntoIterator<Item = &'k str>) -> bool {
+    let Some(id) = keys.into_iter().map(|key| row_menu_id(handle, key)).find(|&id| egui::Popup::is_id_open(ctx, id)) else {
+        return false;
+    };
+    egui::Popup::close_id(ctx, id);
+    true
+}
+
+/// Show the context menu of row `key` at the pointer after a secondary click inside the row,
+/// including one on a cell widget that takes the click itself. Each item is the live MCP target
+/// `{handle}:{key}:menu:{item key}`. Returns the index of the picked item; the menu closes on a
+/// pick, a click elsewhere, Escape or [`close_row_menu`].
+fn row_context_menu(ui: &Ui, row: &egui::Response, handle: &str, key: &str, items: &[RowMenuItem<'_>]) -> Option<usize> {
     if items.is_empty() {
         return None;
     }
+    let scope = format!("{handle}:{key}:menu");
     let clicked = ui.input(|input| input.pointer.secondary_clicked() && input.pointer.interact_pos().is_some_and(|pos| row.rect.contains(pos)));
     let opened = clicked && ui.is_enabled() && ui.rect_contains_pointer(row.rect);
     let mut picked = None;
-    egui::Popup::menu(row).open_memory(opened.then_some(egui::SetOpenCommand::Bool(true))).at_pointer_fixed().frame(crate::menu::frame()).show(
-        |ui| {
+    egui::Popup::menu(row)
+        .id(row_menu_id(handle, key))
+        .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)))
+        .at_pointer_fixed()
+        .frame(crate::menu::frame())
+        .show(|ui| {
             ui.set_min_width(120.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             for (index, item) in items.iter().enumerate() {
@@ -520,8 +548,7 @@ fn row_context_menu(ui: &Ui, row: &egui::Response, scope: &str, items: &[RowMenu
                     picked = Some(index);
                 }
             }
-        },
-    );
+        });
     picked
 }
 

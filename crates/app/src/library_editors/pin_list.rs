@@ -105,6 +105,22 @@ impl RowAction {
     const ALL: [Self; 3] = [Self::InsertAbove, Self::InsertBelow, Self::Delete];
 }
 
+/// Whether `event` is a key the table reads for the edited cell ([`Draft::keyboard`]): Tab,
+/// Enter, Escape or a row shortcut.
+fn is_table_key(event: &egui::Event) -> bool {
+    use egui::Key;
+    match event {
+        egui::Event::Key { key: Key::Tab | Key::Enter | Key::Escape, pressed: true, .. } => true,
+        egui::Event::Key { key: Key::Plus | Key::Equals | Key::Minus, pressed: true, modifiers, .. } => modifiers.command,
+        _ => false,
+    }
+}
+
+/// Whether `event` changes the text of a focused editor: typed or pasted text, or a key press.
+fn is_typing(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Key { pressed: true, .. })
+}
+
 /// One editable pin row. Lengths and coordinates stay as typed text until OK parses them.
 #[derive(Clone, Debug)]
 struct Row {
@@ -151,6 +167,9 @@ pub(crate) struct Draft {
     before: Option<Row>,
     /// Letters typed into the edited dropdown cell, and when the last one was typed.
     typed: (String, f64),
+    /// Input held back for the next frame: a table key and what followed it, when text was typed
+    /// before it in the same frame ([`Self::keyboard`]).
+    deferred: Vec<egui::Event>,
     error: Option<String>,
     notice: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -277,6 +296,7 @@ impl Draft {
             opened: false,
             before: None,
             typed: (String::new(), 0.0),
+            deferred: Vec::new(),
             error: None,
             notice: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -525,8 +545,9 @@ impl Draft {
     /// moves to the first editable cell of the next row; on the last row it adds a pin to that
     /// row's unit, as Add pin does, and edits it. Escape restores the cell and ends the edit.
     ///
-    /// Returns whether the rows should be resorted: an edit left the sorted column or a pin was
-    /// added. Does nothing without an edited cell.
+    /// Returns whether the rows should be resorted: an edit left or was cancelled in the sorted
+    /// column, which may hold an inserted row out of place, or a pin was added. Does nothing
+    /// without an edited cell.
     fn cell_key(&mut self, cell_key: CellKey) -> bool {
         let Some((key, column)) = self.editing else { return false };
         let leaves_sorted = self.sort.column() == Some(column.wrapping_sub(self.first_column()));
@@ -540,7 +561,7 @@ impl Draft {
                     row.restore(column, &before);
                 }
                 self.end_edit();
-                return false;
+                return leaves_sorted;
             }
             CellKey::Next => match at.and_then(|at| cells.get(at + 1)) {
                 Some(&next) => self.begin_edit(key, next),
@@ -638,10 +659,33 @@ impl Draft {
     /// reach egui focus or the dialog's OK and Cancel; the row shortcuts insert or delete pins at
     /// the edited row; letters and Up/Down pick an option in a dropdown cell. Ctrl+= and Ctrl+-
     /// are taken from egui's interface zoom while a cell is edited. Returns whether the rows should
-    /// be resorted. Does nothing without an edited cell.
+    /// be resorted.
+    ///
+    /// Input is applied in event order: when text or an editing key precedes a table key in the
+    /// same frame, the table key and everything after it wait for the next frame, so the edited
+    /// cell's editor takes the text first; held input is replayed even if the edit has ended. Escape
+    /// with a row menu open closes the menu and leaves any edit as it is.
     fn keyboard(&mut self, ctx: &Context) -> bool {
-        let Some((key, column)) = self.editing else { return false };
         use egui::{Key, Modifiers};
+        let deferred = std::mem::take(&mut self.deferred);
+        let editing = self.editing.is_some();
+        let held = ctx.input_mut(|input| {
+            let mut events = deferred;
+            events.append(&mut input.events);
+            input.events = events;
+            let at = input.events.iter().position(is_table_key).filter(|_| editing)?;
+            input.events[..at].iter().any(is_typing).then(|| input.events.split_off(at))
+        });
+        if let Some(held) = held {
+            self.deferred = held;
+            ctx.request_repaint();
+        }
+        let rows: Vec<String> = self.shown_keys().iter().map(|key| format!("pin-{key}")).collect();
+        if ctx.input(|input| input.key_pressed(Key::Escape)) && library_workspace::close_row_menu(ctx, HANDLE, rows.iter().map(String::as_str)) {
+            ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+            return false;
+        }
+        let Some((key, column)) = self.editing else { return false };
         let command_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let (cell_key, action, text, step, now) = ctx.input_mut(|input| {
             let cell_key = if input.consume_key(Modifiers::SHIFT, Key::Tab) {
@@ -690,6 +734,7 @@ impl Draft {
         cell_key.is_some_and(|cell_key| self.cell_key(cell_key))
     }
 
+    /// Whether the dialog shows `row` under the unit filter.
     fn shows(&self, row: &Row) -> bool {
         self.unit_filter.and_then(|index| self.units.get(index)).is_none_or(|unit| row.unit == *unit)
     }
@@ -982,6 +1027,9 @@ impl PcbApp {
             let keys: Vec<String> = shown.iter().map(|&index| format!("pin-{}", draft.rows[index].key)).collect();
             let editing = draft.editing;
             let opened = std::mem::take(&mut draft.opened);
+            // The row whose editor opens is built and scrolled into view, so a keyboard move to
+            // an off-screen row still gives its editor the keyboard.
+            let reveal = editing.filter(|_| opened).and_then(|(key, _)| shown.iter().position(|&index| draft.rows[index].key == key));
             let mut started = None;
             let mut ended = None;
             let rows = &mut draft.rows;
@@ -994,6 +1042,7 @@ impl PcbApp {
                     add_label: "Add pin",
                     handle: HANDLE,
                     row_menu: &ROW_MENU,
+                    reveal,
                 },
                 &mut draft.sort,
                 &keys,

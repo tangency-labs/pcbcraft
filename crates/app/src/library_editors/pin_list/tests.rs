@@ -352,6 +352,79 @@ fn pin_table_row_menu_inserts_and_deletes_pins() {
     assert_eq!(numbers, ["3", "2"]);
 }
 
+/// Escape on the Number of a pin inserted into a Number-sorted table resorts it, so the
+/// restored pin does not stay out of place.
+#[test]
+fn pin_table_escape_resorts_an_inserted_pin() {
+    let (mut app, _) = open_table();
+    let mut draft = take_draft(&mut app);
+    draft.sort = pcbcraft_chrome::library_workspace::ColumnSort::by(0, true);
+    draft.resort();
+    let second = draft.rows[1].key;
+    draft.row_action(second, RowAction::InsertAbove);
+    let numbers: Vec<_> = draft.rows.iter().map(|row| row.number.as_str()).collect();
+    assert_eq!(numbers, ["1", "3", "2"], "inserted next to its row");
+    assert!(draft.cell_key(CellKey::Cancel), "Escape in the sorted column asks for a resort");
+    draft.resort();
+    let numbers: Vec<_> = draft.rows.iter().map(|row| row.number.as_str()).collect();
+    assert_eq!(numbers, ["1", "2", "3"]);
+}
+
+/// Text typed before Tab in the same frame goes to the cell that was edited when it was typed,
+/// and Tab still moves on afterwards.
+#[test]
+fn pin_table_text_and_tab_in_one_frame_keep_their_order() {
+    let (mut h, _) = table_harness();
+    let (key, name) = {
+        let draft = draft_of(&mut h);
+        (draft.rows[0].key, draft.rows[0].name.clone())
+    };
+    draft_of(&mut h).begin_edit(key, 1);
+    h.run();
+    h.event(egui::Event::Text("7".into()));
+    h.key_press(egui::Key::Tab);
+    h.run();
+    let draft = draft_of(&mut h);
+    assert_eq!((draft.rows[0].number.as_str(), draft.rows[0].name.as_str()), ("7", name.as_str()), "the text went to Number");
+    assert_eq!(draft.editing, Some((key, 2)), "Tab moved on to Name");
+}
+
+/// A keyboard move to a row below the table's visible rows scrolls it into view and gives its
+/// editor the keyboard.
+#[test]
+fn pin_table_keyboard_edit_reveals_an_off_screen_row() {
+    let (mut h, _) = table_harness();
+    for _ in 0..40 {
+        draft_of(&mut h).add_row();
+    }
+    draft_of(&mut h).end_edit();
+    h.run();
+    let last = draft_of(&mut h).rows.last().unwrap().key;
+    draft_of(&mut h).begin_edit(last, 2);
+    h.run();
+    type_text(&mut h, "FAR");
+    assert_eq!(draft_of(&mut h).rows.last().unwrap().name, "FAR");
+}
+
+/// Escape with a row menu open closes the menu and keeps the cell edit and its typed value.
+#[test]
+fn pin_table_escape_closes_the_row_menu_before_the_edit() {
+    let (mut h, _) = table_harness();
+    let key = draft_of(&mut h).rows[0].key;
+    draft_of(&mut h).begin_edit(key, 2);
+    h.run();
+    type_text(&mut h, "CLK");
+    h.get_by_role(egui::Role::TextInput).click_secondary();
+    h.run();
+    assert!(h.query_by_label("Insert pin below").is_some(), "the row menu opened");
+    assert_eq!(draft_of(&mut h).editing, Some((key, 2)), "a right-click in the editor keeps the edit");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.query_by_label("Insert pin below").is_none(), "Escape closed the menu");
+    let draft = draft_of(&mut h);
+    assert_eq!((draft.editing, draft.rows[0].name.as_str()), (Some((key, 2)), "CLK"), "the edit and its text stay");
+}
+
 /// One click on a choice value opens its list, and one click on an option changes the pin.
 #[test]
 fn pin_table_choice_cell_opens_its_list_on_the_first_click() {
