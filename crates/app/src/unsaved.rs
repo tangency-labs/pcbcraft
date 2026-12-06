@@ -109,6 +109,10 @@ impl PcbApp {
         } else if self.files.dirty(&self.session) {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
             self.dialog = Dialog::SaveChanges(Then::Close);
+        } else if let Some(dirty_tab) = self.tabs.first_dirty_inactive() {
+            self.swap_to_tab(dirty_tab);
+            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
+            self.dialog = Dialog::SaveChanges(Then::Close);
         } else {
             self.carry_on(Then::Close, ctx);
         }
@@ -184,7 +188,7 @@ impl PcbApp {
                 ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             }
             Then::New => self.start_new_project(),
-            Then::CloseProject => self.unload_project(),
+            Then::CloseProject => self.close_active_tab_now(),
             Then::NewBoard => self.start_new_project_in(crate::editor_view::Workspace::Board),
             Then::Open => self.pick_project_file(ctx),
             #[cfg(not(target_arch = "wasm32"))]
@@ -199,7 +203,7 @@ impl PcbApp {
 
     /// Retire the saved location and document bindings after the save decision has completed.
     /// Independent library and manufacturing panes use the existing project replacement path.
-    fn unload_project(&mut self) {
+    pub(super) fn unload_project_to_home(&mut self) {
         self.checkpoint_arrangements();
         self.arrangements.release_project();
         self.session.close_project();

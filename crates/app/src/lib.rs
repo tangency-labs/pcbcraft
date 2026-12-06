@@ -97,6 +97,7 @@ mod sheet_split;
 mod sheet_text;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
+mod tabs;
 mod unsaved;
 mod window_commands;
 mod wire_cleanup;
@@ -431,6 +432,7 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,
+    tabs: tabs::ProjectTabs,
     library_editors: library_editors::Editors,
     pending_part_navigation: Option<u64>,
     part_updates: Vec<part_documents::DependencyUpdate>,
@@ -1266,16 +1268,21 @@ impl PcbApp {
     /// The version and bug report are shown when the app bar has space, and About from 380 points.
     /// Disabling application actions leaves the integrated native window controls available.
     fn app_bar(&mut self, ui: &mut Ui, actions_enabled: bool) {
+        self.tabs.sync_active(self.session.project().is_some());
         let project = self.project_title();
         let title = project.as_ref().map(|(name, dirty)| (name.as_str(), *dirty));
+        let tab_views = self.tabs.bar_items(&self.session, &self.files);
+        let tab_selected = if self.home { None } else { self.tabs.active_index() };
+        let mut tab_actions = Vec::new();
         let mut picked = Utilities::default();
         let mut home = false;
         let assistant = self.assistant_toolbar();
         let update = self.update_version_owned();
-        shell::app_bar(
+        let integrated = self.integrated_titlebar;
+        shell::app_bar_with_tabs(
             ui,
             title,
-            self.integrated_titlebar,
+            integrated,
             actions_enabled,
             |ui| home = menu::quick_action(ui, MenuIcon::Home, "Home", "", true).clicked(),
             |ui| {
@@ -1298,13 +1305,18 @@ impl PcbApp {
                     }
                 }
             },
-            |_| {},
+            |ui| {
+                let items: Vec<shell::ProjectTabItem<'_>> =
+                    tab_views.iter().map(|tab| shell::ProjectTabItem { name: &tab.name, dirty: tab.dirty, place: "" }).collect();
+                tab_actions = shell::project_tabs(ui, &items, tab_selected, integrated);
+            },
             |ui, width| picked = utilities(ui, width, assistant, update.as_deref()),
         );
         self.apply_utilities(ui.ctx(), picked);
         if home {
             self.show_home();
         }
+        self.apply_project_tab_actions(ui.ctx(), tab_actions);
     }
 
     /// Snapshot the offer before the app bar borrows the app for its file actions.

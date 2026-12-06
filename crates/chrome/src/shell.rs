@@ -1,10 +1,28 @@
 //! The parts of the window around the canvas: app bar, status bar, dialogs.
 
-use egui::{Align, Frame, Label, Layout, Margin, RichText, Sense, Shape, Stroke, Ui, UiBuilder, vec2};
+use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Shape, Stroke, Ui, UiBuilder, vec2};
+use solidcraft_ui_kit as kit;
 
 use crate::{fonts, theme::Tokens, titlebar};
 
 pub use crate::titlebar::resize_window_edges;
+
+/// One open project tab shown in the application top bar.
+pub struct ProjectTabItem<'a> {
+    pub name: &'a str,
+    pub dirty: bool,
+    pub place: &'a str,
+}
+
+/// User actions emitted by the top-bar project tab strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectTabAction {
+    Select(usize),
+    Close(usize),
+    Reorder { from: usize, to: usize },
+    New,
+    Maximize,
+}
 
 /// Lay out the brand, Home button, file and history actions, project title, and right-side utilities.
 /// Pass the project name and whether it has unsaved edits, or `None` for the empty workspace.
@@ -26,12 +44,53 @@ pub fn app_bar(
     tabs: impl FnOnce(&mut Ui),
     utilities: impl FnOnce(&mut Ui, f32),
 ) {
+    app_bar_inner(ui, project, true, integrated, actions_enabled, home, actions, tabs, utilities);
+}
+
+/// Lay out the top bar with the multi-tab project strip instead of a static project title.
+/// Compact widths still preserve the unsaved marker when tabs cannot fit.
+#[allow(clippy::too_many_arguments)]
+pub fn app_bar_with_tabs(
+    ui: &mut Ui,
+    project: Option<(&str, bool)>,
+    integrated: bool,
+    actions_enabled: bool,
+    home: impl FnOnce(&mut Ui),
+    actions: impl FnOnce(&mut Ui),
+    tabs: impl FnOnce(&mut Ui),
+    utilities: impl FnOnce(&mut Ui, f32),
+) {
+    app_bar_inner(ui, project, false, integrated, actions_enabled, home, actions, tabs, utilities);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn app_bar_inner(
+    ui: &mut Ui,
+    project: Option<(&str, bool)>,
+    show_title: bool,
+    integrated: bool,
+    actions_enabled: bool,
+    home: impl FnOnce(&mut Ui),
+    actions: impl FnOnce(&mut Ui),
+    tabs: impl FnOnce(&mut Ui),
+    utilities: impl FnOnce(&mut Ui, f32),
+) {
     let t = Tokens::get();
+    let head_radius = if titlebar::is_maximized(ui) {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius { nw: t.radius_md, ne: t.radius_md, sw: 0, se: 0 }
+    };
     egui::Panel::top("chrome_app_bar")
         .exact_size(t.control_height + t.space_6)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::new().fill(t.app_bar).inner_margin(Margin::symmetric(t.space_8 as i8, t.space_2 as i8)))
+        .frame(
+            Frame::new()
+                .fill(t.app_bar)
+                .corner_radius(head_radius)
+                .inner_margin(Margin::symmetric(t.space_8 as i8, t.space_2 as i8)),
+        )
         .show(ui, |ui| {
             egui::MenuBar::new()
                 .style(move |style: &mut egui::Style| {
@@ -78,29 +137,157 @@ pub fn app_bar(
                     let marker_room = if dirty { t.space_6 } else { 0.0 };
                     let drag_room = if integrated { (room - marker_room).clamp(0.0, t.space_12) } else { 0.0 };
                     let title_room = (room - drag_room - if compact { 0.0 } else { t.space_8 }).max(0.0);
-                    if !compact && title_room > t.space_24 {
+                    if show_title && !compact && title_room > t.space_24 {
                         let title = project_title(ui, name, dirty, project.is_some(), title_room, t);
                         if integrated {
                             titlebar::drag_area(ui, title, "project");
                         }
                         ui.separator();
-                    } else if dirty && title_room >= marker_room {
+                    } else if dirty && ((!show_title && compact) || (show_title && (compact || title_room <= t.space_24))) && title_room >= marker_room
+                    {
                         let (rect, _) = ui.allocate_exact_size(vec2(title_room.min(t.space_12), t.control_height), Sense::hover());
                         unsaved_marker(ui, rect, t);
                     }
                     let mut tabs_area = ui.available_rect_before_wrap();
                     tabs_area.max.x = (controls_left - drag_room).max(tabs_area.left());
-                    ui.scope_builder(UiBuilder::new().id_salt("arrangements").max_rect(tabs_area), |ui| {
-                        ui.set_clip_rect(tabs_area.intersect(ui.clip_rect()));
-                        ui.add_enabled_ui(actions_enabled, tabs);
-                    });
+                    let mut tabs_used_right = tabs_area.left();
+                    if !compact && tabs_area.width() > t.space_24 {
+                        let inner = ui.scope_builder(UiBuilder::new().id_salt("arrangements").max_rect(tabs_area), |ui| {
+                            ui.set_clip_rect(tabs_area.intersect(ui.clip_rect()));
+                            ui.add_enabled_ui(actions_enabled, tabs);
+                        });
+                        tabs_used_right = inner.response.rect.right().max(tabs_area.left());
+                    }
                     if integrated {
                         let mut gap = ui.available_rect_before_wrap();
+                        gap.min.x = gap.min.x.max(tabs_used_right);
                         gap.max.x = controls_left;
                         titlebar::drag_area(ui, gap, "gap");
                     }
                 });
         });
+}
+
+/// Draw the rounded project tab strip with `+` (new tab) and `×` (close tab) in the top bar.
+/// Publishes stable live MCP targets for each tab, close button, overflow list and new-tab button.
+pub fn project_tabs(ui: &mut Ui, tabs: &[ProjectTabItem<'_>], selected: Option<usize>, title_bar: bool) -> Vec<ProjectTabAction> {
+    use kit::app_bar::{self, DocTab, TabAction, TabHandles, TabStrip};
+    let t = Tokens::get();
+    let mut palette = solidcraft_theme::Tokens::get();
+    palette.app_bar_text = t.text;
+    palette.app_bar_tab_active = t.app_bar_tab;
+    palette.app_bar_hover = t.hover;
+    palette.app_bar_hover_strong = t.hover;
+    let _palette = solidcraft_theme::scoped_panel_tokens(palette);
+    let rect = ui.available_rect_before_wrap();
+    if !rect.is_positive() {
+        return Vec::new();
+    }
+    let mut strip = TabStrip {
+        tabs: tabs.iter().map(|tab| DocTab { name: tab.name, list_name: tab.name, dirty: tab.dirty, place: tab.place, ..Default::default() }).collect(),
+        selected: selected.unwrap_or(0),
+        shown_selected: selected,
+        pop_out: false,
+        title_bar,
+        double_click_renames: false,
+        rename: None,
+        menu: &[app_bar::TabMenuRow {
+            id: "close",
+            label: "Close",
+            key_on_selected: "",
+            needs_others: false,
+            needs_local_view: false,
+            needs_remote_view: false,
+            icon: "",
+            accent: None,
+            heading: false,
+            separator_before: false,
+            children: &[],
+            checked: false,
+            disabled_tip: None,
+        }],
+        close_name: "Close tab",
+        close_tip: "Close tab",
+        more_tip: "Open tabs",
+        new_tip: "New tab",
+        id: ui.make_persistent_id("project_tabs"),
+        handles: TabHandles {
+            tab: "project-tab:",
+            close: "project-close:",
+            more: "project-tabs-more",
+            new: "project-tab-new",
+            rename: "project-tab-rename",
+            menu_row: "project-tab-menu:",
+            more_row: "project-tab-more:",
+            view: "",
+            view_close: "",
+            view_new: "",
+            view_more: "",
+            view_collapse: "",
+            switcher: "",
+            file_drop: "",
+        },
+        views_as_tabs: false,
+        switcher_always: false,
+        clear_view_tabs: false,
+        view_text: app_bar::ViewText::default(),
+        view_menu: &[],
+        view_right_row: "",
+        view_rename_row: "",
+        view_rename: None,
+        plus_menu: &[],
+        layout_menu: &[],
+        view_layout: None,
+        layout_current: "",
+        layout_tip: "",
+        layout_fill: "",
+        layout_fill_heading: "",
+        switcher_menu: &[],
+        tear_off_below: 0.0,
+    };
+    let events = app_bar::tabs(ui, &mut strip, rect, rect.left(), rect.right());
+    let mut used_right = rect.left();
+    for (index, tab) in tabs.iter().enumerate() {
+        if let Some(close_response) = ui.ctx().read_response(ui.scope_id().with(("doc_close", index))) {
+            crate::automation::publish(ui, &close_response, format!("project-close:{index}"));
+        }
+        if let Some(response) = ui.ctx().read_response(ui.scope_id().with(("doc_tab", index))) {
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, ui.is_enabled(), selected == Some(index), tab.name));
+            crate::automation::publish(ui, &response, format!("project-tab:{index}"));
+            if selected == Some(index) && tab.dirty {
+                let marker_rect = egui::Rect::from_center_size(
+                    egui::pos2((response.rect.right() - 26.0).max(response.rect.left() + 4.0), response.rect.center().y),
+                    vec2(t.space_8, t.space_8),
+                );
+                let marker = ui.interact(marker_rect, ui.scope_id().with("unsaved_project_tab"), Sense::hover());
+                marker.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Unsaved changes"));
+                marker.on_hover_text("Unsaved changes");
+            }
+            used_right = used_right.max(response.rect.right());
+        }
+    }
+    if let Some(new_response) = ui.ctx().read_response(ui.scope_id().with("doc_new")) {
+        new_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "New tab"));
+        crate::automation::publish(ui, &new_response, "project-tab-new");
+        used_right = used_right.max(new_response.rect.right() + t.space_4);
+    }
+    if used_right > rect.left() {
+        let used = egui::Rect::from_min_max(rect.min, egui::pos2(used_right.min(rect.right()), rect.max.y));
+        ui.allocate_rect(used, Sense::hover());
+    }
+    let mut actions = Vec::new();
+    for action in events {
+        match action {
+            TabAction::Select(index) => actions.push(ProjectTabAction::Select(index)),
+            TabAction::Close(index) => actions.push(ProjectTabAction::Close(index)),
+            TabAction::Menu { tab, id } if id == "close" => actions.push(ProjectTabAction::Close(tab)),
+            TabAction::Reorder { from, to } => actions.push(ProjectTabAction::Reorder { from, to }),
+            TabAction::New => actions.push(ProjectTabAction::New),
+            TabAction::Maximize => actions.push(ProjectTabAction::Maximize),
+            _ => {}
+        }
+    }
+    actions
 }
 
 /// Draw the prototype's routed P mark and product name using the current theme.
