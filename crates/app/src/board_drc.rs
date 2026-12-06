@@ -2,14 +2,17 @@
 //! markers, and a status summary. Running the check never edits the project.
 use egui::{Rect, Ui};
 pub(crate) mod jobs;
-use pcbcraft_chrome::{properties, shell, units, workspace};
+use pcbcraft_chrome::{automation, properties, shell, units, workspace};
 use pcbcraft_engine::{
     board::{
+        clipboard::BoardSelection,
         drc::{CheckSource, Kind, Report},
-        view::BoardTarget,
+        view::{BoardTarget, BoardView},
     },
     schematic::Point,
 };
+use std::collections::BTreeSet;
+use uuid::Uuid;
 
 /// The last check this view ran, with the revision and board it describes.
 #[derive(Debug)]
@@ -53,7 +56,9 @@ impl Default for Drc {
 /// What a person did in the card this frame.
 pub(super) enum Action {
     None,
-    /// Center on a current finding and reveal its linked parts using the reported item IDs.
+    /// Select and frame a current finding's objects in the view that owns the card, or center
+    /// on its representative point when none has bounded geometry. Linked schematic parts are
+    /// revealed from the reported item IDs.
     Focus {
         at: Point,
         board: BoardTarget,
@@ -68,6 +73,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::ZoneNetUnavailable => "Zone net unavailable",
         Kind::ZoneDisconnected => "Disconnected zone island",
         Kind::ZoneFillUnavailable => "Zone fill unavailable",
+        Kind::ZoneFabrication => "Zone fill not writable to Gerber",
         Kind::NetClassConflict => "Conflicting net-class rules",
         Kind::ViaNetUnresolved => "Unresolved via net",
         Kind::UnsupportedNetClasses => "Unsupported net-class rules",
@@ -191,8 +197,11 @@ impl Drc {
     }
 
     /// Float the results card inside `area`. Current findings can be focused; stale ones remain
-    /// readable without navigating to obsolete objects. Run again requests a fresh check.
-    pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit) -> Action {
+    /// readable without navigating to obsolete objects. Run again requests a fresh check. Each
+    /// listed finding publishes the live target `board_drc:{view}:finding:{index}`, where `view`
+    /// is the owning view and `index` the row's position in the displayed report; a stale row's
+    /// target is disabled.
+    pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, view: crate::ViewId) -> Action {
         if !self.open {
             self.rect = Rect::NOTHING;
             return Action::None;
@@ -250,7 +259,9 @@ impl Drc {
             egui::ScrollArea::vertical().id_salt("board_drc_list").max_height(320.).show(ui, |ui| {
                 for (index, violation) in report.violations.iter().enumerate() {
                     let text = format!("{} · {}", label(violation.kind), violation.message);
-                    if ui.add_enabled(current, egui::Button::selectable(self.focus == Some(index), text)).clicked() {
+                    let row = ui.add_enabled(current, egui::Button::selectable(self.focus == Some(index), text));
+                    automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
+                    if row.clicked() {
                         self.focus = Some(index);
                         action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                     }
@@ -273,11 +284,103 @@ impl Drc {
     }
 }
 
+/// Resolve a finding's reported addresses on `board` into an editing selection. Footprint IDs,
+/// pads and mechanical openings select their owning footprint; track, via, zone and board
+/// graphic UUIDs select those objects. Unknown or malformed addresses, and arc tracks, which are
+/// not individually selectable, are skipped, so a finding never selects unrelated objects.
+fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
+    let mut selection = BoardSelection::default();
+    let mut ids = BTreeSet::new();
+    for item in items {
+        let owner = item.split_once(':').map_or(item.as_str(), |(owner, _)| owner);
+        // A canonical placement lookup, without resolving footprint geometry.
+        if board.footprint_locked(owner).is_some() {
+            selection.footprints.insert(owner.to_owned());
+        } else if let Ok(id) = Uuid::parse_str(item) {
+            ids.insert(id);
+        }
+    }
+    if ids.is_empty() {
+        return selection;
+    }
+    selection.tracks = board.tracks().iter().map(|track| track.id).filter(|id| ids.contains(id)).collect();
+    selection.vias = board.vias().iter().map(|via| via.id).filter(|id| ids.contains(id)).collect();
+    selection.zones = board.zones().iter().map(|zone| zone.id).filter(|id| ids.contains(id)).collect();
+    selection.drawings = board.drawings_for_ids(&ids).into_iter().map(|drawing| drawing.id).collect();
+    selection
+}
+
+impl crate::PcbApp {
+    /// Select a finding's objects in the active board view, which owns the results card, and
+    /// frame them with Zoom to selection's margin and zoom limits. The editable selection keeps
+    /// only what the view's selection filters allow, with the click path's status hint naming any
+    /// excluded categories; framing and the report highlight still cover every object. When none of them has bounded
+    /// geometry on the board, center on the finding's representative point instead. While a
+    /// canvas tool owns the view the selection is left to that tool and only the camera moves.
+    /// Peer views keep their cameras. A result that is out of date, addresses another board or
+    /// was replaced is refused with a status message, leaving the camera and selection alone.
+    /// The project, its revision and history never change.
+    pub(super) fn focus_drc_finding(&mut self, at: Point, board: BoardTarget, index: usize) {
+        let source = self.views.active.id();
+        let resolved = match (
+            self.views.active.board.target == Some(board),
+            self.session.project().and_then(|project| project.board_view(board)),
+            self.views.active.board.drc.finding_items(&self.session, board, index),
+        ) {
+            (true, Some(view), Some(items)) => finding_selection(items, view),
+            _ => {
+                self.message = Some("This check is out of date. Run it again to inspect the finding.".into());
+                return;
+            }
+        };
+        if !crate::board_clipboard::busy(&self.views.active.board)
+            && let Some(view) = self.session.project().and_then(|project| project.board_view(board))
+        {
+            // Framing and the highlight cover the whole finding; editing honours the filters.
+            let mut editable = resolved.clone();
+            let filters = self.views.active.filters;
+            let excluded = filters.retain_board(view, &mut editable);
+            self.select_board_items(editable);
+            self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
+        }
+        // The report highlight replaces the selection broadcast, so peers do not follow it.
+        self.views.probe_drc_finding(source, board, index, &self.session);
+        let camera = &mut self.views.active.camera;
+        let framed =
+            self.session.project().and_then(|project| project.board_view(board)).is_some_and(|view| camera.zoom_to_board_selection(view, &resolved));
+        if !framed {
+            camera.center_on(at);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pcbcraft_engine::Session;
     use serde_json::json;
+    /// Reported addresses select only objects that exist on the board: unknown placements,
+    /// malformed text and unknown UUIDs are skipped rather than matched to something else.
+    #[test]
+    fn finding_addresses_select_only_existing_objects() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let top =
+            session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id.to_string();
+        let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_080_000, y_nm: 0 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let track = board.tracks()[0].id;
+        let items = [track.to_string(), "footprint-999:1".into(), "not-an-address".into(), Uuid::from_u128(1).to_string()];
+        let selection = finding_selection(&items, board);
+        assert_eq!(selection, BoardSelection { tracks: BTreeSet::from([track]), ..Default::default() });
+        assert!(finding_selection(&[], board).is_empty());
+    }
+
     /// Checks for separate views never share a completion generation or a report slot.
     #[test]
     fn independent_views_replacements_stale_edits_and_focus_cancellation() {
