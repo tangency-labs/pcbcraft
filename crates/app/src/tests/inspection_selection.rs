@@ -533,7 +533,7 @@ fn pad_inspection_uses_shape_contours() {
         pcbcraft_engine::board::definition::PadShape::Oval,
         pcbcraft_engine::board::definition::PadShape::RoundedRectangle,
     ] {
-        pad.shape = shape;
+        pad.shape = shape.clone();
         pad.corner_radius_nm = 50_000;
         assert!(pad.contains_point(pad.center));
         for coordinate in [i64::MIN, i64::MAX] {

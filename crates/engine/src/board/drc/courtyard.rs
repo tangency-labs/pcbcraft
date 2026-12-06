@@ -10,7 +10,7 @@
 //! or self-intersecting polygons are unsupported. Their combined bounds keep the previous
 //! conservative comparison, and such a finding says that it is conservative. Footprints without
 //! courtyard graphics are not checked.
-use super::{Kind, Violation};
+use super::{BoardView, CopperKeepouts, Findings, Kind, Restriction, Violation};
 use crate::{
     board::{definition::GraphicPurpose, view::FootprintView},
     schematic::Point,
@@ -52,6 +52,46 @@ impl Courtyard {
         }
         let all = polygons.iter().map(|polygon| polygon.bounds).fold(unsupported, |all, b| join(all, Some(b)))?;
         Some(Self { id: footprint.id.clone(), bottom: footprint.bottom, bounds: all, polygons, unsupported })
+    }
+
+    /// A placement restriction uses the courtyard on the component's mounting face.
+    /// Its owner may occupy the area itself.
+    pub(super) fn check_rule_areas(&self, view: BoardView<'_>, keepouts: &CopperKeepouts, found: &mut Findings) {
+        if !keepouts.has(Restriction::Footprints) {
+            return;
+        }
+        let Some(setup) = view.setup() else { return };
+        let mut position = setup.copper_stack();
+        let Some(layer) = (if self.bottom { position.last() } else { position.next() }) else { return };
+        use crate::board::geometry::Contour;
+        let layers = [layer.layer];
+        let mut seen = std::collections::BTreeSet::new();
+        let exact = self.polygons.iter().map(|polygon| (Contour::polygon(polygon.points.clone().into(), 0), false));
+        let conservative = self.unsupported.and_then(|[x, y, x2, y2]| {
+            (x < x2 && y < y2).then(|| {
+                let corners = [(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+                (Contour::quadrilateral(corners), true)
+            })
+        });
+        for (contour, conservative) in exact.chain(conservative) {
+            for hit in keepouts.matches(&contour, &layers, Restriction::Footprints, Some(&self.id)) {
+                match hit {
+                    Ok((owner, name)) if seen.insert((owner, name)) => found.push(Violation {
+                        kind: Kind::RuleArea,
+                        message: if conservative {
+                            format!("Courtyard bounds overlap {name}; unsupported courtyard geometry is compared conservatively.")
+                        } else {
+                            format!("Footprint courtyard overlaps {name}.")
+                        },
+                        at: Point { x_nm: (self.bounds[0] + self.bounds[2]) / 2, y_nm: (self.bounds[1] + self.bounds[3]) / 2 },
+                        items: vec![owner.into(), self.id.clone()],
+                        nets: Vec::new(),
+                    }),
+                    Err(message) => BoardView::rule_area_error(message, found),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Report the pair when same-side courtyards overlap. An exact interior overlap of

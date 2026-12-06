@@ -101,11 +101,12 @@ impl Search {
         });
         Self { future, progress }
     }
-    /// Own the drag input across cooperative host steps, just like a route gesture.
-    pub(in crate::board) fn drag(query: Arc<ClearanceQuery>, ends: Vec<crate::board::track::Ends>, mode: Mode) -> Self {
+    /// Own the drag input across cooperative steps. Cursor drags also check
+    /// that their motion did not pass across a stationary trace.
+    pub(in crate::board) fn drag(query: Arc<ClearanceQuery>, ends: Vec<crate::board::track::Ends>, mode: Mode, cursor_drag: bool) -> Self {
         let progress = Arc::new(AtomicUsize::new(0));
         let counter = progress.clone();
-        let future = Box::pin(async move { shove::drag(&query, ends, mode, mode.default_probe_budget(), counter).await });
+        let future = Box::pin(async move { shove::drag(&query, ends, mode, cursor_drag, mode.default_probe_budget(), counter).await });
         Self { future, progress }
     }
     /// Exact probes completed so far, independent of host scheduling frequency.
