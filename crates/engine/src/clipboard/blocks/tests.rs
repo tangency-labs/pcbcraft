@@ -627,7 +627,10 @@ fn flat_block_keeps_mixed_anchored_bus_members_and_isolates_disjoint_same_prefix
 /// Build a native symbol source containing one published lifecycle assertion for adoption tests.
 fn lifecycle_fixture() -> (crate::library::sources::Documents, crate::library::sources::lifecycle::Assertion) {
     use crate::authoring::{Item, Kind as DraftKind, publishing};
-    use crate::library::sources::{Key, Kind, Reference, lifecycle};
+    use crate::library::{
+        parts::Reference,
+        sources::{Key, Kind, lifecycle},
+    };
 
     let manifest = publishing::new_library("block-lifecycle", "Block lifecycle", "MIT OR Apache-2.0").unwrap();
     let native = publishing::prepare(Arc::new(Item::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();

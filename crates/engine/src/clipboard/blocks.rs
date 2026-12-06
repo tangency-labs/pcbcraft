@@ -3,13 +3,7 @@
 //! independent editable schematic objects with fresh identities and isolated local nets while
 //! retaining exposed hierarchical interfaces.
 use super::{Fragment, IntentScope, PasteOptions, allocate, hierarchy_objects, invalid, validate_candidate};
-use crate::{
-    CommandError, Project, Session,
-    hierarchy::model::SheetSymbol,
-    schematic::Point,
-    selection::Selection,
-    sheets::{SchematicSheet, SheetTarget},
-};
+use crate::{CommandError, Project, Session, SheetTarget, hierarchy::SheetSymbol, schematic::Point, selection::Selection, sheets::SchematicSheet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
