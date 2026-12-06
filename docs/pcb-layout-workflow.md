@@ -41,7 +41,7 @@ both PCB Layout and the 3D viewer for that layer.
 | Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment and whole-shape edits | Draw |
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
-| Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with a results card and canvas markers, board summary when nothing is selected | Analyze, Properties |
+| Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
 | Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
 | View | Mirrored bottom view, layer visibility and colors | View › Navigate › Flip view, Layers |
 
@@ -65,7 +65,9 @@ available and otherwise the project-wide logical graph; names are display text,
 not the identity used to compare memberships. DRC checks the board without editing
 it. A `pcb.check_design` request can override the fixed defaults for that run. Short
 findings include sorted copper references and the involved component-terminal keys,
-grouped by snapshot-local net index. Those indices must not be used as saved bindings.
+grouped by snapshot-local net index. Unconnected findings carry the same `nets` entry
+for their one net, and the message names it, such as "Unrouted connection on net GND".
+Those indices must not be used as saved bindings.
 
 ### Set up the board
 

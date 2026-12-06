@@ -98,6 +98,60 @@ isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
 grants access to this window until you disable the connection or close the app.
 
+The editor answers most requests within two seconds. Work it runs on a background
+worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
+prepared copper edits, `pcb.apply_footprint_revision` and `schematic.complete_packages`.
+The copied configuration passes `--wait 630`, so the client outlasts that wait. If such a job
+has not started applying its result when the wait ends, the reply is `cancelled` with the wait
+in `details.wait_s`, and nothing changed. A job that was already applying its result when the
+wait ended is allowed to finish, so a later `no_reply` from the client does not mean nothing
+changed: inspect the project before retrying. Any other request that runs out of time closes
+without a reply, which the client reports as `no_reply`, because it may already have run.
+When you start the bridge yourself, with `--connect` or `--connection-file`, pass
+`--wait 630` too: with a shorter wait, a long design check can end in `no_reply` before the
+editor answers.
+
+Large Board Setup Preview and Apply requests work with an updated native editor and
+CLI. The CLI switches automatically when the complete request does not fit the
+legacy 64 KiB first frame. For these requests, pass `inspect: false` and inspect
+separately after Apply. The editor authenticates the small first frame before
+accepting a body of at most 16 MiB, with one large Setup request in progress per
+app. Preview and Apply still use their ordinary revision and review-token
+checks, and Apply is one Undo step. Older editors refuse this transfer; use an
+updated editor or a headless session. The CLI never retries an edit after a lost
+reply.
+
+### Start a local connection from the command line
+
+For a script that needs the desktop editor, reserve a new connection file path
+in a private local directory. With `MCP_CONNECTION` set to that path, launch the
+editor.
+
+```sh
+pcbcraft --live-mcp-connection-file "$MCP_CONNECTION" path/to/project.pc
+```
+
+Once the file appears, start the CLI bridge in a separate process with its
+standard input and output connected to your MCP client.
+
+```sh
+pcbcraft-cli mcp --connection-file "$MCP_CONNECTION"
+```
+
+The editor waits for the requested project to open before publishing the file.
+Omit the project path to connect to the Home window.
+If opening the project or creating the private file fails, the connection stays
+off. PCBcraft never replaces an existing connection file.
+
+The file contains the ephemeral loopback port and a credential that allows local
+clients to inspect and edit the project and control editor windows. The flag
+applies only to the current launch. **Help (?) → Connect AI assistants… →
+Disable connection** revokes the credential and removes the file. Closing the
+editor normally does the same. If a crash leaves a stale file, remove it before
+reusing the path.
+
+### Editing through live MCP
+
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
 `inspect_project` to get R1's symbol ID and the current revision. Call `execute`
 with `schematic.move_symbol` and pass the ID as `symbol`, coordinates as integer
@@ -119,9 +173,12 @@ the selected symbol origins, net-label anchors and wire vertices, snapped so gri
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
 
-`schematic.set_symbol_fields` applies reference, value and optional `rotation`,
-`x_nm` and `y_nm` together as one revision-checked undo step, matching the schematic
-Properties inspector. Omitted placement fields retain their values. Coordinates
+`schematic.set_symbol_fields` applies `reference`, `value`, `rotation`, `x_nm`
+and `y_nm` together as one revision-checked undo step, matching the schematic
+Properties inspector. Each is optional and an omitted one retains its value, so
+`{symbol, value, expected_revision}` changes only the value. A request that names
+none of `reference`, `value`, `designator_locked`, `metadata`, `field_layout`,
+`rotation`, `x_nm` or `y_nm` is refused with `invalid_params`. Coordinates
 are integer nanometres; GUI unit suffixes are converted before the same command
 validation runs. Position changes retain attached wires and use the ordinary
 exact-contact rules, with optional `auto_heal`. A failed field or contact check
@@ -173,7 +230,41 @@ preview and other gated document/presentation commands still refuse that dialog.
 Inspection remains available; separate `ui.*` automation uses its own input lifecycle.
 `file.abandon` can release a stalled open or KiCad import without waiting for the file job.
 `inspect_editor` reports `text_editing`, `dialog_open` and `file_operation` so
-clients can identify the state holding input. Its `file` object gives
+clients can identify the state holding input. Its `dialog` field is null when no
+dialog is open, otherwise `{"kind", "title", "window", "dismiss"}`: a stable
+snake_case `kind` (such as `rename_project`, `preferences` or `save_as`), the
+dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
+draws it, and `dismiss`, a named UI target that cancels or closes the dialog
+without applying it. `title` is omitted for dialogs whose heading depends on their
+state. Every dialog reports `dismiss` except `add_library`, an anchored action menu
+that Escape (`ui.key`) or a click outside closes, and `kicad_import` while it loads:
+UI input waits for the file job, so that report gives `abandon_operation`, the
+`file.operation.id` to pass to `file.abandon` instead. The target exists only while
+the dialog is drawn; the completed and failed import reports name
+`file:import:kicad:close`. Simple app-owned dialogs, such as Rename Project, About, the paste
+options, Rules, Board Rules and Board setup, name their buttons
+`dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
+`dialog:rename_project:ok`) beside the generic `button:<label>` names. Dialogs bound
+to a view, sheet, board object or library document report their own scoped Cancel,
+such as `sheet_edit:<view>:<command>:<sheet>:cancel`, `routing_size:<view>:width:cancel`
+or `pin_remap:<document>:cancel`, so the target is unique while it is drawn. A few
+dismiss targets do more than close: `copper_pour`'s cancels the running pour and
+removes derived copper until the next explicit pour, as **Remove Pours** does
+(outlines, revision and history are unchanged),
+`board_color` and `agent` return to the Rules or Preferences dialog they came from,
+and `library_pin_table` reports `pin_table:<document>:discard` while its
+discard question replaces the footer. The Add agent form keeps its fields and Save
+disabled for automated input; only its Cancel accepts it. A command refused while the
+editor is held fails with `unavailable`, a message naming the blocker and
+`details.blocker`: `dialog` (with `details.dialog`, the same object as
+inspection), `file_operation` or `project_action` (a save decision or project
+close in progress). A refusal for another reason that comes first, such as an
+inline text edit in progress, has its own message and no `details.blocker`, even
+while a dialog is open. To recover from a dialog, `ui.click` its `dismiss` target, or
+find the dialog's controls with `ui.handles` for `window`, then retry the command. The
+refusal for the Add library menu says to press Escape in its window, and the refusal
+for a loading import names `file.abandon` with its operation ID.
+Its `file` object gives
 the open project's saved `location` (`path` and `format`), the
 running `operation` (`id`, `kind` and known `destination`) and the `last`
 result (`id`, `operation`, `status` `succeeded`/`failed`/`cancelled`/`abandoned`, `path`,
@@ -219,6 +310,12 @@ inspection is too large, use visible Cancel or send an addressed Cancel with kno
 routing fields and `inspect:false`. Disconnect does not roll back a captured review
 or an applied edit, and cannot guarantee delivery of a returned error.
 
+`library.read_symbol` reads one symbol definition's pins, drawings and default
+field placement, either from a loaded library record or from a placed symbol's
+definition pinned in the open project. It keeps its reply with `inspect:false`
+and changes nothing; see
+[reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
+
 It also lists presentation commands, marked `"scope": "window"`, which run through
 the same handlers as the editor's own controls without editing the project, its
 revision or undo history. `file.save` and `file.save_as` change the unsaved
@@ -234,17 +331,20 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | Commands | Matching control |
 |---|---|
 | `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
-| `view.fit`, `view.center`, `view.zoom` | **Fit**, Browser centering and wheel zoom |
+| `view.fit`, `view.center`, `view.zoom` | **Fit** works in 3D Render and keeps the current orientation. Centering and percentage zoom apply to 2D canvases. |
 | `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects; fails when the view has nothing selected |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
-| `app.set_render_board` | **Browse…** in 3D render. Takes the view ID and a board UUID from the open project. |
-| `app.board_image` | In a 3D render pane, enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status. |
+| `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
+| `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
+| `view.set_render_card` | Collapse or expand the `browser`, `layers` or `visibility_filters` card in the addressed render pane. |
+| `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
+| `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
 | `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
-| `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step |
-| `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer. Edits that join two nets are refused |
+| `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` |
+| `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer, and the result lists those tracks in `dragged_tracks`, also with `inspect: false` ([dragged tracks](automation/board-commands.md#footprint-moves-and-dragged-tracks)). A live reply over the 16 MiB limit is refused with `cap_exceeded` before the move; retry with `inspect: false`. Edits that join two nets are refused |
 | `pcb.set_footprint_reference_offset` | Move the reference of a placed footprint. `offset` is a local `{x_nm, y_nm}` displacement from the library default. A zero offset restores that default |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
 | `pcb.delete_footprints` | Delete the addressed board placements atomically; retain schematic components and pinned physical assignments for re-placement |
@@ -257,6 +357,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
+| `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node` or `dual-led`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
 | `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
 | `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open or KiCad import, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens or imports may still be running before abandoning is refused |
 
@@ -275,9 +376,10 @@ Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason.
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
-`ui.window`, `ui.resize` and queued pointer, keyboard, text and wheel input
-through `execute`. See [UI automation](automation/ui-automation.md) for named targets,
-window-local coordinates, window sizes, completion tickets and cancellation.
+`ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
+wheel input through `execute`. `ui.screenshot` returns a PNG of the main window or one
+of its views as MCP image content. See [UI automation](automation/ui-automation.md) for named targets,
+window-local coordinates, window sizes, screenshots, completion tickets and cancellation.
 These calls interact with ordinary controls, including dialogs, and may author
 edits or reach file controls. Headless sessions cannot run them.
 
@@ -328,6 +430,15 @@ requested current. The command is read-only, works headless and live, and
 keeps its report with `inspect: false`. See
 [Track current capacity](pcb/track-capacity.md) for the method, sources and
 net resolution.
+
+`pcb.analyze_voltage_drop` accumulates the DC drop from a source pad to load
+pads over one addressed net's routed tree, with request-local currents and
+temperature rise, via barrels bounded by the published plating range, zones as
+ideal nodes, and branch currents resolved under both bounds. Parallel copper,
+zone crossings, mid-arc contacts and unspecified thickness are explicit
+statuses with reasons; the read-only, versioned report is identical headless
+and live. See [DC voltage drop](pcb/voltage-drop.md) for the method, sources
+and net resolution.
 
 ## MCP reference
 
