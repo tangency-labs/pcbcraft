@@ -22,8 +22,8 @@ struct Placement {
     size: Option<Vec2>,
     /// The current press began on a control inside the title band, so it must not move the card.
     blocked: bool,
-    /// Where the card was drawn in the latest pass.
-    card: Rect,
+    /// Where the card was drawn in the latest pass; `None` until it has been drawn.
+    card: Option<Rect>,
 }
 
 /// Clamp a card on one axis of the `lo..hi` viewport span.
@@ -126,7 +126,7 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
                 outside_click = Some(response);
             }
         }
-        placement.card = card;
+        placement.card = Some(card);
         if placement.size != Some(card.size()) {
             placement.size = Some(card.size());
             ctx.request_discard("movable dialog size changed");
@@ -144,7 +144,7 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
 /// The card rectangle drawn for dialog `id` in the latest pass, if it has been shown.
 #[cfg(test)]
 pub(crate) fn card_rect(ctx: &Context, id: Id) -> Option<Rect> {
-    ctx.data(|data| data.get_temp::<Placement>(id.with("movable_modal"))).map(|placement| placement.card)
+    ctx.data(|data| data.get_temp::<Placement>(id.with("movable_modal"))).and_then(|placement| placement.card)
 }
 
 #[cfg(test)]
