@@ -3551,7 +3551,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_classes::REMOVE,
         title: "Remove Net Class",
-        summary: "Remove an unbound project class, or explicitly rebind every current/historical assignment atomically.",
+        summary: "Remove a net class or rebind its references. Rebinding updates every current and retained assignment atomically; dry_run lists references without editing.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -3634,7 +3634,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::SET_CLASSES,
         title: "Set Net Classes",
-        summary: "Replace a net's complete class set in one undoable transaction. Edits promote eligible derived targets; previews require a registered net. An empty set removes assignments.",
+        summary: "Replace a net's class set in one undo step. Edits promote eligible derived targets; previews require a registered net. An empty set removes assignments.",
         params: &[
             EXPECTED_REVISION,
             Param {
@@ -3655,7 +3655,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::SET_CLASSES_BULK,
         title: "Set Net Classes in Bulk",
-        summary: "Replace complete class sets on registered nets in one undoable transaction. One invalid target refuses the whole command.",
+        summary: "Replace class sets on registered nets in one step. Undoable; one invalid target refuses the whole command.",
         params: &[
             EXPECTED_REVISION,
             Param {
@@ -3692,7 +3692,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::FIND_CLASS_CANDIDATES,
         title: "Find Net Class Candidates",
-        summary: "Preview authored net names matching a case-sensitive `*`/`?` pattern and return targets and current classes for explicit edits with nets.set_properties.",
+        summary: "Find authored nets matching a `*`/`?` pattern. Matching is case-sensitive and returns targets and current classes for explicit edits.",
         params: &[Param {
             name: "pattern",
             kind: ParamKind::GlobPattern,
@@ -3763,7 +3763,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: part_groups::REMOVE,
         title: "Remove Part Group",
-        summary: "Remove an unused part group or explicitly rebind every membership to another group in one undo step.",
+        summary: "Remove a part group or rebind its members. Runs in one undo step; dry_run lists references without editing.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "group", kind: ParamKind::ClassId, required: true, summary: "Stable part-group UUID from inspection" },
@@ -3780,7 +3780,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: part_groups::SET_GROUPS,
         title: "Set Part-Instance Groups",
-        summary: "Replace a part instance's complete group set in one undoable step. An empty set removes its memberships.",
+        summary: "Replace a part instance's group set in one step. Undoable; an empty set removes its memberships.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "part_instance", kind: ParamKind::Text, required: true, summary: "Stable part-instance ID from project inspection" },
@@ -3791,7 +3791,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: part_groups::SET_GROUPS_BULK,
         title: "Set Part-Instance Groups in Bulk",
-        summary: "Replace complete group sets on part instances in one undoable step. One invalid target refuses the whole command.",
+        summary: "Replace group sets on part instances in one step. Undoable; one invalid target refuses the whole command.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "part_instances", kind: ParamKind::PartGroupAssignments, required: true, summary: "Complete part_instance/groups entries" },
@@ -3812,7 +3812,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: part_groups::FIND_GROUP_CANDIDATES,
         title: "Find Part-Group Candidates",
-        summary: "List part instances whose named optional part field has a value matching a case-sensitive `*`/`?` pattern, with addresses and complete group sets for part_instances.set_groups. Saves nothing.",
+        summary: "Find part instances whose field matches a `*`/`?` pattern. Matches a named optional part field case-sensitively and returns addresses and complete group sets for part_instances.set_groups. Saves nothing.",
         params: &[
             Param {
                 name: "field",

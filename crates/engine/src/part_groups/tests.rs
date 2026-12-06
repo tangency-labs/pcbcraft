@@ -15,7 +15,7 @@ mod candidates;
 
 /// Apply a revision-checked command exactly as GUI and MCP callers do.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
-    if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
+    if !matches!(command, "project.new" | "project.rename" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(session.revision());
     }
     session.apply(command, &params).unwrap();
