@@ -10,6 +10,8 @@ use std::sync::Arc;
 mod annotation_review;
 mod app_workspace;
 mod arrangements;
+mod assembly_export;
+mod assembly_variants;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
@@ -353,6 +355,10 @@ enum Dialog {
     KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
+    /// A board's named assembly variants and the parts each one fits.
+    Variants(Box<assembly_variants::Table>),
+    /// The build a BOM export describes: Base (empty) or a variant ID.
+    BomExport(String),
     AddLibrary(Option<String>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
@@ -2939,6 +2945,8 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
+            Dialog::Variants(table) => self.variants_dialog(ctx, table),
+            Dialog::BomExport(build) => self.bom_export_dialog(ctx, build),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),
@@ -3363,13 +3371,13 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some(Ok(board_outputs::Outcome::Saved(_))) => self.file_notice = Some("Saved fabrication ZIP".into()),
+            Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some(Ok(board_outputs::Outcome::DownloadRequested)) => {
-                self.file_notice = Some("Requested fabrication ZIP download; check your browser".into());
+            Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
+                self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
-            Some(Ok(board_outputs::Outcome::Cancelled)) | None => {}
-            Some(Err(error)) => self.message = Some(error),
+            Some((_, Ok(board_outputs::Outcome::Cancelled))) | None => {}
+            Some((_, Err(error))) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]
