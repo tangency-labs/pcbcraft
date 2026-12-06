@@ -29,6 +29,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
+            | fanout::FANOUT_PADS
     )
 }
 
@@ -212,6 +213,7 @@ pub struct CopperEditJob {
     relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
+    fanout: Option<fanout::Planning>,
     merge_report_budget: usize,
     report: Option<Value>,
     work: usize,
@@ -390,6 +392,7 @@ impl Session {
             relation_groups: None,
             unroute: None,
             merge: None,
+            fanout: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             work: 0,
@@ -545,6 +548,44 @@ impl CopperEditJob {
         Ok(false)
     }
 
+    /// Prepare the shared clearance query, then plan the fan-out in bounded units (one per
+    /// candidate spot) so the host can cancel between batches. Hand an applied candidate to the
+    /// shared contact and class-rule phases; a preview or an edit with nothing to apply
+    /// finishes here with its report.
+    fn advance_fanout(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if self.fanout.is_none() {
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Fan-out obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            let source = &self.context.source;
+            self.fanout = Some(fanout::Planning::new(source.snapshot.clone(), source.target(), query, self.params.clone()));
+            return Ok(false);
+        }
+        let Some(planning) = self.fanout.as_mut() else { return Ok(false) };
+        let prepared = planning.step(budget);
+        self.work = planning.completed();
+        let Some(prepared) = prepared else { return Ok(false) };
+        self.fanout = None;
+        let source = &self.context.source;
+        let fanout::Prepared { candidate, added, report } = prepared?;
+        self.candidate = candidate.map(Arc::new);
+        self.added = added;
+        self.report = Some(report);
+        if let Some(candidate) = &self.candidate {
+            let view = candidate.board_view(source.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+            crate::board::footprint_rule_area::refuse_added_copper(view, &self.added)?;
+        } else {
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        self.phase = 1;
+        self.work = 0;
+        Ok(false)
+    }
+
     /// Captured source authority; the host also owns and validates its input generation.
     pub fn source(&self) -> &Source {
         &self.context.source
@@ -553,6 +594,9 @@ impl CopperEditJob {
     pub fn progress(&self) -> Progress {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == fanout::FANOUT_PADS && self.phase == 0 {
+            return Progress { stage: "Planning fan-out", completed: self.work, total: self.work.saturating_add(1) };
         }
         if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
@@ -793,6 +837,9 @@ impl CopperEditJob {
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return self.advance_merge(budget);
+        }
+        if self.command == fanout::FANOUT_PADS && self.phase == 0 {
+            return self.advance_fanout(budget);
         }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
             return self.advance_drag(budget);

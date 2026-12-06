@@ -75,6 +75,8 @@ impl DraggedTracks {
 }
 
 pub(crate) mod chains;
+pub mod fanout;
+pub use fanout::FANOUT_PADS;
 mod locks;
 mod merge;
 pub mod preparation;

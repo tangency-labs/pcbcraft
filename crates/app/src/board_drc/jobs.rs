@@ -786,6 +786,157 @@ mod native {
             assert_eq!(session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
             assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
         }
+        /// Two 0402 parts with pad 1 on 3V3 and pad 2 on GND, GND and 3V3 planes on the inner
+        /// layers of a four-layer 20 mm board, and unconnected copper across every via spot below
+        /// the first part's pad 2. Returns that part's footprint ID.
+        fn blocked_fanout_board(s: &mut pcbcraft_engine::Session) -> String {
+            use pcbcraft_engine::board::setup::LayerPurpose;
+            use serde_json::{Value, json};
+            fn run(s: &mut pcbcraft_engine::Session, command: &str, mut params: Value) {
+                params["expected_revision"] = json!(s.revision());
+                s.apply(command, &params).unwrap();
+            }
+            s.apply("project.new", &json!({"create_board":true})).unwrap();
+            let package = s.project().unwrap().footprint_catalog().into_iter().find(|p| p.id == "resistor-0402").unwrap();
+            for index in 0..2 {
+                run(s, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":index * 20_000_000,"y_nm":0}));
+            }
+            let components: Vec<String> = s.project().unwrap().components().map(|c| c.id()).collect();
+            for (index, component) in components.iter().enumerate() {
+                run(
+                    s,
+                    pcbcraft_engine::ASSIGN_FOOTPRINT,
+                    json!({"component":component,"library":package.library,"definition":package.id,
+                        "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+                );
+                run(s, pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":index as i64 * 4_000_000,"y_nm":0}));
+            }
+            for symbol in 0..2 {
+                for (terminal, name) in [(0, "3V3"), (1, "GND")] {
+                    let project = s.project().unwrap();
+                    let at = project.terminal_position(project.symbols()[symbol].terminals()[terminal]).unwrap();
+                    run(s, pcbcraft_engine::net_labels::ADD, json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+                }
+            }
+            run(s, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4,"resolve_existing_footprints":true}));
+            run(s, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+            let target = s.project().unwrap().board_target().unwrap();
+            let layers = s.project().unwrap().board_view(target).unwrap().layers();
+            let named = |name: &str| layers.iter().find(|layer| layer.name == name).unwrap().id;
+            let (top, inner1, inner2) = (named("Top"), named("Inner 1"), named("Inner 2"));
+            let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+            let corners =
+                |half: i64| json!([{"x_nm":-half,"y_nm":-half},{"x_nm":half,"y_nm":-half},{"x_nm":half,"y_nm":half},{"x_nm":-half,"y_nm":half}]);
+            run(s, pcbcraft_engine::ADD_DRAWING, json!({"layer":outline,"points":corners(10_000_000),"closed":true}));
+            for (layer, name) in [(inner1, "GND"), (inner2, "3V3")] {
+                let registry = s.project().unwrap().inspect_net_registry().unwrap();
+                let row = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap().clone();
+                run(s, "pcb.add_zone", json!({"layer":layer,"target":{"kind":"derived","anchor":row["anchor"]},"points":corners(9_000_000)}));
+            }
+            let view = s.project().unwrap().board_view(target).unwrap();
+            let footprint = view.footprints().find(|f| f.position.x_nm == 0).unwrap();
+            let pad = footprint.pads.iter().find(|p| p.number == "2").unwrap().center;
+            let id = footprint.id.to_string();
+            let mut points = Vec::new();
+            for row in 0..64i64 {
+                let y_nm = pad.y_nm + 600_000 + row * 100_000;
+                let (left, right) = (json!({"x_nm":pad.x_nm - 500_000,"y_nm":y_nm}), json!({"x_nm":pad.x_nm + 500_000,"y_nm":y_nm}));
+                points.extend(if row % 2 == 0 { [left, right] } else { [right, left] });
+            }
+            run(s, pcbcraft_engine::ADD_TRACKS, json!({"layer":top,"width_nm":150_000,"points":points}));
+            id
+        }
+
+        /// A native fan-out worker cancelled during candidate search acknowledges promptly
+        /// and releases its permit, and a second copper request then runs to completion. The
+        /// pad is blocked over the full 5 mm reach, the worst case for one pad.
+        #[test]
+        fn native_fanout_worker_cancels_during_planning_and_frees_the_worker() {
+            use std::time::{Duration, Instant};
+            struct Gated {
+                job: CopperEditJob,
+                planning: Option<(mpsc::SyncSender<usize>, Receiver<()>)>,
+            }
+            impl Work for Gated {
+                type Output = <CopperEditJob as Work>::Output;
+                type Source = <CopperEditJob as Work>::Source;
+                fn source(&self) -> &Self::Source {
+                    Work::source(&self.job)
+                }
+                fn progress(&self) -> CheckProgress {
+                    Work::progress(&self.job)
+                }
+                /// Until the gate has fired, advance one unit at a time and park once at least
+                /// one candidate spot has been planned and the job is still unfinished; later
+                /// batches run normally.
+                fn step(&mut self, budget: usize) -> bool {
+                    let Some((entered, release)) = self.planning.take() else { return Work::step(&mut self.job, budget) };
+                    loop {
+                        if Work::step(&mut self.job, 1) {
+                            panic!("fan-out finished before the gate could park it during candidate search");
+                        }
+                        let progress = self.job.progress();
+                        if progress.stage == "Planning fan-out" && progress.completed > 0 {
+                            entered.send(progress.completed).unwrap();
+                            release.recv_timeout(Duration::from_secs(5)).unwrap();
+                            return false;
+                        }
+                    }
+                }
+                fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+                    Work::take_output(&mut self.job)
+                }
+            }
+            let _lock = TEST_LOCK.lock().unwrap();
+            let mut session = pcbcraft_engine::Session::default();
+            let footprint = blocked_fanout_board(&mut session);
+            let target = session.project().unwrap().board_target().unwrap();
+            let before = session.snapshot().unwrap();
+            let revision = session.revision();
+            let params = serde_json::json!({"board":target.board,"pads":[{"footprint":footprint,"pad":"2"}],"direction":"down",
+                "max_reach_nm":5_000_000,"expected_revision":revision});
+            let job = session.prepare_copper_edit(pcbcraft_engine::FANOUT_PADS, &params).unwrap();
+            let (entered_tx, entered) = mpsc::sync_channel(1);
+            let (release, release_rx) = mpsc::sync_channel(1);
+            let mut running = Running::start(Request { id: 1, job: Gated { job, planning: Some((entered_tx, release_rx)) } });
+            let planned = entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!((1..101).contains(&planned), "{planned}");
+            assert!(running.poll().is_none());
+            let cancelled = Instant::now();
+            running.cancel();
+            release.send(()).unwrap();
+            let completion = loop {
+                if let Some(done) = running.poll() {
+                    break done;
+                }
+                assert!(cancelled.elapsed() < Duration::from_secs(1));
+                std::thread::yield_now();
+            };
+            let acknowledged = cancelled.elapsed();
+            assert!(matches!(completion.report, Ok(None)));
+            drop(running);
+            assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
+            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!(session.revision(), revision);
+
+            // A second copper request on the same session starts and finishes on a fresh worker.
+            let layer = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|l| l.name == "Bottom").unwrap().id;
+            let track = serde_json::json!({"layer":layer,"width_nm":250_000,"points":[{"x_nm":-8_000_000,"y_nm":8_000_000},{"x_nm":-7_000_000,"y_nm":8_000_000}],"expected_revision":revision});
+            let started = Instant::now();
+            let job = session.prepare_copper_edit(pcbcraft_engine::ADD_TRACKS, &track).unwrap();
+            let mut running = Running::start(Request { id: 2, job });
+            let completion = loop {
+                if let Some(done) = running.poll() {
+                    break done;
+                }
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            };
+            let second = started.elapsed();
+            session.commit_copper_edit(completion.report.unwrap().unwrap().unwrap()).unwrap();
+            assert!(session.revision() > revision);
+            eprintln!("FANOUT_CANCEL after {planned} candidates: acknowledged {acknowledged:?}; second request completed {second:?}");
+        }
         /// Excess native work is refused without spawning a third worker or waiting.
         #[test]
         fn native_worker_capacity_is_bounded() {
