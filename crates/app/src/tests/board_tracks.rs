@@ -2509,9 +2509,9 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     assert!(h.query_by_label_contains("Narrow view:").is_none(), "narrow-view hint clears after widening");
 }
 
-/// Focusing a bare-footprint courtyard overlap finding on hidden Bottom copper and Back courtyard
-/// frames the footprints, shows the read-only hidden-layer cue in stackup/group order, and leaves
-/// layer visibility and project state untouched.
+/// Focusing a bare-footprint courtyard overlap finding with hidden Bottom copper and default-hidden
+/// Back courtyard / Back fabrication graphics frames the footprints, shows the read-only
+/// hidden-layer cue in stackup/group order, and leaves layer visibility and project state untouched.
 #[test]
 fn drc_bare_footprint_courtyard_overlap_shows_read_only_hidden_layer_cue() {
     let mut h = routable();
@@ -2535,7 +2535,9 @@ fn drc_bare_footprint_courtyard_overlap_shows_read_only_hidden_layer_cue() {
     finish_drc(&mut h);
     let bottom = layer_named(&h, "Bottom");
     let back_courtyard = layer_named(&h, "Back courtyard");
-    h.state_mut().views.active.board.hidden_layers.insert(back_courtyard);
+    let back_fabrication = layer_named(&h, "Back fabrication");
+    assert!(h.state().views.active.board.hidden_layers.contains(&back_courtyard), "courtyard starts hidden by default");
+    assert!(h.state().views.active.board.hidden_layers.contains(&back_fabrication), "fabrication starts hidden by default");
     h.state_mut().views.active.board.hidden_layers.insert(bottom);
     h.state_mut().views.active.camera.center_on(Point { x_nm: -150_000_000, y_nm: -150_000_000 });
     h.run();
@@ -2557,8 +2559,8 @@ fn drc_bare_footprint_courtyard_overlap_shows_read_only_hidden_layer_cue() {
     assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "focus never auto-unhides layers");
     assert_eq!(state(&h), before, "focus edits nothing");
     assert!(
-        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom, Back courtyard.").is_some(),
-        "bare footprint cue lists hidden copper and courtyard layers in stackup/group order"
+        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom, Back courtyard, Back fabrication.").is_some(),
+        "bare footprint cue lists hidden copper, courtyard, and fabrication layers in stackup/group order"
     );
 }
 
