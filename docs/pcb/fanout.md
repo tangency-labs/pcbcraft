@@ -5,6 +5,10 @@ pad it adds one straight stub on the pad's layer, from the pad centre to a new
 through via, in one Undo step. It is a shared command, available in headless
 and live MCP; there is no canvas tool yet.
 
+In the live editor the command runs in the background copper-edit job. It plans
+one candidate via spot per work unit, so cancelling a long request stops between
+candidates instead of after every pad.
+
 Address the pads in one of two ways:
 
 - `pads`: a list of `{"footprint":"footprint-7","pad":"2"}` addresses, handled

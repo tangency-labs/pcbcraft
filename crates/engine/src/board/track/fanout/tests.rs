@@ -284,3 +284,69 @@ fn net_filter_length_counts_characters() {
     assert!(validate_nets(&json!(["界".repeat(256)])).is_ok());
     assert!(validate_nets(&json!(["界".repeat(257)])).is_err());
 }
+
+/// Pad lands must enclose their anchor, so no command builds a pad whose centre lies off its
+/// copper; this check guards that invariant for the stub, which starts at the pad centre. A stub
+/// that does not touch the pad's copper is blocked as `stub_misses_pad` before any other check,
+/// while the same via reached from the pad centre is clear.
+#[test]
+fn a_stub_that_misses_its_pad_is_blocked() {
+    let (s, footprints) = decoupling_board();
+    let v = view(&s);
+    let query = s.clearance_query_with_rules(v.target, &json!({})).unwrap();
+    let planner = Planner::new(&query, v).unwrap();
+    let index = planner.pads[&format!("{}:2", footprints[0])][0];
+    let (center, layer) = (query.objects()[index].at, query.objects()[index].layers[0]);
+    let at = Point { x_nm: center.x_nm + 2_000_000, y_nm: center.y_nm + 2_000_000 };
+    let via = Contour::capsule(at, at, 300_000.);
+    let check = |start: Point| {
+        let stub = Contour::segment(start, at, 200_000).unwrap();
+        planner.check(v, &[], index, layer, at, &via, &stub, 0).unwrap().map(|block| block.rule)
+    };
+    assert_eq!(check(center), None);
+    assert_eq!(check(Point { x_nm: center.x_nm, y_nm: at.y_nm }), Some("stub_misses_pad"));
+}
+
+/// Unconnected copper across every spot below a pad: a serpentine of overlapping 0.15 mm
+/// segments from 0.6 mm to 6.9 mm below the pad centre, 1 mm wide.
+fn block_below(s: &mut Session, pad: Point) {
+    let top = copper(s)[0];
+    let mut points = Vec::new();
+    for row in 0..64i64 {
+        let y_nm = pad.y_nm + 600_000 + row * 100_000;
+        let (left, right) = (json!({"x_nm":pad.x_nm - 500_000,"y_nm":y_nm}), json!({"x_nm":pad.x_nm + 500_000,"y_nm":y_nm}));
+        points.extend(if row % 2 == 0 { [left, right] } else { [right, left] });
+    }
+    run(s, crate::ADD_TRACKS, json!({"layer":top,"width_nm":150_000,"points":points}));
+}
+
+/// Planning yields once per candidate spot, so the copper-edit job returns to its host, which
+/// may cancel, between candidates rather than after the whole request. A pad blocked over the
+/// full 5 mm reach takes 101 planning units, and dropping the job part-way changes nothing.
+#[test]
+fn fanout_planning_yields_between_candidates() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let pad = pad_center(&s, &footprints[0], "2");
+    block_below(&mut s, pad);
+    let params = json!({"board":b,"pads":[{"footprint":footprints[0],"pad":"2"}],"direction":"down",
+        "max_reach_nm":MAX_REACH_NM,"dry_run":true,"expected_revision":s.revision()});
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut job = s.prepare_copper_edit(FANOUT_PADS, &params).unwrap();
+    let mut planned = 0;
+    while !job.step(1) {
+        let progress = job.progress();
+        if progress.stage == "Planning fan-out" {
+            planned = planned.max(progress.completed);
+        }
+    }
+    assert_eq!(planned, 101);
+    assert!(job.take_result().unwrap().is_some());
+
+    let mut job = s.prepare_copper_edit(FANOUT_PADS, &params).unwrap();
+    while job.progress().stage != "Planning fan-out" || job.progress().completed < 50 {
+        assert!(!job.step(1));
+    }
+    drop(job);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}

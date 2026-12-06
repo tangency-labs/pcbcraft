@@ -13,6 +13,13 @@ use crate::board::{
     geometry::Contour,
     setup::LayerPurpose,
     view::BoardTarget,
+    work::yield_unit,
+};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
 };
 
 #[cfg(test)]
@@ -319,10 +326,11 @@ impl<'q> Planner<'q> {
     }
 
     /// Plan one pad: refuse it with a reason, or stage its stub and via for later pads to see.
+    /// Yields one work unit per candidate spot, so a cancelled job stops between candidates.
     /// When candidates were tried but no candidate centre lies inside any inner-layer zone of the
     /// pad's net, the refusal is `plane_out_of_reach`; otherwise a fully blocked pad is
     /// `no_free_spot` with the first candidate's blocker.
-    fn plan(&mut self, view: BoardView<'_>, request: &Request, footprint: &str, number: &str) -> Result<Result<Fanned, Value>, CommandError> {
+    async fn plan(&mut self, view: BoardView<'_>, request: &Request, footprint: &str, number: &str) -> Result<Result<Fanned, Value>, CommandError> {
         let refuse = |reason: &str, message: String| Ok(Err(json!({"reason":reason,"message":message})));
         let name = format!("{footprint}:{number}");
         let Some(objects) = self.pads.get(&name).cloned() else {
@@ -387,6 +395,7 @@ impl<'q> Planner<'q> {
                 let at = Point { x_nm: grid(center.x_nm as f64 + unit[0] * distance), y_nm: grid(center.y_nm as f64 + unit[1] * distance) };
                 offset += STEP_NM;
                 tried = true;
+                yield_unit().await;
                 plane_in_reach |= planes.iter().any(|&zone| view.zones()[zone].contains(at));
                 let via_contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
                 let stub_contour = Contour::segment(center, at, width_nm)?;
@@ -542,8 +551,9 @@ fn direction_name(direction: [i64; 2]) -> &'static str {
 /// candidate board. Earlier accepted stubs and vias are obstacles for later pads. A preview,
 /// an all-or-nothing request with a refused pad, or a request with no accepted pad returns no
 /// candidate. The report names each fanned pad's via and stub, and each refused pad's reason;
-/// created IDs are reported only when the edit is applied.
-pub(super) fn prepare(project: &Project, target: BoardTarget, query: &ClearanceQuery, params: &Value) -> Result<Prepared, CommandError> {
+/// created IDs are reported only when the edit is applied. Each candidate spot is one yielded
+/// work unit.
+async fn prepare(project: &Project, target: BoardTarget, query: &ClearanceQuery, params: &Value) -> Result<Prepared, CommandError> {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let mut planner = Planner::new(query, view)?;
     if planner.outline.polygons.is_empty() {
@@ -556,7 +566,7 @@ pub(super) fn prepare(project: &Project, target: BoardTarget, query: &ClearanceQ
     let mut fanned = Vec::new();
     let mut refused = Vec::new();
     for (footprint, number) in &request.pads {
-        match planner.plan(view, &request, footprint, number)? {
+        match planner.plan(view, &request, footprint, number).await? {
             Ok(done) => fanned.push(done),
             Err(mut refusal) => {
                 let (net, net_id) = planner.net_identity(footprint, number);
@@ -614,6 +624,38 @@ pub(super) fn prepare(project: &Project, target: BoardTarget, query: &ClearanceQ
     board.tracks = tracks;
     board.vias = vias;
     Ok(Prepared { candidate: Some(next), added, report })
+}
+
+/// Own the snapshot and prepared query while the copper-edit job advances fan-out planning in
+/// bounded units. Dropping it cancels the remaining planning without producing a candidate.
+pub(super) struct Planning {
+    work: Pin<Box<dyn Future<Output = Result<Prepared, CommandError>> + Send>>,
+    completed: usize,
+}
+
+impl Planning {
+    /// Capture only owned inputs; the first planning unit runs when polled.
+    pub(super) fn new(snapshot: Arc<Project>, target: BoardTarget, query: Arc<ClearanceQuery>, params: Arc<Value>) -> Self {
+        Self { work: Box::pin(async move { prepare(&snapshot, target, &query, &params).await }), completed: 0 }
+    }
+
+    /// Consume at most `budget` units (candidate spots), keeping planning state between calls.
+    /// Returns the result once planning finishes.
+    pub(super) fn step(&mut self, budget: usize) -> Option<Result<Prepared, CommandError>> {
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..budget {
+            match self.work.as_mut().poll(&mut context) {
+                Poll::Ready(result) => return Some(result),
+                Poll::Pending => self.completed = self.completed.saturating_add(1),
+            }
+        }
+        None
+    }
+
+    /// Candidate spots tried so far.
+    pub(super) fn completed(&self) -> usize {
+        self.completed
+    }
 }
 
 impl Session {

@@ -147,6 +147,7 @@ pub struct CopperEditJob {
     builder: Option<IslandBuilder>,
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
+    fanout: Option<fanout::Planning>,
     merge_report_budget: usize,
     report: Option<Value>,
     work: usize,
@@ -289,6 +290,7 @@ impl Session {
             builder: None,
             unroute: None,
             merge: None,
+            fanout: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             work: 0,
@@ -408,18 +410,29 @@ impl CopperEditJob {
         Ok(false)
     }
 
-    /// Plan the fan-out once the shared clearance query is ready, then hand an applied
-    /// candidate to the shared contact and class-rule phases. A preview or an edit with
-    /// nothing to apply finishes here with its report.
+    /// Prepare the shared clearance query, then plan the fan-out in bounded units (one per
+    /// candidate spot) so the host can cancel between batches. Hand an applied candidate to the
+    /// shared contact and class-rule phases; a preview or an edit with nothing to apply
+    /// finishes here with its report.
     fn advance_fanout(&mut self, budget: usize) -> Result<bool, CommandError> {
-        let query = match self.context.replacement_source.try_lock() {
-            Ok(mut pending) => pending.step(budget)?,
-            Err(TryLockError::WouldBlock) => return Ok(false),
-            Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Fan-out obstacle preparation failed.".into())),
-        };
-        let Some(query) = query else { return Ok(false) };
+        if self.fanout.is_none() {
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Fan-out obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            let source = &self.context.source;
+            self.fanout = Some(fanout::Planning::new(source.snapshot.clone(), source.target(), query, self.params.clone()));
+            return Ok(false);
+        }
+        let Some(planning) = self.fanout.as_mut() else { return Ok(false) };
+        let prepared = planning.step(budget);
+        self.work = planning.completed();
+        let Some(prepared) = prepared else { return Ok(false) };
+        self.fanout = None;
         let source = &self.context.source;
-        let fanout::Prepared { candidate, added, report } = fanout::prepare(&source.snapshot, source.target(), &query, &self.params)?;
+        let fanout::Prepared { candidate, added, report } = prepared?;
         self.candidate = candidate.map(Arc::new);
         self.added = added;
         self.report = Some(report);
