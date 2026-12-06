@@ -813,7 +813,7 @@ mod native {
             id
         }
 
-        /// A native fan-out worker cancelled once planning has started acknowledges promptly
+        /// A native fan-out worker cancelled during candidate search acknowledges promptly
         /// and releases its permit, and a second copper request then runs to completion. The
         /// pad is blocked over the full 5 mm reach, the worst case for one pad.
         #[test]
@@ -821,7 +821,7 @@ mod native {
             use std::time::{Duration, Instant};
             struct Gated {
                 job: CopperEditJob,
-                planning: Option<(mpsc::SyncSender<()>, Receiver<()>)>,
+                planning: Option<(mpsc::SyncSender<usize>, Receiver<()>)>,
             }
             impl Work for Gated {
                 type Output = <CopperEditJob as Work>::Output;
@@ -831,16 +831,22 @@ mod native {
                 fn progress(&self) -> CheckProgress {
                     Work::progress(&self.job)
                 }
-                /// Run the real batch; park once, after the first batch that enters planning.
+                /// Until the gate has fired, advance one unit at a time and park once at least
+                /// one candidate spot has been planned and the job is still unfinished; later
+                /// batches run normally.
                 fn step(&mut self, budget: usize) -> bool {
-                    let done = Work::step(&mut self.job, budget);
-                    if self.job.progress().stage == "Planning fan-out"
-                        && let Some((entered, release)) = self.planning.take()
-                    {
-                        entered.send(()).unwrap();
-                        release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let Some((entered, release)) = self.planning.take() else { return Work::step(&mut self.job, budget) };
+                    loop {
+                        if Work::step(&mut self.job, 1) {
+                            panic!("fan-out finished before the gate could park it during candidate search");
+                        }
+                        let progress = self.job.progress();
+                        if progress.stage == "Planning fan-out" && progress.completed > 0 {
+                            entered.send(progress.completed).unwrap();
+                            release.recv_timeout(Duration::from_secs(5)).unwrap();
+                            return false;
+                        }
                     }
-                    done
                 }
                 fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
                     Work::take_output(&mut self.job)
@@ -858,7 +864,8 @@ mod native {
             let (entered_tx, entered) = mpsc::sync_channel(1);
             let (release, release_rx) = mpsc::sync_channel(1);
             let mut running = Running::start(Request { id: 1, job: Gated { job, planning: Some((entered_tx, release_rx)) } });
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            let planned = entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!((1..101).contains(&planned), "{planned}");
             assert!(running.poll().is_none());
             let cancelled = Instant::now();
             running.cancel();
@@ -893,7 +900,7 @@ mod native {
             let second = started.elapsed();
             session.commit_copper_edit(completion.report.unwrap().unwrap().unwrap()).unwrap();
             assert!(session.revision() > revision);
-            eprintln!("FANOUT_CANCEL acknowledged {acknowledged:?}; second request completed {second:?}");
+            eprintln!("FANOUT_CANCEL after {planned} candidates: acknowledged {acknowledged:?}; second request completed {second:?}");
         }
         /// Excess native work is refused without spawning a third worker or waiting.
         #[test]
