@@ -614,9 +614,11 @@ fn is_the_folder_made(recorded: Option<&str>, opened: Option<&str>) -> bool {
 
 /// Capture the destination, check that a chosen folder is empty, then write every document
 /// through that handle and its subfolders' handles. A folder this call made is opened through
-/// `parent` and refused unless it still has the identity recorded when it was made. Success
-/// also requires the destination and every subfolder written to still sit at their paths. Each entry this call creates is recorded
-/// in `rollback` before the next fallible step, so the caller can remove it on failure. All
+/// `parent` and refused unless it still has the identity recorded when it was made. Newly
+/// created subfolders must pass the same check before receiving documents. Success also
+/// requires the destination and every subfolder written to still sit at their paths. Each
+/// entry this call creates is recorded in `rollback` before the next fallible step, so the
+/// caller can remove it on failure. All
 /// handles opened here are closed on return, before the caller removes anything. `parent` is
 /// the held handle of the folder containing the destination when this call made it, and is
 /// synced last; it is `None` for a chosen existing folder.
@@ -667,13 +669,25 @@ fn populate(documents: &Documents, destination: &Path, parent: Option<&super::bo
                 None => {
                     checkpoint("make", part)?;
                     // Only a folder this call's own create made is ours to remove later.
-                    if folder.make_dir(part).map_err(|e| e.to_string())? {
-                        Created::record(rollback, &folder, part, true, super::bound::entry_identity(&folder, part))?;
+                    let created_identity = if folder.make_dir(part).map_err(|e| e.to_string())? {
+                        let identity = super::bound::entry_identity(&folder, part);
+                        let created_identity = identity.as_ref().ok().cloned();
+                        Created::record(rollback, &folder, part, true, identity)?;
                         checkpoint("sync", part)?;
                         folder.sync().map_err(|e| e.to_string())?;
-                    }
+                        created_identity
+                    } else {
+                        None
+                    };
                     checkpoint("open", part)?;
                     let child = folder.child(part, false).map_err(|e| e.to_string())?.ok_or("A library subfolder disappeared")?;
+                    if let Some(recorded) = created_identity.as_deref()
+                        && !is_the_folder_made(Some(recorded), child.identity().ok().as_deref())
+                    {
+                        return Err(format!(
+                            "Library subfolder {walked} was replaced or could not be identified before any documents were written into it"
+                        ));
+                    }
                     folders.insert(walked.clone(), child.clone());
                     child
                 }
@@ -983,8 +997,8 @@ mod installation_tests {
         }
     }
 
-    /// When the opened folder's identity cannot be read, creation stops before any document
-    /// is written and removes the folder it made (#826 review).
+    /// When a newly created folder's opened identity cannot be read, no documents are
+    /// written into it, and rollback leaves the destination available for a retry.
     #[test]
     fn an_unidentifiable_new_folder_gets_no_documents() {
         struct Allow;
@@ -993,28 +1007,29 @@ mod installation_tests {
                 crate::bound::DENY_IDENTITY.with(|deny| deny.set(false));
             }
         }
-        let root = tempfile::tempdir().unwrap();
-        let destination = root.path().join("library");
-        let _allow = Allow;
-        let created = std::rc::Rc::new(std::cell::Cell::new(false));
-        {
+        for (folder, document) in [("", "library.json"), ("symbols", "resistor.json")] {
+            let root = tempfile::tempdir().unwrap();
+            let destination = root.path().join("library");
+            let allow = Allow;
+            let created = std::rc::Rc::new(std::cell::Cell::new(false));
             let seen = std::rc::Rc::clone(&created);
-            let _hook = Hook::set(move |step, name| {
-                if (step, name) == ("open", "") {
+            let hook = Hook::set(move |step, name| {
+                if (step, name) == ("open", folder) {
                     crate::bound::DENY_IDENTITY.with(|deny| deny.set(true));
                 }
-                if step == "create" {
+                if (step, name) == ("create", document) {
                     seen.set(true);
                 }
                 Ok(())
             });
             let error = install_bundle(&bundle(), &destination).unwrap_err();
             assert!(error.contains("could not be identified") && !error.contains("remains"), "{error}");
+            assert!(!created.get(), "creation of {document} was attempted");
+            assert!(entries(root.path()).is_empty(), "{:?}", entries(root.path()));
+            drop(hook);
+            drop(allow);
+            install_bundle(&bundle(), &destination).unwrap();
         }
-        assert!(!created.get(), "no document creation was attempted");
-        crate::bound::DENY_IDENTITY.with(|deny| deny.set(false));
-        assert!(entries(root.path()).is_empty(), "{:?}", entries(root.path()));
-        install_bundle(&bundle(), &destination).unwrap();
     }
 
     /// A subfolder moved out of the library after documents were written into it fails the
