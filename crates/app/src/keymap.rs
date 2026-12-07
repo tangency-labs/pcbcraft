@@ -605,14 +605,16 @@ impl Keymap {
 
     /// Whether the pressed `key` + `modifiers` runs `id`. Precedence: an exact binding of `id`
     /// always matches; on macOS (`mac`) physical Control without Command never matches a binding
-    /// ([`Self::matches_mods`]). Otherwise `Shift+Plus`/`Shift+Equals` match a `"Plus"` binding,
-    /// and then, only in [`MatchMode::Logical`] or [`MatchMode::AnyModifier`] and only when the
-    /// pressed chord is neither reserved nor held exactly by a clashing action
+    /// ([`Self::matches_mods`]). A clashing exact holder of the pressed chord
     /// ([`Self::has_clashing_exact_binding`]; actions in `ignore` and, for a library-editor
-    /// action, actions inactive in the definition editors do not count), the event matches after
-    /// dropping extra modifiers: `Logical` drops `Alt` and/or `Shift`; `AnyModifier` also drops
-    /// `Ctrl`/`Cmd`. On macOS a physical Control press spells no bindable chord, so no exact
-    /// holder blocks that fallback. [`MatchMode::Exact`] stops after the exact and `Plus` checks.
+    /// action, actions inactive in the definition editors do not count) wins over both
+    /// fallbacks below. Unless such a holder exists, `Shift+Plus`/`Shift+Equals` match a
+    /// `"Plus"` binding (in every mode). Then, only in [`MatchMode::Logical`] or
+    /// [`MatchMode::AnyModifier`] and only when the pressed chord is neither reserved nor held
+    /// exactly by a clashing action, the event matches after dropping extra modifiers: `Logical`
+    /// drops `Alt` and/or `Shift`; `AnyModifier` also drops `Ctrl`/`Cmd`. On macOS a physical
+    /// Control press spells no bindable chord, so no exact holder blocks either fallback.
+    /// [`MatchMode::Exact`] stops after the exact and `Plus` checks.
     fn matches_key_event_with(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, mode: MatchMode, ignore: &[&str], mac: bool) -> bool {
         let name = key_name(key, modifiers);
         if self.matches_mods(id, key, modifiers, mac) {
@@ -786,9 +788,11 @@ impl Keymap {
     /// are normalized for Windows AltGr ([`with_altgr`], `options.windows`) and then matched with
     /// [`Self::matches_key_event_with`] in `options.mode` (AltGr events always in
     /// [`MatchMode::Exact`]). With `command_only`, events without `Ctrl`/`Cmd` are skipped. With
-    /// `ctrl_bypass`, an event holding physical `Ctrl` also matches with `Ctrl` stripped, unless
-    /// the full chord is reserved, held exactly by a clashing action, or accepted by another
-    /// clashing action ([`Self::claimed_by_other`]). Only the matched event is touched: an
+    /// `ctrl_bypass`, an event that did not come from AltGr and holds `Ctrl` but not macOS `Cmd`
+    /// (so a macOS `Ctrl+Cmd` press never bypasses) is also tried with `Ctrl` stripped, always in
+    /// [`MatchMode::Logical`] whatever `options.mode` is; that retry is skipped when the full
+    /// chord is reserved, held exactly by a clashing action, or accepted by another clashing
+    /// action ([`Self::claimed_by_other`]). Only the matched event is touched: an
     /// `AltRight` transition is kept and marked as a repeat (so later scans keep its AltGr
     /// history) instead of being removed.
     fn consume_with(&self, input: &mut egui::InputState, id: &str, options: ConsumeOptions<'_>) -> bool {
