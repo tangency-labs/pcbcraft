@@ -11,6 +11,8 @@ use super::*;
 
 mod annotation_review;
 #[cfg(not(target_arch = "wasm32"))]
+mod assembly_export;
+#[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
