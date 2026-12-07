@@ -215,8 +215,8 @@ pour regions; it flattens arcs to within 1 µm for display only.
 
 ## Shared commands
 
-`pcb.add_zone` takes `points`, either `layer` (one copper layer UUID) or `layers`
-(a list of 1–64 distinct copper layer UUIDs), and either a registered `net` UUID
+`pcb.add_zone` takes `points`, exactly one of `layer` (one copper layer UUID) or
+`layers` (a list of 1–64 distinct copper layer UUIDs), and either a registered `net` UUID
 or a structured `target`. A target uses the same scoped persistent/derived address as
 net-class assignments: a derived target is `{"kind":"derived","anchor":...}`,
 using an exact anchor from net-registry inspection. Promotion and zone creation
@@ -225,7 +225,11 @@ names the new zone as `zone_id`.
 
 `pcb.set_zone` takes `zone` and any changed `layer` or `layers`, `points`,
 `net`/`target`, or `options`. `layer` or `layers` replaces the zone's whole layer
-set. Giving both `layer` and `layers`, an empty or repeated list, or a layer
+set; giving neither keeps the current layers. The published parameter schemas
+state these selectors: a top-level `oneOf` on `pcb.add_zone` and a `not` on
+`pcb.set_zone`. Adding them raised the command API version to 2; see
+[command API version 2](../automation/command-api.md#version-2). Giving both
+`layer` and `layers`, an empty or repeated list, or a layer
 that is not copper on the addressed board is refused. The order of `layers`
 does not matter; the zone stores them in ascending UUID order, so the same set
 is a no-op. Project and region inspection report each zone's `layers` list; a

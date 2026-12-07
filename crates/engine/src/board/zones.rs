@@ -735,6 +735,18 @@ fn layer_params(params: &Value) -> Result<Option<Vec<Uuid>>, CommandError> {
     }
 }
 
+/// The `oneOf` that `pcb.add_zone` publishes: exactly one of `layer` or `layers`. Both match
+/// two alternatives and neither matches none, as [`layer_params`] and creation refuse them.
+pub(crate) fn add_layer_selector() -> Value {
+    json!([{"required":["layer"]}, {"required":["layers"]}])
+}
+
+/// The `not` that `pcb.set_zone` publishes: never `layer` and `layers` together. Neither keeps
+/// the zone's current layers.
+pub(crate) fn set_layer_selector() -> Value {
+    json!({"required":["layer","layers"]})
+}
+
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});

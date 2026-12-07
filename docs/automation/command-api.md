@@ -13,7 +13,7 @@ output limit and uses `describe_command` to get an individual command's full
 descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
-`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+`{"command_api_version": 2, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
@@ -142,10 +142,10 @@ The MCP bridge and raw live clients that need a guarantee across editor versions
 use `engine.execute_versioned` with a required non-null `params.version` beside
 `params.command`. Use the `command_api_version` reported by the serving
 editor's command discovery (`list_commands` over MCP, `engine.commands` on the
-raw live endpoint). For example, if the editor reports version 1:
+raw live endpoint). For example, if the editor reports version 2:
 
 ```json
-{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":1}}
+{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":2}}
 ```
 
 A missing or null pin on that method is `invalid_request`; an older editor
@@ -162,6 +162,24 @@ Outer admission checks still run first, including assistant approval, ordinary
 project/window editor refusal and deferred-job expiry, busy and editor refusal.
 The `ui.` handler's own checks, such as busy or native focus, run only after a
 matching or omitted pin.
+
+### Version 2
+
+Version 2 publishes the copper-zone layer selectors as whole-object schema
+constraints ([#1062](https://github.com/tangency-labs/pcbcraft/issues/1062)):
+`pcb.add_zone` has a top-level `oneOf` requiring exactly one of `layer` or
+`layers`, and `pcb.set_zone` has a top-level `not` refusing both together
+(neither keeps the zone's layers). Version 1 required `layer` on
+`pcb.add_zone`, and the classifier treats an added `oneOf` or `not` as breaking.
+No request valid under version 1 is refused or changes meaning: a
+single-layer `layer` request is still accepted by both commands, and neither
+command accepted `layers` before.
+
+The raise affects only pinned calls. A client that pins `"version": 1`, on
+`execute` or `engine.execute_versioned`, receives `version_mismatch` with
+`"current_version": 2` for every known command, and the command does not run.
+Refresh `list_commands` and pin 2; the requests themselves need no change.
+Unpinned calls are unaffected.
 
 ### Deprecated commands and parameters
 

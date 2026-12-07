@@ -1327,6 +1327,8 @@ impl Command {
 
     /// Build a closed parameter schema directly from typed entries. Nested review
     /// intents omit the outer revision, but use the same native parameter declarations.
+    /// Zone commands add their whole-object layer selector: exactly one of `layer` or `layers`
+    /// when adding, at most one when editing.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -1348,6 +1350,12 @@ impl Command {
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
+        }
+        if self.id == board::zones::ADD_ZONE {
+            schema["oneOf"] = board::zones::add_layer_selector();
+        }
+        if self.id == board::zones::SET_ZONE {
+            schema["not"] = board::zones::set_layer_selector();
         }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({

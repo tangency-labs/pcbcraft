@@ -1,5 +1,5 @@
 {
-  "command_api_version": 1,
+  "command_api_version": 2,
   "commands": {
     "annotate.apply": {
       "params": {
@@ -4058,6 +4058,18 @@
     "pcb.add_zone": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "layer"
+            ]
+          },
+          {
+            "required": [
+              "layers"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",
@@ -15629,6 +15641,12 @@
     "pcb.set_zone": {
       "params": {
         "additionalProperties": false,
+        "not": {
+          "required": [
+            "layer",
+            "layers"
+          ]
+        },
         "properties": {
           "board": {
             "format": "uuid",

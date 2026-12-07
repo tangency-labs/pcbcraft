@@ -1752,8 +1752,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO, dry-run and drill-spacing inputs and the ignored
-/// inspection-only arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
+/// contracts to be optional ECO, dry-run and drill-spacing inputs, the ignored
+/// inspection-only arc record fields and the zone layer selectors that raised the API to 2.
+/// The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1776,7 +1777,8 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    assert_eq!(base["command_api_version"], current["command_api_version"]);
+    // The zone layer selectors (#1062) raised the API version from the retained base's 1.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(1), Some(2)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         let props = now["params"]["properties"].as_object_mut().unwrap();
@@ -1815,14 +1817,20 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
             // Optional copper layer list of a zone on several layers (#1062). Creation takes
-            // `layer` or `layers`, so `layer` is no longer required there; nothing else changed.
+            // exactly one of `layer` or `layers`, so `layer` is no longer required there; editing
+            // takes at most one. These selectors are the command API version 2 break; nothing
+            // else changed.
             board::zones::ADD_ZONE | board::zones::SET_ZONE => {
                 let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","format":"uuid"}});
                 assert_eq!(props.remove("layers"), Some(layers), "{name}");
+                let params = now["params"].as_object_mut().unwrap();
                 if name == board::zones::ADD_ZONE {
-                    let required = now["params"]["required"].as_array_mut().unwrap();
+                    assert_eq!(params.remove("oneOf"), Some(json!([{"required":["layer"]}, {"required":["layers"]}])));
+                    let required = params["required"].as_array_mut().unwrap();
                     assert_eq!(*required, [json!("expected_revision"), json!("points")]);
                     *required = vec![json!("expected_revision"), json!("layer"), json!("points")];
+                } else {
+                    assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
                 }
             }
             _ => {}

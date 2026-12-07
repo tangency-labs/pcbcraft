@@ -667,3 +667,75 @@ fn stored_zone_layer_lists_are_canonical() {
         assert!(decode(docs, board, change.as_ref()).is_err(), "case {index}");
     }
 }
+
+/// Whether a command's published top-level `required`, `oneOf` and `not` accept `params`.
+/// Those keywords only list required names here, so presence is all they test.
+fn published_selector_accepts(id: &str, params: &Value) -> bool {
+    let command = crate::catalog().iter().find(|command| command.id == id).unwrap();
+    let schema = command.to_json()["params"].clone();
+    let present = |names: &Value| names.as_array().unwrap().iter().all(|name| params.get(name.as_str().unwrap()).is_some());
+    let one = schema.get("oneOf").and_then(Value::as_array).is_none_or(|arms| arms.iter().filter(|arm| present(&arm["required"])).count() == 1);
+    let not = schema.get("not").is_none_or(|not| !present(&not["required"]));
+    present(&schema["required"]) && one && not
+}
+
+/// The published zone schemas state the layer selector the commands enforce (#1062): adding
+/// takes exactly one of `layer` or `layers`, editing at most one, and an edit with neither keeps
+/// the zone's layers. Single-layer requests valid before `layers` existed are still accepted.
+#[test]
+fn zone_layer_selectors_match_the_published_schema() {
+    let mut s = fixture();
+    let mut sorted = copper(&s);
+    sorted.sort();
+    let layer_only = add_params(&s);
+    let single = layer_only["layer"].clone();
+    let mut layers_only = layer_only.clone();
+    layers_only.as_object_mut().unwrap().remove("layer");
+    layers_only["layers"] = json!(sorted);
+    let mut both = layer_only.clone();
+    both["layers"] = json!(sorted);
+    let mut neither = layer_only.clone();
+    neither.as_object_mut().unwrap().remove("layer");
+
+    // Accepted: `layer` alone (the existing single-layer request) and `layers` alone.
+    for (params, stored) in [(&layer_only, vec![serde_json::from_value::<Uuid>(single.clone()).unwrap()]), (&layers_only, sorted.clone())] {
+        let mut stated = params.clone();
+        stated["expected_revision"] = json!(s.revision());
+        assert!(published_selector_accepts(ADD_ZONE, &stated), "{stated}");
+        edit(&mut s, ADD_ZONE, params.clone()).unwrap();
+        assert_eq!(s.project().unwrap().board.zones.last().unwrap().layers, stored);
+    }
+    // Refused by both the schema and the command: both selectors, or neither.
+    for params in [&both, &neither] {
+        let mut stated = params.clone();
+        stated["expected_revision"] = json!(s.revision());
+        assert!(!published_selector_accepts(ADD_ZONE, &stated), "{stated}");
+        let original = s.snapshot().unwrap();
+        assert!(matches!(edit(&mut s, ADD_ZONE, params.clone()), Err(CommandError::InvalidParams(_))), "{stated}");
+        assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
+    }
+
+    // Editing without a layer selector keeps the zone's layers; one selector replaces them.
+    let zone = s.project().unwrap().board.zones[0].id;
+    let moved: Vec<Point> = points().into_iter().map(|p| Point { x_nm: p.x_nm + 1_000_000, y_nm: p.y_nm }).collect();
+    let edits = [
+        (json!({"zone":zone,"points":moved}), vec![serde_json::from_value::<Uuid>(single.clone()).unwrap()]),
+        (json!({"zone":zone,"layers":sorted}), sorted.clone()),
+        (json!({"zone":zone,"points":points()}), sorted.clone()),
+        (json!({"zone":zone,"layer":single}), vec![serde_json::from_value::<Uuid>(single.clone()).unwrap()]),
+    ];
+    for (params, layers) in edits {
+        let mut stated = params.clone();
+        stated["expected_revision"] = json!(s.revision());
+        assert!(published_selector_accepts(SET_ZONE, &stated), "{stated}");
+        edit(&mut s, SET_ZONE, params.clone()).unwrap();
+        assert_eq!(s.project().unwrap().board.zones[0].layers, layers, "{params}");
+    }
+    let refused = json!({"zone":zone,"layer":single,"layers":sorted});
+    let mut stated = refused.clone();
+    stated["expected_revision"] = json!(s.revision());
+    assert!(!published_selector_accepts(SET_ZONE, &stated));
+    let original = s.snapshot().unwrap();
+    assert!(matches!(edit(&mut s, SET_ZONE, refused), Err(CommandError::InvalidParams(_))));
+    assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
+}
