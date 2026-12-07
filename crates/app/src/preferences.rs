@@ -1764,7 +1764,7 @@ mod tests {
                 modifier_loop_removal: true,
                 remove_loops_modifier: RouteClickModifier::Alt,
                 post_placement_loop_removal: true,
-                post_placement_shortcut: CustomShortcut { command: true, shift: true, alt: false, key: ShortcutKey::K },
+                post_placement_shortcut: CustomShortcut { ctrl_or_cmd: true, shift: true, alt: false, key: ShortcutKey::K },
                 remove_loops_with_vias: false,
             },
             ..Preferences::default()
@@ -1777,7 +1777,7 @@ mod tests {
         assert_eq!(custom.routing.remove_loops_modifier, RouteClickModifier::Alt);
         let colliding = r#"{"routing":{"continue_past_contact_modifier":"alt","remove_loops_modifier":"alt"}}"#;
         let sanitized = Preferences::parse(colliding);
-        assert!(!sanitized.routing.modifier_collision());
+        assert!(sanitized.routing.modifier_collision().is_none());
         assert_ne!(sanitized.routing.continue_past_contact_modifier, sanitized.routing.remove_loops_modifier);
     }
 
@@ -1806,13 +1806,15 @@ mod tests {
         let mut h = Harness::builder()
             .with_context_setup(pcbcraft_chrome::install)
             .with_size(egui::vec2(1000., 760.))
-            .build_state(
-                |ctx, host: &mut Host| {
+            .build_ui_state(
+                |ui, host: &mut Host| {
+                    let ctx = ui.ctx();
+                    let catalog = pcbcraft_engine::library::sources::Catalog::default();
                     let shortcuts = crate::shortcut_list(ctx, host.preferences.navigation, host.preferences.routing);
                     #[cfg(not(target_arch = "wasm32"))]
-                    let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &[], &mut host.assistant);
+                    let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &catalog, &mut host.assistant);
                     #[cfg(target_arch = "wasm32")]
-                    let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &[]);
+                    let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &catalog);
                 },
                 host,
             );

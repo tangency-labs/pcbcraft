@@ -788,6 +788,25 @@ impl State {
     /// Keep a magnetic copper target through a wider release radius than its pickup radius.
     /// Revision/layer cancellation clears the latch, and free/grid points or continuous
     /// mid-segment track projections never latch so cursor movement along a track stays smooth.
+    #[cfg(test)]
+    fn snap_target(
+        &mut self,
+        candidate: (Point, Option<RouteContact>),
+        pointer: Pos2,
+        camera: &Camera,
+        rect: Rect,
+        layer: &str,
+    ) -> (Point, Option<RouteContact>) {
+        let snapped = self.snap_route_target(
+            SnapResult { point: candidate.0, contact: candidate.1, pad: None, mid_segment: false },
+            pointer,
+            camera,
+            rect,
+            layer,
+        );
+        (snapped.point, snapped.contact)
+    }
+
     fn snap_route_target(&mut self, candidate: SnapResult, pointer: Pos2, camera: &Camera, rect: Rect, layer: &str) -> SnapResult {
         if let Some((previous_layer, at, contact)) = &self.snap
             && previous_layer == layer

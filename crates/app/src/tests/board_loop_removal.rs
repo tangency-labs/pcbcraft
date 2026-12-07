@@ -274,7 +274,7 @@ fn automatic_loop_removal_works_across_all_routing_modes_in_one_undo_step() {
     for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
         let (mut h, (a1, a2), _, _) = two_net_board();
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
-        assert!(h.state().views.active.board.tracks.select_mode(mode));
+        assert!(h.state_mut().views.active.board.tracks.select_mode(mode));
         assert!(h.state().preferences.routing.auto_remove_loops);
 
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
@@ -432,7 +432,7 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
     h.state_mut().preferences.routing.auto_remove_loops = false;
     h.state_mut().preferences.routing.post_placement_loop_removal = true;
     h.state_mut().preferences.routing.post_placement_shortcut =
-        CustomShortcut { command: false, shift: false, alt: true, key: ShortcutKey::L };
+        CustomShortcut { ctrl_or_cmd: false, shift: false, alt: true, key: ShortcutKey::L };
 
     let before_route = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
