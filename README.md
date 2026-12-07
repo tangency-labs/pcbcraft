@@ -86,21 +86,22 @@ in the browser.
 
 | Area | What works | Guide |
 | --- | --- | --- |
-| Schematics | Place and edit symbols, draw and reshape orthogonal wires, mark unused pins, name nets with labels and power symbols, flat or hierarchical sheets | [Editor guide](docs/editor-guide.md) |
-| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
+| Schematics | Place and edit symbols, draw and reshape orthogonal wires, mark unused pins, name nets with labels and power symbols, flat or hierarchical sheets, run an on-demand ERC report | [Editor guide](docs/editor-guide.md) |
+| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, draw copper zones with derived pours, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
 | Checks | DRC for shorts, copper clearance, track width, via annular rings, unrouted connections, board edges and courtyard overlap | [Check the board](docs/pcb-layout-workflow.md#check-the-board) |
-| Outputs | Gerber X2 copper, mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files in one archive | [Manufacturing](docs/capabilities/manufacturing.md) |
+| Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers, all in one archive | [Manufacturing](docs/capabilities/manufacturing.md) |
 | Views | Schematic and PCB panes side by side, or several desktop windows on one project session | [Quickstart](docs/quickstart.md) |
 | 3D preview | Board substrate, pads, round through holes and selected copper layers in the desktop 3D render workspace | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
-| Libraries | Browse built-in, project-pinned and registered native libraries; author symbols and footprints and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
+| Libraries | Browse built-in, project-pinned and registered native libraries; author symbols and footprints, with plated and non-plated slots and separate pad mask and paste openings, and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
 | Projects | Git-friendly project folder or a shareable `.pc` archive; KiCad 6 to 10 schematic import, and desktop and CLI KiCad project import | [Projects](docs/capabilities/projects.md) |
 | AI tools | Desktop Assistant with an installed agent or model endpoint, a live MCP connection to the open editor, or a headless MCP session | [AI and MCP](docs/mcp.md) |
 
 **Not there yet**
 
-- Full ERC, broader DRC coverage, advanced routing, copper-zone fill, and
+- Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
   assembled 3D models and STEP export remain in development.
-- Footprint slots and independent footprint mask/paste controls are not yet supported.
+- Arbitrary pad shapes, slot plotting on fabrication layers, placement and BOM export,
+  and assembly drawings are not yet supported.
 - The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from
