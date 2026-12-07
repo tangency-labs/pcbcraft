@@ -74,7 +74,8 @@ are authored and inspected independently from the copper land. The board shows
 the finished opening on rotated and back-side placements and checks its full
 annular ring. Fabrication export routes straight plated and
 [non-plated slots](../libraries/footprint-schema-v14.md#pads-and-finished-openings) in
-their respective Excellon drill files at the finished slot width. When drill files are
+their respective Excellon drill files, with the finished slot width rounded to the 0.001 mm
+drill tool resolution. When drill files are
 selected, export stops with an error, and writes no files, when a slot's width rounds to zero, or when a slot longer than
 its width has both cap centres on the same point of the 1 nm board grid. A round slot, whose
 length equals its width, is written as a single drill hit.
