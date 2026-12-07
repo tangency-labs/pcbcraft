@@ -523,6 +523,11 @@ impl Contour {
     /// exactly tangent to the circle (decided in integers) keeps the whole circle on the
     /// center's closed side, so a sample within rounding distance of that edge takes its side
     /// from the center instead of its rounded coordinates: an exact tangent is boundary contact.
+    /// A tangent edge never crosses the circle, so its rounded roots are not split points.
+    /// A pad vertex exactly on the circle (decided in integers) is itself a split point, and a
+    /// sample within rounding distance of it takes its side from the vertex's corner: the arc
+    /// leaves the vertex along its integer tangent direction, tilted toward the center, which
+    /// is inside the corner or not by exact cross products, at tangent edges too.
     fn arc_enters_core(&self, arc: ArcEdge) -> bool {
         const TANGENT_BAND_NM: f64 = 1e-3;
         let orientation = self.orientation();
@@ -543,7 +548,47 @@ impl Contour {
             let c = (b.x_nm as f64 - a.x_nm as f64) * (y - a.y_nm as f64) - (b.y_nm as f64 - a.y_nm as f64) * (x - a.x_nm as f64);
             (orientation as f64) * c > 0.
         };
-        let strictly_inside = |x: f64, y: f64| {
+        let (a0, sweep, sign) = arc_angles(arc);
+        // Pad vertices exactly on the circle with their sweep parameter and the integer
+        // directions of the edges arriving at and leaving them.
+        let edges: Vec<_> = self.edges().filter(|(a, b)| a != b).collect();
+        let corners: Vec<_> = (0..edges.len())
+            .filter_map(|i| {
+                let ((prev, v), (_, next)) = (edges[(i + edges.len() - 1) % edges.len()], edges[i]);
+                if squared_distance(arc.center, v) != r_sq {
+                    return None;
+                }
+                let (px, py) = relative(v, arc.center);
+                let delta = if v == arc.start {
+                    0.
+                } else if v == arc.end {
+                    sweep
+                } else {
+                    (sign * ((py as f64).atan2(px as f64) - a0)).rem_euclid(std::f64::consts::TAU)
+                };
+                Some((v, delta, relative(v, prev), relative(next, v)))
+            })
+            .collect();
+        // Whether the arc next to a corner, on the side of `ahead` (the sweep's direction), enters
+        // the open corner: the side of each corner edge is the sign of its cross product with the
+        // arc's tangent direction, or with the direction to the center where that is zero.
+        let enters_corner = |v: Point, u_in: (i128, i128), u_out: (i128, i128), ahead: bool| {
+            let (px, py) = relative(v, arc.center);
+            let forward = if (sign > 0.) == ahead { (-py, px) } else { (py, -px) };
+            let side = |u: (i128, i128)| {
+                let turn = cross_int(u, forward);
+                let turn = if turn != 0 { turn } else { cross_int(u, (-px, -py)) };
+                orientation * turn.signum() > 0
+            };
+            if orientation * cross_int(u_in, u_out) >= 0 { side(u_in) && side(u_out) } else { side(u_in) || side(u_out) }
+        };
+        let strictly_inside = |x: f64, y: f64, mid: f64| {
+            for &(v, delta, u_in, u_out) in &corners {
+                if (x - v.x_nm as f64).hypot(y - v.y_nm as f64) <= TANGENT_BAND_NM {
+                    let ahead = if delta <= sweep { mid > delta } else { delta > 0.5 * (std::f64::consts::TAU + sweep) };
+                    return enters_corner(v, u_in, u_out, ahead);
+                }
+            }
             for &(a, b, center_inside) in &tangents {
                 let (ax, ay) = (a.x_nm as f64, a.y_nm as f64);
                 let (dx, dy) = (b.x_nm as f64 - ax, b.y_nm as f64 - ay);
@@ -558,9 +603,12 @@ impl Contour {
         };
         let (cx, cy) = (arc.center.x_nm as f64, arc.center.y_nm as f64);
         let r = arc_radius(arc);
-        let (a0, sweep, sign) = arc_angles(arc);
         let mut params = vec![0.0_f64, sweep];
+        params.extend(corners.iter().map(|corner| corner.1).filter(|&delta| delta > 0. && delta < sweep));
         for (a, b) in self.edges() {
+            if tangents.iter().any(|&(ta, tb, _)| (ta, tb) == (a, b)) {
+                continue;
+            }
             let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
             let (dx, dy) = (bx - ax, by - ay);
             let len_sq = dx * dx + dy * dy;
@@ -593,8 +641,9 @@ impl Contour {
             if w[1] - w[0] <= 1e-12 {
                 return false;
             }
-            let angle = a0 + sign * 0.5 * (w[0] + w[1]);
-            strictly_inside(cx + r * angle.cos(), cy + r * angle.sin())
+            let mid = 0.5 * (w[0] + w[1]);
+            let angle = a0 + sign * mid;
+            strictly_inside(cx + r * angle.cos(), cy + r * angle.sin(), mid)
         })
     }
 
@@ -1699,6 +1748,41 @@ fn diagonal_exact_tangency_with_a_concave_pad_is_boundary_contact() {
         let enclosing = Contour::polygon(ring.into(), 0);
         assert!(enclosing.concave);
         assert!(enclosing.penetrates_arc(arc), "k = {k}: interior on the center's side, the sweep runs inside the pad");
+    }
+}
+
+/// A pad that touches the arc circle exactly at one of its vertices, at the end of an exactly
+/// tangent edge, is boundary contact even where the sample next to that vertex rounds into the
+/// pad (the old float test sampled (-1000.0000055242718, -999.9999944757283) inside the concave
+/// pad and (-70545.00049305544, -70544.99950694457) inside the convex one), for either vertex
+/// order and arc direction; one nanometre closer, the sweep enters the pad.
+#[cfg(test)]
+#[test]
+fn arc_touching_a_pad_vertex_on_a_tangent_edge_is_boundary_contact() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let concave = [(-1_500, -500), (-1_000, -1_000), (-1_000, -2_000), (-1_500, -1_500), (-1_250, -1_250), (-1_750, -750)];
+    let convex = [(-106_826, -34_264), (-70_545, -70_545), (-92_714, -114_883), (-143_107, -92_714)];
+    for (k, ring, is_concave) in [(1_000, &concave[..], true), (70_545, &convex[..], false)] {
+        let clockwise = ArcEdge { center: p(0, 0), start: p(-k, k), end: p(k, -k), direction: Direction::Clockwise };
+        let counterclockwise = ArcEdge { start: p(k, -k), end: p(-k, k), direction: Direction::Counterclockwise, ..clockwise };
+        for arc in [clockwise, counterclockwise] {
+            super::arc::validate_arc_geometry(arc.center, arc.start, arc.end).unwrap();
+            for reversed in [false, true] {
+                let pad = |dx: i64| {
+                    let mut points: Vec<_> = ring.iter().map(|&(x, y)| p(x + dx, y)).collect();
+                    if reversed {
+                        points.reverse();
+                    }
+                    let pad = Contour::polygon(points.into(), 0);
+                    assert_eq!(pad.concave, is_concave);
+                    pad
+                };
+                let case = format!("k = {k}, {:?}, reversed = {reversed}", arc.direction);
+                assert!(!pad(0).arc_enters_core(arc), "{case}: the pad lies in x + y <= -2k and touches the sweep at its vertex (-k, -k)");
+                assert!(!pad(0).penetrates_arc(arc), "{case}: touching at a vertex is boundary contact");
+                assert!(pad(1).penetrates_arc(arc), "{case}: one nanometre closer, the sweep enters the pad");
+            }
+        }
     }
 }
 
