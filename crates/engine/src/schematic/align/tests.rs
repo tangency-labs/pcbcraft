@@ -190,9 +190,9 @@ fn t_junction_rail_spreads_with_junctions_sliding_and_grounds_following() {
     assert_orthogonal(&after);
     assert_eq!(nets(&after), nets(&before));
 
-    run(&mut s, "edit.undo", json!({}));
+    s.execute("edit.undo", &json!({})).unwrap();
     crate::assert_same_content(&before, &s.snapshot().unwrap());
-    run(&mut s, "edit.redo", json!({}));
+    s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().symbols(), after.symbols());
     assert_eq!(s.project().unwrap().wires(), after.wires());
 }
