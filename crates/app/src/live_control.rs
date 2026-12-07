@@ -795,7 +795,7 @@ impl PcbApp {
         let job = if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else {
-            let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
+            let prepared = if matches!(command.as_str(), pcbcraft_engine::MERGE_TRACKS | pcbcraft_engine::REMOVE_LOOPS) {
                 let params = request.take_command_params();
                 self.session.prepare_copper_edit_owned(&command, params)
             } else {
@@ -2914,6 +2914,112 @@ mod copper_tests {
         assert_eq!(applied["result"]["loop_removal"]["removed_tracks"], json!(old_tracks));
         assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), revision + 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+    }
+
+    /// Deferred standalone `pcb.remove_loops` returns its `loop_removal` diff on preview, no-op,
+    /// and apply; leaves commit grant untouched on `dry_run` and no-op; cancels on lost grant;
+    /// and publishes one undoable step when granted.
+    #[test]
+    fn remote_standalone_remove_loops_dry_run_noop_and_commit_grant() {
+        let (mut app, ctx, base) = fixture();
+        let mut old_route = base["params"]["params"].clone();
+        old_route["points"] = json!([
+            {"x_nm": 0, "y_nm": 0},
+            {"x_nm": 0, "y_nm": 6_000_000},
+            {"x_nm": 10_000_000, "y_nm": 6_000_000},
+            {"x_nm": 10_000_000, "y_nm": 0},
+        ]);
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, &old_route).unwrap();
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let old_tracks: Vec<_> = app.session.project().unwrap().board_view(target).unwrap().tracks().iter().map(|t| t.id).collect();
+        let mut new_route = base["params"]["params"].clone();
+        new_route["points"] = json!([
+            {"x_nm": 0, "y_nm": 0},
+            {"x_nm": 0, "y_nm": -6_000_000},
+            {"x_nm": 10_000_000, "y_nm": -6_000_000},
+            {"x_nm": 10_000_000, "y_nm": 0},
+        ]);
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, &new_route).unwrap();
+        let keep_tracks: Vec<_> = app
+            .session
+            .project()
+            .unwrap()
+            .board_view(target)
+            .unwrap()
+            .tracks()
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| !old_tracks.contains(id))
+            .collect();
+        assert_eq!(keep_tracks.len(), 3);
+        let before = app.session.snapshot().unwrap();
+        let before_bytes = pcbcraft_engine::persistence::encode_documents(before.clone()).unwrap();
+        let revision = app.session.revision();
+        let make_body = |expected_revision: u64, dry_run: bool| {
+            json!({"method":"engine.execute","params":{"command":pcbcraft_engine::REMOVE_LOOPS,"inspect":false,"params":{
+                "board":target.board,"keep_tracks":keep_tracks,"dry_run":dry_run,"expected_revision":expected_revision}}})
+        };
+
+        // Dry-run preview leaves grant untouched and state unchanged.
+        let (req, reply, preview_authority) = request(&app, make_body(revision, true));
+        app.start_remote_copper(&ctx, req, false);
+        let preview = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("standalone remove_loops preview completes");
+        assert_eq!(preview["result"]["revision"], json!(revision), "{preview}");
+        assert_eq!(preview["result"]["loop_removal"]["dry_run"], json!(true));
+        assert_eq!(preview["result"]["loop_removal"]["changed"], json!(true));
+        assert_eq!(preview["result"]["loop_removal"]["removed_tracks"], json!(old_tracks));
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        // Lost commit grant cancels without mutating state.
+        let (req, reply, lost_authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        *lost_authority.decision.lock().unwrap() = RequestDecision::Committing;
+        let refused = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("lost-grant standalone remove_loops cancels");
+        assert_eq!(refused["code"], json!("cancelled"), "{refused}");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        // Live grant applies in one undo step.
+        let (req, reply, live_authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        let applied = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("live-grant standalone remove_loops completes");
+        assert_eq!(applied["result"]["revision"], json!(revision + 1), "{applied}");
+        assert_eq!(applied["result"]["loop_removal"]["changed"], json!(true));
+        assert_eq!(applied["result"]["loop_removal"]["removed_tracks"], json!(old_tracks));
+        assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
+
+        // Repeat call is a no-op: leaves grant Pending and revision unchanged.
+        let after_rev = app.session.revision();
+        let (req, reply, noop_authority) = request(&app, make_body(after_rev, false));
+        app.start_remote_copper(&ctx, req, false);
+        let noop = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("no-op standalone remove_loops completes");
+        assert_eq!(noop["result"]["revision"], json!(after_rev), "{noop}");
+        assert_eq!(noop["result"]["loop_removal"]["changed"], json!(false));
+        assert_eq!(*noop_authority.decision.lock().unwrap(), RequestDecision::Pending);
+
+        // One undo restores the exact pre-cleanup snapshot.
         app.session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
     }

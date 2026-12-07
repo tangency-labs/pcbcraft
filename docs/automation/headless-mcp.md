@@ -221,6 +221,20 @@ track and `added_tracks` / `added_vias` list only the newly routed copper. With
 also work alongside `replacements` and `via_moves`: displaced neighbor tracks and
 moved vias are excluded from old-loop removal and from `added_tracks` / `added_vias`.
 
+`pcb.remove_loops` runs the same loop solver as a standalone post-placement
+cleanup step for an already-placed route, taking required non-empty `keep_tracks`
+(unique existing track UUIDs to preserve), optional `keep_vias` (unique existing
+via UUIDs from that route), optional `remove_vias` (default true), optional
+`dry_run`, optional `board` and optional `expected_revision`. It treats
+`keep_tracks` and `keep_vias` as the protected new copper, splits straight old
+segments at interior contact points when needed, preserves pads, T-branches,
+pre-existing rings, wider old paths (`kept_narrower`), locked copper and
+explicit-net or test-point vias (`kept_locked`), and via-containing chains when
+`remove_vias` is false (`kept_vias`), and applies in one undo step returning
+`revision` plus `loop_removal`. Dry runs and no-ops leave revision and history
+unchanged, and stale revisions or unknown IDs are refused without changing the
+board.
+
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and

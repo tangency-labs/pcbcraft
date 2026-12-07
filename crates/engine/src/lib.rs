@@ -57,8 +57,8 @@ pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
-    UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, REMOVE_LOOPS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH,
+    SET_VIA_SIZE, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -247,6 +247,7 @@ enum ParamKind {
     TrackWidth,
     TrackId,
     TrackIds,
+    OptionalViaIds,
     LayerChanges,
     TrackEnds,
     ArcTracks,
@@ -529,6 +530,9 @@ impl ParamKind {
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
+            }
+            Self::OptionalViaIds => {
+                json!({"type":"array","maxItems":board::track::MAX_VIAS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
@@ -864,6 +868,15 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::OptionalViaIds
+                if value.as_array().is_some_and(|ids| {
+                    ids.len() <= board::track::MAX_VIAS
+                        && ids.iter().all(|id| Self::DrawingId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                }) =>
+            {
+                Ok(())
+            }
             Self::LayerChanges
                 if serde_json::from_value::<Vec<board::track::LayerChange>>(value.clone())
                     .is_ok_and(|changes| changes.len() <= board::track::MAX_PATH_POINTS) =>
@@ -1054,6 +1067,8 @@ impl ParamKind {
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
+            Self::OptionalViaIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_VIAS) => Err("must list at most 16384 IDs"),
+            Self::OptionalViaIds => Err("must contain unique non-nil via UUIDs"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
             Self::BoardDrawingText => {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
@@ -2928,6 +2943,39 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: REMOVE_LOOPS,
+        title: "Remove Loops",
+        summary: "Remove redundant old loop spans closed by already-placed copper (keep_tracks and optional keep_vias) in one undo step, splitting straight segments at interior contact points when needed. Keeps wider paths, locked copper, paths with internal vias that have an explicit net assignment or a test-point mark, and (when remove_vias is false) paths containing an internal old via. Returns the loop_removal diff; dry_run and no-ops leave revision and history unchanged.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "keep_tracks",
+                required: true,
+                summary: "Non-empty list of unique existing track segment UUIDs representing the placed route to preserve",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "keep_vias",
+                required: false,
+                summary: "Optional list of unique existing via UUIDs belonging to the placed route to preserve",
+                kind: ParamKind::OptionalViaIds,
+            },
+            Param {
+                name: "remove_vias",
+                required: false,
+                summary: "Also remove redundant internal old vias along replaced loop spans (default true); when false, preserve loop chains that contain an internal old via",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Report the loop removal diff without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: SET_TRACK_WIDTH,
         title: "Set Track Width",
         summary: "Give addressed track segments one width, in one undo step. Refused if wider copper would join two different nets.",
@@ -4650,6 +4698,7 @@ impl Session {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | MERGE_TRACKS
+            | REMOVE_LOOPS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
             | SET_VIA_SIZE
@@ -4818,6 +4867,9 @@ impl Session {
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
         {
             return self.add_tracks_with_report(params);
+        }
+        if id == REMOVE_LOOPS {
+            return self.remove_loops_with_report(params);
         }
         if id == nets::intent::INSPECT {
             self.validate_project_command(id, params)?;
@@ -5354,6 +5406,7 @@ impl Session {
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
                 | MERGE_TRACKS
+                | REMOVE_LOOPS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
                 | SET_VIA_SIZE
@@ -5784,7 +5837,7 @@ impl Session {
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }
-            ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
+            ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS | REMOVE_LOOPS => {
                 self.edit_tracks(id, params)?
             }
             "edit.undo" => self.step(false),

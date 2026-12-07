@@ -12685,6 +12685,50 @@
         "type": "object"
       }
     },
+    "pcb.remove_loops": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "keep_tracks": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "keep_vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 16384,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "remove_vias": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "keep_tracks"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.reshape_tracks": {
       "params": {
         "additionalProperties": false,

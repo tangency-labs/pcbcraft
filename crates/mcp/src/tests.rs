@@ -3652,6 +3652,106 @@ fn rerouting_mid_segment_split_and_remove_vias_over_mcp() {
     assert_eq!(kept["loop_removal"]["removed_vias"], json!([]));
 }
 
+/// Standalone `pcb.remove_loops` over MCP cleans up redundant old spans post-placement (including
+/// mid-segment splits and `inspect: false`), supports dry-run, refuses stale revision and unknown
+/// IDs cleanly, and round-trips undo/redo in one step.
+#[test]
+fn standalone_remove_loops_over_mcp() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let front = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+
+    // Place straight old segment and replacement detour WITHOUT `remove_loops`.
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let orig_id = setup.project().unwrap().board_view(board).unwrap().tracks()[0].id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":front,"width_nm":250_000,"points":[{"x_nm":4_000_000,"y_nm":0},{"x_nm":4_000_000,"y_nm":5_000_000},{"x_nm":16_000_000,"y_nm":5_000_000},{"x_nm":16_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let keep_tracks: Vec<_> = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .tracks()
+        .iter()
+        .map(|t| t.id)
+        .filter(|id| *id != orig_id)
+        .collect();
+    assert_eq!(keep_tracks.len(), 3);
+
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let before_rev = before["revision"].as_u64().unwrap();
+
+    // Refuses stale revision and unknown ID cleanly.
+    let stale = call(
+        &mut server,
+        "execute",
+        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "params": {"board": board.board, "keep_tracks": keep_tracks, "expected_revision": before_rev + 1}}),
+    );
+    assert_eq!(stale["isError"], true, "{stale}");
+    let unknown = call(
+        &mut server,
+        "execute",
+        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "params": {"board": board.board, "keep_tracks": ["00000000-0000-0000-0000-000000000099"], "expected_revision": before_rev}}),
+    );
+    assert_eq!(unknown["isError"], true, "{unknown}");
+
+    // Dry-run returns full split diff without changing revision or tracks.
+    let preview = call(
+        &mut server,
+        "execute",
+        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "keep_tracks": keep_tracks, "dry_run": true, "expected_revision": before_rev}}),
+    );
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview = body(&preview);
+    assert_eq!(preview["revision"], json!(before_rev));
+    assert_eq!(preview["loop_removal"]["dry_run"], true);
+    assert_eq!(preview["loop_removal"]["changed"], true);
+    assert_eq!(preview["loop_removal"]["removed_tracks"], json!([orig_id]));
+    assert_eq!(preview["loop_removal"]["split_tracks"].as_array().unwrap().len(), 1);
+
+    // Apply with `inspect: false` returns `loop_removal`, splits the old segment, and undoes in 1 step.
+    let applied = call(
+        &mut server,
+        "execute",
+        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "keep_tracks": keep_tracks, "expected_revision": before_rev}}),
+    );
+    assert_ne!(applied["isError"], true, "{applied}");
+    let applied = body(&applied);
+    assert_eq!(applied["revision"], json!(before_rev + 1));
+    assert_eq!(applied["loop_removal"]["dry_run"], false);
+    assert_eq!(applied["loop_removal"]["changed"], true);
+    assert_eq!(applied["loop_removal"]["removed_tracks"], json!([orig_id]));
+    assert_eq!(applied["loop_removal"]["split_tracks"][0]["kept_tracks"].as_array().unwrap().len(), 2);
+
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["project"]["boards"][0]["tracks"].as_array().unwrap().len(), 5);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+    let redone = body(&call(&mut server, "execute", json!({"command":"edit.redo","params":{}})));
+    assert_eq!(redone["project"]["boards"][0]["tracks"], after["project"]["boards"][0]["tracks"]);
+}
+
 /// The largest merge report the engine accepts still fits the live editor's reply frame with
 /// its wrapper, so a merge is never published and then refused by the transport.
 #[test]

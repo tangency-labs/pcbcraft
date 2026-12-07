@@ -28,6 +28,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | MERGE_TRACKS
+            | REMOVE_LOOPS
             | unroute::UNROUTE_CONNECTION
     )
 }
@@ -160,7 +161,8 @@ impl PreparedCopperEdit {
     pub fn is_effectful(&self) -> bool {
         !self.dry_run && self.candidate.is_some()
     }
-    /// Loop-removal diff produced when `pcb.add_tracks` runs with `remove_loops` or `dry_run`.
+    /// Loop-removal diff produced when `pcb.add_tracks` runs with `remove_loops` or `dry_run`,
+    /// or when standalone `pcb.remove_loops` runs.
     pub fn loop_removal(&self) -> Option<&LoopRemovalReport> {
         self.loop_removal.as_ref()
     }
@@ -203,6 +205,14 @@ struct PendingFinalize {
     final_check: FinalCheck,
 }
 
+/// Bounded Phase 0 validation state for standalone `pcb.remove_loops` `keep_tracks` / `keep_vias`.
+#[derive(Default)]
+struct RemoveLoopsSetup {
+    track_next: usize,
+    via_next: usize,
+    keep: BTreeSet<Uuid>,
+}
+
 /// Candidate construction, reusable pad projection and bounded contact validation for a copper
 /// command. Dropping unfinished work never changes the source project, revision or history.
 pub struct CopperEditJob {
@@ -234,6 +244,8 @@ pub struct CopperEditJob {
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
+    remove_loops_setup: Option<RemoveLoopsSetup>,
+    loop_keep: BTreeSet<Uuid>,
     loop_members: Option<Vec<Vec<usize>>>,
     loop_planner: Option<loops::Planner>,
     loop_removal: Option<LoopRemovalReport>,
@@ -313,36 +325,77 @@ impl Session {
         Ok(job)
     }
 
-    /// Validate a copper edit on admission; for `MERGE_TRACKS` check only O(1) `tracks` array
-    /// bounds here and defer per-element UUID/uniqueness/membership validation to the resumable
-    /// planner so large selections do not stall the editor thread.
+    /// Validate a copper edit on admission; for `MERGE_TRACKS` and `REMOVE_LOOPS` check only O(1)
+    /// ID-array bounds here and defer per-element UUID/uniqueness/membership validation to the
+    /// resumable job so large selections do not stall the editor thread.
     fn validate_copper_admission(&self, command: &str, params: &Value) -> Result<(), CommandError> {
-        if command != MERGE_TRACKS {
+        if !matches!(command, MERGE_TRACKS | REMOVE_LOOPS) {
             return self.validate_project_command(command, params);
         }
         let Some(given) = params.as_object() else {
             return self.validate_project_command(command, params);
         };
-        if let Some(extra) = given.keys().find(|k| !matches!(k.as_str(), "board" | "expected_revision" | "tracks" | "dry_run")) {
-            return Err(CommandError::InvalidParams(format!("`{MERGE_TRACKS}` has no parameter `{extra}`")));
+        if command == MERGE_TRACKS {
+            if let Some(extra) = given.keys().find(|k| !matches!(k.as_str(), "board" | "expected_revision" | "tracks" | "dry_run")) {
+                return Err(CommandError::InvalidParams(format!("`{MERGE_TRACKS}` has no parameter `{extra}`")));
+            }
+            let Some(ids) = given.get("tracks").and_then(Value::as_array) else {
+                return self.validate_project_command(command, params);
+            };
+            if ids.is_empty() {
+                return self.validate_project_command(command, params);
+            }
+            let mut probe = serde_json::Map::with_capacity(given.len());
+            for (key, value) in given {
+                if key == "tracks" {
+                    probe.insert(key.clone(), json!(["00000000-0000-0000-0000-000000000001"]));
+                } else {
+                    probe.insert(key.clone(), value.clone());
+                }
+            }
+            self.validate_project_command(command, &Value::Object(probe))?;
+            if ids.len() > MAX_TRACKS {
+                return Err(CommandError::InvalidParams("`tracks` must list at most 65536 IDs".into()));
+            }
+            return Ok(());
         }
-        let Some(ids) = given.get("tracks").and_then(Value::as_array) else {
+        if let Some(extra) = given
+            .keys()
+            .find(|k| !matches!(k.as_str(), "board" | "expected_revision" | "keep_tracks" | "keep_vias" | "remove_vias" | "dry_run"))
+        {
+            return Err(CommandError::InvalidParams(format!("`{REMOVE_LOOPS}` has no parameter `{extra}`")));
+        }
+        let Some(keep_tracks) = given.get("keep_tracks").and_then(Value::as_array) else {
             return self.validate_project_command(command, params);
         };
-        if ids.is_empty() {
+        if keep_tracks.is_empty() {
             return self.validate_project_command(command, params);
         }
+        let keep_vias = match given.get("keep_vias") {
+            None => None,
+            Some(value) => match value.as_array() {
+                Some(items) => Some(items),
+                None => return self.validate_project_command(command, params),
+            },
+        };
         let mut probe = serde_json::Map::with_capacity(given.len());
         for (key, value) in given {
-            if key == "tracks" {
+            if key == "keep_tracks" {
                 probe.insert(key.clone(), json!(["00000000-0000-0000-0000-000000000001"]));
+            } else if key == "keep_vias" {
+                probe.insert(key.clone(), json!([]));
             } else {
                 probe.insert(key.clone(), value.clone());
             }
         }
         self.validate_project_command(command, &Value::Object(probe))?;
-        if ids.len() > MAX_TRACKS {
-            return Err(CommandError::InvalidParams("`tracks` must list at most 65536 IDs".into()));
+        if keep_tracks.len() > MAX_TRACKS {
+            return Err(CommandError::InvalidParams("`keep_tracks` must list at most 65536 IDs".into()));
+        }
+        if let Some(keep_vias) = keep_vias
+            && keep_vias.len() > MAX_VIAS
+        {
+            return Err(CommandError::InvalidParams("`keep_vias` must list at most 16384 IDs".into()));
         }
         Ok(())
     }
@@ -416,6 +469,8 @@ impl Session {
             work: 0,
             result: None,
             class_islands: None,
+            remove_loops_setup: None,
+            loop_keep: BTreeSet::new(),
             loop_members: None,
             loop_planner: None,
             loop_removal: None,
@@ -580,6 +635,9 @@ impl CopperEditJob {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
         }
+        if self.command == REMOVE_LOOPS && self.phase == 0 {
+            return Progress { stage: "Preparing loop removal", completed: self.work, total: self.work.saturating_add(1) };
+        }
         if self.phase == PHASE_LOOP_REMOVAL {
             return Progress { stage: "Removing redundant loops", completed: self.work, total: self.work.saturating_add(1) };
         }
@@ -653,6 +711,8 @@ impl CopperEditJob {
             Err(error) => {
                 self.regeneration = None;
                 self.finalize = None;
+                self.remove_loops_setup = None;
+                self.loop_keep.clear();
                 self.loop_planner = None;
                 self.replacement_validation = None;
                 self.result = Some(Err(error));
@@ -743,7 +803,7 @@ impl CopperEditJob {
     /// Take the loop-removal report (or synthesize the empty/added-only report when
     /// `remove_loops` or `dry_run` was requested without running the planner).
     fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, bool) {
-        let (remove_loops, dry_run, _) = add_tracks_loop_flags(self.command, &self.params);
+        let (remove_loops, dry_run, _) = loop_flags(self.command, &self.params);
         let loop_removal = self.loop_removal.take().or_else(|| {
             if remove_loops || dry_run {
                 Some(match candidate {
@@ -828,9 +888,10 @@ impl CopperEditJob {
         Ok(())
     }
     /// Initialize the resumable loop-removal planner when `pcb.add_tracks` runs with
-    /// `remove_loops: true`; returns `false` when no loop removal is requested.
+    /// `remove_loops: true` or when standalone `pcb.remove_loops` runs; returns `false` when no
+    /// loop removal is requested.
     fn start_loop_removal(&mut self) -> bool {
-        let (remove_loops, _, remove_vias) = add_tracks_loop_flags(self.command, &self.params);
+        let (remove_loops, _, remove_vias) = loop_flags(self.command, &self.params);
         if !remove_loops || self.loop_removal.is_some() {
             return false;
         }
@@ -838,7 +899,8 @@ impl CopperEditJob {
             return false;
         };
         let members = self.loop_members.take().unwrap_or_default();
-        self.loop_planner = Some(loops::Planner::new(candidate, lands, members, self.added.clone(), self.displaced.clone(), remove_vias));
+        let kept = if self.command == REMOVE_LOOPS { std::mem::take(&mut self.loop_keep) } else { self.added.clone() };
+        self.loop_planner = Some(loops::Planner::new(candidate, lands, members, kept, self.displaced.clone(), remove_vias));
         true
     }
     /// Advance loop removal in bounded units; dropping the job cancels unfinished work cleanly.
@@ -854,6 +916,12 @@ impl CopperEditJob {
         };
         self.loop_planner = None;
         let (candidate, report) = prepared?;
+        if self.command == REMOVE_LOOPS && !report.changed() {
+            self.candidate = None;
+            self.loop_removal = Some(report);
+            self.finish_prepared()?;
+            return Ok(true);
+        }
         let needs_revalidation = !candidate.board.teardrops.is_empty()
             || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
         if needs_revalidation && let Some(lands) = &self.lands {
@@ -902,6 +970,69 @@ impl CopperEditJob {
         self.displacements = Some(replacements::Changes { tracks: plan.replacements, vias: plan.via_moves });
         Ok(false)
     }
+    /// Cooperatively validate `keep_tracks` and optional `keep_vias` for standalone
+    /// `pcb.remove_loops` in bounded chunks (`budget.min(loops::WORK_CHUNK)`), refusing invalid,
+    /// duplicate or unknown IDs before mutating or projecting board geometry.
+    fn advance_remove_loops_setup(&mut self, budget: usize) -> Result<bool, CommandError> {
+        let Some(keep_tracks) = self.params.get("keep_tracks").and_then(Value::as_array) else {
+            return Err(CommandError::InvalidParams("`keep_tracks` must contain unique non-nil track UUIDs".into()));
+        };
+        if keep_tracks.is_empty() {
+            return Err(CommandError::InvalidParams("`keep_tracks` must contain unique non-nil track UUIDs".into()));
+        }
+        let keep_vias = match self.params.get("keep_vias") {
+            None => &[][..],
+            Some(value) => value
+                .as_array()
+                .map(Vec::as_slice)
+                .ok_or_else(|| CommandError::InvalidParams("`keep_vias` must contain unique non-nil via UUIDs".into()))?,
+        };
+        let board = &self.context.source.snapshot.board;
+        let mut setup = self.remove_loops_setup.take().unwrap_or_default();
+        let mut remaining = budget.min(loops::WORK_CHUNK);
+        while remaining > 0 && setup.track_next < keep_tracks.len() {
+            let value = &keep_tracks[setup.track_next];
+            let id = value
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| CommandError::InvalidParams("`keep_tracks` must contain unique non-nil track UUIDs".into()))?;
+            if board.tracks.binary_search_by_key(&id, |track| track.id).is_err() {
+                return Err(CommandError::InvalidParams("keep_tracks must be unique IDs of existing board tracks".into()));
+            }
+            if !setup.keep.insert(id) {
+                return Err(CommandError::InvalidParams("`keep_tracks` must contain unique non-nil track UUIDs".into()));
+            }
+            setup.track_next += 1;
+            remaining -= 1;
+        }
+        while remaining > 0 && setup.via_next < keep_vias.len() {
+            let value = &keep_vias[setup.via_next];
+            let id = value
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| CommandError::InvalidParams("`keep_vias` must contain unique non-nil via UUIDs".into()))?;
+            if board.vias.binary_search_by_key(&id, |via| via.id).is_err() {
+                return Err(CommandError::InvalidParams("keep_vias must be unique IDs of existing board vias".into()));
+            }
+            if !setup.keep.insert(id) {
+                return Err(CommandError::InvalidParams("`keep_vias` must contain unique non-nil via UUIDs".into()));
+            }
+            setup.via_next += 1;
+            remaining -= 1;
+        }
+        self.work = setup.track_next.saturating_add(setup.via_next);
+        if setup.track_next < keep_tracks.len() || setup.via_next < keep_vias.len() {
+            self.remove_loops_setup = Some(setup);
+            return Ok(false);
+        }
+        self.loop_keep = setup.keep;
+        self.candidate = Some(self.context.source.snapshot.clone());
+        self.phase = 1;
+        self.work = 0;
+        Ok(false)
+    }
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
@@ -910,6 +1041,9 @@ impl CopperEditJob {
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return self.advance_merge(budget);
+        }
+        if self.command == REMOVE_LOOPS && self.phase == 0 {
+            return self.advance_remove_loops_setup(budget);
         }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
             return self.advance_drag(budget);
@@ -1071,7 +1205,9 @@ impl CopperEditJob {
                 if let (Some(builder), Some(lands), Some(candidate)) = (&mut self.builder, &self.lands, &self.candidate) {
                     let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
                     let members = builder.members();
-                    if !allow_overlap
+                    let skip_pre_loop_checks = self.command == REMOVE_LOOPS && self.loop_removal.is_none();
+                    if !skip_pre_loop_checks
+                        && !allow_overlap
                         && let Some((a, b)) = short_from_members(candidate, lands, tracks, vias, &members, &self.added, &BTreeSet::new())
                     {
                         reject_short(
@@ -1080,13 +1216,14 @@ impl CopperEditJob {
                             CommandError::InvalidParams(format!("this track would connect nets {a} and {b}")),
                         )?;
                     }
-                    let needs_class_islands = self.check_route_vias
-                        || self.replacement_origins.is_some()
-                        || !candidate.board.teardrops.is_empty()
-                        || candidate.has_dimensional_net_classes()
-                        || vias.iter().any(|v| v.net_assignment.is_some())
-                        || has_placed_net_ties(candidate);
-                    let needs_loop_islands = add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
+                    let needs_class_islands = !skip_pre_loop_checks
+                        && (self.check_route_vias
+                            || self.replacement_origins.is_some()
+                            || !candidate.board.teardrops.is_empty()
+                            || candidate.has_dimensional_net_classes()
+                            || vias.iter().any(|v| v.net_assignment.is_some())
+                            || has_placed_net_ties(candidate));
+                    let needs_loop_islands = loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
                     if needs_class_islands {
                         let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
                         builder.begin_pad_contacts();
@@ -1165,7 +1302,8 @@ impl CopperEditJob {
                 return Ok(true);
             }
             3 => {
-                let needs_loop_removal = add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
+                let needs_loop_removal = loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
+                let skip_pre_loop_checks = self.command == REMOVE_LOOPS && self.loop_removal.is_none();
                 // A via address is scoped to the project, not to a particular candidate track.
                 // Enumerate local identities once in cancellable batches before resolving policy.
                 if let Some(project) = &self.candidate
@@ -1213,7 +1351,8 @@ impl CopperEditJob {
                         });
                     }
                     let merged = builder.finish_members();
-                    if !allow_overlap
+                    if !skip_pre_loop_checks
+                        && !allow_overlap
                         && let Some((a, b)) = short_from_members(project, lands, view.tracks(), view.vias(), &merged, &self.added, &BTreeSet::new())
                     {
                         reject_short(
@@ -1333,7 +1472,7 @@ impl CopperEditJob {
                     self.work = 0;
                     return Ok(false);
                 }
-                if add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none() && self.start_loop_removal() {
+                if loop_flags(self.command, &self.params).0 && self.loop_removal.is_none() && self.start_loop_removal() {
                     self.phase = PHASE_LOOP_REMOVAL;
                     self.work = 0;
                     return Ok(false);
@@ -1437,18 +1576,23 @@ impl CopperEditJob {
     }
 }
 
-/// Read the optional `remove_loops`, `dry_run` and `remove_vias` flags for `pcb.add_tracks` edits.
-/// `remove_vias` defaults to `true` when omitted so loop removal removes redundant internal vias
-/// unless the caller opts out with `remove_vias: false`.
-fn add_tracks_loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
-    if command != ADD_TRACKS {
-        return (false, false, true);
+/// Read the loop-removal flags (`remove_loops`, `dry_run`, `remove_vias`) for `pcb.add_tracks`
+/// and standalone `pcb.remove_loops`. `remove_vias` defaults to `true` when omitted so loop
+/// removal removes redundant internal vias unless the caller opts out with `remove_vias: false`.
+fn loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
+    match command {
+        ADD_TRACKS => (
+            params.get("remove_loops").and_then(Value::as_bool) == Some(true),
+            params.get("dry_run").and_then(Value::as_bool) == Some(true),
+            params.get("remove_vias").and_then(Value::as_bool) != Some(false),
+        ),
+        REMOVE_LOOPS => (
+            true,
+            params.get("dry_run").and_then(Value::as_bool) == Some(true),
+            params.get("remove_vias").and_then(Value::as_bool) != Some(false),
+        ),
+        _ => (false, false, true),
     }
-    (
-        params.get("remove_loops").and_then(Value::as_bool) == Some(true),
-        params.get("dry_run").and_then(Value::as_bool) == Some(true),
-        params.get("remove_vias").and_then(Value::as_bool) != Some(false),
-    )
 }
 
 #[cfg(test)]
@@ -2353,15 +2497,19 @@ mod tests {
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
     }
 
-    /// Loop-removal and dry-run flags apply only to `pcb.add_tracks` edits, including Phase 0 no-ops.
+    /// Loop-removal and dry-run flags apply only to `pcb.add_tracks` and `pcb.remove_loops` edits.
     #[test]
     fn phase0_loop_flags_follow_add_tracks_only() {
         let both = json!({"remove_loops": true, "dry_run": true});
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &both), (true, true, true));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"remove_loops": true})), (true, false, true));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"remove_loops": true, "remove_vias": false})), (true, false, false));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"dry_run": true})), (false, true, true));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({})), (false, false, true));
-        assert_eq!(add_tracks_loop_flags(MOVE_TRACKS, &both), (false, false, true));
+        assert_eq!(loop_flags(ADD_TRACKS, &both), (true, true, true));
+        assert_eq!(loop_flags(ADD_TRACKS, &json!({"remove_loops": true})), (true, false, true));
+        assert_eq!(loop_flags(ADD_TRACKS, &json!({"remove_loops": true, "remove_vias": false})), (true, false, false));
+        assert_eq!(loop_flags(ADD_TRACKS, &json!({"dry_run": true})), (false, true, true));
+        assert_eq!(loop_flags(ADD_TRACKS, &json!({})), (false, false, true));
+        assert_eq!(loop_flags(REMOVE_LOOPS, &json!({})), (true, false, true));
+        assert_eq!(loop_flags(REMOVE_LOOPS, &json!({"remove_vias": false})), (true, false, false));
+        assert_eq!(loop_flags(REMOVE_LOOPS, &json!({"dry_run": true})), (true, true, true));
+        assert_eq!(loop_flags(REMOVE_LOOPS, &json!({"dry_run": true, "remove_vias": false})), (true, true, false));
+        assert_eq!(loop_flags(MOVE_TRACKS, &both), (false, false, true));
     }
 }
