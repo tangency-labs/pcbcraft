@@ -1201,6 +1201,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(!drc.pending());
+        let initial_total = drc.result.as_ref().unwrap().report.total;
+        assert!(initial_total > 0);
         let index = drc
             .result
             .as_ref()
@@ -1227,7 +1229,11 @@ mod tests {
 
         // 2. Focus a retained row during a rerun, then let the replacement report finish: focus
         //    and cues do not carry into the replacement report.
+        // Mark the retained report so only a newly published replacement report can restore its
+        // expected total at the same revision.
+        drc.result.as_mut().unwrap().report.total = 0;
         drc.run(&session, target).unwrap();
+        assert!(drc.pending());
         drc.set_focus_hints(index, format_hidden_layers_hint(&["Bottom".into()]), &hide_bottom, true);
         for _ in 0..200 {
             drc.poll(&session, Some(target));
@@ -1237,6 +1243,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(!drc.pending());
+        assert_eq!(drc.notice, None, "replacement DRC check must publish without error or cancellation");
+        let replaced = drc.result.as_ref().expect("expected replacement DRC report");
+        assert!(!replaced.outdated);
+        assert_eq!(replaced.source.target(), target);
+        assert!(replaced.source.is_current(&session));
+        assert_eq!(replaced.report.total, initial_total, "expected Drc::poll to install the replacement report");
         assert_eq!(drc.focus, None);
         assert_eq!(drc.hidden_layers_hint, None);
         assert!(!drc.has_deferred_frame_hint());
