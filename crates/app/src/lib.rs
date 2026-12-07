@@ -3670,7 +3670,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation, routing: preferenc
     list.push(("PCB Layout", "Finish track", "Click a pad, double-click or Enter".to_owned()));
     list.push(("PCB Layout", "Continue routing past same-net contact", routing.continue_past_contact_modifier.click_label(mac)));
     list.push(("PCB Layout", "Toggle automatic loop removal while routing", "Shift+D".to_owned()));
-    list.push(("PCB Layout", POST_PLACEMENT_SHORTCUT_ACTION, routing.post_placement_shortcut.format(mac)));
+    list.push(("PCB Layout", POST_PLACEMENT_SHORTCUT_ACTION, routing.post_placement_shortcut.format(ctx)));
     list.push(("PCB Layout", "Remove last track vertex", "Backspace".to_owned()));
     list.push(("PCB Layout", "Next layer", "+".to_owned()));
     list.push(("PCB Layout", "Previous layer", "−".to_owned()));

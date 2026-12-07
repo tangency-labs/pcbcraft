@@ -322,7 +322,7 @@ impl Preparation {
 }
 /// Format a brief non-blocking status notice when loop removal preserves an old loop because the
 /// new route is narrower or an old segment is locked.
-fn loop_preservation_notice(report: &pcbcraft_engine::board::track::loops::LoopRemovalReport) -> Option<String> {
+fn loop_preservation_notice(report: &pcbcraft_engine::board::track::LoopRemovalReport) -> Option<String> {
     let narrower = report.kept_narrower.len();
     let locked = report.kept_locked.len();
     match (narrower > 0, locked > 0) {

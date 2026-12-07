@@ -494,7 +494,7 @@ mod tests {
         assert!(!state.select_same_net_merge(false));
         assert!(state.draft.as_ref().unwrap().merge_same_net);
         let draft = state.draft.take().unwrap();
-        let command = add(&mut state, draft).unwrap();
+        let command = add(&mut state, draft, false, true).unwrap();
         assert_eq!(command.params["merge_same_net"], true);
     }
 

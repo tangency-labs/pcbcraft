@@ -1630,6 +1630,14 @@ mod tests {
     /// Restoring a page resets its settings and preserves settings owned by other pages.
     #[test]
     fn page_defaults_reset_only_that_page() {
+        let custom_routing = RoutingPreferences {
+            auto_finish_on_contact: false,
+            auto_remove_loops: false,
+            modifier_loop_removal: true,
+            post_placement_loop_removal: true,
+            remove_loops_with_vias: false,
+            ..RoutingPreferences::default()
+        };
         let mut preferences = Preferences {
             theme: ThemeChoice::Light,
             language: LanguageChoice::Hebrew,
@@ -1650,6 +1658,7 @@ mod tests {
             schematic_grid_snap: true,
             board_grid_snap: true,
             auto_heal_wires: false,
+            routing: custom_routing,
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
@@ -1689,12 +1698,25 @@ mod tests {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
                 auto_heal_wires: false,
+                routing: custom_routing,
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
                 ..Preferences::default()
             }
         );
         restore_page_defaults(&mut preferences, SCHEMATIC);
+        assert_eq!(
+            preferences,
+            Preferences {
+                schematic_grid_nm: 10 * grid::NM_PER_MIL,
+                board_grid_nm: 25 * grid::NM_PER_MIL,
+                routing: custom_routing,
+                autosave_minutes: expected_autosave,
+                save_to_project_minutes: expected_save_to_project,
+                ..Preferences::default()
+            }
+        );
+        restore_page_defaults(&mut preferences, PCB_EDITOR);
         assert_eq!(
             preferences,
             Preferences {
