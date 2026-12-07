@@ -899,6 +899,33 @@ fn manufacturing_review_draws_pour_copper() {
     }
 }
 
+/// Each object a read-back Gerber file draws, as its aperture function and attributes with
+/// its geometry in command order, sorted so that object order does not matter but vertex
+/// order and the attribute-to-geometry association do. Aperture codes are replaced by the
+/// apertures they select, so two files that number their apertures differently still match.
+fn gerber_objects(read: &ReadGerber) -> Vec<String> {
+    let mut regions = read.regions.iter();
+    let mut objects: Vec<String> = read
+        .objects
+        .iter()
+        .zip(&read.drawn)
+        .map(|(attributes, drawn)| {
+            let geometry = match *drawn {
+                Drawn::Flash(at, code) => match read.apertures.get(&code) {
+                    Some(aperture) => format!("flash {at:?} {aperture:?}"),
+                    None => format!("flash {at:?} {:?}", read.rounded[&code]),
+                },
+                Drawn::Stroke(from, to, code) => format!("stroke {from:?} {to:?} {:?}", read.apertures[&code]),
+                Drawn::Region => format!("region {:?}", regions.next().unwrap()),
+                Drawn::Pour(index) => format!("pour {:?}", read.pours[index]),
+            };
+            format!("{attributes:?} {geometry}")
+        })
+        .collect();
+    objects.sort();
+    objects
+}
+
 /// One ACCEPTED zone on both copper layers writes the same copper files as the two identical
 /// one-layer zones it replaces: each layer's pour comes from that layer's own fill (#1062).
 #[test]
@@ -920,14 +947,9 @@ fn a_zone_on_both_layers_writes_the_copper_of_one_zone_per_layer() {
     assert_eq!(view(&shared).zones().len(), 2);
     let (expected, written) = (view(&separate).fabrication().unwrap(), view(&shared).fabrication().unwrap());
     // The two boards allocate their objects differently, so the writer can emit the same
-    // objects in another order; compare each file's lines as a multiset.
-    let lines = |text: &str| {
-        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        lines.sort();
-        lines
-    };
-    for suffix in [TOP_COPPER.0, BOTTOM[0].0] {
-        assert_eq!(lines(file(&written.files, suffix)), lines(file(&expected.files, suffix)), "{suffix}");
+    // objects in another order; compare each file's complete objects as a multiset.
+    for copper in [TOP_COPPER, BOTTOM[0]] {
+        assert_eq!(gerber_objects(&read_gerber(&written.files, copper)), gerber_objects(&read_gerber(&expected.files, copper)), "{}", copper.0);
     }
     let fill = view(&shared).filled_zones().unwrap().unwrap();
     let both = view(&shared).zones().iter().find(|zone| zone.layers.len() == 2).unwrap().id;

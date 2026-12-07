@@ -213,12 +213,11 @@ pub(super) fn properties(
 /// chosen layers and whether they differ from the zone's. Clearing the last layer is not a
 /// change: a zone keeps at least one layer, and the next commit sends the current set.
 fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &str) -> (Vec<String>, bool) {
-    let copper: Vec<_> = view
-        .layers()
-        .into_iter()
-        .filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
-        .map(|l| (l.id.to_string(), l.name))
-        .collect();
+    // The layer catalog is in UUID order; list the copper layers in stack order instead.
+    let stack: Vec<uuid::Uuid> = view.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
+    let mut copper: Vec<_> = view.layers().into_iter().filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).collect();
+    copper.sort_by_key(|l| stack.iter().position(|layer| *layer == l.id).unwrap_or(usize::MAX));
+    let copper: Vec<_> = copper.into_iter().map(|l| (l.id.to_string(), l.name)).collect();
     let refs: Vec<_> = copper.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
     let current: Vec<String> =
         copper.iter().filter(|(id, _)| zone.layers.iter().any(|layer| layer.to_string() == *id)).map(|(id, _)| id.clone()).collect();

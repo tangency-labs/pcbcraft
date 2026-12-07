@@ -273,9 +273,9 @@ fn changes(
         }
     }
     for zone in &project.board.zones {
-        let affected: Vec<_> = zone.layers.iter().copied().filter(|layer| changed.contains(layer)).collect();
-        if !affected.is_empty() {
-            append(&mut objects, &mut budget, "zone", zone.id.to_string(), &affected)?;
+        // A change to any one of a zone's layers lists the zone with its whole authored layer list.
+        if zone.layers.iter().any(|layer| changed.contains(layer)) {
+            append(&mut objects, &mut budget, "zone", zone.id.to_string(), &zone.layers)?;
         }
     }
     if let Some(drawings) = &project.board.drawings {

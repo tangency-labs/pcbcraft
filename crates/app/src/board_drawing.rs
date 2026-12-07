@@ -129,19 +129,20 @@ pub(super) struct Interaction {
 impl State {
     /// Project the selected authored category into the shared outline gesture geometry. A zone
     /// on several copper layers is drawn, picked and coloured on its first layer in stack order
-    /// that is not in `hidden`, or on its first layer when every one is hidden, so callers that
+    /// that is not in `hidden`, or on its first layer in stack order when every one is hidden, so callers that
     /// skip hidden layers skip only a zone whose layers are all hidden.
     fn geometry(&self, view: BoardView<'_>, hidden: &BTreeSet<String>) -> Vec<Drawing> {
         if self.zone {
-            let stack: Vec<_> = view.layers().into_iter().map(|layer| layer.id).collect();
+            // The layer catalog is in UUID order; the copper stack gives top-to-bottom order.
+            let stack: Vec<_> = view.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
             view.zones()
                 .iter()
                 .map(|z| {
-                    let layer = stack
-                        .iter()
-                        .copied()
-                        .filter(|layer| z.on_layer(*layer))
+                    let mut layers = stack.iter().copied().filter(|layer| z.on_layer(*layer));
+                    let layer = layers
+                        .clone()
                         .find(|layer| !hidden.contains(&layer.to_string()))
+                        .or_else(|| layers.next())
                         .or_else(|| z.layers.first().copied())
                         .unwrap_or_default();
                     Drawing { id: z.id, layer, points: z.points.clone(), closed: true, filled: false, stroke_nm: None, text: None }

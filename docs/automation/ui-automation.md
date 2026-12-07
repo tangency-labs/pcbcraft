@@ -148,8 +148,10 @@ New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
 `ui.handles`. Examples include `priority`, `layers`, `connection`, and
 `clearance_override`. The `layers` multi-select lists one checkbox per copper
-layer as `zone_properties:VIEW_ID:ZONE_ID:layers:LAYER_ID`; each toggle commits
-one edit while the list stays open. Text edits follow the same commit and cancel rules
+layer as `zone_properties:VIEW_ID:ZONE_ID:layers:LAYER_ID`, in stack order; each
+toggle commits one edit while the list stays open. A zone keeps at least one layer:
+clicking its only checked layer changes nothing and does not advance the revision,
+so check the new layer before clearing the old one. Text edits follow the same commit and cancel rules
 as manual input.
 
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
