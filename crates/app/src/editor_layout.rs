@@ -80,6 +80,15 @@ impl Layout {
         })
     }
 
+    /// Search open documents in layout order without collecting every pane or including parked views.
+    pub(super) fn find_view<T>(&self, f: &mut impl FnMut(ViewId) -> Option<T>) -> Option<T> {
+        match self {
+            Self::View(id) => f(*id),
+            Self::Tabs { views, .. } => views.iter().copied().find_map(f),
+            Self::Split { first, second, .. } => first.find_view(f).or_else(|| second.find_view(f)),
+        }
+    }
+
     /// Enumerate leaves in stable screen order, without depending on the focused view.
     pub(super) fn views(&self) -> Vec<ViewId> {
         match self {
