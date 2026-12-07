@@ -1104,6 +1104,7 @@ pub(crate) fn show(
         && !(filters.pins && crate::no_connect::pin_at(project, camera, rect, pointer, selected).is_some())
         && !(filters.no_connects && crate::no_connect::marker_at(project, camera, rect, pointer).is_some())
         && (!filters.symbols || fields::at(ui, project, camera, rect, pointer).is_none())
+        && !crate::hierarchy::selects_pin(project, camera, ui.ctx(), rect, pointer, filters)
         && let Some(anchor) = wires::node_at(project, camera, rect, pointer, draft, revision)
         && let Some(point) = anchor.position(project)
         && (!filters.symbols
