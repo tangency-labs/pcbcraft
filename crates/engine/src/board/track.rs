@@ -495,11 +495,24 @@ impl<'a> BoardView<'a> {
     /// including circular arcs. When IDs are omitted, no additional registry reconciliation is
     /// performed. Teardrops return an error before any partial geometry is resolved.
     pub fn copper_presentation(self, include_ids: bool) -> Result<CopperPresentation, String> {
+        self.presentation(include_ids, true)
+    }
+
+    /// Resolve islands and nets from routed copper and pads alone, ignoring any
+    /// filled zone, so the result does not depend on fill state. Display names
+    /// only; teardrops return an error.
+    pub(crate) fn routed_copper_presentation(self) -> Result<CopperPresentation, String> {
+        self.presentation(false, false)
+    }
+
+    /// Shared presentation pass; `use_fill` takes islands from a ready zone fill
+    /// when one exists, otherwise from routed copper and pads.
+    fn presentation(self, include_ids: bool, use_fill: bool) -> Result<CopperPresentation, String> {
         self.require_no_teardrops()?;
         let lands = lands(self);
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let items = CopperItems { lands: &lands, tracks, vias, arcs };
-        let (copper, members) = match self.filled_zones() {
+        let (copper, members) = match self.filled_zones().filter(|_| use_fill) {
             Some(Ok(fill)) => (fill.copper.clone(), fill.members.clone()),
             _ => islands_with_arcs(items)?,
         };
@@ -600,7 +613,7 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
 
 /// Keep one node for ordinary pads and one for each changed layer group. The physical
 /// barrel remains a member of the island on layers where the copper land is omitted.
-fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land> + use<> {
+pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land> + use<> {
     let base = pad.default_copper_land();
     let entries = pad.stack.map_or_else(Vec::new, |stack| stack.copper);
     let drill = if entries.is_empty() { None } else { pad.drill_nm.map(|diameter| (pad.center, diameter)) };
@@ -828,6 +841,21 @@ pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool,
     Ok(false)
 }
 
+/// Whether two non-arc copper contours touch: the narrow phase island building applies
+/// to every pad, straight track and via pair. Pad lands come from [`Land::contour`];
+/// straight tracks and vias are round-ended capsules of half their width or diameter.
+/// Tangency counts as contact; a failed analytic-material query does not. Consumers
+/// that must agree with copper connectivity call this instead of their own test.
+pub(super) fn linear_copper_touches(a: &PadContour, b: &PadContour) -> bool {
+    a.touches(b)
+}
+
+/// The round copper disc of radius `radius_nm` at `at`: a via pad, or the end cap of a
+/// track or arc, as island building models it.
+pub(super) fn round_end(at: Point, radius_nm: f64) -> PadContour {
+    PadContour::capsule(at, at, radius_nm)
+}
+
 /// Copper contact primitive for island building: a linear pad/track/via contour or an arc.
 enum CopperShape {
     Linear(PadContour),
@@ -838,7 +866,7 @@ impl CopperShape {
     /// Exact contact test shared across pads, straight tracks, vias and circular arcs.
     fn touches(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Linear(a), Self::Linear(b)) => a.touches(b),
+            (Self::Linear(a), Self::Linear(b)) => linear_copper_touches(a, b),
             (Self::Arc(a), Self::Linear(b)) | (Self::Linear(b), Self::Arc(a)) => {
                 if b.resolved_regions().is_some() {
                     PadContour::from_arc(*a).touches(b)
@@ -927,7 +955,7 @@ impl IslandBuilder {
             .iter()
             .map(|l| CopperShape::Linear(l.contour()))
             .chain(tracks.iter().map(|t| CopperShape::Linear(PadContour::capsule(t.start, t.end, t.width_nm as f64 / 2.))))
-            .chain(vias.iter().map(|v| CopperShape::Linear(PadContour::capsule(v.at, v.at, v.diameter_nm as f64 / 2.))))
+            .chain(vias.iter().map(|v| CopperShape::Linear(round_end(v.at, v.diameter_nm as f64 / 2.))))
             .collect();
         let bounds: Vec<_> = shapes.iter().map(CopperShape::bounds).collect();
         let layers: Vec<_> = lands
@@ -961,7 +989,7 @@ impl IslandBuilder {
             .cloned()
             .map(CopperShape::Linear)
             .chain(items.tracks.iter().map(|t| CopperShape::Linear(PadContour::capsule(t.start, t.end, t.width_nm as f64 / 2.))))
-            .chain(items.vias.iter().map(|v| CopperShape::Linear(PadContour::capsule(v.at, v.at, v.diameter_nm as f64 / 2.))))
+            .chain(items.vias.iter().map(|v| CopperShape::Linear(round_end(v.at, v.diameter_nm as f64 / 2.))))
             .chain(arc_geoms.iter().copied().map(CopperShape::Arc))
             .collect();
         let bounds: Vec<_> = shapes.iter().map(CopperShape::bounds).collect();
