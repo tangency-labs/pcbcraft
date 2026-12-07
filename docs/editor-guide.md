@@ -171,7 +171,9 @@ reason and changes nothing. Imported themes are kept with your
 preferences, so they also work in the browser, and stay imported when you
 cancel. A file whose picker finishes after you close that Preferences window is
 kept but not used, even if you have opened Preferences again; one that would
-replace the theme in use is refused instead. Right-click an imported card and choose **Remove** to drop it; if it was
+replace the theme in use, or the one **Cancel** in the open window would put
+back, is refused instead. While a theme file picker is open, **Import theme
+file…** asks you to finish it first. Right-click an imported card and choose **Remove** to drop it; if it was
 in use, its light or dark base takes over. Removing is not undone by **Cancel**:
 to use that theme again, import its file again.
 

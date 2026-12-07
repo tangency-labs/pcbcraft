@@ -423,7 +423,7 @@ impl Preferences {
     /// themes (replacing one with the same ID) and use it. Returns the ID it is kept under; a file
     /// that does not read changes nothing.
     pub fn import_theme(&mut self, text: &str) -> Result<String, String> {
-        let id = self.store_theme(text, true)?;
+        let id = self.store_theme(text, true, None)?;
         self.select_theme(&id)?;
         Ok(id)
     }
@@ -433,16 +433,24 @@ impl Preferences {
     /// changes nothing. A file that would replace the theme in use is refused, since replacing
     /// it would change the interface without the person choosing it.
     pub fn keep_theme(&mut self, text: &str) -> Result<String, String> {
-        self.store_theme(text, false)
+        self.keep_theme_besides(text, None)
+    }
+
+    /// [`Self::keep_theme`] while another Preferences window is open: a file that would replace
+    /// `confirmed`, the theme that window's Cancel puts back, is refused too, so Cancel restores
+    /// the theme the person confirmed rather than a late replacement.
+    pub(crate) fn keep_theme_besides(&mut self, text: &str, confirmed: Option<&str>) -> Result<String, String> {
+        self.store_theme(text, false, confirmed)
     }
 
     /// Parse `text` and add it to the imported themes, replacing one with the same ID. Unless
-    /// `replace_active`, a file whose ID is the theme in use is refused and nothing changes.
-    fn store_theme(&mut self, text: &str, replace_active: bool) -> Result<String, String> {
+    /// `replace_active`, a file whose ID is the theme in use or `confirmed` is refused and
+    /// nothing changes.
+    fn store_theme(&mut self, text: &str, replace_active: bool, confirmed: Option<&str>) -> Result<String, String> {
         let theme = pcbcraft_chrome::theme::theme_files::parse(text)?;
         let mut themes = self.custom_themes.clone();
         let id = pcbcraft_chrome::theme::theme_files::add(&mut themes, theme)?;
-        if !replace_active && self.active_theme_file().is_some_and(|file| file.id == id) {
+        if !replace_active && (self.active_theme_file().is_some_and(|file| file.id == id) || confirmed == Some(id.as_str())) {
             return Err(format!("`{id}` is in use; import it from Preferences to replace it."));
         }
         self.custom_themes = themes;
@@ -568,6 +576,12 @@ impl PreferencesWindow {
     /// This opening of the window: unique among the windows opened in this process.
     pub(crate) fn session(&self) -> u64 {
         self.session
+    }
+
+    /// The imported theme Cancel puts back, if one: a late file from another window must not
+    /// replace it.
+    pub(crate) fn kept_theme(&self) -> Option<&str> {
+        self.kept.theme_file.as_deref()
     }
 
     /// Open placement discovery settings while retaining the originating catalog's browsing state.
@@ -1382,6 +1396,26 @@ mod tests {
         assert_eq!(preferences.keep_theme(dark_bench), Ok("bench".into()));
         assert_eq!((preferences.theme_id(), preferences.custom_themes.len()), ("dark", 1));
         assert!(preferences.custom_themes[0].base.is_dark(), "a theme not in use is replaced");
+    }
+
+    /// A late file while another Preferences window previews a different theme cannot replace
+    /// the theme that window's Cancel puts back, so Cancel restores the confirmed colours.
+    #[test]
+    fn keeping_a_file_never_replaces_the_confirmed_theme() {
+        pcbcraft_chrome::theme::install_themes();
+        let dark_bench = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"dark","colors":{"panel":"#202020"}}"##;
+        let mut preferences = Preferences::default();
+        preferences.import_theme(BENCH).unwrap();
+        let window = PreferencesWindow::new(preferences.clone());
+        preferences.select_theme("dark").unwrap();
+        let before = preferences.clone();
+        assert!(preferences.keep_theme_besides(dark_bench, window.kept_theme()).is_err());
+        assert_eq!(preferences, before, "the confirmed theme's file is unchanged");
+        cancel(&window.kept, &mut preferences);
+        assert_eq!(preferences.theme_id(), "bench");
+        assert!(!preferences.is_dark(None), "Cancel restores the confirmed light Bench");
+        let other = r##"{"format":"solidcraft-theme/1","name":"Other","base":"light"}"##;
+        assert_eq!(preferences.keep_theme_besides(other, Some("bench")), Ok("other".into()));
     }
 
     /// Choosing a theme changes the interface palette at once. Cancel puts the previous choice
