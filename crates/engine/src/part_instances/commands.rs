@@ -4,7 +4,10 @@ use crate::{
     Command, CommandError, Param, ParamKind, Session,
     board::assignment::Assignment,
     library::{
-        parts::Reference,
+        parts::{
+            Reference, Requirement,
+            tolerance::{self, TOLERANCE},
+        },
         sources::{manufacturer_digest, part_digest},
     },
     schematic,
@@ -129,12 +132,24 @@ fn manufacturer(session: &Session, params: &Value, selection: &mut Selection) ->
     Ok(true)
 }
 /// Apply only supplied selection fields; omission preserves existing package, MPN and requirements.
+/// When the category declares `pcbcraft:tolerance` as a ratio, a new or changed requirement on it
+/// must lie above 0% and at most 100%; an unchanged one is kept as saved, so older projects stay
+/// editable.
 fn edited(session: &Session, params: &Value, mut selection: Selection) -> Result<Selection, CommandError> {
     if let Some(value) = params.get("package") {
         selection.package = value.as_str().map(str::to_owned);
     }
     if let Some(value) = params.get("requirements") {
-        selection.requirements = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let requirements: std::collections::BTreeMap<String, Requirement> =
+            serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let ratio = selection.resolved.category.as_ref().and_then(|category| category.fields.get(TOLERANCE)).is_some_and(tolerance::is_ratio);
+        if let Some(requirement) =
+            requirements.get(TOLERANCE).filter(|requirement| ratio && selection.requirements.get(TOLERANCE) != Some(*requirement))
+        {
+            tolerance::check_requirement(requirement)
+                .map_err(|error| CommandError::InvalidParams(format!("Invalid requirement {TOLERANCE}: {error}")))?;
+        }
+        selection.requirements = requirements;
     }
     let choosing_manufacturer = manufacturer(session, params, &mut selection)?;
     selection.validate().map_err(CommandError::InvalidParams)?;

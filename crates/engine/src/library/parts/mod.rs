@@ -17,6 +17,7 @@ mod requirement;
 pub use manufacturer::{MANUFACTURER_PART_FORMAT, ManufacturerPart};
 pub use requirement::{Requirement, requirements_schema};
 mod supply_range;
+pub mod tolerance;
 mod value;
 pub use category::{Category, CategoryBinding, Field, FieldType, field_id};
 pub(crate) use definition::PartFormatError;

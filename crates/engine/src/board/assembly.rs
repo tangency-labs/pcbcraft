@@ -32,6 +32,8 @@ pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
 
 /// Standard fields with their own columns, after Manufacturer and MPN.
 const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "Description")];
+/// The header of the column that shows each part's `pcbcraft:tolerance`.
+const TOLERANCE_HEADER: &str = "Tolerance";
 /// Standard fields that are the Manufacturer and MPN columns.
 const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
 
@@ -180,6 +182,8 @@ impl Grid {
 pub(crate) struct Tables<'a> {
     /// Parts that belong on the board, in natural reference order.
     parts: Vec<&'a PartInstance>,
+    /// Whether a BOM part states a tolerance, which adds the Tolerance column after Description.
+    tolerance: bool,
     /// Custom field columns: lower-case name to its header, the spelling first seen.
     custom: BTreeMap<String, String>,
     /// Each part's placement; board-only placements have no part.
@@ -205,9 +209,13 @@ impl<'a> Tables<'a> {
             }
         }
         custom_cell_budget(parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).count(), custom.len())?;
+        let tolerance = parts.iter().any(|part| !part.metadata.attributes.exclude_from_bom && tolerance(part).is_some());
         // Mark a custom header as in the component table until no fixed or earlier header is
         // written the same, comparing the cells as written (after the formula guard).
         let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
+        if tolerance {
+            headers.insert(TOLERANCE_HEADER.to_lowercase());
+        }
         for header in custom.values_mut() {
             while !headers.insert(cell(header).to_lowercase()) {
                 header.push_str(" (custom field)");
@@ -230,7 +238,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { parts, custom, placed, footprints, variant })
+        Ok(Self { parts, tolerance, custom, placed, footprints, variant })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -252,7 +260,8 @@ impl<'a> Tables<'a> {
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
-    /// Value, Footprint, Manufacturer, MPN, then the named and custom field cells.
+    /// Value, Footprint, Manufacturer, MPN, then the named, tolerance (when the BOM has that
+    /// column) and custom field cells.
     fn bom_part(&self, part: &'a PartInstance) -> Part<'a> {
         let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
         // Each custom name's first field, looked up once per column below.
@@ -262,6 +271,9 @@ impl<'a> Tables<'a> {
         }
         let mut cells = vec![part.display_value().into_owned(), self.footprint(part)];
         cells.extend(ORDERING.iter().chain(NAMED.iter().map(|(id, _)| id)).map(|id| field(id)));
+        if self.tolerance {
+            cells.push(tolerance(part).unwrap_or_default());
+        }
         cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
         Part { part, cells }
     }
@@ -270,10 +282,12 @@ impl<'a> Tables<'a> {
         self.footprints.get(&part.ordinal).cloned().unwrap_or_default()
     }
 
+    /// The headers from Value through the custom fields; Tolerance only when a part states one.
     fn columns(&self) -> impl Iterator<Item = &str> {
         ["Value", "Footprint", "Manufacturer", "MPN"]
             .into_iter()
             .chain(NAMED.iter().map(|(_, header)| *header))
+            .chain(self.tolerance.then_some(TOLERANCE_HEADER))
             .chain(self.custom.values().map(String::as_str))
     }
 
@@ -334,6 +348,11 @@ impl<'a> Tables<'a> {
         });
         csv(std::iter::once(header).chain(rows))
     }
+}
+
+/// A part's `pcbcraft:tolerance` as percent text, from its library part selection.
+fn tolerance(part: &PartInstance) -> Option<String> {
+    part.part.as_ref().and_then(crate::part_instances::Selection::tolerance)
 }
 
 /// Whether a field ID is a custom field rather than one with a fixed column.

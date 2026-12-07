@@ -2737,6 +2737,10 @@
                 "reference": {
                   "type": "string"
                 },
+                "tolerance": {
+                  "maxLength": 64,
+                  "type": "string"
+                },
                 "value": {
                   "type": "string"
                 }

@@ -1814,6 +1814,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
+            // Optional percent text for the standard tolerance requirement (#889).
+            crate::part_instances::SET_FIELDS => {
+                let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
+                assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 64})));
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
