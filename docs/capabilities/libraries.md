@@ -76,7 +76,7 @@ annular ring. Fabrication export routes straight plated and
 [non-plated slots](../libraries/footprint-schema-v14.md#pads-and-finished-openings) in
 their respective Excellon drill files at the finished slot width. When drill files are
 selected, export stops with an error, and writes no files, when a slot's width rounds to zero, or when a slot longer than
-its width has both cap centres on the same point at the output resolution. A round slot, whose
+its width has both cap centres on the same point of the 1 nm board grid. A round slot, whose
 length equals its width, is written as a single drill hit.
 
 Typed quantities accept and display engineering prefixes from atto (`a`) through
