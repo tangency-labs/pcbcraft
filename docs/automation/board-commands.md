@@ -33,9 +33,9 @@ Fabrication outputs shift every coordinate to this origin and write Y up, as see
 from the top; rotations are unchanged. The export result's `fabrication.origin` names
 the `anchor`, its `source` (`{"kind":"builtin"}` without a saved origin, otherwise
 `{"kind":"board","origin":"<uuid>"}`), the resolved `at` point in board coordinates, and `axes: "x_right_y_up"`. Without a saved origin, outputs
-are measured from board zero. Gerber writes exact nanometres; Excellon rounds each
-millimetre value to three decimals from integer nanometres with halves going up, so
-moving the origin by whole micrometres shifts every written value by exactly that amount.
+are measured from board zero. Gerber and Excellon coordinates are both exact
+nanometres (Excellon writes six decimal millimetres), so moving the origin by any
+whole number of nanometres shifts every written coordinate by exactly that amount.
 
 ## Assembly output profiles
 
@@ -86,7 +86,8 @@ identity. Limits are 64 identities including retired and watermark-only ones, 12
 and 4096 corrections across retained revisions. Cleanup on edits releases only
 unadopted superseded or retired payloads; adopted revisions survive retirement,
 offline save/reopen and Undo/Redo. Undo shares immutable payloads. Profiles change
-no board geometry or fabrication output. No placement exporter, import/export
+no board geometry or fabrication output. The Base
+[placement file](../manufacturing/bom-and-placement.md) does not apply them yet. No import/export
 wrapper or profile-management UI is provided here.
 
 ## Assembly orientation check
@@ -246,6 +247,10 @@ These commands honor the caller's command API version pin, including dry runs.
 For live MCP and Assistant requests, cancellation before the commit grant
 leaves the document and history unchanged. Previews and identical updates do
 not consume the grant.
+When an applied create is answered with `inspect: false`, the reply carries
+`revision` and `pair`: the stored record in the same shape as
+`project.net_registry.pairs` (`id`, `name`, `positive`, `negative`, and `state`
+when review is needed).
 A stale revision returns `stale_revision`; a missing pair on update or removal
 returns `not_found`; exceeding the pair count, registry byte limit, or native
 per-file or project byte budget returns `cap_exceeded`. Each applied change has
@@ -283,9 +288,38 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
 
+## Resolved nets of routed copper
+
+Tracks carry no net of their own: their net follows from the copper they touch.
+Board inspection reports it on every record in `tracks`, `arcs` and `vias`,
+from the same copper islands that resolve via nets, computed once per board:
+
+- `net`: the island's display net name, or null.
+- `net_id`: the UUID of the active persistent net behind that same name, for
+  persistent targets and `nets.*` commands. It comes from the membership that
+  named `net`, and must have the same registry name. It is null when `net` is
+  null, when the net has no single active persistent identity (see
+  `net_registry`), and for board-local nets such as those from KiCad import,
+  which have none; it never names a different net.
+- `net_status`: `resolved` when `net` is set; `none` when the island reaches no
+  net (floating copper, or pads without a net); `conflict` when the island's pads,
+  board assignments or via targets name two or more nets (a short, which
+  `pcb.check_design` reports in full); `unresolved` when an explicit
+  [via net assignment](../pcb/via-net-assignments.md) on the island targets a
+  net that is not active; `geometry_error` when the board's copper cannot be
+  resolved yet, such as with saved teardrops, with the reason in `geometry_error`.
+  Only `resolved` sets `net`; the inspection never picks one net for a conflict.
+- `connected_to_pad`: whether the island reaches a pad, or null with a
+  `geometry_error`.
+
+These fields are derived and read-only. `pcb.set_arc_tracks` accepts and
+ignores `net`, `net_id`, `net_status`, `connected_to_pad` and `geometry_error`
+on its records, so inspected arcs can be sent back unchanged; any other unknown
+field is still refused. Saved records never contain them.
+
 ## Footprint moves and dragged tracks
 
-`pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
+`pcb.set_footprint_transform`, `pcb.place_near_pad` and `pcb.align_footprints` carry the ends of tracks
 that sit on a moved pad on the track's layer; the rest of each track stretches
 (see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
 Their result names those tracks in `dragged_tracks`, taken from the same pass
@@ -299,25 +333,77 @@ that moves them:
               "length_nm": 1414214}]}}
 ```
 
-Each entry has the shape of a track in the board inspection, with its committed
-ends, in track-ID order. Board inspection adds `length_nm` to every track (start
-to end, rounded to the nanometre), so a caller can sum a selection; the length
-is not stored. Arc records stay exactly as `pcb.set_arcs` accepts them, so they
-carry no length; `pcb.measure_routes` reports arcs by swept length. For a net's routed length, use
-[`pcb.measure_routes`](../pcb/route-length.md). Identity, layer and width never change; tracks carry no
-net of their own, so the net comes from board connectivity. `count` is the total
+Each entry gives the track's committed fields and its `length_nm` in track-ID
+order. Length is measured from start to end and rounded to the nanometre.
+Identity, layer and width stay the same. Read the board back for the
+[resolved net](#resolved-nets-of-routed-copper), or use
+[`pcb.measure_routes`](../pcb/route-length.md) for a net's routed length.
+`count` is the total
 number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.
 
 With the default `inspect: true`, `dragged_tracks` is added beside the project
 inspection. With `inspect: false` the result is only `revision` and
-`dragged_tracks`. Undo restores the tracks with the footprints in one step.
+`dragged_tracks`, plus `placement` for `pcb.place_near_pad`. Undo restores the tracks with the footprints in one step.
 In an open editor, a move whose complete reply (the inspection with
 `dragged_tracks`) would exceed the 16 MiB live reply limit is refused with
 `cap_exceeded` before anything changes; retry it with `inspect: false`.
 Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
 report its dragged tracks yet, and neither does `pcb.move_items`.
+
+## Placing a footprint next to a pad
+
+`pcb.place_near_pad` moves one footprint next to a pad of another footprint, so
+an agent can put a decoupling capacitor, series resistor or pull-up at the pin it
+serves without working out coordinates:
+
+```json
+{"footprint": "footprint-12", "anchor_footprint": "footprint-3", "anchor_pad": "8",
+ "direction": "auto", "gap_nm": 200000, "rotation": 90, "expected_revision": 41}
+```
+
+- The moved part's courtyard sits `gap_nm` (default 0, touching) beyond the
+  anchor footprint's courtyard on the `direction` side: `left`, `right`, `above`
+  or `below`, as seen from the top with Y pointing down. Parts without a
+  courtyard are measured by their effective pad copper: every land the pad has
+  on any copper layer, including per-layer overrides and pad-owned copper
+  artwork. A legacy center-only pad counts its center.
+- Across that direction, the moved part's first pad in the same net membership
+  as the anchor pad is level with the anchor pad. Membership is the board's net
+  identity, not its display name: two separate unwired terminals that both show
+  `Unconnected` do not match. When no pad shares the membership, the origin is
+  level with the anchor pad.
+- `rotation` and `side` (`front` or `back`) set the moved part's orientation;
+  omitted, it keeps its own. The position is computed at that orientation.
+- `auto` (the default) tries the four directions nearest first, by the distance
+  from the anchor pad to the aligned pad, and takes the first free one.
+
+A spot is free when the moved courtyard overlaps no other same-side courtyard
+(touching is allowed, as in DRC), enters no footprint rule area that forbids
+footprints, does not bring the part's own such rule areas over another
+courtyard, and stays inside a closed board outline when one exists. A rule
+area that cannot be resolved refuses every spot, and so does a board outline
+whose footprint cut-outs or outline paths cannot be resolved. A part without a courtyard is
+not checked for courtyard overlaps or for entering rule areas, since DRC does
+not check those either. It is still checked against the board outline, by the
+bounds of its effective pad copper, and still refused when its own rule areas would cover another
+courtyard or when a rule area cannot be resolved. A part with neither a
+courtyard nor pads is not checked against the board outline. When no
+tried spot is free, the command is refused as `unavailable` and nothing
+changes. The message names each direction and its reason, for example
+`No free spot next to U1 (footprint-3) pad 8. right: courtyard overlaps R4 (footprint-9).`
+
+The move uses the same transform as `pcb.set_footprint_transform`: a locked
+part is refused, track ends on its pads follow ([dragged tracks](#footprint-moves-and-dragged-tracks)),
+moves that would join two nets are refused, and Undo restores it in one step.
+The result adds `placement` with the chosen `x_nm`, `y_nm`, `rotation`, `side`,
+`direction`, `gap_nm`, `anchor` and `aligned_pad` (null when no pad shares the
+anchor pad's net membership), also with `inspect: false`.
+
+Not yet covered: choosing which pad faces the anchor, a distance limit, a list
+of anchor pads, a dry run that lists the candidates, and batch placement
+([#969](https://github.com/tangency-labs/pcbcraft/issues/969)).
 
 ## Route planning and connected drags
 
