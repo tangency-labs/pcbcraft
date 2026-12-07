@@ -649,7 +649,9 @@ fn stored_zone_layer_lists_are_canonical() {
     };
     assert!(decode(&multi, &multi_board, &|_: &mut Value| {}).is_ok());
     let format = plain_board["format"].clone();
-    let refused: [(&Value, &crate::persistence::Documents, Box<dyn Fn(&mut Value)>); 7] = [
+    // A stored board, its documents, and the edit that should make decoding refuse it.
+    type Refusal<'a> = (&'a Value, &'a crate::persistence::Documents, Box<dyn Fn(&mut Value)>);
+    let refused: [Refusal; 7] = [
         (&plain_board, &plain, Box::new(|b: &mut Value| b["format"] = json!("pcbcraft-board/69"))),
         (&multi_board, &multi, Box::new(move |b: &mut Value| b["format"] = format.clone())),
         (&multi_board, &multi, Box::new(|b: &mut Value| b["zones"][0]["layers"] = json!([b["zones"][0]["layers"][0]]))),
