@@ -456,6 +456,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                         | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                         | pcbcraft_engine::board::route::PLAN_ROUTE
+                        | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT
                         | pcbcraft_engine::net_classes::RESOLVE

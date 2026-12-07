@@ -261,6 +261,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
+            board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
             board::placement_report::PLACEMENT_REPORT => {
                 // A read: both hosts give the same report or the same refusal, never a scope
                 // refusal. The reported figures are checked in board::placement_report::tests.

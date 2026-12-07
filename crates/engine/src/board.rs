@@ -44,6 +44,7 @@ std::thread_local! {
 }
 pub mod materials;
 pub mod movement;
+pub mod near;
 pub mod orientation;
 pub mod origin;
 pub mod outline;
@@ -62,6 +63,7 @@ pub(crate) mod relations;
 pub mod replication;
 pub mod route;
 pub mod route_length;
+pub mod route_quality;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
