@@ -1795,7 +1795,9 @@ impl PcbApp {
             view.snapshot(&self.session).map_or(egui::Rect::NOTHING, |project| view.camera.selection_bounds(&project, &view.schematic.selection))
         };
         if view.camera.request_frame(bounds) {
-            view.board.drc.clear_deferred_frame_hint();
+            if view.workspace == Workspace::Board {
+                view.board.drc.clear_deferred_frame_hint();
+            }
             ctx.request_repaint();
         }
     }
@@ -2684,7 +2686,7 @@ impl PcbApp {
             self.consume_inspection_edit_keys(ctx);
             if self.views.active.board.drc.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if self.views.active.board.drc.cancel() {
-                    self.views.active.camera.cancel_pending_frame();
+                    self.views.active.cancel_board_pending_frame();
                 }
                 return;
             }
@@ -3414,7 +3416,7 @@ impl PcbApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }
             if had_deferred && !view.board.drc.has_deferred_frame_hint() {
-                view.camera.cancel_pending_frame();
+                view.cancel_board_pending_frame();
             }
         }
         self.finish_arrangement_action(&ctx);

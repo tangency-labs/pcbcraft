@@ -690,7 +690,7 @@ impl PcbApp {
             let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.run(&self.session, target).err();
             if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
-                self.views.active.camera.cancel_pending_frame();
+                self.views.active.cancel_board_pending_frame();
             }
         }
     }
