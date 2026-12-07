@@ -119,8 +119,23 @@ pub struct PreparedCopperEdit {
     params: Arc<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
+    /// Identities of tracks and vias a creating command adds when this edit is published.
+    created: Option<CreatedCopper>,
 }
 impl PreparedCopperEdit {
+    /// Reply fields naming the tracks and vias `pcb.add_tracks` or `pcb.add_via` adds once this
+    /// edit is published: `track_ids` in path order, `via_ids` and `replacement_track_ids` for a
+    /// route, or `via_id`.
+    /// `None` for other commands and for edits that publish nothing.
+    pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
+        self.candidate.as_ref().and(self.created.as_ref()).map(CreatedCopper::report)
+    }
+
+    /// Move the created identities out before publication consumes the edit.
+    pub(crate) fn take_created(&mut self) -> Option<CreatedCopper> {
+        self.candidate.as_ref().and(self.created.take())
+    }
+
     /// Position and dragged legs of a shove that stopped short of the requested cursor.
     pub fn shove_landing(&self) -> Option<&ShoveLanding> {
         self.shove_landing.as_ref()
@@ -215,6 +230,7 @@ pub struct CopperEditJob {
     merge: Option<merge::Planner>,
     merge_report_budget: usize,
     report: Option<Value>,
+    created: Option<CreatedCopper>,
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
@@ -395,6 +411,7 @@ impl Session {
             merge: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
+            created: None,
             work: 0,
             result: None,
             class_islands: None,
@@ -771,6 +788,7 @@ impl CopperEditJob {
             params: self.params.clone(),
             class_rules: self.class_rules.take(),
             report: self.report.take(),
+            created: self.created.take(),
         }));
         self.phase = PHASE_DONE;
         self.work = 0;
@@ -847,8 +865,9 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements, report, contact_check } =
+                let CandidateEdit { candidate, added, replacements, report, contact_check, created } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
+                self.created = created;
                 self.added = added;
                 self.report = report;
                 self.contact_check = contact_check;
@@ -1310,6 +1329,7 @@ impl CopperEditJob {
                     params: self.params.clone(),
                     class_rules: finalize.class_rules,
                     report: self.report.take(),
+                    created: self.created.take(),
                 }));
                 self.phase = PHASE_DONE;
                 self.work = 0;
