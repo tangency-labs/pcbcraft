@@ -1349,16 +1349,19 @@ fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, 
 }
 
 impl Session {
-    /// Generate the addressed board's fabrication files without editing anything.
+    /// Generate the addressed board's fabrication files without editing anything. This is the
+    /// command path, so a zone fill not yet calculated is poured in memory first, as
+    /// [`Self::check_design`] does, without changing the revision, history or documents.
     pub fn export_fabrication(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
-        self.fabrication(params).map(|captured| captured.fabrication.files)
+        self.fabrication(params, true).map(|captured| captured.fabrication.files)
     }
 
     /// Capture the addressed board's outputs and their manifest in one ZIP without editing.
     /// A package with assembly layers is returned as the exact bytes its read-back accepted, so
-    /// that archive is built and reviewed once.
+    /// that archive is built and reviewed once. Interactive hosts call this from the UI, so it
+    /// never pours: a pending zone fill is refused and left to the host's Pour copper job.
     pub fn export_fabrication_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        let captured = self.fabrication(params)?;
+        let captured = self.fabrication(params, false)?;
         match captured.archive {
             Some(archive) => Ok(archive),
             None => {
@@ -1371,8 +1374,9 @@ impl Session {
     /// with assembly layers is built once, as the ZIP a caller would save, and read back through
     /// `Package::read` before anything is returned: Manufacturing parses a whole package under
     /// one shared budget, and one it could not open is refused here with the reader's reason. That
-    /// archive is kept, so the caller saves the bytes the review accepted.
-    fn fabrication(&self, params: &Value) -> Result<Captured, CommandError> {
+    /// archive is kept, so the caller saves the bytes the review accepted. With `pour_missing`,
+    /// a board whose zone fill has not been calculated is poured in memory first.
+    fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
         let project = self.open_project()?;
         let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
         let board = params.get("board").and_then(Value::as_str);
@@ -1382,7 +1386,11 @@ impl Session {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let fabrication = view.fabrication_selection(Selection(content.as_ref())).map_err(CommandError::Unavailable)?;
+        let selection = Selection(content.as_ref());
+        if pour_missing {
+            self.pour_missing_fill(view, selection)?;
+        }
+        let fabrication = view.fabrication_selection(selection).map_err(CommandError::Unavailable)?;
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {
             Some(_) => {
                 let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
@@ -1398,7 +1406,7 @@ impl Session {
     /// Return file text, resolved origin, the drill chart, the outline view and the same member
     /// records as the ZIP manifest.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
-        let fabrication = self.fabrication(params)?.fabrication;
+        let fabrication = self.fabrication(params, true)?.fabrication;
         let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
         Ok(json!({
             "files": fabrication.files,
@@ -1407,6 +1415,34 @@ impl Session {
             "outline": fabrication.outline,
             "manifest": manifest,
         }))
+    }
+
+    /// Pour the board's zones in memory when `selection` writes copper and no fill has been
+    /// calculated for the current source, through the same derived fill slot `pcb.check_design`
+    /// uses (#1111). It changes no revision, history or project documents. It does nothing for a
+    /// board without zones, for removed pours or for a fill that already completed, so exporting
+    /// a poured board adds no work. A failed fill is left for `Pours::new` to refuse with its Pour
+    /// copper retry hint, except in a read-only session, which cannot run Pour copper: there the
+    /// failure is refused here with its reason only.
+    fn pour_missing_fill(&self, view: BoardView<'_>, selection: Selection<'_>) -> Result<(), CommandError> {
+        if view.zones().is_empty() || !view.zone_fill_enabled() {
+            return Ok(());
+        }
+        let current = view.filled_zones();
+        if matches!(current, Some(Ok(_))) || !view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id)) {
+            return Ok(());
+        }
+        let failure = match current {
+            Some(Err(message)) => message,
+            _ => match view.fill_for_check() {
+                Ok(_) => return Ok(()),
+                Err(message) => message,
+            },
+        };
+        if self.scope() == crate::SessionScope::ReadOnly {
+            return Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} No fabrication files were generated.")));
+        }
+        Ok(())
     }
 }
 

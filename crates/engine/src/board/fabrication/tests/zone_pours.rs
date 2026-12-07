@@ -806,9 +806,11 @@ fn boards_without_zones_export_exactly_as_before() {
     assert_eq!(format!("{:x}", hasher.finalize()), MAIN_PLAIN_BOARD_SHA256);
 }
 
-/// Export writes only the fill DRC uses for the current board: a pending fill (also after an
-/// edit makes the previous one stale), removed pours and a failed fill are refused, naming Pour
-/// copper as the way to retry, without editing the board; a fill completed by DRC is exported.
+/// Export writes only the fill DRC uses for the current board. The interactive archive path
+/// refuses a pending fill (also after an edit makes the previous one stale) without pouring,
+/// while the command path pours it in memory first, as DRC does (#1111). Removed pours and a
+/// failed fill are refused on both paths, naming Pour copper as the way to retry, without
+/// editing the board; a fill completed by DRC is exported.
 #[test]
 fn fabrication_writes_only_the_current_pour() {
     use std::sync::Arc;
@@ -822,10 +824,18 @@ fn fabrication_writes_only_the_current_pour() {
         }
     };
     let pending = "Copper zones are not poured for the current board yet. Use Pour copper";
+    let archive_refuses_pending = |s: &mut Session| {
+        let error = s.export_fabrication_archive(&params).unwrap_err();
+        assert!(matches!(&error, CommandError::Unavailable(message) if message.contains(pending)), "{error:?}");
+        assert_eq!(s.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"], "pending", "the archive path never pours");
+    };
     let revision = s.revision();
     let snapshot = s.snapshot().unwrap();
     assert_eq!(s.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"], "pending");
-    refused(&mut s, pending);
+    archive_refuses_pending(&mut s);
+    assert!(file(&s.export_fabrication(&params).unwrap(), "-Top.gbr").contains("G36*"), "the command path pours on demand");
+    assert_eq!(s.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(s.revision(), revision);
     assert_eq!(s.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
     assert!(file(&s.export_fabrication(&params).unwrap(), "-Top.gbr").contains("G36*"));
     assert_eq!(s.execute(UNFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "unfilled");
@@ -836,7 +846,7 @@ fn fabrication_writes_only_the_current_pour() {
     s.execute(REFILL_ZONES, &params).unwrap();
     let back = copper_layers(&s)[1];
     route(&mut s, back, &[at(0, 30 * MM), at(2 * MM, 30 * MM)]).unwrap();
-    refused(&mut s, pending);
+    archive_refuses_pending(&mut s);
     let v = view(&s);
     let _ = v.check_design(v.effective_rules().values);
     let drc_fill = v.filled_zones().unwrap().unwrap();
@@ -847,6 +857,42 @@ fn fabrication_writes_only_the_current_pour() {
     let job = s.prepare_zone_fill(view(&s).target, false).unwrap();
     assert!(s.fail_zone_fill(job.source(), "Kernel refused the pour.".into()));
     refused(&mut s, "Copper zones could not be poured: Kernel refused the pour. Use Pour copper to try again.");
+}
+
+/// A read-only session exports a board whose zones were never poured in one call (#1111). Pour
+/// copper is out of scope there, so the command pours in memory, as `pcb.check_design` does, and
+/// leaves the revision, history, shared snapshot and encoded project documents unchanged.
+#[test]
+fn read_only_export_pours_a_missing_fill_in_memory() {
+    use crate::{SessionScope, persistence::encode_documents};
+    use std::sync::Arc;
+
+    let mut author = notched_board();
+    add_pours(&mut author, Connection::Solid, false);
+    let project = author.snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let (revision, root) = (reader.revision(), reader.history_root_revision());
+    let params = json!({});
+    let state = |reader: &mut Session| reader.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"].clone();
+    assert_eq!(state(&mut reader), "pending");
+    assert!(matches!(reader.execute(REFILL_ZONES, &params), Err(CommandError::OutOfScope { .. })));
+
+    let report = reader.execute(EXPORT_FABRICATION, &params).unwrap_or_else(|error| panic!("{error}"));
+    let top = report["fabrication"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|output| output["name"].as_str().is_some_and(|name| name.ends_with("-Top.gbr")))
+        .expect("top copper");
+    assert!(top["contents"].as_str().unwrap().contains("G36*"), "the pour is written");
+    assert_eq!(state(&mut reader), "ready");
+    assert_eq!(reader.apply(EXPORT_FABRICATION, &params).unwrap(), revision);
+
+    assert_eq!((reader.revision(), reader.history_root_revision()), (revision, root));
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
 }
 
 /// The Manufacturing review opens a package with pours and draws their copper: the marks a pour
