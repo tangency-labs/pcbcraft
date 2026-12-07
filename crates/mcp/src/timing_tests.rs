@@ -260,7 +260,8 @@ fn live_merge_keeps_editor_phases_and_exposes_overlap() {
     editor.merge_into_live(&mut details, 1000, 20);
     assert_eq!((details.editor_dispatch_ns, details.ui_wait_ns, details.execute_ns, details.serialize_ns), (100, 100, 400, 100));
     assert_eq!(details.authenticate_ns, 300);
-    assert_eq!(details.receive_ns, 1000 - 1000 + 20);
+    // The editor used the whole wait; only the client parse is left as receive time.
+    assert_eq!(details.receive_ns, 20);
     let record = CallRecord::new("tools/call".into(), None, None, SessionKind::Live, true, 1200, details, 1, 1);
     assert_eq!(record.clamped_ns, 0);
 
