@@ -2725,11 +2725,41 @@ fn browse_shows_the_published_item_beside_its_document() {
     assert_eq!(state.selected_key(), Some(&key));
 
     app.views.view_mut(library).unwrap().library.as_mut().unwrap().collapse_preview();
+    app.home = true;
     app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
     assert_eq!(main_views(&app), views, "a second Browse reuses the Parts Library pane");
+    assert!(!app.home, "reusing the pane leaves Home so the result is visible");
     let state = app.views.view(library).unwrap().library.as_ref().unwrap().inspect();
     assert_eq!(state["preview_collapsed"], false, "Browse expands the collapsed Preview to show the item");
     assert_eq!(state["selected"], json!(key));
+}
+
+/// A Parts Library tab in the document's own pane is not reused: switching to it would hide
+/// the document. Browse opens Parts Library in a pane beside it instead, and the document stays
+/// the active tab of its pane (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_does_not_reuse_a_library_tab_in_the_documents_pane() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let pane = app.views.active.id();
+    // The pane gets a second tab showing the root sheet, then that tab shows Parts Library.
+    let root = app.session.project().unwrap().sheet_target();
+    let tab = app.views.open_document(pane, crate::editor_view::DocumentTarget::Sheet(root), &app.session).unwrap();
+    assert_ne!(tab, pane);
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"view":tab.0,"workspace":"library","placement":"here"})).unwrap();
+    app.activate_editor(&ctx, pane);
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":pane.0})).unwrap();
+    let group = |app: &PcbApp| app.views.hosts[&app.views.main].layout.group(pane).unwrap().views();
+    assert_eq!(group(&app), vec![pane, tab], "the document and a Parts Library tab share one pane");
+    assert!(app.views.view(tab).unwrap().library.is_some());
+
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    assert_eq!(group(&app), vec![pane, tab], "the document's pane keeps its tabs");
+    assert!(app.views.hosts[&app.views.main].layout.visible_views().contains(&pane), "the document stays visible");
+    let views = main_views(&app);
+    let library = *views.iter().find(|view| !group(&app).contains(view)).expect("Parts Library opens in another pane");
+    assert_eq!(app.views.view(library).unwrap().library.as_ref().unwrap().selected_key(), Some(&key));
 }
 
 /// Browse from a new draft shows Parts Library with nothing selected, also when it reuses a

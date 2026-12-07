@@ -8,23 +8,24 @@ use pcbcraft_engine::library::sources::{self, Key};
 
 impl PcbApp {
     /// Show Parts Library beside the definition document in `view` and select that document's
-    /// item there. An existing Parts Library pane in the same window is reused; otherwise a new
-    /// pane opens beside `view`. Fails when `view` shows no symbol or footprint document.
+    /// item there. An existing Parts Library pane in the same window is reused, but never a tab
+    /// in `view`'s own pane, since showing it would hide the document; otherwise a new pane
+    /// opens beside `view`. Either way Home is left. Fails when `view` shows no symbol or
+    /// footprint document.
     pub(crate) fn browse_library_beside(&mut self, ctx: &Context, view: ViewId) -> Result<(), String> {
         let document = self.views.view(view).and_then(|target| target.definition).ok_or("Choose a Symbol or Footprint Editor pane first.")?;
         let (source, key) = self.browse_target(document)?;
         let host = self.views.owner(view).ok_or("Unknown view ID")?;
-        let existing = self
-            .views
-            .hosts
-            .get(&host)
-            .map(|layout| layout.layout.views())
-            .unwrap_or_default()
-            .into_iter()
-            .find(|id| *id != view && self.views.view(*id).is_some_and(|target| target.library.is_some() && target.definition.is_none()));
+        let layout = self.views.hosts.get(&host).map(|host| &host.layout);
+        let own_pane = layout.and_then(|layout| layout.group(view)).map(|group| group.views()).unwrap_or_default();
+        let existing =
+            layout.map(|layout| layout.views()).unwrap_or_default().into_iter().find(|id| {
+                !own_pane.contains(id) && self.views.view(*id).is_some_and(|target| target.library.is_some() && target.definition.is_none())
+            });
         let library = match existing {
             Some(pane) => {
                 self.library_editors.focus(None)?;
+                self.home = false;
                 if host == self.views.host {
                     self.activate_editor(ctx, pane);
                 }
