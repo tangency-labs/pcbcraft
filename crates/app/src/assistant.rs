@@ -145,14 +145,15 @@ impl Assistant {
         (self.visibility == Visibility::Open, matches!(self.chat.state, State::Ready | State::Running))
     }
 
-    /// Handle chat shortcuts and return whether the conversation owns the editing keys.
-    pub(super) fn shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap) -> bool {
+    /// Handle chat shortcuts and return whether the conversation owns the editing keys. Exact
+    /// bindings on the actions in `ignore` do not block modifier-tolerant matching of New Chat.
+    pub(super) fn shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap, ignore: &[&str]) -> bool {
         if ctx.input(|input| input.pointer.any_pressed()) {
             self.keyboard_active = self.panel_rect.zip(ctx.pointer_interact_pos()).is_some_and(|(rect, point)| rect.contains(point));
         }
         let owns_keys = self.keyboard_active || ctx.memory(|memory| memory.has_focus(egui::Id::unique("assistant_draft_input")));
         if owns_keys {
-            self.chat_shortcuts(ctx, keymap);
+            self.chat_shortcuts(ctx, keymap, ignore);
         }
         owns_keys
     }
@@ -311,7 +312,7 @@ impl Assistant {
                 if close || keymap.consume_unless_typing(ui.ctx(), crate::keymap::ASSISTANT_TOGGLE, typing) {
                     return Some(chrome::Action::Close);
                 }
-                self.chat_shortcuts(ui.ctx(), keymap);
+                self.chat_shortcuts(ui.ctx(), keymap, &[]);
             } else {
                 self.panel_rect = Some(ui.max_rect());
             }
@@ -324,8 +325,8 @@ impl Assistant {
     /// Keep new-chat and stop shortcuts inside the conversation when it owns the keyboard.
     /// While the draft (or another text field) has focus, only command chords start a new chat;
     /// a plain-key binding keeps typing in the draft.
-    fn chat_shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap) {
-        if keymap.consume_unless_typing(ctx, crate::keymap::ASSISTANT_NEW_CHAT, ctx.egui_wants_keyboard_input()) {
+    fn chat_shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap, ignore: &[&str]) {
+        if keymap.consume_unless_typing_ignoring(ctx, crate::keymap::ASSISTANT_NEW_CHAT, ctx.egui_wants_keyboard_input(), ignore) {
             self.request_new_chat();
         }
         if self.chat.state == State::Running && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
