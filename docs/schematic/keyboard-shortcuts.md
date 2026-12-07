@@ -11,7 +11,9 @@ the host platform; this page is the fuller inventory.
 schematic workspace: each placement key below was pressed in a live session and
 the resulting tool, dialog or status-bar hint was observed, and M/G/X/R/E/Q/
 Delete/Undo/unit-switching were exercised on a placed symbol. The in-app
-Shortcuts page reads "The keys PCBCraft answers to. They can't be changed yet."
+Shortcuts page lets you click a key to rebind it (**Esc** cancels recording);
+modal, gesture and navigation keys that cannot be rebound are listed below the
+editable table as fixed keys.
 For command chords, macOS uses **⌘** where **Ctrl** is shown below. Wire grid
 bypass still uses physical **Ctrl**, as noted in its row. The browser build omits the
 desktop-only project keys noted in the table and has not been separately
