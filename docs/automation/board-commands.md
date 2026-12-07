@@ -33,9 +33,9 @@ Fabrication outputs shift every coordinate to this origin and write Y up, as see
 from the top; rotations are unchanged. The export result's `fabrication.origin` names
 the `anchor`, its `source` (`{"kind":"builtin"}` without a saved origin, otherwise
 `{"kind":"board","origin":"<uuid>"}`), the resolved `at` point in board coordinates, and `axes: "x_right_y_up"`. Without a saved origin, outputs
-are measured from board zero. Gerber writes exact nanometres; Excellon rounds each
-millimetre value to three decimals from integer nanometres with halves going up, so
-moving the origin by whole micrometres shifts every written value by exactly that amount.
+are measured from board zero. Gerber and Excellon coordinates are both exact
+nanometres (Excellon writes six decimal millimetres), so moving the origin by any
+whole number of nanometres shifts every written coordinate by exactly that amount.
 
 ## Assembly output profiles
 
@@ -86,7 +86,8 @@ identity. Limits are 64 identities including retired and watermark-only ones, 12
 and 4096 corrections across retained revisions. Cleanup on edits releases only
 unadopted superseded or retired payloads; adopted revisions survive retirement,
 offline save/reopen and Undo/Redo. Undo shares immutable payloads. Profiles change
-no board geometry or fabrication output. No placement exporter, import/export
+no board geometry or fabrication output. The Base
+[placement file](../manufacturing/bom-and-placement.md) does not apply them yet. No import/export
 wrapper or profile-management UI is provided here.
 
 ## Assembly orientation check
@@ -279,6 +280,35 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
 
+## Resolved nets of routed copper
+
+Tracks carry no net of their own: their net follows from the copper they touch.
+Board inspection reports it on every record in `tracks`, `arcs` and `vias`,
+from the same copper islands that resolve via nets, computed once per board:
+
+- `net`: the island's display net name, or null.
+- `net_id`: the UUID of the active persistent net behind that same name, for
+  persistent targets and `nets.*` commands. It comes from the membership that
+  named `net`, and must have the same registry name. It is null when `net` is
+  null, when the net has no single active persistent identity (see
+  `net_registry`), and for board-local nets such as those from KiCad import,
+  which have none; it never names a different net.
+- `net_status`: `resolved` when `net` is set; `none` when the island reaches no
+  net (floating copper, or pads without a net); `conflict` when the island's pads,
+  board assignments or via targets name two or more nets (a short, which
+  `pcb.check_design` reports in full); `unresolved` when an explicit
+  [via net assignment](../pcb/via-net-assignments.md) on the island targets a
+  net that is not active; `geometry_error` when the board's copper cannot be
+  resolved yet, such as with saved teardrops, with the reason in `geometry_error`.
+  Only `resolved` sets `net`; the inspection never picks one net for a conflict.
+- `connected_to_pad`: whether the island reaches a pad, or null with a
+  `geometry_error`.
+
+These fields are derived and read-only. `pcb.set_arc_tracks` accepts and
+ignores `net`, `net_id`, `net_status`, `connected_to_pad` and `geometry_error`
+on its records, so inspected arcs can be sent back unchanged; any other unknown
+field is still refused. Saved records never contain them.
+
 ## Footprint moves and dragged tracks
 
 `pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
@@ -295,13 +325,12 @@ that moves them:
               "length_nm": 1414214}]}}
 ```
 
-Each entry has the shape of a track in the board inspection, with its committed
-ends, in track-ID order. Board inspection adds `length_nm` to every track (start
-to end, rounded to the nanometre), so a caller can sum a selection; the length
-is not stored. Arc records stay exactly as `pcb.set_arcs` accepts them, so they
-carry no length; `pcb.measure_routes` reports arcs by swept length. For a net's routed length, use
-[`pcb.measure_routes`](../pcb/route-length.md). Identity, layer and width never change; tracks carry no
-net of their own, so the net comes from board connectivity. `count` is the total
+Each entry gives the track's committed fields and its `length_nm` in track-ID
+order. Length is measured from start to end and rounded to the nanometre.
+Identity, layer and width stay the same. Read the board back for the
+[resolved net](#resolved-nets-of-routed-copper), or use
+[`pcb.measure_routes`](../pcb/route-length.md) for a net's routed length.
+`count` is the total
 number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.

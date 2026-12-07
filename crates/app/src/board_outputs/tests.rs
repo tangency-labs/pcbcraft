@@ -58,7 +58,8 @@ fn completion_releases_the_export_slot_on_every_outcome() {
     let ctx = egui::Context::default();
     let mut session = Session::default();
     session.apply("project.new", &serde_json::json!({"name":"Outputs","create_board":true})).unwrap();
-    let source = Source { board: session.project().unwrap().board_target().unwrap(), opening: session.history_root_revision() };
+    let source =
+        Source { board: session.project().unwrap().board_target().unwrap(), opening: session.history_root_revision(), kind: Kind::Fabrication };
     let destination = Path::new("board.zip");
     let mut exports = Exports::default();
     for result in [Ok(Outcome::Saved(destination.to_owned())), Ok(Outcome::DownloadRequested), Ok(Outcome::Cancelled), Err("save failed".into())] {
@@ -73,7 +74,8 @@ fn completion_releases_the_export_slot_on_every_outcome() {
         let cancelled = matches!(&result, Ok(Outcome::Cancelled));
         let requested = matches!(&result, Ok(Outcome::DownloadRequested));
         exports.complete_captured(result).unwrap();
-        let completed = exports.poll().unwrap();
+        let (kind, completed) = exports.poll().unwrap();
+        assert_eq!(kind, Kind::Fabrication);
         assert_eq!(matches!(&completed, Ok(Outcome::Saved(_))), saved);
         assert_eq!(matches!(&completed, Ok(Outcome::Cancelled)), cancelled);
         assert_eq!(matches!(&completed, Ok(Outcome::DownloadRequested)), requested);
@@ -86,11 +88,45 @@ fn completion_releases_the_export_slot_on_every_outcome() {
     }
     exports.start(&ctx, source, "board.zip".into(), capture("").unwrap(), None).unwrap();
     drop(exports.completion.take());
-    assert!(exports.poll().unwrap().unwrap_err().contains("stopped before reporting"));
+    assert_eq!(exports.poll().unwrap().1.unwrap_err(), "The fabrication export stopped before reporting its result.");
     assert!(!exports.busy());
     assert_eq!(exports.latest(&session), Some(destination));
     session.open_snapshot(session.snapshot().unwrap());
     assert_eq!(exports.latest(&session), None);
+}
+
+/// A BOM and placement save shares the one slot but is named as such, and never becomes the
+/// fabrication destination that Manufacturing reviews.
+#[test]
+fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
+    let ctx = egui::Context::default();
+    let mut session = Session::default();
+    session.apply("project.new", &serde_json::json!({"name":"Outputs","create_board":true})).unwrap();
+    let source = Source { board: session.project().unwrap().board_target().unwrap(), opening: session.history_root_revision(), kind: Kind::Assembly };
+    let mut exports = Exports::default();
+    exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None).unwrap();
+    assert_eq!(
+        exports.start(&ctx, source, "again.zip".into(), capture("").unwrap(), None).unwrap_err(),
+        "Finish the current BOM and placement export first."
+    );
+    exports.complete_captured(Ok(Outcome::Saved("board-assembly.zip".into()))).unwrap();
+    assert!(matches!(exports.poll(), Some((Kind::Assembly, Ok(Outcome::Saved(_))))));
+    assert_eq!(exports.latest(&session), None);
+    exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None).unwrap();
+    drop(exports.completion.take());
+    assert_eq!(exports.poll().unwrap().1.unwrap_err(), "The BOM and placement export stopped before reporting its result.");
+
+    // A BOM ZIP saved elsewhere keeps the fabrication destination; saved over it, it clears it.
+    let fabrication = Source { kind: Kind::Fabrication, ..source };
+    exports.start(&ctx, fabrication, "board.zip".into(), capture("").unwrap(), None).unwrap();
+    exports.complete_captured(Ok(Outcome::Saved("board.zip".into()))).unwrap();
+    assert!(exports.poll().unwrap().1.is_ok());
+    for (path, latest) in [("board-assembly.zip", Some(Path::new("board.zip"))), ("board.zip", None)] {
+        exports.start(&ctx, source, path.into(), capture("").unwrap(), None).unwrap();
+        exports.complete_captured(Ok(Outcome::Saved(path.into()))).unwrap();
+        assert!(exports.poll().unwrap().1.is_ok());
+        assert_eq!(exports.latest(&session), latest, "{path}");
+    }
 }
 
 /// A directory-sync failure occurs after a complete replacement, is reported to the owner, and
