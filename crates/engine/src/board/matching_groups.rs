@@ -413,9 +413,11 @@ struct Planned {
 
 /// Validate one create, update or remove against `project` and build the candidate board. This
 /// is pure: it reads only the captured project and the parameters, and allocates a fresh UUID
-/// for a create. Every refusal of the synchronous command happens here, in the same order:
-/// group cap, parameter shape, group rules, added-member state, unknown group, then the saved
-/// group-list validation.
+/// for a create. Every refusal of the synchronous command happens here, in its order. A create
+/// checks the group cap, then the parameter shape, group rules and added-member state. An update
+/// first resolves `group` (an unknown one is `not_found`), then checks the parameter shape and
+/// group rules, returns an equal group unchanged, and checks added members. A remove only
+/// resolves `group`. Every changed candidate then passes the saved group-list validation.
 fn plan(project: &Project, command: &str, params: &Value) -> Result<Planned, CommandError> {
     let registry = &project.net_registry;
     let mut groups = (*project.board.matching_groups).clone();

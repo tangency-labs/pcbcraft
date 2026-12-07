@@ -791,7 +791,8 @@ impl PcbApp {
         }
     }
 
-    /// Use the bounded worker for prepared copper edits and footprint revisions. Parameter and policy checks remain shared.
+    /// Use the bounded worker for prepared copper edits, footprint revisions and matching-group
+    /// edits (dry runs included). Parameter and policy checks remain shared.
     pub(super) fn defer_copper(&self, body: &Value) -> bool {
         is_copper_job(body)
     }
@@ -1982,7 +1983,7 @@ mod copper_tests {
     /// once with the engine's own reply.
     #[test]
     fn matching_group_edits_prepare_on_the_edit_worker() {
-        use pcbcraft_engine::board::matching_groups::{CREATE, INSPECT};
+        use pcbcraft_engine::board::matching_groups::{CREATE, INSPECT, UPDATE};
         let (mut app, ctx, _) = fixture();
         for (index, name) in ["RXD0", "RX_CLK"].into_iter().enumerate() {
             let revision = app.session.revision();
@@ -2040,6 +2041,31 @@ mod copper_tests {
         assert_eq!(created["result"]["dry_run"], json!(false));
         let listed = app.session.execute(INSPECT, &json!({})).unwrap();
         assert_eq!(listed["matching_groups"][0]["id"], created["result"]["matching_group"]["id"]);
+
+        // An update equal to the stored group is not effectful: it answers without the commit
+        // grant, which this request has already spent, and publishes nothing.
+        let revision = app.session.revision();
+        let unchanged = app.session.snapshot().unwrap();
+        let mut equal = body(false, revision);
+        equal["params"]["command"] = json!(UPDATE);
+        equal["params"]["params"]["group"] = created["result"]["matching_group"]["id"].clone();
+        let (r, reply, authority) = request(&app, equal);
+        assert!(authority.grant_commit(Instant::now() + Duration::from_secs(10)));
+        app.start_remote_copper(&ctx, r, false);
+        let kept = finish(&mut app, &reply);
+        assert_eq!(kept["result"]["revision"], json!(revision), "{kept}");
+        assert_eq!(kept["result"]["matching_group"], created["result"]["matching_group"]);
+        assert!(Arc::ptr_eq(&unchanged, &app.session.snapshot().unwrap()));
+
+        // A refusal produced on the worker keeps its code and reason and publishes nothing.
+        let mut duplicate = body(false, revision);
+        duplicate["params"]["params"]["members"] = json!([members[0], members[0]]);
+        let (r, reply, _) = request(&app, duplicate);
+        app.start_remote_copper(&ctx, r, false);
+        let refused = finish(&mut app, &reply);
+        assert_eq!(refused["code"], "invalid_params", "{refused}");
+        assert_eq!(refused["details"]["reason"], "duplicate_member");
+        assert!(Arc::ptr_eq(&unchanged, &app.session.snapshot().unwrap()));
     }
 
     /// Both deferred command paths refuse a mismatched pin without queuing work or editing.

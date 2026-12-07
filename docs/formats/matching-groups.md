@@ -108,15 +108,24 @@ runs the same exact size check and reports the same refusal.
 
 ### Live editor
 
-In the live editor, create, update and remove (dry runs included) are prepared
-on the same background worker as copper edits, so the exact board size check,
-which walks the whole board through the Save writer's steps, never runs in the
-editor frame. The job works on the snapshot captured when the request was
-admitted. If the project changes before it finishes, the request is refused as
-`stale_revision` with `details.current_revision` and nothing is published; a
-request that expires or disconnects first is `cancelled`. The worker prepares one
-edit at a time, copper edits included; a request arriving meanwhile is `busy`. Inspection runs inline: it resolves each
-member by binary search in the registry's UUID order.
+When the live editor receives create, update or remove (dry runs included)
+from MCP or the Assistant, it prepares the edit on the same background worker
+as copper edits. The exact board size check walks the whole board through the
+Save writer's steps, so it runs on that worker and not in the editor frame.
+Command search still runs these commands inline, as it does copper edits.
+
+The job works on the snapshot captured when the request was admitted. If the
+project changes before it finishes, the request is refused as `stale_revision`
+with `details.current_revision` and nothing is published. An explicit zone
+pour or fill removal while the edit is pending counts as a change too, as it
+does for copper edits, even though the revision stays the same; retrying at
+that revision succeeds. A request that expires or disconnects first is
+`cancelled`. The worker prepares one edit at a time, copper edits included; a
+request arriving meanwhile is `busy`. Dry runs and updates equal to the stored
+group publish nothing.
+
+Inspection runs inline: it resolves each member by binary search in the
+registry's UUID order.
 
 ## Storage
 

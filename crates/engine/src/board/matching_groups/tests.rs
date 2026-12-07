@@ -456,7 +456,9 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
     for (slack, fits) in [(growth + 1, true), (growth, true), (growth - 1, false)] {
         let padded = fill_board(&session, slack);
         let mut board = Session::default();
-        board.open_snapshot(padded.clone());
+        board.open_snapshot(padded);
+        // Opening adopts the allocation watermark into a new snapshot, so compare against that.
+        let opened = board.snapshot().unwrap();
         let revision = board.revision();
         let mut dry = group(&board, &nets);
         dry["dry_run"] = json!(true);
@@ -470,7 +472,7 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
             let error = real.unwrap_err();
             assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("16 MiB limit")), "{error:?}");
             assert_eq!(preview.unwrap_err(), error, "a dry run reports the same refusal");
-            assert!(Arc::ptr_eq(&padded, &board.snapshot().unwrap()));
+            assert!(Arc::ptr_eq(&opened, &board.snapshot().unwrap()));
             assert_eq!(board.revision(), revision);
             assert!(board.undo.is_empty());
         }
