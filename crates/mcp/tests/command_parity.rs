@@ -176,26 +176,68 @@ fn prepared_clipboard(reply: &mut Value, fixture: &Session, board: bool) {
     reply["clipboard"] = if board {
         let fragment = BoardFragment::from_text(text).unwrap();
         assert_eq!(fragment.counts(), (0, 1, 0, 0));
-        let before = dest.project().unwrap().boards().next().unwrap().drawings().len();
+        let before: BTreeSet<_> = dest.project().unwrap().boards().next().unwrap().drawings().into_iter().map(|drawing| drawing.id).collect();
         seed(&mut dest, "pcb.paste", params);
         let view = dest.project().unwrap().boards().next().unwrap();
         let drawings = view.drawings();
-        assert_eq!(drawings.len(), before + 1);
-        let drawing = &drawings[before];
+        assert_eq!(drawings.len(), before.len() + 1);
+        let added: Vec<_> = drawings.iter().filter(|drawing| !before.contains(&drawing.id)).collect();
+        assert_eq!(added.len(), 1, "expected a single pasted drawing");
+        let drawing = added[0];
         let layer = view.layers().into_iter().find(|layer| layer.id == drawing.layer).expect("pasted outline layer");
         json!({"anchor":fragment.anchor(),"points":drawing.points,"closed":drawing.closed,"stroke_nm":drawing.stroke_nm,"layer":layer.purpose})
     } else {
         let fragment = Fragment::from_text(text).unwrap();
         assert!(!fragment.has_hierarchy(), "prepared net labels must form a flat fragment");
         assert_eq!(fragment.counts(), (0, 0, 2));
-        let before = dest.project().unwrap().net_labels().len();
+        let before: BTreeSet<_> = dest.project().unwrap().net_labels().iter().map(|label| label.id).collect();
         seed(&mut dest, "schematic.paste", params);
         let labels = dest.project().unwrap().net_labels();
-        assert_eq!(labels.len(), before + 2);
-        let pasted: Vec<_> =
-            labels[before..].iter().map(|label| json!({"name":label.name,"at":label.at,"style":label.style,"rotation":label.rotation})).collect();
+        assert_eq!(labels.len(), before.len() + 2);
+        let pasted: Vec<_> = labels
+            .iter()
+            .filter(|label| !before.contains(&label.id))
+            .map(|label| json!({"name":label.name,"at":label.at,"style":label.style,"rotation":label.rotation}))
+            .collect();
+        assert_eq!(pasted.len(), 2, "expected two pasted net labels");
         json!({"anchor":fragment.anchor(),"labels":pasted})
     };
+}
+
+/// Board drawings are sorted by UUID, so prepared coordinate paste must identify the new ID.
+#[test]
+fn command_parity_prepared_board_clipboard_selects_pasted_drawing() {
+    let mut dest = Session::default();
+    dest.execute("project.new", &json!({"create_board":true})).unwrap();
+    let state = seed(&mut dest, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
+    let outline = layers.iter().find(|layer| layer["purpose"] == "outline").unwrap()["id"].clone();
+    for offset in 0..4_i64 {
+        let shift = offset * 1_000_000;
+        let points = [
+            json!({"x_nm":1_000_000 + shift,"y_nm":1_000_000}),
+            json!({"x_nm":20_000_000 + shift,"y_nm":1_000_000}),
+            json!({"x_nm":20_000_000 + shift,"y_nm":20_000_000}),
+            json!({"x_nm":1_000_000 + shift,"y_nm":20_000_000}),
+        ];
+        seed(&mut dest, "pcb.add_drawing", json!({"layer":outline,"closed":true,"points":points}));
+    }
+    let prepared = seed(&mut dest, "pcb.prepare_coordinate_paste", json!({"text":"0,0\n10,0\n10,5","units":"mm","closed":true}));
+    let clipboard = prepared["clipboard"].clone();
+    let mut expected = None;
+    for _ in 0..8 {
+        let mut reply = json!({"clipboard":clipboard});
+        prepared_clipboard(&mut reply, &dest, true);
+        let geometry = &reply["clipboard"];
+        assert_eq!(geometry["points"].as_array().unwrap().len(), 3, "must select the pasted 3-point drawing, not a pre-existing outline");
+        assert_eq!(geometry["closed"], true);
+        assert_eq!(geometry["layer"], "outline");
+        if let Some(first) = &expected {
+            assert_eq!(geometry, first);
+        } else {
+            expected = Some(geometry.clone());
+        }
+    }
 }
 
 /// Root-label counts and geometry alone do not distinguish a flat fragment from a sheet tree.
@@ -718,17 +760,28 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "nets.update_pair",
             "part.inspect_fields",
             "part_instances.set_pin_function",
+            "pcb.add_relation",
             "pcb.analyze_track_capacity",
             "pcb.analyze_voltage_drop",
             "pcb.apply_footprint_revision",
+            "pcb.apply_relation_preview",
+            "pcb.cancel_relation_preview",
+            "pcb.delete_relations",
+            "pcb.edit_relation",
             "pcb.edit_teardrops",
+            "pcb.feature_catalog",
             "pcb.inspect_layer_groups",
+            "pcb.inspect_region",
             "pcb.inspect_zone_fill",
+            "pcb.measure_routes",
             "pcb.merge_tracks",
+            "pcb.preview_relation",
             "pcb.refill_zones",
+            "pcb.relations",
             "pcb.set_output_recipe",
             "pcb.set_pad_properties",
             "pcb.set_test_point",
+            "pcb.set_via_protection",
             "pcb.unfill_zones",
             "pcb.unroute_connection",
             "pcb.voltage_drop_context",
@@ -739,11 +792,13 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.clean_up_wires",
             "schematic.complete_packages",
             "schematic.delete_text",
+            "schematic.erc_report",
             "schematic.inspect_bus_members",
             "schematic.join_wires",
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
+            "schematic.run_erc",
             "schematic.set_text",
             "schematic.split_sheet",
         ],
