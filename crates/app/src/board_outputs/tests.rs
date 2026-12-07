@@ -35,7 +35,7 @@ fn browser_requests_one_zip_and_propagates_failure() {
     let archive = capture("one download\n").unwrap();
     for response in [Ok(()), Err("bridge refused")] {
         let mut calls = 0;
-        let result = request_zip_download("board.zip", &archive, |bytes, name, media_type| {
+        let result = request_file_download("board.zip", archive.bytes(), |bytes, name, media_type| {
             calls += 1;
             assert_eq!(bytes, archive.bytes());
             assert_eq!(name, "board.zip");
@@ -126,6 +126,30 @@ fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
         exports.complete_captured(Ok(Outcome::Saved(path.into()))).unwrap();
         assert!(exports.poll().unwrap().1.is_ok());
         assert_eq!(exports.latest(&session), latest, "{path}");
+    }
+}
+
+/// A BOM file needs no board: it shares the one slot under its own name, is never the
+/// fabrication destination, and asks the browser for the MIME type of its extension.
+#[test]
+fn bom_files_share_the_slot_and_name_their_media_type() {
+    let ctx = egui::Context::default();
+    let mut exports = Exports::default();
+    exports.start_file(&ctx, "Sensor-BOM.csv".into(), b"a,b\r\n".to_vec(), None).unwrap();
+    assert_eq!(exports.start_file(&ctx, "x.csv".into(), Vec::new(), None).unwrap_err(), "Finish the current BOM export first.");
+    assert_eq!(exports.captured_file, Some(("Sensor-BOM.csv".to_owned(), b"a,b\r\n".to_vec())));
+    exports.complete_captured(Ok(Outcome::Saved("Sensor-BOM.csv".into()))).unwrap();
+    assert!(matches!(exports.poll(), Some((Kind::Bom, Ok(Outcome::Saved(_))))));
+    assert!(!exports.busy());
+    assert_eq!(exports.latest(&Session::default()), None);
+    for (name, media) in [
+        ("a.csv", "text/csv"),
+        ("a.tsv", "text/tab-separated-values"),
+        ("a.html", "text/html"),
+        ("a.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        ("a.zip", "application/zip"),
+    ] {
+        assert_eq!(media_type(name), media);
     }
 }
 

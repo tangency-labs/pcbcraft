@@ -83,10 +83,13 @@ impl PcbApp {
     }
 
     /// Expand/collapse changes navigation only and preserves the selected pinned/source record.
+    /// Collapse all also closes open kind rows; expand all opens sources but not their kind
+    /// rows, so a large library does not list every item name at once.
     pub(super) fn library_tree_action(&self, state: &mut State, action: chrome::TreeAction) {
         match action {
             chrome::TreeAction::CollapseAll => {
                 state.opened.clear();
+                state.opened_kinds.clear();
                 state.closed.extend(["Project".into(), "Built-in".into(), "Sources".into()]);
             }
             chrome::TreeAction::ExpandAll => {
@@ -249,6 +252,7 @@ impl PcbApp {
                 problem: None,
                 icon: ToolIcon::Shared("library"),
                 accessible: "Project libraries",
+                target: None,
             },
         );
         if fold {
@@ -287,6 +291,7 @@ impl PcbApp {
                     problem: None,
                     icon: ToolIcon::Shared("folder"),
                     accessible: &format!("Project library {name}"),
+                    target: None,
                 },
             );
             if fold {
@@ -320,6 +325,7 @@ impl PcbApp {
                             problem: None,
                             icon,
                             accessible: &format!("Project {label} in {name}"),
+                            target: None,
                         },
                     )
                     .0

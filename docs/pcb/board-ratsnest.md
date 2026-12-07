@@ -70,8 +70,9 @@ The reply's `placement_report` holds:
 - `longest_airwires`: the longest airwires with their net and both pads (footprint,
   reference, pad number and position).
 - `missing_endpoints`: terminals left out because they are unplaced or unmapped.
-- `version` (1), `board`, the `limit` applied and `footprint_filter`: the requested
-  `footprints` IDs as given, or `null` for the whole board.
+- `version` (1), `board`, `limit` and `footprint_filter`. `limit` is the number of rows
+  each ranked list was capped at. `footprint_filter` echoes the requested `footprints`
+  IDs as given, or `null` for the whole board; it does not filter anything further.
 
 Each list has `rows` and `omitted`. `limit` (1 to 1000, default 20) sets the rows per
 list. `footprints` limits the report to airwires with an end on those placements, and
@@ -82,15 +83,21 @@ same placement always gives the same report.
 Crossings are found with a sweep over X that keeps the airwires still in reach ordered
 by their lowest Y, so airwires with disjoint Y ranges are not compared. The sweep
 examines at most 20,000,000 candidate pairs, counting every pair it looks at, including
-pairs whose boxes turn out not to overlap. If it reaches that limit, it stops and the
-report still returns: `crossings_complete` is `false`, `crossings_incomplete_reason`
+pairs whose boxes turn out not to overlap. If another candidate remains after that
+many, it stops there and the report still returns: `crossings_complete` is `false`, `crossings_incomplete_reason`
 says why, and `crossings`, per-net crossings and `crossing_net_pairs` are lower bounds.
 Airwire counts, lengths and the other lists stay exact. Otherwise `crossings_complete`
 is `true` and `crossings_incomplete_reason` is `null`.
 
-A board without accepted connectivity is refused as `unavailable`. If airwires cross
-between more than 65,536 pairs of nets, the report is refused as `cap_exceeded` with
-no partial totals. Narrow either case with `footprints`.
+A board without accepted connectivity is refused as `unavailable`; it needs an
+[accepted baseline](single-board-update.md), and narrowing with `footprints` does not
+help there.
+If one of the candidates the sweep examines adds a crossing between a 65,537th pair of
+nets, the report is refused as `cap_exceeded` with no partial totals; if the sweep
+stops at the candidate limit first, the report returns as described above instead.
+`footprints` is applied before the sweep, so it helps with either limit only when it
+leaves out enough airwires: selecting a footprint that every airwire touches keeps
+them all.
 The report does not cover per net class totals, decoupling distances or a dry-run
 move; compare two placements by running it before and after a move.
 

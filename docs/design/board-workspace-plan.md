@@ -382,7 +382,7 @@ missing or unsupported mappings explicitly. General mappings cannot be inferred
 from the legacy two-pad case or matching pin and pad numbers.
 
 A user selection projects highlights into counterpart views without changing
-their focus. By default cameras stay put; **View → Settings** allows all views
+their focus. By default cameras stay put; **View → Preferences** allows all views
 to follow selections, other views to follow primary, or primary to follow other views. These
 roles remain stable across focus changes. Following pans only when the selected
 bounds extend outside the usable canvas, preserving zoom; an oversized group is

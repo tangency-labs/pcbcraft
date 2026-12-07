@@ -1,7 +1,8 @@
-//! Base BOM and placement export from the Analyze > Reports group of both design workspaces.
+//! The BOM table and its file exports from the Analyze > Reports group of both design
+//! workspaces, with or without a board, and the BOM and placement ZIP when a board exists.
 use super::{board_views::board_harness, *};
 use pcbcraft_engine::{
-    EXPORT_ASSEMBLY,
+    BOM, EXPORT_ASSEMBLY,
     board::fabrication::{Archive, Output},
     persistence::encode_documents,
 };
@@ -45,7 +46,12 @@ fn captured(h: &Harness<'_, PcbApp>) -> (String, Archive) {
 
 /// The live MCP export's files, packed the way the engine packs every output ZIP.
 fn mcp_archive(h: &mut Harness<'_, PcbApp>) -> Archive {
-    let result = command(h, EXPORT_ASSEMBLY, json!({})).unwrap();
+    variant_archive(h, Value::Null)
+}
+
+/// The live MCP export of one variant (null is Base), packed as the BOM tool packs it.
+fn variant_archive(h: &mut Harness<'_, PcbApp>, variant: Value) -> Archive {
+    let result = command(h, EXPORT_ASSEMBLY, json!({"variant": variant})).unwrap();
     let files: Vec<Output> = result["assembly"]["files"]
         .as_array()
         .unwrap()
@@ -66,9 +72,9 @@ fn live_harness<'a>() -> Harness<'a, PcbApp> {
     h
 }
 
-/// BOM in Analyze > Reports saves one ZIP of the Base BOM and placement files from both the
-/// schematic and the PCB workspace. It holds the same files live MCP returns, edits nothing, and
-/// leaves the last fabrication export alone.
+/// BOM in Analyze > Reports opens the BOM table in both the schematic and the PCB workspace; its
+/// assembly ZIP holds the same Base files live MCP returns, edits nothing, and leaves the last
+/// fabrication export alone.
 #[test]
 fn bom_exports_the_same_files_from_both_workspaces_and_mcp() {
     let mut h = live_harness();
@@ -80,6 +86,9 @@ fn bom_exports_the_same_files_from_both_workspaces_and_mcp() {
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Reports:"})).unwrap();
     assert!(handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == "toolbar:Reports:BOM" && item["enabled"] == true), "{handles}");
     live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(matches!(h.state().dialog, Dialog::Bom(_)), "{:?}", h.state().dialog);
+    assert!(h.state().fabrication_exports.captured.is_none(), "opening the table saves nothing");
+    live_click(&mut h, "dialog:bom:assembly");
     assert_eq!(h.state().message, None);
     let (name, archive) = captured(&h);
     assert!(name.ends_with("-assembly.zip"), "{name}");
@@ -89,11 +98,14 @@ fn bom_exports_the_same_files_from_both_workspaces_and_mcp() {
     assert!(!h.state().fabrication_exports.busy());
     assert!(h.query_by_label("Saved BOM and placement ZIP").is_some());
     assert_eq!(h.state().fabrication_exports.latest(&h.state().session), None, "only fabrication saves feed Manufacturing");
+    assert!(matches!(h.state().dialog, Dialog::Bom(_)), "the table stays open after a save starts");
+    live_click(&mut h, "dialog:bom:close");
 
     click(&mut h, "Choose workspace");
     click(&mut h, "PCB Layout");
     click_tab(&mut h, "Analyze");
     live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:assembly");
     assert_eq!(captured(&h).1, expected);
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
     h.run();
@@ -110,7 +122,8 @@ fn edit(h: &mut Harness<'_, PcbApp>, command: &str, mut params: Value) {
     h.run();
 }
 
-/// A board that does not match the schematic shows the engine's refusal and starts no save.
+/// A board that does not match the schematic refuses the assembly ZIP with the engine's reason
+/// and starts no save; the BOM table itself comes from the schematic and still opens.
 #[test]
 fn bom_refusal_is_shown_without_a_save() {
     let mut h = board_harness();
@@ -124,6 +137,272 @@ fn bom_refusal_is_shown_without_a_save() {
     );
     click_tab(&mut h, "Analyze");
     click(&mut h, crate::assembly_export::BOM_DESCRIPTION);
+    assert!(matches!(h.state().dialog, Dialog::Bom(_)), "{:?}", h.state().dialog);
+    click(&mut h, "Export assembly ZIP");
     assert!(h.state().fabrication_exports.captured.is_none());
     assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Update PCB")), "{:?}", h.state().message);
+}
+
+/// The project's variants, as the engine holds them.
+fn variants(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::assembly::variants::Variant> {
+    h.state().session.project().unwrap().assembly_variants().to_vec()
+}
+
+/// Replace the text of the Variants table's name box.
+fn variant_name(h: &mut Harness<'_, PcbApp>, text: &str) {
+    h.get_by_label("Variant name").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label("Variant name").type_text(text);
+    h.run();
+}
+
+/// The first component's ID and reference.
+fn first_component(h: &Harness<'_, PcbApp>) -> (String, String) {
+    let project = h.state().session.project().unwrap();
+    let part = project.components().next().unwrap();
+    (part.id(), part.reference().to_owned())
+}
+
+/// Analyze > Reports > Variants opens a table that creates, renames and deletes a variant and
+/// sets a part fitted, not fitted or back to Base, each as one undo step, never editing Base.
+#[test]
+fn variants_table_creates_renames_populates_and_deletes() {
+    let mut h = live_harness();
+    let (component, reference) = first_component(&h);
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    assert!(matches!(h.state().dialog, Dialog::Variants(_)), "{:?}", h.state().dialog);
+
+    variant_name(&mut h, "Lite");
+    click(&mut h, "Create variant");
+    assert_eq!(h.state().message, None);
+    let created = variants(&h);
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].name, "Lite");
+    assert!(created[0].population.is_empty());
+
+    click(&mut h, &reference);
+    click(&mut h, "Mark not fitted");
+    assert_eq!(variants(&h)[0].population.values().copied().collect::<Vec<_>>(), vec![false]);
+    let base = h.state().session.project().unwrap().components().next().unwrap().metadata.attributes.do_not_populate;
+    assert!(!base, "a variant never edits Base DNP");
+    let inspected = h.state_mut().session.execute(pcbcraft_engine::INSPECT_VARIANTS, &json!({})).unwrap();
+    assert_eq!(inspected["variants"][0]["population"][0]["component"], json!(component));
+
+    click(&mut h, "Mark fitted");
+    assert_eq!(variants(&h)[0].population.values().copied().collect::<Vec<_>>(), vec![true]);
+    click(&mut h, "Follow Base");
+    assert!(variants(&h)[0].population.is_empty());
+
+    variant_name(&mut h, "Lite build");
+    click(&mut h, "Rename variant");
+    assert_eq!(variants(&h)[0].name, "Lite build");
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(variants(&h)[0].name, "Lite", "a rename is one undo step");
+
+    click(&mut h, "Delete variant");
+    assert!(variants(&h).is_empty());
+    live_click(&mut h, "dialog:variants:close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// The BOM table's Build choice is Base by default, else the chosen variant, whose assembly ZIP
+/// holds the same files live MCP returns for it.
+#[test]
+fn bom_export_picks_base_or_a_variant() {
+    let mut h = live_harness();
+    let (component, _) = first_component(&h);
+    let base = mcp_archive(&mut h);
+    let id = "00000000-0000-0000-0000-000000000084";
+    for (id_, params) in [
+        (pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"})),
+        (pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":id,"population":{component.as_str():false}})),
+    ] {
+        let mut params = params;
+        params["expected_revision"] = json!(h.state().session.revision());
+        command(&mut h, id_, params).unwrap();
+    }
+    let lite = variant_archive(&mut h, json!(id));
+    assert_ne!(lite, base);
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:assembly");
+    let (name, archive) = captured(&h);
+    assert!(name.ends_with("-assembly.zip") && !name.contains("Lite"), "{name}");
+    assert_eq!(archive, base);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, &format!("dialog:bom:build:{id}"));
+    live_click(&mut h, "dialog:bom:assembly");
+    let (name, archive) = captured(&h);
+    assert!(name.ends_with("-Lite-assembly.zip"), "{name}");
+    assert_eq!(archive, lite);
+}
+
+/// A choice for a deleted part blocks that variant's BOM with the engine's refusal; the table
+/// names it and clears it in one step, after which the variant exports again.
+#[test]
+fn a_removed_part_is_reported_and_cleared_in_the_variants_table() {
+    let mut h = live_harness();
+    let (component, _) = first_component(&h);
+    let id = "00000000-0000-0000-0000-000000000084";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":id,"population":{component.as_str():false}}));
+    let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.id().to_string()).collect();
+    for symbol in symbols {
+        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, &format!("dialog:bom:build:{id}"));
+    assert!(h.query_by_label_contains(&component).is_some(), "the table shows the engine's refusal");
+    live_click(&mut h, "dialog:bom:assembly");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains(&component)), "{:?}", h.state().message);
+    h.state_mut().message = None;
+    live_click(&mut h, "dialog:bom:close");
+
+    live_click(&mut h, "toolbar:Reports:Variants");
+    assert!(h.query_by_label_contains(&format!("Choices for removed parts: {component}")).is_some());
+    click(&mut h, "Clear removed parts");
+    assert!(variants(&h)[0].population.is_empty());
+    assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_ok());
+}
+
+/// A project with only a schematic: R1 and R2 valued 10k, R3 valued 4k7, no board.
+fn schematic_harness<'a>() -> Harness<'a, PcbApp> {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    h.state_mut().start_new_project_in(Workspace::Schematic);
+    h.state_mut().browser.open = false;
+    for (x, value) in [(0, "10k"), (20, "10k"), (40, "4k7")] {
+        edit(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x * 1_000_000,"y_nm":0}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"value":value}));
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    h
+}
+
+/// With no board, BOM opens the table from the schematic: per part, then grouped; a variant
+/// made in the Variants table marks its part DNP once picked as the build; the chosen format is
+/// saved with the engine's bytes, and the assembly ZIP stays disabled.
+#[test]
+fn bom_table_works_from_the_schematic_alone() {
+    let mut h = schematic_harness();
+    assert!(h.state().session.project().unwrap().board_target().is_none());
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(matches!(h.state().dialog, Dialog::Bom(_)), "{:?}", h.state().dialog);
+    assert!(h.query_by_label("R1").is_some() && h.query_by_label("R3").is_some());
+    assert!(h.query_by_label("3 rows · 3 parts").is_some());
+    assert!(h.get_by_label("Export assembly ZIP").accesskit_node().is_disabled(), "the ZIP needs a board");
+
+    live_click(&mut h, "dialog:bom:rows");
+    live_click(&mut h, "dialog:bom:rows:grouped");
+    assert!(h.query_by_label("R1,R2").is_some(), "equal parts share a grouped row");
+    live_click(&mut h, "dialog:bom:close");
+
+    live_click(&mut h, "toolbar:Reports:Variants");
+    variant_name(&mut h, "Lite");
+    click(&mut h, "Create variant");
+    click(&mut h, "R2");
+    click(&mut h, "Mark not fitted");
+    assert_eq!(h.state().message, None);
+    live_click(&mut h, "dialog:variants:close");
+    let lite = variants(&h)[0].id.to_string();
+
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:rows");
+    live_click(&mut h, "dialog:bom:rows:parts");
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, &format!("dialog:bom:build:{lite}"));
+    assert_eq!(h.query_all_by_label("DNP").count(), 2, "the DNP header and R2's cell");
+    let shown = h.state_mut().session.execute(BOM, &json!({"variant":lite})).unwrap();
+    assert_eq!(shown["rows"][1][7], "DNP");
+
+    live_click(&mut h, "dialog:bom:format");
+    live_click(&mut h, "dialog:bom:format:xlsx");
+    live_click(&mut h, "dialog:bom:export");
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().expect("a file was handed to the save worker");
+    let expected = h.state().session.export_bom(&json!({"format":"xlsx","variant":lite})).unwrap();
+    assert_eq!((name.as_str(), &bytes), (expected.name.as_str(), &expected.bytes));
+    assert!(name.ends_with("-Lite-BOM.xlsx"), "{name}");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.clone().into()))).unwrap();
+    h.run();
+    assert!(h.query_by_label("Saved BOM file").is_some());
+}
+
+/// Every BOM column, DNP last, fits inside the dialog with the acceptance part's fields
+/// (manufacturer, MPN, datasheet, description and three custom fields): no heading runs past
+/// the dialog's content edge, where the table frame clips it.
+#[test]
+fn bom_table_columns_fit_the_dialog() {
+    let mut h = schematic_harness();
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let field = |name: &str, value: &str| json!({"name": name, "value": value});
+    let fields = json!({
+        "manufacturer": field("Manufacturer", "Acme Resistors"),
+        "manufacturer_part_number": field("Manufacturer part number", "ACME-RC0603-10K"),
+        "datasheet": field("Datasheet", "https://example.com/acme-rc0603.pdf"),
+        "description": field("Description", "Resistor 10k 1% 0603 thick film"),
+        "0b6f6a0e-1c1d-4d55-9a51-5f7c2a000001": field("LCSC", "C99999"),
+        "0b6f6a0e-1c1d-4d55-9a51-5f7c2a000002": field("PPN", "PPN-000123"),
+        "0b6f6a0e-1c1d-4d55-9a51-5f7c2a000003": field("Technology", "thick-film"),
+    });
+    let attributes = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":false,"exclude_from_simulation":false,"exclude_from_position_files":false});
+    edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"metadata":{"fields":fields,"attributes":attributes}}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    let content = h.get_by_label("Rows").rect();
+    for heading in ["Manufacturer", "MPN", "LCSC", "PPN", "Technology", "DNP"] {
+        let rect = h.get_by_role_and_label(egui::accesskit::Role::Button, heading).rect();
+        assert!(rect.right() <= content.right(), "the {heading} heading ends at {} past the content edge {}", rect.right(), content.right());
+    }
+}
+
+/// Closing and reopening the BOM table keeps its Rows, Format and Build choices for the
+/// session; a Build whose variant was deleted falls back to Base.
+#[test]
+fn bom_table_remembers_its_choices_when_reopened() {
+    let mut h = schematic_harness();
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    variant_name(&mut h, "Lite");
+    click(&mut h, "Create variant");
+    live_click(&mut h, "dialog:variants:close");
+    let lite = variants(&h)[0].id.to_string();
+
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, &format!("dialog:bom:build:{lite}"));
+    live_click(&mut h, "dialog:bom:rows");
+    live_click(&mut h, "dialog:bom:rows:grouped");
+    live_click(&mut h, "dialog:bom:format");
+    live_click(&mut h, "dialog:bom:format:xlsx");
+    live_click(&mut h, "dialog:bom:close");
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+
+    let choice = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, label).value();
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(choice(&h, "Rows").as_deref(), Some("Grouped"));
+    assert!(h.query_by_label("R1,R2").is_some(), "the rows stay grouped");
+    assert_eq!(choice(&h, "Format").as_deref(), Some("Excel (XLSX)"));
+    assert_eq!(choice(&h, "Build").as_deref(), Some("Lite"));
+    live_click(&mut h, "dialog:bom:close");
+
+    edit(&mut h, pcbcraft_engine::DELETE_VARIANT, json!({"variant":lite}));
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(choice(&h, "Build").as_deref(), Some("Base"), "a deleted variant falls back to Base");
+    assert_eq!((choice(&h, "Rows").as_deref(), choice(&h, "Format").as_deref()), (Some("Grouped"), Some("Excel (XLSX)")));
 }

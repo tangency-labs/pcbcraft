@@ -12,7 +12,10 @@
 //! courtyard graphics are not checked.
 use super::{BoardView, CopperKeepouts, Findings, Kind, Restriction, Violation};
 use crate::{
-    board::{definition::GraphicPurpose, view::FootprintView},
+    board::{
+        definition::{FootprintDefinition, GraphicPurpose},
+        view::FootprintView,
+    },
     schematic::Point,
 };
 use std::cmp::Ordering;
@@ -57,6 +60,11 @@ impl Courtyard {
     /// Bounds of every courtyard graphic, `[min_x, min_y, max_x, max_y]` in board nanometers.
     pub(super) fn bounds(&self) -> Bounds {
         self.bounds
+    }
+
+    /// Whether the courtyard is on the bottom side; only same-side courtyards can overlap.
+    pub(super) fn bottom(&self) -> bool {
+        self.bottom
     }
 
     /// The courtyard as contours for containment tests: each supported polygon exactly, plus
@@ -146,6 +154,27 @@ impl Courtyard {
             nets: Vec::new(),
         })
     }
+}
+
+/// The largest distance from the footprint origin to any courtyard point of `definition`, in
+/// nanometers, rounded up with a margin for nearest-nanometer placement rounding; `None` when the
+/// definition has no courtyard graphics. Mirroring and rotation about the origin keep these
+/// distances, so every placement's courtyard lies inside the square of this half-width around
+/// its center. That square is a neighbour filter that needs no resolved placement geometry.
+pub(super) fn reach_nm(definition: &FootprintDefinition) -> Option<i64> {
+    let length = |x: i64, y: i64| (x as f64).hypot(y as f64);
+    let rectangles =
+        definition.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard).map(|graphic| {
+            length(graphic.center.x_nm, graphic.center.y_nm) + length(graphic.width_nm.abs() / 2 + 1, graphic.height_nm.abs() / 2 + 1)
+        });
+    let artwork = definition
+        .artwork
+        .iter()
+        .filter(|artwork| artwork.purpose == GraphicPurpose::Courtyard)
+        .flat_map(|artwork| artwork.graphic.paths())
+        .flatten()
+        .map(|point| length(point.x_nm, point.y_nm));
+    rectangles.chain(artwork).reduce(f64::max).map(|reach| (reach.ceil() as i64).saturating_add(2))
 }
 
 /// A simple polygon whose interior lies on the positive side of each edge (`cross > 0`).
@@ -407,7 +436,7 @@ fn join(a: Option<Bounds>, b: Option<Bounds>) -> Option<Bounds> {
 }
 
 /// Bounds whose interiors overlap; shared edges or corners do not count.
-fn bounds_overlap(a: Bounds, b: Bounds) -> bool {
+pub(super) fn bounds_overlap(a: Bounds, b: Bounds) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 

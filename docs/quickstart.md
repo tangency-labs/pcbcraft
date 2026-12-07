@@ -295,7 +295,7 @@ remember their snap spacing separately, so changing one editor's grid does not
 replace the other's startup choice.
 
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
-the other pane highlights it while keeping its own selection. **View → Settings**
+the other pane highlights it while keeping its own selection. **View → Preferences**
 can also pan other views to reveal a selection. On desktop, **View → New window**
 opens another editor window laid out like this one, with the same panes and cameras as
 independent views; repeat it for another
@@ -486,7 +486,7 @@ window icon opens the board directly in another native window; repeat it to open
 another. Each split pane has an **×** beside its document title that closes only
 that view and leaves the other views in place. Select a symbol or a footprint marker and
 check the counterpart's amber highlight. Each view keeps its own edit selection,
-zoom and position, with optional panning under **View → Settings**.
+zoom and position, with optional panning under **View → Preferences**.
 
 Both workspaces use the same **Browser**, with **Sheets** and **Boards** under the
 project. Ordinary clicks stay in the current workspace: document rows from the

@@ -12,7 +12,7 @@ const SIX_PAD: &str = include_str!("../../../../../examples/native-parts/footpri
 const MM: i64 = 1_000_000;
 
 /// Submit authored changes through the same revision-checked path as GUI and MCP.
-fn apply(s: &mut Session, command: &str, mut params: Value) {
+pub(super) fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
     s.apply(command, &params).unwrap();
 }
@@ -23,17 +23,17 @@ fn update(s: &mut Session) {
     s.apply(APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":s.revision()})).unwrap();
 }
 
-struct Fixture {
-    s: Session,
+pub(super) struct Fixture {
+    pub(super) s: Session,
     /// Symbol IDs: U1 unit a, U1 unit b, R1, R2, R3.
-    symbols: [String; 5],
+    pub(super) symbols: [String; 5],
 }
 
 fn last_symbol(s: &Session) -> String {
     s.project().unwrap().symbols().last().unwrap().id()
 }
 
-fn component_of(s: &Session, symbol: &str) -> String {
+pub(super) fn component_of(s: &Session, symbol: &str) -> String {
     s.project().unwrap().symbols().iter().find(|placed| placed.id() == symbol).unwrap().component_id()
 }
 
@@ -98,7 +98,7 @@ fn fixture() -> Fixture {
 }
 
 /// Replace a symbol's component metadata: named fields by ID and the given attributes set.
-fn metadata(s: &mut Session, symbol: &str, fields: Value, attributes: &[&str]) {
+pub(super) fn metadata(s: &mut Session, symbol: &str, fields: Value, attributes: &[&str]) {
     let mut flags = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":false,
         "exclude_from_simulation":false,"exclude_from_position_files":false});
     for attribute in attributes {
@@ -112,13 +112,13 @@ fn export(s: &mut Session) -> Result<Value, crate::CommandError> {
 }
 
 /// The named file's text from an export report.
-fn file(report: &Value, suffix: &str) -> String {
+pub(super) fn file(report: &Value, suffix: &str) -> String {
     let files = report["files"].as_array().unwrap();
     let found = files.iter().find(|file| file["name"].as_str().unwrap().ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix} in {files:?}"));
     found["contents"].as_str().unwrap().to_owned()
 }
 
-fn lines(text: &str) -> Vec<&str> {
+pub(super) fn lines(text: &str) -> Vec<&str> {
     assert!(text.ends_with("\r\n"), "CSV must end with CRLF: {text:?}");
     assert!(!text.replace("\r\n", "").contains('\n'), "bare LF in {text:?}");
     text.strip_suffix("\r\n").unwrap().split("\r\n").collect()
@@ -130,7 +130,7 @@ fn value(s: &mut Session, symbol: &str, value: &str) {
 }
 
 /// The fixture with every resistor valued 10k.
-fn valued() -> Fixture {
+pub(super) fn valued() -> Fixture {
     let mut f = fixture();
     for symbol in f.symbols.clone().into_iter().skip(2) {
         value(&mut f.s, &symbol, "10k");
@@ -138,11 +138,11 @@ fn valued() -> Fixture {
     f
 }
 
-const BOM_HEADER: &str = "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,DNP,Component ID,Quantity";
-const GROUPED_HEADER: &str = "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Quantity";
-const PLACEMENT_HEADER: &str = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID";
-const SIX: &str = "Illustrative six-pad package";
-const R0402: &str = "Resistor 0402 (1005 metric)";
+pub(super) const BOM_HEADER: &str = "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,DNP,Component ID,Quantity";
+pub(super) const GROUPED_HEADER: &str = "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Quantity";
+pub(super) const PLACEMENT_HEADER: &str = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID";
+pub(super) const SIX: &str = "Illustrative six-pad package";
+pub(super) const R0402: &str = "Resistor 0402 (1005 metric)";
 
 /// One BOM row per physical part: the two-unit U1 once and the unplaced R3 included, each with
 /// explicit empty cells for metadata it does not have.
@@ -463,5 +463,6 @@ fn archive_holds_the_reported_files() {
         assert_eq!(text, file["contents"].as_str().unwrap());
     }
     assert!(zip.by_name("manifest.json").is_ok());
-    assert!(super::archive_name("My board").ends_with("-assembly.zip"));
+    assert_eq!(super::archive_name("My board", None), "My_board-assembly.zip");
+    assert_eq!(super::archive_name("My board", Some("Lite build")), "My_board-Lite_build-assembly.zip");
 }
