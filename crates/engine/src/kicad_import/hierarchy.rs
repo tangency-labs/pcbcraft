@@ -1,7 +1,7 @@
 //! Load KiCad sheet sources and resolve occurrences before constructing a native project.
 
 use super::{Imported, MAX_TEXT_BYTES, Placed, Report, SheetNets, symbols, wiring};
-use crate::hierarchy::{Direction, Label, ParentPin, SheetSymbol};
+use crate::hierarchy::{Direction, Label, ParentPin, PinEdge, SheetSymbol};
 use crate::{CommandError, Point, Project, Session, WireEndpoint, schematic::PinOrientation};
 use pcbcraft_kicad::schematic::{Justify, LabelKind, PlacedSymbol, ReferenceSource, Schematic};
 use serde_json::json;
@@ -194,7 +194,7 @@ fn enlarge_sheet_symbols(schematic: &mut Schematic, report: &mut Report) {
         }
         let mut moved = 0;
         for pin in &mut block.pins {
-            let to = match parent_pin(at, size, native_point(pin.at)).map(|pin| pin.edge) {
+            let to = match ParentPin::from_border(at, size, native_point(pin.at)).map(|pin| pin.edge) {
                 Some(PinEdge::Right) => pcbcraft_kicad::Point { x_nm: at.x_nm + native.x_nm, ..pin.at },
                 Some(PinEdge::Bottom) => pcbcraft_kicad::Point { y_nm: at.y_nm + native.y_nm, ..pin.at },
                 // Pins off the border are refused by the structure builder.
