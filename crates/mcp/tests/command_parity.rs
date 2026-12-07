@@ -602,6 +602,16 @@ fn board_cases(coverage: &mut Coverage) {
                 PreparedClipboard { board: true },
                 json!({"text":"0,0\n10,0\n10,5","units":"mm","closed":true,"expected_revision":null}),
             ),
+            // Applied path edits allocate fresh track IDs that both replies and the UUID-sorted
+            // track list expose, so compare the dry runs: same validation and report, no edit.
+            (
+                "pcb.replace_track_path",
+                Payload("replace_track_path"),
+                json!({"tracks":[track],"points":[
+                    {"x_nm":4_000_000,"y_nm":3_000_000},{"x_nm":5_000_000,"y_nm":4_000_000},
+                    {"x_nm":8_000_000,"y_nm":4_000_000},{"x_nm":9_000_000,"y_nm":3_000_000}
+                ],"dry_run":true,"expected_revision":null}),
+            ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
             ("pcb.set_copper_locked", Edit, json!({"board":board,"tracks":[track],"locked":true,"expected_revision":null})),
@@ -623,6 +633,13 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.set_silkscreen",
                 Edit,
                 json!({"settings":{"text_height_nm":1_100_000,"stroke_width_nm":150_000,"pad_clearance_nm":250_000},"expected_revision":null}),
+            ),
+            // The 5 mm track holds two bumps at 0.25 mm spacing; they rise toward +y, clear of
+            // the board edge and the footprint.
+            (
+                "pcb.tune_track_length",
+                Payload("tune_track_length"),
+                json!({"track":track,"add_length_nm":2_000_000,"amplitude_max_nm":1_500_000,"spacing_nm":250_000,"side":"right","dry_run":true,"expected_revision":null}),
             ),
         ],
     );
