@@ -820,6 +820,14 @@ checks as in the earlier formats. Present generated-leg and wire-end lists must
 be nonempty. Parameters require a page. Paper may be absent from snapshots
 saved without the opening migration.
 
+A global label record may carry an optional non-null `shape` after `style`:
+`input`, `output`, `bidirectional`, `tri_state` or `passive`. It is written only
+when set, so labels without a shape keep their exact bytes, and it does not
+change which sheet format the writer selects. It is valid in sheet formats
+/3–/11. The reader refuses null, other spellings and a shape on a local or bus
+label. Builds without shape support refuse the record as an unknown field. See
+[global label shapes](../schematic/net-labels.md#global-label-shapes).
+
 A [bus label](../schematic/net-labels.md#buses) is an optional `"style": "bus"`
 record in the existing `net_labels` array. This record is valid in sheet formats
 /3–/11, which have that array. Adding or removing it does not change which sheet
@@ -1188,7 +1196,7 @@ Sheet/11 can record an explicit `parent_pin` on a hierarchical label. Its
 `edge` is `left`, `right`, `top` or `bottom`, and `offset_nm` measures
 from the top on vertical edges or from the left on horizontal edges. This
 preserves pin locations imported from KiCad, including locations outside the
-native pin slots. The pin moves with its parent symbol and follows its edge
+native pin slots, and records pins moved with `schematic.move_sheet_pin`. The pin moves with its parent symbol and follows its edge
 when the symbol is resized. An optional label `orientation` (`left`, `right`,
 `up` or `down`) controls where the child-side glyph extends from its wire anchor
 independently of electrical direction. The optional `imported_aliases` list

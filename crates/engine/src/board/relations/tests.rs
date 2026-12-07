@@ -1788,6 +1788,15 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
+            // Optional drill-spacing inputs (#906); every other rule field is unchanged.
+            crate::board::drc::CHECK_DESIGN => {
+                for field in ["hole_to_hole_nm", "hole_to_copper_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
+                }
+            }
+            crate::board::rules::SET_RULES => {
+                assert!(props.remove("hole_spacing").is_some());
+            }
             board::arc::SET_ARCS => {
                 // Inspection-only arc fields are accepted and ignored on replacement (#925). The
                 // list is spelled out so a new field in the implementation still shows as drift,
@@ -1796,6 +1805,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            // Optional global label shape (#876): one of five strings, or null to clear it.
+            crate::net_labels::ADD | crate::net_labels::SET => {
+                let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
+                assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
             crate::library::check::CHECK => {
                 assert!(props["severity"]["properties"].as_object_mut().unwrap().remove("footprint.courtyard.missing").is_some());
