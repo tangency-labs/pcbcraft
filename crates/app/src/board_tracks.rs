@@ -2335,19 +2335,9 @@ pub(super) fn paint_draft(
         let via_width = width_px(camera, rect, state.via_diameter_nm);
         let via_drill = width_px(camera, rect, state.via_drill_nm);
         let dim_tail = painter.ctx().input(|input| input.modifiers.shift) || state.next_section_hovered || state.next_section_menu_hovered;
-        paint_draft_groups(
-            painter,
-            &path,
-            &layers,
-            &changes,
-            draft.points.len(),
-            width,
-            clearance,
-            via_width,
-            via_drill,
-            dim_tail,
-            |layer| layer_color(view, appearance, layer),
-        );
+        paint_draft_groups(painter, &path, &layers, &changes, draft.points.len(), width, clearance, via_width, via_drill, dim_tail, |layer| {
+            layer_color(view, appearance, layer)
+        });
     }
     if menu_anchor.is_none()
         && let Some((pointer, at, contacted)) = cursor_target
@@ -2550,10 +2540,11 @@ mod tests {
         let full_clearance = pcbcraft_chrome::Tokens::get().board_ink.gamma_multiply(0.19);
         let dim_clearance = full_clearance.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
 
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter();
             paint_draft_groups(painter, &path, &layers, &changes, 2, 4.0, 4.0, 10.0, 5.0, true, |_| color);
         });
+        output.textures_delta.clear();
         let segment_color = |a: Pos2, b: Pos2| {
             output.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::LineSegment { points, stroke } if points[0].distance(a) < 0.01 && points[1].distance(b) < 0.01 => Some(stroke.color),

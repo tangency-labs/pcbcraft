@@ -6206,16 +6206,17 @@ fn shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid() {
     assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end, second_end].as_slice()));
 
     // Releasing Shift returns to normal all-sections preview and normal all-sections click.
+    let final_goal = Point { x_nm: 8_890_000, y_nm: -2_540_000 };
     h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
-    h.hover_at(at(&h, goal));
+    h.hover_at(at(&h, final_goal));
     h.run_steps(200);
     let remaining = h.state().views.active.board.tracks.preview_route_points().unwrap();
-    assert!(remaining.len() >= 5, "expected remaining multi-section preview to goal, got {remaining:?}");
+    assert!(remaining.len() >= 5, "expected remaining multi-section preview to final goal, got {remaining:?}");
     for leg in remaining.windows(2) {
         let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
         assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
     }
-    click_route(&mut h, goal);
+    click_route(&mut h, final_goal);
     assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(remaining.as_slice()));
     assert!(h.state().views.active.board.tracks.routing());
 
