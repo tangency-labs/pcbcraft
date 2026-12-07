@@ -272,3 +272,49 @@ fn refuses_unknown_pads_and_footprints() {
     let error = session.execute(MEASURE_SIGNAL_PATH, &json!({"from":from.0,"to":from.0})).unwrap_err();
     assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams, "{error}");
 }
+
+/// A series part whose symbol was deleted is pending removal by a board update:
+/// it is never found automatically, and naming it in `through` is refused with
+/// that reason rather than measured.
+#[test]
+fn a_part_pending_removal_is_never_a_series_part() {
+    let Chain { mut session, footprints, from, to, .. } = chain(false);
+    let symbol = session.project().unwrap().symbols[1].id();
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    assert!(view(&session).footprints().find(|placed| placed.id == footprints[1]).unwrap().pending_removal);
+    let named = measure(&mut session, &from.0, &to.0, Some(&[&footprints[1]]));
+    assert_eq!(named["status"], "unsupported");
+    assert!(named["reasons"][0].as_str().unwrap().contains("pending removal"), "{}", named["reasons"]);
+    let found = measure(&mut session, &from.0, &to.0, None);
+    assert_eq!(found["status"], "unsupported");
+    assert_eq!(found["series_selection"], "automatic");
+}
+
+/// A segment whose net awaits a board update cannot match its filled zones, so
+/// it is `unsupported` with that reason while the other segment is measured.
+#[test]
+fn a_segment_awaiting_a_board_update_is_unsupported() {
+    let Chain { mut session, from, to, entry, exit, .. } = chain(false);
+    route_u(&mut session, from.1, entry.1, -3_000_000);
+    let second = route_u(&mut session, exit.1, to.1, 3_000_000);
+    // Joining R1's spare pin to the first net changes it in the schematic only.
+    let (first_symbol, second_symbol) = {
+        let symbols = &session.project().unwrap().symbols;
+        (symbols[0].id(), symbols[1].id())
+    };
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":first_symbol,"terminal":"1"},"to":{"symbol":second_symbol,"terminal":"1"},
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let report = measure(&mut session, &from.0, &to.0, None);
+    assert_eq!(report["status"], "unsupported", "reasons: {}", report["reasons"]);
+    assert!(report["length_nm"].is_null());
+    let segments = report["segments"].as_array().unwrap();
+    assert_eq!(segments[0]["status"], "unsupported");
+    assert!(segments[0]["reasons"][0].as_str().unwrap().contains("board update is pending"), "{}", segments[0]["reasons"]);
+    assert_eq!(segments[1]["status"], "measured", "{}", segments[1]["reasons"]);
+    assert_eq!(segments[1]["length_nm"], second);
+}

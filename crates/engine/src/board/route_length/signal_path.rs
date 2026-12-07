@@ -10,12 +10,12 @@
 //! `through` list, a part with more than two pads) is a status with a reason,
 //! never a guess.
 
-use super::{conventions, path_report, stackup_layers};
+use super::{conventions, path_report, stackup_layers, unmeasured};
 use crate::{
     CommandError, Project, Session,
     board::{
         power::{pad_name, resolve_net_membership, voltage_drop::graph},
-        view::BoardView,
+        view::{BoardView, NetCounterpart},
     },
     nets::{ClassTarget, State},
     schematic::Point,
@@ -25,7 +25,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
 /// Measure the routed length of a path from one pad to another through
-/// two-terminal series parts on different nets.
+/// two-terminal series parts on different nets. When both pads are on one net,
+/// the path is that net's single segment with no series parts.
 pub const MEASURE_SIGNAL_PATH: &str = "pcb.measure_signal_path";
 
 /// Version of the signal-path report contract, raised when the report shape changes.
@@ -259,11 +260,16 @@ impl Session {
     /// parts, without changing revision, history or saved bytes.
     ///
     /// `from` and `to` are pads of the explicit or only board; each must be on a
-    /// net, and they must differ. With `through`, those footprints are the series
-    /// parts, ordered by walking from `from`; without it, the only shortest chain
-    /// of two-pad parts is used, never passing through the footprints that carry
-    /// the end pads. An unknown pad or `through` footprint is `NotFound`; a chain
-    /// that cannot be chosen is reported with a status rather than refused.
+    /// net, and they must differ. Pads on one net give one segment and no series
+    /// parts. With `through`, those footprints are the series parts, ordered by
+    /// walking from `from`; without it, the only shortest chain of two-pad parts
+    /// is used, never passing through the footprints that carry the end pads.
+    /// Footprints pending removal by a board update are never series parts: named
+    /// in `through` they make the path `unsupported`. An unknown pad or `through`
+    /// footprint is `NotFound`; a chain that cannot be chosen is reported with a
+    /// status rather than refused. A segment whose net awaits a board update, or
+    /// whose end pad has no copper, is `unsupported` while the other segments are
+    /// still measured.
     pub(crate) fn measure_signal_path_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -297,6 +303,13 @@ impl Session {
                     .ok_or_else(|| CommandError::NotFound(format!("The through footprint {id} is not placed on this board.")))?;
                 if ends.contains(&id) {
                     refusal.get_or_insert(("unsupported", Vec::new())).1.push(format!("{id} carries an end pad, so it cannot be a series part"));
+                    continue;
+                }
+                if placed.pending_removal {
+                    refusal
+                        .get_or_insert(("unsupported", Vec::new()))
+                        .1
+                        .push(format!("{id} is pending removal by a board update, so it cannot be a series part"));
                     continue;
                 }
                 match classify(placed) {
@@ -355,11 +368,24 @@ impl Session {
 
         let mut segments: Vec<Value> = Vec::new();
         let mut layers = None;
+        let counterparts = view.net_counterparts();
         for (index, (net, start, end)) in segment_ends.iter().enumerate() {
             let persistent = persistent_net(project, view, *net);
-            let mut topology = graph::topology(view, *net, persistent, false)?;
-            let layers = layers.get_or_insert_with(|| stackup_layers(view, &topology));
-            let mut segment = path_report(&mut topology, start, end, layers)?;
+            let mut segment = if counterparts.board_to_schematic(*net) == NetCounterpart::PendingUpdate {
+                // The net's registry identity, and so its filled zones, cannot be
+                // matched until the update is reviewed.
+                unmeasured("unsupported", vec!["a board update is pending for this net; review it before measuring".into()])
+            } else {
+                let mut topology = graph::topology(view, *net, persistent, false)?;
+                let layers = layers.get_or_insert_with(|| stackup_layers(view, &topology));
+                match path_report(&mut topology, start, end, layers) {
+                    // Both pads are placed on this net, so a missing node is a pad with no copper.
+                    Err(CommandError::NotFound(_)) => {
+                        unmeasured("unsupported", vec![format!("{start} or {end} has no copper, so no routed length reaches it")])
+                    }
+                    other => other?,
+                }
+            };
             segment["index"] = json!(index);
             segment["net"] = json!({
                 "name": view.net_membership_name(*net),

@@ -98,7 +98,8 @@ computed yet. Straight track records in project inspection also carry
 
 `pcb.measure_signal_path` measures one signal path whose two ends are on
 different nets, joined by two-terminal series parts such as a termination
-resistor, a series capacitor or a ferrite. Like `pcb.measure_routes` it is
+resistor, a series capacitor or a ferrite. Two ends on one net give a single
+segment and no series parts. Like `pcb.measure_routes` it is
 read-only, works headless and live, and keeps its report with `inspect: false`.
 
 ```json
@@ -115,6 +116,8 @@ read-only, works headless and live, and keeps its report with `inspect: false`.
 - `through` is optional: the placed footprint IDs of the series parts, in any
   order. The command orders them by walking from `from`. An unplaced footprint
   is refused with `not_found`.
+- Footprints pending removal by a board update are never series parts, whether
+  named in `through` or found.
 - Without `through`, the series parts are found: the chain with the fewest
   two-pad parts between the two nets. A series part is a footprint with exactly
   two pads, each on a net, the nets different. Parts with more than two pads and
@@ -147,11 +150,15 @@ pad the path enters and leaves it by) and `span_nm`.
   lengths, so the open segment's share can be read off; the totals are `null`.
 - `ambiguous`: two or more chains with the fewest parts join the nets
   (`candidates` lists the parts on any of them, up to 16), or a segment is
-  ambiguous. Name the parts in `through` to choose.
+  ambiguous. For competing chains, name the parts in `through` to choose;
+  `through` does not choose copper within a segment, so for an ambiguous
+  segment read its `reasons` and see [Report](#report).
 - `unsupported`: a `through` part has a number of pads other than two, a pad
-  on no net, both pads on one net or carries an end pad; the `through` parts
-  branch (two continue from one net), do not reach `to`, return to a net or are
-  left unused; no two-pad chain joins the nets; or a segment is unsupported.
+  on no net, both pads on one net, carries an end pad or is pending removal;
+  the `through` parts branch (two continue from one net), do not reach `to`,
+  return to a net or are left unused; no two-pad chain joins the nets; or a
+  segment is unsupported, including a segment whose net awaits a board update
+  or whose end pad has no copper. The other segments are still measured.
 
 A segment status outranks in the order `unsupported`, `ambiguous`,
 `not_connected`. Each `reasons` entry for a segment names its index, net and
