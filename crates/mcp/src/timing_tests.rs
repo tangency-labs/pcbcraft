@@ -160,9 +160,10 @@ fn batch_records_carry_version_run_id_and_ordered_start_times() {
         {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_project","arguments":{}}},
         {"jsonrpc":"2.0","id":3,"method":"ping"},
     ]);
-    let untimed = run_session(sample_project(), std::slice::from_ref(&batch), None);
+    let project = sample_project();
+    let untimed = run_session(Arc::clone(&project), std::slice::from_ref(&batch), None);
     let (sink, captured) = TimingSink::memory();
-    let timed = run_session(sample_project(), &[batch], Some(sink));
+    let timed = run_session(project, &[batch], Some(sink));
     assert_eq!(timed, untimed);
     let records = captured.lock().unwrap().clone();
     assert_eq!(records.len(), 3);
