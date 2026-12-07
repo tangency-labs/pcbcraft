@@ -106,8 +106,11 @@ enum Mode {
     /// The command allocates identities; compare the revision reply and redact only the
     /// specified *new* identities in project inspection, not any of its existing IDs.
     Allocate(&'static [&'static [&'static str]]),
+    /// Same as [`Self::Allocate`], for a creating command whose revision reply also returns the
+    /// first allocated identity under the named field.
+    AllocateWith(&'static str, &'static [&'static [&'static str]]),
 }
-use Mode::{Allocate, CaptureEdit, CaptureRevision, Cut, Edit, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision};
+use Mode::{Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision};
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
 fn match_allocations(state: &mut Value, before: &Value, groups: &[&[&str]]) {
@@ -314,25 +317,32 @@ impl Coverage {
                     assert_eq!(headless_after, match_captures(live_after, &before), "{id} state after capture");
                     (reply, Some(headless_after))
                 }
+                Allocate(paths) | AllocateWith(_, paths) => {
+                    let (mut headless_reply, mut live_reply) = pair.replies("engine.execute", &request);
+                    let (mut headless_after, mut live_after) = pair.replies("project.inspect", &json!({}));
+                    let canonicalize = |reply: &mut Value, after: &mut Value| {
+                        if let AllocateWith(field, _) = mode {
+                            let created = reply.get(field).and_then(Value::as_str).unwrap_or_else(|| panic!("{id} did not return {field}"));
+                            let state_id = after.pointer(paths[0][0]).and_then(Value::as_str).expect("allocated identity");
+                            assert_eq!(created, state_id, "{id} {field} does not match {}", paths[0][0]);
+                            reply[field] = json!("<allocated-0>");
+                        }
+                        match_allocations(after, &before, paths);
+                    };
+                    canonicalize(&mut headless_reply, &mut headless_after);
+                    canonicalize(&mut live_reply, &mut live_after);
+                    assert_eq!(headless_reply, live_reply, "{id} reply");
+                    assert_eq!(headless_after, live_after, "state after {id}");
+                    (headless_reply, Some(headless_after))
+                }
                 _ => (pair.same_reply("engine.execute", request), None),
             };
-            let after = if let Some(after) = captured_after {
-                after
-            } else if let Allocate(paths) = mode {
-                let (headless, live) = pair.call("project.inspect", json!({}));
-                let (mut headless, mut live) = (headless.unwrap(), live.unwrap());
-                match_allocations(&mut headless, &before, paths);
-                match_allocations(&mut live, &before, paths);
-                assert_eq!(headless, live, "state after {id}");
-                headless
-            } else {
-                pair.inspect()
-            };
+            let after = captured_after.unwrap_or_else(|| pair.inspect());
             match mode {
                 Read | Payload(_) | PreparedClipboard { .. } => {
                     assert_eq!(before, after, "read-only command {id} changed the project or history");
                 }
-                Edit | EditWith(_) | ParameterEdit | CaptureEdit | CaptureRevision | Revision | Cut | Allocate(_) => {
+                Edit | EditWith(_) | ParameterEdit | CaptureEdit | CaptureRevision | Revision | Cut | Allocate(_) | AllocateWith(_, _) => {
                     assert!(after["revision"].as_u64().unwrap() > revision, "{id} did not advance the revision");
                     assert_eq!(after["can_undo"], true, "{id} did not enter history");
                     if let Some(before) = &parameters_before {
@@ -359,6 +369,11 @@ impl Coverage {
                     assert_eq!(reply, after, "{id} did not return project inspection");
                 }
                 Revision | CaptureRevision | Allocate(_) => {
+                    assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
+                }
+                AllocateWith(field, _) => {
+                    let created = reply.as_object_mut().and_then(|object| object.remove(field));
+                    assert_eq!(created, Some(json!("<allocated-0>")), "{id} did not return {field}");
                     assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
                 }
                 Cut => assert!(reply["clipboard"].as_str().is_some_and(|s| !s.is_empty()), "{id} lost the clipboard"),
@@ -545,7 +560,7 @@ fn board_cases(coverage: &mut Coverage) {
         &s,
         &[(
             "pcb.add_drawing",
-            Allocate(&[&["/project/boards/0/drawings/0/id"]]),
+            AllocateWith("drawing_id", &[&["/project/boards/0/drawings/0/id"]]),
             json!({"layer":outline,"closed":true,"points":[a,b,c,d],"expected_revision":null}),
         )],
     );
@@ -775,6 +790,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.inspect_zone_fill",
             "pcb.measure_routes",
             "pcb.merge_tracks",
+            "pcb.placement_report",
             "pcb.preview_relation",
             "pcb.refill_zones",
             "pcb.relations",
