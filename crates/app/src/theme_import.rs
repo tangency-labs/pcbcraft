@@ -24,13 +24,12 @@ impl ThemeImport {
         self.pending.is_some()
     }
 
-    /// Open the file picker for the Preferences session `origin`, unless one is already open.
-    /// Returns whether one was started. A request while a picker is open starts no second one;
-    /// the open picker's result then belongs to `origin`, the session that asked last.
-    pub(crate) fn start(&mut self, ctx: &egui::Context, origin: u64) -> Result<bool, String> {
-        if let Some((session, _)) = &mut self.pending {
-            *session = origin;
-            return Ok(false);
+    /// Open the file picker for the Preferences session `origin`. One picker at a time: a request
+    /// while one is open is refused with a message, starts nothing and leaves the open picker's
+    /// result with the session that asked for it.
+    pub(crate) fn start(&mut self, ctx: &egui::Context, origin: u64) -> Result<(), String> {
+        if self.pending.is_some() {
+            return Err("Finish the open theme file dialog first.".into());
         }
         let (send, receive) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
@@ -52,7 +51,7 @@ impl ThemeImport {
             });
         }
         self.pending = Some((origin, receive));
-        Ok(true)
+        Ok(())
     }
 
     /// The finished picker's result and the Preferences session it belongs to, without waiting;
@@ -154,14 +153,14 @@ mod tests {
         assert!(!slot.busy());
     }
 
-    /// A second request while the picker is open starts no other picker; the open one's result
-    /// belongs to the session that asked last.
+    /// A second request while the picker is open is refused and starts no other picker; the open
+    /// one's result stays with the session that asked for it.
     #[test]
-    fn a_request_while_open_takes_over_the_open_picker() {
+    fn a_request_while_open_is_refused_and_keeps_the_origin() {
         let mut slot = ThemeImport::default();
         let send = slot.stand_in(1);
-        assert_eq!(slot.start(&egui::Context::default(), 2), Ok(false));
+        assert!(slot.start(&egui::Context::default(), 2).is_err());
         send.send(Ok(None)).unwrap();
-        assert_eq!(slot.poll(), Some((2, Ok(None))));
+        assert_eq!(slot.poll(), Some((1, Ok(None))));
     }
 }
