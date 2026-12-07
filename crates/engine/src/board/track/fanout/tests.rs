@@ -260,6 +260,46 @@ fn pads_sharing_an_island_both_fan_out_with_all_or_nothing() {
     assert_eq!(report["fanned"].as_array().unwrap().len(), 2);
 }
 
+/// The GND plane narrowed to a 2 mm strip around the pad, and the pad joined by a track to an
+/// existing GND via 3 mm above it, outside the strip. That via is no evidence of a plane
+/// connection, so the pad still gets a candidate in a preview and in the applied edit; once its
+/// new via lands in the strip, asking again refuses it as `already_connected`.
+#[test]
+fn an_existing_via_off_the_plane_keeps_the_pad_eligible() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let inner = copper(&s)[1];
+    let gnd = view(&s).zones().iter().find(|zone| zone.layer == inner).unwrap().id;
+    run(&mut s, crate::board::zones::DELETE_ZONES, json!({"zones":[gnd]}));
+    let strip = json!([{"x_nm":-9_000_000,"y_nm":-1_000_000},{"x_nm":9_000_000,"y_nm":-1_000_000},{"x_nm":9_000_000,"y_nm":1_000_000},{"x_nm":-9_000_000,"y_nm":1_000_000}]);
+    let target = net_target(&s, "GND");
+    run(&mut s, ADD_ZONE, json!({"layer":inner,"target":target,"points":strip}));
+    let pad = pad_center(&s, &footprints[0], "2");
+    let above = Point { x_nm: pad.x_nm, y_nm: pad.y_nm - 3_000_000 };
+    run(&mut s, crate::ADD_VIA, json!({"at":above,"target":target}));
+    let top = copper(&s)[0];
+    run(&mut s, crate::ADD_TRACKS, json!({"layer":top,"width_nm":250_000,"points":[pad, above]}));
+    let strip_zone = view(&s).zones().iter().find(|zone| zone.layer == inner).unwrap().clone();
+    assert!(!strip_zone.contains(above) && strip_zone.contains(pad));
+
+    let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
+    let preview = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
+    assert_eq!(preview["fanout"]["refused"], json!([]), "{preview}");
+    assert_eq!(preview["fanout"]["fanned"].as_array().unwrap().len(), 1, "{preview}");
+
+    let applied = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right"}));
+    let report = &applied["fanout"];
+    assert_eq!((report["applied"].clone(), report["refused"].clone()), (json!(true), json!([])), "{applied}");
+    let via = view(&s).vias().iter().find(|via| json!(via.id) == report["fanned"][0]["via_id"]).unwrap().clone();
+    assert!(strip_zone.contains(via.at));
+    assert_eq!(report["fanned"][0]["via"]["at"], preview["fanout"]["fanned"][0]["via"]["at"]);
+
+    let revision = s.revision();
+    let again = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads}));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(again["fanout"]["refused"][0]["reason"], "already_connected", "{again}");
+}
+
 /// A board cut-out between the pad and every via spot that clears it blocks the stub, not just
 /// the via: the pad is refused instead of getting a stub across the slot.
 #[test]

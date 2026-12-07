@@ -255,10 +255,11 @@ struct Planner<'q> {
     memberships: BTreeMap<usize, Option<Uuid>>,
     /// Pad clearance objects by `footprint-N:pad` name, in query order.
     pads: BTreeMap<String, Vec<usize>>,
-    /// Islands that already held a via or a pad spanning several copper layers before this
-    /// request. Fan-outs planned by the request are not added, so a pad sharing an island with an
-    /// earlier pad of the same request is still fanned out rather than refused.
-    reached: BTreeSet<usize>,
+    /// Layer transitions (vias and pads spanning several copper layers) by island, as query
+    /// object indices, from before this request. Fan-outs planned by the request are not added,
+    /// so a pad sharing an island with an earlier pad of the same request is still fanned out
+    /// rather than refused.
+    transitions: BTreeMap<usize, Vec<usize>>,
     values: super::super::rules::Values,
 }
 
@@ -271,17 +272,17 @@ impl<'q> Planner<'q> {
         let planes = view.zones().iter().enumerate().filter(|(_, zone)| inner.contains(&zone.layer)).map(|(index, zone)| (zone.net, index)).collect();
         let memberships = super::super::fill::persistent_memberships(view).map_err(CommandError::Unavailable)?;
         let mut pads: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        let mut reached = BTreeSet::new();
+        let mut transitions: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, object) in query.objects().iter().enumerate() {
             match object.kind {
                 ObjectKind::Pad => {
                     pads.entry(object.name.clone()).or_default().push(index);
                     if object.layers.len() > 1 {
-                        reached.insert(object.island);
+                        transitions.entry(object.island).or_default().push(index);
                     }
                 }
                 ObjectKind::Via => {
-                    reached.insert(object.island);
+                    transitions.entry(object.island).or_default().push(index);
                 }
                 _ => {}
             }
@@ -294,8 +295,24 @@ impl<'q> Planner<'q> {
             planes,
             memberships,
             pads,
-            reached,
+            transitions,
             values: view.effective_rules().values,
+        })
+    }
+
+    /// Whether `island` already holds a via or multi-layer pad whose centre lies inside one of
+    /// the `planes` zones (by index into the board's zones) and that reaches the zone's layer.
+    /// This is the same outline test a fan-out via must pass, so a transition elsewhere on the
+    /// net, such as a via outside a narrow plane, is not evidence of a plane connection.
+    fn reaches_plane(&self, view: BoardView<'_>, island: usize, planes: &[usize]) -> bool {
+        self.transitions.get(&island).is_some_and(|objects| {
+            objects.iter().any(|&object| {
+                let object = &self.query.objects()[object];
+                planes.iter().any(|&zone| {
+                    let zone = &view.zones()[zone];
+                    object.layers.contains(&zone.layer) && zone.contains(object.at)
+                })
+            })
         })
     }
 
@@ -327,6 +344,8 @@ impl<'q> Planner<'q> {
 
     /// Plan one pad: refuse it with a reason, or stage its stub and via for later pads to see.
     /// Yields one work unit per candidate spot, so a cancelled job stops between candidates.
+    /// A pad is `already_connected` only when its island already holds a via or through-hole pad
+    /// inside one of its net's inner-layer zones; other existing transitions keep it eligible.
     /// When candidates were tried but no candidate centre lies inside any inner-layer zone of the
     /// pad's net, the refusal is `plane_out_of_reach`; otherwise a fully blocked pad is
     /// `no_free_spot` with the first candidate's blocker.
@@ -349,8 +368,8 @@ impl<'q> Planner<'q> {
         if planes.is_empty() {
             return refuse("no_plane", format!("{name} is on a net with no zone on an inner copper layer"));
         }
-        if self.reached.contains(&pad.island) {
-            return refuse("already_connected", format!("{name} already reaches a via or a through-hole pad through copper"));
+        if self.reaches_plane(view, pad.island, &planes) {
+            return refuse("already_connected", format!("{name} already reaches its plane through a via or a through-hole pad"));
         }
         let (center, bounds, pad_contour, pad_layers) = (pad.at, pad.contour.bounds(), pad.contour.clone(), pad.layers.clone());
         let pad_net_name = pad.net.clone();

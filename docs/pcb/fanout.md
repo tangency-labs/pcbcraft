@@ -23,7 +23,10 @@ Address the pads in one of two ways:
 A pad qualifies when it has a single persistent net and that net has a zone
 outline on an inner copper layer. A pad already joined to its plane only through
 a pour (zone fill) is not treated as connected: it still gets its own stub and
-via, because `already_connected` looks only at tracks, vias and pads. The via uses the net class's via size, or the
+via, because `already_connected` looks only at tracks, vias and pads. A via or
+through-hole pad on the pad's copper counts only when its centre lies inside an
+inner-layer zone outline of the net, the same test a new via must pass; a pad
+whose only via lands outside the plane is still fanned out. The via uses the net class's via size, or the
 board's routing preference, unless `via_diameter_nm` and `via_drill_nm` are
 given; the stub width works the same way with `width_nm`.
 
@@ -77,9 +80,10 @@ disabled:
 - `refused`: one row per pad that was not fanned out, with `pad`, `net` and
   `net_id` (null when the pad has none), `reason` and `message`. Reasons are
   `no_copper`, `through_hole`, `no_net`, `no_plane` (the net has no zone on an
-  inner copper layer), `already_connected` (before the request, the pad already reaches a via or a
-  through-hole pad through tracks, vias or pads; stubs and vias planned by the
-  same request do not count), `net_class` (its net-class
+  inner copper layer), `already_connected` (before the request, the pad already reaches, through
+  tracks, vias or pads, a via or through-hole pad whose centre lies inside an
+  inner-layer zone of its net; stubs and vias planned by the same request do not
+  count), `net_class` (its net-class
   sizes conflict), `plane_out_of_reach` (the net has an inner-layer zone, but no
   candidate within `max_reach_nm` lies inside it) and `no_free_spot`. When at
   least one candidate was tested, a `no_free_spot` row has `blocked` (it is
