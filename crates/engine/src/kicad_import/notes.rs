@@ -1,21 +1,20 @@
-//! A KiCad sheet's free text and text boxes as native text notes, one note per line.
+//! A KiCad sheet's free text and text boxes as native text notes, one note per KiCad text.
 //!
-//! Native notes hold one line each, centred across the line on their anchor, so each KiCad line
-//! becomes a note placed where KiCad draws it: lines are 1.61 letter heights apart (KiCad's
-//! stroke-font line pitch), and top, centre and bottom justification apply to the whole block.
-//! A text box's text is anchored inside its margins and wrapped to its width, as KiCad wraps
-//! it; the box's border isn't kept.
+//! A native note's first line is centred across the line on its anchor and later lines follow
+//! 1.61 letter heights apart (KiCad's stroke-font line pitch, [`line_pitch_nm`]), so each KiCad
+//! text becomes one note anchored where KiCad draws its first line with text; top, centre and
+//! bottom justification apply to the whole block. A text too long for one note, or reaching past
+//! the schematic area, is split into one note per line instead. A text box's text is anchored
+//! inside its margins and wrapped to its width, as KiCad wraps it; the box's border isn't kept.
 use super::Report;
 use crate::schematic::{Point, TextAlign};
-use crate::sheet_text::{HEIGHT_RANGE_NM, MAX_CHARS, Text as Note};
+use crate::sheet_text::{HEIGHT_RANGE_NM, MAX_LINE_CHARS, Text as Note, line_pitch_nm};
 use pcbcraft_kicad::schematic::{Justify, Text, TextBox, VJustify};
 
-/// KiCad's stroke-font line pitch as a multiple of the letter height.
-const LINE_PITCH: f64 = 1.61;
-
 /// The notes, still without IDs, for a sheet's texts and text boxes, in file order: texts first,
-/// then boxes. At most `room` notes are returned; a line past them, or one reaching past the
-/// schematic area, is left out and counted. Once the room is used up, a text's lines are counted
+/// then boxes. Each text becomes one note, or one note per line when it is split (see
+/// [`Frame::place`]). At most `room` notes are returned; a line past them, or one reaching past
+/// the schematic area, is left out and counted. Once the room is used up, a text's lines are counted
 /// as written, without laying them out or wrapping them. What can't be kept, or is kept changed,
 /// is counted in `report`.
 pub(super) fn notes(texts: &[Text], boxes: &[TextBox], room: usize, report: &mut Report) -> Vec<Note> {
@@ -28,8 +27,7 @@ pub(super) fn notes(texts: &[Text], boxes: &[TextBox], room: usize, report: &mut
             continue;
         }
         let lines = lines(&text.text, None, frame.height_nm);
-        split += usize::from(lines.len() > 1);
-        frame.place(at(text.at), &lines, &mut sheet, report);
+        split += usize::from(frame.place(at(text.at), &lines, &mut sheet, report));
     }
     let mut converted = 0;
     for text_box in boxes {
@@ -64,10 +62,10 @@ pub(super) fn notes(texts: &[Text], boxes: &[TextBox], room: usize, report: &mut
             VJustify::Bottom => across - foot,
         };
         let lines = lines(&text_box.text.text, Some(along - start - end), frame.height_nm);
-        frame.place(frame.offset(origin, u, v), &lines, &mut sheet, report);
+        split += usize::from(frame.place(frame.offset(origin, u, v), &lines, &mut sheet, report));
     }
     report.add("text boxes imported as text notes without their border", converted);
-    report.add("multi-line sheet texts imported as one text note per line", split);
+    report.add("multi-line sheet texts split into one text note per line", split);
     report.add("sheet text lines past a sheet's 256 text notes left out", sheet.past);
     sheet.notes
 }
@@ -149,26 +147,44 @@ impl Frame {
         }
     }
 
-    /// One note per non-blank line, with the block justified on `anchor`, added to `sheet`.
-    fn place(&self, anchor: Point, lines: &[String], sheet: &mut Sheet, report: &mut Report) {
+    /// Add `lines`, with the block justified on `anchor`, to `sheet` as one note from the first
+    /// to the last line with text, blank lines between them kept. Blank lines before and after
+    /// keep their space but place nothing. When that note breaks a native limit (more than 64
+    /// lines or 2048 characters) or reaches past the schematic area, each line with text becomes
+    /// its own note at the same place instead, so only the lines that don't fit are left out.
+    /// Returns whether a multi-line text was split that way.
+    fn place(&self, anchor: Point, lines: &[String], sheet: &mut Sheet, report: &mut Report) -> bool {
         let h = self.height_nm;
-        let pitch = (h as f64 * LINE_PITCH).round() as i64;
+        let pitch = line_pitch_nm(h);
         let last = lines.len().saturating_sub(1) as i64;
-        for (i, line) in (0i64..).zip(lines) {
-            if line.trim().is_empty() {
-                continue;
-            }
-            // The line's centre below the anchor, across the text.
-            let v = match self.vjustify {
-                VJustify::Top => h / 2 + i * pitch,
-                VJustify::Center => (2 * i - last) * pitch / 2,
-                VJustify::Bottom => -h / 2 - (last - i) * pitch,
-            };
-            sheet.add(
-                Note { id: 0, text: line.clone(), at: self.offset(anchor, 0, v), rotation: self.rotation, height_nm: h, align: self.align },
-                report,
-            );
+        // The first line's centre below the anchor, across the text; each next line is one
+        // pitch further, as a native note lays its lines out.
+        let first = match self.vjustify {
+            VJustify::Top => h / 2,
+            VJustify::Center => -(last * pitch / 2),
+            VJustify::Bottom => -h / 2 - last * pitch,
+        };
+        let note = |i: usize, text: String| Note {
+            id: 0,
+            text,
+            at: self.offset(anchor, 0, first + i as i64 * pitch),
+            rotation: self.rotation,
+            height_nm: h,
+            align: self.align,
+        };
+        let filled = |line: &&String| !line.trim().is_empty();
+        let (Some(start), Some(end)) = (lines.iter().position(|line| filled(&line)), lines.iter().rposition(|line| filled(&line))) else {
+            return false;
+        };
+        let whole = note(start, lines[start..=end].join("\n"));
+        if start == end || whole.validate().is_ok() {
+            sheet.add(whole, report);
+            return false;
         }
+        for (i, line) in lines.iter().enumerate().filter(|(_, line)| filled(line)) {
+            sheet.add(note(i, line.clone()), report);
+        }
+        true
     }
 }
 
@@ -178,9 +194,10 @@ fn at(p: pcbcraft_kicad::Point) -> Point {
 
 /// The text's lines, control characters such as tabs as spaces. A line that fits is kept as
 /// written, spaces and all. A longer one is wrapped at spaces to `width_nm` when given, and to
-/// the native limit of [`MAX_CHARS`] characters in any case; a word longer than either is cut.
+/// the native line limit of [`MAX_LINE_CHARS`] characters in any case; a word longer than either
+/// is cut.
 fn lines(text: &str, width_nm: Option<i64>, height_nm: i64) -> Vec<String> {
-    let fits = |line: &str| line.chars().count() <= MAX_CHARS && width_nm.is_none_or(|w| width(line, height_nm) <= w);
+    let fits = |line: &str| line.chars().count() <= MAX_LINE_CHARS && width_nm.is_none_or(|w| width(line, height_nm) <= w);
     let mut out = Vec::new();
     for raw in text.split('\n') {
         let raw: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();

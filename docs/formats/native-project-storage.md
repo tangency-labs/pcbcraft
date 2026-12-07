@@ -1180,14 +1180,20 @@ Text notes are an optional `texts` array, the last member of a sheet/10 or
 sheet/11 document. It is written only when the sheet has at least one note, so
 sheets without notes keep their exact bytes, and adding or deleting notes never
 changes the sheet's format. Each record has `id` (a project object ID,
-unique among the sheet's objects), `text`, `at` (`x_nm`, `y_nm`), `rotation`
+unique among the sheet's objects), `text` (lines separated by `\n`, which JSON
+writes as the two characters `\n`, so a note stays on one line of the file), `at`
+(`x_nm`, `y_nm`), `rotation`
 (0, 90, 180 or 270, counterclockwise), `height_nm` and `align` (`start`,
 `middle` or `end`), with no other fields, written in ID order.
 
 The reader refuses a `texts` array in an older sheet format, an empty array,
-unknown fields, duplicate IDs, more than 256 notes, blank or multi-line text,
-more than 128 characters, a height outside 0.1–10 mm, other rotations and
-lettering outside the schematic area. Notes have no electrical meaning and do
+unknown fields, duplicate IDs, more than 256 notes, blank text, a blank first or
+last line, control characters other than `\n` (including `\r`), more than 2048
+characters, 64 lines or 128 characters in a line, a height outside 0.1–10 mm,
+other rotations and lettering outside the schematic area. Multi-line notes use
+the same record and sheet format: a single-line note keeps its exact bytes, and
+releases that predate multi-line notes refuse a sheet holding one, because they
+refuse control characters in note text, instead of reading it differently. Notes have no electrical meaning and do
 not take part in connectivity, netlists or board updates. Builds that predate
 text notes refuse a sheet with a `texts` array as an unknown field. See [text notes](../schematic/sheet-text.md).
 

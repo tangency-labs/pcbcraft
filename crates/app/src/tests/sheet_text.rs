@@ -33,13 +33,18 @@ fn place(h: &mut Harness<'_, PcbApp>, text: &str, x: i64, y: i64) -> sheet_text:
     h.state().session.project().unwrap().texts().last().unwrap().clone()
 }
 
-/// Replace a form field's whole value through keyboard input. The role keeps the Text field
-/// apart from the ribbon tool and the filter row of the same name.
+/// The role of a form field: the note's Text field is multi-line, the others are single-line.
+/// The role also keeps the Text field apart from the ribbon tool and the filter row of the same name.
+fn role(label: &str) -> egui::Role {
+    if label == "Text" { egui::Role::MultilineTextInput } else { egui::Role::TextInput }
+}
+
+/// Replace a form field's whole value through keyboard input, leaving the field focused.
 fn type_into(h: &mut Harness<'_, PcbApp>, label: &str, value: &str) {
-    h.get_by_role_and_label(egui::Role::TextInput, label).click();
+    h.get_by_role_and_label(role(label), label).click();
     h.run();
     clear_name(h);
-    h.get_by_role_and_label(egui::Role::TextInput, label).type_text(value);
+    h.get_by_role_and_label(role(label), label).type_text(value);
     h.run();
 }
 
@@ -92,6 +97,41 @@ fn text_tool_places_a_note_by_click_as_one_undo_step() {
     assert_eq!(h.state().session.project().unwrap().texts().len(), 1);
 }
 
+/// The Text field takes several lines: Enter starts a new line instead of placing, the note is
+/// placed as one object, a click on its second line selects it, and its selection box covers
+/// both lines (#897).
+#[test]
+fn text_tool_places_a_multi_line_note_as_one_object() {
+    let mut h = editor();
+    h.key_press(Key::T);
+    h.run();
+    type_into(&mut h, "Text", "First line");
+    h.key_press(Key::Enter);
+    h.run();
+    h.get_by_role_and_label(egui::Role::MultilineTextInput, "Text").type_text("Second line");
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Text(_)), "Enter adds a line instead of submitting");
+    click(&mut h, "Place");
+    let pointer = at(&h, 0, 0);
+    h.hover_at(pointer);
+    h.run();
+    click_canvas_at(&mut h, pointer);
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.texts().len(), 1);
+    let text = project.texts()[0].clone();
+    assert_eq!(text.text, "First line\nSecond line");
+    let [min, max] = crate::sheet_text::extent(&text);
+    let pitch = sheet_text::line_pitch_nm(text.height_nm);
+    assert!(min.y_nm < 0 && max.y_nm > pitch, "the extent covers both lines: {min:?} {max:?}");
+    let empty = at(&h, -5, -5);
+    click_canvas_at(&mut h, empty);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    let rect = h.get_by_label("Schematic canvas").rect();
+    let second = h.state().views.active.camera.screen(Point { x_nm: 3 * GRID_NM, y_nm: pitch }, rect);
+    click_canvas_at(&mut h, second);
+    assert_eq!(h.state().views.active.schematic.selection.single_text(), Some(text.id));
+}
+
 /// An empty note is refused in the form before placement starts.
 #[test]
 fn text_tool_refuses_an_empty_note() {
@@ -101,7 +141,7 @@ fn text_tool_refuses_an_empty_note() {
     type_into(&mut h, "Text", "   ");
     click(&mut h, "Place");
     assert!(matches!(h.state().dialog, Dialog::Text(_)));
-    h.get_by_label("Enter 1–128 characters of text on one line.");
+    h.get_by_label("Enter 1–2048 characters of text.");
     assert!(h.state().views.active.schematic.tool.is_none());
 }
 
@@ -124,7 +164,7 @@ fn properties_edit_a_selected_note_and_hover_keys_act_on_it() {
     let before = document(&h);
     type_into(&mut h, "Text", "");
     click(&mut h, "Apply changes");
-    h.get_by_label("Enter 1–128 characters of text on one line.");
+    h.get_by_label("Enter 1–2048 characters of text.");
     assert_eq!(document(&h), before);
     click(&mut h, "Reset changes");
 

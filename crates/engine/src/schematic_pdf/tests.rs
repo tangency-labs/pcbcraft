@@ -846,6 +846,32 @@ fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
     assert!(!other.contains("Fit before power-up"));
 }
 
+/// Each line of a multi-line note is its own text run where the canvas draws it: one line
+/// pitch apart, below the first line upright and to its right at a quarter turn (#897).
+#[test]
+fn every_line_of_a_multi_line_note_is_drawn() {
+    let (mut session, target) = fixture();
+    let id = target.id();
+    apply(&mut session, "schematic.place_text", json!({"sheet":id,"text":"Upright one\n\nUpright three","x_nm":30*GRID_NM,"y_nm":40*GRID_NM}));
+    apply(
+        &mut session,
+        "schematic.place_text",
+        json!({"sheet":id,"text":"Turned one\nTurned two","x_nm":80*GRID_NM,"y_nm":40*GRID_NM,"rotation":90}),
+    );
+    let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
+    let objects = objects(&export(&project, target).unwrap());
+    let runs = text_runs(&objects, 3);
+    let run = |name: &str| runs.iter().find(|(text, _)| text == name).unwrap_or_else(|| panic!("{name} is drawn: {runs:?}")).1.clone();
+    let mm = |pt: f64| pt * 25.4 / 72.;
+    let pitch = crate::sheet_text::line_pitch_nm(crate::sheet_text::DEFAULT_HEIGHT_NM) as f64 / 1e6;
+    let (one, three) = (run("Upright one"), run("Upright three"));
+    // PDF y grows upward: the third line is two pitches lower, at the same x.
+    assert!((mm(one[5] - three[5]) - 2. * pitch).abs() < 0.01 && (one[4] - three[4]).abs() < 1e-6, "{one:?} {three:?}");
+    let (first, second) = (run("Turned one"), run("Turned two"));
+    assert!((mm(second[4] - first[4]) - pitch).abs() < 0.01 && (first[5] - second[5]).abs() < 1e-6, "{first:?} {second:?}");
+    assert!(!runs.iter().any(|(text, _)| text.contains('\n')), "each line is its own run: {runs:?}");
+}
+
 /// The extracted text of the one page an export of a single sheet writes.
 fn objects_text(bytes: &[u8]) -> String {
     extract(&objects(bytes), 3)

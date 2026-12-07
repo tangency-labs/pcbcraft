@@ -60,10 +60,12 @@ impl Edit {
         }
     }
 
-    /// Parse the lengths, then apply the engine's own note rules so the form refuses exactly
-    /// what the command would. A new note's position comes from the canvas, not the form.
+    /// Parse the lengths, then tidy the text and apply the engine's own note rules so the form
+    /// refuses exactly what the command would. A new note's position comes from the canvas, not
+    /// the form.
     fn read(&self) -> Result<Text, String> {
         let mut text = self.text.clone();
+        text.text = engine::normalize(&text.text);
         text.height_nm = units::parse_length(&self.height, self.units).map_err(|e| format!("Height: {e}"))?;
         if text.id != 0 {
             text.at = Point {
@@ -89,7 +91,8 @@ impl Edit {
     }
 }
 
-/// A note's lettering in sheet coordinates with its extent and stroke width.
+/// A note's lettering in sheet coordinates, every line together, with its extent and stroke
+/// width.
 struct Lettering {
     paths: Vec<Vec<Point>>,
     min: Point,
@@ -114,10 +117,11 @@ struct Layout;
 
 impl<'a> egui::cache::ComputerMut<LayoutKey<'a>, Arc<Lettering>> for Layout {
     fn compute(&mut self, key: LayoutKey<'a>) -> Arc<Lettering> {
-        let graphic = key.0.graphic();
-        let paths = graphic.paths();
+        let graphics = key.0.graphics();
+        let paths: Vec<_> = graphics.iter().flat_map(|graphic| graphic.paths()).collect();
         let [min, max] = corners(key.0, &paths);
-        Arc::new(Lettering { paths, min, max, stroke_nm: graphic.stroke_nm })
+        let stroke_nm = graphics.first().map_or(1, |graphic| graphic.stroke_nm);
+        Arc::new(Lettering { paths, min, max, stroke_nm })
     }
 }
 
@@ -133,9 +137,11 @@ fn corners(text: &Text, paths: &[Vec<Point>]) -> [Point; 2] {
     }
 }
 
-/// Model corners of a note's lettering without the frame cache, for Fit, which has no context.
+/// Model corners of a note's lettering, every line included, without the frame cache, for
+/// Fit, which has no context.
 pub(crate) fn extent(text: &Text) -> [Point; 2] {
-    corners(text, &text.graphic().paths())
+    let paths: Vec<_> = text.graphics().iter().flat_map(|graphic| graphic.paths()).collect();
+    corners(text, &paths)
 }
 
 /// The cached lettering of one note; entries unused for a frame are dropped by egui.
@@ -456,7 +462,7 @@ impl PcbApp {
             width,
             |ui| {
                 pcbcraft_chrome::properties::inspector_body(ui);
-                pcbcraft_chrome::properties::identity(ui, &edit.text.text, "Text");
+                pcbcraft_chrome::properties::identity(ui, &heading(&edit.text.text), "Text");
                 if !enabled {
                     return;
                 }
@@ -515,18 +521,26 @@ impl PcbApp {
     }
 }
 
-/// Text, height, orientation, alignment and, for an existing note, position. Returns whether
-/// Enter was pressed in a text field.
+/// A note's first line with text for the Properties heading, followed by an ellipsis when more
+/// lines follow, so a multi-line note keeps a one-line heading.
+fn heading(text: &str) -> String {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    if lines.next().is_some() { format!("{first} …") } else { first.to_owned() }
+}
+
+/// Text, height, orientation, alignment and, for an existing note, position. The text is a
+/// multi-line field, where Enter starts a new line. Returns whether Enter was pressed in one
+/// of the single-line fields.
 fn text_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
     use pcbcraft_chrome::properties as form;
     let scope = edit.scope();
-    let body = form::named_text(ui, "Text", &mut edit.text.text, format!("{scope}:text"));
+    let body = form::named_text_area(ui, "Text", &mut edit.text.text, format!("{scope}:text"), 3, engine::MAX_CHARS);
     if focus && !edit.focused {
         body.request_focus();
         edit.focused = true;
     }
-    let mut enter = body.lost_focus();
-    enter |= form::named_text(ui, "Height", &mut edit.height, format!("{scope}:height")).lost_focus();
+    let mut enter = form::named_text(ui, "Height", &mut edit.height, format!("{scope}:height")).lost_focus();
     form::named_rotation(ui, &mut edit.text.rotation, &format!("{scope}:rotation"));
     let mut align = match edit.text.align {
         TextAlign::Start => "start",

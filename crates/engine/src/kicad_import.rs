@@ -11,7 +11,7 @@
 //! hierarchical labels, every diagonal wire piece, symbols the native format can't represent,
 //! and parts shown in another body style than the normal one. The finished project
 //! is checked against KiCad's nets, worked out from the file alone. Sheet text and text boxes
-//! become text notes, one per line. Drawings and other appearance the native model doesn't hold
+//! become text notes, one per KiCad text. Drawings and other appearance the native model doesn't hold
 //! are left out and listed in the [`Report`].
 
 pub mod board;
