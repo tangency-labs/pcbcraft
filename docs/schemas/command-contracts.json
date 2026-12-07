@@ -18668,6 +18668,11 @@
             "default": true,
             "type": "boolean"
           },
+          "columns": {
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
           "definition": {
             "maxLength": 64,
             "minLength": 1,
@@ -18899,10 +18904,36 @@
             "format": "uuid",
             "type": "string"
           },
+          "spacing_nm": {
+            "maximum": 254000000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "unit": {
             "maxLength": 64,
             "minLength": 1,
             "type": "string"
+          },
+          "units": {
+            "oneOf": [
+              {
+                "enum": [
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              }
+            ]
           },
           "value": {
             "type": "string"

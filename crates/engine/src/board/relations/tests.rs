@@ -1809,6 +1809,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
             }
+            // Optional multi-unit placement (#917): which units, columns and the gap between them.
+            crate::part_instances::PLACE_PART => {
+                for field in ["units", "columns", "spacing_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
+                }
+            }
             // Optional global label shape (#876): one of five strings, or null to clear it.
             crate::net_labels::ADD | crate::net_labels::SET => {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});

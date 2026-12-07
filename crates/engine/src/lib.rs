@@ -361,6 +361,12 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// `"all"` or distinct unit IDs of a new part, placed together.
+    PartUnits,
+    /// Units per row when several units are placed together.
+    UnitColumns,
+    /// Clear gap between neighbouring units placed together, in nanometers.
+    UnitSpacing,
 }
 
 impl ParamKind {
@@ -446,6 +452,11 @@ impl ParamKind {
             Self::PinTableText => json!({"type":"string","maxLength":authoring::pin_table::MAX_BYTES}),
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
+            Self::PartUnits => {
+                json!({"oneOf":[{"type":"string","enum":["all"]},{"type":"array","minItems":1,"maxItems":part_instances::units::MAX_PLACED_UNITS,"uniqueItems":true,"items":Self::LibrarySource.schema()}]})
+            }
+            Self::UnitColumns => json!({"type":"integer","minimum":1,"maximum":part_instances::units::MAX_PLACED_UNITS}),
+            Self::UnitSpacing => json!({"type":"integer","minimum":0,"maximum":part_instances::units::MAX_UNIT_SPACING_NM}),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
@@ -841,6 +852,12 @@ impl ParamKind {
             Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
             Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
+            Self::PartUnits if part_instances::units::valid_units(value) => Ok(()),
+            Self::PartUnits => Err("must be \"all\" or 1 to 32 distinct unit IDs"),
+            Self::UnitColumns if value.as_u64().is_some_and(|n| (1..=part_instances::units::MAX_PLACED_UNITS).contains(&n)) => Ok(()),
+            Self::UnitColumns => Err("must be a whole number of columns from 1 through 32"),
+            Self::UnitSpacing if value.as_i64().is_some_and(|n| (0..=part_instances::units::MAX_UNIT_SPACING_NM).contains(&n)) => Ok(()),
+            Self::UnitSpacing => Err("must be a whole number of nanometers from 0 through 254000000"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
@@ -5063,7 +5080,8 @@ impl Session {
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
-    /// board has no setup.
+    /// board has no setup. `schematic.place_part` adds `placed_part`, naming the new part and
+    /// each placed unit's symbol ID.
     /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -5308,6 +5326,15 @@ impl Session {
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()));
         }
+        if id == part_instances::PLACE_PART {
+            let before = self.newest_part();
+            self.apply(id, params)?;
+            let mut result = self.inspect();
+            if let Some(placed) = self.placed_part(before) {
+                result["placed_part"] = placed;
+            }
+            return Ok(result);
+        }
         if returns_created_ids(id) {
             let created = self.create_with_ids(id, params)?;
             let mut result = self.inspect();
@@ -5347,12 +5374,22 @@ impl Session {
     /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks` and
     /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`, and a footprint-move
     /// dry run adds `"dry_run": true`. Creating board commands include the identities they
-    /// created (see [`Self::create_with_ids`]). Every other command returns the revision from
+    /// created (see [`Self::create_with_ids`]). `schematic.place_part` adds `placed_part` (see
+    /// [`Self::placed_part`]). Every other command returns the revision from
     /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if id == nets::CREATE_PAIR && params["dry_run"].as_bool() != Some(true) {
             let revision = self.apply(id, params)?;
             return Ok(json!({"revision":revision,"pair":self.created_pair_reply(params)?}));
+        }
+        if id == part_instances::PLACE_PART {
+            let before = self.newest_part();
+            let revision = self.apply(id, params)?;
+            let mut result = json!({"revision":revision});
+            if let Some(placed) = self.placed_part(before) {
+                result["placed_part"] = placed;
+            }
+            return Ok(result);
         }
         if returns_created_ids(id) {
             let mut result = self.create_with_ids(id, params)?;
@@ -5540,6 +5577,33 @@ impl Session {
             fields.insert(field.into(), json!(created));
         }
         Ok(fields)
+    }
+
+    /// The highest part instance ID in the open project, if any. A new part always takes a
+    /// higher one, so comparing before and after a placement finds the part it created.
+    fn newest_part(&self) -> Option<u64> {
+        self.project.as_ref()?.components.keys().next_back().copied()
+    }
+
+    /// Describe the part `schematic.place_part` created, given [`Self::newest_part`] from before
+    /// it ran: its `component` ID, shared `reference`, and each placed unit's `unit`, `symbol` ID,
+    /// `display_reference` and position, in placement order. `None` when no newer part exists.
+    fn placed_part(&self, before: Option<u64>) -> Option<Value> {
+        let project = self.project.as_ref()?;
+        let (&id, part) = project.components.iter().next_back()?;
+        if before.is_some_and(|before| id <= before) {
+            return None;
+        }
+        let mut units: Vec<_> = project.all_symbols().filter(|symbol| symbol.component == id).collect();
+        units.sort_by_key(|symbol| symbol.ordinal);
+        let units: Vec<_> = units
+            .iter()
+            .map(|symbol| {
+                json!({"unit":symbol.unit,"symbol":symbol.id(),"display_reference":symbol.display_reference(part.reference()),
+                    "x_nm":symbol.position.x_nm,"y_nm":symbol.position.y_nm})
+            })
+            .collect();
+        Some(json!({"component":part.id(),"reference":part.reference(),"units":units}))
     }
 
     /// Replace the open project with one imported from the KiCad schematic text in `params`, as
