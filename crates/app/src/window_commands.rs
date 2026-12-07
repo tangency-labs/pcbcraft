@@ -1524,13 +1524,13 @@ mod live {
                 setting("theme", "The palette; system follows the desktop", Kind::Choice(THEMES)),
                 setting(
                     "theme_file",
-                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Canvas and layer colours keep PCBCraft's own",
+                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Schematic and material colours keep PCBCraft's own; the PCB canvas follows it through canvas_scheme follow",
                     Kind::ThemeId,
                 ),
                 setting("theme_import", "Import a solidcraft-theme/1 file's text and use it, as Import theme file… does", Kind::ThemeText),
                 setting(
                     "canvas_scheme",
-                    "The PCB canvas and footprint editor colour scheme by ID from preferences.canvas_schemes; follow uses Classic with a dark interface and Light with a light one",
+                    "The PCB canvas and footprint editor colour scheme by ID from preferences.canvas_schemes; follow uses the scheme made for the interface theme in use, else Classic with a dark interface and Light with a light one",
                     Kind::SchemeId,
                 ),
                 setting(
