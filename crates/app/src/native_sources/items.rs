@@ -1,11 +1,12 @@
 //! Item deletion captures a source-local revision group and shares the source-operation slot.
-//! It covers generic and orderable parts (`app.library_delete_part`) and symbols
-//! (`app.library_delete_symbol`, #707).
+//! It covers generic and orderable parts (`app.library_delete_part`), symbols
+//! (`app.library_delete_symbol`) and footprints (`app.library_delete_footprint`, #707).
 #[cfg(not(target_arch = "wasm32"))]
 use super::lifecycle::{Job, Outcome};
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::Dialog;
+use pcbcraft_engine::library::parts::Reference;
 #[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::library::sources::ItemRemoval;
 use pcbcraft_engine::library::sources::Key;
@@ -30,29 +31,45 @@ impl Draft {
         delete_command(self.plan.removal().kind)
     }
 }
-/// The live deletion command for an item kind: symbols have their own, parts share one.
+/// The live deletion command for an item kind: symbols and footprints have their own, parts
+/// share one.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn delete_command(kind: sources::Kind) -> &'static str {
-    if kind == sources::Kind::Symbol { "app.library_delete_symbol" } else { "app.library_delete_part" }
+    match kind {
+        sources::Kind::Symbol => "app.library_delete_symbol",
+        sources::Kind::Footprint => "app.library_delete_footprint",
+        _ => "app.library_delete_part",
+    }
+}
+/// Whether a generic part draft refers to a definition of `kind` that `matches` accepts: its
+/// symbol, or the footprint of any of its packages. Other kinds never match.
+fn part_uses(part: &pcbcraft_engine::library::parts::PartDefinition, kind: sources::Kind, matches: impl Fn(&Reference) -> bool) -> bool {
+    match kind {
+        sources::Kind::Symbol => part.symbol.as_ref().is_some_and(&matches),
+        sources::Kind::Footprint => part.packages.values().any(|package| matches(&package.footprint)),
+        _ => false,
+    }
 }
 impl PcbApp {
     /// Block known library references and open authoring documents without affecting project
     /// pins. A part is blocked by its own open document and orderable drafts that use it; a
-    /// symbol by its own open document and part drafts that use any of its revisions.
+    /// symbol or footprint by its own open document and part drafts that use any of its
+    /// deleted revisions.
     #[cfg(not(target_arch = "wasm32"))]
     fn check_item_delete_documents(&self, removal: &ItemRemoval) -> Result<(), String> {
         self.session.libraries().check_item_removal(removal)?;
-        if removal.kind == sources::Kind::Symbol {
+        if matches!(removal.kind, sources::Kind::Symbol | sources::Kind::Footprint) {
             let identity = Key { library: removal.library.clone(), kind: removal.kind, id: removal.id.clone(), revision: 0 };
+            let (noun, editor) = if removal.kind == sources::Kind::Symbol { ("symbol", "Symbol Editor") } else { ("footprint", "Footprint Editor") };
             // Any document holding the identity counts, published or opened from a saved file.
             if self.library_editors.open_definition_with_key(&identity).is_some() {
-                return Err("Close this symbol's open document in the Symbol Editor before deleting it.".into());
+                return Err(format!("Close this {noun}'s open document in the {editor} before deleting it."));
             }
             let dependent = self.library_editors.parts.values().any(|doc| {
-                matches!(doc.session.record(), Record::Part(part) if part.symbol.as_ref().is_some_and(|symbol| removal.includes(sources::Kind::Symbol, symbol)))
+                matches!(doc.session.record(), Record::Part(part) if part_uses(part, removal.kind, |reference| removal.includes(removal.kind, reference)))
             });
             if dependent {
-                return Err("Close the open part drafts that use this symbol before deleting it.".into());
+                return Err(format!("Close the open part drafts that use this {noun} before deleting it."));
             }
             return Ok(());
         }
@@ -66,18 +83,18 @@ impl PcbApp {
         Ok(())
     }
     /// Whether an open document edits the selected identity, or a draft depends on it: an
-    /// orderable draft using a part, or a part draft using a symbol. Any revision counts, so
-    /// the check errs toward refusing; deletion itself repeats the exact check in
+    /// orderable draft using a part, or a part draft using a symbol or footprint. Any revision
+    /// counts, so the check errs toward refusing; deletion itself repeats the exact check in
     /// [`Self::check_item_delete_documents`].
     pub(crate) fn item_drafts_open(&self, key: &Key) -> bool {
-        let same = |reference: &pcbcraft_engine::library::parts::Reference| reference.library == key.library && reference.id == key.id;
-        if key.kind == sources::Kind::Symbol {
+        let same = |reference: &Reference| reference.library == key.library && reference.id == key.id;
+        if matches!(key.kind, sources::Kind::Symbol | sources::Kind::Footprint) {
             return self.library_editors.open_definition_with_key(key).is_some()
                 || self
                     .library_editors
                     .parts
                     .values()
-                    .any(|doc| matches!(doc.session.record(), Record::Part(part) if part.symbol.as_ref().is_some_and(same)));
+                    .any(|doc| matches!(doc.session.record(), Record::Part(part) if part_uses(part, key.kind, same)));
         }
         self.library_editors.parts.values().any(|doc| {
             let record = doc.session.record();
@@ -172,43 +189,45 @@ impl PcbApp {
         Ok(())
     }
     /// Use the shared confirmation form, keeping dependency/stale errors beside the captured item.
-    /// The title, form ID and text follow the reviewed kind: a symbol review says that only
-    /// loaded libraries were checked for parts that use it.
+    /// The title, form ID and text follow the reviewed kind: a symbol or footprint review says
+    /// that only loaded libraries were checked for parts that use it, and a footprint review
+    /// that its library-relative assets stay.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn delete_library_item_dialog(&mut self, ctx: &egui::Context, mut draft: Draft) {
         let noun = draft.plan.removal().noun();
         let title = format!("Delete {noun}");
-        let action = pcbcraft_chrome::catalog::property_form_enabled(
-            ctx,
-            if noun == "symbol" { "delete_library_symbol" } else { "delete_library_part" },
-            &title,
-            520.,
-            &title,
-            !self.library_mutation_busy(),
-            |ui| {
-                let count = draft.plan.removal().revisions.len();
-                let revisions = if count == 1 { "revision" } else { "revisions" };
+        let form = match noun {
+            "symbol" => "delete_library_symbol",
+            "footprint" => "delete_library_footprint",
+            _ => "delete_library_part",
+        };
+        let action = pcbcraft_chrome::catalog::property_form_enabled(ctx, form, &title, 520., &title, !self.library_mutation_busy(), |ui| {
+            let count = draft.plan.removal().revisions.len();
+            let revisions = if count == 1 { "revision" } else { "revisions" };
+            ui.label(format!(
+                "Move “{}” to system trash? This removes {count} published {revisions} from this library folder.",
+                draft.plan.removal().name
+            ));
+            match noun {
+                    "symbol" => ui.label("Existing projects keep their pinned copies. Parts, footprints and categories are kept."),
+                    "footprint" => ui.label(
+                        "Existing projects keep their pinned copies. Parts, symbols and categories are kept, as are reference images and 3D models in this folder, since other footprints may use them.",
+                    ),
+                    _ => ui.label("Existing projects keep their pinned copies. Symbols, footprints and categories are kept."),
+                };
+            if noun != "part" {
                 ui.label(format!(
-                    "Move “{}” to system trash? This removes {count} published {revisions} from this library folder.",
-                    draft.plan.removal().name
-                ));
-                if noun == "symbol" {
-                    ui.label("Existing projects keep their pinned copies. Parts, footprints and categories are kept.");
-                    ui.label(
-                        "No part in a loaded library uses this symbol. PCBcraft can only check loaded libraries; parts in other libraries that use it will no longer find it.",
-                    );
-                } else {
-                    ui.label("Existing projects keep their pinned copies. Symbols, footprints and categories are kept.");
-                }
-                pcbcraft_chrome::controls::collapsing(ui, format!("delete_{noun}_details"), "Details", false, None, |ui| {
-                    ui.label(&draft.path);
-                    ui.label(format!("{}/{}", draft.plan.removal().library, draft.plan.removal().id));
-                });
-                if let Some(error) = &draft.error {
-                    ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
-                }
-            },
-        );
+                        "No part in a loaded library uses this {noun}. PCBcraft can only check loaded libraries; parts in other libraries that use it will no longer find it."
+                    ));
+            }
+            pcbcraft_chrome::controls::collapsing(ui, format!("delete_{noun}_details"), "Details", false, None, |ui| {
+                ui.label(&draft.path);
+                ui.label(format!("{}/{}", draft.plan.removal().library, draft.plan.removal().id));
+            });
+            if let Some(error) = &draft.error {
+                ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
+            }
+        });
         if action.primary {
             match self.confirm_library_item_delete(ctx, &draft, draft.plan.token()) {
                 Ok(()) => {}
@@ -542,5 +561,116 @@ pub(crate) mod tests {
         assert!(error.contains("Select a symbol"), "{error}");
         assert!(!app.library_sources.mutating());
         assert!(app.session.libraries().item(&key).is_ok());
+    }
+    /// A writable folder library with one published original footprint, selected in Browse.
+    #[allow(clippy::unwrap_used)]
+    pub(crate) fn footprint_fixture() -> (tempfile::TempDir, PcbApp, Key) {
+        use pcbcraft_engine::authoring::{Item, Kind as EditorKind, publishing::prepare};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let manifest = pcbcraft_engine::authoring::publishing::new_library("footprint-delete", "Footprint delete", "MIT OR Apache-2.0").unwrap();
+        pcbcraft_storage::library::publishing::create(&root, &manifest).unwrap();
+        let prepared = prepare(Arc::new(Item::new(EditorKind::Footprint).unwrap()), &manifest, 0, None, false).unwrap();
+        pcbcraft_storage::library::publishing::publish(&root, &prepared).unwrap();
+        let address = prepared.reference();
+        let key = Key { library: address.library, id: address.id, revision: 1, kind: Kind::Footprint };
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({})).unwrap();
+        app.session.install_library_source("deletable-footprint", Arc::new(pcbcraft_storage::library::load(&root).unwrap())).unwrap();
+        app.library_sources.registered.push(Registration {
+            source: "deletable-footprint".into(),
+            path: root.to_str().unwrap().into(),
+            name: "Footprint delete".into(),
+            writable: true,
+        });
+        app.place_library_workspace(&egui::Context::default(), pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        app.run_window_command(
+            &egui::Context::default(),
+            "app.library_browse",
+            &json!({"view":app.views.active.id().0,"source":"deletable-footprint","item":key.id}),
+        )
+        .unwrap();
+        (temp, app, key)
+    }
+    /// **Delete footprint** opens a review titled for the footprint that says only loaded
+    /// libraries were checked and that reference images and 3D models stay; the part and
+    /// symbol tools stay disabled, and Cancel keeps the footprint and the project (#707).
+    #[test]
+    fn footprint_delete_ribbon_review_names_what_is_kept() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let (_temp, app, key) = footprint_fixture();
+        let snapshot = app.session.snapshot().unwrap();
+        let mut h =
+            Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 1000.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        assert!(h.query_by_label("Delete selected part").is_none(), "Delete part stays disabled for a footprint");
+        assert!(h.query_by_label("Delete selected symbol").is_none(), "Delete symbol stays disabled for a footprint");
+        h.get_by_label("Delete selected footprint").click();
+        h.run();
+        let ctx = h.ctx.clone();
+        finish(h.state_mut(), &ctx);
+        h.run();
+        let inspection = h.state().inspect_library_item_deletion();
+        assert_eq!(inspection["phase"], "review");
+        assert_eq!(inspection["kind"], "footprint");
+        assert!(h.query_by_label_contains("PCBcraft can only check loaded libraries").is_some());
+        assert!(h.query_by_label_contains("reference images and 3D models").is_some());
+        let report = h.state().dialog_report().unwrap().to_json();
+        assert_eq!(report["title"], "Delete footprint");
+        assert_eq!(report["dismiss"], "delete_library_footprint:cancel");
+        h.get_by_label("Cancel").click();
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().session.libraries().item(&key).is_ok());
+        assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    }
+    /// Each live command acts only on its own kind: the symbol command refuses a selected
+    /// footprint, and neither the part nor the symbol command can confirm or cancel a footprint
+    /// review, while the footprint command can (#707).
+    #[test]
+    fn live_footprint_deletion_uses_its_own_command() {
+        let (_temp, mut app, key) = footprint_fixture();
+        let ctx = egui::Context::default();
+        let view = app.views.active.id().0;
+        assert!(app.run_window_command(&ctx, "app.library_delete_symbol", &json!({"view":view})).unwrap_err().contains("Select a symbol"));
+        app.run_window_command(&ctx, "app.library_delete_footprint", &json!({"view":view,"phase":"prepare"})).unwrap();
+        finish(&mut app, &ctx);
+        let token = app.inspect_library_item_deletion()["token"].as_str().unwrap().to_owned();
+        for command in ["app.library_delete_part", "app.library_delete_symbol"] {
+            for phase in ["confirm", "cancel"] {
+                let error = app.run_window_command(&ctx, command, &json!({"view":view,"phase":phase,"token":token})).unwrap_err();
+                assert!(error.contains("app.library_delete_footprint"), "{command} {phase}: {error}");
+                assert!(matches!(app.dialog, Dialog::DeleteLibraryItem(_)));
+            }
+        }
+        app.run_window_command(&ctx, "app.library_delete_footprint", &json!({"view":view,"phase":"cancel"})).unwrap();
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(app.session.libraries().item(&key).is_ok());
+    }
+    /// A part draft with a package using the footprint, or the footprint's own open document,
+    /// blocks deletion before a file worker starts (#707). The disabled tool is covered by
+    /// `delete_footprint_tooltip_names_the_refusal`.
+    #[test]
+    #[allow(clippy::panic)]
+    fn open_footprint_document_and_part_drafts_block_footprint_deletion() {
+        let (_temp, mut app, key) = footprint_fixture();
+        let ctx = egui::Context::default();
+        let mut record = Record::new_part(None).unwrap();
+        let Record::Part(part) = &mut record else { panic!() };
+        let footprint = pcbcraft_engine::library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 };
+        part.packages.insert(
+            "default".into(),
+            pcbcraft_engine::library::parts::Package { name: "Default".into(), footprint, mapping: Default::default(), unconnected_pads: Vec::new() },
+        );
+        let draft = app.library_editors.open_part(record, false, None).unwrap();
+        assert!(app.item_drafts_open(&key));
+        assert!(app.begin_library_item_delete(&ctx, "deletable-footprint", &key).unwrap_err().contains("part drafts that use this footprint"));
+        assert!(!app.library_sources.mutating());
+        app.library_editors.close_part(draft, true).unwrap();
+        assert!(!app.item_drafts_open(&key));
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":app.views.active.id().0})).unwrap();
+        assert!(app.item_drafts_open(&key));
+        assert!(app.begin_library_item_delete(&ctx, "deletable-footprint", &key).unwrap_err().contains("Footprint Editor"));
+        assert!(!app.library_sources.mutating());
     }
 }
