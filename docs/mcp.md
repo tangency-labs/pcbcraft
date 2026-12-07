@@ -27,6 +27,15 @@ whole-document overview. Requests to keep the camera fixed take precedence,
 and unrelated panes should be left alone. This is guidance for the agent;
 the editor does not automatically move the camera when an agent edits.
 
+When discovering commands, browse the catalog with `list_commands`
+(`{"detail": false}`) and use `describe_commands` (`{"commands": [...]}`) when
+inspecting multiple commands so their full descriptors are fetched in one round
+trip (up to 64 IDs per call); keep `describe_command` for single-ID lookups.
+`describe_commands` reads the catalog once, preserves the requested order, keeps
+the same `"allowed": false` annotations and API/scope metadata, and reports
+unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
+failing unrelated valid IDs.
+
 Projects from the previous split layout can be copied into the current format
 with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`
 destination creates a ZIP; other destinations create a new working folder. See
