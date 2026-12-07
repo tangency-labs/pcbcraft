@@ -422,7 +422,7 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Dispatch with the serving backend's version before invoking engine handlers.
 /// Symbol-field, net-label, and pair previews return the engine result even when inspection is disabled.
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
-/// plus `dragged_tracks` for footprint moves.
+/// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
@@ -452,8 +452,12 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::nets::INSPECT_APPEARANCE
                         | pcbcraft_engine::board::class_rules::ROUTE_RULES
                         | pcbcraft_engine::board::power::TRACK_CAPACITY
+                        | pcbcraft_engine::board::region::INSPECT_REGION
                         | pcbcraft_engine::board::power::VOLTAGE_DROP
+                        | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
+                        | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                         | pcbcraft_engine::board::route::PLAN_ROUTE
+                        | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT
                         | pcbcraft_engine::net_classes::RESOLVE
