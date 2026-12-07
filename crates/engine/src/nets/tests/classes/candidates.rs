@@ -94,8 +94,7 @@ fn collect_all_pages(session: &mut Session, initial: Value, max_bytes: u64, limi
         let completed_unreg = merge_page_entries(&mut unregistered, &mut in_progress_unreg, page_unregistered);
         assert!(!(in_progress_cand.is_some() && in_progress_unreg.is_some()));
         let next_expected_offset = expected_offset + (completed_cand + completed_unreg) as u64;
-        let next_expected_name_offset =
-            in_progress_cand.as_ref().or(in_progress_unreg.as_ref()).map_or(0, |(_, done, _)| *done as u64);
+        let next_expected_name_offset = in_progress_cand.as_ref().or(in_progress_unreg.as_ref()).map_or(0, |(_, done, _)| *done as u64);
         let Some(next) = page["next"].as_object() else {
             assert_eq!(page["next"], Value::Null);
             assert!(in_progress_cand.is_none() && in_progress_unreg.is_none());
@@ -631,16 +630,10 @@ fn many_alias_nets_split_strictly_within_max_bytes_and_reassemble_deterministica
     ));
 
     // Unregistered many-alias nets follow the same deferral and strict byte-bounded splitting.
+    let zz_id: Uuid = serde_json::from_value(cand_default[1]["target"]["net"].clone()).unwrap();
     let mut legacy = s.project().unwrap().clone();
-    let keep_zz: BTreeSet<Uuid> = legacy
-        .net_registry
-        .records
-        .iter()
-        .filter(|record| record.primary.occurrence == second_sheet)
-        .map(|record| record.id)
-        .collect();
     legacy.net_registry = Arc::new(crate::nets::Registry {
-        records: Arc::new(legacy.net_registry.records.iter().filter(|record| keep_zz.contains(&record.id)).cloned().collect()),
+        records: Arc::new(legacy.net_registry.records.iter().filter(|record| record.id == zz_id).cloned().collect()),
         pairs: Arc::clone(&legacy.net_registry.pairs),
     });
     s.open_snapshot(Arc::new(legacy));
@@ -660,9 +653,7 @@ fn many_alias_nets_split_strictly_within_max_bytes_and_reassemble_deterministica
     assert_eq!(mixed_unreg[0]["names"], Value::Array(expected_aliases));
 
     // Editing the project invalidates an in-flight `name_offset` continuation.
-    let page2 = s
-        .execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","max_bytes":MIN_MAX_BYTES,"offset":1,"expected_revision":unreg_rev}))
-        .unwrap();
+    let page2 = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","max_bytes":MIN_MAX_BYTES,"offset":1,"expected_revision":unreg_rev})).unwrap();
     let stale_next = page2["next"].clone();
     assert!(stale_next["name_offset"].as_u64().unwrap() > 0);
     apply(&mut s, crate::net_labels::ADD, json!({"sheet":second_sheet,"name":"EXTRA","style":"local","x_nm":25_400_000,"y_nm":0}));
