@@ -31,13 +31,13 @@ fn set_fields(s: &mut Session, edits: Json) -> Result<Json, CommandError> {
 }
 
 /// The native part's tolerance as the component table reports it.
-fn row_tolerance(s: &Session, id: &str) -> Json {
+fn row_tolerance(s: &mut Session, id: &str) -> Json {
     let rows = s.execute(INSPECT_FIELDS, &json!({})).unwrap();
     rows["components"].as_array().unwrap().iter().find(|row| row["component"] == id).unwrap().get("tolerance").cloned().unwrap_or(Json::Null)
 }
 
 /// The per-part BOM's headers and the first row's cell under `header`, if that column exists.
-fn bom_cell(s: &Session, header: &str) -> (Vec<String>, Option<String>) {
+fn bom_cell(s: &mut Session, header: &str) -> (Vec<String>, Option<String>) {
     let bom = s.execute(BOM, &json!({})).unwrap();
     let columns: Vec<String> = serde_json::from_value(bom["columns"].clone()).unwrap();
     let cell = columns.iter().position(|column| column == header).map(|index| bom["rows"][0][index].as_str().unwrap().to_owned());
@@ -53,9 +53,9 @@ fn tolerance_is_set_inspected_listed_in_the_bom_and_undone() {
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let reopened = Arc::new(decode_documents(&saved).unwrap());
     assert_eq!(encode_documents(reopened).unwrap(), saved, "a part without tolerance saves the same bytes after reopening");
-    let (plain_columns, none) = bom_cell(&s, "Tolerance");
+    let (plain_columns, none) = bom_cell(&mut s, "Tolerance");
     assert_eq!(none, None);
-    assert_eq!(row_tolerance(&s, &id), Json::Null);
+    assert_eq!(row_tolerance(&mut s, &id), Json::Null);
     let revision = s.revision();
 
     let reply = set_fields(&mut s, json!([{"component":id,"tolerance":"±1%"}])).unwrap();
@@ -67,8 +67,8 @@ fn tolerance_is_set_inspected_listed_in_the_bom_and_undone() {
     assert_eq!(selection.requirements.get(TOLERANCE), Some(&stored));
     assert_eq!(selection.inspect()["tolerance"], "1%");
     assert_eq!(s.inspect()["project"]["components"][0]["part"]["tolerance"], "1%");
-    assert_eq!(row_tolerance(&s, &id), "1%");
-    let (columns, cell) = bom_cell(&s, "Tolerance");
+    assert_eq!(row_tolerance(&mut s, &id), "1%");
+    let (columns, cell) = bom_cell(&mut s, "Tolerance");
     assert_eq!(cell.as_deref(), Some("1%"));
     let description = columns.iter().position(|column| column == "Description").unwrap();
     assert_eq!(columns[description + 1], "Tolerance");
@@ -86,14 +86,14 @@ fn tolerance_is_set_inspected_listed_in_the_bom_and_undone() {
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
     let mut reader = Session::default();
     reader.open_snapshot(Arc::new(decode_documents(&documents).unwrap()));
-    assert_eq!(row_tolerance(&reader, &id), "1%");
+    assert_eq!(row_tolerance(&mut reader, &id), "1%");
 
     s.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(row_tolerance(&s, &id), Json::Null);
-    assert_eq!(bom_cell(&s, "Tolerance").0, plain_columns);
+    assert_eq!(row_tolerance(&mut s, &id), Json::Null);
+    assert_eq!(bom_cell(&mut s, "Tolerance").0, plain_columns);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
     s.apply("edit.redo", &json!({})).unwrap();
-    assert_eq!(row_tolerance(&s, &id), "1%");
+    assert_eq!(row_tolerance(&mut s, &id), "1%");
 
     let cleared = set_fields(&mut s, json!([{"component":id,"tolerance":""}])).unwrap();
     assert_eq!(cleared["changes"][0]["new"], Json::Null);
@@ -143,10 +143,10 @@ fn a_selected_manufacturer_part_supplies_the_tolerance() {
     let params = placement(&s, true);
     apply(&mut s, PLACE_PART, params);
     let id = s.project().unwrap().components().next().unwrap().id();
-    assert_eq!(row_tolerance(&s, &id), "1%");
-    assert_eq!(bom_cell(&s, "Tolerance").1.as_deref(), Some("1%"));
+    assert_eq!(row_tolerance(&mut s, &id), "1%");
+    assert_eq!(bom_cell(&mut s, "Tolerance").1.as_deref(), Some("1%"));
     set_fields(&mut s, json!([{"component":id,"tolerance":"0.5%"}])).unwrap();
-    assert_eq!(bom_cell(&s, "Tolerance").1.as_deref(), Some("0.5%"));
+    assert_eq!(bom_cell(&mut s, "Tolerance").1.as_deref(), Some("0.5%"));
     let selection = s.project().unwrap().components().next().unwrap().part.clone().unwrap();
     assert_eq!(selection.compatibility()["status"], "does_not_meet_requirements");
 }
