@@ -69,9 +69,16 @@ fn right_click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
     }
 }
 
+struct TwoNetBoard {
+    h: Harness<'static, PcbApp>,
+    a: (Point, Point),
+    b: (Point, Point),
+    nets: (Uuid, Uuid),
+}
+
 /// Build a two-layer board with two distinct nets (`net_a` connecting R1.1–R2.1 and `net_b`
 /// connecting R1.2–R2.2) and generous spacing for mid-segment routing and loop replacement.
-fn two_net_board() -> (Harness<'static, PcbApp>, (Point, Point), (Point, Point), (Uuid, Uuid)) {
+fn two_net_board() -> TwoNetBoard {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -123,7 +130,7 @@ fn two_net_board() -> (Harness<'static, PcbApp>, (Point, Point), (Point, Point),
     let net_a = pad_net(0, "2");
     let net_b = pad_net(0, "1");
     assert_ne!(net_a, net_b);
-    (h, (a1, a2), (b1, b2), (net_a, net_b))
+    TwoNetBoard { h, a: (a1, a2), b: (b1, b2), nets: (net_a, net_b) }
 }
 
 /// Add a straight horizontal track on Top copper connecting the two `net_a` pads via a top trunk
@@ -153,7 +160,7 @@ fn add_horizontal_trunk(h: &mut Harness<'_, PcbApp>, p1: Point, p2: Point, y_nm:
 /// whereas hovering near a nearby other-net track does NOT snap onto the other-net track body.
 #[test]
 fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
-    let (mut h, (a1, a2), (b1, b2), _) = two_net_board();
+    let TwoNetBoard { mut h, a: (a1, a2), b: (b1, b2), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     add_horizontal_trunk(&mut h, b1, b2, -10_160_000, 250_000);
 
@@ -193,7 +200,7 @@ fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
 /// sections onto a same-net contact in one click and continues routing without ending early.
 #[test]
 fn auto_finish_on_contact_and_continue_past_contact_modifier() {
-    let (mut h, (a1, a2), _, _) = two_net_board();
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     h.state_mut().preferences.routing.auto_remove_loops = false;
 
@@ -272,7 +279,7 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
 #[test]
 fn automatic_loop_removal_works_across_all_routing_modes_in_one_undo_step() {
     for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
-        let (mut h, (a1, a2), _, _) = two_net_board();
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
         assert!(h.state_mut().views.active.board.tracks.select_mode(mode));
         assert!(h.state().preferences.routing.auto_remove_loops);
@@ -321,7 +328,7 @@ fn automatic_loop_removal_works_across_all_routing_modes_in_one_undo_step() {
 /// even after toggling Shift+D back on.
 #[test]
 fn shift_d_toggles_automatic_loop_removal_live_and_preserves_closed_loops() {
-    let (mut h, (a1, a2), _, _) = two_net_board();
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
     let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
@@ -361,7 +368,7 @@ fn modifier_during_placement_removes_loop_only_when_held() {
     }
 
     for reason in [OffReason::Global, OffReason::ShiftD, OffReason::PerNetOverride] {
-        let (mut h, (a1, a2), _, (net_a, _)) = two_net_board();
+        let TwoNetBoard { mut h, a: (a1, a2), nets: (net_a, _), .. } = two_net_board();
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
         let board_target = h.state().views.active.board.target.unwrap();
 
@@ -427,7 +434,7 @@ fn modifier_during_placement_removes_loop_only_when_held() {
 /// refuses with a status hint after any subsequent board edit or undo.
 #[test]
 fn post_placement_shortcut_separate_undo_step_and_invalidation() {
-    let (mut h, (a1, a2), _, _) = two_net_board();
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     h.state_mut().preferences.routing.auto_remove_loops = false;
     h.state_mut().preferences.routing.post_placement_loop_removal = true;
@@ -500,7 +507,7 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
 #[test]
 fn remove_loops_with_vias_controls_via_loop_removal() {
     for remove_vias in [false, true] {
-        let (mut h, (a1, a2), _, _) = two_net_board();
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         let top = layer_named(&h, "Top");
         let bottom = layer_named(&h, "Bottom");
         let mid_x = a1.x_nm + 5_080_000;
@@ -546,7 +553,7 @@ fn remove_loops_with_vias_controls_via_loop_removal() {
 /// loops on a net even when Automatic is OFF, and overrides persist through Appearance storage.
 #[test]
 fn per_net_override_controls_loop_removal_and_persists() {
-    let (mut h, (a1, a2), _, (net_a, _)) = two_net_board();
+    let TwoNetBoard { mut h, a: (a1, a2), nets: (net_a, _), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     let board_target = h.state().views.active.board.target.unwrap();
 
@@ -598,7 +605,7 @@ fn per_net_override_controls_loop_removal_and_persists() {
 fn status_notice_reports_kept_narrower_and_kept_locked() {
     // 1. kept_narrower: existing trunk is 500um, new route is 250um.
     {
-        let (mut h, (a1, a2), _, _) = two_net_board();
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 500_000);
         h.state_mut().views.active.board.tracks.select_width(250_000);
         let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
@@ -619,7 +626,7 @@ fn status_notice_reports_kept_narrower_and_kept_locked() {
 
     // 2. kept_locked: existing trunk is locked.
     {
-        let (mut h, (a1, a2), _, _) = two_net_board();
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         let trunk = add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
         let board = h.state().views.active.board.target.unwrap().board;
         let rev = h.state().session.revision();
@@ -647,7 +654,7 @@ fn status_notice_reports_kept_narrower_and_kept_locked() {
 /// and Remove loops with vias.
 #[test]
 fn route_context_menu_and_router_settings_toggle_loop_removal() {
-    let (mut h, (a1, a2), _, _) = two_net_board();
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
 
     // Route context menu quick toggles.
