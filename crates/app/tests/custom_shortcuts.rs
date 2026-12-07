@@ -3,10 +3,10 @@
 //! reserved-key refusals, Escape/Cancel/Apply/Restore defaults lifecycle, global search, and
 //! live MCP automation targets.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use eframe::App as _;
-use egui::{Key, Modifiers, accesskit::Toggled};
+use egui::{Key, Modifiers, ViewportId, accesskit::Toggled};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -470,5 +470,126 @@ fn custom_shortcuts_add_agent_from_preferences_holds_unapplied_edits() -> TestRe
     h.state_mut().save(&mut confirmed_storage);
     let saved = confirmed_storage.0.get(keymap::STORAGE_KEY).cloned().unwrap_or_default();
     assert_eq!(keymap::Keymap::parse(&saved).effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
+    Ok(())
+}
+
+fn repaint_delay(h: &Harness<'_, PcbApp>) -> Duration {
+    h.output().viewport_output[&ViewportId::ROOT].repaint_delay
+}
+
+/// Click an enabled automation target with one pointer-down step and one pointer-up step,
+/// stopping on the exact release frame without forcing extra post-click frames.
+fn click_target_once(h: &mut Harness<'_, PcbApp>, name: &str) -> TestResult {
+    let target = require_target(h, name)?;
+    assert!(target.enabled, "automation target `{name}` should be enabled");
+    let pos = target.rect.center();
+    h.hover_at(pos);
+    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    Ok(())
+}
+
+/// Press and release `key`, then step frame-by-frame only until `committed(h)` becomes true,
+/// verifying each waiting frame schedules a finite timer repaint and stopping on the exact
+/// commit frame without extra forced post-settle steps.
+fn settle_to_commit_frame(h: &mut Harness<'_, PcbApp>, key: Key, committed: impl Fn(&Harness<'_, PcbApp>) -> bool) {
+    h.event(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+
+    let mut settled = false;
+    for _ in 0..16 {
+        if committed(h) {
+            settled = true;
+            break;
+        }
+        assert!(repaint_delay(h) < Duration::MAX, "waiting settle frame must schedule a timer repaint");
+        h.step();
+    }
+    assert!(settled, "shortcut recording did not commit within settle window");
+}
+
+#[test]
+fn custom_shortcuts_timer_settle_updates_row_and_footer_without_extra_input() -> TestResult {
+    let mut h = new_harness(PcbApp::default());
+    open_shortcuts_on_schematic(&mut h);
+    set_filter(&mut h, "schematic.draw_wire")?;
+
+    // Clean initial state: Apply and Restore page defaults are both disabled.
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    assert!(!require_target(&h, "preferences:apply")?.enabled);
+    assert!(h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
+    assert!(!require_target(&h, "preferences:defaults")?.enabled);
+
+    // Record J and stop on the exact timer-triggered commit frame.
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+    settle_to_commit_frame(&mut h, Key::J, |h| h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref() == Some("J"));
+
+    // On the commit frame itself, the row must already show the new keycap, hint, and Reset button
+    // (not stale "W"), and must request an immediate repaint so the footer catches up.
+    h.get_by_label("J");
+    assert!(h.query_by_label("W").is_none(), "stale pre-commit keycap should not render on commit frame");
+    h.get_by_label("Changed by you");
+    assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_some(), "Reset icon should render on commit frame");
+    assert_eq!(repaint_delay(&h), Duration::ZERO, "commit frame must request immediate repaint for footer");
+
+    // Honoring that single requested repaint enables Apply and Restore page defaults without extra input.
+    h.step();
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+    assert!(require_target(&h, "preferences:apply")?.enabled);
+    assert!(!h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
+    assert!(require_target(&h, "preferences:defaults")?.enabled);
+
+    // Clicking Apply must request an immediate repaint so Apply disables on the next frame.
+    click_target_once(&mut h, "preferences:apply")?;
+    assert_eq!(repaint_delay(&h), Duration::ZERO, "Action::Apply must request immediate repaint");
+    h.step();
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    assert!(!require_target(&h, "preferences:apply")?.enabled);
+    assert!(!h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
+
+    // Clicking Restore page defaults must request an immediate repaint so both the row and footer refresh.
+    click_target_once(&mut h, "preferences:defaults")?;
+    assert!(h.state().keymap().custom.is_empty());
+    assert_eq!(repaint_delay(&h), Duration::ZERO, "Action::Defaults must request immediate repaint");
+    h.step();
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+    assert!(require_target(&h, "preferences:apply")?.enabled);
+    assert!(h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
+    assert!(!require_target(&h, "preferences:defaults")?.enabled);
+    h.get_by_label("W");
+    assert!(h.query_by_label("Changed by you").is_none());
+    assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_none());
+
+    // Rebinding back to kept_keymap ("J") via timer settle updates the row on the commit frame
+    // and requests an immediate repaint that disables Apply and re-enables Restore page defaults.
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+    settle_to_commit_frame(&mut h, Key::J, |h| h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref() == Some("J"));
+    h.get_by_label("J");
+    h.get_by_label("Changed by you");
+    assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_some());
+    assert_eq!(repaint_delay(&h), Duration::ZERO);
+    h.step();
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    assert!(!require_target(&h, "preferences:apply")?.enabled);
+    assert!(!h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
+    assert!(require_target(&h, "preferences:defaults")?.enabled);
+
+    // Adding an alternate chord via `+` renders the new slot on the exact commit frame too.
+    let cap_rect = require_target(&h, "keymap:capture:schematic.draw_wire")?.rect;
+    h.hover_at(cap_rect.center());
+    h.run();
+    click_target(&mut h, "keymap:add:schematic.draw_wire")?;
+    settle_to_commit_frame(&mut h, Key::F6, |h| h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE) == vec!["J", "F6"]);
+    h.get_by_label("J");
+    h.get_by_label("F6");
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire:1").is_some());
+    assert_eq!(repaint_delay(&h), Duration::ZERO);
+    h.step();
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+    assert!(require_target(&h, "preferences:apply")?.enabled);
     Ok(())
 }

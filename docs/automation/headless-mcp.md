@@ -21,7 +21,9 @@ for scope and version details. There are no new editor controls in this slice.
 [zone outlines](../pcb/copper-zone-outlines.md#shared-commands) through the same revision-checked
 transactions as PCB Layout. A derived typed net target is promoted in the same
 undo step as creation; inspection reports authored zone records and current net
-identity state. These commands do not create conductive fill.
+identity state. These commands do not create conductive fill. `pcb.add_zone`
+adds the new zone's UUID to its result as `zone_id`; `pcb.set_zone` and
+`pcb.delete_zones` take that ID.
 
 `pcb.inspect_zone_fill` reports the current fill without starting a pour. With
 `geometry: true` it also returns each zone's filled copper as outer loops and
@@ -45,7 +47,8 @@ zones and operate on a subset.
 transactions as canvas Board Outline editing. Each takes `board` and
 `expected_revision`; creation also takes a `layer` UUID, ordered `points`
 (`x_nm`, `y_nm` integers) and `closed`. Updating takes `drawing`, `points` and
-`closed`; deleting takes `drawing`. Inspection exposes layer metadata and drawing
+`closed`; deleting takes `drawing`. Creation adds the new drawing's UUID to its
+result as `drawing_id`, the ID updating and deleting take. Inspection exposes layer metadata and drawing
 identities at `project.boards[].layers` and `.drawings`. Paths contain 2–256
 vertices (at least three when closed), without a repeated closing vertex. Only
 Board Outline layers accept these graphics in this slice. Open paths are allowed,
@@ -62,6 +65,16 @@ starts on `layer`, so no change may sit at vertex 0; a refusal names the change,
 its vertex and the vertices it could use. Omitted
 width, via diameter and drill use the board routing preferences, including layer
 changes; explicit drills must be smaller than their pads.
+The result adds `track_ids`, the new segments' UUIDs in path order, and
+`via_ids`, the layer-change vias' UUIDs in vertex order (empty without layer
+changes), to the inspection or, with `inspect: false`, to `revision`. They are the
+IDs `project.boards[].tracks` and `.vias` list and `pcb.delete_tracks` accepts.
+`track_ids` name only the route itself. When the request also submits a shove
+plan's `replacements`, each replaced track keeps its own ID on one leg, and
+`replacement_track_ids` lists the new IDs of its other legs, in `replacements`
+order and then leg order (empty when no replacement splits a track); `via_moves`
+keep their vias' IDs. Those are board track IDs too, accepted by
+`pcb.delete_tracks`.
 
 `pcb.unroute_connection` takes `board`, `expected_revision`, and `from` and `to`
 addresses such as `{"footprint":"footprint-7","pad":"2"}`. Pick `from` on the
@@ -85,12 +98,17 @@ middle of the gap between the nearest copper of its two objects, an `outside_boa
 finding's is a point of the copper that is off the board, and an `edge_clearance`
 finding's is the middle of the gap to the nearest board edge, or where the copper crosses
 it. Findings about a filled zone use the zone's first outline point, or the other
-object's reference point for a zone-to-object clearance. Saved board defaults apply unless a request supplies a
+object's reference point for a zone-to-object clearance. A `zone_fabrication`
+finding reports a Gerber conversion refusal in the placement origin's frame.
+The location is the offending feature when available or the centre of the
+island's bounds. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
-`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
-`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap` and
-`silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
+`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `hole_to_hole` and
+`hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
+are set), `unconnected`,
+`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
+`zone_fabrication` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
 not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
@@ -148,8 +166,9 @@ it with what the open project exports now, the project netlist or, for a board
 file, that board's accepted netlist, without editing anything. `execute` returns
 `comparison`: `matches`, `identical`, the counts on both sides, `differences`
 such as a terminal on another net (named with its net in the design and the
-file's net it is on), and `notes` for renamed nets and other changes that leave connectivity
-alone. Terminals are matched by part and terminal, never by net name or
+file's net it is on), `notes` for renamed nets and other changes that leave connectivity
+alone, and `net_changes`, the terminals each existing net gained or lost, including
+those of added or removed parts. Terminals are matched by part and terminal, never by net name or
 position; see [comparing a file with the design](../formats/netlist-format.md#comparing-a-file-with-the-design).
 
 `pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
@@ -162,6 +181,15 @@ including indirect footprint/segment transforms. No-op operations remain no-ops.
 Copy/paste preserve locks on new identities; Cut of protected copper is refused.
 On a board with relations, locking or unlocking tracks or vias is a metadata-only
 edit and is never refused as `affected_short`.
+
+`pcb.set_via_protection` requires an explicit `board` UUID, `expected_revision`,
+`protection` (`open`, `tented_top`, `tented_bottom`, `tented`, `plugged`, `filled`,
+`filled_capped` or `null`) and exactly one of `vias` (a unique UUID array) or
+`board_default: true`. It sets the vias, or the board default, in one undo step;
+`null` returns vias to the board default or removes the default. Locked vias accept
+it. `project.boards[].vias[]` report `protection` and `effective_protection`, and
+`project.boards[].via_protection.default` the default. See
+[via protection](../pcb/via-protection.md).
 
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs) and merges the listed unlocked segments that share a layer and width and lie on
@@ -187,7 +215,7 @@ lost reference would be refused with `remap_required` or `would_lose` and
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
-that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
+that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
@@ -274,10 +302,50 @@ unavailable states at a captured revision; see [pin/pad correspondence](../forma
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
 
-### Save a headless copy
+### Save a headless session
 
-An editable headless session started by `pcbcraft-cli mcp` can keep its result
-with `file.save_as`, using the live command's `path` and `format` parameters:
+An editable headless session started with `pcbcraft-cli mcp --project P` can
+write its result back to `P` with `file.save`, which takes no parameters:
+
+```json
+{"command":"file.save","params":{}}
+```
+
+It runs the desktop editor's File › Save through the same storage code, and
+returns when the write is done. Documents the session did not change keep their
+exact bytes, so saving an unedited project changes nothing and moving one part
+changes only that part's lines. Upgrades applied on opening, such as paper for a
+sheet without any, are written only with a later edit to that document. A
+project saved in an older format is rewritten in the current one by its first
+save, as the desktop editor's Save does. The reply gives the written `path`, its `format`
+(`folder` or `archive`; Save keeps the opened form) and the session `revision`;
+the revision and Undo history are unchanged. A second `file.save` after more
+edits writes against what the first one saved.
+
+The session records the project's documents (or archive bytes) when it opens it.
+If the project changed on disk since then, or since this session last saved it,
+for example because the desktop editor saved it, `file.save` returns `unavailable`
+and leaves the files as they were; use `file.save_as` to keep the session's
+edits elsewhere. The session does not hold the project's save lock while it runs:
+it takes the lock only while opening and while each save checks the files and
+publishes them, and fails at once rather than waiting when another writer holds
+it, even for a save with nothing to write. After `project.new` replaces the opened
+project, `file.save` returns `unavailable` instead of writing the new project over
+the opened one; use `file.save_as`. A session started without `--project` has no
+saved location, so `file.save` returns `unavailable`. `file.save_as` also returns `unavailable` until the session
+has a project, for example after `project.new`.
+
+If a folder save fails after publishing its recovery journal, a retry can replay
+the save and then report `Project folder changed on disk` because the session
+still has its previous baseline. Use `file.save_as` to keep any newer edits, then
+reopen the original folder in an editable session before saving to it again.
+The [shared retry fix is tracked in #1046](https://github.com/tangency-labs/pcbcraft/issues/1046).
+
+#### Save a headless copy
+
+An editable headless session started by `pcbcraft-cli mcp` can also keep its result
+as a new project with `file.save_as`, using the live command's `path` and `format`
+parameters:
 
 ```json
 {"command":"file.save_as","params":{"path":"/absolute/path/board-copy","format":"archive"}}
@@ -292,12 +360,13 @@ nothing. The reply gives the written `path`, its `format` and the session
 unchanged. An existing file or folder, a destination inside the project folder
 the session opened (including one under folders that don't exist yet), or a
 missing or relative path returns `invalid_params` and writes nothing. Other write
-failures, such as a missing parent folder elsewhere, return `unavailable`. The opened project is never written.
+failures, such as a missing parent folder elsewhere, return `unavailable`. The
+opened project is never written, and `file.save` keeps writing to the opened
+project, not to the copy.
 
-The session keeps no saved location: `file.save` and every other `file.`
-command still return `needs_live_editor`. `list_commands` and `describe_command`
-list `file.save_as` with the session's scope; a `--read-only` session refuses it
-with `out_of_scope`.
+Every other `file.` command still returns `needs_live_editor`. `list_commands`
+and `describe_command` list `file.save` and `file.save_as` with the session's
+scope; a `--read-only` session refuses both with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -317,9 +386,12 @@ session can run. The mark comes from the same check `execute` applies, and
 `catalog_revision` still covers the unmarked catalog. The result also includes
 the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
-Queries, data exports and transient previews remain available; project edits,
-Undo/Redo, Cut, library-source changes and `file.save_as` return `out_of_scope`
-without changing the snapshot or writing a file. Startup does not recover an interrupted folder save;
+Queries, data exports and transient previews remain available, including
+`pcb.inspect_region` for one board rectangle
+([region inspection](board-commands.md#region-inspection)). Project edits,
+Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
+`out_of_scope` without changing the snapshot or writing a file. Startup does
+not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
 session can run it.

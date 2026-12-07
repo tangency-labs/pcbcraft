@@ -412,6 +412,39 @@ properties form exposes both requirements and manufacturer specifications.
 Editing the ordinary Value of a categorized native instance normalizes its
 explicit primary quantity, while symbol-only instances retain free text.
 
+### Library data in instance fields
+
+Placement and manufacturer changes copy the pinned records into the instance's
+[component fields](../formats/native-project-storage.md#component-fields-and-text-appearance),
+in the same transaction and undo step:
+
+| Instance field | Source |
+| --- | --- |
+| Manufacturer | the orderable's `manufacturer` |
+| Manufacturer part number | its `mpn` |
+| Datasheet | its `datasheet`, when present |
+| Description | the `text` specification whose category field is named "Description" (any case) and whose specification ID sorts first as text, else the generic part's `description` |
+| Custom field named after the category field | each other `text` or `choice` specification |
+
+A generic placement without an orderable fills only Description. Quantity,
+integer and Boolean specifications stay requirements and are not copied. A
+custom field with the same name, ignoring case, is reused and keeps its saved
+sheet appearance. A newly created field has none, so it stays hidden on the
+sheet until shown.
+
+`part.set_selection` fills fields only when the orderable changes, so package
+and requirement edits never bring back a removed field. A field follows the new
+record only while it is absent, empty or still holds the value the previous
+record supplied; the previous value is computed from the previously pinned
+records, with no extra saved state. Text that differs from the previous
+record's value stays, so a typed value equal to it still follows the record. A field the new
+record no longer supplies is removed, with its sheet appearance, only while it
+still holds the previous value; clearing the orderable works the same way.
+Fields are removed before new ones are added, so a swap fits the 64-field limit
+when the net count does. A value or name that would break field validation (length, control characters, a
+duplicate name or the 64-field limit) is skipped without refusing the edit.
+Projects saved before this behaviour are not changed when opened.
+
 ## Source organization and versioning
 
 `crates/engine/src/library/parts/` owns reusable definitions, categories, values,

@@ -368,7 +368,9 @@ impl Drawings {
 impl Session {
     /// Create, replace or delete one layer graphic atomically. No view state, footprint placement
     /// or connectivity changes; stale/unknown addresses and invalid paths preserve undo and bytes.
-    pub(crate) fn edit_board_drawing(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
+    /// Returns the new drawing's ID when `pcb.add_drawing` published one, otherwise `None`.
+    pub(crate) fn edit_board_drawing(&mut self, command: &str, params: &Value) -> Result<Option<Uuid>, CommandError> {
+        let mut created = None;
         self.check_revision(params)?;
         let project = self.open_project()?;
         let target = project.resolve_board(None)?;
@@ -387,8 +389,10 @@ impl Session {
             {
                 data.layers.push(record);
             }
+            let id = crate::fresh_id()?;
+            created = Some(id);
             data.items.push(Drawing {
-                id: crate::fresh_id()?,
+                id,
                 layer,
                 points: serde_json::from_value(params["points"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?,
                 text: params
@@ -433,8 +437,9 @@ impl Session {
             board.outline = None;
             board.drawings = Some(data);
             self.change(next)?;
+            return Ok(created);
         }
-        Ok(())
+        Ok(None)
     }
 }
 

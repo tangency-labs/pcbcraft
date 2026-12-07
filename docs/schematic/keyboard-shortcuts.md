@@ -11,7 +11,9 @@ the host platform; this page is the fuller inventory.
 schematic workspace: each placement key below was pressed in a live session and
 the resulting tool, dialog or status-bar hint was observed, and M/G/X/R/E/Q/
 Delete/Undo/unit-switching were exercised on a placed symbol. The in-app
-Shortcuts page reads "The keys PCBCraft answers to. They can't be changed yet."
+Shortcuts page lets you click a key to rebind it (**Esc** cancels recording);
+modal, gesture and navigation keys that cannot be rebound are listed below the
+editable table as fixed keys.
 For command chords, macOS uses **⌘** where **Ctrl** is shown below. Wire grid
 bypass still uses physical **Ctrl**, as noted in its row. The browser build omits the
 desktop-only project keys noted in the table and has not been separately
@@ -151,10 +153,11 @@ listed beside it.
 
 ## Notes for contributors
 
-- The in-app Shortcuts page lists the subset of bindings that are stable for
-  users. Some live keys are not listed there — X/Y mirroring, Alt+Backspace,
-  the wire-drafting keys and the clipboard chords — so this page is the fuller
-  inventory.
+- The in-app Shortcuts page is driven by the centralized keymap (plus
+  navigation and modal gesture rows). Some tool-specific schematic keys are not
+  listed there — the wire-drafting keys (`Space`, `Backspace`, `Enter`, and
+  holding `Ctrl` to bypass the wire grid) and double-click actions — so this
+  page is the fuller inventory.
 - Key reuse across workspaces is intentional: **X** routes a track in the board
   editor but mirrors a symbol in the schematic, and **Ctrl+A** selects all in
   the board editor while the schematic offers Select All as a tool action

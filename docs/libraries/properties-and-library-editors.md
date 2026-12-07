@@ -212,7 +212,9 @@ symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
 plated slots. The envelope records definition identity,
-revision, provenance (including a forked footprint’s original source record)
+revision, provenance (including a forked footprint’s original source record and
+a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
+`pcbcraft-library-item/12`)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512
 primitives per symbol or 1,536 primitives per footprint (covering up to 1,024
