@@ -602,6 +602,11 @@ fn board_cases(coverage: &mut Coverage) {
                 PreparedClipboard { board: true },
                 json!({"text":"0,0\n10,0\n10,5","units":"mm","closed":true,"expected_revision":null}),
             ),
+            (
+                "pcb.preview_reference_rename",
+                Payload("back_annotation_preview"),
+                json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":null}),
+            ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
             ("pcb.set_copper_locked", Edit, json!({"board":board,"tracks":[track],"locked":true,"expected_revision":null})),
