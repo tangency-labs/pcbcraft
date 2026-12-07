@@ -209,7 +209,7 @@ fn a_near_miss_reports_the_real_gap_and_the_clearance() {
 #[test]
 fn same_net_copper_inside_the_spacing_is_refused_beyond_the_clearance() {
     let (mut s, _, _, _, middle, away) = tunable();
-    let request = json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"spacing_nm":600_000,"dry_run":true});
+    let request = json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,"spacing_nm":600_000,"dry_run":true});
     let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
     let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
     // A stub hanging from the segment's end and running back under the bumps, 0.4 mm from their
