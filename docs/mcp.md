@@ -344,6 +344,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
 | `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` |
+| `pcb.place_near_pad` | Move a footprint next to a pad of another footprint: its courtyard sits `gap_nm` beyond the anchor footprint's courtyard `left`, `right`, `above` or `below`, or the nearest free side with `auto`, with its pad in the anchor pad's net membership (or its origin when no pad shares it) level with the anchor pad. Refused with each direction's reason when the spot overlaps another same-side courtyard, a footprint rule area or the board edge. One undo step; the result adds `placement`. See [placing next to a pad](automation/board-commands.md#placing-a-footprint-next-to-a-pad) |
 | `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer, and the result lists those tracks in `dragged_tracks`, also with `inspect: false` ([dragged tracks](automation/board-commands.md#footprint-moves-and-dragged-tracks)). A live reply over the 16 MiB limit is refused with `cap_exceeded` before the move; retry with `inspect: false`. Edits that join two nets are refused |
 | `pcb.set_footprint_reference_offset` | Move the reference of a placed footprint. `offset` is a local `{x_nm, y_nm}` displacement from the library default. A zero offset restores that default |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
@@ -442,6 +443,15 @@ zone crossings, mid-arc contacts and unspecified thickness are explicit
 statuses with reasons; the read-only, versioned report is identical headless
 and live. See [DC voltage drop](pcb/voltage-drop.md) for the method, sources
 and net resolution.
+
+`pcb.route_quality_report` reviews routed copper for problems DRC does not
+flag: a detour ratio of routed length to the pads' minimum spanning distance,
+closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay
+on one layer and via pairs that hop to another layer and back. Each finding
+names the track, arc or via IDs and a location. An optional net target and
+region narrow it, and `limit` bounds the findings and net rows with totals
+reported. The read-only report is identical headless and live and kept with
+`inspect: false`; see [Route quality report](pcb/route-quality.md).
 
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
