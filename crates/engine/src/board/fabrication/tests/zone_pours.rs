@@ -919,8 +919,15 @@ fn a_zone_on_both_layers_writes_the_copper_of_one_zone_per_layer() {
     assert_eq!(shared.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
     assert_eq!(view(&shared).zones().len(), 2);
     let (expected, written) = (view(&separate).fabrication().unwrap(), view(&shared).fabrication().unwrap());
+    // The two boards allocate their objects differently, so the writer can emit the same
+    // objects in another order; compare each file's lines as a multiset.
+    let lines = |text: &str| {
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
     for suffix in [TOP_COPPER.0, BOTTOM[0].0] {
-        assert_eq!(file(&written.files, suffix), file(&expected.files, suffix), "{suffix}");
+        assert_eq!(lines(file(&written.files, suffix)), lines(file(&expected.files, suffix)), "{suffix}");
     }
     let fill = view(&shared).filled_zones().unwrap().unwrap();
     let both = view(&shared).zones().iter().find(|zone| zone.layers.len() == 2).unwrap().id;
