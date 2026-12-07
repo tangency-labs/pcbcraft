@@ -3252,7 +3252,8 @@ impl PcbApp {
     }
 
     /// Take a finished colour scheme file dialog's result. A picked file is read and used while the
-    /// Preferences window that asked for it is open, where Cancel can undo the choice; after that
+    /// Preferences window that asked for it is open, including while it waits behind the Add Agent
+    /// dialog it opened, where Cancel can undo the choice; after that
     /// window closed it is only kept with the saved schemes, and refused if it would replace the
     /// scheme in use or the one an open Preferences window's Cancel puts back. A file accepted
     /// while a Preferences window is open survives its Cancel. A file that does not read is
@@ -3261,8 +3262,8 @@ impl PcbApp {
         let Some((origin, done)) = self.canvas_scheme_files.poll() else { return };
         match done {
             Ok(canvas_scheme_files::Outcome::Imported(text)) => {
-                let imported = match &mut self.dialog {
-                    Dialog::Preferences(window) => {
+                let imported = match self.dialog.preferences_window() {
+                    Some(window) => {
                         let imported = if window.session() == origin {
                             self.preferences.import_canvas_scheme(&text)
                         } else {
@@ -3274,7 +3275,7 @@ impl PcbApp {
                         }
                         imported
                     }
-                    _ => self.preferences.keep_canvas_scheme_file(&text),
+                    None => self.preferences.keep_canvas_scheme_file(&text),
                 };
                 if let Err(e) = imported {
                     self.message = Some(format!("Color scheme import: {e}"));

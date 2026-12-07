@@ -1155,6 +1155,42 @@ fn theme_import_reaches_preferences_waiting_behind_add_agent() {
     assert_eq!(h.state().preferences().theme_id(), "dark");
 }
 
+/// A colour scheme file picked while Preferences waits behind the Add Agent dialog it opened is
+/// used in that window, and that window's Cancel keeps the file's colours while it puts back the
+/// scheme choice.
+#[test]
+fn canvas_scheme_file_reaches_preferences_waiting_behind_add_agent() {
+    let mine = |background: &str| {
+        format!(r##"{{"format":"pcbcraft-canvas-scheme/1","name":"Mine","base":"light","colors":{{"background":"{background}"}}}}"##)
+    };
+    let background = |h: &Harness<'_, PcbApp>| h.state().preferences().custom_canvas_schemes.iter().find(|s| s.id == "mine").unwrap().background;
+    let mut h = harness();
+    h.state_mut().preferences.import_canvas_scheme(&mine("#fafaf0")).unwrap();
+    h.state_mut().preferences.canvas_scheme = None;
+    let saved = background(&h);
+    click(&mut h, "Preferences");
+    let session = match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        _ => panic!("Preferences is open"),
+    };
+    click(&mut h, "AI");
+    h.get_by_label("Show AI features");
+    click(&mut h, "Add agent…");
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+
+    h.state_mut().canvas_scheme_files.stand_in(session).send(Ok(canvas_scheme_files::Outcome::Imported(mine("#102030")))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().canvas_scheme_id(), "mine");
+    let imported = background(&h);
+    assert_ne!(imported, saved);
+
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    click(&mut h, "Cancel");
+    assert_ne!(h.state().preferences().canvas_scheme_id(), "mine");
+    assert_eq!(background(&h), imported, "the picked file survives Cancel");
+}
+
 /// A theme set through `app.set_preferences`, as live MCP does after the frame's style sync,
 /// repaints at once rather than on the next frame.
 #[test]
