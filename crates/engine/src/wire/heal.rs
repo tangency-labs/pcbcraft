@@ -85,6 +85,9 @@ fn return_corner(path: &[Point]) -> Option<Point> {
     (at != a && at != b && at != d && on_segment(at, a, b)).then_some(at)
 }
 
+/// Pins hit by a drawn route, grouped by exact grid position: each entry is one contact.
+type Contacts = BTreeMap<(i64, i64), Vec<WireEndpoint>>;
+
 /// One piece of a route drawn in this edit, with the endpoints and path it has in the
 /// candidate. `connect_drawn_pins` keeps these current through its own splits and merges.
 struct DrawnPiece {
@@ -344,7 +347,7 @@ impl Edit {
             // Every pin at a hit point is one exact contact: stacked pins that are not already
             // joined were refused above. The part-span cut works on these contacts, so a pin
             // the route reaches through an earlier joined pin still counts as attached.
-            let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+            let mut contacts: Contacts = BTreeMap::new();
             for &(pin, at) in &hits {
                 contacts.entry((at.x_nm, at.y_nm)).or_default().push(pin);
             }
@@ -416,7 +419,7 @@ impl Edit {
     /// contact at a piece's end, even if the route reached it through another pin already
     /// joined to it there. Pieces ending at a fixed end of the drawn route have no entry and
     /// are kept.
-    fn cut_part_spans(&mut self, pieces: &[DrawnPiece], contacts: &BTreeMap<(i64, i64), Vec<WireEndpoint>>) {
+    fn cut_part_spans(&mut self, pieces: &[DrawnPiece], contacts: &Contacts) {
         let two_pin = |symbol: u64| self.project.symbols.iter().find(|s| s.ordinal == symbol).is_some_and(|s| s.terminals().len() == 2);
         let contact = |at: Point| contacts.get(&(at.x_nm, at.y_nm));
         let spans: BTreeSet<u64> = pieces
