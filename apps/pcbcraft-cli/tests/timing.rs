@@ -7,7 +7,31 @@ use std::{
     process::{Command, Stdio},
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
+
+/// Read a timing file's JSON Lines and check that every record carries `record_version` 1, one
+/// run id and a UTC RFC 3339 start time, with start times never going backwards; return the run id.
+fn record_run_id(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap();
+    let records: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(!records.is_empty());
+    let shape = "dddd-dd-ddTdd:dd:dd.ddddddZ";
+    for record in &records {
+        assert_eq!(record["record_version"], json!(1), "{record}");
+        assert!(record["run_id"].as_str().is_some_and(|run| !run.is_empty()), "{record}");
+        assert_eq!(record["run_id"], records[0]["run_id"], "one run id per process");
+        let started_at = record["started_at"].as_str().unwrap();
+        assert!(
+            started_at.len() == shape.len()
+                && started_at.bytes().zip(shape.bytes()).all(|(byte, want)| if want == b'd' { byte.is_ascii_digit() } else { byte == want }),
+            "{record}"
+        );
+    }
+    for pair in records.windows(2) {
+        assert!(pair[0]["started_at"].as_str() <= pair[1]["started_at"].as_str(), "start times went backwards: {} then {}", pair[0], pair[1]);
+    }
+    records[0]["run_id"].as_str().unwrap().to_owned()
+}
 
 /// Run `pcbcraft-cli mcp --project <project>` with `stdin` and an optional `PCBCRAFT_MCP_TIMING`
 /// destination, returning raw stdout bytes.
@@ -54,6 +78,11 @@ fn cli_mcp_timing_env_and_timing_summary_subcommand() {
     let timed_stdout = run_mcp(&fixture, &transcript, Some(&timing_file));
     assert_eq!(timed_stdout, untimed_stdout, "PCBCRAFT_MCP_TIMING must not alter MCP stdout");
     assert!(timing_file.is_file(), "timing file must be created when PCBCRAFT_MCP_TIMING is set");
+    let run_id = record_run_id(&timing_file);
+    // Another process is another run.
+    let second_file = dir.path().join("second.jsonl");
+    assert_eq!(run_mcp(&fixture, &transcript, Some(&second_file)), untimed_stdout);
+    assert_ne!(record_run_id(&second_file), run_id, "each process has its own run id");
 
     let summary_out = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).args(["timing-summary"]).arg(&timing_file).output().unwrap();
     assert!(summary_out.status.success(), "timing-summary failed: {}", String::from_utf8_lossy(&summary_out.stderr));

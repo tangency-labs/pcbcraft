@@ -506,6 +506,10 @@ that already record them).
 
 Each completed call appends one JSON object with:
 
+- `record_version`, `run_id` and `started_at`: the record format version (1;
+  the format is versioned so a future exporter can tell layouts apart), one id
+  shared by every record of a process, and the call's start time in UTC RFC 3339
+  from the system clock
 - `method`, optional `tool` and `command`, `session` (`headless`, `live` or
   `live_editor`), `ok`, `total_ns`, `request_bytes` and `reply_bytes`
 - `phases`: the four top-level phase totals in nanoseconds:

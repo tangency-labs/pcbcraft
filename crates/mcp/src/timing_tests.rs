@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use pcbcraft_engine::{Project, Session, SessionScope};
@@ -17,8 +17,34 @@ use serde_json::{Value, json};
 
 use crate::{
     Backend, Headless, Server, TIMING_ENV, TimingSink,
-    timing::{CallRecord, EditorTiming, PhaseDetails, SessionKind, WIRE_TIMING_KEY, format_summary, summarize_file, summarize_jsonl},
+    timing::{
+        CallRecord, EditorTiming, PhaseDetails, RECORD_VERSION, SessionKind, WIRE_TIMING_KEY, format_rfc3339_utc, format_summary, run_id,
+        summarize_file, summarize_jsonl,
+    },
 };
+
+/// Whether `text` is a UTC RFC 3339 time in the record's fixed form `YYYY-MM-DDThh:mm:ss.ffffffZ`.
+fn is_rfc3339_utc_micros(text: &str) -> bool {
+    let shape = "dddd-dd-ddTdd:dd:dd.ddddddZ";
+    text.len() == shape.len() && text.bytes().zip(shape.bytes()).all(|(byte, want)| if want == b'd' { byte.is_ascii_digit() } else { byte == want })
+}
+
+/// Every serialized record carries `record_version` 1, this process's run id and a UTC RFC 3339
+/// start time, and the start times of these sequential calls never go backwards. The fixed-width
+/// form orders as text in time order.
+fn assert_record_identity(records: &[CallRecord]) {
+    assert!(!records.is_empty());
+    for record in records {
+        let line = serde_json::to_value(record).unwrap();
+        assert_eq!(line["record_version"], json!(1), "{line}");
+        assert_eq!(line["run_id"], json!(run_id()), "{line}");
+        let started_at = line["started_at"].as_str().unwrap();
+        assert!(is_rfc3339_utc_micros(started_at), "{line}");
+    }
+    for pair in records.windows(2) {
+        assert!(pair[0].started_at <= pair[1].started_at, "start times went backwards: {:?} then {:?}", pair[0], pair[1]);
+    }
+}
 
 /// Guard that deletes a temporary test file when dropped.
 struct TempFile(PathBuf);
@@ -122,6 +148,57 @@ fn headless_timing_records_every_phase_and_preserves_exact_outputs() {
     let failed_call = &records[7];
     assert_eq!(failed_call.command.as_deref(), Some("unknown.command"));
     assert!(!failed_call.ok);
+    assert_record_identity(&records);
+}
+
+/// Each call of a batch gets its own record with the same identity fields, and the start times
+/// follow the order the calls ran in.
+#[test]
+fn batch_records_carry_version_run_id_and_ordered_start_times() {
+    let batch = json!([
+        {"jsonrpc":"2.0","id":1,"method":"ping"},
+        {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_project","arguments":{}}},
+        {"jsonrpc":"2.0","id":3,"method":"ping"},
+    ]);
+    let untimed = run_session(sample_project(), std::slice::from_ref(&batch), None);
+    let (sink, captured) = TimingSink::memory();
+    let timed = run_session(sample_project(), &[batch], Some(sink));
+    assert_eq!(timed, untimed);
+    let records = captured.lock().unwrap().clone();
+    assert_eq!(records.len(), 3);
+    assert_record_identity(&records);
+}
+
+/// The record's identity fields: the version starts at 1, the run id is fixed for the process,
+/// and start times are written as UTC RFC 3339 with microseconds.
+#[test]
+fn record_identity_fields_are_versioned_per_run_and_rfc3339() {
+    assert_eq!(RECORD_VERSION, 1);
+    let first = run_id();
+    assert!(!first.is_empty());
+    assert_eq!(first, run_id());
+    assert_eq!(std::thread::spawn(|| run_id().to_owned()).join().unwrap(), first, "one run id for every thread of the process");
+
+    for (secs, micros, expected) in [
+        (0, 0, "1970-01-01T00:00:00.000000Z"),
+        (951_782_400, 5, "2000-02-29T00:00:00.000005Z"),
+        (1_709_251_199, 999_999, "2024-02-29T23:59:59.999999Z"),
+        (1_796_656_308, 123_456, "2026-12-07T15:11:48.123456Z"),
+        (4_107_542_399, 0, "2100-02-28T23:59:59.000000Z"),
+    ] {
+        let time = UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_micros(micros);
+        assert_eq!(format_rfc3339_utc(time), expected);
+    }
+    assert_eq!(format_rfc3339_utc(UNIX_EPOCH - Duration::from_secs(1)), "1970-01-01T00:00:00.000000Z");
+
+    // The start time is the call's start, not the time the record was built.
+    let before = format_rfc3339_utc(SystemTime::now() - Duration::from_millis(1));
+    let started = Instant::now();
+    std::thread::sleep(Duration::from_millis(20));
+    let record = CallRecord::new("ping".into(), None, None, SessionKind::Headless, true, started, 1, PhaseDetails::default(), 1, 1);
+    let after = format_rfc3339_utc(SystemTime::now() - Duration::from_millis(20));
+    assert!(before <= record.started_at && record.started_at <= after, "{before} <= {} <= {after}", record.started_at);
+    assert_record_identity(&[record]);
 }
 
 /// Timing is off by default: nothing is recorded, the backend keeps no phase timing, and the
@@ -197,6 +274,10 @@ fn jsonl_file_and_summary_aggregate_methods_commands_and_phases() {
     let transcript = sample_transcript();
     run_session(sample_project(), &transcript, Some(sink));
 
+    let lines: Vec<CallRecord> = std::fs::read_to_string(&temp.0).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(lines.len(), transcript.len());
+    assert_record_identity(&lines);
+
     let summary = summarize_file(&temp.0).unwrap();
     assert_eq!(summary.total_calls, transcript.len() as u64);
     assert_eq!(summary.error_calls, 1);
@@ -229,13 +310,23 @@ fn jsonl_file_and_summary_aggregate_methods_commands_and_phases() {
 fn call_record_reports_phases_that_exceed_the_total() {
     let details =
         PhaseDetails { stdio_read_ns: 400, stdio_write_ns: 400, parse_ns: 400, execute_ns: 400, serialize_ns: 400, ..PhaseDetails::default() };
-    let record =
-        CallRecord::new("tools/call".into(), Some("execute".into()), Some("project.new".into()), SessionKind::Headless, true, 1000, details, 10, 20);
+    let record = CallRecord::new(
+        "tools/call".into(),
+        Some("execute".into()),
+        Some("project.new".into()),
+        SessionKind::Headless,
+        true,
+        Instant::now(),
+        1000,
+        details,
+        10,
+        20,
+    );
     assert!(record.phases.sum() <= record.total_ns, "phases {} > total {}", record.phases.sum(), record.total_ns);
     assert!(record.phases.sum() > 0);
     assert_eq!(record.clamped_ns, 1000, "2000 ns of measured phases in a 1000 ns call");
 
-    let fitting = CallRecord::new("ping".into(), None, None, SessionKind::Headless, true, 2000, details, 10, 20);
+    let fitting = CallRecord::new("ping".into(), None, None, SessionKind::Headless, true, Instant::now(), 2000, details, 10, 20);
     assert_eq!(fitting.clamped_ns, 0);
     assert_eq!(fitting.details, details, "phases that fit are recorded unchanged");
 
@@ -246,8 +337,11 @@ fn call_record_reports_phases_that_exceed_the_total() {
     assert!(format_summary(&summary).contains("Clamped: 1 calls"));
     // Records written before the field existed still read.
     let mut old = serde_json::to_value(&fitting).unwrap();
-    old.as_object_mut().unwrap().remove("clamped_ns");
-    assert_eq!(serde_json::from_value::<CallRecord>(old).unwrap().clamped_ns, 0);
+    for field in ["clamped_ns", "record_version", "run_id", "started_at"] {
+        old.as_object_mut().unwrap().remove(field);
+    }
+    let old = serde_json::from_value::<CallRecord>(old).unwrap();
+    assert_eq!((old.clamped_ns, old.record_version, old.run_id.as_str(), old.started_at.as_str()), (0, 0, "", ""));
 }
 
 /// A live call keeps the editor's phases as measured; only the editor's authentication window,
@@ -269,7 +363,7 @@ fn live_merge_keeps_editor_phases_and_exposes_overlap() {
     assert_eq!(details.authenticate_ns, 300);
     // The editor used the whole wait; only the client parse is left as receive time.
     assert_eq!(details.receive_ns, 20);
-    let record = CallRecord::new("tools/call".into(), None, None, SessionKind::Live, true, 1200, details, 1, 1);
+    let record = CallRecord::new("tools/call".into(), None, None, SessionKind::Live, true, Instant::now(), 1200, details, 1, 1);
     assert_eq!(record.clamped_ns, 0);
 
     // The editor's authentication overlaps the client's send: trimmed to the room left.
@@ -281,7 +375,7 @@ fn live_merge_keeps_editor_phases_and_exposes_overlap() {
     let mut details = PhaseDetails::default();
     EditorTiming { execute_ns: 1500, ..EditorTiming::default() }.merge_into_live(&mut details, 1000, 0);
     assert_eq!(details.execute_ns, 1500, "editor phases are not scaled");
-    let record = CallRecord::new("tools/call".into(), None, None, SessionKind::Live, true, 1000, details, 1, 1);
+    let record = CallRecord::new("tools/call".into(), None, None, SessionKind::Live, true, Instant::now(), 1000, details, 1, 1);
     assert_eq!(record.clamped_ns, 500);
 }
 

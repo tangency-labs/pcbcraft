@@ -16,7 +16,8 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Write as _},
     path::Path,
-    time::{Duration, Instant},
+    sync::OnceLock,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,11 @@ pub const WIRE_TIMING_KEY: &str = "_timing";
 /// Extra loopback reply bytes allowed only while inline timing is active, so a reply at
 /// `MAX_REPLY_BYTES` still fits its stripped `_timing` object without relaxing reply-size checks.
 pub const TIMING_ENVELOPE_OVERHEAD: usize = 4096;
+
+/// Version of the JSON Lines [`CallRecord`] format, written into every record as
+/// `record_version`. Raised when a field changes meaning or is removed, so a future exporter can
+/// tell record layouts apart; adding a field keeps the version.
+pub const RECORD_VERSION: u32 = 1;
 
 /// Which execution path recorded a [`CallRecord`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +267,18 @@ impl EditorTiming {
 /// One structured timing record written per MCP call or direct live-editor request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallRecord {
+    /// Record format version ([`RECORD_VERSION`]); 0 when read from a line written before the
+    /// field existed.
+    #[serde(default)]
+    pub record_version: u32,
+    /// Opaque id shared by every record one process writes (see [`run_id`]).
+    #[serde(default)]
+    pub run_id: String,
+    /// Wall-clock time the call started, UTC RFC 3339 with microseconds
+    /// (`2026-12-07T15:11:48.123456Z`), read from the system clock. It follows that clock, so a
+    /// clock step can move it; `total_ns` and the phases use the monotonic clock.
+    #[serde(default)]
+    pub started_at: String,
     /// JSON-RPC method (`tools/call`, `initialize`, `resources/read`, ...) or live control method.
     pub method: String,
     /// MCP tool name when `method == "tools/call"`.
@@ -291,7 +309,11 @@ pub struct CallRecord {
 }
 
 impl CallRecord {
-    /// Build a [`CallRecord`], ensuring `details` and `phases` never exceed `total_ns`.
+    /// Build a [`CallRecord`] for a call that began at the monotonic instant `started`,
+    /// ensuring `details` and `phases` never exceed `total_ns`. Stamps the record with
+    /// [`RECORD_VERSION`], this process's [`run_id`] and the call's wall-clock start time: the
+    /// system clock now, less the monotonic time elapsed since `started`.
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         method: String,
@@ -299,14 +321,31 @@ impl CallRecord {
         command: Option<String>,
         session: SessionKind,
         ok: bool,
+        started: Instant,
         total_ns: u64,
         mut details: PhaseDetails,
         request_bytes: usize,
         reply_bytes: usize,
     ) -> Self {
+        let started_at = format_rfc3339_utc(wall_clock_at(started));
         let clamped_ns = details.clamp_to_budget(total_ns);
         let phases = details.totals();
-        Self { method, tool, command, session, ok, total_ns, phases, details, request_bytes, reply_bytes, clamped_ns }
+        Self {
+            record_version: RECORD_VERSION,
+            run_id: run_id().to_owned(),
+            started_at,
+            method,
+            tool,
+            command,
+            session,
+            ok,
+            total_ns,
+            phases,
+            details,
+            request_bytes,
+            reply_bytes,
+            clamped_ns,
+        }
     }
 
     /// Grouping label used in per-run summaries: command ID for `execute` calls, tool name for
@@ -407,6 +446,51 @@ pub fn duration_ns(duration: Duration) -> u64 {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn elapsed_ns(start: Instant) -> u64 {
     duration_ns(start.elapsed())
+}
+
+/// Opaque id of this process's timing run, the same in every [`CallRecord`] the process writes
+/// and different in another process: the system clock in nanoseconds at first use and the
+/// process id, both in hex (`181e9c2b5d3a4f00-1f2a`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_id() -> &'static str {
+    static RUN_ID: OnceLock<String> = OnceLock::new();
+    RUN_ID.get_or_init(|| {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos());
+        format!("{nanos:x}-{:x}", std::process::id())
+    })
+}
+
+/// The system-clock time at the monotonic instant `started`: now, less the time since then.
+#[cfg(not(target_arch = "wasm32"))]
+fn wall_clock_at(started: Instant) -> SystemTime {
+    let now = SystemTime::now();
+    now.checked_sub(started.elapsed()).unwrap_or(now)
+}
+
+/// Format `time` as UTC RFC 3339 with microseconds, e.g. `2000-02-29T00:00:00.000000Z`.
+/// Times before the Unix epoch are written as the epoch.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn format_rfc3339_utc(time: SystemTime) -> String {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = since.as_secs();
+    let (year, month, day) = civil_from_days(secs / 86_400);
+    let of_day = secs % 86_400;
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z", of_day / 3600, of_day % 3600 / 60, of_day % 60, since.subsec_micros())
+}
+
+/// Proleptic Gregorian (year, month, day) of `days` days after 1970-01-01 (Howard Hinnant's
+/// `civil_from_days`, for non-negative day counts).
+#[cfg(not(target_arch = "wasm32"))]
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    (year_of_era + era * 400 + u64::from(month <= 2), month, day)
 }
 
 /// Aggregated statistics for one method or command bucket.

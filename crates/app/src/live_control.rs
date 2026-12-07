@@ -1730,6 +1730,7 @@ fn send_live_reply(
         command.map(str::to_owned),
         SessionKind::LiveEditor,
         ok,
+        peer_started,
         total_ns,
         details,
         request_bytes,
@@ -1778,6 +1779,7 @@ fn record_unanswered(
         command.map(str::to_owned),
         SessionKind::LiveEditor,
         false,
+        peer_started,
         elapsed_ns(peer_started),
         editor_details(editor_timing, 0, 0),
         request_bytes,
@@ -3740,8 +3742,30 @@ mod timing_tests {
     use pcbcraft_mcp::{
         Server,
         live::Remote,
-        timing::{SessionKind, TimingSink, WIRE_TIMING_KEY},
+        timing::{SessionKind, TimingSink, WIRE_TIMING_KEY, run_id},
     };
+
+    /// Every record carries `record_version` 1, this process's run id and a UTC RFC 3339 start
+    /// time (`YYYY-MM-DDThh:mm:ss.ffffffZ`), and the start times of these sequential calls never
+    /// go backwards. The fixed-width form orders as text in time order.
+    fn assert_record_identity(records: &[CallRecord]) {
+        assert!(!records.is_empty());
+        for record in records {
+            let line = serde_json::to_value(record).unwrap();
+            assert_eq!(line["record_version"], json!(1), "{line}");
+            assert_eq!(line["run_id"], json!(run_id()), "{line}");
+            let shape = "dddd-dd-ddTdd:dd:dd.ddddddZ";
+            let started_at = line["started_at"].as_str().unwrap();
+            assert!(
+                started_at.len() == shape.len()
+                    && started_at.bytes().zip(shape.bytes()).all(|(byte, want)| if want == b'd' { byte.is_ascii_digit() } else { byte == want }),
+                "{line}"
+            );
+        }
+        for pair in records.windows(2) {
+            assert!(pair[0].started_at <= pair[1].started_at, "start times went backwards: {:?} then {:?}", pair[0], pair[1]);
+        }
+    }
 
     /// Pump all live-control and deferred-job polls on `app` until `done` becomes true.
     fn pump_live(app: &mut PcbApp, ctx: &egui::Context, done: &AtomicBool) {
@@ -3837,6 +3861,8 @@ mod timing_tests {
             assert!(record.phases.transport_ns > 0, "expected live transport_ns > 0: {record:?}");
         }
 
+        assert_record_identity(&records);
+
         let rename = &records[1];
         assert_eq!(rename.command.as_deref(), Some("project.rename"));
         assert!(rename.details.post_edit_inspect_ns > 0, "live edit with inspect:true must time post-edit inspect: {rename:?}");
@@ -3914,6 +3940,7 @@ mod timing_tests {
             assert!(record.reply_bytes > 0);
             assert!(record.phases.sum() <= record.total_ns);
             assert_eq!(record.clamped_ns, 0, "{record:?}");
+            assert_record_identity(&records);
         }
     }
 
@@ -3963,5 +3990,6 @@ mod timing_tests {
             assert_eq!(record.clamped_ns, 0, "{record:?}");
         }
         assert!(records[0].total_ns >= duration_ns(waits.command), "the expired request was held for its wait: {:?}", records[0]);
+        assert_record_identity(&records);
     }
 }

@@ -351,7 +351,7 @@ impl Server {
             if let Some((reply, ok)) = outcome {
                 let total_ns = elapsed_ns(started);
                 let session = self.session_kind();
-                sink.record(&CallRecord::new(method, tool, command, session, ok, total_ns, details, 0, 0));
+                sink.record(&CallRecord::new(method, tool, command, session, ok, started, total_ns, details, 0, 0));
                 return Some(reply);
             }
             return None;
@@ -460,6 +460,7 @@ impl Server {
                             None,
                             self.session_kind(),
                             false,
+                            timed.started_at,
                             total_ns,
                             details,
                             timed.payload_bytes,
@@ -487,6 +488,7 @@ impl Server {
                                 None,
                                 self.session_kind(),
                                 false,
+                                timed.started_at,
                                 total_ns,
                                 details,
                                 timed.payload_bytes,
@@ -531,7 +533,7 @@ impl Server {
             }
             let total_ns = elapsed_ns(started_at);
             if let Some(sink) = &sink {
-                sink.record(&CallRecord::new(method, tool, command, session, ok, total_ns, details, request_bytes, encoded.len()));
+                sink.record(&CallRecord::new(method, tool, command, session, ok, started_at, total_ns, details, request_bytes, encoded.len()));
             }
             Ok(Some(encoded))
         };
@@ -596,6 +598,7 @@ impl Server {
                     tool: Option<String>,
                     command: Option<String>,
                     ok: bool,
+                    started: Instant,
                     total_ns: u64,
                     details: PhaseDetails,
                     request_bytes: usize,
@@ -619,7 +622,16 @@ impl Server {
                     };
                     if let Some((reply, ok)) = self.handle_message_timed(msg, raw_error, &mut details) {
                         replies.push(reply);
-                        entries.push(BatchEntry { method, tool, command, ok, total_ns: elapsed_ns(item_start), details, request_bytes: item_bytes });
+                        entries.push(BatchEntry {
+                            method,
+                            tool,
+                            command,
+                            ok,
+                            started: item_start,
+                            total_ns: elapsed_ns(item_start),
+                            details,
+                            request_bytes: item_bytes,
+                        });
                     }
                 }
 
@@ -640,6 +652,9 @@ impl Server {
                     let count = entries.len();
                     for (idx, mut entry) in entries.into_iter().enumerate() {
                         if idx == 0 {
+                            // The first entry also carries the frame's read and parse, so it
+                            // starts with the frame.
+                            entry.started = started_at;
                             entry.details.stdio_read_ns = entry.details.stdio_read_ns.saturating_add(stdio_read_ns);
                             entry.details.parse_ns = entry.details.parse_ns.saturating_add(parse_ns);
                             entry.details.serialize_ns = entry.details.serialize_ns.saturating_add(serialize_ns);
@@ -665,6 +680,7 @@ impl Server {
                             entry.command,
                             session,
                             entry.ok,
+                            entry.started,
                             entry.total_ns,
                             entry.details,
                             req_b,
