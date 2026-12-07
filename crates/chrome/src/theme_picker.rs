@@ -72,12 +72,6 @@ fn high_contrast(t: &SharedTokens) -> bool {
     solidcraft_theme::contrast_ratio(t.form_ink, t.dialog_footer) >= 20.0
 }
 
-/// Draw the import button and the theme cards, with `selected` marked. On a page too narrow for
-/// the button's full label it reads "Import…" or shows only its icon, keeping the full name for
-/// hover and accessibility, and goes under the note. Each card publishes
-/// `preferences:theme:<id>`, the import button `preferences:theme_import`, and an imported
-/// card's context menu `preferences:theme:<id>:remove`. The selected card is scrolled into view
-
 /// Give a card browser the room it is drawn for, wherever it sits on a scrolled page.
 ///
 /// The toolkit's grid browser takes at most two and a half rows of cards but never more than the
@@ -96,6 +90,11 @@ pub(crate) fn with_browser_room<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) 
     ui.allocate_ui(egui::vec2(width, height), add).inner
 }
 
+/// Draw the import button and the theme cards, with `selected` marked. On a page too narrow for
+/// the button's full label it reads "Import…" or shows only its icon, keeping the full name for
+/// hover and accessibility, and goes under the note. Each card publishes
+/// `preferences:theme:<id>`, the import button `preferences:theme_import`, and an imported
+/// card's context menu `preferences:theme:<id>:remove`. The selected card is scrolled into view
 /// whenever the picker comes back into view.
 pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
     let t = SharedTokens::get();
