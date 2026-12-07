@@ -212,9 +212,25 @@ fn distribute_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Ve
         "center" => (snap((min + max).div_euclid(2)).saturating_sub(snap(last.div_euclid(2))), None),
         _ => return Err(CommandError::InvalidParams("anchor must be min, max or center".into())),
     };
+    let mut targets: Vec<i64> = order
+        .iter()
+        .enumerate()
+        .map(|(rank, &index)| if fixed == Some(rank) { symbols[index].1 } else { snap(base.saturating_add(offsets[rank])) })
+        .collect();
+    // Rounding next to an off-grid anchor must not swap two symbols, so each target is held
+    // at or past its neighbour on the anchor's side, walking away from the anchor.
+    if fixed == Some(order.len() - 1) && order.len() > 1 {
+        for rank in (0..order.len() - 1).rev() {
+            targets[rank] = targets[rank].min(targets[rank + 1]);
+        }
+    } else {
+        for rank in 1..order.len() {
+            targets[rank] = targets[rank].max(targets[rank - 1]);
+        }
+    }
     let mut deltas = vec![(0, 0); symbols.len()];
     for (rank, &index) in order.iter().enumerate() {
-        let target = if fixed == Some(rank) { symbols[index].1 } else { snap(base.saturating_add(offsets[rank])) };
+        let target = targets[rank];
         if !(-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&target) {
             return Err(CommandError::InvalidParams("the distribution would move a symbol outside the schematic bounds".into()));
         }

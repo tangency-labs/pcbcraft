@@ -373,6 +373,18 @@ fn distribution_rounds_the_other_targets_to_the_grid() {
     assert_eq!(xs, [1, 3 * G, 6 * G]);
 }
 
+/// Rounding beside an off-grid anchor never swaps two symbols, for either fixed end.
+#[test]
+fn rounding_beside_an_off_grid_anchor_keeps_the_order() {
+    for (anchor, origins) in [("min", [1, 2]), ("max", [-2, -1])] {
+        let mut s = session();
+        let caps: Vec<_> = origins.iter().enumerate().map(|(k, &x)| capacitor(&mut s, x, 10 * G * k as i64, 90)).collect();
+        run(&mut s, DISTRIBUTE_SYMBOLS, json!({"symbols":caps,"axis":"x","anchor":anchor}));
+        let xs: Vec<_> = caps.iter().map(|cap| position(s.project().unwrap(), cap).x_nm).collect();
+        assert!(xs[0] <= xs[1], "{anchor}: {xs:?}");
+    }
+}
+
 /// A selected ground symbol that the alignment does not move keeps its place instead of being
 /// carried along by the capacitor wired to it; the wire between them stretches.
 #[test]
