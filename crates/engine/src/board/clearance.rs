@@ -466,8 +466,14 @@ impl ClearanceQuery {
     /// Enumerate conservative obstacle indices for a contour on explicit copper layers.
     /// Equality is retained so tangency participates in zero-clearance contact checks.
     pub fn candidates(&self, contour: &Contour, layers: &[Uuid]) -> Result<Vec<usize>, CommandError> {
+        self.candidates_within(contour, layers, self.authority.clearance_nm as f64)
+    }
+    /// Like [`Self::candidates`], but reaching `margin_nm` around the contour's bounds instead
+    /// of the authority clearance, for callers whose own spacing can exceed that clearance.
+    /// Refuses absent or foreign layers like [`Self::candidates`].
+    pub(in crate::board) fn candidates_within(&self, contour: &Contour, layers: &[Uuid], margin_nm: f64) -> Result<Vec<usize>, CommandError> {
         self.validate_layers(layers)?;
-        let mut ids = self.geometry.index().candidates(contour.bounds(), self.authority.clearance_nm as f64, layers);
+        let mut ids = self.geometry.index().candidates(contour.bounds(), margin_nm, layers);
         ids.retain(|i| share_layers(layers, &self.geometry.items[*i].layers));
         Ok(ids)
     }

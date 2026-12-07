@@ -82,6 +82,57 @@ fn a_pad_to_pad_target_is_reached() {
     assert!(error.contains("at or above"), "{error}");
 }
 
+/// The edit observer hears one committed edit per tuning, the nested track path replacement,
+/// through `apply` and `execute` alike, and nothing for a dry run.
+#[test]
+fn the_edit_observer_hears_each_tuning_once() {
+    use crate::edits::{CommittedEdit, EditObserver};
+    use std::sync::{Arc, Mutex};
+    #[derive(Debug, Default)]
+    struct Log(Mutex<Vec<(String, u64)>>);
+    impl EditObserver for Log {
+        fn opened(&self, _: Arc<Project>) {}
+        fn committed(&self, edit: CommittedEdit) {
+            self.0.lock().unwrap().push((edit.command, edit.revision));
+        }
+    }
+    let (mut s, _, _, _, middle, away) = tunable();
+    let log = Arc::new(Log::default());
+    s.observe_edits(Some(log.clone()));
+    let request = |s: &Session, dry_run: bool| json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away,"dry_run":dry_run,"expected_revision":s.revision()});
+    s.apply(TUNE_TRACK_LENGTH, &request(&s, true)).unwrap();
+    s.apply(TUNE_TRACK_LENGTH, &request(&s, false)).unwrap();
+    let applied = s.revision();
+    s.apply("edit.undo", &json!({})).unwrap();
+    let undone = s.revision();
+    s.execute(TUNE_TRACK_LENGTH, &request(&s, false)).unwrap();
+    let executed = s.revision();
+    let events = log.0.lock().unwrap().clone();
+    let replaced = super::super::REPLACE_TRACK_PATH.to_owned();
+    assert_eq!(events, [(replaced.clone(), applied), ("edit.undo".to_owned(), undone), (replaced, executed)]);
+}
+
+/// A pad-to-pad target on a segment that a stub meets partway along is refused, dry run or
+/// not, since the path may use only part of the segment and a bump on the rest would not
+/// lengthen it. The board stays unchanged.
+#[test]
+fn a_pad_to_pad_target_on_a_partly_walked_segment_is_refused() {
+    let (mut s, target, from, to, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let mid = Point { x_nm: (segment.start.x_nm + segment.end.x_nm) / 2, y_nm: segment.start.y_nm };
+    let offset = if away == "right" { 1_000_000 } else { -1_000_000 };
+    route(&mut s, segment.layer, &[mid, Point { x_nm: mid.x_nm, y_nm: mid.y_nm + offset }]).unwrap();
+    let goal = measured(&mut s, &target, Some((&from, &to))) + 1_000_000;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let request = json!({"track":middle,"target_length_nm":goal,"target":target,"from":from,"to":to,"amplitude_max_nm":3_000_000,"side":away,"dry_run":dry_run});
+        let error = tune(&mut s, request).unwrap_err();
+        assert!(error.contains("partway along"), "{error}");
+    }
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+}
+
 /// A dry run plans and reports without touching the board, revision or history.
 #[test]
 fn a_dry_run_changes_nothing() {
@@ -151,6 +202,25 @@ fn a_near_miss_reports_the_real_gap_and_the_clearance() {
     let obstacle = view(&s).tracks().iter().find(|t| t.start == beside[0]).unwrap().id;
     let error = tune(&mut s, request).unwrap_err();
     assert!(error.contains(&format!("come 120000 nm from track {obstacle} (no net), inside the 200000 nm clearance")), "{error}");
+}
+
+/// Same-net copper beyond the clearance rule but inside the requested leg spacing still blocks a
+/// bump: the spacing check searches out to `spacing_nm`, not only to the clearance.
+#[test]
+fn same_net_copper_inside_the_spacing_is_refused_beyond_the_clearance() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let request = json!({"track":middle,"add_length_nm":1_900_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"spacing_nm":1_000_000,"dry_run":true});
+    let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    // A stub hanging from the segment's end and running back under the bumps, 0.5 mm from their
+    // tops: outside the 0.2 mm clearance, inside the 1 mm spacing.
+    let offset = amplitude + DEFAULT_WIDTH_NM + 500_000;
+    let offset = if away == "right" { offset } else { -offset };
+    let corner = Point { x_nm: segment.end.x_nm, y_nm: segment.end.y_nm + offset };
+    route(&mut s, segment.layer, &[segment.end, corner, Point { x_nm: segment.start.x_nm, y_nm: corner.y_nm }]).unwrap();
+    let hanging = view(&s).tracks().iter().find(|t| t.start == corner).unwrap().id;
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains(&format!("same-net track {hanging}")) && error.contains("inside the 1000000 nm spacing"), "{error}");
 }
 
 /// Left and right are seen looking from the segment's start point to its end point on screen,

@@ -439,21 +439,23 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     }))
 }
 
-/// Whether the addressed net's routed copper includes the track or arc `object`, by the same
-/// zone-free topology the measurement uses. A net over the copper cap has no edges and is
-/// refused, since membership cannot be decided.
-pub(crate) fn net_includes(
+/// How many pieces of the addressed net's routed copper the track or arc `object` forms, by
+/// the same zone-free topology the measurement uses: `0` when it is not part of the net, `1`
+/// when other copper joins it only at its ends, and more when a pad, via or track meets it
+/// partway along, so that a path can walk only part of it. A net over the copper cap has no
+/// edges and is refused, since membership cannot be decided.
+pub(crate) fn net_pieces(
     project: &crate::Project,
     view: super::view::BoardView<'_>,
     target: &ClassTarget,
     object: Uuid,
-) -> Result<bool, CommandError> {
+) -> Result<usize, CommandError> {
     let (membership, persistent) = resolve_net_membership(project, view, target)?;
     let topology = graph::topology(view, membership, persistent, false)?;
     if topology.capped {
         return Err(CommandError::Unavailable(topology.refusals().join("; ")));
     }
-    Ok(topology.edges.iter().any(|edge| edge.object == object))
+    Ok(topology.edges.iter().filter(|edge| edge.object == object).count())
 }
 
 /// A geometry pad name `footprint:pad` as a `{footprint, pad}` address.

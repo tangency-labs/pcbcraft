@@ -1322,6 +1322,10 @@ impl Command {
 
     /// Build a closed parameter schema directly from typed entries. Nested review
     /// intents omit the outer revision, but use the same native parameter declarations.
+    /// A few commands add cross-parameter rules: `schematic.split_sheet` pairs its coordinates,
+    /// `pcb.reshape_tracks` ties its override flags to highlight mode, and
+    /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
+    /// `target` (and optional `from`/`to`).
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -1351,6 +1355,14 @@ impl Command {
             })));
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
+        }
+        if self.id == TUNE_TRACK_LENGTH {
+            // An added length alone, or a target length with the net (and optional pads) it measures.
+            let measurement = ["target_length_nm", "target", "from", "to"].map(|key| json!({"required": [key]}));
+            schema["oneOf"] = json!([
+                {"required": ["add_length_nm"], "not": {"anyOf": measurement}},
+                {"required": ["target_length_nm", "target"], "not": {"required": ["add_length_nm"]}}
+            ]);
         }
         schema
     }
@@ -5605,7 +5617,8 @@ impl Session {
     /// validation, except for `pcb.plan_route`.
     /// A command that advances the revision is reported to the edit observer once it has
     /// been adopted; failures, no-ops and queries are not reported. Copper commands report
-    /// from their prepared publication path, which also serves direct prepared commits.
+    /// from their prepared publication path, which also serves direct prepared commits;
+    /// `pcb.tune_track_length` is reported once, as the `pcb.replace_track_path` it commits.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         if id == SET_BOARD_SETUP {
@@ -5649,7 +5662,9 @@ impl Session {
         }
         let before = self.revision;
         let revision = self.apply_command(id, params)?;
-        if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
+        // Copper edits, and a tuning through its nested track path replacement, report from
+        // their prepared publication path.
+        if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) && id != TUNE_TRACK_LENGTH {
             self.report_committed(id, params);
         }
         Ok(revision)

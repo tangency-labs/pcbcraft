@@ -28,7 +28,8 @@ keeps its report with `inspect: false`. There is no PCB Layout tool for it yet.
   - `target_length_nm` with a net `target`: the routed length to reach, measured as
     [`pcb.measure_routes`](route-length.md) measures it. With `from` and `to` pads, the
     target is the routed path between them; without them, the net's total routed length.
-    The track must be routed copper of that net and, for a path, lie on the path. A path that
+    The track must be routed copper of that net and, for a path, lie on the path with other
+    copper joining it only at its two ends, so that the whole segment is on the path. A path that
     is `ambiguous`, `not_connected` or `unsupported`, or a target at or below the current
     length, is refused. Via barrels are not counted.
 - `amplitude_max_nm` (required) and `amplitude_min_nm` bound the bump height, from the
@@ -72,8 +73,10 @@ With `layout: "spread"` (the default) the command uses the most equal bumps the 
 (or range) holds whose amplitude still reaches the minimum. That is the lowest amplitude that reaches
 the length, so the meander takes less area and stays further from neighbouring signals.
 `amplitude_max_nm` is then only a cap. The bumps are spaced with equal gaps along the
-segment or range, with half a gap beyond the lead-in or range limit at each end, and never closer together than in
-the packed layout. With `layout: "packed"` it uses the fewest bumps that reach the length
+segment or range, with half a gap beyond the lead-in or range limit at each end. When that
+equal gap would be less than one pitch, the bumps are placed as in the packed layout instead:
+one pitch apart, centred in the segment or range, so the gaps at the ends differ from the gap
+between bumps. Bumps are never closer together than in the packed layout. With `layout: "packed"` it uses the fewest bumps that reach the length
 within `amplitude_max_nm` and packs them at the minimum gap in the middle of the segment or range.
 Heights are whole nanometres and differ by at most 1 nm, so on a horizontal or vertical
 segment the added length is within 1 nm of the request. At other angles each vertex is
@@ -91,14 +94,18 @@ Each refusal names the limit or object and leaves the board, revision and histor
   range is narrow;
 - `amplitude_min_nm` is below the floor above, or the range is inverted;
 - a bump would come within the pair clearance of another net's copper, within `spacing_nm` of
-  same-net copper the segment did not already touch, or within the edge clearance of the board
-  outline. The refusal names the object by kind and net, such as `track <uuid> (net SDA)`,
-  `via <uuid> (no net)` or `pad 3 of U2 (net GND)`, and gives the real edge-to-edge gap and
-  the required clearance in nanometres, or says the bump would overlap it;
+  same-net copper the segment did not already touch. The refusal names the object by kind and
+  net, such as `track <uuid> (net SDA)`, `via <uuid> (no net)` or `pad 3 of U2 (net GND)`, and
+  gives the real edge-to-edge gap and the required clearance or spacing in nanometres, or says
+  the bump would overlap it;
+- a bump would leave the board or come within the edge clearance of the board outline. This
+  refusal gives only the required edge clearance in nanometres;
 - any check of [`pcb.replace_track_path`](../automation/headless-mcp.md) fails.
 
-Only the bumps are checked against other copper. Zone fills are not obstacles: they refill
-around the new path, and the design check covers the result. The straight parts lie on the original
+Only the bumps are checked against other copper. Zone fills are not obstacles: a zone with a
+pour refills around the new path, and the design check covers the result. Zones whose pours
+were removed with **Remove pours** stay unfilled through the tuning and later design checks
+until **Pour copper** runs again. The straight parts lie on the original
 segment, so a clearance problem the board already had there is left to the design check.
 
 ## Report

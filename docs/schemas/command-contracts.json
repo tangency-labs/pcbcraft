@@ -15942,6 +15942,48 @@
     "pcb.tune_track_length": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "target_length_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "target"
+                  ]
+                },
+                {
+                  "required": [
+                    "from"
+                  ]
+                },
+                {
+                  "required": [
+                    "to"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "add_length_nm"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "add_length_nm"
+              ]
+            },
+            "required": [
+              "target_length_nm",
+              "target"
+            ]
+          }
+        ],
         "properties": {
           "add_length_nm": {
             "maximum": 987300000,

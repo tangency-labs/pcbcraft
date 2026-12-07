@@ -73,7 +73,8 @@ fn approach(gap_nm: f64, what: &str) -> String {
 impl Session {
     /// Measure the length a `target_length_nm` request refers to: the routed length between
     /// `from` and `to` when both are given, otherwise the whole net's. The track must be part of
-    /// that net and, for a path, of the measured path. A path that is not `measured`
+    /// that net and, for a path, of the measured path, joined to other copper only at its two
+    /// ends so that the whole segment is on the path. A path that is not `measured`
     /// (ambiguous, not connected, unsupported) is refused with its reasons.
     fn tuning_baseline(&self, params: &Value, track: Uuid) -> Result<Measured, CommandError> {
         let target_nm: i64 = param(params, "target_length_nm")?;
@@ -88,7 +89,8 @@ impl Session {
         let view = project
             .board_view(project.resolve_board(params.get("board").and_then(Value::as_str))?)
             .ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-        if !route_length::net_includes(project, view, &ClassTarget::parse(target)?, track)? {
+        let pieces = route_length::net_pieces(project, view, &ClassTarget::parse(target)?, track)?;
+        if pieces == 0 {
             return Err(CommandError::InvalidParams(format!("track {track} is not routed copper of the target net")));
         }
         let reply = self.measure_routes_query(&query)?;
@@ -113,6 +115,13 @@ impl Session {
             } else {
                 format!("track {track} is not on the routed path between the two pads")
             }));
+        }
+        // A segment that other copper meets partway along can be only partly on the path, and a
+        // bump on the other part would not lengthen it.
+        if pieces > 1 {
+            return Err(CommandError::InvalidParams(format!(
+                "other copper meets track {track} partway along, so the pad-to-pad path may use only part of it; tune a segment joined only at its ends"
+            )));
         }
         Ok(Measured { scope: "path", length_nm: path["length_nm"].as_i64().unwrap_or_default(), target_nm })
     }
@@ -209,11 +218,19 @@ impl Session {
                         decision.clearance_nm
                     )));
                 }
-                let same_net = object.intended_nets == nets;
-                if same_net && !touching.contains(&decision.second) && decision.gap_nm < spacing as f64 {
+            }
+            // Same-net copper is searched out to the spacing, which can exceed the clearance
+            // the probe above reaches.
+            for other in query.candidates_within(&contour, &[track.layer], spacing as f64)? {
+                let object = &query.objects()[other];
+                if other == index || touching.contains(&other) || object.intended_nets != nets {
+                    continue;
+                }
+                let gap = contour.gap(&object.contour);
+                if gap < spacing as f64 {
                     return Err(CommandError::InvalidParams(format!(
                         "the meander would {}, inside the {spacing} nm spacing",
-                        approach(decision.gap_nm, &format!("same-net {}", describe(view, object)))
+                        approach(gap, &format!("same-net {}", describe(view, object)))
                     )));
                 }
             }
