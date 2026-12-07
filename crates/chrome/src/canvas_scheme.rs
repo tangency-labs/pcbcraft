@@ -466,10 +466,12 @@ fn slug(name: &str) -> String {
     if id == "theme" { "scheme".into() } else { id }
 }
 
-/// A trimmed name of 1 to [`MAX_NAME`] characters, or why not.
+/// The name trimmed, or why not: it must have at most [`MAX_NAME`] characters as given, the
+/// limit command discovery states, and at least one once trimmed.
 fn valid_name(name: &str) -> Result<String, String> {
+    let too_long = name.chars().count() > MAX_NAME;
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME {
+    if name.is_empty() || too_long {
         return Err(format!("a scheme name must be 1 to {MAX_NAME} characters"));
     }
     Ok(name.to_owned())
@@ -749,6 +751,8 @@ mod tests {
         let mut mine = find("realistic", &[]).unwrap().renamed("  Bench green ").unwrap();
         mine.copper_inner = vec![rgb(1, 2, 3); MAX_INNER];
         assert_eq!((mine.id.as_str(), mine.name.as_str()), ("bench-green", "Bench green"));
+        assert!(classic().renamed(&"x".repeat(MAX_NAME)).is_ok());
+        assert!(classic().renamed(&format!(" {}", "x".repeat(MAX_NAME))).is_err(), "the limit counts the name as given");
         let mut kept = Vec::new();
         assert_eq!(add(&mut kept, mine.clone()), Ok("bench-green".into()));
         kept[0].id = "bench-green-2".into();
