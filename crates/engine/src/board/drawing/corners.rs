@@ -280,48 +280,199 @@ fn contour_edges(points: &[BoardPoint]) -> impl Iterator<Item = (BoardPoint, Boa
     points.iter().copied().zip(points.iter().copied().cycle().skip(1))
 }
 
-/// Whether chamfer cut `(s, e)` touches or crosses segment `(c, d)` anywhere other than at one of
-/// the cut's own endpoints. Both endpoints lie on the edited contour's old edges, so a contact
-/// there already existed before the edit; every other point of the cut is new boundary.
-fn cut_makes_new_contact(s: BoardPoint, e: BoardPoint, c: BoardPoint, d: BoardPoint) -> bool {
+/// One straight edge of the original contour, for telling old contacts from new ones.
+type OldEdge = (BoardPoint, BoardPoint);
+
+/// The straight edges of closed contour `(points, arcs)`. Arc edges are left out, so a point on an
+/// arc's chord never counts as a point of the original contour.
+fn straight_old_edges(points: &[Point], arcs: &[DrawingArc]) -> Vec<OldEdge> {
+    let board = |point: Point| BoardPoint([point.x_nm, point.y_nm]);
+    drawing_contour_edges(points, arcs)
+        .into_iter()
+        .filter_map(|edge| match edge {
+            ContourEdge::Line(a, b) => Some((board(a), board(b))),
+            ContourEdge::Arc(_) => None,
+        })
+        .collect()
+}
+
+/// Whether `p` lies on the closed segment `(a, b)`, exactly in integer nanometres.
+fn on_segment(a: BoardPoint, b: BoardPoint, p: BoardPoint) -> bool {
+    turn(a, b, p) == 0 && between(a, b, p)
+}
+
+/// Whether `p` lies exactly on any of the original contour's straight edges `old`.
+fn on_old_edges(old: &[OldEdge], p: BoardPoint) -> bool {
+    old.iter().any(|&(a, b)| on_segment(a, b, p))
+}
+
+/// Whether the proper crossing point of segments `(s, e)` and `(c, d)` lies exactly on the closed
+/// segment `(a, b)`. The crossing point is `s + t (e - s)` with `t = turn(c, d, s) / D` and
+/// `D = turn(c, d, s) - turn(c, d, e)` (non-zero for a proper crossing); every test is scaled by `D`
+/// so it stays exact in integers. A product that would overflow counts as not on the segment.
+fn crossing_on_segment(s: BoardPoint, e: BoardPoint, c: BoardPoint, d: BoardPoint, a: BoardPoint, b: BoardPoint) -> bool {
+    let (ts, te) = (turn(c, d, s), turn(c, d, e));
+    let den = ts - te;
+    if den == 0 {
+        return false;
+    }
+    // turn(a, b, X) * D == ts * turn(a, b, e) - te * turn(a, b, s), since turn(a, b, ·) is affine.
+    match (ts.checked_mul(turn(a, b, e)), te.checked_mul(turn(a, b, s))) {
+        (Some(left), Some(right)) if left == right => {}
+        _ => return false,
+    }
+    let sign = den.signum();
+    let den = den.abs();
+    (0..2).all(|axis| {
+        let (sx, ex) = (i128::from(s.0[axis]), i128::from(e.0[axis]));
+        let num = sign * (sx * (ts - te) + ts * (ex - sx));
+        let (low, high) = (i128::from(a.0[axis].min(b.0[axis])), i128::from(a.0[axis].max(b.0[axis])));
+        low * den <= num && num <= high * den
+    })
+}
+
+/// [`line_makes_new_contact`] against the straight closed contour `old` (every edge straight).
+#[cfg(test)]
+fn edge_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old: bool, old: &[BoardPoint], c: BoardPoint, d: BoardPoint) -> bool {
+    let old: Vec<OldEdge> = contour_edges(old).collect();
+    line_makes_new_contact(s, e, s_on_old, e_on_old, &old, c, d)
+}
+
+/// Whether straight new-boundary edge `(s, e)` (a chamfer cut, or an adjoining edge whose rounded
+/// endpoint left its original edge) touches or crosses segment `(c, d)` at a point that is new
+/// boundary. A contact is old only when its point lies exactly on a straight edge of the original
+/// contour `old`: the original contour then touched `(c, d)` there already. For an endpoint of the
+/// edge this is `s_on_old` / `e_on_old` (precomputed against `old`); a contact inside the edge (an
+/// endpoint of `(c, d)`, or a proper crossing) is tested against `old` directly. Points off the
+/// original contour, such as an endpoint rounded off its diagonal original edge, get no exemption,
+/// and a collinear overlap longer than one point is always new.
+fn line_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old: bool, old: &[OldEdge], c: BoardPoint, d: BoardPoint) -> bool {
     if !segments_intersect(s, e, c, d) {
         return false;
     }
     let (se_c, se_d) = (turn(s, e, c), turn(s, e, d));
     if se_c == 0 && se_d == 0 {
-        // Collinear overlap: old only when it is a single point at a cut endpoint.
+        // Collinear overlap: old only when it is a single point at an endpoint on the old contour.
         let (dx, dy) = (i128::from(e.0[0]) - i128::from(s.0[0]), i128::from(e.0[1]) - i128::from(s.0[1]));
         let along = |BoardPoint([x, y]): BoardPoint| (i128::from(x) - i128::from(s.0[0])) * dx + (i128::from(y) - i128::from(s.0[1])) * dy;
         let (tc, td) = (along(c), along(d));
         let (low, high) = (tc.min(td), tc.max(td));
-        return !(high == 0 || low == dx * dx + dy * dy);
+        return !((high == 0 && s_on_old) || (low == dx * dx + dy * dy && e_on_old));
     }
-    // Not collinear: the segments share exactly one point. It is new when it is an endpoint of
-    // `(c, d)` strictly inside the cut, or a proper crossing.
-    let inside_cut = |p: BoardPoint| p != s && p != e && turn(s, e, p) == 0 && between(s, e, p);
-    if inside_cut(c) || inside_cut(d) {
+    // Not collinear: the segments share exactly one point. An endpoint of `(c, d)` strictly inside
+    // the edge, or a proper crossing, is new unless that point lies on the original contour.
+    let inside_edge = |p: BoardPoint| p != s && p != e && turn(s, e, p) == 0 && between(s, e, p);
+    if [c, d].into_iter().any(|p| inside_edge(p) && !on_old_edges(old, p)) {
         return true;
     }
-    se_c.signum() * se_d.signum() < 0 && turn(c, d, s).signum() * turn(c, d, e).signum() < 0
-}
-
-/// Whether new corner edge `cut` (a chamfer segment or a fillet arc) touches or crosses `other`
-/// as new boundary. A straight chamfer cut may keep a contact at one of its own endpoints, which
-/// lie on the old edges; a fillet arc refuses any contact (such a contact at a tangent point would
-/// already have made the profile invalid, so refusing it never blocks a valid board).
-fn cut_edge_makes_new_contact(cut: ContourEdge, other: ContourEdge) -> bool {
-    let board = |point: Point| BoardPoint([point.x_nm, point.y_nm]);
-    match (cut, other) {
-        (ContourEdge::Line(s, e), ContourEdge::Line(c, d)) => cut_makes_new_contact(board(s), board(e), board(c), board(d)),
-        _ => contour_edges_meet(cut, other),
+    if se_c.signum() * se_d.signum() < 0
+        && turn(c, d, s).signum() * turn(c, d, e).signum() < 0
+        && !old.iter().any(|&(a, b)| crossing_on_segment(s, e, c, d, a, b))
+    {
+        return true;
     }
+    // The one shared point is an endpoint: new unless that endpoint lies on the old contour.
+    (!s_on_old && on_segment(c, d, s)) || (!e_on_old && on_segment(c, d, e))
 }
 
-/// The new corner edges of `(after, after_arcs)`, one per corner of ascending `selected`, each
-/// paired with the corner it replaces.
-fn cut_edges(after: &[Point], after_arcs: &[DrawingArc], selected: &[usize]) -> Vec<(usize, ContourEdge)> {
-    let edges = drawing_contour_edges(after, after_arcs);
-    selected.iter().enumerate().map(|(rank, &corner)| (corner, edges[corner + rank])).collect()
+/// One edge of the edited contour that is new boundary: the corners that made it, the edge itself,
+/// its endpoints, and whether each endpoint lies exactly on a straight edge of the original
+/// contour (on any of them, not only the edge it was measured along).
+struct NewBoundaryEdge {
+    corners: Vec<usize>,
+    /// The edge as the refusal names it: "cut" (chamfer), "arc" (fillet) or "boundary" (an
+    /// adjoining edge that rounding moved off its original edge).
+    what: &'static str,
+    edge: ContourEdge,
+    start: BoardPoint,
+    start_on_old: bool,
+    end: BoardPoint,
+    end_on_old: bool,
+}
+
+/// [`corner_boundary_edges`] of a contour without arcs.
+#[cfg(test)]
+fn new_boundary_edges(before: &[Point], after: &[Point], selected: &[usize]) -> Vec<NewBoundaryEdge> {
+    corner_boundary_edges((before, &[]), (after, &[]), selected).1
+}
+
+/// The straight edges of the original contour, and every edge of `after` that is new boundary:
+/// each new corner edge (a chamfer cut or a fillet arc), and each shortened edge whose rounded
+/// corner endpoint left its original edge (on a diagonal edge, rounding to whole nanometres can
+/// move the endpoint off the edge, so the shortened edge no longer lies on the old one). A
+/// shortened edge whose two endpoints both lie exactly on its original edge is part of that edge
+/// and is not listed. Arc edges of `before` adjoin no selected corner, so they are kept whole.
+fn corner_boundary_edges(
+    (before, before_arcs): (&[Point], &[DrawingArc]),
+    (after, after_arcs): (&[Point], &[DrawingArc]),
+    selected: &[usize],
+) -> (Vec<OldEdge>, Vec<NewBoundaryEdge>) {
+    let n = before.len();
+    let board = |point: Point| BoardPoint([point.x_nm, point.y_nm]);
+    let old = straight_old_edges(before, before_arcs);
+    let after_edges = drawing_contour_edges(after, after_arcs);
+    // Corner `corner` of ascending rank `rank` became the edge from after[corner + rank] to
+    // after[corner + rank + 1]: a straight cut, or the fillet arc on that edge.
+    let corners: BTreeMap<usize, (BoardPoint, BoardPoint, ContourEdge)> = selected
+        .iter()
+        .enumerate()
+        .map(|(rank, &corner)| (corner, (board(after[corner + rank]), board(after[corner + rank + 1]), after_edges[corner + rank])))
+        .collect();
+    let mut edges = Vec::new();
+    // The corner edge starts on the old edge into `corner` and ends on the old edge out of it,
+    // unless rounding moved an endpoint off that edge (it may then still lie on another original edge).
+    for (&corner, &(start, end, edge)) in &corners {
+        let what = if matches!(edge, ContourEdge::Arc(_)) { "arc" } else { "cut" };
+        edges.push(NewBoundaryEdge {
+            corners: vec![corner],
+            what,
+            edge,
+            start,
+            start_on_old: on_old_edges(&old, start),
+            end,
+            end_on_old: on_old_edges(&old, end),
+        });
+    }
+    // The edge of `after` that replaces straight original edge (a, b) runs from the end of a's
+    // corner edge (or a) to the start of b's (or b).
+    let before_arc_edges: BTreeSet<usize> = before_arcs.iter().map(|arc| arc.edge).collect();
+    for a in (0..n).filter(|a| !before_arc_edges.contains(a)) {
+        let b = (a + 1) % n;
+        let (pa, pb) = (board(before[a]), board(before[b]));
+        let start = corners.get(&a).map_or(pa, |&(_, end, _)| end);
+        let end = corners.get(&b).map_or(pb, |&(start, _, _)| start);
+        let (start_on_edge, end_on_edge) = (on_segment(pa, pb, start), on_segment(pa, pb, end));
+        if start_on_edge && end_on_edge {
+            continue;
+        }
+        let mut corners: Vec<usize> = [(a, start_on_edge), (b, end_on_edge)].into_iter().filter(|&(_, on_edge)| !on_edge).map(|(c, _)| c).collect();
+        corners.sort_unstable();
+        let point = |BoardPoint([x_nm, y_nm]): BoardPoint| Point { x_nm, y_nm };
+        edges.push(NewBoundaryEdge {
+            corners,
+            what: "boundary",
+            edge: ContourEdge::Line(point(start), point(end)),
+            start,
+            start_on_old: on_old_edges(&old, start),
+            end,
+            end_on_old: on_old_edges(&old, end),
+        });
+    }
+    (old, edges)
+}
+
+/// Whether new-boundary edge `edge` touches or crosses `other` as new boundary. A straight edge
+/// against a straight edge keeps only contacts on the original contour ([`line_makes_new_contact`]);
+/// a fillet arc, or any contact with another drawing's arc, refuses every contact (such a contact
+/// at a tangent point or on an original edge is refused conservatively).
+fn boundary_edge_makes_new_contact(edge: &NewBoundaryEdge, old: &[OldEdge], other: ContourEdge) -> bool {
+    let board = |point: Point| BoardPoint([point.x_nm, point.y_nm]);
+    match (edge.edge, other) {
+        (ContourEdge::Line(..), ContourEdge::Line(c, d)) => {
+            line_makes_new_contact(edge.start, edge.end, edge.start_on_old, edge.end_on_old, old, board(c), board(d))
+        }
+        _ => contour_edges_meet(edge.edge, other),
+    }
 }
 
 /// Half-open horizontal ray parity test for strict interior containment of `p` in simple closed
@@ -466,8 +617,8 @@ struct OtherOutlines {
     /// formed by open outline segments (authored or footprint-owned).
     contours: Vec<OtherContour>,
     /// Raw edges (straight and circular) of every other outline drawing, including drawings that
-    /// do not form a valid contour (self-crossing, incomplete open chains), so a new corner edge
-    /// can never cross them.
+    /// do not form a valid contour (self-crossing, incomplete open chains), so new boundary can
+    /// never touch or cross them.
     edges: Vec<ContourEdge>,
 }
 
@@ -516,18 +667,17 @@ fn validate_edited_contour_against_others(
     selected: &[usize],
 ) -> Result<(), CommandError> {
     let noun = style.title_noun();
-    // Every new corner edge is new boundary: it must not touch or cross any other outline
-    // drawing, whether or not that drawing already touched the edited contour elsewhere, and
-    // whether or not that drawing forms a valid contour.
-    for (corner, cut) in cut_edges(after, after_arcs, selected) {
-        if others.edges.iter().any(|&other| cut_edge_makes_new_contact(cut, other)) {
-            let what = match style {
-                CornerStyle::Chamfer => "cut",
-                CornerStyle::Fillet => "arc",
-            };
+    // Every new corner edge, and every shortened edge that rounding moved off its original edge,
+    // is new boundary: it must not touch or cross any other outline drawing, whether or not that
+    // drawing already touched the edited contour elsewhere, and whether or not that drawing forms
+    // a valid contour.
+    let (old, new_edges) = corner_boundary_edges((before, before_arcs), (after, after_arcs), selected);
+    for edge in &new_edges {
+        if others.edges.iter().any(|&other| boundary_edge_makes_new_contact(edge, &old, other)) {
             return Err(CommandError::InvalidParams(format!(
-                "{noun} at {} would conflict with another board outline or cut-out: the new {what} touches or crosses it.",
-                format_corners(&[corner])
+                "{noun} at {} would conflict with another board outline or cut-out: the new {} touches or crosses it.",
+                format_corners(&edge.corners),
+                edge.what
             )));
         }
     }
