@@ -25,7 +25,10 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 mod drag;
@@ -1717,21 +1720,49 @@ pub(super) fn via_anchors(selected: &BTreeSet<Uuid>, vias: &[Via]) -> BTreeSet<(
     vias.iter().filter(|via| selected.contains(&via.id)).map(|via| (via.at.x_nm, via.at.y_nm)).collect()
 }
 
-/// Points where unselected track ends follow a copper move preview, matching [`copper_move`].
+/// Track ends a contact-preserving copper move preview draws, keyed by track, matching
+/// [`copper_move`]'s `pcb.move_items` with `preserve_contacts`.
 ///
-/// Empty unless the move is contact-preserving (an unselected track ends on a selected via's
-/// centre). Then the moved vias' centres and the selected tracks' ends are anchors, because
-/// `pcb.move_items` with `preserve_contacts` also stretches neighbours joined to moved tracks.
-/// Contacts in the middle of a track are left to the committed result.
-pub(super) fn preview_anchors(moving: bool, selected: &BTreeSet<Uuid>, tracks: &[Track], vias: &[Via]) -> BTreeSet<(i64, i64)> {
-    let mut anchors = if moving { via_anchors(selected, vias) } else { BTreeSet::new() };
+/// Empty unless an unselected track ends exactly on a selected via's centre; the caller then
+/// previews a rigid move. Otherwise each selected track moves through the engine's
+/// [`dragged_ends`](pcbcraft_engine::board::movement::dragged_ends), so unselected neighbours
+/// touching it at an end or along it follow (and a held end pivots) as the command does, and
+/// unselected track ends on a moved via follow the via. Locks, detachment and shorts are left to
+/// the committed command, which may still refuse the step.
+pub(super) fn preserving_preview(selected: &BTreeSet<Uuid>, tracks: &[Track], vias: &[Via], offset: (i64, i64)) -> BTreeMap<Uuid, [Point; 2]> {
+    let anchors = via_anchors(selected, vias);
+    let mut out = BTreeMap::new();
     if !holds_track_end(&anchors, tracks, selected) {
-        return BTreeSet::new();
+        return out;
     }
-    for track in tracks.iter().filter(|track| selected.contains(&track.id)) {
-        anchors.extend([(track.start.x_nm, track.start.y_nm), (track.end.x_nm, track.end.y_nm)]);
+    let originals: BTreeMap<Uuid, &Track> = tracks.iter().map(|track| (track.id, track)).collect();
+    // Keep the first change proposed for each end, as the command merges agreeing junctions.
+    let mut propose = |id: Uuid, ends: [Point; 2]| {
+        let Some(original) = originals.get(&id) else { return };
+        let entry = out.entry(id).or_insert([original.start, original.end]);
+        for (index, end) in ends.into_iter().enumerate() {
+            if entry[index] == [original.start, original.end][index] {
+                entry[index] = end;
+            }
+        }
+    };
+    let stationary: Vec<&Track> = tracks.iter().filter(|track| !selected.contains(&track.id)).collect();
+    for dragged in tracks.iter().filter(|track| selected.contains(&track.id)) {
+        for (id, start, end) in pcbcraft_engine::board::movement::dragged_ends(dragged, stationary.iter().copied(), offset) {
+            propose(id, [start, end]);
+        }
     }
-    anchors
+    let shift = |point: Point| match anchors.contains(&(point.x_nm, point.y_nm)) {
+        true => Point { x_nm: point.x_nm.saturating_add(offset.0), y_nm: point.y_nm.saturating_add(offset.1) },
+        false => point,
+    };
+    for track in &stationary {
+        let ends = [shift(track.start), shift(track.end)];
+        if ends != [track.start, track.end] {
+            propose(track.id, ends);
+        }
+    }
+    out
 }
 
 /// Whether a track outside `moving` has an end exactly on one of the `anchors` (the centres of
@@ -1896,7 +1927,7 @@ pub(super) fn paint(
         );
     };
     let shift = state.shift();
-    let anchors = preview_anchors(shift.is_some(), &state.selected, view.tracks(), view.vias());
+    let preserved = shift.map(|offset| preserving_preview(&state.selected, view.tracks(), view.vias(), offset)).unwrap_or_default();
     let moved = |point: Point, selected: bool| match shift.filter(|_| selected) {
         Some((dx, dy)) => Point { x_nm: point.x_nm.saturating_add(dx), y_nm: point.y_nm.saturating_add(dy) },
         None => point,
@@ -1942,8 +1973,7 @@ pub(super) fn paint(
             continue;
         }
         let original = carried.iter().find(|t| t.id == track.id).unwrap_or(track);
-        let end = |point: Point| moved(point, selected || anchors.contains(&(point.x_nm, point.y_nm)));
-        let fallback = [end(original.start), end(original.end)];
+        let fallback = preserved.get(&track.id).copied().unwrap_or([moved(original.start, selected), moved(original.end, selected)]);
         let points = attached.map_or(fallback.as_slice(), |path| &path.points);
         let width = width_px(camera, rect, track.width_nm);
         for leg in points.windows(2) {
