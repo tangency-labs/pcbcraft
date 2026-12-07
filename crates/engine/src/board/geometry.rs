@@ -524,10 +524,16 @@ impl Contour {
     /// center's closed side, so a sample within rounding distance of that edge takes its side
     /// from the center instead of its rounded coordinates: an exact tangent is boundary contact.
     /// A tangent edge never crosses the circle, so its rounded roots are not split points.
-    /// A pad vertex exactly on the circle (decided in integers) is itself a split point, and a
-    /// sample within rounding distance of it takes its side from the vertex's corner: the arc
-    /// leaves the vertex along its integer tangent direction, tilted toward the center, which
-    /// is inside the corner or not by exact cross products, at tangent edges too.
+    /// A pad vertex exactly on the circle (decided in integers) is itself a split point, and an
+    /// edge ending there contributes only its other root, computed from the vertex's exact zero
+    /// root, so no rounded root sits next to the vertex. An interval next to such a vertex takes
+    /// its side from the vertex's corner without sampling: the arc leaves the vertex along its
+    /// integer tangent direction, tilted toward the center, which is inside the corner or not by
+    /// exact cross products. That holds only up to the next crossing, so where an edge's other
+    /// root lies on the vertex's side of the corner parameter only by its exact sign (its rounded
+    /// parameter lands on or past the corner's), it is kept as a split point at the corner's
+    /// parameter on that side: the corner decides the sliver up to it and the interval beyond is
+    /// sampled. Spans at floating-point noise scale are skipped as elsewhere.
     fn arc_enters_core(&self, arc: ArcEdge) -> bool {
         const TANGENT_BAND_NM: f64 = 1e-3;
         let orientation = self.orientation();
@@ -582,13 +588,7 @@ impl Contour {
             };
             if orientation * cross_int(u_in, u_out) >= 0 { side(u_in) && side(u_out) } else { side(u_in) || side(u_out) }
         };
-        let strictly_inside = |x: f64, y: f64, mid: f64| {
-            for &(v, delta, u_in, u_out) in &corners {
-                if (x - v.x_nm as f64).hypot(y - v.y_nm as f64) <= TANGENT_BAND_NM {
-                    let ahead = if delta <= sweep { mid > delta } else { delta > 0.5 * (std::f64::consts::TAU + sweep) };
-                    return enters_corner(v, u_in, u_out, ahead);
-                }
-            }
+        let strictly_inside = |x: f64, y: f64| {
             for &(a, b, center_inside) in &tangents {
                 let (ax, ay) = (a.x_nm as f64, a.y_nm as f64);
                 let (dx, dy) = (b.x_nm as f64 - ax, b.y_nm as f64 - ay);
@@ -603,12 +603,43 @@ impl Contour {
         };
         let (cx, cy) = (arc.center.x_nm as f64, arc.center.y_nm as f64);
         let r = arc_radius(arc);
-        let mut params = vec![0.0_f64, sweep];
-        params.extend(corners.iter().map(|corner| corner.1).filter(|&delta| delta > 0. && delta < sweep));
+        // Split parameters, each with a tie rank (-1 before, 0 at, 1 after an on-circle corner
+        // with the same parameter) and the on-circle corner it is the parameter of, if any.
+        let corner_at = |p: Point| corners.iter().position(|corner| corner.0 == p);
+        let mut params = vec![(0.0_f64, 0_i8, corner_at(arc.start)), (sweep, 0, corner_at(arc.end))];
+        params.extend(corners.iter().enumerate().filter(|(_, corner)| corner.1 > 0. && corner.1 < sweep).map(|(i, corner)| (corner.1, 0, Some(i))));
+        // The sweep's direction at a point on the circle, as an integer tangent.
+        let forward = |(px, py): (i128, i128)| if sign > 0. { (-py, px) } else { (py, -px) };
         for (a, b) in self.edges() {
             if tangents.iter().any(|&(ta, tb, _)| (ta, tb) == (a, b)) {
                 continue;
             }
+            let on_circle = |p: Point| squared_distance(arc.center, p) == r_sq;
+            let (u, from_a, from_b) = (relative(b, a), relative(a, arc.center), relative(b, arc.center));
+            let len_sq_int = dot_int(u, u);
+            // An edge ending on the circle has the exact root there (a corner); its other root
+            // follows from the exact sum of both roots, -2 (a - C).u / |u|^2.
+            let (exact_roots, vertex) = match (on_circle(a), on_circle(b)) {
+                _ if len_sq_int == 0 => continue,
+                (true, true) => (Some(vec![]), None),
+                (true, false) => (Some(vec![-2. * dot_int(from_a, u) as f64 / len_sq_int as f64]), Some(a)),
+                (false, true) => (Some(vec![1. - 2. * dot_int(from_b, u) as f64 / len_sq_int as f64]), Some(b)),
+                (false, false) => (None, None),
+            };
+            // That other root is v - 2 ((v - C).u / |u|^2) u for the on-circle vertex v: ahead of
+            // v in the sweep's direction (1) or behind it (-1), by exact signs. Where its rounded
+            // parameter lands on or past the corner's (within a quarter turn), it is pinned to the
+            // corner's parameter on its exact side, so the corner decides only the sliver between
+            // them and the rest of the interval is sampled beyond the crossing.
+            let pinned = |delta: f64| {
+                let i = corner_at(vertex?)?;
+                let (v, corner_delta, _, _) = corners[i];
+                let pv = relative(v, arc.center);
+                let side = -dot_int(pv, u).signum() * dot_int(u, forward(pv)).signum();
+                let gap = (delta - corner_delta + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+                let over = (side > 0 && gap <= 0.) || (side < 0 && gap >= 0.);
+                (over && gap.abs() < std::f64::consts::FRAC_PI_2).then_some((corner_delta, side as i8))
+            };
             let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
             let (dx, dy) = (bx - ax, by - ay);
             let len_sq = dx * dx + dy * dy;
@@ -619,31 +650,50 @@ impl Contour {
             let half_b = fx * dx + fy * dy;
             let c = fx * fx + fy * fy - r * r;
             let disc = half_b * half_b - len_sq * c;
-            if disc < 0. {
-                continue;
-            }
-            let root = disc.sqrt();
-            for t in [(-half_b - root) / len_sq, (-half_b + root) / len_sq] {
+            let roots = match exact_roots {
+                Some(roots) => roots,
+                None if disc < 0. => continue,
+                None => vec![(-half_b - disc.sqrt()) / len_sq, (-half_b + disc.sqrt()) / len_sq],
+            };
+            for t in roots {
                 if !(0.0..=1.0).contains(&t) {
                     continue;
                 }
                 let (ix, iy) = (fx + t * dx, fy + t * dy);
-                if ray_in_arc(arc, ix, iy) {
-                    let delta = (sign * (iy.atan2(ix) - a0)).rem_euclid(std::f64::consts::TAU);
-                    if delta > 0. && delta < sweep {
-                        params.push(delta);
+                let delta = (sign * (iy.atan2(ix) - a0)).rem_euclid(std::f64::consts::TAU);
+                if let Some((corner_delta, side)) = pinned(delta) {
+                    if (side > 0 && corner_delta < sweep) || (side < 0 && corner_delta > 0. && corner_delta <= sweep) {
+                        params.push((corner_delta, side, None));
                     }
+                } else if ray_in_arc(arc, ix, iy) && delta > 0. && delta < sweep {
+                    params.push((delta, 0, None));
                 }
             }
         }
-        params.sort_by(f64::total_cmp);
+        params.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
+        params.dedup_by(|later, kept| {
+            let same = later.0 == kept.0 && later.1 == kept.1;
+            if same {
+                kept.2 = kept.2.or(later.2);
+            }
+            same
+        });
         params.windows(2).any(|w| {
-            if w[1] - w[0] <= 1e-12 {
+            let ((start, _, start_corner), (end, _, end_corner)) = (w[0], w[1]);
+            if end - start <= 1e-12 {
                 return false;
             }
-            let mid = 0.5 * (w[0] + w[1]);
-            let angle = a0 + sign * mid;
-            strictly_inside(cx + r * angle.cos(), cy + r * angle.sin(), mid)
+            let corner = match (start_corner, end_corner) {
+                (Some(i), _) => Some((i, true)),
+                (None, Some(i)) => Some((i, false)),
+                (None, None) => None,
+            };
+            if let Some((i, ahead)) = corner {
+                let (v, _, u_in, u_out) = corners[i];
+                return enters_corner(v, u_in, u_out, ahead);
+            }
+            let angle = a0 + sign * 0.5 * (start + end);
+            strictly_inside(cx + r * angle.cos(), cy + r * angle.sin())
         })
     }
 
@@ -1755,16 +1805,32 @@ fn diagonal_exact_tangency_with_a_concave_pad_is_boundary_contact() {
 /// tangent edge, is boundary contact even where the sample next to that vertex rounds into the
 /// pad (the old float test sampled (-1000.0000055242718, -999.9999944757283) inside the concave
 /// pad and (-70545.00049305544, -70544.99950694457) inside the convex one), for either vertex
-/// order and arc direction; one nanometre closer, the sweep enters the pad.
+/// order and arc direction; one nanometre closer, the sweep enters the pad. In the board-scale
+/// case the other edge at the vertex is nearly tangent: its rounded root there split off a
+/// sliver whose sample, 1.28e-3 nm from the vertex, rounded into the pad.
 #[cfg(test)]
 #[test]
 fn arc_touching_a_pad_vertex_on_a_tangent_edge_is_boundary_contact() {
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let concave = [(-1_500, -500), (-1_000, -1_000), (-1_000, -2_000), (-1_500, -1_500), (-1_250, -1_250), (-1_750, -750)];
     let convex = [(-106_826, -34_264), (-70_545, -70_545), (-92_714, -114_883), (-143_107, -92_714)];
-    for (k, ring, is_concave) in [(1_000, &concave[..], true), (70_545, &convex[..], false)] {
-        let clockwise = ArcEdge { center: p(0, 0), start: p(-k, k), end: p(k, -k), direction: Direction::Clockwise };
-        let counterclockwise = ArcEdge { start: p(k, -k), end: p(-k, k), direction: Direction::Counterclockwise, ..clockwise };
+    let sliver = [
+        (-56_897_237, 145_225_719),
+        (-56_782_613, 144_795_879),
+        (-44_857_628, 100_077_366),
+        (-44_857_448, 100_077_414),
+        (-50_820_002, 122_436_630),
+        (-56_897_012, 145_225_779),
+    ];
+    let origin = ((0, 0), (-1_000, 1_000), (1_000, -1_000));
+    let quad = ((0, 0), (-70_545, 70_545), (70_545, -70_545));
+    let board = ((-80_149_493, 138_564_711), (-73_918_325, 115_197_831), (-86_380_661, 161_931_591));
+    for ((center, start, end), ring, is_concave, closer) in
+        [(origin, &concave[..], true, 1), (quad, &convex[..], false, 1), (board, &sliver[..], true, -1)]
+    {
+        let point = |(x, y): (i64, i64)| p(x, y);
+        let clockwise = ArcEdge { center: point(center), start: point(start), end: point(end), direction: Direction::Clockwise };
+        let counterclockwise = ArcEdge { start: point(end), end: point(start), direction: Direction::Counterclockwise, ..clockwise };
         for arc in [clockwise, counterclockwise] {
             super::arc::validate_arc_geometry(arc.center, arc.start, arc.end).unwrap();
             for reversed in [false, true] {
@@ -1777,11 +1843,41 @@ fn arc_touching_a_pad_vertex_on_a_tangent_edge_is_boundary_contact() {
                     assert_eq!(pad.concave, is_concave);
                     pad
                 };
-                let case = format!("k = {k}, {:?}, reversed = {reversed}", arc.direction);
-                assert!(!pad(0).arc_enters_core(arc), "{case}: the pad lies in x + y <= -2k and touches the sweep at its vertex (-k, -k)");
+                let case = format!("center {center:?}, {:?}, reversed = {reversed}", arc.direction);
+                assert!(!pad(0).arc_enters_core(arc), "{case}: the pad lies outside the circle and touches the sweep at one vertex");
                 assert!(!pad(0).penetrates_arc(arc), "{case}: touching at a vertex is boundary contact");
-                assert!(pad(1).penetrates_arc(arc), "{case}: one nanometre closer, the sweep enters the pad");
+                assert!(pad(closer).penetrates_arc(arc), "{case}: one nanometre closer, the sweep enters the pad");
             }
+        }
+    }
+}
+
+/// A pad vertex exactly on the circle whose outgoing edge (70.65 mm long) is tilted one unit
+/// toward the center, (v - C).u = -1: the edge crosses the circle again about 6e-16 rad past
+/// the vertex, below the resolution of the sweep parameter, and beyond that crossing the sweep
+/// runs up to 0.44 mm inside the triangle. The corner decides only the sliver before the
+/// crossing, so the penetration is found for either vertex order and arc direction.
+#[cfg(test)]
+#[test]
+fn arc_past_a_near_tangent_edge_at_an_on_circle_vertex_penetrates() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let triangle = [p(-27_738_914, 40_037_888), p(27_362_212, 84_264_163), p(2_814_252, 58_410_109)];
+    let (center, start, end) = (p(2_287_112, 2_628_727), p(-35_122_049, -27_397_299), p(39_696_273, 32_654_753));
+    let counterclockwise = ArcEdge { center, start, end, direction: Direction::Counterclockwise };
+    let clockwise = ArcEdge { start: end, end: start, direction: Direction::Clockwise, ..counterclockwise };
+    for arc in [counterclockwise, clockwise] {
+        super::arc::validate_arc_geometry(arc.center, arc.start, arc.end).unwrap();
+        assert_eq!(squared_distance(center, triangle[0]), squared_distance(center, start));
+        for reversed in [false, true] {
+            let mut points = triangle.to_vec();
+            if reversed {
+                points.reverse();
+            }
+            let pad = Contour::polygon(points.into(), 0);
+            assert!(!pad.concave);
+            let case = format!("{:?}, reversed = {reversed}", arc.direction);
+            assert!(pad.arc_enters_core(arc), "{case}: past the edge's second crossing the sweep runs inside the pad");
+            assert!(pad.penetrates_arc(arc), "{case}: the sweep enters the pad");
         }
     }
 }
