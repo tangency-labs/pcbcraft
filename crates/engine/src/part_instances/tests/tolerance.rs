@@ -51,7 +51,7 @@ fn bom_cell(s: &mut Session, header: &str) -> (Vec<String>, Option<String>) {
 fn tolerance_is_set_inspected_listed_in_the_bom_and_undone() {
     let (mut s, id) = fixture();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-    let reopened = Arc::new(decode_documents(&saved).unwrap());
+    let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), saved, "a part without tolerance saves the same bytes after reopening");
     let (plain_columns, none) = bom_cell(&mut s, "Tolerance");
     assert_eq!(none, None);
@@ -85,7 +85,7 @@ fn tolerance_is_set_inspected_listed_in_the_bom_and_undone() {
 
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
     let mut reader = Session::default();
-    reader.open_snapshot(Arc::new(decode_documents(&documents).unwrap()));
+    reader.open_snapshot(decode_documents(&documents).unwrap());
     assert_eq!(row_tolerance(&mut reader, &id), "1%");
 
     s.apply("edit.undo", &json!({})).unwrap();
