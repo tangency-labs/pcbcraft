@@ -73,7 +73,8 @@ pub(crate) fn parse(value: &Value) -> Result<Options, String> {
         }
         let mut ids = BTreeSet::new();
         for (key, numbering) in sheets {
-            let id = Uuid::parse_str(key).map_err(|error| format!("invalid annotation sheet UUID `{key}`: {error}"))?;
+            let id =
+                crate::netlist::parse_hyphenated(key).ok_or_else(|| format!("invalid annotation sheet UUID `{key}`: expected hyphenated UUID"))?;
             // Validate the original keys before deserialization can overwrite an equal UUID.
             if !ids.insert(id) {
                 return Err(format!("duplicate annotation sheet UUID `{id}`"));

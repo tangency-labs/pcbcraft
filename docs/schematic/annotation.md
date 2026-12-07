@@ -61,14 +61,14 @@ references. Existing references that will stay unchanged, including locked and
 out-of-scope references, reserve their literal displayed strings.
 
 By default numbering uses the lowest free positive number for each prefix
-across sheets. Add `options.sheets` entries keyed by sheet UUID to give a sheet
-its own sequence per prefix. Use each sheet UUID only once; spellings that
-denote the same UUID count as duplicates. A sheet may specify `start`
-(1–1,000,000) and/or `suffix`. A suffix is appended literally and the full
-reference must be valid (1–32 characters, without whitespace or control
-characters). For example, adding the following to preview parameters starts the
-indicated sheet's resistors at `R300_B`, then `R301_B`, without advancing the
-default numbering on subsequent sheets:
+across sheets. Add `options.sheets` entries keyed by hyphenated sheet UUID to
+give a sheet its own sequence per prefix. Use each sheet UUID only once;
+hyphenated spellings that differ only in letter case count as duplicates. A
+sheet may specify `start` (1–1,000,000) and/or `suffix`. A suffix is appended
+literally and the full reference must be valid (1–32 characters, without
+whitespace or control characters). For example, adding the following to preview
+parameters starts the indicated sheet's resistors at `R300_B`, then `R301_B`,
+without advancing the default numbering on subsequent sheets:
 
 ```json
 {"options":{"renumber_unlocked":true,"sheets":{"83412461-db36-4d54-914c-1df106a102b6":{"start":300,"suffix":"_B"}}}}

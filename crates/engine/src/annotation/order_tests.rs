@@ -285,33 +285,63 @@ fn annotation_explicit_start_collision_and_invalid_overrides_are_reported() {
     assert!(
         matches!(session.apply(APPLY, &json!({"token":preview["token"]})), Err(CommandError::Unavailable(message)) if message.contains("preview errors"))
     );
+    assert_eq!(options::schema()["properties"]["sheets"]["propertyNames"], json!({"format":"uuid"}));
     let sheet_key = second.to_string();
     let uppercase = sheet_key.to_ascii_uppercase();
-    let alias = if uppercase == sheet_key { second.simple().to_string() } else { uppercase };
-    assert_ne!(sheet_key, alias);
-    assert_eq!(Uuid::parse_str(&alias).ok(), Some(second));
+    let dup_lower = "83412461-db36-4d54-914c-1df106a102b6";
+    let dup_upper = "83412461-DB36-4D54-914C-1DF106A102B6";
+    let dup_mixed = "83412461-Db36-4d54-914C-1df106a102b6";
+    let simple = second.simple().to_string();
+    let simple_upper = simple.to_ascii_uppercase();
+    let braced = second.braced().to_string();
+    let urn = second.urn().to_string();
+    let misplaced = "83412461db36-4d54-914c-1df106a102b6-";
     let range_error = format!("annotation start must be between 1 and {MAX_REFERENCE_NUMBER}");
     for (invalid, expected) in [
         (json!(null), "annotation options must be an object"),
         (json!([]), "annotation options must be an object"),
         (json!({"sheets":[]}), "annotation sheet overrides must be an object"),
-        (json!({"sheets":{(second.to_string()):[300,"_B"]}}), "invalid sheet numbering override"),
-        (json!({"sheets":{(second.to_string()):[null,"_B"]}}), "invalid sheet numbering override"),
-        (json!({"sheets":{(second.to_string()):{"start":null}}}), "invalid sheet numbering override"),
-        (json!({"sheets":{(sheet_key.clone()):{"start":300},(alias.clone()):{"start":400}}}), "duplicate annotation sheet UUID"),
-        (json!({"sheets":{(sheet_key.clone()):{"start":0},(alias.clone()):{"start":400}}}), "duplicate annotation sheet UUID"),
+        (json!({"sheets":{(sheet_key.clone()):[300,"_B"]}}), "invalid sheet numbering override"),
+        (json!({"sheets":{(sheet_key.clone()):[null,"_B"]}}), "invalid sheet numbering override"),
+        (json!({"sheets":{(sheet_key.clone()):{"start":null}}}), "invalid sheet numbering override"),
+        (json!({"sheets":{(dup_lower):{"start":300},(dup_upper):{"start":400}}}), "duplicate annotation sheet UUID"),
+        (json!({"sheets":{(dup_lower):{"start":0},(dup_mixed):{"start":400}}}), "duplicate annotation sheet UUID"),
+        (json!({"sheets":{(simple.clone()):{"start":300}}}), "expected hyphenated UUID"),
+        (json!({"sheets":{(simple_upper.clone()):{"start":300}}}), "expected hyphenated UUID"),
+        (json!({"sheets":{(braced.clone()):{"start":300}}}), "expected hyphenated UUID"),
+        (json!({"sheets":{(urn.clone()):{"start":300}}}), "expected hyphenated UUID"),
+        (json!({"sheets":{(misplaced):{"start":300}}}), "expected hyphenated UUID"),
         (json!({"sheets":{"not-a-uuid":{"start":300}}}), "invalid annotation sheet UUID `not-a-uuid`"),
         (json!({"order":"first"}), "invalid annotation options:"),
-        (json!({"sheets":{(second.to_string()):{"start":0}}}), range_error.as_str()),
-        (json!({"sheets":{(second.to_string()):{"start":MAX_REFERENCE_NUMBER + 1}}}), range_error.as_str()),
-        (json!({"sheets":{(second.to_string()):{"suffix":"A B"}}}), "a reference can't contain spaces"),
+        (json!({"sheets":{(sheet_key.clone()):{"start":0}}}), range_error.as_str()),
+        (json!({"sheets":{(sheet_key.clone()):{"start":MAX_REFERENCE_NUMBER + 1}}}), range_error.as_str()),
+        (json!({"sheets":{(sheet_key.clone()):{"suffix":"A B"}}}), "a reference can't contain spaces"),
     ] {
         let Err(CommandError::InvalidParams(message)) = session.execute(PREVIEW, &json!({"options":invalid})) else {
             panic!("options {invalid} should fail with InvalidParams");
         };
         assert!(message.contains(expected), "options {invalid}: expected `{expected}`, got `{message}`");
     }
-    for key in [sheet_key, alias] {
+    let is_hyphenated_uuid = |text: &str| {
+        text.len() == 36
+            && text.bytes().enumerate().all(|(i, byte)| if matches!(i, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() })
+    };
+    for key in [
+        dup_lower,
+        dup_upper,
+        dup_mixed,
+        simple.as_str(),
+        simple_upper.as_str(),
+        braced.as_str(),
+        urn.as_str(),
+        misplaced,
+        "83412461-db36-4d54-914c-1df106a102b",
+        "83412461-db36-4d54-914c-1df106a102b60",
+        "83412461-db36-4d54-914c-1df106a102bg",
+    ] {
+        assert_eq!(options::parse(&json!({"sheets":{(key):{}}})).is_ok(), is_hyphenated_uuid(key), "{key}");
+    }
+    for key in [sheet_key, uppercase] {
         let valid = session
             .execute(PREVIEW, &json!({"sheet":second,"options":{"renumber_unlocked":true,"sheets":{(key):{"start":300,"suffix":"_B"}}}}))
             .unwrap();
