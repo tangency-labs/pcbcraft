@@ -10,6 +10,7 @@ use std::sync::Arc;
 mod annotation_review;
 mod app_workspace;
 mod arrangements;
+mod assembly_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1625,6 +1626,9 @@ impl PcbApp {
             _ => {}
         }
         workspace::ribbon_separator(ui);
+        // The same Preferences dialog as File → Preferences…, opened at the view options. The
+        // description stays platform-neutral because it names the button's live MCP target. No
+        // shortcut is shown: Command+Comma opens Preferences at its first page, not this one.
         let mut editors = vec![
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -1637,8 +1641,8 @@ impl PcbApp {
             },
             RibbonTool {
                 icon: ToolIcon::Settings,
-                label: "Settings",
-                description: "View settings",
+                label: "Preferences",
+                description: "Open Preferences at the view options",
                 shortcut: "",
                 enabled: true,
                 active: false,
@@ -2369,6 +2373,13 @@ impl PcbApp {
                 }
             }
             (Some(Tool::Hierarchy { kind, id, .. }), Click::HierarchyPlace(at)) => self.hierarchy_place(source, kind, id, at),
+            (Some(Tool::Hierarchy { .. }), Click::HierarchyCancel) => self.views.active.schematic.tool = None,
+            (None, Click::HierarchyLabelDrag(id, offset)) => {
+                self.select(Selection::default());
+                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Label, id));
+                self.views.active.schematic.tool =
+                    Some(Tool::Hierarchy { kind: hierarchy::Kind::Label, id: Some(id), offset, revision: source.revision, held: true });
+            }
             (None, Click::HierarchyAction(kind, id, action)) => self.hierarchy_action(source, kind, id, action),
             (None, Click::HierarchyClipboard(kind, id, action, ctx)) => self.hierarchy_clipboard_action(&ctx, kind, id, action),
             (Some(Tool::PlaceSymbol { definition, unit, component, part, value, revision, turns }), Click::Place(point)) => {
@@ -3373,13 +3384,13 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some(Ok(board_outputs::Outcome::Saved(_))) => self.file_notice = Some("Saved fabrication ZIP".into()),
+            Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some(Ok(board_outputs::Outcome::DownloadRequested)) => {
-                self.file_notice = Some("Requested fabrication ZIP download; check your browser".into());
+            Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
+                self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
-            Some(Ok(board_outputs::Outcome::Cancelled)) | None => {}
-            Some(Err(error)) => self.message = Some(error),
+            Some((_, Ok(board_outputs::Outcome::Cancelled))) | None => {}
+            Some((_, Err(error))) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]

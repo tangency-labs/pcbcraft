@@ -177,7 +177,7 @@ const ANALYZE: &[Group] = &[
         title: "Reports",
         tools: &[
             tool(Action::Components, "Fields", Icon::Bom, "Review and edit component fields in a table", ""),
-            tool(Action::Bom, "BOM", Icon::Bom, "Bill of materials generation is not available yet.", ""),
+            tool(Action::Bom, "BOM", Icon::Bom, crate::assembly_export::BOM_DESCRIPTION, ""),
         ],
         extras: &[tool(Action::Variants, "Variants", Icon::Bom, "Assembly variants are not available yet.", "")],
     },
@@ -217,6 +217,7 @@ impl Action {
             Self::NoConnect
                 | Self::Erc
                 | Self::Components
+                | Self::Bom
                 | Self::Rules
                 | Self::Ground
                 | Self::Label
@@ -266,6 +267,7 @@ impl Action {
             }
             Self::Paste | Self::PasteOptions => project && schematic,
             Self::Sources => true,
+            Self::Bom => app.bom_export_enabled(),
             Self::Updates => project,
             Self::Rules => project && app.views.active.input(&app.session).is_some(),
             Self::Sync => project && app.views.active.input(&app.session).is_some(),
@@ -418,6 +420,7 @@ impl PcbApp {
             Action::NoConnect => self.begin_no_connect(),
             Action::Erc => self.run_erc(),
             Action::Components => self.open_component_table(),
+            Action::Bom => self.export_bom(ctx),
             Action::Move | Action::Rotate => {
                 if action == Action::Move
                     && let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
