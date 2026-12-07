@@ -136,6 +136,35 @@ reported instead of dropped, and exporting that variant is refused until the
 choice is cleared: the Variants table lists the removed parts and **Clear removed
 parts** clears them.
 
+### Field overrides and substituted parts
+
+Through MCP, a variant can also list a part differently in its own files. A **field
+override** replaces the part's value, manufacturer, MPN, datasheet, description or
+one of its existing custom fields in that build's BOM and placement files; the
+value takes the same check as editing the part's value, and is refused with the
+same error. The reference and the footprint assignment always stay those of Base.
+Overridden cells decide which parts share a grouped BOM row. A part the variant
+does not fit keeps its overrides, which its per-part BOM row shows, but stays out
+of the grouped BOM and the placement file.
+
+A **substituted part** names another orderable part for the build: another
+manufacturer record of the same library part, or another pinned library part. It
+is accepted only when its package uses the same footprint, its terminals and their
+electrical types are the same, and each terminal lands on the same pads as the
+part's accepted package; matching the footprint alone is not enough. A refused
+substitution names the first difference (package, terminal function or pad) and
+changes nothing. The BOM lists the substitute's manufacturer, MPN and other library
+fields, and explicit overrides take precedence over them. A variant with
+substituted parts adds two columns before **DNP**: **Substitution**, which says
+`mapping-compatible`, and **Electrical suitability**, which says `not verified`.
+The check covers the package and pin mapping only; whether the substitute is
+electrically suitable for the circuit is for you to verify.
+
+Overrides and substitutions of a deleted part are kept and reported like its
+choice, and refuse that variant's export until cleared. This version cannot save
+them yet: saving a project whose variants hold overrides or substitutions is
+refused, naming the variant, until they are cleared.
+
 ## When the export is refused
 
 The BOM table and its file exports never need the board. For the assembly ZIP, the
@@ -173,11 +202,17 @@ read-only sessions may run it, and `inspect: false` keeps the result.
 | `project.create_variant` | Adds an empty variant with the given `variant` ID and `name` to the project |
 | `project.rename_variant` | Renames `variant` to `name` |
 | `project.set_variant_population` | Sets `population`, an object of component ID to `true` (fitted), `false` (not fitted) or `null` (follow Base); other parts keep their choice |
+| `project.set_variant_overrides` | Sets `overrides`, an object of component ID to `null` (clear the part's overrides) or an object of field ID (`value`, `manufacturer`, `manufacturer_part_number`, `datasheet`, `description` or a custom field ID) to text or `null` (clear that override); `reference` and `footprint` are refused |
+| `project.set_variant_substitution` | Sets the substitute of `component` to `substitute`: `library`, `definition`, `definition_revision` and `definition_digest` with an optional `package`, `manufacturer` and `manufacturer_digest`, as for placing the part; `null` clears it |
 | `project.delete_variant` | Deletes `variant` |
-| `project.inspect_variants` | Lists the project's variants with their explicit choices only, each with the part's reference (null for a deleted part, whose choice is also listed in `stale`); parts that follow Base are not listed, so a new variant has an empty `population` |
+| `project.inspect_variants` | Lists the project's variants with their explicit choices only, each with the part's reference (null for a deleted part, whose choice is also listed in `stale`); parts that follow Base are not listed, so a new variant has an empty `population`. Each variant also lists its `overrides` (`component`, `reference`, `fields`) and `substitutions` (`component`, `reference`, `part`, `package`, `manufacturer`, `mapping`: `mapping-compatible`, `not mapping-compatible` or `stale`, the first `mismatch`, and `electrical_suitability`: always `not verified`) |
 
-The four edits take `expected_revision`; none needs a board. Each edit that changes
+The six edits take `expected_revision`; none needs a board.
+`project.set_variant_overrides` and `project.set_variant_substitution` also take
+`dry_run`, which checks the edit and returns the variant as it would be without
+changing the project. Each edit that changes
 the project is one undo step; renaming a variant to its own name, or setting the
 choices it already has, changes nothing and adds no step.
 `project.inspect_variants` is a read command. A choice can only be set for a part that
-exists; a stale one can only be cleared with `null`.
+exists; a stale one can only be cleared with `null`. The same holds for overrides and
+substitutions.
