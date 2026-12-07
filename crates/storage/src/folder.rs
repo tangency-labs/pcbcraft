@@ -1,7 +1,8 @@
 //! Recoverable publication of the independently diffable project documents.
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path,
+    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, VARIANT_PROJECT_FORMAT, decode_documents, document_format,
+    is_document_path,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -485,10 +486,12 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     {
         documents.insert(path, bytes);
     }
-    // Every variant document directly in `variants` is read: decode reports a registered one
-    // that is missing and refuses one that is not registered. Other files and subfolders there
-    // belong to the user or to an older project whose layout root is named `variants`.
-    for name in ["sheets", "library", "assets", "variants"] {
+    // Only a variant entry point owns this namespace. Read its direct variant documents so
+    // decode can identify missing or unregistered documents. Older projects may use the path
+    // for unrelated data or for their registered board layout.
+    let variant_folder =
+        documents.get(entry_point).and_then(|entry| document_format(entry)).filter(|format| format == VARIANT_PROJECT_FORMAT).map(|_| "variants");
+    for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder) {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
             Ok(_) => scan(root, &path, &mut documents, 0, name != "variants", multiplier, &mut entries)?,

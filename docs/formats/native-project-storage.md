@@ -523,10 +523,13 @@ after `output_recipes`. Project/69 requires the array and earlier project format
 refuse it, so a project without variants keeps writing project/68 with unchanged
 bytes, and deleting the last variant returns it to project/68. Variants belong to
 the project, not to a board, so a schematic-only project can have them. Each listed
-variant is stored as `variants/<variant-uuid>.json` beside `project.json`; only
-listed documents are read, and a listed document that is missing, or an unlisted
-one, is refused. The first variant edit adopts the folder layout and sheet
-occurrences, as other current-format records do.
+variant is stored as `variants/<variant-uuid>.json` beside `project.json`. For
+project/69, a missing listed variant or an unlisted variant document is refused.
+Earlier formats leave that folder alone unless their board layout uses it.
+Saving the first variant requires an available variants folder and preserves
+existing files that would conflict with the new documents. The first variant
+edit adopts the folder layout and sheet occurrences, as other current-format
+records do.
 
 A variant document has `format` (`pcbcraft-variant/1`), `id`, `name` and
 `population`, one `{"component": "component-N", "fitted": true|false}` record per
