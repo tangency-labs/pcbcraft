@@ -12,8 +12,10 @@ distinguish part definitions from placed part instances. `schematic.place_part`
 pins the full native dependency set; `part.set_selection` edits package, MPN and
 typed requirements through the same revision-checked command path as the GUI.
 Both fill the instance's standard and custom fields from the pinned records when
-the orderable is set or changed, without replacing text a user typed; read them
-back with `part.inspect_fields`. See
+the orderable is set or changed. A field follows the new record only while it
+is empty or still holds the previous record's value, so typed text that matches
+that value follows too, and other text stays; read them back with
+`part.inspect_fields`. See
 [library data in instance fields](../libraries/part-schema.md#library-data-in-instance-fields).
 
 `library.check` takes transported `documents` with an optional footprint `item`
