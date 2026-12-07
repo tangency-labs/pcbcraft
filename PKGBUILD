@@ -67,6 +67,10 @@ package() {
     install -Dm755 "$t/pcbcraft-cli" "$pkgdir/usr/bin/pcbcraft-cli"
     install -Dm644 packaging/linux/io.tangencylabs.pcbcraft.desktop \
         "$pkgdir/usr/share/applications/io.tangencylabs.pcbcraft.desktop"
+    install -Dm644 crates/app/assets/icon/io.tangencylabs.pcbcraft.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.tangencylabs.pcbcraft.svg"
+    install -Dm644 crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/io.tangencylabs.pcbcraft.png"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
     install -Dm644 LICENSE-MIT    "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
     install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
