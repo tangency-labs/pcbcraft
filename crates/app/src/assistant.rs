@@ -306,7 +306,9 @@ impl Assistant {
                 {
                     self.window_place = Some((outer.min, inner.size()));
                 }
-                if close || keymap.consume(ui.ctx(), crate::keymap::ASSISTANT_TOGGLE) {
+                // A plain-key toggle stays with a focused text field; command chords still close.
+                let typing = ui.ctx().egui_wants_keyboard_input();
+                if close || keymap.consume_unless_typing(ui.ctx(), crate::keymap::ASSISTANT_TOGGLE, typing) {
                     return Some(chrome::Action::Close);
                 }
                 self.chat_shortcuts(ui.ctx(), keymap);
@@ -320,8 +322,10 @@ impl Assistant {
     }
 
     /// Keep new-chat and stop shortcuts inside the conversation when it owns the keyboard.
+    /// While the draft (or another text field) has focus, only command chords start a new chat;
+    /// a plain-key binding keeps typing in the draft.
     fn chat_shortcuts(&mut self, ctx: &Context, keymap: &crate::keymap::Keymap) {
-        if keymap.consume(ctx, crate::keymap::ASSISTANT_NEW_CHAT) {
+        if keymap.consume_unless_typing(ctx, crate::keymap::ASSISTANT_NEW_CHAT, ctx.egui_wants_keyboard_input()) {
             self.request_new_chat();
         }
         if self.chat.state == State::Running && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {

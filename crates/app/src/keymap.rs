@@ -137,6 +137,94 @@ pub const RESERVED: &[&str] = &[
     "Ctrl+V",
 ];
 
+/// Windows-only `egui-winit` clipboard aliases: `Shift+Delete` (Cut), `Ctrl+Insert` (Copy), and
+/// `Shift+Insert` (Paste) arrive as `Event::Cut`/`Copy`/`Paste` instead of key events on
+/// Windows, so a binding there could never fire. Other platforms keep them bindable.
+///
+/// The adapter tests only for the named modifier, so the same chords with extra modifiers
+/// (`Ctrl+Shift+Delete`, `Ctrl+Alt+Insert`, `Alt+Shift+Insert`, ...) are aliases too;
+/// [`is_windows_clipboard_alias`] reserves all of them.
+pub const WINDOWS_RESERVED: &[&str] = &["Shift+Delete", "Ctrl+Insert", "Shift+Insert"];
+
+/// Whether the canonical `key` is one the Windows `egui-winit` adapter turns into a clipboard
+/// event: `Delete` with `Shift` held (Cut), or `Insert` with `Ctrl` (Copy) or `Shift` (Paste)
+/// held, whatever other modifiers are also down.
+fn is_windows_clipboard_alias(key: &str) -> bool {
+    let Some((mods, name)) = key.rsplit_once('+') else {
+        return false;
+    };
+    let held = |m: &str| mods.split('+').any(|part| part == m);
+    match name {
+        "Delete" => held("Shift"),
+        "Insert" => held("Ctrl") || held("Shift"),
+        _ => false,
+    }
+}
+
+/// Chords the schematic sheet consumes for zoom before workspace or application shortcuts run
+/// (`+`/`=` zoom in and `-` zoom out, with any extra `Shift`/`Alt`). Actions that can run on a
+/// sheet (`Scope::Schematic` and `Scope::Everywhere`) cannot be bound to them.
+pub const SCHEMATIC_ZOOM: &[&str] = &[
+    "Plus",
+    "Shift+Plus",
+    "Alt+Plus",
+    "Alt+Shift+Plus",
+    "Equals",
+    "Shift+Equals",
+    "Alt+Equals",
+    "Alt+Shift+Equals",
+    "Minus",
+    "Shift+Minus",
+    "Alt+Minus",
+    "Alt+Shift+Minus",
+];
+
+/// Application-wide actions that Symbol/Footprint definition editors never dispatch (`#418`
+/// keeps them unbound there). Together with every Schematic- and Board-scoped action they are
+/// ignored when resolving conflicts for the definition editors' `Shift`+Save Publish alias.
+const DEFINITION_EDITOR_INACTIVE: &[&str] =
+    &[FILE_NEW, FILE_OPEN, FILE_SAVE_AS, EDIT_PASTE_OPTIONS, VIEW_SWITCH_UNITS, VIEW_GRID_FINER, VIEW_GRID_COARSER, VIEW_HIGHLIGHT_NET];
+
+/// Action ids that cannot run in a Symbol/Footprint definition editor.
+pub fn inactive_in_definition_editors() -> Vec<&'static str> {
+    SHORTCUTS
+        .iter()
+        .filter(|spec| matches!(spec.scope, Scope::Schematic | Scope::Board) || DEFINITION_EDITOR_INACTIVE.contains(&spec.id))
+        .map(|spec| spec.id)
+        .collect()
+}
+
+/// Editable action ids that a Symbol/Footprint definition editor can run.
+pub fn active_in_definition_editors() -> Vec<&'static str> {
+    let inactive = inactive_in_definition_editors();
+    SHORTCUTS.iter().filter(|spec| spec.editable && !inactive.contains(&spec.id)).map(|spec| spec.id).collect()
+}
+
+const WINDOWS: bool = cfg!(target_os = "windows");
+const MAC: bool = cfg!(target_os = "macos");
+
+/// How [`Keymap`] consumes a matching key event from the frame's input.
+#[derive(Clone, Copy)]
+struct ConsumeOptions<'a> {
+    /// Apply Windows AltGr normalization ([`with_altgr`]).
+    windows: bool,
+    /// On macOS a `Ctrl+` binding means Command; physical Control alone never matches it.
+    mac: bool,
+    /// Allow physical `Ctrl` to be held for the routing-grid bypass.
+    ctrl_bypass: bool,
+    /// Inactive actions whose exact bindings do not block modifier-tolerant matching.
+    ignore: &'a [&'a str],
+    mode: MatchMode,
+    /// Only take command chords (raw `Ctrl`/`Cmd`), leaving text-producing keys to a focused editor.
+    command_only: bool,
+}
+
+impl<'a> ConsumeOptions<'a> {
+    const fn new(ignore: &'a [&'a str]) -> Self {
+        Self { windows: WINDOWS, mac: MAC, ctrl_bypass: false, ignore, mode: MatchMode::Logical, command_only: false }
+    }
+}
+
 /// Workspace scope governing whether two actions can share a chord.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -516,8 +604,15 @@ impl Keymap {
         Self::load(&value)
     }
 
-    /// Load sparse overrides from a parsed JSON value.
+    /// Load sparse overrides from a parsed JSON value. The complete effective keymap is then
+    /// validated: an override that leaves two clashing actions on the same chord is dropped
+    /// (restoring that action's defaults) until no exact conflict remains, so a saved transfer is
+    /// kept only when the previous holder is explicitly cleared or rebound as well.
     pub fn load(value: &Value) -> Self {
+        Self::load_on(value, WINDOWS)
+    }
+
+    fn load_on(value: &Value, windows: bool) -> Self {
         let mut keymap = Self::default();
         let Some(object) = value.as_object() else {
             return keymap;
@@ -529,12 +624,47 @@ impl Keymap {
             if !spec.editable {
                 continue;
             }
-            let Some(keys) = saved_keys(entry) else {
+            let Some(keys) = saved_keys(spec, entry, windows) else {
                 continue;
             };
             keymap.set_keys(spec, keys);
         }
+        keymap.drop_conflicting_overrides();
         keymap
+    }
+
+    /// The first pair of clashing actions (catalog order) sharing an exact chord, if any.
+    fn first_conflict(&self) -> Option<(&'static str, &'static str)> {
+        for (i, a) in SHORTCUTS.iter().enumerate() {
+            let a_keys = self.keys_slice(a);
+            if a_keys.is_empty() {
+                continue;
+            }
+            for b in &SHORTCUTS[i + 1..] {
+                if scopes_clash(a.scope, b.scope) && self.keys_slice(b).iter().any(|key| a_keys.contains(key)) {
+                    return Some((a.id, b.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Drop saved overrides until no two clashing actions share a chord. Of a conflicting pair
+    /// the later catalog entry's override is dropped first, else the earlier one's. Each pass
+    /// removes one override, so this ends after at most `custom.len()` passes; the defaults alone
+    /// never clash (checked by the catalog test).
+    fn drop_conflicting_overrides(&mut self) {
+        while let Some((a, b)) = self.first_conflict() {
+            let victim = if self.custom.contains_key(b) {
+                b
+            } else if self.custom.contains_key(a) {
+                a
+            } else {
+                break;
+            };
+            log::warn!("keymap: saved shortcut for `{victim}` conflicts with another action; restoring its default");
+            self.custom.remove(victim);
+        }
     }
 
     /// Serialize only overrides differing from defaults as compact JSON.
@@ -622,28 +752,35 @@ impl Keymap {
         self.commands_for(chord).into_iter().any(|other| other != id && !ignore.contains(&other) && clash(other, id))
     }
 
-    fn matches_key_event_with(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, mode: MatchMode, ignore: &[&str]) -> bool {
+    /// Whether `id` is bound to the chord `key` + `mods`. On macOS a canonical `Ctrl+` chord
+    /// means Command, so physical Control without Command never matches a binding.
+    fn matches_mods(&self, id: &str, key: egui::Key, mods: egui::Modifiers, mac: bool) -> bool {
+        !(mac && mods.ctrl && !mods.command) && self.matches_chord(id, &key_name(key, mods))
+    }
+
+    fn matches_key_event_with(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, mode: MatchMode, ignore: &[&str], mac: bool) -> bool {
         let name = key_name(key, modifiers);
-        if self.matches_chord(id, &name) {
+        if self.matches_mods(id, key, modifiers, mac) {
             return true;
         }
-        if matches!(name.as_str(), "Shift+Plus" | "Shift+Equals")
-            && self.matches_chord(id, "Plus")
-            && !self.has_clashing_exact_binding(id, &name, ignore)
-        {
+        // On macOS, physical Control alone spells no bindable chord, so no exact holder blocks
+        // modifier-tolerant matching (which never keeps that Control; see `matches_mods`).
+        let mac_control = mac && modifiers.ctrl && !modifiers.command;
+        let clashing = |chord: &str| !mac_control && self.has_clashing_exact_binding(id, chord, ignore);
+        if matches!(name.as_str(), "Shift+Plus" | "Shift+Equals") && self.matches_chord(id, "Plus") && !clashing(&name) {
             return true;
         }
-        if mode == MatchMode::Exact || is_reserved(&name) || self.has_clashing_exact_binding(id, &name, ignore) {
+        if mode == MatchMode::Exact || is_reserved(&name) || clashing(&name) {
             return false;
         }
         match mode {
             MatchMode::Exact => false,
             MatchMode::Logical => {
-                (modifiers.alt && self.matches_chord(id, &key_name(key, egui::Modifiers { alt: false, ..modifiers })))
-                    || (modifiers.shift && self.matches_chord(id, &key_name(key, egui::Modifiers { shift: false, ..modifiers })))
+                (modifiers.alt && self.matches_mods(id, key, egui::Modifiers { alt: false, ..modifiers }, mac))
+                    || (modifiers.shift && self.matches_mods(id, key, egui::Modifiers { shift: false, ..modifiers }, mac))
                     || (modifiers.alt
                         && modifiers.shift
-                        && self.matches_chord(id, &key_name(key, egui::Modifiers { alt: false, shift: false, ..modifiers })))
+                        && self.matches_mods(id, key, egui::Modifiers { alt: false, shift: false, ..modifiers }, mac))
             }
             MatchMode::AnyModifier => {
                 let mut cmd_states = [(modifiers.ctrl, modifiers.mac_cmd, modifiers.command); 3];
@@ -667,7 +804,7 @@ impl Keymap {
                                 continue;
                             }
                             let candidate = egui::Modifiers { ctrl, mac_cmd, command, alt, shift };
-                            if self.matches_chord(id, &key_name(key, candidate)) {
+                            if self.matches_mods(id, key, candidate, mac) {
                                 return true;
                             }
                         }
@@ -682,18 +819,18 @@ impl Keymap {
     /// matching (exact first, then ignoring extra `Shift`/`Alt` when neither reserved nor owned by
     /// a clashing action, plus `Shift+Plus`/`Shift+Equals` for `"Plus"`).
     pub fn matches_key_event(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers) -> bool {
-        self.matches_key_event_with(id, key, modifiers, MatchMode::Logical, &[])
+        self.matches_key_event_with(id, key, modifiers, MatchMode::Logical, &[], MAC)
     }
 
     /// Like [`Self::matches_key_event`], using an explicit [`MatchMode`].
     pub fn matches_key_event_with_mode(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, mode: MatchMode) -> bool {
-        self.matches_key_event_with(id, key, modifiers, mode, &[])
+        self.matches_key_event_with(id, key, modifiers, mode, &[], MAC)
     }
 
     /// Like [`Self::matches_key_event`], ignoring exact bindings on actions in `ignore` that are
     /// inactive or have already had their chance to run in the current dispatch context.
     pub fn matches_key_event_ignoring(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, ignore: &[&str]) -> bool {
-        self.matches_key_event_with(id, key, modifiers, MatchMode::Logical, ignore)
+        self.matches_key_event_with(id, key, modifiers, MatchMode::Logical, ignore, MAC)
     }
 
     /// Like [`Self::matches_key_event`], accepting a normalized [`ChordKey`] so Windows AltGr
@@ -707,14 +844,20 @@ impl Keymap {
     /// [`MatchMode::Exact`].
     pub fn matches_chord_key_with_mode(&self, id: &str, event: ChordKey, mode: MatchMode) -> bool {
         let effective_mode = if event.from_altgr() { MatchMode::Exact } else { mode };
-        self.matches_key_event_with(id, event.key, event.modifiers, effective_mode, &[])
+        self.matches_key_event_with(id, event.key, event.modifiers, effective_mode, &[], MAC)
     }
 
     /// Like [`Self::matches_key_event_ignoring`], restricting Windows AltGr-normalized events to
     /// [`MatchMode::Exact`].
     pub fn matches_chord_key_ignoring(&self, id: &str, event: ChordKey, ignore: &[&str]) -> bool {
         let effective_mode = if event.from_altgr() { MatchMode::Exact } else { MatchMode::Logical };
-        self.matches_key_event_with(id, event.key, event.modifiers, effective_mode, ignore)
+        self.matches_key_event_with(id, event.key, event.modifiers, effective_mode, ignore, MAC)
+    }
+
+    /// Whether any of `ids` is bound exactly to the chord of `event` (no modifier tolerance).
+    /// Fixed fallbacks (raw clipboard keys, Delete) use it to yield to configured bindings.
+    pub fn any_exact(&self, ids: &[&str], event: ChordKey) -> bool {
+        ids.iter().any(|id| self.matches_chord_key_with_mode(id, event, MatchMode::Exact))
     }
 
     /// Whether `input` contains a pressed key event matching `id` (without consuming it).
@@ -724,7 +867,7 @@ impl Keymap {
 
     /// Like [`Self::matches`], using an explicit [`MatchMode`].
     pub fn matches_with_mode(&self, id: &str, input: &egui::InputState, mode: MatchMode) -> bool {
-        self.matches_with_mode_on(id, input, mode, cfg!(target_os = "windows"))
+        self.matches_with_mode_on(id, input, mode, WINDOWS)
     }
 
     /// Platform-parameterized variant of [`Self::matches_with_mode`] for deterministic testing.
@@ -737,24 +880,54 @@ impl Keymap {
         ctx.input_mut(|input| self.consume_in_input(input, id))
     }
 
+    /// Like [`Self::consume`], but while `typing` (a text editor owns the keyboard) only command
+    /// chords (`Ctrl`/`Cmd` held) are taken: plain, `Shift`, `Alt`, and AltGr chords produce text
+    /// and stay with the editor. When not typing this is exactly [`Self::consume`].
+    pub fn consume_unless_typing(&self, ctx: &egui::Context, id: &str, typing: bool) -> bool {
+        ctx.input_mut(|input| self.consume_with(input, id, ConsumeOptions { command_only: typing, ..ConsumeOptions::new(&[]) }))
+    }
+
     /// Consume the first pressed key event matching `id` in `ctx`, ignoring exact bindings on
     /// inactive actions listed in `ignore`.
     pub fn consume_ignoring(&self, ctx: &egui::Context, id: &str, ignore: &[&str]) -> bool {
-        ctx.input_mut(|input| self.consume_in_input_on(input, id, cfg!(target_os = "windows"), false, ignore))
+        ctx.input_mut(|input| self.consume_with(input, id, ConsumeOptions::new(ignore)))
     }
 
     /// Consume the first pressed key event matching `id` in `input`.
     pub fn consume_in_input(&self, input: &mut egui::InputState, id: &str) -> bool {
-        self.consume_in_input_on(input, id, cfg!(target_os = "windows"), false, &[])
+        self.consume_with(input, id, ConsumeOptions::new(&[]))
+    }
+
+    /// Consume the first pressed key event bound exactly to `id` (no modifier tolerance).
+    pub fn consume_exact_in_input(&self, input: &mut egui::InputState, id: &str) -> bool {
+        self.consume_with(input, id, ConsumeOptions { mode: MatchMode::Exact, ..ConsumeOptions::new(&[]) })
     }
 
     /// Like [`Self::consume_in_input`], optionally permitting physical `Ctrl` to be held to bypass
     /// the routing grid when the action's chord does not itself use `Ctrl`.
     pub fn consume_in_input_allowing_ctrl_bypass(&self, input: &mut egui::InputState, id: &str, allow_ctrl_bypass: bool) -> bool {
-        self.consume_in_input_on(input, id, cfg!(target_os = "windows"), allow_ctrl_bypass, &[])
+        self.consume_with(input, id, ConsumeOptions { ctrl_bypass: allow_ctrl_bypass, ..ConsumeOptions::new(&[]) })
     }
 
+    /// Platform-parameterized consume used by the unit tests (`mac = false`).
+    #[cfg(test)]
     fn consume_in_input_on(&self, input: &mut egui::InputState, id: &str, windows: bool, allow_ctrl_bypass: bool, ignore: &[&str]) -> bool {
+        self.consume_with(input, id, ConsumeOptions { windows, mac: false, ctrl_bypass: allow_ctrl_bypass, ..ConsumeOptions::new(ignore) })
+    }
+
+    /// Whether an applicable action other than `id` (one that clashes with it and is not in
+    /// `ignore`) accepts `key` + `modifiers` with logical modifier matching.
+    fn claimed_by_other(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, ignore: &[&str], mac: bool) -> bool {
+        SHORTCUTS.iter().any(|other| {
+            other.id != id
+                && !ignore.contains(&other.id)
+                && clash(other.id, id)
+                && self.matches_key_event_with(other.id, key, modifiers, MatchMode::Logical, ignore, mac)
+        })
+    }
+
+    fn consume_with(&self, input: &mut egui::InputState, id: &str, options: ConsumeOptions<'_>) -> bool {
+        let ConsumeOptions { windows, mac, ctrl_bypass, ignore, mode, command_only } = options;
         let mut altgr = altgr_at_start(input);
         let mut matched_index = None;
         for (index, event) in input.events.iter().enumerate() {
@@ -764,33 +937,47 @@ impl Keymap {
             if *key == egui::Key::AltRight {
                 altgr = *pressed;
             }
-            if !*pressed {
+            // A consumed AltRight transition stays behind as a repeat event (see below).
+            if !*pressed || (*repeat && *key == egui::Key::AltRight) {
                 continue;
             }
             let raw = *modifiers;
+            if command_only && !(raw.ctrl || raw.command || raw.mac_cmd) {
+                continue;
+            }
             let normalized = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
             let chord_key = ChordKey { key: *key, pressed: true, repeat: *repeat, raw, modifiers: normalized };
-            if self.matches_chord_key_ignoring(id, chord_key, ignore) {
+            let effective_mode = if chord_key.from_altgr() { MatchMode::Exact } else { mode };
+            if self.matches_key_event_with(id, *key, normalized, effective_mode, ignore, mac) {
                 matched_index = Some(index);
                 break;
             }
-            if allow_ctrl_bypass && !chord_key.from_altgr() && normalized.ctrl && !normalized.mac_cmd {
+            if ctrl_bypass && !chord_key.from_altgr() && normalized.ctrl && !normalized.mac_cmd {
                 let full_chord = key_name(*key, normalized);
-                if !is_reserved(&full_chord) && !self.has_clashing_exact_binding(id, &full_chord, ignore) {
+                if !is_reserved(&full_chord)
+                    && !self.has_clashing_exact_binding(id, &full_chord, ignore)
+                    && !self.claimed_by_other(id, *key, normalized, ignore, mac)
+                {
                     let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
-                    if self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore) {
+                    if self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore, mac) {
                         matched_index = Some(index);
                         break;
                     }
                 }
             }
         }
-        if let Some(index) = matched_index {
-            input.events.remove(index);
-            true
+        let Some(index) = matched_index else {
+            return false;
+        };
+        // Removing an AltRight transition would make later scans read the end-of-frame
+        // `keys_down` state for earlier keys (a plain `Q` before AltRight would become AltGr
+        // `Ctrl+Alt+Q`). Keep the transition as a repeat event, which no binding matches.
+        if let Some(egui::Event::Key { key: egui::Key::AltRight, repeat, .. }) = input.events.get_mut(index) {
+            *repeat = true;
         } else {
-            false
+            input.events.remove(index);
         }
+        true
     }
 
     /// Replace all keys of `id` with `key` (or clear `id` when `key` is `""`).
@@ -809,7 +996,7 @@ impl Keymap {
         }
         let canonical = if key.is_empty() { String::new() } else { canonical_key(key).ok_or_else(|| BindError::InvalidKey(key.to_owned()))? };
         let key = canonical.as_str();
-        if !key.is_empty() && is_reserved(key) {
+        if !key.is_empty() && reserved_for(spec, key, WINDOWS) {
             return Err(BindError::Reserved(canonical));
         }
         let mut list = self.keys(spec.id);
@@ -857,9 +1044,19 @@ impl Keymap {
         self.bind(id, "", false)
     }
 
-    /// Restore `id` to its default bindings.
-    pub fn reset(&mut self, id: &str) {
-        self.custom.remove(id);
+    /// Restore `id` to its default bindings. Refused with [`BindError::Conflict`] (leaving the
+    /// keymap unchanged) when another clashing action now holds one of those defaults; rebind
+    /// with `replace = true` to take a default back explicitly.
+    pub fn reset(&mut self, id: &str) -> Result<(), BindError> {
+        let spec = find_spec(id).ok_or_else(|| BindError::UnknownAction(id.to_owned()))?;
+        for key in spec.defaults {
+            let holders: Vec<&'static str> = self.commands_for(key).into_iter().filter(|other| *other != spec.id && clash(other, spec.id)).collect();
+            if !holders.is_empty() {
+                return Err(BindError::Conflict { key: (*key).to_owned(), holders });
+            }
+        }
+        self.custom.remove(spec.id);
+        Ok(())
     }
 
     /// Restore every action to its default bindings.
@@ -1064,9 +1261,10 @@ impl Keymap {
                 self.message = None;
             }
             Some((id, "reset")) => {
-                self.reset(&id);
+                // A default now held by another command is refused and leaves the row unchanged;
+                // say why rather than appearing to do nothing.
                 self.conflict = None;
-                self.message = None;
+                self.message = self.reset(&id).err().map(|error| error.to_string());
             }
             Some((_, "replace")) => {
                 if let Some((id, key, slot, _)) = self.conflict.take() {
@@ -1253,9 +1451,20 @@ fn row_matches(spec: &ShortcutSpec, keys: &[String], searching: bool, page_match
     }
 }
 
-/// Whether `key` (in canonical form) is reserved and cannot be bound.
+/// Whether `key` (in canonical form) is reserved and cannot be bound on this platform.
 pub fn is_reserved(key: &str) -> bool {
-    RESERVED.contains(&key)
+    is_reserved_on(key, WINDOWS)
+}
+
+/// Platform-parameterized variant of [`is_reserved`]: [`WINDOWS_RESERVED`] applies on Windows only.
+pub fn is_reserved_on(key: &str, windows: bool) -> bool {
+    RESERVED.contains(&key) || (windows && (WINDOWS_RESERVED.contains(&key) || is_windows_clipboard_alias(key)))
+}
+
+/// Whether `spec` cannot be bound to `key`: a reserved chord, or a fixed schematic zoom chord
+/// for an action that can run on a schematic sheet.
+fn reserved_for(spec: &ShortcutSpec, key: &str, windows: bool) -> bool {
+    is_reserved_on(key, windows) || (matches!(spec.scope, Scope::Schematic | Scope::Everywhere) && SCHEMATIC_ZOOM.contains(&key))
 }
 
 fn keys_match_defaults(keys: &[String], defaults: &[&str]) -> bool {
@@ -1272,7 +1481,7 @@ fn keys_value(keys: &[String]) -> Value {
 }
 
 /// Decode one persisted override value (`""`, a single chord string, or an array of chords).
-fn saved_keys(v: &Value) -> Option<Vec<String>> {
+fn saved_keys(spec: &ShortcutSpec, v: &Value, windows: bool) -> Option<Vec<String>> {
     let raw: Vec<&str> = match v {
         Value::String(key) => vec![key.as_str()],
         Value::Array(keys) => keys.iter().filter_map(Value::as_str).filter(|k| !k.is_empty()).take(MAX_KEYS).collect(),
@@ -1287,7 +1496,7 @@ fn saved_keys(v: &Value) -> Option<Vec<String>> {
     }
     let mut keys = Vec::new();
     for key in raw.into_iter().filter(|key| !key.is_empty()) {
-        let Some(canonical) = canonical_key(key).filter(|k| !is_reserved(k)) else {
+        let Some(canonical) = canonical_key(key).filter(|k| !reserved_for(spec, k, windows)) else {
             log::warn!("keymap: invalid or reserved saved shortcut ignored");
             continue;
         };
@@ -1439,7 +1648,9 @@ pub fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
             }
             let raw = *modifiers;
             let modifiers = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
-            Some(ChordKey { key: *key, pressed: *pressed, repeat: *repeat, raw, modifiers })
+            // A consumed AltRight transition is kept as a repeat event only for AltGr history.
+            let pressed = *pressed && !(*repeat && *key == egui::Key::AltRight);
+            Some(ChordKey { key: *key, pressed, repeat: *repeat, raw, modifiers })
         })
         .collect()
 }
@@ -1701,7 +1912,7 @@ mod tests {
         assert_eq!(km.clear(SCHEMATIC_DRAW_WIRE), Ok(()));
         assert_eq!(km.keys(SCHEMATIC_DRAW_WIRE), Vec::<String>::new());
         assert!(km.custom.contains_key(SCHEMATIC_DRAW_WIRE));
-        km.reset(SCHEMATIC_DRAW_WIRE);
+        assert_eq!(km.reset(SCHEMATIC_DRAW_WIRE), Ok(()));
         assert_eq!(km.keys(SCHEMATIC_DRAW_WIRE), vec!["W"]);
         assert!(!km.custom.contains_key(SCHEMATIC_DRAW_WIRE));
 
@@ -1905,6 +2116,13 @@ mod tests {
                 }
             }
         }
+        // No editable default is a Windows clipboard alias or, for actions that run on a sheet, a
+        // fixed schematic zoom chord.
+        for spec in SHORTCUTS.iter().filter(|spec| spec.editable) {
+            for key in spec.defaults {
+                assert!(!reserved_for(spec, key, true), "editable default {} is reserved for it: {key}", spec.id);
+            }
+        }
         // wasm32 omits desktop-only entries cleanly.
         assert!(entries_in_section_for_browser("File", true).all(|s| !s.desktop_only));
         assert!(entries_in_section_for_browser("Assistant", true).next().is_none());
@@ -2008,5 +2226,235 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         assert_eq!(rec.update_on(&multi, false), Recording::MultipleKeys);
+    }
+
+    fn pressed(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }
+    }
+
+    fn input_with(events: Vec<egui::Event>) -> egui::InputState {
+        let mut input = egui::InputState::default();
+        input.events = events;
+        input
+    }
+
+    const CTRL: egui::Modifiers = egui::Modifiers { ctrl: true, command: true, alt: false, shift: false, mac_cmd: false };
+    const CTRL_SHIFT: egui::Modifiers = egui::Modifiers { ctrl: true, command: true, alt: false, shift: true, mac_cmd: false };
+
+    #[test]
+    fn windows_clipboard_aliases_are_reserved_only_on_windows() {
+        for key in WINDOWS_RESERVED {
+            assert_eq!(canonical_key(key).as_deref(), Some(*key));
+            assert!(is_reserved_on(key, true), "{key} must be reserved on Windows");
+            assert!(!is_reserved_on(key, false), "{key} must stay bindable elsewhere");
+        }
+        // Every modifier combination the adapter's predicates match (`shift && Delete`,
+        // `ctrl && Insert`, `shift && Insert`) is an alias, not just the three base chords.
+        let aliases = [
+            "Shift+Delete",
+            "Ctrl+Shift+Delete",
+            "Alt+Shift+Delete",
+            "Ctrl+Alt+Shift+Delete",
+            "Ctrl+Insert",
+            "Ctrl+Shift+Insert",
+            "Ctrl+Alt+Insert",
+            "Ctrl+Alt+Shift+Insert",
+            "Shift+Insert",
+            "Alt+Shift+Insert",
+        ];
+        for key in aliases {
+            assert_eq!(canonical_key(key).as_deref(), Some(key));
+            assert!(is_reserved_on(key, true), "{key} must be reserved on Windows");
+            assert!(!is_reserved_on(key, false), "{key} must stay bindable elsewhere");
+        }
+        // Chords the adapter leaves as key events stay bindable on Windows too.
+        for key in ["Insert", "Alt+Insert", "Ctrl+Delete", "Alt+Delete", "Ctrl+Alt+Delete"] {
+            assert_eq!(canonical_key(key).as_deref(), Some(key));
+            assert!(!is_reserved_on(key, true), "{key} must stay bindable on Windows");
+        }
+        let saved = json!({ FILE_PREFERENCES: "Shift+Delete", SCHEMATIC_DRAW_WIRE: "Ctrl+Insert", BOARD_ROUTE: "Shift+Insert" });
+        let extended = json!({ FILE_PREFERENCES: "Ctrl+Shift+Delete", SCHEMATIC_DRAW_WIRE: "Ctrl+Alt+Insert", BOARD_ROUTE: "Alt+Shift+Insert" });
+        assert!(Keymap::load_on(&extended, true).custom.is_empty());
+        assert_eq!(Keymap::load_on(&extended, false).keys(FILE_PREFERENCES), vec!["Ctrl+Shift+Delete"]);
+        assert!(Keymap::load_on(&saved, true).custom.is_empty());
+        let elsewhere = Keymap::load_on(&saved, false);
+        assert_eq!(elsewhere.keys(FILE_PREFERENCES), vec!["Shift+Delete"]);
+        assert_eq!(elsewhere.keys(SCHEMATIC_DRAW_WIRE), vec!["Ctrl+Insert"]);
+        assert_eq!(elsewhere.keys(BOARD_ROUTE), vec!["Shift+Insert"]);
+        let mut km = Keymap::default();
+        let bound = km.bind(FILE_PREFERENCES, "Shift+Delete", false);
+        if cfg!(target_os = "windows") {
+            assert_eq!(bound, Err(BindError::Reserved("Shift+Delete".to_owned())));
+        } else {
+            assert_eq!(bound, Ok(()));
+        }
+    }
+
+    #[test]
+    fn schematic_zoom_chords_are_refused_for_actions_that_run_on_a_sheet() {
+        let mut km = Keymap::default();
+        for key in SCHEMATIC_ZOOM {
+            assert_eq!(canonical_key(key).as_deref(), Some(*key));
+            for id in [SCHEMATIC_DRAW_WIRE, VIEW_GRID_FINER, FILE_PREFERENCES] {
+                assert_eq!(km.bind(id, key, true), Err(BindError::Reserved((*key).to_owned())), "{id} on {key}");
+            }
+            assert!(Keymap::load(&json!({ SCHEMATIC_DRAW_WIRE: key })).custom.is_empty(), "saved {key} must be dropped");
+        }
+        // Board and library editor actions never run on a sheet and may use them.
+        assert_eq!(km.bind(LIBRARY_PLACE_LINE, "Equals", false), Ok(()));
+        assert_eq!(km.bind(BOARD_MEASURE, "Shift+Equals", false), Ok(()));
+        assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
+    }
+
+    #[test]
+    fn loading_rejects_exact_conflicts_and_keeps_explicit_transfers() {
+        // A saved override duplicating an uncleared binding is dropped, whichever comes first.
+        let flip_on_r = Keymap::load(&json!({ BOARD_FLIP: "R" }));
+        assert!(flip_on_r.custom.is_empty());
+        assert_eq!(flip_on_r.commands_for("R"), vec![SCHEMATIC_ROTATE, BOARD_ROTATE_CCW, LIBRARY_ROTATE_CCW]);
+        assert!(Keymap::load(&json!({ BOARD_ROTATE_CCW: "F" })).custom.is_empty());
+        // An Everywhere override conflicts with each workspace holder.
+        assert!(Keymap::load(&json!({ VIEW_GRID_FINER: "M" })).custom.is_empty());
+        // Only the conflicting override goes; a valid one beside it stays.
+        let mixed = Keymap::load(&json!({ BOARD_FLIP: "R", BOARD_ROUTE: "J" }));
+        assert_eq!(mixed.keys(BOARD_FLIP), vec!["F"]);
+        assert_eq!(mixed.keys(BOARD_ROUTE), vec!["J"]);
+        // Cleared, swapped, and other-workspace bindings are valid transfers.
+        let transfer = Keymap::load(&json!({ BOARD_FLIP: "R", BOARD_ROTATE_CCW: "" }));
+        assert_eq!(transfer.keys(BOARD_FLIP), vec!["R"]);
+        assert!(transfer.keys(BOARD_ROTATE_CCW).is_empty());
+        let swap = Keymap::load(&json!({ BOARD_FLIP: "R", BOARD_ROTATE_CCW: "F" }));
+        assert_eq!((swap.keys(BOARD_FLIP), swap.keys(BOARD_ROTATE_CCW)), (vec!["R".to_owned()], vec!["F".to_owned()]));
+        assert_eq!(Keymap::load(&json!({ SCHEMATIC_ADD_SYMBOL: "F" })).keys(SCHEMATIC_ADD_SYMBOL), vec!["F"]);
+        // A replace transfer made through `bind` survives a save/load round trip.
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(BOARD_FLIP, "R", true), Ok(()));
+        assert_eq!(Keymap::parse(&km.to_text()), km);
+    }
+
+    #[test]
+    fn reset_refuses_a_default_now_held_by_another_action() {
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(BOARD_FLIP, "R", true), Ok(()));
+        let transferred = km.clone();
+        assert_eq!(km.reset(BOARD_ROTATE_CCW), Err(BindError::Conflict { key: "R".to_owned(), holders: vec![BOARD_FLIP] }));
+        assert_eq!(km, transferred);
+        // Free defaults reset normally, which then frees R for Rotate Counterclockwise.
+        assert_eq!(km.reset(BOARD_FLIP), Ok(()));
+        assert_eq!(km.keys(BOARD_FLIP), vec!["F"]);
+        assert_eq!(km.reset(BOARD_ROTATE_CCW), Ok(()));
+        assert_eq!(km, Keymap::default());
+        assert_eq!(km.reset("nonexistent.action"), Err(BindError::UnknownAction("nonexistent.action".to_owned())));
+    }
+
+    #[test]
+    fn macos_physical_control_never_matches_command_bindings() {
+        let km = Keymap::default();
+        let control = egui::Modifiers { ctrl: true, ..egui::Modifiers::NONE };
+        let command = egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE };
+        let consume = |km: &Keymap, id: &str, key: egui::Key, mods: egui::Modifiers, mac: bool| {
+            km.consume_with(&mut input_with(vec![pressed(key, mods)]), id, ConsumeOptions { windows: false, mac, ..ConsumeOptions::new(&[]) })
+        };
+        assert!(!consume(&km, FILE_QUIT, egui::Key::Q, control, true), "Control+Q must not quit on macOS");
+        assert!(consume(&km, FILE_QUIT, egui::Key::Q, command, true), "Command+Q quits on macOS");
+        assert!(!consume(&km, EDIT_REDO, egui::Key::Z, egui::Modifiers { shift: true, ..control }, true));
+        // Windows and Linux report Control as ctrl + command and keep matching.
+        assert!(consume(&km, FILE_QUIT, egui::Key::Q, CTRL, false));
+        // Control + Command matches an explicit Ctrl+Cmd binding on macOS.
+        let mut both = Keymap::default();
+        assert_eq!(both.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+Cmd+K", false), Ok(()));
+        assert!(consume(&both, SCHEMATIC_DRAW_WIRE, egui::Key::K, egui::Modifiers { ctrl: true, ..command }, true));
+        // Saved spelling stays portable.
+        assert_eq!(canonical_key("cmd+q").as_deref(), Some("Ctrl+Q"));
+        // Modifier-tolerant library keys still accept an extra physical Control on macOS.
+        assert!(km.matches_key_event_with(LIBRARY_MOVE, egui::Key::M, control, MatchMode::AnyModifier, &[], true));
+        assert!(!km.matches_key_event_with(LIBRARY_MOVE, egui::Key::M, control, MatchMode::Exact, &[], true));
+    }
+
+    #[test]
+    fn routing_ctrl_bypass_yields_to_logical_command_bindings() {
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(BOARD_BACK_LAYER, "J", false), Ok(()));
+        assert_eq!(km.bind(VIEW_SWITCH_UNITS, "Ctrl+J", false), Ok(()));
+        let mut input = input_with(vec![pressed(egui::Key::J, CTRL_SHIFT)]);
+        assert!(!km.consume_in_input_on(&mut input, BOARD_BACK_LAYER, false, true, &[]));
+        assert_eq!(input.events.len(), 1);
+        assert!(km.consume_in_input_on(&mut input, VIEW_SWITCH_UNITS, false, false, &[]));
+        // A chord no action accepts keeps the bypass.
+        let mut input = input_with(vec![pressed(egui::Key::J, CTRL_SHIFT)]);
+        let mut alone = Keymap::default();
+        assert_eq!(alone.bind(BOARD_BACK_LAYER, "J", false), Ok(()));
+        assert!(alone.consume_in_input_on(&mut input, BOARD_BACK_LAYER, false, true, &[]), "unclaimed Ctrl+Shift+J still bypasses");
+        let mut input = input_with(vec![pressed(egui::Key::PageUp, CTRL)]);
+        assert!(Keymap::default().consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true, &[]));
+    }
+
+    #[test]
+    fn consuming_altright_keeps_altgr_history_for_earlier_keys() {
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "Alt", false), Ok(()));
+        assert_eq!(km.bind(SCHEMATIC_ADD_TEXT, "Ctrl+Alt+Q", false), Ok(()));
+        let mut input = input_with(vec![pressed(egui::Key::Q, egui::Modifiers::NONE), pressed(egui::Key::AltRight, egui::Modifiers::NONE)]);
+        input.keys_down.insert(egui::Key::AltRight);
+        assert!(km.consume_in_input_on(&mut input, SCHEMATIC_DRAW_WIRE, true, false, &[]));
+        // The transition stays for history but can never fire again.
+        assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_DRAW_WIRE, true, false, &[]));
+        let keys = chord_keys_on(&input, true);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(key_name(keys[0].key, keys[0].modifiers), "Q", "the earlier Q stays plain");
+        assert!(!keys[1].pressed);
+        assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_ADD_TEXT, true, false, &[]));
+        assert!(!km.matches_with_mode_on(SCHEMATIC_DRAW_WIRE, &input, MatchMode::Logical, true));
+    }
+
+    #[test]
+    fn typing_keeps_text_producing_chords_with_the_editor() {
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(ASSISTANT_NEW_CHAT, "J", false), Ok(()));
+        let typing = |km: &Keymap, mods: egui::Modifiers, key: egui::Key, windows: bool, altgr: bool| {
+            let mut events = vec![pressed(key, mods)];
+            if altgr {
+                events.insert(0, pressed(egui::Key::AltRight, egui::Modifiers::NONE));
+            }
+            let mut input = input_with(events);
+            km.consume_with(&mut input, ASSISTANT_NEW_CHAT, ConsumeOptions { windows, mac: false, command_only: true, ..ConsumeOptions::new(&[]) })
+        };
+        assert!(!typing(&km, egui::Modifiers::NONE, egui::Key::J, false, false), "plain J stays in the draft");
+        assert!(!typing(&km, egui::Modifiers::SHIFT, egui::Key::J, false, false), "Shift+J stays in the draft");
+        let mut input = input_with(vec![pressed(egui::Key::J, egui::Modifiers::NONE)]);
+        assert!(km.consume_in_input_on(&mut input, ASSISTANT_NEW_CHAT, false, false, &[]), "plain J works when not typing");
+        // Command chords still work while typing; AltGr chords produce text and do not.
+        let mut command = Keymap::default();
+        assert!(typing(&command, CTRL_SHIFT, egui::Key::L, false, false));
+        assert_eq!(command.bind(ASSISTANT_NEW_CHAT, "Ctrl+Alt+J", false), Ok(()));
+        assert!(!typing(&command, egui::Modifiers::NONE, egui::Key::J, true, true), "AltGr+J types text");
+    }
+
+    #[test]
+    fn definition_editor_publish_alias_ignores_only_inactive_actions() {
+        let inactive = inactive_in_definition_editors();
+        for id in [FILE_NEW, FILE_OPEN, FILE_SAVE_AS, VIEW_SWITCH_UNITS, VIEW_GRID_FINER, VIEW_GRID_COARSER, SCHEMATIC_MOVE, BOARD_VIA] {
+            assert!(inactive.contains(&id), "{id} is inactive in definition editors");
+        }
+        for id in [
+            FILE_SAVE,
+            FILE_PREFERENCES,
+            FILE_COMMAND_SEARCH,
+            FILE_QUIT,
+            EDIT_UNDO,
+            EDIT_REDO,
+            EDIT_DUPLICATE,
+            EDIT_SELECT_ALL,
+            ASSISTANT_TOGGLE,
+            LIBRARY_MOVE,
+        ] {
+            assert!(!inactive.contains(&id), "{id} runs in definition editors");
+        }
+        let mut open = Keymap::default();
+        assert_eq!(open.bind(FILE_OPEN, "Ctrl+Shift+S", true), Ok(()));
+        assert!(open.matches_key_event_ignoring(FILE_SAVE, egui::Key::S, CTRL_SHIFT, &inactive), "inactive Open does not block Publish");
+        let mut preferences = Keymap::default();
+        assert_eq!(preferences.bind(FILE_PREFERENCES, "Ctrl+Shift+S", true), Ok(()));
+        assert!(!preferences.matches_key_event_ignoring(FILE_SAVE, egui::Key::S, CTRL_SHIFT, &inactive), "active Preferences keeps its chord");
     }
 }
