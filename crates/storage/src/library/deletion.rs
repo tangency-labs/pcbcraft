@@ -640,36 +640,39 @@ mod tests {
             assert!(!root.join(path).exists());
         }
     }
-    /// Symbol deletion on Windows (#707) follows the same path as part deletion: through a
-    /// UNC path with no Recycle Bin every symbol revision is restored with a clear error, and
-    /// through the local path both revisions go to the real Recycle Bin as one recovery
+    /// Symbol and footprint deletion on Windows (#707) follow the same path as part deletion:
+    /// through a UNC path with no Recycle Bin every revision is restored with a clear error,
+    /// and through the local path both revisions go to the real Recycle Bin as one recovery
     /// library while the unrelated part stays. Run on demand:
     /// `cargo test -p pcbcraft-storage -- --ignored windows_recycle_bin`. Needs `\\localhost\C$`.
     #[cfg(windows)]
     #[test]
     #[ignore = r"uses the real Recycle Bin and the administrative share \\localhost\C$"]
-    fn windows_recycle_bin_or_restored_symbol_records() {
-        let (_temp, root, symbol, _) = symbol_fixture(false);
-        let before = super::super::read_documents(&root).unwrap().0;
-        let local = root.to_str().unwrap();
-        let unc = PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
-        let plan = prepare(&unc, &symbol).unwrap();
-        assert_eq!(plan.removal.files.len(), 2);
-        let error = execute(&unc, &plan).unwrap_err();
-        assert!(error.contains("Recycle Bin") && error.contains("restored"), "{error}");
-        assert_eq!(super::super::read_documents(&root).unwrap().0, before);
-        let recovery = std::fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(RECOVERY_PREFIX))
-            .unwrap();
-        std::fs::rename(recovery, root.parent().unwrap().join("retained-recovery")).unwrap();
-        let plan = prepare(&root, &symbol).unwrap();
-        let after = execute(&root, &plan).unwrap();
-        assert!(after.items().iter().all(|item| item.key.kind != pcbcraft_engine::library::sources::Kind::Symbol));
-        assert_eq!(after.items().len(), 1);
-        for path in &plan.removal.files {
-            assert!(!root.join(path).exists());
+    fn windows_recycle_bin_or_restored_definition_records() {
+        // `_temp` outlives the loop body, so both plans close their directory handles before the
+        // fixture folder is removed; Windows refuses to remove a folder that is still open.
+        for (_temp, root, definition) in [symbol_fixture(false), footprint_fixture(None)].map(|(temp, root, key, _)| (temp, root, key)) {
+            let before = super::super::read_documents(&root).unwrap().0;
+            let local = root.to_str().unwrap();
+            let unc = PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
+            let plan = prepare(&unc, &definition).unwrap();
+            assert_eq!(plan.removal.files.len(), 2);
+            let error = execute(&unc, &plan).unwrap_err();
+            assert!(error.contains("Recycle Bin") && error.contains("restored"), "{:?}: {error}", definition.kind);
+            assert_eq!(super::super::read_documents(&root).unwrap().0, before);
+            let recovery = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(RECOVERY_PREFIX))
+                .unwrap();
+            std::fs::rename(recovery, root.parent().unwrap().join("retained-recovery")).unwrap();
+            let plan = prepare(&root, &definition).unwrap();
+            let after = execute(&root, &plan).unwrap();
+            assert!(after.items().iter().all(|item| item.key.kind != definition.kind));
+            assert_eq!(after.items().len(), 1);
+            for path in &plan.removal.files {
+                assert!(!root.join(path).exists());
+            }
         }
     }
     /// Exercise the real Linux trash adapter using only a test-owned isolated XDG trash folder.
@@ -834,5 +837,91 @@ mod tests {
         assert!(catalog.item_removal("local", &clean_symbol).unwrap_err().contains("referenced by parts"));
         // Disk preparation sees only its own folder, so the catalog check is what blocks here.
         assert!(prepare(&clean_root, &clean_symbol).is_ok());
+    }
+    /// Publish two revisions of one original footprint and a generic part named "Uses the
+    /// footprint". With `package` the part has one package using that footprint revision;
+    /// otherwise it has none. Returns the footprint and part keys.
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn footprint_fixture(package: Option<u32>) -> (tempfile::TempDir, PathBuf, Key, Key) {
+        use pcbcraft_engine::authoring::{Item, Kind as EditorKind, publishing::prepare as prepare_item};
+        use pcbcraft_engine::library::{parts::Package, sources::Kind};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let manifest = pcbcraft_engine::authoring::publishing::new_library("footprint-delete", "Footprint delete", "MIT OR Apache-2.0").unwrap();
+        super::super::publishing::create(&root, &manifest).unwrap();
+        let on_disk = || super::super::load(&root).unwrap();
+        let item = Arc::new(Item::new(EditorKind::Footprint).unwrap());
+        for latest in [0, 1] {
+            let prepared = prepare_item(item.clone(), &manifest, latest, Some(latest), false).unwrap().in_library(&on_disk()).unwrap();
+            super::super::publishing::publish(&root, &prepared).unwrap();
+        }
+        let footprint = on_disk().items().iter().find(|item| item.key.kind == Kind::Footprint && item.key.revision == 2).unwrap().key.clone();
+        let mut catalog = Catalog::bundled();
+        catalog.install("local", Arc::new(on_disk())).unwrap();
+        let mut record = Record::new_part(None).unwrap();
+        let Record::Part(part) = &mut record else { panic!() };
+        part.name = "Uses the footprint".into();
+        if let Some(revision) = package {
+            let used = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision };
+            part.packages.insert(
+                "default".into(),
+                Package { name: "Default".into(), footprint: used, mapping: Default::default(), unconnected_pads: Vec::new() },
+            );
+        }
+        let part = Session::new(record, false).unwrap().prepare(&catalog, &manifest, 0, false, false).unwrap().in_library(&on_disk()).unwrap();
+        super::super::publishing::publish(&root, &part).unwrap();
+        let r = part.reference();
+        (temp, root, footprint, Key { library: r.library, id: r.id, revision: r.revision, kind: Kind::Part })
+    }
+    /// An unreferenced footprint is removed with all its revisions; the part stays (#707).
+    #[test]
+    fn unreferenced_footprint_deletion_removes_every_revision() {
+        let (_temp, root, footprint, part) = footprint_fixture(None);
+        let plan = prepare(&root, &footprint).unwrap();
+        assert_eq!(plan.removal.files.len(), 2);
+        assert_eq!(plan.removal.noun(), "footprint");
+        let after = execute_with(&root, &plan, |archive| std::fs::remove_dir_all(archive).map_err(|e| e.to_string())).unwrap();
+        assert!(after.items().iter().all(|item| item.key.id != footprint.id || item.key.kind != footprint.kind));
+        assert!(after.items().iter().any(|item| item.key == part));
+    }
+    /// A part whose package uses either revision of the footprint blocks its deletion and is
+    /// named in the error; nothing is moved (#707).
+    #[test]
+    fn part_packages_block_footprint_deletion() {
+        for revision in [1, 2] {
+            let (_temp, root, footprint, _) = footprint_fixture(Some(revision));
+            let before = super::super::read_documents(&root).unwrap().0;
+            let error = prepare(&root, &footprint).unwrap_err();
+            assert!(error.contains("used by part packages") && error.contains("Uses the footprint"), "r{revision}: {error}");
+            assert_eq!(super::super::read_documents(&root).unwrap().0, before);
+        }
+    }
+    /// A part in another loaded library with a package using the footprint blocks deletion in
+    /// the catalog check, although the footprint's own folder has no such part (#707).
+    #[test]
+    #[allow(clippy::panic)]
+    fn part_packages_in_another_loaded_library_block_footprint_deletion() {
+        use pcbcraft_engine::library::parts::Package;
+        let (temp, root, footprint, _) = footprint_fixture(None);
+        let mut catalog = Catalog::bundled();
+        catalog.install("local", Arc::new(super::super::load(&root).unwrap())).unwrap();
+        let removal = catalog.item_removal("local", &footprint).unwrap();
+        let manifest = pcbcraft_engine::authoring::publishing::new_library("other-footprint-user", "Other", "MIT OR Apache-2.0").unwrap();
+        let other = temp.path().join("other");
+        super::super::publishing::create(&other, &manifest).unwrap();
+        let mut record = Record::new_part(None).unwrap();
+        let Record::Part(part) = &mut record else { panic!() };
+        part.name = "Packages the footprint".into();
+        let used = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: 1 };
+        part.packages
+            .insert("default".into(), Package { name: "Default".into(), footprint: used, mapping: Default::default(), unconnected_pads: Vec::new() });
+        let publication = Session::new(record, false).unwrap().prepare(&catalog, &manifest, 0, false, false).unwrap();
+        super::super::publishing::publish(&other, &publication).unwrap();
+        catalog.install("other", Arc::new(super::super::load(&other).unwrap())).unwrap();
+        let error = catalog.check_item_removal(&removal).unwrap_err();
+        assert!(error.contains("Packages the footprint") && error.contains("other-footprint-user"), "{error}");
+        assert!(catalog.item_removal("local", &footprint).unwrap_err().contains("used by part packages"));
+        // Disk preparation sees only its own folder, so the catalog check is what blocks here.
+        assert!(prepare(&root, &footprint).is_ok());
     }
 }

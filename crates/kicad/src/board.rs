@@ -637,7 +637,15 @@ fn is_annotation_layer(layer: &str) -> bool {
     is_user_artwork_layer(layer) || is_fabrication_artwork_layer(layer)
 }
 
+/// The most corners a filled footprint silkscreen polygon may have, matching board silkscreen
+/// polygons. Other footprint polygons have at most 64.
+const MAX_FILLED_SILK_POINTS: usize = 2048;
+
 /// Decode supported footprint geometry and literal user-layer text.
+///
+/// Fill is read on annotation, process, outer copper and silkscreen layers; a fill elsewhere,
+/// an unsupported shape or a polygon outside its corner limit returns `None` so the caller can
+/// report the omission.
 fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     let layer = required_word(node, "layer").ok()?.to_owned();
     if node.head() == Some("dimension") && is_annotation_layer(&layer) {
@@ -650,7 +658,13 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     }
     let filled = match optional_word(node, "fill").ok()? {
         None | Some("none" | "no") => false,
-        Some("solid" | "yes") if is_annotation_layer(&layer) || is_process_artwork_layer(&layer) || matches!(layer.as_str(), "F.Cu" | "B.Cu") => true,
+        Some("solid" | "yes")
+            if is_annotation_layer(&layer)
+                || is_process_artwork_layer(&layer)
+                || matches!(layer.as_str(), "F.Cu" | "B.Cu" | "F.SilkS" | "B.SilkS") =>
+        {
+            true
+        }
         _ => return None,
     };
     let at = |key| node.child(key).and_then(point);
@@ -660,8 +674,14 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
         "fp_circle" => ArtworkShape::Circle(at("center")?, at("end")?),
         "fp_arc" => ArtworkShape::Arc(at("start")?, at("mid")?, at("end")?),
         "fp_poly" => {
-            let points = node.child("pts")?.all("xy").take(65).map(point).collect::<Option<Vec<_>>>()?;
-            if !(3..=64).contains(&points.len()) {
+            // Filled silkscreen, as logos are drawn, may reach the board silkscreen polygon limit.
+            let limit = if filled && matches!(layer.as_str(), "F.SilkS" | "B.SilkS") { MAX_FILLED_SILK_POINTS } else { 64 };
+            // A repeated closing corner doesn't count against the limit.
+            let mut points = node.child("pts")?.all("xy").take(limit + 2).map(point).collect::<Option<Vec<_>>>()?;
+            if points.len() > 3 && points.first() == points.last() {
+                points.pop();
+            }
+            if !(3..=limit).contains(&points.len()) {
                 return None;
             }
             ArtworkShape::Polygon(points)

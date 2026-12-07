@@ -200,15 +200,17 @@ DRC: no new violations, and connectivity is unchanged except for the routed net.
 These need their own design before implementation. They are listed so the
 ribbon's planned entries and the editor guide have a stated destination.
 
-- **Differential pairs and length tuning** (Layout › Route › Pair, Layout › Route › Tune) need
-  net-registry pairs and length rules from slice 2. Pairs reference two net IDs,
-  never name suffixes.
+- **Differential routing and length tuning** (Layout › Route › Pair, Layout › Route › Tune)
+  are still planned. [Authored pair records](../pcb/net-class-editor.md#differential-pairs)
+  identify members by persistent net IDs and do not enforce routing or length rules.
 - **Circular tracks and teardrops:** native [circular track records](../pcb/circular-copper-records.md)
   support storage, connectivity, clearance queries, DRC, zone refill, view-only
   rendering and native Gerber export; curved routing and canvas editing remain
   separate work. [Straight via teardrop intents](../pcb/teardrop-records.md)
-  are available through shared commands; teardrop rendering, manufacturing
-  support, DRC and automatic teardrop regeneration remain separate work.
+  are available through shared commands; native track and via edits regenerate
+  straight-via teardrops in the same transaction, and browser copper edits refuse
+  active teardrops. Teardrop rendering, manufacturing output and board DRC remain
+  separate work.
 - **Blind, buried and micro vias** need layer spans checked against the stackup
   and drill pairs in the Excellon output.
 - **Board text** on copper and silkscreen needs independently
@@ -221,9 +223,10 @@ ribbon's planned entries and the editor guide have a stated destination.
   from the current selection, but leaves them visible and listed in project
   inspection. Footprint lock authoring and locks for zones and board graphics
   are not available yet.
-- **Assembly outputs (rest of #59):** placement (centroid) files and a bill of materials,
-  added as more files in **Manufacture › Fabrication › Output Setup** from the board's footprints and
-  sides.
+- **Assembly outputs (rest of #59):** the [BOM and placement files](../manufacturing/bom-and-placement.md)
+  are exported from the **Analyze → Reports → BOM** table, for Base or a named
+  [assembly variant](../manufacturing/bom-and-placement.md#assembly-variants); assembly profiles in the
+  placement file remain open.
 - **Pad-level selection:** selecting and cross-probing one pad and its net
   between the schematic and the board.
 
