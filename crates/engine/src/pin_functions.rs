@@ -177,7 +177,7 @@ impl Session {
             // Both paths must reject a candidate that the native writer cannot save.
             // Reuse its exact size checks, including JSON escaping and the aggregate limit.
             let project = Arc::new(project);
-            crate::persistence::encode_documents(project.clone()).map_err(CommandError::InvalidParams)?;
+            crate::persistence::check_documents(project.clone()).map_err(CommandError::InvalidParams)?;
             if !dry_run {
                 // This edit owns no identity or topology; no general edit preparation is needed.
                 self.publish_change(project, self.revision);

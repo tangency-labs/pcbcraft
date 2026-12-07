@@ -34,7 +34,7 @@ const VARIANT: Param = Param {
 pub(crate) const BOM_COMMAND: Command = Command {
     id: BOM,
     title: "List BOM",
-    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, a column per custom field, DNP, Component ID and Quantity. Grouped: fitted parts with equal cells share a row with their references and quantity. A variant's fitted choices replace Base do-not-populate. Returns the column headers and rows of cell text without editing.",
+    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, a column per custom field, DNP, Component ID and Quantity. Grouped: fitted parts with equal cells share a row with their references and quantity. A variant's fitted choices replace Base do-not-populate, and its field overrides and substituted parts replace the Base cells of those parts; a variant with substituted parts adds Substitution (mapping-compatible) and Electrical suitability (not verified) columns before DNP. Returns the column headers and rows of cell text without editing.",
     params: &[GROUPED, VARIANT],
 };
 

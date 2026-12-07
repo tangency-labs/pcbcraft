@@ -79,6 +79,17 @@ fn find(metadata: &Metadata, slot: &Slot) -> Option<String> {
 /// :return: the IDs of removed fields, whose saved layouts the caller must drop.
 /// :raises: only when a new field identity cannot be allocated.
 pub(crate) fn fill(metadata: &mut Metadata, previous: Option<&Selection>, next: Option<&Selection>) -> Result<Vec<String>, String> {
+    fill_with(metadata, previous, next, &mut fields::new_id)
+}
+
+/// [`fill`] with the caller's identities for new custom fields; a variant's substituted part
+/// uses fixed ones, so its listed fields are the same each time.
+pub(crate) fn fill_with(
+    metadata: &mut Metadata,
+    previous: Option<&Selection>,
+    next: Option<&Selection>,
+    new_id: &mut dyn FnMut() -> Result<String, String>,
+) -> Result<Vec<String>, String> {
     let old = supplied(previous);
     let new = supplied(next);
     let mut removed = Vec::new();
@@ -103,7 +114,7 @@ pub(crate) fn fill(metadata: &mut Metadata, previous: Option<&Selection>, next: 
         let id = match (id, &slot) {
             (Some(id), _) => id,
             (None, Slot::Standard(id)) => (*id).to_owned(),
-            (None, Slot::Custom(_)) => fields::new_id()?,
+            (None, Slot::Custom(_)) => new_id()?,
         };
         let name = current.map_or_else(|| name.clone(), |field| field.name.clone());
         let before = metadata.fields.insert(id.clone(), Field { name, value: value.clone() });

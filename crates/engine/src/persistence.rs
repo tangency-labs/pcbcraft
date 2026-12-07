@@ -36,6 +36,23 @@ pub use packed::{
     PackedEncoder, PackedProject, decode_legacy_packed, decode_packed, encode_deflated_packed_documents, encode_packed, encode_packed_documents,
 };
 pub use power_migration::migrate_power_markers;
+
+/// Check that the native writer can save `project`, as an edit's pre-check does, leaving out
+/// variant field overrides and substitutions: they have no native storage yet, and only the save
+/// itself refuses them, so other edits stay possible while a variant holds them.
+pub(crate) fn check_documents(project: Arc<Project>) -> Result<(), String> {
+    let project = if project.assembly_variants.iter().any(crate::board::assembly::variants::Variant::has_unsaved_entries) {
+        let mut stripped = Project::clone(&project);
+        for variant in Arc::make_mut(&mut stripped.assembly_variants) {
+            variant.overrides.clear();
+            variant.substitutions.clear();
+        }
+        Arc::new(stripped)
+    } else {
+        project
+    };
+    encode_documents(project).map(|_| ())
+}
 mod retention;
 pub(crate) use power_migration::reject_duplicate_json_keys;
 pub use retention::retain_unchanged_documents;

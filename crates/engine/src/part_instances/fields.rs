@@ -106,8 +106,25 @@ fn ordinal(text: &str) -> Option<u64> {
     text.strip_prefix("component-").and_then(|id| id.parse::<u64>().ok()).filter(|id| *id > 0 && text == format!("component-{id}"))
 }
 
+/// Set a part's Value as a Base edit does, and as a variant's value override is checked: the text
+/// is trimmed; a part whose selection declares a primary quantity parses it with that quantity
+/// and stores the canonical value; the result must be a valid Value. A refusal leaves `part` as
+/// it was only in its value; callers discard the part on error.
+pub(crate) fn typed_value(part: &mut schematic::PartInstance, value: &str) -> Result<(), String> {
+    let mut value = value.trim().to_owned();
+    if value != part.value
+        && let Some(selection) = &mut part.part
+        && let Some(canonical) = selection.set_primary_value(&value)?
+    {
+        value = canonical;
+    }
+    schematic::check_value(&value)?;
+    part.value = value;
+    Ok(())
+}
+
 /// Name the row in a parameter or lookup error, so a table can point at it.
-fn row_error(component: &str, error: CommandError) -> CommandError {
+pub(crate) fn row_error(component: &str, error: CommandError) -> CommandError {
     match error {
         CommandError::InvalidParams(message) => CommandError::InvalidParams(format!("{component}: {message}")),
         CommandError::NotFound(message) => CommandError::NotFound(format!("{component}: {message}")),
@@ -143,7 +160,7 @@ impl Session {
             None
         } else {
             let prepared = self.prepare_change(candidate)?;
-            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+            crate::persistence::check_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
             (params["dry_run"].as_bool() != Some(true)).then_some(prepared)
         };
         let revision = prepared.as_ref().map_or(self.revision, |prepared| (self.revision + 1).max(prepared.highest));
@@ -177,15 +194,7 @@ impl Session {
                 reference.clone_into(&mut part.reference);
             }
             if let Some(value) = &edit.value {
-                let mut value = value.trim().to_owned();
-                if value != part.value
-                    && let Some(selection) = &mut part.part
-                    && let Some(canonical) = selection.set_primary_value(&value).map_err(fail)?
-                {
-                    value = canonical;
-                }
-                schematic::check_value(&value).map_err(fail)?;
-                part.value = value;
+                typed_value(part, value).map_err(fail)?;
             }
             for (key, field) in &edit.fields {
                 match field {

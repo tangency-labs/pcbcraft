@@ -209,7 +209,7 @@ impl Session {
         };
         transaction.apply_to_sheet(JOIN_WIRES, params)?;
         let candidate = self.retain_allocation_watermark(Arc::new(transaction.open_project()?.clone()));
-        crate::persistence::encode_documents(candidate.clone()).map_err(CommandError::InvalidParams)?;
+        crate::persistence::check_documents(candidate.clone()).map_err(CommandError::InvalidParams)?;
         if params["dry_run"].as_bool() != Some(true) {
             // Read the junction at the crossing itself: splitting a bent wire again at a corner can
             // leave the first request wire ending elsewhere.
