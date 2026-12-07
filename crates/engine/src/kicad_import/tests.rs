@@ -1755,3 +1755,53 @@ fn global_label_shapes_import_and_survive_reopen() {
     );
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 }
+
+/// Imports that worked before #1029 still give the same bytes. Each committed fixture, each
+/// committed board with the divider, and a small hierarchy are imported and packed, and the
+/// SHA-256 of each result ("refused" for a refusal) is compared with `fixture_digests.txt`,
+/// recorded from the code before #1029. Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
+/// that record instead; do so only on the code whose output is the reference.
+#[test]
+fn existing_fixtures_import_byte_identical() {
+    use sha2::{Digest, Sha256};
+    let fixture = |name: &str| std::fs::read_to_string(format!("{}/../kicad/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let digest = |result: Result<Imported, CommandError>| match result {
+        Ok(imported) => format!("{:x}", Sha256::digest(crate::persistence::encode_packed(imported.project).unwrap())),
+        Err(_) => "refused".to_owned(),
+    };
+    let mut found = Vec::new();
+    for name in [
+        "divider.kicad_sch",
+        "divider-kicad10.kicad_sch",
+        "exclusions-kicad10.kicad_sch",
+        "jumper-control.kicad_sch",
+        "jumper-kicad10.kicad_sch",
+        "notes-kicad10.kicad_sch",
+        "text-box-corners-kicad8.kicad_sch",
+    ] {
+        found.push(format!("{name} {}", digest(import(&fixture(name), "Fixture"))));
+    }
+    for name in ["board-text.kicad_pcb", "zone-keepout.kicad_pcb"] {
+        let paired = import(&fixture("divider.kicad_sch"), "Fixture").and_then(|schematic| board::import(schematic, &fixture(name)));
+        found.push(format!("divider.kicad_sch+{name} {}", digest(paired)));
+    }
+    // Two sheet symbols showing one child, so every sheet of a hierarchy goes through import.
+    let root = r#"(kicad_sch (uuid "50000000-0000-4000-8000-000000000000")
+        (sheet (uuid "50000000-0000-4000-8000-000000000001") (at 10 20) (size 25 25)
+          (property "Sheetname" "First") (property "Sheetfile" "child.kicad_sch"))
+        (sheet (uuid "50000000-0000-4000-8000-000000000002") (at 50 20) (size 25 25)
+          (property "Sheetname" "Second") (property "Sheetfile" "child.kicad_sch")))"#;
+    let child = r#"(kicad_sch (wire (pts (xy 20 30) (xy 40 30)))
+        (label "Signal" (at 20 30 0) (effects (font (size 1.27 1.27))))
+        (text "Note" (at 20 40 0) (effects (font (size 1.27 1.27)))))"#;
+    let occurrences = hierarchy::load("root.kicad_sch", |file, _| Ok((if file == "root.kicad_sch" { root } else { child }).to_owned()));
+    found.push(format!("hierarchy {}", digest(occurrences.and_then(|occurrences| hierarchy::import(&occurrences, "Fixture")))));
+    let found = found.join("\n") + "\n";
+    let record = concat!(env!("CARGO_MANIFEST_DIR"), "/src/kicad_import/fixture_digests.txt");
+    if std::env::var_os("PCBCRAFT_BLESS_IMPORT_DIGESTS").is_some() {
+        std::fs::write(record, &found).unwrap();
+        return;
+    }
+    let recorded = std::fs::read_to_string(record).unwrap_or_default();
+    assert_eq!(recorded, found, "record the reference with PCBCRAFT_BLESS_IMPORT_DIGESTS=1 on the code before #1029");
+}
