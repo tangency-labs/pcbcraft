@@ -6,7 +6,7 @@
 //! dragged track ends, net-joining refusals and the single Undo step are shared with it.
 use super::{
     drc::placement::{copper_bounds, courtyard_bounds},
-    track::DraggedTracks,
+    transform::PlannedMove,
     view::FootprintView,
 };
 use crate::{CommandError, Project, Session, schematic::Point};
@@ -106,9 +106,10 @@ fn reach(anchor: &Anchor, moved: &Moved, at: Point) -> i128 {
     dx * dx + dy * dy
 }
 
-/// A planned placement: the candidate project (or `None` when the part already sits there), the
-/// track ends that follow its pads, and the report the command answers with.
-pub(crate) type Plan = (Option<Project>, DraggedTracks, Value);
+/// A planned placement: the planned footprint move (its candidate project, or `None` when the
+/// part already sits there, the moved footprint and the track ends that follow its pads), and the
+/// placement report the command answers with.
+pub(crate) type Plan = (PlannedMove, Value);
 
 impl Session {
     /// Plan `pcb.place_near_pad` without publishing it. Resolves the anchor pad and measures the
@@ -171,7 +172,7 @@ impl Session {
             if let Some(board) = params.get("board") {
                 transform["board"] = board.clone();
             }
-            let (next, dragged) = match self.transformed_footprint(&transform) {
+            let planned = match self.transformed_footprint(&transform) {
                 Ok(planned) => planned,
                 Err(error @ (CommandError::StaleRevision { .. } | CommandError::NotFound(_) | CommandError::Unavailable(_))) => return Err(error),
                 Err(CommandError::CopperCollision { blockers }) => {
@@ -187,7 +188,7 @@ impl Session {
                     continue;
                 }
             };
-            let reasons = match &next {
+            let reasons = match &planned.next {
                 Some(next) => next.board_view(target).map(|view| view.placement_conflicts(id)).unwrap_or_default(),
                 None => view.placement_conflicts(id),
             };
@@ -206,7 +207,7 @@ impl Session {
                 "anchor": {"footprint": anchor_id, "pad": anchor.pad},
                 "aligned_pad": moved.aligned_pad.as_ref().map(|(number, _)| number),
             });
-            return Ok((next, dragged, report));
+            return Ok((planned, report));
         }
         Err(CommandError::Unavailable(format!("No free spot next to {} pad {}. {}.", anchor.footprint, anchor.pad, refusals.join(". "))))
     }
