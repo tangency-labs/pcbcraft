@@ -16,6 +16,8 @@ cancelling the form changes no project data.
 | Minimum / maximum via drill | 0.05 / 9.999999 mm | Supported drill-diameter bounds |
 | Preferred track width | 0.25 mm | Initial width for upcoming routes |
 | Preferred via diameter / drill | 0.6 / 0.3 mm | Initial dimensions for upcoming vias |
+| Hole to hole (optional) | Not checked | Minimum drill edge to drill edge distance |
+| Hole to copper (optional) | Not checked | Minimum drill edge to other-net copper distance |
 
 The broad built-in via bounds preserve the existing supported geometry range;
 they are not a fabrication qualification. Preferred dimensions must satisfy all
@@ -26,6 +28,32 @@ Existing and unclassified explicit copper dimensions remain authored geometry,
 so they can be inspected and checked even when they violate a saved limit.
 Changed copper carrying dimensional classes must satisfy its effective hard
 width/via limits. Obstacle clearance enforcement while routing remains separate work.
+
+## Drill spacing
+
+The two optional drill-spacing minimums are unset by default, and an unset rule is
+not checked. On **Board defaults** they are under **Drill spacing**; clear a field to
+stop checking it. `pcb.check_design` and the resumable DRC job report them with their
+own finding kinds. Each finding names both objects, states the measured distance and
+the limit, and marks the middle of the gap. Equality passes.
+
+- **Hole to hole** (`hole_to_hole_nm`, finding `hole_to_hole`) measures between the
+  drill edges of any two drilled holes: vias, plated pad drills and slots, and
+  non-plated holes and slots. Nets do not matter, so two vias of one net are checked
+  too. Holes that overlap or touch always violate it, even at a zero limit. A hole is
+  never compared with itself.
+- **Hole to copper** (`hole_to_copper_nm`, finding `hole_to_copper`) measures from a
+  drill edge to pads, tracks, arcs and vias of another net, or of no net, on every
+  copper layer, including inner layers where the hole has no land. The hole's own
+  lands and barrel are excluded, and so is copper on the same physical copper island
+  or the same single resolved net as them. A non-plated hole has no net, so all copper
+  near it is measured.
+
+Holes use their finished drill: a post-machined hole is measured at its drill, not its
+counterbore or countersink. Filled zone copper is not measured by these rules; the zone
+fill keeps its clearance to pads and vias, and copper clearance checks the fill. Net
+classes, per-hole-type or inner/outer values, router and via-placement enforcement are
+not part of this slice (#906).
 
 ## Resolution and commands
 
@@ -38,13 +66,21 @@ board supplies the scope. DRC reports the values and sources it actually used.
 `pcb.set_rules` requires `board`, `expected_revision` and `rules`. The latter is
 a complete object containing the eight `LIMIT_FIELDS` and three
 `PREFERENCE_FIELDS` listed by command discovery, or explicit `null` to remove
-authored defaults. The form's **Use built-in defaults** performs that reset.
+authored defaults. The optional `hole_spacing` parameter holds the drill-spacing
+minimums `hole_to_hole_nm` and `hole_to_copper_nm`, integer nanometres from 0 to the
+board coordinate range. A given `hole_spacing` replaces both: an omitted field (or
+`{}`) leaves that rule unchecked, and explicit `null` fields are refused. Omitting the
+parameter keeps the saved drill-spacing rules, so clients that only send `rules` do
+not clear them; `rules: null` removes them with the other defaults, and refuses a
+nonempty `hole_spacing`. Inspection and DRC reports carry the set minimums in a
+separate `hole_spacing` object, omitted when neither is set. The form's **Use built-in defaults** performs that reset.
 Changing values retains the saved rule UUID; identical values and repeated resets
 do not create history steps. Changes are atomic and undoable.
 
 `pcb.check_design` and `Session::clearance_query_with_rules` accept request-local
-hard-limit overrides. On a board with authored defaults, minimums may only
-increase and maximums may only decrease; contradictions are refused. Such an
+hard-limit overrides, including the two hole minimums. On a board with authored
+defaults, minimums may only increase and maximums may only decrease; contradictions
+are refused. A request may enable a hole minimum the board leaves unset. Such an
 override does not change the saved values or routing preferences. Without authored
 defaults, diagnostic thresholds retain the earlier coordinate-range validation,
 even when no legal routing dimensions could satisfy them. Saved defaults still
@@ -76,6 +112,13 @@ including track/via locks. Format 19 requires a valid rule record, older board
 headers reject it, and higher compatible formats permit omission. An explicitly
 null or invalid rule record is refused before adoption. Removing the record
 returns to the format required by the board's remaining data.
+
+The drill-spacing minimums are written as an optional `hole_spacing` object beside
+`values`, only when at least one is set, under the same `pcbcraft-rules/1` record and
+board format; they add no format number. An empty, null or out-of-range
+`hole_spacing` is refused on load. A board whose rules leave them unset keeps its
+exact bytes. Builds older than this field refuse a record that sets them as an
+unknown field rather than dropping it.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte
 through the codec. Clearing authored rules rewrites the board document and can

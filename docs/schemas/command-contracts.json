@@ -5145,6 +5145,16 @@
             "minimum": 0,
             "type": "integer"
           },
+          "hole_to_copper_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hole_to_hole_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "max_via_diameter_nm": {
             "maximum": 987300000,
             "minimum": 0,
@@ -9094,6 +9104,35 @@
           "y_nm",
           "expected_revision"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.placement_report": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "footprints": {
+            "items": {
+              "pattern": "^footprint-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -14974,6 +15013,22 @@
             "minimum": 0,
             "type": "integer"
           },
+          "hole_spacing": {
+            "additionalProperties": false,
+            "properties": {
+              "hole_to_copper_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "hole_to_hole_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
           "rules": {
             "oneOf": [
               {
@@ -20134,6 +20189,34 @@
         },
         "required": [
           "document"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_delete_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "phase": {
+            "enum": [
+              "prepare",
+              "confirm",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "token": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
         ],
         "type": "object"
       },
