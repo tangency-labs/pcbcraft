@@ -2949,7 +2949,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EDIT_OUTLINE_CORNERS,
         title: "Edit Outline Corners",
-        summary: "Apply a corner treatment (chamfer or fillet) to selected corners or every straight corner of one closed outline drawing. Chamfers produce straight segments and fillets use exact circular-arc drawing edges in one undo step; dry_run previews before and after geometry without changing history.",
+        summary: "Chamfer or fillet corners of a closed outline drawing. Applies to selected corners or every straight corner; chamfers produce straight segments and fillets use exact circular-arc drawing edges in one undo step; dry_run previews before and after geometry without changing history.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
