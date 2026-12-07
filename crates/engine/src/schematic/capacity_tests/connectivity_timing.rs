@@ -71,6 +71,7 @@ fn fixture() -> Result<(Arc<Project>, Branch), Box<dyn Error>> {
                             id: high,
                             name: format!("N{num}"),
                             style: net_labels::Style::Local,
+                            shape: None,
                             at,
                             rotation: 0,
                             text: None,

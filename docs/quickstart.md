@@ -358,7 +358,7 @@ The name appears above the outline. Drag the body/name to move the sheet, or
 select it and drag a corner handle to resize; **Esc** cancels an active gesture.
 Place a hierarchical label with **H** or **Sheets → Hierarchical label**, enter its name and direction, then
 connect its pointed anchor with **W**. A matching sheet pin appears automatically
-on the parent symbol. Names and directions stay synchronized when you edit the
+on the parent symbol; click it to select it, drag it to move it along the sheet outline. Names and directions stay synchronized when you edit the
 label with **E** or its context menu. The Browser shows the same nesting in
 schematic and PCB workspaces. See [hierarchical sheets](schematic/hierarchical-sheets.md).
 See [arrangements](design/board-workspace-plan.md#named-arrangements-and-reopening-a-project)
@@ -499,7 +499,7 @@ workspace. The workspace picker remains available.
 In the board workspace, Properties shows its stored reference, value, definition
 and unit-aware coordinate readouts.
 
-Use **Layout → Board → Board setup**, or **Board setup…** in Layers, to edit the board.
+Use **Layout → Board → Setup**, or **Board setup…** in Layers, to edit the board.
 Choose any even copper count from 2 through 64; 10- and 12-layer boards are included.
 **Board editor layers** edits names and unused optional layer membership.
 **Physical stackup** edits copper/dielectric thicknesses, tolerance and core/prepreg

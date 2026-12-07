@@ -273,7 +273,7 @@ impl Assistant {
     /// Move the conversation into a native viewport and remember where it was on this run.
     fn show_window(&mut self, ctx: &Context, session: &Session, can_edit: bool, has_document: bool) -> Option<chrome::Action> {
         let title = session.project().map_or_else(|| "Assistant".to_owned(), |p| format!("{} — Assistant", p.name));
-        let mut builder = egui::ViewportBuilder::default().with_title(title).with_min_inner_size([320.0, 320.0]);
+        let mut builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
         if !self.window_placed {
             builder = match self.window_place {
                 Some((position, size)) => builder.with_position(position).with_inner_size(size),

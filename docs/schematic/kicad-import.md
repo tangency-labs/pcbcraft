@@ -108,9 +108,16 @@ paste use the resolved process clearances where the native opening can represent
 them. Unsupported geometry such as curved primitives, disconnected unions, or
 a convex-hull clearance on concave copper stops import with a pad reference.
 
-Board-only logos can carry supported stroke artwork. A footprint with no
-supported pads, holes, artwork or outline paths reports an error with its
-reference.
+Board-only logos can carry supported stroke artwork. Footprint artwork holds
+outlines only, so the filled silkscreen polygons and rectangles of a board-only
+footprint, such as those of KiCad image-converter logos, become
+[board silkscreen polygons](#board-silkscreen) at their placed position. They
+keep their written face and accept a zero stroke, any number of corners up to
+the board drawing limits and non-convex outlines. They no longer move with the
+footprint. The report names the footprint and counts the polygons. A board-only
+footprint left with no supported pads, holes, artwork or outline paths is left
+out and named in the report; the rest of the board imports. Filled silkscreen
+on a footprint that belongs to a schematic part is still left out and reported.
 
 The project library shows pinned items under **Schematic symbols** and **Board
 footprints**. The footprint rows use source package names and list the
@@ -181,12 +188,16 @@ thickness. Multi-sublayer dielectrics, coating details, and manufacturing
 options are reported as omissions. A detailed stack that conflicts with the
 copper layer order is refused. Missing physical dimensions stay unspecified.
 
+### Board silkscreen
+
 Simple board-level silkscreen polygons keep their coordinates, face, fill, and
 supported stroke. A stroke-free polygon with cutouts linked by retraced edges
 becomes simple filled pieces that leave the cutouts clear. If rounding leaves
 a linked contour invalid, the importer can retry after collapsing edges up to
-2 nm long. Successful repairs and unsupported contours appear in the import
-report.
+2 nm long. A filled polygon whose outline is thinner than the 0.01 mm minimum
+keeps its fill without the outline. Successful repairs and unsupported contours
+appear in the import report, which names the footprint for polygons that came
+from one.
 
 Standalone regular stroke text on either silkscreen face imports as editable
 board text, preserving its anchor, rotation, size, justification, and mirror
@@ -261,7 +272,7 @@ file, sheet occurrence, and contact coordinates.
 | Value, Datasheet, Description and other fields; DNP, in-BOM, on-board, exclude-from-simulation and in-position-files flags (each as the placed symbol says) | Value, standard and custom fields, and the part's fitting attributes. Reference and Value retain their visibility, position, size, horizontal alignment, and supported rotation; *in position files: no* becomes *exclude from position files*. The Footprint field is kept as a `KiCad footprint` field; assigning footprints is separate work |
 | Power symbols | Schematic markers whose power terminal joins the global net their Value names. They are excluded from PCB package review and the BOM. In a hierarchy, KiCad 10’s local power symbols use sheet-scoped named anchors. The standalone import reports conversion of a local power symbol to a global one on its single sheet. Power flags (`PWR_FLAG`: a power symbol whose one pin is a power output) only drive KiCad's electrical rules check and are left out, reported; flags sitting on crossings without a dot, so that alone or together they join those wires, refuse the file instead |
 | Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port |
-| Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size |
+| Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size; a global label keeps its [shape](net-labels.md#global-label-shapes), and one with an unknown shape is placed with the plain outline and reported |
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
 | Sheet text and text boxes | [Text notes](../formats/native-project-storage.md#sheet-text-records), one per line, with the source position, quarter-turn rotation, letter height and horizontal alignment. Lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block. A text box's text is anchored inside its margins, or on its centre when centred, and wrapped at spaces to its width; its border is left out. A box written in the older corner form, `(start ...) (end ...)`, imports as KiCad upgrades it: anchored at its start corner and sized to its end corner, in either order. The margins stay on the box's own sides when the box is turned or its size is negative, and default to half the border width plus 0.75 letter heights. Lines longer than 128 characters wrap at spaces; a line that fits keeps its spaces as written. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
 | The paper (`paper`), A4 to A1, landscape or portrait | The sheet's paper and orientation, its top-left corner at the origin the file measures from, so the drawing sits on the paper as in KiCad |
@@ -353,7 +364,7 @@ also what a misplaced pin would leave behind.
 
 Sheet drawings (lines, rectangles, circles, arcs and curves), which native sheets don't hold yet; images
 and tables; text markup and variables, kept as written; custom-field text positions,
-which use the native defaults; global label shapes; alternate (De Morgan) body
+which use the native defaults; alternate (De Morgan) body
 styles that place, name, type and hide their pins like the normal one, and any further
 styles; the alternate (De Morgan) body of a symbol that declares
 `(body_styles demorgan)`, whatever its pins and drawing, reported per symbol as

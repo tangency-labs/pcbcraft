@@ -43,6 +43,25 @@ readable names. A net with authored names uses the UTF-8 bytewise smallest name;
 inspection retains all aliases. This presentation choice does not resolve an
 electrical conflict or change which labels connect.
 
+## Global label shapes
+
+A global label can show which way its signal goes. Its optional shape is
+`input`, `output`, `bidirectional`, `tri_state` or `passive`, the same five
+words as hierarchical label directions. An input tag points at its anchor and
+has a notched far end, like an arrow's tail. An output tag points away from the
+anchor and a bidirectional tag points both ways. A tri-state
+tag adds a bar across its inner end, and a passive tag is square. A global label
+without a shape keeps the plain tag that points at its anchor. Every shape takes
+the same space, so changing it moves nothing. The canvas and the schematic PDF
+draw the same outline.
+
+The shape is drawing only: it never changes which labels connect, and ERC does
+not check it. Local and bus labels have no shape. KiCad import keeps the shape
+of each global label. Set it with `shape` on `schematic.place_net_label` or
+`schematic.set_net_label`, or clear it with `"shape": null`. An edit that leaves
+`shape` out keeps the label's shape while it stays global; a label made local
+loses its shape. The label form does not edit the shape yet.
+
 ## Buses
 
 A bus label names a range of signals with one label. Choose **Bus** as the
@@ -132,8 +151,8 @@ component field, movement, deletion and history commands apply to these instance
 The definition's `behavior` explicitly identifies the globally named terminal.
 
 `schematic.place_net_label` creates text labels with `name`, `style` (`local`,
-`global` or `bus`), `x_nm`, `y_nm`, optional quarter-turn `rotation`, optional `text` and
-`expected_revision`. `schematic.set_net_label` accepts the same properties plus
+`global` or `bus`), `x_nm`, `y_nm`, optional quarter-turn `rotation`, optional `text`,
+optional [`shape`](#global-label-shapes) and `expected_revision`. `schematic.set_net_label` accepts the same properties plus
 `id`; `keep_connected: true` retains physical contacts when moving. The GUI uses
 connected movement. Optional `auto_heal` controls route cleanup and defaults on.
 The `text` layout uses the existing visibility, offset, size, alignment and angle
