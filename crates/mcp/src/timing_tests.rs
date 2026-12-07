@@ -255,7 +255,14 @@ fn call_record_reports_phases_that_exceed_the_total() {
 /// client's wait are not scaled away but surface as `clamped_ns` on the record.
 #[test]
 fn live_merge_keeps_editor_phases_and_exposes_overlap() {
-    let editor = EditorTiming { authenticate_ns: 300, editor_dispatch_ns: 100, ui_wait_ns: 100, execute_ns: 400, serialize_ns: 100, ..EditorTiming::default() };
+    let editor = EditorTiming {
+        authenticate_ns: 300,
+        editor_dispatch_ns: 100,
+        ui_wait_ns: 100,
+        execute_ns: 400,
+        serialize_ns: 100,
+        ..EditorTiming::default()
+    };
     let mut details = PhaseDetails { connect_ns: 50, send_ns: 50, ..PhaseDetails::default() };
     editor.merge_into_live(&mut details, 1000, 20);
     assert_eq!((details.editor_dispatch_ns, details.ui_wait_ns, details.execute_ns, details.serialize_ns), (100, 100, 400, 100));
@@ -313,9 +320,7 @@ fn with_synthetic_editor<T: Send, R>(
 
 /// Read one frame of at most `limit` bytes as JSON, with its byte count.
 fn read_json(reader: &mut std::io::BufReader<std::net::TcpStream>, limit: usize) -> (Value, usize) {
-    let craft_control::Frame::Message(bytes) = craft_control::read_frame(reader, limit).unwrap().unwrap() else {
-        panic!("frame over {limit} bytes")
-    };
+    let craft_control::Frame::Message(bytes) = craft_control::read_frame(reader, limit).unwrap().unwrap() else { panic!("frame over {limit} bytes") };
     (serde_json::from_slice(&bytes).unwrap(), bytes.len())
 }
 

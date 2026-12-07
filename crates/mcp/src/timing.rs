@@ -544,12 +544,8 @@ pub fn format_summary(summary: &Summary) -> String {
         summary.reply_bytes,
     );
     if summary.clamped_calls > 0 {
-        let _ = writeln!(
-            &mut out,
-            "Clamped: {} calls whose phases overlapped; {} ms scaled away",
-            summary.clamped_calls,
-            format_ms(summary.clamped_ns),
-        );
+        let _ =
+            writeln!(&mut out, "Clamped: {} calls whose phases overlapped; {} ms scaled away", summary.clamped_calls, format_ms(summary.clamped_ns),);
     }
     let _ = writeln!(&mut out);
     let _ = writeln!(&mut out, "### By phase");
