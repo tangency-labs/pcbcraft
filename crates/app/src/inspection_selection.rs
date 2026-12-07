@@ -204,9 +204,15 @@ impl PcbApp {
                     crate::keymap::SCHEMATIC_MIRROR_Y,
                 ],
             };
+            // On the board a Delete/Backspace chord bound to an action that runs there stays for that
+            // action, since the board's Delete handler yields it too; the schematic swallows them all.
+            let bound = match view.workspace {
+                Workspace::Board => crate::keymap::active_in(crate::keymap::Scope::Board),
+                Workspace::Schematic => Vec::new(),
+            };
             ctx.input_mut(|input| {
                 for key in [egui::Key::Delete, egui::Key::Backspace] {
-                    input.consume_key(Modifiers::NONE, key);
+                    self.keymap.consume_unbound_key(input, key, &bound);
                 }
                 for action in actions {
                     while self.keymap.consume_in_input(input, action) {}

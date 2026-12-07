@@ -1378,11 +1378,15 @@ impl Document {
             Paste,
         }
         let visible = |p: &Primitive| show_courtyard || !pcbcraft_engine::authoring::courtyard::is_courtyard_primitive(p);
+        // Actions these editors never dispatch (#418) never block a fallback here.
+        let inactive = crate::keymap::inactive_in_definition_editors();
+        let mut select_all_ignore = inactive.clone();
+        select_all_ignore.push(crate::keymap::ASSISTANT_TOGGLE);
         if ui.input(|i| {
             i.focused
                 && crate::keymap::chord_keys_on(i, windows)
                     .into_iter()
-                    .any(|ev| ev.pressed && keymap.matches_chord_key_ignoring(crate::keymap::EDIT_SELECT_ALL, ev, &[crate::keymap::ASSISTANT_TOGGLE]))
+                    .any(|ev| ev.pressed && keymap.matches_chord_key_ignoring(crate::keymap::EDIT_SELECT_ALL, ev, &select_all_ignore))
         }) {
             let _ = self.select_many(item.objects.iter().filter(|(_, p)| visible(p)).map(|(id, _)| *id).collect());
         }
@@ -1455,7 +1459,7 @@ impl Document {
                         self.error = None;
                     } else if key == egui::Key::Backspace && selecting && !backspace_blocked && modifiers.is_none() {
                         self.backspace_in_select();
-                    } else if keymap.matches_chord_key(crate::keymap::EDIT_DUPLICATE, ev) {
+                    } else if keymap.matches_chord_key_ignoring(crate::keymap::EDIT_DUPLICATE, ev, &inactive) {
                         self.duplicate();
                     } else if keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_ROTATE_CW, ev, crate::keymap::MatchMode::AnyModifier) {
                         self.rotate_by(1);

@@ -1456,19 +1456,21 @@ impl PcbApp {
         };
     }
 
-    /// Route the Assistant toggle and report whether its chat owns the canvas keys.
+    /// Route the Assistant toggle and report whether its chat owns the canvas keys. Exact
+    /// bindings on the actions in `ignore` (those the current workspace never dispatches) do not
+    /// block modifier-tolerant matching of the Assistant chords.
     #[cfg(not(target_arch = "wasm32"))]
-    fn assistant_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+    fn assistant_shortcuts(&mut self, ctx: &egui::Context, ignore: &[&str]) -> bool {
         if !matches!(self.dialog, Dialog::None) || !self.assistant.enabled() {
             return false;
         }
         // A plain-key toggle binding never takes a key from a focused text editor; the default
         // command chord still toggles while editing.
-        if self.keymap.consume_unless_typing(ctx, keymap::ASSISTANT_TOGGLE, ctx.egui_wants_keyboard_input()) {
+        if self.keymap.consume_unless_typing_ignoring(ctx, keymap::ASSISTANT_TOGGLE, ctx.egui_wants_keyboard_input(), ignore) {
             self.toggle_assistant(ctx);
             return true;
         }
-        !self.home && self.assistant.shortcuts(ctx, &self.keymap)
+        !self.home && self.assistant.shortcuts(ctx, &self.keymap, ignore)
     }
 
     /// Render task-oriented tabs for the focused workspace, preserving stable saved slots.
@@ -2748,8 +2750,13 @@ impl PcbApp {
             let board = &self.views.active.board;
             let backspace_deletes =
                 !board.tracks.tool && board.zones.tool != Some(board_drawing::Tool::Lines) && board.drawing.tool != Some(board_drawing::Tool::Lines);
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || (backspace_deletes && i.consume_key(Modifiers::NONE, Key::Backspace)))
-            {
+            // A Delete/Backspace chord bound to an action that runs here (Shift+Delete, say) stays for
+            // that action's own dispatch below.
+            let board_actions = keymap::active_in(keymap::Scope::Board);
+            if ctx.input_mut(|i| {
+                self.keymap.consume_unbound_key(i, Key::Delete, &board_actions)
+                    || (backspace_deletes && self.keymap.consume_unbound_key(i, Key::Backspace, &board_actions))
+            }) {
                 if !board_clipboard::busy(&self.views.active.board) {
                     self.delete_board_items();
                 } else if !self.views.active.board.tracks.selected.is_empty() {
@@ -3559,7 +3566,7 @@ impl PcbApp {
         let was_home = self.home;
         self.pointer = self.pointer_next.take();
         #[cfg(not(target_arch = "wasm32"))]
-        let assistant_keys = main && self.assistant_shortcuts(&ctx);
+        let assistant_keys = main && self.assistant_shortcuts(&ctx, &[]);
         #[cfg(target_arch = "wasm32")]
         let assistant_keys = false;
         if main || (!self.home && !had_dialog) {

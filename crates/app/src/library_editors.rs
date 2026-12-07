@@ -845,8 +845,11 @@ impl PcbApp {
         let ctx = ui.ctx().clone();
         self.sync_library_focus();
         let main = self.views.host == self.views.main;
+        // Actions these editors never dispatch (#418) are ignored by every modifier-tolerant
+        // dispatch below, so their exact bindings never block an active action's fallback.
+        let inactive = crate::keymap::inactive_in_definition_editors();
         #[cfg(not(target_arch = "wasm32"))]
-        let assistant_keys = main && self.assistant_shortcuts(&ctx);
+        let assistant_keys = main && self.assistant_shortcuts(&ctx, &inactive);
         #[cfg(target_arch = "wasm32")]
         let assistant_keys = false;
         let enabled = matches!(self.dialog, Dialog::None)
@@ -980,29 +983,29 @@ impl PcbApp {
         );
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
-        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume(&ctx, crate::keymap::FILE_PREFERENCES) {
+        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
             self.open_preferences();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume(&ctx, crate::keymap::FILE_COMMAND_SEARCH) {
+        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
             self.open_command_search(&ctx);
         }
         if enabled && !assistant_keys && !ctx.egui_wants_keyboard_input() {
             // Preserve #418's Shift+Save Publish alias: Save As, Open and the other actions these
             // editors never dispatch are ignored, so extra Shift on FILE_SAVE's chord still reaches
             // Publish unless an action active here is bound to it.
-            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_SAVE, &crate::keymap::inactive_in_definition_editors()) {
+            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_SAVE, &inactive) {
                 intents.borrow_mut().push(if IN_BROWSER { Intent::Save(false) } else { Intent::Publish });
             }
             // Check Redo before Undo so a shifted Redo chord (Ctrl+Shift+Z) wins over Undo.
-            let redo = self.keymap.consume(&ctx, crate::keymap::EDIT_REDO);
-            if self.keymap.consume(&ctx, crate::keymap::EDIT_UNDO) {
+            let redo = self.keymap.consume_ignoring(&ctx, crate::keymap::EDIT_REDO, &inactive);
+            if self.keymap.consume_ignoring(&ctx, crate::keymap::EDIT_UNDO, &inactive) {
                 intents.borrow_mut().push(Intent::Undo);
             }
-            if redo || self.keymap.consume(&ctx, crate::keymap::EDIT_REDO) {
+            if redo || self.keymap.consume_ignoring(&ctx, crate::keymap::EDIT_REDO, &inactive) {
                 intents.borrow_mut().push(Intent::Redo);
             }
-            if !IN_BROWSER && self.keymap.consume(&ctx, crate::keymap::FILE_QUIT) {
+            if !IN_BROWSER && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_QUIT, &inactive) {
                 self.begin_project_close(&ctx);
             }
         }
