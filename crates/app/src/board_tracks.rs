@@ -297,6 +297,14 @@ impl SegmentDrag {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LatchedSnap {
+    layer: String,
+    point: Point,
+    contact: RouteContact,
+    pad: Option<(String, String)>,
+}
+
 /// Independent route tool, sizes and track/via selection for one board view, never saved in files.
 #[derive(Debug)]
 pub(super) struct State {
@@ -306,7 +314,7 @@ pub(super) struct State {
     merge_same_net: bool,
     pub(super) drag_policy: DragPolicy,
     preview_target: Option<(Point, bool)>,
-    snap: Option<(String, Point, RouteContact, Option<(String, String)>)>,
+    snap: Option<LatchedSnap>,
     snap_source: Option<ViewInput>,
     retry_route: Option<Draft>,
     rules_source: Option<(BoardTarget, Option<pcbcraft_engine::board::rules::Settings>)>,
@@ -808,14 +816,21 @@ impl State {
     }
 
     fn snap_route_target(&mut self, candidate: SnapResult, pointer: Pos2, camera: &Camera, rect: Rect, layer: &str) -> SnapResult {
-        if let Some((previous_layer, at, contact, pad)) = &self.snap
-            && previous_layer == layer
-            && camera.screen(*at, rect).distance(pointer) <= SNAP_PX * 1.5
+        if let Some(latched) = &self.snap
+            && latched.layer == layer
+            && camera.screen(latched.point, rect).distance(pointer) <= SNAP_PX * 1.5
         {
-            return SnapResult { point: *at, contact: Some(contact.clone()), pad: pad.clone(), mid_segment: false };
+            return SnapResult { point: latched.point, contact: Some(latched.contact.clone()), pad: latched.pad.clone(), mid_segment: false };
         }
         self.snap = (!candidate.mid_segment)
-            .then(|| candidate.contact.as_ref().map(|contact| (layer.to_owned(), candidate.point, contact.clone(), candidate.pad.clone())))
+            .then(|| {
+                candidate.contact.as_ref().map(|contact| LatchedSnap {
+                    layer: layer.to_owned(),
+                    point: candidate.point,
+                    contact: contact.clone(),
+                    pad: candidate.pad.clone(),
+                })
+            })
             .flatten();
         candidate
     }
