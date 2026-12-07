@@ -445,13 +445,13 @@ enum Dialog {
     Updates,
 }
 
+/// The frame-start snapshot [`PcbApp::frame_changed`] compares against.
+type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(u64, u64, bool)>);
+
 /// The host owns the project session and independent library authoring documents, each with
 /// its own file/history lifecycle. Its schematic view holds
 /// navigation and unfinished input separately; split panes share the project authority.
 #[derive(Debug, Default)]
-/// The frame-start snapshot [`PcbApp::frame_changed`] compares against.
-type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(u64, u64, bool)>);
-
 pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     automation: ui_automation::Automation,
