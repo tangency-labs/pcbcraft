@@ -327,7 +327,9 @@ fn inconsistent_variant_storage_is_refused() {
 /// Variant commands are listed for discovery with their parameters.
 #[test]
 fn variant_commands_are_in_the_catalog() {
-    for id in [CREATE_VARIANT, RENAME_VARIANT, SET_VARIANT_POPULATION, SET_VARIANT_OVERRIDES, SET_VARIANT_SUBSTITUTION, DELETE_VARIANT, INSPECT_VARIANTS] {
+    for id in
+        [CREATE_VARIANT, RENAME_VARIANT, SET_VARIANT_POPULATION, SET_VARIANT_OVERRIDES, SET_VARIANT_SUBSTITUTION, DELETE_VARIANT, INSPECT_VARIANTS]
+    {
         assert!(crate::command(id).is_some(), "{id}");
     }
     let export = crate::command(EXPORT_ASSEMBLY).unwrap();
@@ -386,8 +388,11 @@ fn overrides_drive_the_variant_bom_cells_and_grouping() {
     std::sync::Arc::make_mut(&mut cleared.assembly_variants)[0].overrides.clear();
     assert_eq!(encode_documents(std::sync::Arc::new(cleared)).unwrap(), before);
     let listed = inspect(&mut f.s);
-    assert_eq!(listed[0]["overrides"], json!([{"component":r1,"reference":"R1","fields":{"value":"4k7"}},
-        {"component":r2,"reference":"R2","fields":{"value":"4k7"}}]));
+    assert_eq!(
+        listed[0]["overrides"],
+        json!([{"component":r1,"reference":"R1","fields":{"value":"4k7"}},
+        {"component":r2,"reference":"R2","fields":{"value":"4k7"}}])
+    );
 }
 
 /// A not-fitted part keeps its overrides and lists them, but stays DNP, out of the grouped
@@ -700,7 +705,8 @@ mod substitution {
         let mut refused = 0;
         for value in ["10 F", "abc", "1 kOhm"] {
             let revision = s.revision();
-            let base = s.execute("part.set_fields", &json!({"edits":[{"component":component,"value":value}],"dry_run":true,"expected_revision":revision}));
+            let base =
+                s.execute("part.set_fields", &json!({"edits":[{"component":component,"value":value}],"dry_run":true,"expected_revision":revision}));
             let variant = try_apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": value}}}));
             match (base, variant) {
                 (Err(base), Err(variant)) => {

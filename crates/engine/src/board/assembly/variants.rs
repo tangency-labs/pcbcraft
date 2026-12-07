@@ -256,7 +256,9 @@ pub(crate) fn mismatch(part: &PartInstance, accepted: Option<&Assignment>, subst
     let theirs: BTreeMap<&str, _> = symbol.pins.iter().map(|pin| (pin.number.as_str(), pin.electrical_type)).collect();
     for pin in &part.definition.pins {
         match theirs.get(pin.number.as_str()) {
-            None => return Some(format!("terminal function: terminal {} ({}) is missing on the substitute", pin.number, pin.electrical_type.as_str())),
+            None => {
+                return Some(format!("terminal function: terminal {} ({}) is missing on the substitute", pin.number, pin.electrical_type.as_str()));
+            }
             Some(kind) if *kind != pin.electrical_type => {
                 return Some(format!(
                     "terminal function: terminal {} is {} in Base but {} on the substitute",
@@ -583,9 +585,7 @@ fn override_fields(variant: &mut Variant, changes: &Value, project: &Project) ->
             _ => return Err(fail("overrides must be an object of fields or null".into())),
         };
         if let Some(key) = fields.keys().find(|key| BASE_ONLY.contains(&key.as_str())) {
-            return Err(fail(format!(
-                "`{key}` cannot be overridden in a variant; references and footprint assignments stay those of Base."
-            )));
+            return Err(fail(format!("`{key}` cannot be overridden in a variant; references and footprint assignments stay those of Base.")));
         }
         let Some(part) = project.components.get(&ordinal) else {
             if fields.values().all(Value::is_null) {

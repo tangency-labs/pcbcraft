@@ -1080,7 +1080,9 @@ impl ParamKind {
                                 && (fields.is_null()
                                     || fields.as_object().is_some_and(|fields| {
                                         fields.len() <= board::assembly::variants::MAX_OVERRIDES
-                                            && fields.values().all(|text| text.is_null() || text.as_str().is_some_and(|text| text.chars().count() <= 2048))
+                                            && fields
+                                                .values()
+                                                .all(|text| text.is_null() || text.as_str().is_some_and(|text| text.chars().count() <= 2048))
                                     }))
                         })
                 }) =>
@@ -1106,7 +1108,9 @@ impl ParamKind {
                     let field = fields.get(key).ok_or("needs library, definition, definition_revision and definition_digest")?;
                     kind.validate(field)?;
                 }
-                for (key, kind) in [("package", Self::LibrarySource), ("manufacturer", Self::NativeReference), ("manufacturer_digest", Self::LibraryDigest)] {
+                for (key, kind) in
+                    [("package", Self::LibrarySource), ("manufacturer", Self::NativeReference), ("manufacturer_digest", Self::LibraryDigest)]
+                {
                     if let Some(field) = fields.get(key) {
                         kind.validate(field)?;
                     }
@@ -3701,7 +3705,12 @@ const CATALOG: &[Command] = &[
                 summary: "Object of component IDs from project inspection to null or an object of field IDs (value, datasheet, description, manufacturer, manufacturer_part_number or a custom field ID) to text or null",
                 kind: ParamKind::VariantOverrides,
             },
-            Param { name: "dry_run", required: false, summary: "Check and return the variant as it would be, without editing", kind: ParamKind::Flag },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Check and return the variant as it would be, without editing",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -3718,7 +3727,12 @@ const CATALOG: &[Command] = &[
                 summary: "library, definition, definition_revision and definition_digest from library.resolve_part or library.search, with optional package, manufacturer and manufacturer_digest; null clears the substitution",
                 kind: ParamKind::VariantSubstitute,
             },
-            Param { name: "dry_run", required: false, summary: "Check and return the variant as it would be, without editing", kind: ParamKind::Flag },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Check and return the variant as it would be, without editing",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
