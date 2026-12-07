@@ -74,7 +74,9 @@ are authored and inspected independently from the copper land. The board shows
 the finished opening on rotated and back-side placements and checks its full
 annular ring. Fabrication export routes straight plated and
 [non-plated slots](../libraries/footprint-schema-v14.md#pads-and-finished-openings) in
-their respective Excellon drill files at the finished slot width.
+their respective Excellon drill files at the finished slot width. Export stops with an
+error, and writes no drill files, when a slot's width rounds to zero or its two cap centres
+fall on the same point at the output resolution.
 
 Typed quantities accept and display engineering prefixes from atto (`a`) through
 exa (`E`), including femto (`f`) and peta (`P`), with exact canonical values and
