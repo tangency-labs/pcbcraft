@@ -132,12 +132,12 @@ impl PreparedCopperEdit {
     /// route, or `via_id`.
     /// `None` for other commands and for edits that publish nothing.
     pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
-        (!self.dry_run).then_some(()).and(self.candidate.as_ref()).and(self.created.as_ref()).map(CreatedCopper::report)
+        self.is_effectful().then(|| self.created.as_ref().map(CreatedCopper::report)).flatten()
     }
 
     /// Move the created identities out before publication consumes the edit.
     pub(crate) fn take_created(&mut self) -> Option<CreatedCopper> {
-        (!self.dry_run).then_some(()).and(self.candidate.as_ref()).and(self.created.take())
+        self.is_effectful().then(|| self.created.take()).flatten()
     }
 
     /// Position and dragged legs of a shove that stopped short of the requested cursor.

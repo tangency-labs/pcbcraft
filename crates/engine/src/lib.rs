@@ -5124,7 +5124,8 @@ impl Session {
     /// add bounded `dragged_tracks` and `courtyard_overlaps` reports to it, and their dry runs
     /// answer the revision and those reports alone; creating board commands add the IDs they
     /// created. Circular record replacement, track merging, `pcb.remove_loops`, and
-    /// `pcb.add_tracks` with `remove_loops` or `dry_run` return their full authored diff. Library
+    /// `pcb.add_tracks` with `remove_loops` or `dry_run` return their full authored diff (with
+    /// created IDs when published). Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
@@ -5426,6 +5427,14 @@ impl Session {
     /// created (see [`Self::create_with_ids`]). Every other command returns the revision from
     /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == ADD_TRACKS
+            && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
+        {
+            return self.add_tracks_with_report(params);
+        }
+        if id == REMOVE_LOOPS {
+            return self.remove_loops_with_report(params);
+        }
         if id == nets::CREATE_PAIR && params["dry_run"].as_bool() != Some(true) {
             let revision = self.apply(id, params)?;
             return Ok(json!({"revision":revision,"pair":self.created_pair_reply(params)?}));
