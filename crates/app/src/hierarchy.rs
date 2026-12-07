@@ -563,6 +563,10 @@ pub(super) fn input(
         return Some(None);
     }
     if let Some(Tool::Hierarchy { offset, held, .. }) = tool {
+        // A held drag ends with the gesture, so a later release cannot drop it.
+        if *held && (!enabled || ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))))) {
+            return Some(Some(Click::HierarchyCancel));
+        }
         if !enabled {
             return Some(None);
         }

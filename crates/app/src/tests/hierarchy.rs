@@ -831,3 +831,42 @@ fn dragging_a_hierarchical_label_moves_it_without_m() {
     h.run();
     assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 4 * grid, y_nm: 4 * grid });
 }
+
+/// Focus loss or disabled input during a hierarchical label drag cancels it, so the release
+/// after focus or input returns cannot drop the label.
+#[test]
+fn a_hierarchical_label_drag_cancels_on_focus_loss_or_disabled_input() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    for mode in ["focus", "dialog", "popup"] {
+        let mut h = hierarchy_harness(1400.);
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_LABEL, &json!({"name":"Fan Power","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}));
+        h.run();
+        let before = h.state().session.snapshot().unwrap();
+        let text = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
+        let to = screen(&h, Point { x_nm: 7 * grid, y_nm: 4 * grid });
+        h.drag_at(text);
+        h.run();
+        h.hover_at(to);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Hierarchy { held: true, .. })), "{mode}");
+        let popup = egui::Id::unique("label drag host popup");
+        match mode {
+            "focus" => h.event(egui::Event::WindowFocused(false)),
+            "dialog" => h.state_mut().dialog = Dialog::About,
+            _ => egui::Popup::open_id(&h.ctx, popup),
+        }
+        h.run();
+        match mode {
+            "focus" => h.event(egui::Event::WindowFocused(true)),
+            "dialog" => h.state_mut().dialog = Dialog::None,
+            _ => egui::Popup::close_id(&h.ctx, popup),
+        }
+        h.run();
+        h.drop_at(to);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none(), "{mode}");
+        assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "{mode}");
+        assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 0, y_nm: 0 }, "{mode}");
+    }
+}
