@@ -1652,8 +1652,12 @@ fn a_via_drag_that_would_join_nets_is_refused() {
     let mut h = routable_two_nets();
     let id = h.state().views.active.id();
     h.state_mut().set_view_grid(id, 50 * pcbcraft_chrome::grid::NM_PER_MIL);
-    let footprint = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
-    let mut pads: Vec<_> = footprint.pads.iter().filter(|pad| pad.net.is_some()).map(|pad| (pad.center, pad.net.clone())).collect();
+    // Owned copies, so the project borrow ends before the board is edited below.
+    let mut pads: Vec<(Point, String)> = {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.boards().next().unwrap().footprints().next().unwrap();
+        footprint.pads.iter().filter(|pad| pad.net.is_some()).map(|pad| (pad.center, format!("{:?}", pad.net))).collect()
+    };
     pads.sort_by_key(|(center, _)| center.x_nm);
     assert_eq!(pads.len(), 2, "both pads of the first resistor carry a net");
     assert_ne!(pads[0].1, pads[1].1, "the two pads are on different nets");
