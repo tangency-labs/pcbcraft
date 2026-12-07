@@ -249,6 +249,68 @@ fn reads_sheets_at_the_documented_limits() -> Result<(), NetReadError> {
     Ok(())
 }
 
+/// A pin needs a wire endpoint even at a junctioned bend, whereas a power marker accepts any vertex.
+#[test]
+fn requires_a_wire_endpoint_for_pin_attachment() -> Result<(), NetReadError> {
+    const ATTACHMENT: &str = "terminal lacks a supported, unambiguous wire attachment";
+    let bare_bend = SHEET.replacen("LOCATION.X=-3|LOCATION.Y=8", "LOCATION.X=15|LOCATION.Y=8", 1);
+    assert!(matches!(read_schematic_nets(bare_bend.as_bytes()), Err(NetReadError::Sheet { reason: ATTACHMENT, .. })));
+
+    // At (14, 8), the first touching wire is a bend and the second is an endpoint at a junction.
+    let bend_with_end = SHEET.replacen("LOCATION.X=-3|LOCATION.Y=8", "LOCATION.X=9|LOCATION.Y=8", 1);
+    assert_eq!(read_schematic_nets(bend_with_end.as_bytes())?, expected());
+
+    let wires = [(2, vec![(1, 4), (4, 4), (4, 7)]), (3, vec![(4, 1), (4, 4), (7, 4)])];
+    let (contacts, mut groups) = wire_groups(&wires, &BTreeMap::from([((4, 4), 4)]))?;
+    assert!(matches!(terminal_group(&contacts, &mut groups, (4, 4), 5, true), Err(NetReadError::Sheet { line: 5, reason: ATTACHMENT })));
+    assert_eq!(terminal_group(&contacts, &mut groups, (4, 4), 6, false)?, groups.root(0));
+    Ok(())
+}
+
+/// One part with many pins, power markers, and two-vertex wires all meeting at `(0, 0)`.
+fn shared_point_sheet(pins: usize, power_markers: usize, wires: usize) -> String {
+    let mut sheet = String::from(
+        "|HEADER=Synthetic shared-point limit fixture\n\
+         |RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1\n\
+         |RECORD=34|OWNERINDEX=0|TEXT=U1\n",
+    );
+    for pin in 1..=pins {
+        let _ = writeln!(
+            sheet,
+            "|RECORD=2|OWNERINDEX=0|OWNERPARTID=1|DESIGNATOR={pin:05}|LOCATION.X=-1|LOCATION.Y=0|PINLENGTH=1|PINCONGLOMERATE=0|ELECTRICAL=4"
+        );
+    }
+    for _ in 0..power_markers {
+        sheet.push_str("|RECORD=17|LOCATION.X=0|LOCATION.Y=0|TEXT=BUS\n");
+    }
+    for _ in 0..wires {
+        sheet.push_str("|RECORD=27|LOCATIONCOUNT=2|X1=0|Y1=0|X2=10|Y2=0\n");
+    }
+    sheet
+}
+
+/// Many terminals and many wires on one shared point stay bounded up to the 100,000-record limit.
+#[test]
+fn reads_shared_point_terminals_and_wires_at_the_documented_limits() -> Result<(), NetReadError> {
+    let timed = |label: &str, pins: usize, power_markers: usize, wires: usize| -> Result<NetMembership, NetReadError> {
+        let sheet = shared_point_sheet(pins, power_markers, wires);
+        let start = Instant::now();
+        let membership = read_schematic_nets(sheet.as_bytes())?;
+        let records = 2 + pins + power_markers + wires;
+        let vertices = wires * 2;
+        println!("schematic_nets limit timing: {label}: {records} records, {vertices} wire vertices, {} bytes, {:?}", sheet.len(), start.elapsed());
+        Ok(membership)
+    };
+    let assert_bus = |membership: &NetMembership, pins: usize| {
+        let expected_pins: Vec<_> = (1..=pins).map(|pin| terminal("U1", &format!("{pin:05}"))).collect();
+        assert_eq!(*membership, BTreeMap::from([("BUS".into(), expected_pins)]));
+    };
+    // 1/8 scale: 12,502 data records. At limit: 2 + 40,000 pins + 10,000 power markers + 49,998 wires = 100,000 records.
+    assert_bus(&timed("shared point 1/8", 5_000, 1_250, 6_250)?, 5_000);
+    assert_bus(&timed("shared point at limit", 40_000, 10_000, 49_998)?, 40_000);
+    Ok(())
+}
+
 /// A wire count does not allocate unbounded memory, even when supplied by a valid integer.
 #[test]
 fn checks_wire_count_before_allocating_vertices() {

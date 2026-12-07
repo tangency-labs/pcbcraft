@@ -3,7 +3,7 @@
 //! Only explicit wire vertices and electrical pin ends participate. This is not a
 //! general schematic importer; unsupported connectivity is an error, not a partial netlist.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::io::BufRead;
 use std::ops::Bound::Excluded;
@@ -353,12 +353,21 @@ fn wire(record: &Record, remaining: usize) -> Result<Vec<Point>, NetReadError> {
 }
 
 #[derive(Clone, Copy)]
-struct Contact {
-    wire: usize,
-    endpoint: bool,
+struct PointContact {
+    first_wire: usize,
+    last_wire: usize,
+    shared: bool,
+    any_endpoint: bool,
+    all_endpoints: bool,
 }
 
-type Contacts = BTreeMap<Point, Vec<Contact>>;
+impl PointContact {
+    fn first(wire: usize, endpoint: bool) -> Self {
+        Self { first_wire: wire, last_wire: wire, shared: false, any_endpoint: endpoint, all_endpoints: endpoint }
+    }
+}
+
+type Contacts = BTreeMap<Point, PointContact>;
 
 /// Index visible contacts, joining coincident wire ends or vertices marked by a junction.
 /// A shared vertex that is not an end of every touching wire requires a junction.
@@ -367,13 +376,26 @@ type Contacts = BTreeMap<Point, Vec<Contact>>;
 fn wire_groups(wires: &[(u64, Vec<Point>)], junctions: &BTreeMap<Point, u64>) -> Result<(Contacts, Groups), NetReadError> {
     let mut contacts = Contacts::new();
     let mut transposed = BTreeSet::new();
+    let mut groups = Groups::new(wires.len());
     for (wire, (line, points)) in wires.iter().enumerate() {
         for (pos, &(x, y)) in points.iter().enumerate() {
-            let at = contacts.entry((x, y)).or_default();
-            if at.last().is_some_and(|prior| prior.wire == wire) {
-                return Err(sheet_error(*line, "wire repeats a vertex"));
+            let endpoint = pos == 0 || pos + 1 == points.len();
+            match contacts.entry((x, y)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(PointContact::first(wire, endpoint));
+                }
+                Entry::Occupied(mut slot) => {
+                    let contact = slot.get_mut();
+                    if contact.last_wire == wire {
+                        return Err(sheet_error(*line, "wire repeats a vertex"));
+                    }
+                    contact.last_wire = wire;
+                    contact.shared = true;
+                    contact.any_endpoint |= endpoint;
+                    contact.all_endpoints &= endpoint;
+                    groups.join(contact.first_wire, wire);
+                }
             }
-            at.push(Contact { wire, endpoint: pos == 0 || pos + 1 == points.len() });
             transposed.insert((y, x));
         }
     }
@@ -395,30 +417,24 @@ fn wire_groups(wires: &[(u64, Vec<Point>)], junctions: &BTreeMap<Point, u64>) ->
             return Err(sheet_error(*line, "junction is not on a wire vertex"));
         }
     }
-    let mut groups = Groups::new(wires.len());
-    for (point, at) in &contacts {
-        let [first, rest @ ..] = at.as_slice() else { continue };
-        if junctions.contains_key(point) || at.iter().all(|contact| contact.endpoint) {
-            for other in rest {
-                groups.join(first.wire, other.wire);
-            }
-        } else if !rest.is_empty() {
-            return Err(sheet_error(wires[first.wire].0, "shared non-endpoint vertex requires a junction"));
+    for (point, contact) in &contacts {
+        if contact.shared && !contact.all_endpoints && !junctions.contains_key(point) {
+            return Err(sheet_error(wires[contact.first_wire].0, "shared non-endpoint vertex requires a junction"));
         }
     }
     Ok((contacts, groups))
 }
 
-/// A terminal must resolve to a single wire group. Pins additionally need a wire end.
+/// Resolve a terminal at a wire vertex to its wire group; pins additionally need a wire end.
+/// Every valid shared vertex was already joined by `wire_groups`, so `first_wire` identifies its group.
 fn terminal_group(contacts: &Contacts, groups: &mut Groups, point: Point, line: u64, pin: bool) -> Result<usize, NetReadError> {
-    let Some([first, rest @ ..]) = contacts.get(&point).map(Vec::as_slice) else {
+    let Some(contact) = contacts.get(&point) else {
         return Err(sheet_error(line, "terminal is not on a wire vertex"));
     };
-    let root = groups.root(first.wire);
-    if (pin && !first.endpoint && !rest.iter().any(|contact| contact.endpoint)) || rest.iter().any(|contact| groups.root(contact.wire) != root) {
+    if pin && !contact.any_endpoint {
         return Err(sheet_error(line, "terminal lacks a supported, unambiguous wire attachment"));
     }
-    Ok(root)
+    Ok(groups.root(contact.first_wire))
 }
 
 /// Union by size with path halving. All indices refer to entries in the wire array.
