@@ -519,21 +519,42 @@ impl Contour {
     /// Test open-interior penetration by splitting the circular sweep at computed intersections
     /// and sampling intervening midpoints, skipping angular spans at floating-point noise scale.
     /// A sampled midpoint lies strictly inside the open arc interval, so only a point exactly
-    /// on an edge is boundary, for convex and concave cores alike.
+    /// on an edge is boundary, for convex and concave cores alike. An edge whose line is
+    /// exactly tangent to the circle (decided in integers) keeps the whole circle on the
+    /// center's closed side, so a sample within rounding distance of that edge takes its side
+    /// from the center instead of its rounded coordinates: an exact tangent is boundary contact.
     fn arc_enters_core(&self, arc: ArcEdge) -> bool {
+        const TANGENT_BAND_NM: f64 = 1e-3;
         let orientation = self.orientation();
         if orientation == 0 {
             return false;
         }
+        let r_sq = squared_distance(arc.center, arc.start);
+        let tangents: Vec<_> = self
+            .edges()
+            .filter_map(|(a, b)| {
+                let ((ux, uy), (ox, oy)) = (relative(b, a), relative(arc.center, a));
+                let cross = ux.checked_mul(oy)?.checked_sub(uy.checked_mul(ox)?)?;
+                let len_sq = ux.checked_mul(ux)?.checked_add(uy.checked_mul(uy)?)?;
+                (len_sq != 0 && cross.checked_mul(cross)? == r_sq.checked_mul(len_sq)?).then_some((a, b, orientation * cross.signum() > 0))
+            })
+            .collect();
+        let interior_side = |(a, b): (Point, Point), x: f64, y: f64| {
+            let c = (b.x_nm as f64 - a.x_nm as f64) * (y - a.y_nm as f64) - (b.y_nm as f64 - a.y_nm as f64) * (x - a.x_nm as f64);
+            (orientation as f64) * c > 0.
+        };
         let strictly_inside = |x: f64, y: f64| {
-            if self.concave {
-                polygon::inside_open_within(self.vertices(), x, y, 0.)
-            } else {
-                self.edges().all(|(a, b)| {
-                    let c = (b.x_nm as f64 - a.x_nm as f64) * (y - a.y_nm as f64) - (b.y_nm as f64 - a.y_nm as f64) * (x - a.x_nm as f64);
-                    (orientation as f64) * c > 0.
-                })
+            for &(a, b, center_inside) in &tangents {
+                let (ax, ay) = (a.x_nm as f64, a.y_nm as f64);
+                let (dx, dy) = (b.x_nm as f64 - ax, b.y_nm as f64 - ay);
+                let len = dx.hypot(dy);
+                let along = ((x - ax) * dx + (y - ay) * dy) / len;
+                let offset = (dx * (y - ay) - dy * (x - ax)) / len;
+                if offset.abs() <= TANGENT_BAND_NM && along > TANGENT_BAND_NM && along < len - TANGENT_BAND_NM {
+                    return center_inside && (self.concave || self.edges().filter(|&edge| edge != (a, b)).all(|edge| interior_side(edge, x, y)));
+                }
             }
+            if self.concave { polygon::inside_open_within(self.vertices(), x, y, 0.) } else { self.edges().all(|edge| interior_side(edge, x, y)) }
         };
         let (cx, cy) = (arc.center.x_nm as f64, arc.center.y_nm as f64);
         let r = arc_radius(arc);
@@ -1648,6 +1669,33 @@ fn arc_midpoint_just_inside_a_concave_pad_edge_penetrates() {
     };
     assert!(pad.penetrates_arc(arc(1)), "midpoint x = 10000.00005 nm lies inside the edge at x = 10000 nm");
     assert!(!pad.penetrates_arc(arc(0)), "exact tangency at (10000, 0) is boundary contact");
+}
+
+/// A diagonal edge exactly tangent to the arc circle is boundary contact even when the
+/// sampled tangent point rounds across it; one nanometre closer, the sweep enters the pad.
+/// With the pad interior on the center's side of the tangent line the sweep runs inside it.
+#[cfg(test)]
+#[test]
+fn diagonal_exact_tangency_with_a_concave_pad_is_boundary_contact() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = ArcEdge { center: p(0, 0), start: p(-10_000, 10_000), end: p(10_000, -10_000), direction: Direction::Clockwise };
+    super::arc::validate_arc_geometry(arc.center, arc.start, arc.end).unwrap();
+    let pad = |dx: i64| {
+        let ring = [(-15_000, -5_000), (-5_000, -15_000), (-10_000, -20_000), (-15_000, -15_000), (-12_500, -12_500), (-17_500, -7_500)];
+        let pad = Contour::polygon(ring.map(|(x, y)| p(x + dx, y)).into(), 0);
+        assert!(pad.concave);
+        pad
+    };
+    assert!(!pad(0).arc_enters_core(arc), "the pad lies in x + y <= -20000 and touches the sweep at (-10000, -10000)");
+    assert!(!pad(0).penetrates_arc(arc), "exact diagonal tangency is boundary contact");
+    assert!(pad(1).penetrates_arc(arc), "one nanometre closer, the sweep enters the pad");
+    let convex = Contour::polygon([p(-15_000, -5_000), p(-5_000, -15_000), p(-10_000, -20_000), p(-20_000, -10_000)].into(), 0);
+    assert!(!convex.concave);
+    assert!(!convex.penetrates_arc(arc), "convex core: exact diagonal tangency is boundary contact");
+    let ring = [p(-5_000, -15_000), p(-15_000, -5_000), p(-12_000, -5_000), p(-10_000, -8_000), p(-8_000, -5_000), p(-5_000, -5_000)];
+    let enclosing = Contour::polygon(ring.into(), 0);
+    assert!(enclosing.concave);
+    assert!(enclosing.penetrates_arc(arc), "interior on the center's side: the sweep runs inside the pad");
 }
 
 /// Count half-open ray crossings using the start-radius circle followed by a radial join
