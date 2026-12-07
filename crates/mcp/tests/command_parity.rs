@@ -602,6 +602,16 @@ fn board_cases(coverage: &mut Coverage) {
                 PreparedClipboard { board: true },
                 json!({"text":"0,0\n10,0\n10,5","units":"mm","closed":true,"expected_revision":null}),
             ),
+            // An applied path edit allocates fresh track IDs that both replies and the UUID-sorted
+            // track list expose, so compare the dry runs: same validation and report, no edit.
+            (
+                "pcb.replace_track_path",
+                Payload("replace_track_path"),
+                json!({"tracks":[track],"points":[
+                    {"x_nm":4_000_000,"y_nm":3_000_000},{"x_nm":5_000_000,"y_nm":4_000_000},
+                    {"x_nm":8_000_000,"y_nm":4_000_000},{"x_nm":9_000_000,"y_nm":3_000_000}
+                ],"dry_run":true,"expected_revision":null}),
+            ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
             ("pcb.set_copper_locked", Edit, json!({"board":board,"tracks":[track],"locked":true,"expected_revision":null})),
