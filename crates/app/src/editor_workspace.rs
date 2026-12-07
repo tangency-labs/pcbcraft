@@ -1611,7 +1611,8 @@ impl PcbApp {
             }
             // A completed click wins over a navigation-only press, even its own press in
             // the same frame. Only the fallback is navigation-only, not the whole frame.
-            (actionable_press, clicks, press_of(&|_| true).map(|(_, pos, _)| pos))
+            let fallback_press = press_of(&|_| true).map(|(index, pos, _)| (pos, held_group && input.events[..index].iter().any(release)));
+            (actionable_press, clicks, fallback_press)
         });
         if let Some((pointer, button, after_drop)) = actionable_press {
             if let Some(target) = self.pointer_focus_target(ctx, pointer, false) {
@@ -1671,9 +1672,15 @@ impl PcbApp {
             }
             return None;
         }
-        if let Some(pointer) = fallback_press
+        if let Some((pointer, after_drop)) = fallback_press
             && let Some(target) = self.pointer_focus_target(ctx, pointer, true)
         {
+            if held_group && target != owner {
+                // A navigation-only press can focus only an auxiliary pane, never a held move's
+                // peer canvas: before the release it keeps the held move and its focus, and
+                // after the release the peer takes focus once the owner paints its drop.
+                return after_drop.then_some(RoutedClick { owner, target, at: None, after_drop: true });
+            }
             self.activate_editor(ctx, target);
         }
         None

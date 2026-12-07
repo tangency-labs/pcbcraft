@@ -1972,6 +1972,87 @@ fn split_group_drag_peer_header_tap_waits_for_the_drop() {
     }
 }
 
+/// When right-drag pans, a Secondary press alone on an auxiliary peer's header is navigation-only,
+/// yet that pane could take focus from it. While a group move is held the press keeps the move and
+/// its focus; after the move's Primary release in the same frame, the peer takes focus only once
+/// the owner has committed its drop.
+#[test]
+fn split_group_drag_auxiliary_peer_header_press_waits_for_the_drop() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    for dropped in [false, true] {
+        let (mut h, track, _, _) = group_drag_board();
+        h.set_size(egui::vec2(1600., 1000.));
+        h.state_mut().preferences.navigation.right_drag_pan = true;
+        let ctx = h.ctx.clone();
+        let owner = h.state().views.active.id();
+        h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        let peer = h.state().views.active.id();
+        assert_ne!(peer, owner);
+        assert!(h.state().views.view(peer).unwrap().auxiliary(), "the peer is an auxiliary pane");
+        h.state_mut().activate_editor(&ctx, owner);
+        let [(a, a_at), (b, _)] = footprint_pair(&h);
+        h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+            footprints: BTreeSet::from([a, b]),
+            tracks: BTreeSet::from([track]),
+            ..Default::default()
+        });
+        h.run();
+        h.state_mut().fit_view(owner);
+        h.run();
+        assert_eq!(h.state().views.active.id(), owner);
+        let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
+        let screen = |h: &Harness<'_, PcbApp>, point| h.state().views.view(owner).unwrap().camera.screen(point, owner_rect);
+        let start = screen(&h, a_at);
+        let end = screen(&h, shifted(a_at, GROUP_DRAG_DELTA));
+        assert!(owner_rect.contains(start) && owner_rect.contains(end));
+        let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(id, _)| *id == peer).unwrap().1;
+        let header = egui::pos2(pane.right() - pane.width() / 4., pane.top() + pcbcraft_chrome::editor::header_height() / 2.);
+        assert!(pane.contains(header) && !owner_rect.contains(header), "the press lands in the peer header");
+        assert_eq!(h.state().split_pan_peer(&h.ctx, owner, header), None, "the header is not a peer canvas");
+        let before = footprint_poses(&h);
+        let revision = h.state().session.revision();
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(end);
+        h.run();
+        assert!(h.state().views.active.board.movement.active());
+
+        let press = [Event::PointerMoved(header), button(header, PointerButton::Secondary, true)];
+        if dropped {
+            h.input_mut().events.extend([Event::PointerMoved(end), button(end, PointerButton::Primary, false)].into_iter().chain(press));
+            h.run();
+            assert_eq!(h.state().views.active.id(), peer, "the auxiliary header takes focus after the drop");
+            h.event(button(header, PointerButton::Secondary, false));
+            h.run();
+            assert_eq!(h.state().views.active.id(), peer, "the later release keeps the peer focused");
+        } else {
+            h.input_mut().events.extend(press);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "a header press keeps focus while held");
+            assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "a header press keeps the drag held");
+            h.event(button(header, PointerButton::Secondary, false));
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "the header release keeps focus while held");
+            assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "the header release keeps the drag held");
+            h.hover_at(end);
+            h.run();
+            h.drop_at(end);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "final focus");
+        }
+        assert!(!egui::Popup::is_any_open(&h.ctx), "a header press opens no menu (dropped: {dropped})");
+        assert!(!h.state().views.view(owner).unwrap().board.movement.active(), "owner drag cleared (dropped: {dropped})");
+        assert_eq!(h.state().session.revision(), revision + 1, "Primary release commits once (dropped: {dropped})");
+        let after = footprint_poses(&h);
+        for (id, position) in before {
+            assert!(after.contains(&(id, shifted(position, GROUP_DRAG_DELTA))), "dropped: {dropped}");
+        }
+    }
+}
+
 /// Raw input order is part of the gesture contract. Repeat the peer cases for both workspace types.
 #[test]
 fn board_group_pointer_batch_matrix() {
