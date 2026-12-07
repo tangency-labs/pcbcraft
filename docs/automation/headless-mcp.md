@@ -402,14 +402,18 @@ new free points as `{"x_nm":0,"y_nm":0}`, plus an ordered `bends` array and
 `expected_revision`. Every leg must be horizontal or vertical. One complete route
 is one undo step; `schematic.delete_wire` removes an inspected wire ID.
 The reply, with or without `inspect: false`, carries `wire_changes` for that
-sheet: `created` lists the new wires, `split` lists each existing wire the draw
-cut (for example at a `{"wire":"wire-N","at":...}` T-join) as `wire` with the
-pieces that replaced it in `into`, and `changed` and `removed` cover any other
-existing wire that healing altered or dropped. Created, split and changed wires
-come with their `route` points, so the next join can target the piece that
-covers its point without reading the project back. The first piece of a split
-wire usually keeps its ID, but healing can merge it into a neighbouring wire
-and drop that ID, so use the IDs the reply returns.
+sheet: `created` lists the drawn wires that survive, `split` lists each existing
+wire the draw cut (for example at a `{"wire":"wire-N","at":...}` T-join) or
+healing merged into another as `wire` with the wires that now carry its route
+in `into`, and `changed` and `removed` cover any other existing wire that
+healing altered or dropped. Pieces are tracked by identity, not geometry: a new
+branch drawn back along the wire it splits is created, not a piece, and a piece
+that healing joins to an older neighbouring wire is listed under that wire's ID,
+which also appears in `changed`. Created, split and changed wires come with
+their `route` points, so the next join can target the piece that covers its
+point without reading the project back. The first piece of a split wire usually
+keeps its ID, but healing can merge it into a neighbouring wire and drop that
+ID, so use the IDs the reply returns.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 

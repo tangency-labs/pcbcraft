@@ -4320,6 +4320,9 @@ pub struct Session {
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
     observer: Option<Arc<dyn edits::EditObserver>>,
+    /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
+    /// the same command; never part of a document or history snapshot.
+    wire_lineage: Option<wire::Lineage>,
 }
 
 impl Default for Session {
@@ -4345,6 +4348,7 @@ impl Default for Session {
             erc: None,
             defer_net_reconciliation: false,
             observer: None,
+            wire_lineage: None,
         }
     }
 }
@@ -4807,7 +4811,7 @@ impl Session {
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
     /// that drag attached track ends add a bounded `dragged_tracks` report to it, and wire
-    /// drawing adds `wire_changes` (see [`wire::wire_changes`]). Circular
+    /// drawing adds `wire_changes` (see [`wire::WireChanges`]). Circular
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.

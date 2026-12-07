@@ -13,9 +13,10 @@ use crate::{
 };
 
 mod changes;
-pub use changes::{WireChanges, WirePiece, WireSplit, wire_changes};
+pub use changes::{WireChanges, WirePiece, WireSplit};
 pub mod cleanup;
 mod heal;
+pub(crate) use heal::Lineage;
 pub use heal::normalized_path;
 mod join;
 pub use join::WireJoin;
@@ -399,6 +400,8 @@ impl Session {
     /// Commit one complete route, including its free points, as one revision and undo step.
     /// Interior wire targets split only on commit; overlaps heal in the same candidate.
     /// All geometry and endpoint checks precede adoption, so a rejected draft changes nothing.
+    /// A committed draw leaves the candidate's wire lineage for
+    /// [`Self::draw_wire_with_changes`] to take within the same command.
     pub(crate) fn draw_wire(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -431,8 +434,9 @@ impl Session {
             _ => [edit.resolve(anchors[0])?, edit.resolve(anchors[1])?],
         };
         edit.draw(endpoints, &path)?;
-        let candidate = edit.finish(auto_heal(params))?;
+        let (candidate, lineage) = edit.finish_with_lineage(auto_heal(params))?;
         self.change(candidate)?;
+        self.wire_lineage = Some(lineage);
         Ok(())
     }
 

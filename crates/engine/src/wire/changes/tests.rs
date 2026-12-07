@@ -85,18 +85,6 @@ fn grid(x: i64, y: i64) -> Point {
     Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }
 }
 
-/// A route that leaves a line and comes back does not cover the gap, even when every corner
-/// and leg midpoint of a straight piece lies on it.
-#[test]
-fn a_piece_must_lie_wholly_on_the_old_route() {
-    let route = [grid(0, 0), grid(2, 0), grid(2, 1), grid(4, 1), grid(4, 0), grid(10, 0)];
-    assert!(!lies_on(&[grid(1, 0), grid(9, 0)], &route));
-    assert!(lies_on(&[grid(4, 0), grid(9, 0)], &route));
-    assert!(lies_on(&[grid(1, 0), grid(2, 0), grid(2, 1), grid(3, 1)], &route));
-    assert!(!lies_on(&[grid(1, 0)], &route));
-    assert!(!lies_on(&[grid(1, 0), grid(9, 0)], &[]));
-}
-
 /// Every wire that is new or differs from before appears in the reply with its current route.
 fn assert_reply_covers_every_change(before: &Project, after: &Project, changes: &Value) {
     let reported: Vec<&Value> = changes["created"]
@@ -139,4 +127,69 @@ fn a_kept_wire_extended_by_healing_is_reported_with_its_route() {
     let kept = after.wires().iter().find(|wire| wire.id() == bus).unwrap();
     assert!(after.wire_path(kept).contains(&grid(-10, 0)), "healing extended the kept wire past its old route");
     assert_reply_covers_every_change(&before, &after, &changes);
+}
+
+/// Draw one route without inspection, with or without healing, and return the reply's
+/// `wire_changes`.
+fn draw_healed(session: &mut Session, from: Value, to: Value, auto_heal: bool) -> Value {
+    let params = json!({"from":from,"to":to,"bends":[],"auto_heal":auto_heal,"expected_revision":session.revision()});
+    session.execute_without_inspection(DRAW_WIRE, &params).unwrap()["wire_changes"].clone()
+}
+
+/// The current route of `wire` in `session`, as the reply reports it.
+fn route_of(session: &Session, wire: &Value) -> Value {
+    let project = session.snapshot().unwrap();
+    let found = project.wires().iter().find(|candidate| *wire == candidate.id()).unwrap();
+    json!(project.wire_path(found))
+}
+
+/// A branch drawn back along the wire it splits overlaps the wire's old route, yet it is the
+/// created wire, and only the two halves are the split wire's pieces.
+#[test]
+fn an_unhealed_branch_back_along_the_split_wire_is_created_not_a_piece() {
+    let mut session = empty();
+    let bus = draw(&mut session, point(0, 0), point(20, 0))["created"][0]["wire"].clone();
+    let changes = draw_healed(&mut session, json!({"wire":bus,"at":point(10, 0)}), point(5, 0), false);
+    assert_eq!(session.snapshot().unwrap().wires().len(), 3, "the branch survives without healing");
+    let created = changes["created"].as_array().unwrap();
+    assert_eq!(created.len(), 1, "{changes}");
+    assert_eq!(created[0]["route"], json!([grid(10, 0), grid(5, 0)]));
+    let split = changes["split"].as_array().unwrap();
+    assert_eq!(split.len(), 1, "{changes}");
+    assert_eq!(split[0]["wire"], bus);
+    let into = split[0]["into"].as_array().unwrap();
+    assert_eq!(into.len(), 2, "{changes}");
+    assert_eq!(into[0]["wire"], bus);
+    assert_eq!(into[0]["route"], json!([grid(0, 0), grid(10, 0)]));
+    assert_eq!(into[1]["route"], json!([grid(10, 0), grid(20, 0)]));
+    assert!(into.iter().all(|piece| piece["wire"] != created[0]["wire"]));
+    assert_eq!(changes["changed"], json!([]));
+    assert_eq!(changes["removed"], json!([]));
+}
+
+/// When healing merges the far piece of a split wire into an older extension, that piece is
+/// reported under the extension's ID in the split, and the extension also as changed.
+#[test]
+fn a_piece_healed_into_an_older_extension_is_reported_under_its_id() {
+    let mut session = empty();
+    let bus = draw(&mut session, point(0, 0), point(20, 0))["created"][0]["wire"].clone();
+    let end = session.snapshot().unwrap().wires()[0].endpoints()[1].inspect();
+    let extension = draw_healed(&mut session, end, point(30, 0), false)["created"][0]["wire"].clone();
+    let changes = draw_healed(&mut session, json!({"wire":bus,"at":point(10, 0)}), point(10, 5), true);
+    let created = changes["created"].as_array().unwrap();
+    assert_eq!(created.len(), 1, "{changes}");
+    assert_eq!(created[0]["route"], json!([grid(10, 0), grid(10, 5)]));
+    let split = changes["split"].as_array().unwrap();
+    assert_eq!(split.len(), 1, "{changes}");
+    assert_eq!(split[0]["wire"], bus);
+    let into = split[0]["into"].as_array().unwrap();
+    assert_eq!(into.iter().map(|piece| piece["wire"].clone()).collect::<Vec<_>>(), vec![bus.clone(), extension.clone()], "{changes}");
+    assert_eq!(into[0]["route"], json!([grid(0, 0), grid(10, 0)]));
+    assert_eq!(into[1]["route"], route_of(&session, &extension));
+    let changed = changes["changed"].as_array().unwrap();
+    assert_eq!(changed.len(), 1, "{changes}");
+    assert_eq!(changed[0]["wire"], extension);
+    assert_eq!(changed[0]["route"], into[1]["route"]);
+    assert_eq!(changes["removed"], json!([]));
+    assert_eq!(session.snapshot().unwrap().wires().len(), 3);
 }
