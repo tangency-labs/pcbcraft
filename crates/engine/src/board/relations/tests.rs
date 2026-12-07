@@ -1817,7 +1817,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
                 let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
-                assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 64})));
+                assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 2048})));
             }
             _ => {}
         }
