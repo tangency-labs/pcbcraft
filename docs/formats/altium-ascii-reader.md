@@ -154,11 +154,11 @@ This is not a general importer: net labels, ports, buses, hierarchical sheets,
 unsplit segment attachments, unconnected pins and single-pin groups, and
 name-only merging of disconnected groups are outside this reader. Geometry
 verified here is limited to supported passive pins, directions 0°, 90°, and
-180°, and orthogonal wires. Mirror behavior, electrical pin types, fractional
-coordinates, physical scale, multiple units or alternate displays, and case
-folding of net names are not established by this slice, so disconnected groups
-whose names differ only by ASCII letter case are refused rather than merged or
-kept apart. Ambiguous joins, conflicting names, and unsupported record kinds
-fail without returning a partial netlist. The sheet limit is 100,000 data
-records and 200,000 wire vertices (2 to 4,096 per wire), in addition to the
-framer's per-record limits.
+180°, and orthogonal wires. Mirror behavior, component kinds, electrical pin
+types, fractional coordinates, physical scale, multiple units or alternate
+displays, and case folding of net names are not established by this slice, so
+disconnected groups whose names differ only by ASCII letter case are refused
+rather than merged or kept apart. Ambiguous joins, conflicting names, and
+unsupported record kinds fail without returning a partial netlist. The sheet
+limit is 100,000 data records and 200,000 wire vertices (2 to 4,096 per wire),
+in addition to the framer's per-record limits.

@@ -8,7 +8,7 @@ use super::*;
 const SHEET: &str = "\
 |HEADER=Synthetic reader fixture\n\
 |RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1\n\
-|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1|DISPLAYMODE=0|ISMIRRORED=F|ORIENTATION=1\n\
+|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1|DISPLAYMODE=0|ISMIRRORED=F|ORIENTATION=1|COMPONENTKIND=0\n\
 |RECORD=41|TEXT=fixture annotation\n\
 |RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1|ISMIRRORED=FALSE|ORIENTATION=2\n\
 |RECORD=34|OWNERINDEX=0|TEXT=R8\n\
@@ -284,7 +284,7 @@ fn rejects_fractional_coordinates_and_pin_lengths() {
     assert!(matches!(read_schematic_nets(frac_wire.as_bytes()), Err(NetReadError::Sheet { reason: "wire coordinate index is out of range", .. })));
 }
 
-/// Mirrored parts, 270-degree part orientation, and alternate display modes fail closed.
+/// Mirrored parts, 270-degree orientation, alternate display modes, and non-standard kinds fail closed.
 #[test]
 fn rejects_unverified_component_attributes() {
     const PART_LINE: &str = "|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1\n";
@@ -296,6 +296,13 @@ fn rejects_unverified_component_attributes() {
         ("|ORIENTATION=3", "component orientation is outside the verified subset"),
         ("|ORIENTATION=-1", "component orientation is outside the verified subset"),
         ("|DISPLAYMODE=1", "only single-unit, single-display parts are supported"),
+        ("|COMPONENTKIND=1", "only standard component kinds are supported"),
+        ("|COMPONENTKIND=2", "only standard component kinds are supported"),
+        ("|COMPONENTKIND=-1", "only standard component kinds are supported"),
+        ("|COMPONENTKIND=0|COMPONENTKIND=2", "repeated property"),
+        ("|COMPONENTKIND=0|COMPONENTKIND=0", "repeated property"),
+        ("|componentkind=2", "only standard component kinds are supported"),
+        ("|COMPONENTKIND=Graphical", "expected a whole number in range"),
     ] {
         let modified = SHEET.replacen(PART_LINE, &format!("|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1{extra}\n"), 1);
         assert!(matches!(read_schematic_nets(modified.as_bytes()), Err(NetReadError::Sheet { reason, .. }) if reason == expected_reason));

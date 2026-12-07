@@ -72,13 +72,13 @@ fn sheet_error(line: u64, reason: &'static str) -> NetReadError {
 
 /// Read a schematic's point-to-point net membership without creating or saving a project.
 ///
-/// Supports integer-grid, passive, visible numbered pins on single-unit unmirrored components
-/// attached to wire ends, shared wire ends or junction-marked vertices, and power names attached
-/// at a vertex. Refuses unsupported record kinds, fractional coordinates or pin lengths, unverified
-/// component or pin attributes, ambiguous geometry, duplicate pin identities, disconnected groups
-/// whose net names are equal or differ only by ASCII case, and nets with fewer than two pins.
-/// The sheet is limited to 100,000 data records and 200,000 wire vertices, in addition to the
-/// underlying framing limits. No physical-unit conversion is performed.
+/// Supports integer-grid, passive, visible numbered pins on single-unit unmirrored standard
+/// components attached to wire ends, shared wire ends or junction-marked vertices, and power names
+/// attached at a vertex. Refuses unsupported record kinds, fractional coordinates or pin lengths,
+/// unverified component or pin attributes, ambiguous geometry, duplicate pin identities,
+/// disconnected groups whose net names are equal or differ only by ASCII case, and nets with fewer
+/// than two pins. The sheet is limited to 100,000 data records and 200,000 wire vertices, in
+/// addition to the underlying framing limits. No physical-unit conversion is performed.
 pub fn read_schematic_nets(input: impl BufRead) -> Result<NetMembership, NetReadError> {
     let mut records = Records::new(input, Dialect::new().with_kind_property("RECORD"), Limits::default());
     let header = records.next().ok_or_else(|| sheet_error(1, "missing header"))?.map_err(NetReadError::Frame)?;
@@ -260,7 +260,7 @@ fn location(record: &Record) -> Result<Point, NetReadError> {
     Ok((integer(record, "LOCATION.X")?, integer(record, "LOCATION.Y")?))
 }
 
-/// Validate that a component stays within the verified single-unit, unmirrored subset.
+/// Validate that a component stays within the verified single-unit, unmirrored, standard subset.
 fn part(record: &Record) -> Result<(), NetReadError> {
     let line = record.line();
     reject_fractional_location(record)?;
@@ -276,6 +276,9 @@ fn part(record: &Record) -> Result<(), NetReadError> {
     }
     if !(0..=2).contains(&optional_integer(record, "ORIENTATION")?.unwrap_or(0)) {
         return Err(sheet_error(line, "component orientation is outside the verified subset"));
+    }
+    if optional_integer(record, "COMPONENTKIND")?.unwrap_or(0) != 0 {
+        return Err(sheet_error(line, "only standard component kinds are supported"));
     }
     Ok(())
 }
