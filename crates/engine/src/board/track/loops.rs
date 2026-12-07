@@ -9,7 +9,10 @@
 //! island's only board-local net assignment, or an internal via with an explicit net
 //! assignment or a test-point mark are kept and reported in the result. Locks take
 //! precedence: a wider path that also holds protected copper is reported in `kept_locked`
-//! only. Removals that would disconnect any surviving item are cancelled for the island.
+//! only. A segment that is only split keeps its board-local assignment on the surviving
+//! tails, so splitting it never counts as losing the island's net. Removals that would
+//! disconnect any surviving item, or delete an island's only board-local assignment whole,
+//! are cancelled for the island.
 use super::*;
 use crate::board::{
     local_nets::LocalNets,
@@ -1154,6 +1157,10 @@ impl IslandContext<'_> {
         }
 
         // Resolve removed sub-edges into whole-track deletions vs physical mid-segment splits.
+        // Split tracks keep their board-local assignment on the surviving tails; a splittable
+        // track whose sub-spans were removed by several chains can still end up deleted whole,
+        // so any whole deletion of an island's only board-local assignment is caught here.
+        let mut lost_local_net_tracks: Vec<Uuid> = Vec::new();
         let mut finalize_steps = 0usize;
         for (local_ti, removed_subs) in removed_sub_edges {
             finalize_steps = finalize_steps.saturating_add(1);
@@ -1171,6 +1178,9 @@ impl IslandContext<'_> {
                 continue;
             }
             if removed_subs.len() >= total {
+                if self.holds_unsafe_local_net(track) {
+                    lost_local_net_tracks.push(track.id);
+                }
                 outcome.removed_tracks.insert(track.id);
                 continue;
             }
@@ -1201,10 +1211,23 @@ impl IslandContext<'_> {
                 tail_spans.push((rs, re));
             }
             if tail_spans.is_empty() {
+                if self.holds_unsafe_local_net(track) {
+                    lost_local_net_tracks.push(track.id);
+                }
                 outcome.removed_tracks.insert(track.id);
             } else {
                 outcome.planned_splits.push(PlannedSplit { local_track: local_ti, original: track.clone(), tail_spans });
             }
+        }
+
+        if !lost_local_net_tracks.is_empty() {
+            // Cancel the island's removals as the connectivity check does, and report the tracks
+            // whose only board-local assignment would have been deleted.
+            let mut kept_locked = std::mem::take(&mut outcome.initial_kept_locked);
+            extend_set_async(&mut kept_locked, lost_local_net_tracks).await;
+            let kept_narrower = std::mem::take(&mut outcome.initial_kept_narrower);
+            let kept_vias = std::mem::take(&mut outcome.initial_kept_vias);
+            return Ok(IslandOutcome { kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() });
         }
 
         // Verify exact surviving-copper connectivity before publishing removals: if deleting the
@@ -2088,7 +2111,7 @@ impl IslandContext<'_> {
                     if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
                         dst.max_width_nm = dst.max_width_nm.max(track.width_nm);
                         dst.min_id = dst.min_id.min(track.id);
-                        if self.is_protected_track(track) {
+                        if self.is_protected_track(track, can_split && cnt != total_sub) {
                             dst.locked_ids.push(track.id);
                         }
                     }
@@ -2110,6 +2133,17 @@ impl IslandContext<'_> {
                     let new_cnt = entry.get().len();
                     if !can_split && new_cnt != total_sub {
                         dst.incomplete_tracks += 1;
+                    }
+                    // A splittable track that this merge completes would now be removed whole,
+                    // so its only board-local assignment protects the chain like an unsplittable one.
+                    if can_split
+                        && old_cnt != total_sub
+                        && new_cnt == total_sub
+                        && let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti))
+                        && !track.locked
+                        && self.holds_unsafe_local_net(track)
+                    {
+                        dst.locked_ids.push(track.id);
                     }
                 }
             }
@@ -2216,7 +2250,7 @@ impl IslandContext<'_> {
             if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
                 max_width_nm = max_width_nm.max(track.width_nm);
                 min_id = min_id.min(track.id);
-                if self.is_protected_track(track) {
+                if self.is_protected_track(track, can_split && sub_edge_count.get(lt).copied() != Some(subs.len())) {
                     locked_ids.push(track.id);
                 }
             }
@@ -2284,9 +2318,17 @@ impl IslandContext<'_> {
     /// Whether an old track must stay: it is locked, or it holds a board-local net assignment
     /// that no surviving pad, via or added copper on this island carries, so deleting it could
     /// erase the island's only `board.local_nets` membership (finalization drops the row of a
-    /// deleted object and does not move it to replacement copper).
-    fn is_protected_track(&self, track: &Track) -> bool {
-        track.locked || self.local_nets.copper(track.id).is_some_and(|member| !self.safe_local_nets.contains(&member))
+    /// deleted object and does not move it to replacement copper). `partial` marks a splittable
+    /// track of which the chain holds only some sub-spans: removing that chain splits the track
+    /// and its surviving tails inherit the assignment, so only a lock protects it.
+    fn is_protected_track(&self, track: &Track, partial: bool) -> bool {
+        track.locked || (!partial && self.holds_unsafe_local_net(track))
+    }
+
+    /// Whether an old track holds a board-local net assignment that no always-surviving island
+    /// item (pad, via, added or displaced copper) also carries.
+    fn holds_unsafe_local_net(&self, track: &Track) -> bool {
+        self.local_nets.copper(track.id).is_some_and(|member| !self.safe_local_nets.contains(&member))
     }
 
     /// Whether an old via carries a lock, explicit net assignment (including board-local nets)

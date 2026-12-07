@@ -4073,6 +4073,7 @@ fn command_discovery_describes_dry_run_preview_and_displacement_compatibility() 
     for (flag, extra_key) in [("dry_run", "replacements"), ("dry_run", "via_moves"), ("remove_loops", "replacements"), ("remove_loops", "via_moves")]
     {
         let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
         add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, 6 * MM));
         let rev = s.revision();
         let mut params = json!({
