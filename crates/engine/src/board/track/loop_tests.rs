@@ -3268,18 +3268,20 @@ fn standalone_remove_loops_mid_segment_split_and_local_nets() {
     assert_eq!(kept_tails.len(), 2);
 
     // Verify outer tails keep layer, width and local net, and middle span is gone.
-    let mut tail_spans: Vec<(Point, Point)> = kept_tails
+    let mut tail_spans: Vec<((i64, i64), (i64, i64))> = kept_tails
         .iter()
         .map(|id| {
             let track = tests::view(&s).tracks().iter().find(|t| t.id == *id).unwrap();
             assert_eq!(track.layer, front);
             assert_eq!(track.width_nm, 300_000);
             assert!(s.project().unwrap().board.local_nets.copper(*id).is_some(), "tail {id} must inherit local net");
-            (track.start.min(track.end), track.start.max(track.end))
+            let s_pt = (track.start.x_nm, track.start.y_nm);
+            let e_pt = (track.end.x_nm, track.end.y_nm);
+            if s_pt <= e_pt { (s_pt, e_pt) } else { (e_pt, s_pt) }
         })
         .collect();
     tail_spans.sort();
-    assert_eq!(tail_spans, vec![(p0, a), (b, p1)]);
+    assert_eq!(tail_spans, vec![((p0.x_nm, p0.y_nm), (a.x_nm, a.y_nm)), ((b.x_nm, b.y_nm), (p1.x_nm, p1.y_nm))]);
     assert!(s.project().unwrap().board.local_nets.copper(orig_id).is_none(), "deleted original must be pruned from local_nets");
 
     // Undo restores the unsplit segment in one step.
@@ -3453,7 +3455,7 @@ fn standalone_remove_loops_refuses_invalid_inputs_and_stale_revision() {
     ro.open_snapshot(before.clone());
     assert!(matches!(
         ro.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "dry_run": true})),
-        Err(CommandError::Forbidden(_))
+        Err(CommandError::OutOfScope { .. })
     ));
 }
 
