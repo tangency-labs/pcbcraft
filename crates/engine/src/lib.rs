@@ -46,6 +46,7 @@ pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
 pub mod wire;
+pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
@@ -128,6 +129,8 @@ pub const UNTITLED: &str = "Untitled";
 
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
+    /// Where `pcb.place_near_pad` puts the part relative to its anchor.
+    PlacementDirection,
     Relation(board::relations::commands::Parameter),
     PartTerminal,
     LogicalPartTerminal,
@@ -239,6 +242,8 @@ enum ParamKind {
     FillRegion,
     /// The most fill boundary vertices one zone fill inspection returns.
     FillPointLimit,
+    /// The most findings and net rows one route-quality report lists.
+    RouteQualityLimit,
     DrawingPoints,
     BoardDrawingText,
     DrawingId,
@@ -310,6 +315,8 @@ enum ParamKind {
     SheetId,
     CopperLayers,
     HierarchyId,
+    /// A parent sheet pin, addressed by its child label's `label-N` ID.
+    SheetPinId,
     Direction,
     SheetExtent,
     /// An ISO paper size spelling, such as `a4`.
@@ -460,6 +467,7 @@ impl ParamKind {
                 json!({"type":"object","properties":{"min_x_nm":coordinate,"min_y_nm":coordinate,"max_x_nm":coordinate,"max_y_nm":coordinate},"required":["min_x_nm","min_y_nm","max_x_nm","max_y_nm"],"additionalProperties":false})
             }
             Self::FillPointLimit => json!({"type":"integer","minimum":1,"maximum":board::fill::inspect::MAX_POINTS}),
+            Self::RouteQualityLimit => json!({"type":"integer","minimum":1,"maximum":board::route_quality::MAX_LIMIT}),
             Self::DrawingPoints => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS);
                 schema["minItems"] = json!(1);
@@ -496,6 +504,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema(),"bends":{"type":"array","maxItems":board::track::MAX_PATH_POINTS-2,"items":point_schema()}},"required":["track","start","end"],"additionalProperties":false}})
             }
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
+            Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
@@ -548,6 +557,7 @@ impl ParamKind {
             Self::PlacementReportLimit => board::placement_report::limit_schema(),
             Self::SheetExtent => json!({"type":"integer","minimum":1,"maximum":2*MAX_CENTER_NM}),
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
+            Self::SheetPinId => json!({"type":"string", "pattern":"^label-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
             Self::Paper => json!({"type":"string", "enum":sheets::page::Paper::ALL.map(sheets::page::Paper::as_str)}),
             Self::Orientation => json!({"type":"string", "enum":sheets::page::Orientation::ALL.map(sheets::page::Orientation::as_str)}),
@@ -952,6 +962,8 @@ impl ParamKind {
             Self::FillRegion => board::fill::inspect::parse_region(value).map(|_| ()),
             Self::FillPointLimit if value.as_u64().is_some_and(|n| (1..=board::fill::inspect::MAX_POINTS as u64).contains(&n)) => Ok(()),
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
+            Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
+            Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
             Self::ArcTracks => {
                 if !value.as_array().is_some_and(|arcs| arcs.len() <= board::arc::MAX_ARCS) {
                     return Err("must contain at most 4096 exact circular arc records");
@@ -1070,6 +1082,8 @@ impl ParamKind {
             Self::TrackEnds => Err("must list tracks with a UUID and bounded start and end points"),
             Self::AlignMode if value.as_str().and_then(AlignMode::parse).is_some() => Ok(()),
             Self::AlignMode => Err("must be an alignment mode"),
+            Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
+            Self::PlacementDirection => Err("must be auto, left, right, above or below"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
             Self::FootprintPitch => Err("requires pitch_nm to be a positive whole number of nanometers within the maximum placement span"),
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
@@ -1173,6 +1187,8 @@ impl ParamKind {
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
+            Self::SheetPinId if value.as_str().and_then(|s| schematic::wiring::parse_id(s, "label-")).is_some() => Ok(()),
+            Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
             Self::SheetExtent => Err("must be a positive extent within schematic bounds"),
             Self::Direction => Err("must be input, output, bidirectional, tri_state or passive"),
             Self::Paper => Err("must be a4, a3, a2, a1 or a0"),
@@ -1368,6 +1384,7 @@ const SYMBOL_FIELD_EDITS: [&str; 8] = ["reference", "value", "designator_locked"
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
+pub use board::near::PLACE_NEAR_PAD;
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
@@ -1732,6 +1749,33 @@ const CATALOG: &[Command] = &[
         title: "Move Sheet Symbol",
         summary: "Move a sheet symbol and its connected pins. Undoable.",
         params: &[HIERARCHY_OBJECT, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
+    },
+    Command {
+        id: hierarchy::MOVE_SHEET_PIN,
+        title: "Move Sheet Pin",
+        summary: "Move a sheet pin to the nearest grid point on its sheet symbol's outline, on any edge; attached wires follow. Refuses corners, points off the outline and occupied points. Undoable.",
+        params: &[
+            Param { required: true, name: "id", summary: "Sheet-symbol ID from inspection", kind: ParamKind::HierarchyId },
+            Param {
+                required: true,
+                name: "pin",
+                summary: "The pin's label ID (its `sheet_pin` endpoint in inspection)",
+                kind: ParamKind::SheetPinId,
+            },
+            Param {
+                required: true,
+                name: "x_nm",
+                summary: "Target X in nanometers on the outline, snapped to the grid",
+                kind: ParamKind::Coordinate,
+            },
+            Param {
+                required: true,
+                name: "y_nm",
+                summary: "Target Y in nanometers on the outline, snapped to the grid",
+                kind: ParamKind::Coordinate,
+            },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: hierarchy::REMOVE_SHEET,
@@ -2465,6 +2509,47 @@ const CATALOG: &[Command] = &[
                 required: false,
                 name: "side",
                 summary: "front or back; a back footprint is mirrored and uses the back copper and technical layers. Omitted keeps the side",
+                kind: ParamKind::BoardSide,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: PLACE_NEAR_PAD,
+        title: "Place Footprint Near Pad",
+        summary: "Move one footprint next to a pad of another footprint. Its courtyard sits gap_nm beyond the anchor footprint's courtyard in the chosen direction, with its pad in the anchor pad's net membership (or its origin) level with that pad. auto tries every direction, nearest first. Refused, naming each direction's reason, when the spot overlaps another courtyard, enters a footprint rule area or leaves the board. Track ends on its pads follow them. One undoable edit.",
+        params: &[
+            BOARD,
+            Param { required: true, name: "footprint", summary: "Placed footprint ID to move", kind: ParamKind::FootprintId },
+            Param {
+                required: true,
+                name: "anchor_footprint",
+                summary: "Placed footprint ID that owns the anchor pad; it does not move",
+                kind: ParamKind::FootprintId,
+            },
+            Param { required: true, name: "anchor_pad", summary: "Physical pad number on the anchor footprint", kind: ParamKind::PhysicalPadId },
+            Param {
+                required: false,
+                name: "direction",
+                summary: "left, right, above or below the anchor footprint as seen from the top with Y down, or auto (default) for the nearest free one",
+                kind: ParamKind::PlacementDirection,
+            },
+            Param {
+                required: false,
+                name: "gap_nm",
+                summary: "Courtyard-to-courtyard gap in nanometers, default 0 (touching)",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                required: false,
+                name: "rotation",
+                summary: "Counterclockwise whole degrees from 0 through 359 for the moved footprint; omitted keeps its rotation",
+                kind: ParamKind::BoardRotation,
+            },
+            Param {
+                required: false,
+                name: "side",
+                summary: "front or back for the moved footprint; omitted keeps its side",
                 kind: ParamKind::BoardSide,
             },
             EXPECTED_REVISION,
@@ -3272,6 +3357,32 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::route_quality::ROUTE_QUALITY,
+        title: "Route Quality Report",
+        summary: "Report how reasonable routed copper is, per net, without editing: routed length against the pads' minimum spanning distance (detour ratio), closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one layer and via pairs that hop to another layer and back. Findings name the track, arc or via IDs and a location. Filter by net or region; findings and net rows are bounded by limit.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: false,
+                summary: "Report only this scoped net target of the board, persistent or derived; omitted reports every routed net",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "region",
+                required: false,
+                summary: "Keep only findings whose location lies in this box; net rows are not filtered",
+                kind: ParamKind::FillRegion,
+            },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "The most findings and net rows to list, 1–500 (default 100); totals and omitted counts are always reported",
+                kind: ParamKind::RouteQualityLimit,
+            },
+        ],
+    },
+    Command {
         id: board::placement_report::PLACEMENT_REPORT,
         title: "Placement Report",
         summary: "Summarise the airwires the ratsnest draws, without editing: total airwire length and count, crossings between airwires overall and per net pair, and per-net and per-footprint lengths with the longest airwires and their pads, so two placements can be compared before routing.",
@@ -3473,6 +3584,12 @@ const CATALOG: &[Command] = &[
         id: CHECK_ASSEMBLY,
         title: "Check Assembly Orientation",
         summary: "Warn about each polarized package on the board that shows no pin 1 or polarity mark and states no zero orientation. Edits nothing; execute returns the findings.",
+        params: &[BOARD],
+    },
+    Command {
+        id: EXPORT_ASSEMBLY,
+        title: "Generate BOM and Placement Files",
+        summary: "Generate the Base per-part BOM, grouped BOM and placement CSV files of a board from one snapshot. Every part that belongs on the board is listed once, placed or not; do-not-populate parts are marked and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply. Returns each file's name and text without editing the project.",
         params: &[BOARD],
     },
     Command {
@@ -4615,6 +4732,7 @@ impl Session {
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
             | hierarchy::MOVE_SHEET
+            | hierarchy::MOVE_SHEET_PIN
             | hierarchy::REMOVE_SHEET
             | hierarchy::ADD_LABEL
             | hierarchy::EDIT_LABEL
@@ -4697,6 +4815,7 @@ impl Session {
             | PLACE_ASSIGNED_FOOTPRINTS
             | board::padstack::SET_PAD_PROPERTIES
             | SET_FOOTPRINT_TRANSFORM
+            | PLACE_NEAR_PAD
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
             | DELETE_FOOTPRINTS
@@ -4730,7 +4849,9 @@ impl Session {
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
+            | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
+            | EXPORT_ASSEMBLY
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
             | ADD_VIA
@@ -4992,6 +5113,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"fabrication":self.fabrication_report(params)?}));
         }
+        if id == EXPORT_ASSEMBLY {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"assembly":self.assembly_report(params)?}));
+        }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
@@ -5060,6 +5185,10 @@ impl Session {
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
+        }
+        if id == board::route_quality::ROUTE_QUALITY {
+            self.validate_project_command(id, params)?;
+            return self.route_quality_query(params);
         }
         if id == CHECK_ASSEMBLY {
             self.validate_project_command(id, params)?;
@@ -5145,7 +5274,7 @@ impl Session {
 
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
     /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
-    /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
+    /// `{"revision","dragged_tracks"}`, plus `placement` for `pcb.place_near_pad`; every other command answers `{"revision"}` from
     /// [`Self::apply`]. Creating board commands add the identities they created
     /// (see [`Self::create_with_ids`]). Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
@@ -5159,8 +5288,12 @@ impl Session {
         }
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
-        let dragged = self.move_footprints(id, params, |_, _| Ok::<(), CommandError>(()))?;
-        Ok(json!({"revision":self.revision,"dragged_tracks":dragged.report()}))
+        let (dragged, placement) = self.move_footprints(id, params, |_, _, _| Ok::<(), CommandError>(()))?;
+        let mut reply = json!({"revision":self.revision,"dragged_tracks":dragged.report()});
+        if let Some(placement) = placement {
+            reply["placement"] = placement;
+        }
+        Ok(reply)
     }
 
     /// Run a footprint move (see [`reports_dragged_tracks`]) as [`Self::execute`] answers it, the
@@ -5184,6 +5317,7 @@ impl Session {
 
     /// Build the inspection reply of a footprint move against the prospective project and let
     /// `check_reply` accept it before publication. A no-op move checks the unchanged inspection.
+    /// `pcb.place_near_pad` adds its chosen `placement` to the reply before it is checked.
     fn move_footprints_with_inspection<E: From<CommandError>>(
         &mut self,
         id: &str,
@@ -5191,9 +5325,12 @@ impl Session {
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
     ) -> Result<Value, E> {
         let mut reply = None;
-        self.move_footprints(id, params, |session: &Self, dragged: &board::track::DraggedTracks| -> Result<(), E> {
+        self.move_footprints(id, params, |session: &Self, dragged: &board::track::DraggedTracks, placement: Option<&Value>| -> Result<(), E> {
             let mut inspection = session.inspect();
             inspection["dragged_tracks"] = dragged.report();
+            if let Some(placement) = placement {
+                inspection["placement"] = placement.clone();
+            }
             check_reply(&inspection)?;
             reply = Some(inspection);
             Ok(())
@@ -5202,25 +5339,40 @@ impl Session {
     }
 
     /// Validate and plan a footprint move, show `check` the session as it would be after the
-    /// move, then publish it and tell the edit observer. Callers check scope and revision first.
+    /// move (with the `pcb.place_near_pad` placement report, if any), then publish it and tell
+    /// the edit observer. Callers check scope and revision first.
     /// A refusal from `check` restores the session exactly (see [`Self::publish_change_checked`]).
     /// A no-op move publishes nothing, is not reported to the observer and reports no tracks.
+    /// Returns the dragged tracks and, for `pcb.place_near_pad`, the chosen placement report.
     fn move_footprints<E: From<CommandError>>(
         &mut self,
         id: &str,
         params: &Value,
-        check: impl FnOnce(&Self, &board::track::DraggedTracks) -> Result<(), E>,
-    ) -> Result<board::track::DraggedTracks, E> {
+        check: impl FnOnce(&Self, &board::track::DraggedTracks, Option<&Value>) -> Result<(), E>,
+    ) -> Result<(board::track::DraggedTracks, Option<Value>), E> {
         self.validate_project_command(id, params)?;
-        let (next, dragged) = if id == SET_FOOTPRINT_TRANSFORM { self.transformed_footprint(params)? } else { self.aligned_footprints(params)? };
+        let (next, dragged, placement) = match id {
+            SET_FOOTPRINT_TRANSFORM => {
+                let (next, dragged) = self.transformed_footprint(params)?;
+                (next, dragged, None)
+            }
+            PLACE_NEAR_PAD => {
+                let (next, dragged, placement) = self.placed_near_pad(params)?;
+                (next, dragged, Some(placement))
+            }
+            _ => {
+                let (next, dragged) = self.aligned_footprints(params)?;
+                (next, dragged, None)
+            }
+        };
         let Some(next) = next else {
-            check(self, &dragged)?;
-            return Ok(dragged);
+            check(self, &dragged, placement.as_ref())?;
+            return Ok((dragged, placement));
         };
         let prepared = self.prepare_change(next)?;
-        self.publish_checked(prepared, |session| check(session, &dragged))?;
+        self.publish_checked(prepared, |session| check(session, &dragged, placement.as_ref()))?;
         self.report_committed(id, params);
-        Ok(dragged)
+        Ok((dragged, placement))
     }
 
     /// Run the shared command without building an inspection snapshot. Returns the current
@@ -5398,7 +5550,7 @@ impl Session {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY);
         if check_copper_geometry
             && !matches!(
                 id,
@@ -5415,6 +5567,7 @@ impl Session {
                     | board::clipboard::PASTE
                     | board::clipboard::DELETE
                     | board::movement::MOVE_ITEMS
+                    | board::route_quality::ROUTE_QUALITY
                     | board::placement_report::PLACEMENT_REPORT
                     | board::region::INSPECT_REGION
                     | board::route_length::MEASURE_ROUTES
@@ -5452,6 +5605,7 @@ impl Session {
                 | PLACE_FOOTPRINT
                 | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
+                | PLACE_NEAR_PAD
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | DELETE_FOOTPRINTS
@@ -5485,7 +5639,9 @@ impl Session {
                 | board::placement_report::PLACEMENT_REPORT
                 | board::route_length::MEASURE_ROUTES
                 | board::route::PLAN_ROUTE
+                | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
+                | EXPORT_ASSEMBLY
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
                 | ADD_VIA
@@ -5593,6 +5749,7 @@ impl Session {
                 | PLACE_ASSIGNED_FOOTPRINTS
                 | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
+                | PLACE_NEAR_PAD
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | DELETE_FOOTPRINTS
@@ -5740,6 +5897,7 @@ impl Session {
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
             | hierarchy::MOVE_SHEET
+            | hierarchy::MOVE_SHEET_PIN
             | hierarchy::REMOVE_SHEET
             | hierarchy::ADD_LABEL
             | hierarchy::EDIT_LABEL
@@ -5848,6 +6006,12 @@ impl Session {
             SET_FOOTPRINT_TRANSFORM => {
                 self.set_footprint_transform(params)?;
             }
+            PLACE_NEAR_PAD => {
+                // Published here so that `apply` alone reports the edit to the observer.
+                if let (Some(next), _, _) = self.placed_near_pad(params)? {
+                    self.change(next)?;
+                }
+            }
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
             DELETE_FOOTPRINTS => self.delete_footprints(params)?,
@@ -5909,11 +6073,17 @@ impl Session {
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
             }
+            board::route_quality::ROUTE_QUALITY => {
+                self.route_quality_query(params)?;
+            }
             CHECK_ASSEMBLY => {
                 self.assembly_check(params)?;
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            EXPORT_ASSEMBLY => {
+                self.export_assembly(params)?;
             }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {
@@ -7000,10 +7170,11 @@ fn returns_created_ids(id: &str) -> bool {
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:
-/// `pcb.set_footprint_transform`, and `pcb.align_footprints` except set-pitch distribution,
+/// `pcb.set_footprint_transform`, `pcb.place_near_pad`, and `pcb.align_footprints` except set-pitch distribution,
 /// which runs through the prepared copper path and answers like other copper edits.
 pub fn reports_dragged_tracks(id: &str, params: &Value) -> bool {
-    id == SET_FOOTPRINT_TRANSFORM || (id == ALIGN_FOOTPRINTS && !board::track::preparation::can_prepare_copper_edit(id, params))
+    matches!(id, SET_FOOTPRINT_TRANSFORM | PLACE_NEAR_PAD)
+        || (id == ALIGN_FOOTPRINTS && !board::track::preparation::can_prepare_copper_edit(id, params))
 }
 
 /// Generate a persistent document or board-record ID and report unavailable system entropy.

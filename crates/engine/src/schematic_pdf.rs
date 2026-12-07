@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     Project, SheetTarget,
+    hierarchy::PinEdge,
     library_graphics::{Fill, Geometry, Graphic},
     net_labels::Style,
     schematic::{GRID_NM, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
@@ -436,9 +437,18 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         }
         page.text(add(block.at, 0, -LABEL_NM), LABEL_NM, 0, TextAlign::Start, sheet.child_name(block))?;
         for pin in sheet.sheet_pins(block) {
-            let (dx, align) = if pin.label.direction.right() { (-GRID_NM, TextAlign::End) } else { (GRID_NM, TextAlign::Start) };
-            page.path([pin.at, add(pin.at, dx, 0)], STROKE_NM, false, Fill::None);
-            page.text(add(pin.at, dx, 0), LABEL_NM, 0, align, &pin.label.name)?;
+            // Inward from the pin's own edge, as the canvas draws it; top and bottom names hang
+            // below or above the stub, reading toward the farther side of the box.
+            let far_left = pin.at.x_nm - block.at.x_nm > block.at.x_nm + size.x_nm - pin.at.x_nm;
+            let along = if far_left { TextAlign::End } else { TextAlign::Start };
+            let (dx, dy, align, gap) = match pin.edge {
+                PinEdge::Left => (GRID_NM, 0, TextAlign::Start, 0),
+                PinEdge::Right => (-GRID_NM, 0, TextAlign::End, 0),
+                PinEdge::Top => (0, GRID_NM, along, LABEL_NM),
+                PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
+            };
+            page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
+            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &pin.label.name)?;
         }
     }
     Ok(())
