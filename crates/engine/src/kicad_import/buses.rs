@@ -41,9 +41,19 @@ impl Plan {
 }
 
 /// Whether a name is a bus name: a vector such as `D[0..7]` or a brace group such as
-/// `{SDA SCL}` or `I2C{SDA SCL}`, which KiCad also treats as a bus.
+/// `{SDA SCL}` or `I2C{SDA SCL}`, which KiCad also treats as a bus. This is by syntax alone,
+/// so a vector beyond the native member limit (`D[0..127]`) is still a bus name and refused
+/// rather than imported as a scalar label.
 fn bus_name(name: &str) -> bool {
-    bus::members(name).is_ok() || (name.ends_with('}') && name.contains('{'))
+    bus::members(name).is_ok() || vector_syntax(name) || (name.ends_with('}') && name.contains('{'))
+}
+
+/// Whether a name has the vector form `PREFIX[A..B]` with whole-number bounds, whatever
+/// its member count.
+fn vector_syntax(name: &str) -> bool {
+    let Some(inner) = name.strip_suffix(']').and_then(|rest| rest.rsplit_once('[')).map(|(_, inner)| inner) else { return false };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    inner.split_once("..").is_some_and(|(from, to)| digits(from) && digits(to))
 }
 
 /// A position for refusal messages.
@@ -75,7 +85,8 @@ fn direction(x: i64, y: i64) -> Direction {
 /// `schematic.labels` so the wiring and the net check never see them. Adds a refusal for
 /// whatever has no exact native form; `interface` holds the sheet's hierarchical labels and
 /// `sheet_pins` the names and positions of its sheet symbols' pins, both already set aside by
-/// the caller. A bus name or a position on a bus refuses either kind.
+/// the caller. A bus name or a position on a bus refuses either kind. Past the bus or entry
+/// limit it returns after that refusal, without the per-item checks.
 pub(super) fn plan(schematic: &mut Schematic, interface: &[(String, Point)], sheet_pins: &[(String, Point)], refusals: &mut Refusals) -> Plan {
     let mut plan = Plan::default();
     for line in &schematic.buses {
@@ -107,7 +118,13 @@ pub(super) fn plan(schematic: &mut Schematic, interface: &[(String, Point)], she
     if schematic.bus_entries.len() > native::MAX_ENTRIES {
         refusals.add(format!("it has {} bus entries; a sheet holds at most {}", schematic.bus_entries.len(), native::MAX_ENTRIES));
     }
-    let on_bus = |at: Point| schematic.buses.iter().any(|line| on(&line.points, at));
+    // Past a size limit the import is already refused: stop before the per-item geometry
+    // searches, so their work stays bounded. The labels stay as they were.
+    if plan.buses.len() > native::MAX_BUSES || schematic.bus_entries.len() > native::MAX_ENTRIES {
+        return plan;
+    }
+    // A line longer than a native bus is refused above; it is never scanned.
+    let on_bus = |at: Point| schematic.buses.iter().filter(|line| line.points.len() <= native::MAX_POINTS).any(|line| on(&line.points, at));
     for entry in &schematic.bus_entries {
         if entry.size.x_nm.abs() != native::ENTRY_SIZE_NM || entry.size.y_nm.abs() != native::ENTRY_SIZE_NM {
             refusals.add(format!("the bus entry at {} isn't 2.54 mm along each axis", mm(entry.at)));

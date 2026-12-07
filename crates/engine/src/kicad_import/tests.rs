@@ -1803,6 +1803,12 @@ fn unsupported_bus_forms_are_refused() {
     assert!(refused(r#"(label "D[0..1]" (at 5 5 0))"#).contains("isn't on a bus"));
     assert!(refused(&format!("{bus}(bus_entry (at 5 0) (size 1.27 1.27))")).contains("isn't 2.54 mm"));
     assert!(refused("(bus (pts (xy 5 5) (xy 5 5)))").contains("has no length"));
+    // A vector past the native member limit is still a bus name, not a scalar label.
+    assert!(refused(r#"(label "D[0..127]" (at 5 5 0))"#).contains("isn't on a bus"));
+    // Past the entry limit only the limit is reported; no entry is examined.
+    let entries: String = (0..=crate::buses::MAX_ENTRIES).map(|i| format!("(bus_entry (at {i} 50) (size 1.27 1.27))")).collect();
+    let message = refused(&format!("{bus}{entries}"));
+    assert!(message.contains("bus entries; a sheet holds at most") && !message.contains("isn't 2.54 mm"), "{message}");
 }
 
 /// Sheet pins and hierarchical labels carry a bus when they have a vector or brace group name,
@@ -1822,4 +1828,5 @@ fn bus_sheet_pins_and_interface_labels_are_refused() {
     assert!(reasons(&[("DATA", at(5, 0))], &[]).contains("sheet pin `DATA` carries a bus"));
     assert_eq!(reasons(&[("DATA", at(50, 50))], &[]), "");
     assert!(reasons(&[], &[("{SDA SCL}", at(50, 50))]).contains("hierarchical label `{SDA SCL}` carries a bus"));
+    assert!(reasons(&[], &[("D[0..127]", at(50, 50))]).contains("hierarchical label `D[0..127]` carries a bus"));
 }
