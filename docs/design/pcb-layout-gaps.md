@@ -222,8 +222,9 @@ ribbon's planned entries and the editor guide have a stated destination.
   are not available yet.
 - **Assembly outputs (rest of #59):** the [BOM and placement files](../manufacturing/bom-and-placement.md)
   are exported from the **Analyze → Reports → BOM** table, for Base or a named
-  [assembly variant](../manufacturing/bom-and-placement.md#assembly-variants); assembly profiles in the
-  placement file remain open.
+  [assembly variant](../manufacturing/bom-and-placement.md#assembly-variants), optionally with an
+  adopted [assembly profile](../manufacturing/bom-and-placement.md#assembly-profiles) applied to the
+  placement file.
 - **Pad-level selection:** selecting and cross-probing one pad and its net
   between the schematic and the board.
 

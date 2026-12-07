@@ -39,6 +39,8 @@
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
   support a read-only correction preview, digest-checked board adoption, retirement and Undo/Redo.
+  The BOM and placement export can apply an adopted profile to the placement file, with the
+  values the preview reports.
   Project format 36 supports up to 64 profile identities, 128 retained revisions and 4,096 corrections.
   Adoptions require board format 22 or a later compatible format.
 - Read-only [`pcb.check_assembly`](../automation/board-commands.md#assembly-orientation-check)
@@ -52,7 +54,7 @@
   non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
   mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
   file carries only the board outline, not slot contours. Third-party archives and release
-  comparison are outside this slice. Assembly profiles in the placement file, assembly drawings,
+  comparison are outside this slice. Assembly drawings,
   a profile management UI, and variant choices other than fitted or not fitted (such as a
   substituted value or part) remain open.
 

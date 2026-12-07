@@ -7133,6 +7133,10 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "assembly_profile": {
+            "format": "uuid",
+            "type": "string"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
