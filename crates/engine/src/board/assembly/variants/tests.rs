@@ -713,7 +713,9 @@ mod substitution {
         }
         assert_eq!(refused, 2);
         let stored = inspect(&mut s)[0]["overrides"][0]["fields"]["value"].as_str().unwrap().to_owned();
-        assert_eq!(rows(&mut s)[0]["Value"], stored);
+        // Stored canonical, listed in the BOM in its displayed form, as a Base value would be.
+        assert_eq!(stored, "1000 Ohm");
+        assert_eq!(rows(&mut s)[0]["Value"], "1 kΩ");
         assert!(s.project().unwrap().components().all(|part| part.value() != stored), "Base keeps its value");
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): null}}));
         let alternative = request(&s, "resistor", Some("test-resistor-alt"));
