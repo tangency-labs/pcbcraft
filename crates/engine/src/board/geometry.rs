@@ -1638,8 +1638,7 @@ fn short_arc_with_equal_rounded_angles_is_not_a_full_turn() {
 #[test]
 fn arc_midpoint_just_inside_a_concave_pad_edge_penetrates() {
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    let notched: Arc<[Point]> =
-        [p(10_000, -5_000), p(20_000, -5_000), p(20_000, 5_000), p(15_000, 5_000), p(15_000, 2_000), p(10_000, 2_000)].into();
+    let notched: Arc<[Point]> = [p(10_000, -5_000), p(20_000, -5_000), p(20_000, 5_000), p(15_000, 5_000), p(15_000, 2_000), p(10_000, 2_000)].into();
     let pad = Contour::polygon(notched, 0);
     assert!(pad.concave);
     let arc = |x_nm| {
