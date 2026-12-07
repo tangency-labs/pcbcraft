@@ -644,12 +644,17 @@ mod substitution {
 
     /// One placed and board-placed part `base` of the demo library, with a variant Lite.
     fn placed(base: &str) -> (Session, String) {
+        placed_with(base, None)
+    }
+
+    /// One placed and board-placed part `base`, with an optional MPN record, and a variant Lite.
+    fn placed_with(base: &str, manufacturer: Option<&str>) -> (Session, String) {
         let mut s = Session::default();
         s.apply("project.new", &json!({"create_board":true})).unwrap();
         let loaded = s.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents()})).unwrap();
         let loaded = loaded.as_array().unwrap().iter().find(|source| source["source"] == "native-parts").unwrap().clone();
         assert_eq!(loaded["problems"], json!([]), "{loaded}");
-        let mut params = request(&s, base, None);
+        let mut params = request(&s, base, manufacturer);
         params["x_nm"] = json!(0);
         params["y_nm"] = json!(0);
         apply(&mut s, crate::part_instances::PLACE_PART, params);
@@ -777,6 +782,43 @@ mod substitution {
         let base = s.project().unwrap().components().next().unwrap().part.clone().unwrap();
         assert_eq!(base.resolved.definition.id, "resistor");
         assert!(base.manufacturer.is_none());
+    }
+
+    /// An override of a custom field the Base part's MPN record supplied (Technology) stays in
+    /// the variant's BOM when the substitute does not supply that field, whether the override or
+    /// the substitution is set first, and wins over a substitute that does supply it. Without
+    /// the override the substitute's library data drops the Base value.
+    #[test]
+    fn a_library_custom_field_override_survives_a_substitution() {
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let fields = &s.project().unwrap().components().next().unwrap().metadata.fields;
+        let technology = fields.iter().find(|(_, field)| field.name == "Technology").map(|(id, _)| id.clone()).unwrap();
+        let technology_cell = |s: &mut Session| rows(s)[0].get("Technology").cloned().unwrap_or_default();
+        assert_eq!(technology_cell(&mut s), "thick-film");
+        let other = request(&s, "resistor-alt", None);
+        substitute(&mut s, &component, other.clone()).unwrap();
+        assert_eq!(technology_cell(&mut s), "", "the substitute's library data drops Base's value");
+        substitute(&mut s, &component, Value::Null).unwrap();
+        let overrides = |value: Value| json!({"variant":LITE,"overrides":{component.clone(): {technology.clone(): value}}});
+        // Override first, then a substitute without the field.
+        apply(&mut s, SET_VARIANT_OVERRIDES, overrides(json!("thin-film")));
+        substitute(&mut s, &component, other.clone()).unwrap();
+        assert_eq!(technology_cell(&mut s), "thin-film");
+        let grouped = s.execute(crate::BOM, &json!({"variant":LITE,"grouped":true})).unwrap();
+        assert!(grouped["rows"].to_string().contains("thin-film"), "{grouped}");
+        // A substitute that supplies the field (thick-film) does not win over the override.
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        assert_eq!(technology_cell(&mut s), "thin-film");
+        // Substitution first, then the override.
+        substitute(&mut s, &component, Value::Null).unwrap();
+        apply(&mut s, SET_VARIANT_OVERRIDES, overrides(Value::Null));
+        substitute(&mut s, &component, other).unwrap();
+        apply(&mut s, SET_VARIANT_OVERRIDES, overrides(json!("thin-film")));
+        assert_eq!(technology_cell(&mut s), "thin-film");
+        assert_eq!(inspect(&mut s)[0]["overrides"][0]["fields"][technology.as_str()], "thin-film");
+        let base = s.execute(crate::BOM, &json!({})).unwrap();
+        assert!(base["rows"].to_string().contains("thick-film"), "Base keeps its value: {base}");
     }
 
     /// Parts that match the footprint but not the terminal functions, or not the pad map, or

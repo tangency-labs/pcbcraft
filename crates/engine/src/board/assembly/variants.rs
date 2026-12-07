@@ -131,7 +131,7 @@ impl Variant {
             substitute_into(&mut effective, substitute);
         }
         for (key, value) in overrides.into_iter().flatten() {
-            override_into(&mut effective, key, value);
+            override_into(&mut effective, part, key, value);
         }
         Cow::Owned(effective)
     }
@@ -212,8 +212,10 @@ fn substitute_into(part: &mut PartInstance, substitute: &Selection) {
 }
 
 /// Apply one stored override. A value the selection cannot take as its primary quantity (only
-/// possible when Base changed after the override was checked) is listed as typed.
-fn override_into(part: &mut PartInstance, key: &str, value: &str) {
+/// possible when Base changed after the override was checked) is listed as typed. A custom
+/// field of `base` that the substitute's library data removed comes back with Base's name, so
+/// an explicit override always wins over the substitute.
+fn override_into(part: &mut PartInstance, base: &PartInstance, key: &str, value: &str) {
     if key == "value" {
         let mut typed = part.clone();
         if typed_value(&mut typed, value).is_ok() {
@@ -225,6 +227,8 @@ fn override_into(part: &mut PartInstance, key: &str, value: &str) {
         }
     } else if let Some(field) = part.metadata.fields.get_mut(key) {
         value.clone_into(&mut field.value);
+    } else if let Some(field) = base.metadata.fields.get(key) {
+        part.metadata.fields.insert(key.to_owned(), Field { name: field.name.clone(), value: value.to_owned() });
     } else if let Some((id, name)) = STANDARD.iter().find(|(id, _)| *id == key) {
         part.metadata.fields.insert((*id).to_owned(), Field { name: (*name).to_owned(), value: value.to_owned() });
     }
