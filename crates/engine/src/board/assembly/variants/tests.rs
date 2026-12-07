@@ -980,7 +980,9 @@ mod substitution {
             assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
             let message = error.to_string();
             assert!(
-                message.contains("overrides the value of R") && message.contains("fixed by the reusable part") && message.contains(SET_VARIANT_OVERRIDES),
+                message.contains("overrides the value of R")
+                    && message.contains("fixed by the reusable part")
+                    && message.contains(SET_VARIANT_OVERRIDES),
                 "{message}"
             );
         }
