@@ -209,18 +209,18 @@ fn a_near_miss_reports_the_real_gap_and_the_clearance() {
 #[test]
 fn same_net_copper_inside_the_spacing_is_refused_beyond_the_clearance() {
     let (mut s, _, _, _, middle, away) = tunable();
-    let request = json!({"track":middle,"add_length_nm":1_900_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"spacing_nm":1_000_000,"dry_run":true});
+    let request = json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"spacing_nm":600_000,"dry_run":true});
     let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
     let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
-    // A stub hanging from the segment's end and running back under the bumps, 0.5 mm from their
-    // tops: outside the 0.2 mm clearance, inside the 1 mm spacing.
-    let offset = amplitude + DEFAULT_WIDTH_NM + 500_000;
+    // A stub hanging from the segment's end and running back under the bumps, 0.4 mm from their
+    // tops: outside the 0.2 mm clearance, inside the 0.6 mm spacing.
+    let offset = amplitude + DEFAULT_WIDTH_NM + 400_000;
     let offset = if away == "right" { offset } else { -offset };
     let corner = Point { x_nm: segment.end.x_nm, y_nm: segment.end.y_nm + offset };
     route(&mut s, segment.layer, &[segment.end, corner, Point { x_nm: segment.start.x_nm, y_nm: corner.y_nm }]).unwrap();
     let hanging = view(&s).tracks().iter().find(|t| t.start == corner).unwrap().id;
     let error = tune(&mut s, request).unwrap_err();
-    assert!(error.contains(&format!("same-net track {hanging}")) && error.contains("inside the 1000000 nm spacing"), "{error}");
+    assert!(error.contains(&format!("same-net track {hanging}")) && error.contains("inside the 600000 nm spacing"), "{error}");
 }
 
 /// Left and right are seen looking from the segment's start point to its end point on screen,
