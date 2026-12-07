@@ -27,8 +27,10 @@ for example `./pcbcraft-<version>-linux-x86_64.AppImage --cli --version`.
 
 Install the Linux RPM on Fedora with `sudo dnf install ./<downloaded-file>.rpm`
 or the DEB on Debian or Ubuntu with `sudo apt install ./<downloaded-file>.deb`.
-Both packages add a PCBcraft application menu entry and make `pcbcraft` and
-`pcbcraft-cli` available on `PATH`. To use the tarball, extract it and run
+Both packages add a PCBcraft application menu entry with the PCBcraft icon and
+make `pcbcraft` and `pcbcraft-cli` available on `PATH`. Editor windows use the
+app ID `io.tangencylabs.pcbcraft`, the desktop entry's name, so task managers
+show that icon and pin the installed launcher. To use the tarball, extract it and run
 `./pcbcraft` from the extracted directory.
 
 After moving `PCBCraft.app` to Applications, you can run the macOS CLI directly
