@@ -1,6 +1,9 @@
 use crate::{Dialog, PcbApp, tests::click};
 use egui::{Modifiers, PointerButton, Pos2, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     DRAW_WIRE,
@@ -133,7 +136,7 @@ fn free_end_mark(h: &Harness<'_, PcbApp>, at: Pos2) -> bool {
 }
 
 /// The open dialog's state.
-fn edit(h: &Harness<'_, PcbApp>) -> &super::Edit {
+fn edit<'a>(h: &'a Harness<'_, PcbApp>) -> &'a super::Edit {
     match &h.state().dialog {
         Dialog::DetachBranch(edit) => edit,
         other => panic!("no dialog: {other:?}, message {:?}", h.state().message),
