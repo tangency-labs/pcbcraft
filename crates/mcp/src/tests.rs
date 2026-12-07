@@ -3686,16 +3686,7 @@ fn standalone_remove_loops_over_mcp() {
             &json!({"board":board.board,"layer":front,"width_nm":250_000,"points":[{"x_nm":4_000_000,"y_nm":0},{"x_nm":4_000_000,"y_nm":5_000_000},{"x_nm":16_000_000,"y_nm":5_000_000},{"x_nm":16_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
         )
         .unwrap();
-    let keep_tracks: Vec<_> = setup
-        .project()
-        .unwrap()
-        .board_view(board)
-        .unwrap()
-        .tracks()
-        .iter()
-        .map(|t| t.id)
-        .filter(|id| *id != orig_id)
-        .collect();
+    let keep_tracks: Vec<_> = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|t| t.id).filter(|id| *id != orig_id).collect();
     assert_eq!(keep_tracks.len(), 3);
 
     let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));

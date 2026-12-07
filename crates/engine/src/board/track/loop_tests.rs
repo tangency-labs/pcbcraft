@@ -3303,9 +3303,8 @@ fn standalone_remove_loops_respects_protections_and_remove_vias() {
         add(&mut s, front, 250_000, &[at(4 * MM, 0), at(4 * MM, 5 * MM), at(16 * MM, 5 * MM), at(16 * MM, 0)]);
         let keep_tracks: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| *id != wide_id).collect();
         let rev = s.revision();
-        let res = s
-            .execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": keep_tracks, "keep_vias": [], "expected_revision": rev}))
-            .unwrap();
+        let res =
+            s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": keep_tracks, "keep_vias": [], "expected_revision": rev})).unwrap();
         assert_eq!(res["revision"], json!(rev));
         assert_eq!(res["loop_removal"]["changed"], false);
         assert_eq!(res["loop_removal"]["kept_narrower"], json!([wide_id]));
@@ -3356,22 +3355,15 @@ fn standalone_remove_loops_respects_protections_and_remove_vias() {
         let rev = s.revision();
 
         let kept = s
-            .execute(
-                REMOVE_LOOPS,
-                &json!({"board": board(&s), "keep_tracks": keep_tracks, "remove_vias": false, "expected_revision": rev}),
-            )
+            .execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": keep_tracks, "remove_vias": false, "expected_revision": rev}))
             .unwrap();
         assert_eq!(kept["revision"], json!(rev));
         assert_eq!(kept["loop_removal"]["changed"], false);
         assert_eq!(kept["loop_removal"]["kept_vias"], json!(old_vias));
         assert_eq!(kept["loop_removal"]["removed_vias"], json!([]));
 
-        let removed = s
-            .execute(
-                REMOVE_LOOPS,
-                &json!({"board": board(&s), "keep_tracks": keep_tracks, "remove_vias": true, "expected_revision": rev}),
-            )
-            .unwrap();
+        let removed =
+            s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": keep_tracks, "remove_vias": true, "expected_revision": rev})).unwrap();
         assert_eq!(removed["revision"], json!(rev + 1));
         assert_eq!(removed["loop_removal"]["changed"], true);
         assert_eq!(removed["loop_removal"]["removed_tracks"], json!(old_tracks));

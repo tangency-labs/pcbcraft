@@ -359,9 +359,8 @@ impl Session {
             }
             return Ok(());
         }
-        if let Some(extra) = given
-            .keys()
-            .find(|k| !matches!(k.as_str(), "board" | "expected_revision" | "keep_tracks" | "keep_vias" | "remove_vias" | "dry_run"))
+        if let Some(extra) =
+            given.keys().find(|k| !matches!(k.as_str(), "board" | "expected_revision" | "keep_tracks" | "keep_vias" | "remove_vias" | "dry_run"))
         {
             return Err(CommandError::InvalidParams(format!("`{REMOVE_LOOPS}` has no parameter `{extra}`")));
         }
@@ -1586,11 +1585,9 @@ fn loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
             params.get("dry_run").and_then(Value::as_bool) == Some(true),
             params.get("remove_vias").and_then(Value::as_bool) != Some(false),
         ),
-        REMOVE_LOOPS => (
-            true,
-            params.get("dry_run").and_then(Value::as_bool) == Some(true),
-            params.get("remove_vias").and_then(Value::as_bool) != Some(false),
-        ),
+        REMOVE_LOOPS => {
+            (true, params.get("dry_run").and_then(Value::as_bool) == Some(true), params.get("remove_vias").and_then(Value::as_bool) != Some(false))
+        }
         _ => (false, false, true),
     }
 }

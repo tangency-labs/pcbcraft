@@ -2943,17 +2943,8 @@ mod copper_tests {
             {"x_nm": 10_000_000, "y_nm": 0},
         ]);
         app.session.apply(pcbcraft_engine::ADD_TRACKS, &new_route).unwrap();
-        let keep_tracks: Vec<_> = app
-            .session
-            .project()
-            .unwrap()
-            .board_view(target)
-            .unwrap()
-            .tracks()
-            .iter()
-            .map(|t| t.id)
-            .filter(|id| !old_tracks.contains(id))
-            .collect();
+        let keep_tracks: Vec<_> =
+            app.session.project().unwrap().board_view(target).unwrap().tracks().iter().map(|t| t.id).filter(|id| !old_tracks.contains(id)).collect();
         assert_eq!(keep_tracks.len(), 3);
         let before = app.session.snapshot().unwrap();
         let before_bytes = pcbcraft_engine::persistence::encode_documents(before.clone()).unwrap();
