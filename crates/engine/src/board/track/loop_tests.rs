@@ -2514,29 +2514,59 @@ fn loop_removal_keeps_old_chain_when_deletion_would_disconnect_pads() {
 
     // Subcase B: two non-touching pads both touch one old track's wide end cap, while the new
     // route touches only one of those pads (and the other pad across the board).
-    let mut s_cap = tests::routed_fixture();
+    let mut s_cap = super::super::ratsnest::tests::fixture();
+    let cap_symbols: Vec<_> = s_cap.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    s_cap
+        .apply(
+            crate::CONNECT_PINS,
+            &json!({
+                "from": {"symbol": cap_symbols[0], "terminal": "1"},
+                "to": {"symbol": cap_symbols[0], "terminal": "2"},
+                "expected_revision": s_cap.revision(),
+            }),
+        )
+        .unwrap();
+    s_cap
+        .apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s_cap.revision()}))
+        .unwrap();
+    s_cap.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":s_cap.revision()})).unwrap();
     let front_cap = tests::copper_layers(&s_cap)[0];
-    let pads_cap = accepted_pads(&s_cap);
-    let (p0, p1, p2) = (pads_cap[0], pads_cap[1], pads_cap[2]);
-    let span = (p1.x_nm - p0.x_nm).abs();
-    let cap_center = at((p0.x_nm + p1.x_nm) / 2, p0.y_nm);
-    let cap_width = span + 400_000; // cap radius = span/2 + 200 um -> overlaps both p0 and p1!
-    add(&mut s_cap, front_cap, cap_width, &[cap_center, at(cap_center.x_nm, p0.y_nm + 10 * MM), at(p2.x_nm, p0.y_nm + 10 * MM), p2]);
+    let cap_lands = super::lands(tests::view(&s_cap));
+    let mut r1_pads: Vec<Point> = tests::view(&s_cap)
+        .footprints()
+        .find(|fp| fp.pads.iter().filter(|p| p.net.as_deref() == Some("ACCEPTED")).count() == 2)
+        .unwrap()
+        .pads
+        .into_iter()
+        .map(|p| p.center)
+        .collect();
+    r1_pads.sort_by_key(|p| p.x_nm);
+    let cap_land_1 = cap_lands.iter().find(|l| l.center == r1_pads[0]).unwrap();
+    let cap_land_2 = cap_lands.iter().find(|l| l.center == r1_pads[1]).unwrap();
+    let x1_max = cap_land_1.contour().bounds()[2].round() as i64;
+    let x2_min = cap_land_2.contour().bounds()[0].round() as i64;
+    let pad_gap = x2_min - x1_max;
+    assert!(pad_gap > 100_000, "expected two non-touching pads on the same footprint, gap={pad_gap}");
+    let p_other = accepted_pads(&s_cap).into_iter().find(|p| *p != r1_pads[0] && *p != r1_pads[1]).unwrap();
+
+    let cap_y = r1_pads[0].y_nm;
+    let cap_width = pad_gap + 200_000; // radius = pad_gap/2 + 100 um -> overlaps both pad 1 and pad 2
+    let cap_r = cap_width / 2;
+    let cap_center = at((x1_max + x2_min) / 2, cap_y);
+    add(&mut s_cap, front_cap, cap_width, &[cap_center, at(cap_center.x_nm, cap_y + 8 * MM), at(p_other.x_nm, cap_y + 8 * MM), p_other]);
     let cap_old_tracks = all_tracks(&s_cap);
     let cap_before_groups = pad_groups(&s_cap);
-    assert!(
-        cap_before_groups.iter().any(|g| g.len() >= 3),
-        "all three ACCEPTED pads must start connected via the wide end cap"
-    );
+    assert!(cap_before_groups.iter().any(|g| g.len() >= 3), "both footprint pads and remote pad must start connected via the old end cap");
 
-    // New route starts at p0 (offset slightly left so its cap touches p0 and old cap_center,
-    // without reaching p1!) and runs below to p2.
-    let new_p0 = at(p0.x_nm - 400_000, p0.y_nm);
+    // New route starts with its cap touching pad 1 and the old track's start cap, without reaching pad 2.
+    let new_start_x = x1_max - cap_r + 50_000;
+    assert!(new_start_x + cap_r < x2_min, "new route start cap must not touch pad 2");
+    let new_start = at(new_start_x, cap_y);
     let cap_report = reroute(
         &mut s_cap,
         front_cap,
         cap_width,
-        &[new_p0, at(new_p0.x_nm, p0.y_nm - 10 * MM), at(p2.x_nm, p0.y_nm - 10 * MM), p2],
+        &[new_start, at(new_start.x_nm, cap_y - 8 * MM), at(p_other.x_nm, cap_y - 8 * MM), p_other],
         false,
     );
     assert_eq!(cap_report["changed"], false, "old track bridging two pads through its end cap must not be deleted");
@@ -2843,7 +2873,9 @@ fn command_discovery_describes_dry_run_preview_and_displacement_omission() {
     assert_eq!(dry_only["loop_removal"]["removed_teardrops"], json!([]));
     assert_eq!(dry_only["loop_removal"]["added_tracks"].as_array().unwrap().len(), 3);
 
-    for (flag, extra_key) in [("dry_run", "replacements"), ("dry_run", "via_moves"), ("remove_loops", "replacements"), ("remove_loops", "via_moves")] {
+    for (flag, extra_key) in
+        [("dry_run", "replacements"), ("dry_run", "via_moves"), ("remove_loops", "replacements"), ("remove_loops", "via_moves")]
+    {
         let mut params = json!({
             "board": board(&s),
             "layer": front,

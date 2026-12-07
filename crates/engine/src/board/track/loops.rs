@@ -148,7 +148,10 @@ async fn remove_redundant_loops_async(
         return Ok((candidate, report));
     }
     let new_width_nm = new_width_nm.unwrap_or(0);
-    let direct_pad_ties = candidate.board_target().and_then(|target| candidate.board_view(target)).map_or_else(DirectPadTies::default, DirectPadTies::capture);
+    let direct_pad_ties = candidate
+        .board_target()
+        .and_then(|target| candidate.board_view(target))
+        .map_or_else(DirectPadTies::default, DirectPadTies::capture);
     yield_unit().await;
 
     let n_lands = lands.len();
@@ -720,9 +723,7 @@ impl IslandContext<'_> {
             } else {
                 for j in 0..i {
                     tested = tested.saturating_add(1);
-                    if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties)
-                        && test_contact_pair(i, j, bi, ci, li, &contours, &bounds, &layers)
-                    {
+                    if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties) && test_contact_pair(i, j, bi, ci, li, &contours, &bounds, &layers) {
                         process_contact_pair(
                             j,
                             i,
@@ -755,13 +756,7 @@ impl IslandContext<'_> {
 
         // Pre-route bridge flags computed strictly on pre-existing copper (no added tracks or
         // added vias), then dropped before post-route block solving to minimize peak memory.
-        let track_is_old_bridge = old_track_bridge_flags_async(
-            n_tracks,
-            track_port_base,
-            &track_is_added,
-            &mut old_graph,
-        )
-        .await;
+        let track_is_old_bridge = old_track_bridge_flags_async(n_tracks, track_port_base, &track_is_added, &mut old_graph).await;
         drop(old_graph);
 
         // Assign compact vertex IDs to each post-route port root.
@@ -2708,9 +2703,7 @@ fn process_contact_pair(
 ) -> Result<(), CommandError> {
     let next_pairs = contact_pairs.saturating_add(1);
     if next_pairs > MAX_CONTACT_PAIRS {
-        return Err(CommandError::CapExceeded(format!(
-            "loop removal exceeds the {MAX_CONTACT_PAIRS}-pair contact bound on one dense island"
-        )));
+        return Err(CommandError::CapExceeded(format!("loop removal exceeds the {MAX_CONTACT_PAIRS}-pair contact bound on one dense island")));
     }
     *contact_pairs = next_pairs;
     post_add_item_uf.union(lo, hi);
@@ -3056,12 +3049,7 @@ fn track_length_nm(track: &Track) -> u128 {
 /// Mark every old track whose pre-route sub-edges were all bridges before any added track or
 /// added via existed: any old track touching a multi-edge biconnected block (or forming a
 /// pre-existing self-loop) belonged to a pre-existing ring and is never removed.
-async fn old_track_bridge_flags_async(
-    n_tracks: usize,
-    track_port_base: usize,
-    track_is_added: &[bool],
-    old_graph: &mut ContactGraph,
-) -> Vec<bool> {
+async fn old_track_bridge_flags_async(n_tracks: usize, track_port_base: usize, track_is_added: &[bool], old_graph: &mut ContactGraph) -> Vec<bool> {
     let mut root_to_vert: BTreeMap<usize, usize> = BTreeMap::new();
     let mut old_verts = 0usize;
     let mut old_vert_of = |port: usize, uf: &mut UnionFind| -> usize {
