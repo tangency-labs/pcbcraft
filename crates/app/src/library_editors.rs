@@ -894,6 +894,10 @@ impl PcbApp {
         let update = self.update_version_owned();
         let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
+        // The quick actions show the same keymap entries the dispatch below consumes.
+        let publish_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_SAVE);
+        let undo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_UNDO);
+        let redo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_REDO);
         shell::app_bar(
             ui,
             title.as_ref().map(|(name, dirty)| (name.as_str(), *dirty)),
@@ -951,15 +955,22 @@ impl PcbApp {
                         intents.borrow_mut().push(Intent::Copy);
                     }
                 });
-                if menu::quick_action(ui, MenuIcon::Save, if IN_BROWSER { "Download Library Item" } else { "Publish Library Item" }, "", can_save)
-                    .clicked()
+                if menu::quick_action(
+                    ui,
+                    MenuIcon::Save,
+                    if IN_BROWSER { "Download Library Item" } else { "Publish Library Item" },
+                    &publish_shortcut,
+                    can_save,
+                )
+                .clicked()
                 {
                     intents.borrow_mut().push(if IN_BROWSER { Intent::Save(false) } else { Intent::Publish });
                 }
-                for (icon, label, intent, available) in
-                    [(MenuIcon::Undo, "Undo Library Edit", Intent::Undo, can_undo), (MenuIcon::Redo, "Redo Library Edit", Intent::Redo, can_redo)]
-                {
-                    if menu::quick_action(ui, icon, label, "", available).clicked() {
+                for (icon, label, shortcut, intent, available) in [
+                    (MenuIcon::Undo, "Undo Library Edit", &undo_shortcut, Intent::Undo, can_undo),
+                    (MenuIcon::Redo, "Redo Library Edit", &redo_shortcut, Intent::Redo, can_redo),
+                ] {
+                    if menu::quick_action(ui, icon, label, shortcut, available).clicked() {
                         intents.borrow_mut().push(intent);
                     }
                 }

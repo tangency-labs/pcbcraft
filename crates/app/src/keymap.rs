@@ -197,6 +197,13 @@ pub fn inactive_in_definition_editors() -> Vec<&'static str> {
         .collect()
 }
 
+/// Action ids of every workspace-scoped editor (Schematic, Board, Library editor), which cannot
+/// run in a workspace without such an editor (3D Render, Parts Library catalog). Passed as the
+/// ignore list there so their bindings never block a modifier-tolerant application shortcut.
+pub fn inactive_outside_editors() -> Vec<&'static str> {
+    SHORTCUTS.iter().filter(|spec| spec.scope != Scope::Everywhere).map(|spec| spec.id).collect()
+}
+
 /// Editable action ids that a Symbol/Footprint definition editor can run.
 pub fn active_in_definition_editors() -> Vec<&'static str> {
     let inactive = inactive_in_definition_editors();
@@ -2555,6 +2562,21 @@ mod tests {
         let mut move_tool = Keymap::default();
         assert_eq!(move_tool.bind(LIBRARY_MOVE, "Shift+P", true), Ok(()));
         assert!(!move_tool.matches_key_event(LIBRARY_PLACE_PIN_PAD, egui::Key::P, shift), "an active library action keeps its chord");
+    }
+
+    #[test]
+    fn editorless_workspaces_ignore_editor_actions_for_assistant_toggle() {
+        let inactive = inactive_outside_editors();
+        assert!(inactive.contains(&SCHEMATIC_DRAW_WIRE) && inactive.contains(&LIBRARY_MOVE) && !inactive.contains(&ASSISTANT_TOGGLE));
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+Alt+Shift+A", false), Ok(()));
+        let ctrl_alt_shift = egui::Modifiers { alt: true, ..CTRL_SHIFT };
+        // With no ignore list the inactive Draw wire binding blocks the tolerant toggle match.
+        let mut input = input_with(vec![pressed(egui::Key::A, ctrl_alt_shift)]);
+        assert!(!km.consume_in_input_on(&mut input, ASSISTANT_TOGGLE, false, false, &[]));
+        // 3D Render and the Parts Library catalog ignore editor actions, so the toggle fires.
+        assert!(km.consume_in_input_on(&mut input, ASSISTANT_TOGGLE, false, false, &inactive));
+        assert!(input.events.is_empty());
     }
 
     #[test]
