@@ -1164,10 +1164,11 @@ mod tests {
 
     #[test]
     fn language_preferences_normalize_legacy_iw_and_reject_non_strings() {
-        for choice in [LanguageChoice::System, LanguageChoice::English, LanguageChoice::Hebrew] {
+        for choice in [LanguageChoice::System, LanguageChoice::English, LanguageChoice::Hebrew, LanguageChoice::French] {
             let prefs = Preferences { language: choice, ..Preferences::default() };
             assert_eq!(Preferences::parse(&prefs.to_text()).language, choice);
         }
+        assert_eq!(Preferences::parse(r#"{"language":"fr-FR"}"#).language, LanguageChoice::French);
         assert_eq!(Preferences::parse(r#"{"language":"iw"}"#).language, LanguageChoice::Hebrew);
         assert_eq!(Preferences::parse(r#"{"language":"iw-IL"}"#).language, LanguageChoice::Hebrew);
         assert_eq!(Preferences::parse(r#"{"language":"iw_IL.UTF-8"}"#).language, LanguageChoice::Hebrew);

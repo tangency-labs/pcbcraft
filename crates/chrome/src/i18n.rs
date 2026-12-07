@@ -1,4 +1,4 @@
-//! Interface localization (`en` / `he`), BCP 47 / legacy `iw` tag normalization, and RTL helpers.
+//! Interface localization (`en` / `he` / `fr`), BCP 47 / legacy `iw` tag normalization, and RTL helpers.
 //!
 //! `egui 0.37` and `solidcraft-ui-text` handle visual UAX #9 BiDi ordering inside
 //! `Catalog::shown()`, so `assets/shared-ui/he.json` stores logical Hebrew text.
@@ -11,8 +11,10 @@ pub const SYSTEM: &str = solidcraft_ui_text::SYSTEM;
 pub const ENGLISH: &str = "en";
 /// Hebrew catalog identifier (`עברית`, right-to-left).
 pub const HEBREW: &str = "he";
+/// French catalog identifier (`Français`, left-to-right, Latin script).
+pub const FRENCH: &str = "fr";
 
-/// Saved interface language preference (`system`, `en`, or `he`).
+/// Saved interface language preference (`system`, `en`, `he`, or `fr`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LanguageChoice {
     /// Follow the operating system or browser locale.
@@ -22,15 +24,18 @@ pub enum LanguageChoice {
     English,
     /// Force Hebrew (`he`, normalized from legacy `iw` tags on load).
     Hebrew,
+    /// Force French (`fr`).
+    French,
 }
 
 impl LanguageChoice {
-    /// Return the stable serialized tag (`"system"`, `"en"`, or `"he"`).
+    /// Return the stable serialized tag (`"system"`, `"en"`, `"he"`, or `"fr"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::System => SYSTEM,
             Self::English => ENGLISH,
             Self::Hebrew => HEBREW,
+            Self::French => FRENCH,
         }
     }
 }
@@ -51,7 +56,7 @@ impl<'de> Deserialize<'de> for LanguageChoice {
     }
 }
 
-/// Map a serialized language tag (`"system"`, `"en"`, `"he"`, `"iw-IL"`, etc.) to [`LanguageChoice`].
+/// Map a serialized language tag (`"system"`, `"en"`, `"he"`, `"fr-FR"`, `"iw-IL"`, etc.) to [`LanguageChoice`].
 fn parse_language_choice(raw: &str) -> LanguageChoice {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case(SYSTEM) {
@@ -61,6 +66,7 @@ fn parse_language_choice(raw: &str) -> LanguageChoice {
     match normalized.split('-').next().unwrap_or_default() {
         ENGLISH => LanguageChoice::English,
         HEBREW => LanguageChoice::Hebrew,
+        FRENCH => LanguageChoice::French,
         _ => LanguageChoice::System,
     }
 }
@@ -115,36 +121,50 @@ pub fn is_rtl_code(code: &str) -> bool {
 pub fn resolve_preference(choice: LanguageChoice) -> &'static str {
     match choice {
         LanguageChoice::English => ENGLISH,
+        // French is Latin script, so it never depends on the Hebrew font fallback.
+        LanguageChoice::French => FRENCH,
         _ if !hebrew_font_available() => ENGLISH,
         LanguageChoice::Hebrew => HEBREW,
         LanguageChoice::System => resolve_system_language(),
     }
 }
 
-/// Detect Hebrew from the system locale or legacy POSIX tags after confirming font availability.
+/// Detect Hebrew or French from the system locale or legacy POSIX tags after confirming font
+/// availability for the scripts that need a fallback.
 fn resolve_system_language() -> &'static str {
     if cfg!(test) {
         return ENGLISH;
     }
     let detected = solidcraft_ui_text::system_language();
-    if detected == HEBREW {
+    let normalized = normalize_language_tag(detected);
+    let primary = normalized.split('-').next().unwrap_or_default();
+    if primary == HEBREW {
         return HEBREW;
     }
+    if primary == FRENCH {
+        return FRENCH;
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    if detected == ENGLISH && resolve_posix_env_hebrew(|name| std::env::var(name).ok()) {
-        return HEBREW;
+    if primary == ENGLISH
+        && let Some(posix) = resolve_posix_env_primary(|name| std::env::var(name).ok())
+    {
+        if posix == HEBREW {
+            return HEBREW;
+        }
+        if posix == FRENCH {
+            return FRENCH;
+        }
     }
     ENGLISH
 }
 
-/// Return whether the highest-priority nonempty POSIX locale variable (`LC_ALL`, then
-/// `LC_MESSAGES`, then `LANG`) normalizes to Hebrew.
+/// Return the primary subtag of the highest-priority nonempty POSIX locale variable (`LC_ALL`,
+/// then `LC_MESSAGES`, then `LANG`), normalized so legacy `iw` tags read as `he`.
 #[cfg(any(not(target_arch = "wasm32"), test))]
-fn resolve_posix_env_hebrew(mut get_var: impl FnMut(&str) -> Option<String>) -> bool {
-    let Some(first_nonempty) = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|var| get_var(var).filter(|val| !val.trim().is_empty())) else {
-        return false;
-    };
-    normalize_language_tag(&first_nonempty).split('-').next() == Some(HEBREW)
+fn resolve_posix_env_primary(mut get_var: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    let first_nonempty = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|var| get_var(var).filter(|val| !val.trim().is_empty()))?;
+    let normalized = normalize_language_tag(&first_nonempty);
+    normalized.split('-').next().map(str::to_owned)
 }
 
 /// Look up `id` in logical (reading) order for accessibility names, falling back to
@@ -173,7 +193,8 @@ pub fn language_options(current: LanguageChoice) -> Vec<(LanguageChoice, String)
 
 /// Build Preferences language options for `current` given whether Hebrew fonts are available.
 fn language_options_with(current: LanguageChoice, hebrew_available: bool) -> Vec<(LanguageChoice, String)> {
-    let mut options = vec![(LanguageChoice::System, "System".into()), (LanguageChoice::English, "English".into())];
+    let mut options =
+        vec![(LanguageChoice::System, "System".into()), (LanguageChoice::English, "English".into()), (LanguageChoice::French, "Français".into())];
     if hebrew_available {
         options.push((LanguageChoice::Hebrew, solidcraft_ui_text::Locale::for_language(HEBREW).display_name().into_owned()));
     } else if current == LanguageChoice::Hebrew {
@@ -264,11 +285,12 @@ mod tests {
         fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl FnMut(&str) -> Option<String> + 'a {
             move |key: &str| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned())
         }
-        assert!(!resolve_posix_env_hebrew(lookup(&[("LC_ALL", "en_US.UTF-8"), ("LANG", "iw_IL.UTF-8")])));
-        assert!(!resolve_posix_env_hebrew(lookup(&[("LC_MESSAGES", "C"), ("LANG", "he_IL.UTF-8")])));
-        assert!(resolve_posix_env_hebrew(lookup(&[("LC_ALL", ""), ("LANG", "iw_IL.UTF-8")])));
-        assert!(resolve_posix_env_hebrew(lookup(&[("LC_ALL", "iw_IL.UTF-8"), ("LANG", "en_US.UTF-8")])));
-        assert!(!resolve_posix_env_hebrew(lookup(&[])));
+        assert_eq!(resolve_posix_env_primary(lookup(&[("LC_ALL", "en_US.UTF-8"), ("LANG", "iw_IL.UTF-8")])), Some("en".into()));
+        assert_eq!(resolve_posix_env_primary(lookup(&[("LC_MESSAGES", "C"), ("LANG", "he_IL.UTF-8")])), Some("c".into()));
+        assert_eq!(resolve_posix_env_primary(lookup(&[("LC_ALL", ""), ("LANG", "iw_IL.UTF-8")])), Some("he".into()));
+        assert_eq!(resolve_posix_env_primary(lookup(&[("LC_ALL", "iw_IL.UTF-8"), ("LANG", "en_US.UTF-8")])), Some("he".into()));
+        assert_eq!(resolve_posix_env_primary(lookup(&[("LC_ALL", "fr_FR.UTF-8"), ("LANG", "en_US.UTF-8")])), Some("fr".into()));
+        assert_eq!(resolve_posix_env_primary(lookup(&[])), None);
     }
 
     #[test]
@@ -281,18 +303,77 @@ mod tests {
         assert_eq!(de("en-US"), Ok(LanguageChoice::English));
         assert_eq!(de("system"), Ok(LanguageChoice::System));
         assert_eq!(de("x-he"), Ok(LanguageChoice::System));
-        assert_eq!(de("fr-FR"), Ok(LanguageChoice::System));
+        assert_eq!(de("fr"), Ok(LanguageChoice::French));
+        assert_eq!(de("fr-FR"), Ok(LanguageChoice::French));
+        assert_eq!(de("fr_CA.UTF-8"), Ok(LanguageChoice::French));
+        assert_eq!(de("de-DE"), Ok(LanguageChoice::System));
 
         let unavailable = language_options_with(LanguageChoice::Hebrew, false);
-        assert_eq!(unavailable.len(), 3);
+        assert_eq!(unavailable.len(), 4);
         assert_eq!(unavailable[0].0, LanguageChoice::System);
         assert_eq!(unavailable[1].0, LanguageChoice::English);
-        assert_eq!(unavailable[2].0, LanguageChoice::Hebrew);
-        assert_eq!(unavailable[2].1, "Hebrew (font unavailable)");
+        assert_eq!(unavailable[2].0, LanguageChoice::French);
+        assert_eq!(unavailable[2].1, "Français");
+        assert_eq!(unavailable[3].0, LanguageChoice::Hebrew);
+        assert_eq!(unavailable[3].1, "Hebrew (font unavailable)");
 
         let available = language_options_with(LanguageChoice::System, true);
-        assert_eq!(available.len(), 3);
-        assert_eq!(available[2].0, LanguageChoice::Hebrew);
-        assert!(!available[2].1.is_empty());
+        assert_eq!(available.len(), 4);
+        assert_eq!(available[2].0, LanguageChoice::French);
+        assert_eq!(available[3].0, LanguageChoice::Hebrew);
+        assert!(!available[3].1.is_empty());
+    }
+
+    #[test]
+    fn french_catalog_covers_all_english_keys_and_placeholders() {
+        static EN_CAT: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", include_str!("../assets/shared-ui/en.json"));
+        static FR_CAT: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("fr", "Français", include_str!("../assets/shared-ui/fr.json"));
+
+        let en = EN_CAT.messages();
+        let fr = FR_CAT.messages();
+        assert!(!en.is_empty());
+
+        let missing: Vec<&String> = en.keys().filter(|k| !fr.contains_key(k.as_str())).collect();
+        assert!(missing.is_empty(), "missing French translations in shared-ui/fr.json: {missing:?}");
+
+        for (key, en_val) in en {
+            let fr_val = fr.get(key).expect("checked above");
+            assert!(!fr_val.trim().is_empty(), "{key} has empty French translation");
+            assert_eq!(placeholder_names(en_val), placeholder_names(fr_val), "placeholder mismatch for {key}");
+            // Names, symbols and format hints read the same in French.
+            if !matches!(
+                key.as_str(),
+                "Actions"
+                    | "Surface"
+                    | "X"
+                    | "Y"
+                    | "Z"
+                    | "color.hex"
+                    | "color.hex_hint"
+                    | "ui.colour_vision_deutan"
+                    | "ui.colour_vision_protan"
+                    | "ui.colour_vision_tritan"
+                    | "ui.viewport_status_summary_more"
+            ) {
+                assert_ne!(en_val, fr_val, "{key} was left untranslated in shared-ui/fr.json");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_french_translation_stays_left_to_right() {
+        crate::install_text();
+        assert_eq!(resolve_preference(LanguageChoice::French), FRENCH);
+        {
+            let _guard = solidcraft_ui_text::scope(FRENCH);
+            assert!(!is_rtl());
+            assert_eq!(solidcraft_ui_text::language(), FRENCH);
+            assert_eq!(solidcraft_ui_text::tr("ui.copy"), "Copier");
+            assert_eq!(solidcraft_ui_text::tr("ui.collapse"), "Réduire");
+            assert_eq!(logical_tr("ui.cancel"), "Annuler");
+            let formatted = solidcraft_ui_text::format("ui.details_show_all", &[("count", "12")]);
+            assert_eq!(formatted, "Afficher les 12");
+        }
+        assert!(!is_rtl());
     }
 }

@@ -70,7 +70,8 @@ pub fn begin_frame() {
 pub(crate) fn install_text() {
     static ENGLISH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", include_str!("../assets/shared-ui/en.json"));
     static HEBREW: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("he", "עברית", include_str!("../assets/shared-ui/he.json"));
-    static CATALOGS: [&solidcraft_ui_text::Catalog; 2] = [&ENGLISH, &HEBREW];
+    static FRENCH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("fr", "Français", include_str!("../assets/shared-ui/fr.json"));
+    static CATALOGS: [&solidcraft_ui_text::Catalog; 3] = [&ENGLISH, &HEBREW, &FRENCH];
     solidcraft_ui_text::install(&CATALOGS);
 }
 
