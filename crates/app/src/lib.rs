@@ -451,6 +451,19 @@ enum Dialog {
     Updates,
 }
 
+impl Dialog {
+    /// The Preferences window that is open, or that waits behind the Add Agent dialog it opened
+    /// and resumes when that dialog closes; `None` for any other dialog.
+    fn preferences_window(&mut self) -> Option<&mut preferences::PreferencesWindow> {
+        match self {
+            Dialog::Preferences(window) => Some(window),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Agent { return_to: Some(window), .. } => Some(window),
+            _ => None,
+        }
+    }
+}
+
 /// The frame-start snapshot [`PcbApp::frame_changed`] compares against.
 type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(u64, u64, bool)>);
 
@@ -3224,7 +3237,8 @@ impl PcbApp {
     }
 
     /// Read a picked theme file into the preferences, or say why it was refused. It is used only
-    /// while the Preferences window that asked for it is still open; once that window has closed,
+    /// while the Preferences window that asked for it is still open, including while it waits
+    /// behind the Add Agent dialog it opened; once that window has closed,
     /// even if another has opened since, the file is just kept with the imported themes, and one
     /// that would replace the theme in use, or the one that other window's Cancel puts back, is
     /// refused. A cancelled picker changes nothing.
@@ -3234,10 +3248,10 @@ impl PcbApp {
                 // While its Preferences window is open the theme is used as a draft that Cancel
                 // can undo. After OK or Cancel the file is only kept, so a late picker never
                 // changes a theme the person already confirmed or cancelled.
-                let imported = match &self.dialog {
-                    Dialog::Preferences(window) if window.session() == origin => self.preferences.import_theme(&text),
-                    Dialog::Preferences(window) => self.preferences.keep_theme_besides(&text, window.kept_theme()),
-                    _ => self.preferences.keep_theme(&text),
+                let imported = match self.dialog.preferences_window() {
+                    Some(window) if window.session() == origin => self.preferences.import_theme(&text),
+                    Some(window) => self.preferences.keep_theme_besides(&text, window.kept_theme()),
+                    None => self.preferences.keep_theme(&text),
                 };
                 if let Err(e) = imported {
                     self.message = Some(format!("Theme import: {e}"));
