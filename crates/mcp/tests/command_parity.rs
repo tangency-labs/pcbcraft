@@ -444,6 +444,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.set_net_label", Edit, json!({"id":label,"name":"RESET","style":"local","x_nm":0,"y_nm":10_160_000,"expected_revision":null})),
             ("schematic.set_symbol_fields", Edit, json!({"symbol":a,"reference":"R10","value":"2k2","expected_revision":null})),
             ("schematic.set_no_connect", Edit, json!({"target":unused_pin,"marked":true,"expected_revision":null})),
+            ("schematic.set_wires_locked", Edit, json!({"items":{"symbols":[],"wires":[wire]},"locked":true,"expected_revision":null})),
             ("sheet.rename", Edit, json!({"sheet":sheet,"name":"Control","expected_revision":null})),
             ("sheet.set_page", Edit, json!({"sheet":sheet,"paper":"a3","orientation":"portrait","expected_revision":null})),
             ("sheet.set_template", Edit, json!({"sheet":sheet,"template":null,"expected_revision":null})),
