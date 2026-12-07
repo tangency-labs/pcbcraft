@@ -1772,6 +1772,7 @@ fn a_eco_compat_exact_base_command_contracts() {
         assert!(seen.insert(id));
         let mut native = current["commands"][id]["params"].clone();
         native["properties"].as_object_mut().unwrap().remove("expected_revision");
+        native["properties"].as_object_mut().unwrap().remove("dry_run");
         native["required"].as_array_mut().unwrap().retain(|p| p != "expected_revision");
         assert_eq!(arm["properties"]["params"], native, "nested native contract drift: {id}");
     }
