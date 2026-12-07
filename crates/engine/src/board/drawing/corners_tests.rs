@@ -712,21 +712,81 @@ fn chamfer_refuses_new_contact_at_endpoint_rounded_off_diagonal_edge() {
     assert_eq!(drawing_points(&exact, outline)[..2], [Point { x_nm: 800_000, y_nm: 600_000 }, Point { x_nm: 0, y_nm: 1_000_000 }]);
 }
 
-/// The endpoint exemption of [`cut_makes_new_contact`] holds only for an endpoint on the old contour.
+/// A shortened edge whose rounded endpoint left its diagonal original edge is new boundary: an
+/// open outline segment that touches no original edge and not the cut, but crosses the sliver
+/// between the old edge and the shortened one, makes the chamfer refused. With an exact endpoint
+/// the shortened edge is part of the old edge, and the same segment's old contact is accepted.
+#[test]
+fn chamfer_refuses_new_contact_on_shortened_edge_rounded_off_diagonal_edge() {
+    let segment = [(1_333_305, 1_000_041), (1_333_335, 1_000_001)];
+    let triangle = [(0, 0), (0, 10_000_000), (4_000_001, 3_000_000)];
+
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outline = add_drawing(&mut s, layer, &triangle, true, None);
+    add_drawing(&mut s, layer, &segment, false, None);
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = chamfer(&mut s, outline, 1_000_000, &[0], dry_run).unwrap_err();
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in shortened-edge contact error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+    assert_eq!(drawing_points(&s, outline), triangle.iter().map(|&(x_nm, y_nm)| Point { x_nm, y_nm }).collect::<Vec<_>>());
+
+    let mut exact = configured_session();
+    let layer = outline_layer(&exact);
+    let outline = add_drawing(&mut exact, layer, &[(0, 0), (0, 10_000_000), (4_000_000, 3_000_000)], true, None);
+    add_drawing(&mut exact, layer, &segment, false, None);
+    chamfer(&mut exact, outline, 1_000_000, &[0], false).unwrap();
+    assert_eq!(drawing_points(&exact, outline)[..2], [Point { x_nm: 800_000, y_nm: 600_000 }, Point { x_nm: 0, y_nm: 1_000_000 }]);
+}
+
+/// The new boundary edges are each cut plus each shortened edge that rounding moved off its
+/// original edge, naming the corner whose rounded endpoint left the edge.
+#[test]
+fn new_boundary_edges_list_cuts_and_only_shortened_edges_off_their_original_edge() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let before = [p(0, 0), p(0, 10_000_000), p(4_000_001, 3_000_000)];
+    let after = [p(800_000, 600_000), p(0, 1_000_000), p(0, 10_000_000), p(4_000_001, 3_000_000)];
+    let edges = new_boundary_edges(&before, &after, &[0]);
+    let listed: Vec<_> = edges.iter().map(|edge| (edge.corners.clone(), edge.start, edge.start_on_old, edge.end, edge.end_on_old)).collect();
+    assert_eq!(
+        listed,
+        [
+            (vec![0], BoardPoint([800_000, 600_000]), false, BoardPoint([0, 1_000_000]), true),
+            (vec![0], BoardPoint([4_000_001, 3_000_000]), true, BoardPoint([800_000, 600_000]), false),
+        ]
+    );
+    let exact_before = [p(0, 0), p(0, 10_000_000), p(4_000_000, 3_000_000)];
+    let exact_after = [p(800_000, 600_000), p(0, 1_000_000), p(0, 10_000_000), p(4_000_000, 3_000_000)];
+    let edges = new_boundary_edges(&exact_before, &exact_after, &[0]);
+    assert_eq!(edges.len(), 1, "only the cut is new boundary when both endpoints are exact");
+    assert!(edges[0].start_on_old && edges[0].end_on_old);
+}
+
+/// The endpoint exemption of [`edge_makes_new_contact`] holds only for an endpoint on the old contour.
 #[test]
 fn cut_endpoint_contact_is_old_only_on_original_contour() {
     let (s, e) = (BoardPoint([800_001, 600_001]), BoardPoint([0, 1_000_001]));
+    // Non-collinear touch at the start endpoint only.
     let (c, d) = (BoardPoint([700_001, 600_001]), BoardPoint([800_001, 600_001]));
-    assert!(cut_makes_new_contact(s, e, false, true, c, d));
-    assert!(!cut_makes_new_contact(s, e, true, true, c, d));
+    assert!(edge_makes_new_contact(s, e, false, true, c, d));
+    assert!(!edge_makes_new_contact(s, e, true, true, c, d));
     // Collinear contact at the start endpoint only.
     let (c, d) = (BoardPoint([1_600_002, 200_001]), BoardPoint([800_001, 600_001]));
-    assert!(cut_makes_new_contact(s, e, false, true, c, d));
-    assert!(!cut_makes_new_contact(s, e, true, false, c, d));
-    // Contact at the end endpoint only.
+    assert!(edge_makes_new_contact(s, e, false, true, c, d));
+    assert!(!edge_makes_new_contact(s, e, true, false, c, d));
+    // Non-collinear touch at the end endpoint only.
     let (c, d) = (BoardPoint([0, 1_000_001]), BoardPoint([-5, 1_000_001]));
-    assert!(cut_makes_new_contact(s, e, true, false, c, d));
-    assert!(!cut_makes_new_contact(s, e, false, true, c, d));
+    assert!(edge_makes_new_contact(s, e, true, false, c, d));
+    assert!(!edge_makes_new_contact(s, e, false, true, c, d));
+    // Collinear contact at the end endpoint only.
+    let (c, d) = (BoardPoint([0, 1_000_001]), BoardPoint([-800_001, 1_400_001]));
+    assert!(edge_makes_new_contact(s, e, true, false, c, d));
+    assert!(!edge_makes_new_contact(s, e, false, true, c, d));
+    // A proper crossing is new whatever the endpoint flags say.
+    let (c, d) = (BoardPoint([400_000, 0]), BoardPoint([400_000, 2_000_000]));
+    assert!(edge_makes_new_contact(s, e, true, true, c, d));
 }
 
 /// Repairing a self-crossing outline must not swallow a separate contour that was outside it.
