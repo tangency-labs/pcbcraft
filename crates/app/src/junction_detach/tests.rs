@@ -185,7 +185,9 @@ fn the_menu_row_is_disabled_away_from_a_junction() {
     let mut h = harness();
     right_click(&mut h, grid(-6, 4), vec2(2.0, 2.0));
     assert!(h.get_by_label("Detach Branch…").accesskit_node().is_disabled());
-    assert!(!h.get_by_label("Break").accesskit_node().is_disabled(), "the rest of the menu stays usable");
+    for row in ["Slice", "Delete Wire"] {
+        assert!(!h.get_by_label(row).accesskit_node().is_disabled(), "the rest of the menu stays usable: {row}");
+    }
 }
 
 /// Shot "junction entry": right-clicking the junction dot itself offers Detach Branch… and

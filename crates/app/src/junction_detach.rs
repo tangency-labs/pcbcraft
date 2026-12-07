@@ -201,15 +201,28 @@ impl PcbApp {
                         ui.label("This branch still reaches the junction through another route.");
                     }
                 }
-                // Enter detaches unless a footer button has focus: Enter on a focused Cancel
-                // cancels, as it does in every other dialog.
+                // Enter detaches unless a footer button has focus: then Enter presses that button,
+                // so Enter on a focused Cancel cancels. The field form swallows Enter before it
+                // draws its footer, so hand the focused button the Space press it also answers.
                 let content = ui.min_rect();
                 let footer = ui
                     .ctx()
                     .memory(|memory| memory.focused())
                     .and_then(|id| ui.ctx().read_response(id))
                     .is_some_and(|response| !content.contains_rect(response.rect));
-                if !footer {
+                if footer {
+                    ui.input_mut(|i| {
+                        if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                            i.events.push(egui::Event::Key {
+                                key: egui::Key::Space,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                    });
+                } else {
                     enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 }
             },
