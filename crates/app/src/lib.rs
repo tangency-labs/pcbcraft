@@ -3570,19 +3570,7 @@ impl PcbApp {
             let _ = workspace;
         });
         self.integrated_titlebar = integrated;
-        let dialog_host = self
-            .arrangement_dialog_host()
-            .or_else(|| self.rule_dialog_host())
-            .or_else(|| match &self.dialog {
-                Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
-                _ => None,
-            })
-            .or_else(|| self.copper_pour_host())
-            .or_else(|| self.paste_options_host())
-            .or_else(|| self.board_paste_options_host())
-            .or_else(|| self.external_paste_options_host())
-            .or_else(|| self.window_dialog_host())
-            .unwrap_or(self.views.main);
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if (!had_dialog && !matches!(self.dialog, Dialog::None)) || (!was_home && self.home) {

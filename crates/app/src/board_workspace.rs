@@ -763,6 +763,29 @@ impl PcbApp {
         self.views.active.board.tracks.start();
     }
 
+    /// Return the live outline-corner canvas preview for `id` only while `id` is the dialog's
+    /// originating view and its current `control_input` still matches the dialog's captured source.
+    fn outline_corners_preview<'a>(
+        dialog: &'a Dialog,
+        views: &crate::EditorViews,
+        session: &pcbcraft_engine::Session,
+        id: ViewId,
+    ) -> Option<crate::board_outline_corners::CanvasPreview<'a>> {
+        match dialog {
+            Dialog::OutlineCorners(edit)
+                if edit.source.view() == id && views.view(id).is_some_and(|view| view.control_input(session) == Some(edit.source)) =>
+            {
+                edit.canvas_preview()
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn outline_corners_preview_for(&self, id: ViewId) -> Option<crate::board_outline_corners::CanvasPreview<'_>> {
+        Self::outline_corners_preview(&self.dialog, &self.views, &self.session, id)
+    }
+
     /// Paint any addressed board pane, with input granted only to its focused view; pan and zoom
     /// follow the pointer into either pane without focusing it. The renderer
     /// returns selection and transform intent; validation and dispatch follow after its borrow ends.
@@ -800,10 +823,7 @@ impl PcbApp {
             ui.push_id(widget, |ui| shell::canvas(ui, |ui| self.board_clipboard_canvas(ui, id, &label)));
             return;
         }
-        let outline_preview = match &self.dialog {
-            Dialog::OutlineCorners(edit) if edit.source.view() == id => edit.canvas_preview(),
-            _ => None,
-        };
+        let outline_preview = Self::outline_corners_preview(&self.dialog, &self.views, &self.session, id);
         let Some(project) = self.session.project() else {
             return;
         };

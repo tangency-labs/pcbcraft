@@ -145,9 +145,221 @@ fn offset_along_edge(from: Point, toward: Point, size_nm: i64) -> Option<Point> 
     Some(Point { x_nm: nx as i64, y_nm: ny as i64 })
 }
 
-/// Convert engine points to geometry substrate points for contour validation.
+/// Convert closed engine points to geometry substrate points for contour validation.
 fn to_outline_path(points: &[Point]) -> OutlinePath {
     OutlinePath { points: points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect(), closed: true }
+}
+
+/// Convert an authored or footprint-owned outline drawing into a substrate path, preserving
+/// whether it is closed or an open segment chain.
+fn to_drawing_outline_path(drawing: &Drawing) -> OutlinePath {
+    OutlinePath { points: drawing.points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect(), closed: drawing.closed }
+}
+
+/// Exact 2D orientation of three board points using widened integer arithmetic.
+fn turn(BoardPoint([ax, ay]): BoardPoint, BoardPoint([bx, by]): BoardPoint, BoardPoint([cx, cy]): BoardPoint) -> i128 {
+    (i128::from(bx) - i128::from(ax)) * (i128::from(cy) - i128::from(ay))
+        - (i128::from(by) - i128::from(ay)) * (i128::from(cx) - i128::from(ax))
+}
+
+/// Whether `p` lies within the closed axis-aligned bounding box of segment `(a, b)`.
+fn between(BoardPoint(a): BoardPoint, BoardPoint(b): BoardPoint, BoardPoint(p): BoardPoint) -> bool {
+    (0..2).all(|axis| (a[axis].min(b[axis])..=a[axis].max(b[axis])).contains(&p[axis]))
+}
+
+/// Whether two closed segments touch or cross.
+fn segments_intersect(a: BoardPoint, b: BoardPoint, c: BoardPoint, d: BoardPoint) -> bool {
+    if (0..2).any(|i| a.0[i].min(b.0[i]) > c.0[i].max(d.0[i]) || c.0[i].min(d.0[i]) > a.0[i].max(b.0[i])) {
+        return false;
+    }
+    let (ab_c, ab_d, cd_a, cd_b) = (turn(a, b, c), turn(a, b, d), turn(c, d, a), turn(c, d, b));
+    (ab_c == 0 && between(a, b, c))
+        || (ab_d == 0 && between(a, b, d))
+        || (cd_a == 0 && between(c, d, a))
+        || (cd_b == 0 && between(c, d, b))
+        || (ab_c.signum() * ab_d.signum() < 0 && cd_a.signum() * cd_b.signum() < 0)
+}
+
+/// Iterate all directed edges of closed contour `points`, including the closing edge.
+fn contour_edges(points: &[BoardPoint]) -> impl Iterator<Item = (BoardPoint, BoardPoint)> + '_ {
+    points.iter().copied().zip(points.iter().copied().cycle().skip(1))
+}
+
+/// Whether any edge of closed contour `a` touches or crosses any edge of closed contour `b`.
+fn contours_intersect(a: &[BoardPoint], b: &[BoardPoint]) -> bool {
+    contour_edges(a).any(|(a0, a1)| contour_edges(b).any(|(b0, b1)| segments_intersect(a0, a1, b0, b1)))
+}
+
+/// Half-open horizontal ray parity test for strict interior containment of `p` in simple closed
+/// contour `points` (matches `pcbcraft_geometry::substrate`'s nesting classification).
+fn point_in_polygon(points: &[BoardPoint], p: BoardPoint) -> bool {
+    contour_edges(points).fold(false, |inside, (a, b)| {
+        let (ay, by, py) = (a.0[1], b.0[1], p.0[1]);
+        inside ^ ((ay > py) != (by > py) && ((turn(a, b, p) > 0) == (by > ay)))
+    })
+}
+
+/// Resolve and validate the complete board profile (authored outline drawings + footprint-owned
+/// cutouts and segments), mirroring [`BoardView::profile_drawings`].
+fn resolve_candidate_profile(view: BoardView<'_>, authored: &[Drawing], owned: &[Drawing]) -> Result<Vec<Vec<BoardPoint>>, String> {
+    let mut profile = authored.to_vec();
+    view.resolve_profile(&mut profile, owned)?;
+    let paths: Vec<OutlinePath> = profile.iter().map(to_drawing_outline_path).collect();
+    outline_contours(&paths).map_err(|error| error.to_string())
+}
+
+/// Join endpoint-connected components of open outline paths into valid closed contours, ignoring
+/// incomplete or branched open chains so they stay on their current path.
+fn open_outline_loops(open_paths: &[OutlinePath]) -> Vec<Vec<BoardPoint>> {
+    if open_paths.is_empty() {
+        return Vec::new();
+    }
+    let mut by_endpoint: BTreeMap<BoardPoint, Vec<usize>> = BTreeMap::new();
+    let mut result = Vec::new();
+    for (index, path) in open_paths.iter().enumerate() {
+        let (Some(&first), Some(&last)) = (path.points.first(), path.points.last()) else {
+            continue;
+        };
+        if first == last {
+            if let Ok(loops) = outline_contours(std::slice::from_ref(path)) {
+                result.extend(loops);
+            }
+            continue;
+        }
+        by_endpoint.entry(first).or_default().push(index);
+        by_endpoint.entry(last).or_default().push(index);
+    }
+    let mut visited = vec![false; open_paths.len()];
+    for start in 0..open_paths.len() {
+        if visited[start] {
+            continue;
+        }
+        let (Some(&first), Some(&last)) = (open_paths[start].points.first(), open_paths[start].points.last()) else {
+            continue;
+        };
+        if first == last {
+            visited[start] = true;
+            continue;
+        }
+        let mut stack = vec![start];
+        visited[start] = true;
+        let mut component = Vec::new();
+        while let Some(idx) = stack.pop() {
+            component.push(open_paths[idx].clone());
+            let pts = &open_paths[idx].points;
+            for endpoint in [pts[0], pts[pts.len() - 1]] {
+                if let Some(neighbors) = by_endpoint.get(&endpoint) {
+                    for &next in neighbors {
+                        if !visited[next] {
+                            visited[next] = true;
+                            stack.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(loops) = outline_contours(&component) {
+            result.extend(loops);
+        }
+    }
+    result
+}
+
+/// Collect all valid closed contours on outline layers other than `edited_index`, including
+/// closed authored drawings, footprint-owned cutouts, and closed loops formed by open outline
+/// segments (authored or footprint-owned).
+fn collect_other_outline_contours(
+    items: &[Drawing],
+    edited_index: usize,
+    outline_layers: &BTreeSet<Uuid>,
+    owned: &[Drawing],
+) -> Vec<Vec<BoardPoint>> {
+    let mut contours = Vec::new();
+    let mut open_paths = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if index == edited_index || item.text.is_some() || !outline_layers.contains(&item.layer) {
+            continue;
+        }
+        let path = to_drawing_outline_path(item);
+        if item.closed {
+            if let Ok(loops) = outline_contours(std::slice::from_ref(&path)) {
+                contours.extend(loops);
+            }
+        } else {
+            open_paths.push(path);
+        }
+    }
+    for item in owned {
+        let path = to_drawing_outline_path(item);
+        if item.closed {
+            if let Ok(loops) = outline_contours(std::slice::from_ref(&path)) {
+                contours.extend(loops);
+            }
+        } else {
+            open_paths.push(path);
+        }
+    }
+    contours.extend(open_outline_loops(&open_paths));
+    contours
+}
+
+/// Verify that replacing `before` with `after` introduces no new collision with any other contour
+/// and preserves contour nesting (preventing a chamfer from turning an enclosed cut-out into board
+/// material or swallowing another contour), even when unrelated contours elsewhere are invalid.
+fn validate_edited_contour_against_others(
+    before: &[Point],
+    after: &[Point],
+    other_contours: &[Vec<BoardPoint>],
+    selected: &[usize],
+) -> Result<(), CommandError> {
+    let before_path = to_outline_path(before);
+    let after_path = to_outline_path(after);
+    let before_pts = &before_path.points;
+    let after_pts = &after_path.points;
+    let before_self_valid = outline_contours(std::slice::from_ref(&before_path)).is_ok();
+
+    for other_loop in other_contours {
+        let other_path = OutlinePath { points: other_loop.clone(), closed: true };
+        let before_clear = if before_self_valid {
+            outline_contours(&[before_path.clone(), other_path.clone()]).is_ok()
+        } else {
+            !contours_intersect(before_pts, other_loop)
+        };
+        if !before_clear {
+            continue;
+        }
+        outline_contours(&[after_path.clone(), other_path]).map_err(|error| {
+            CommandError::InvalidParams(format!(
+                "Chamfer at {} would conflict with another board outline or cut-out: {error}",
+                format_corners(selected)
+            ))
+        })?;
+        if before_self_valid {
+            let before_contains_other = point_in_polygon(before_pts, other_loop[0]);
+            let after_contains_other = point_in_polygon(after_pts, other_loop[0]);
+            if before_contains_other && !after_contains_other {
+                return Err(CommandError::InvalidParams(format!(
+                    "Chamfer at {} would leave an enclosed cut-out outside the board outline.",
+                    format_corners(selected)
+                )));
+            }
+            if !before_contains_other && after_contains_other {
+                return Err(CommandError::InvalidParams(format!(
+                    "Chamfer at {} would enclose another board outline contour.",
+                    format_corners(selected)
+                )));
+            }
+            let other_contains_before = point_in_polygon(other_loop, before_pts[0]);
+            let other_contains_after = point_in_polygon(other_loop, after_pts[0]);
+            if other_contains_before != other_contains_after {
+                return Err(CommandError::InvalidParams(format!(
+                    "Chamfer at {} would change board outline nesting with another contour.",
+                    format_corners(selected)
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve and validate the target corner indices for a closed drawing.
@@ -329,35 +541,36 @@ pub(crate) fn plan_outline_corners(
     outline_contours(&[to_outline_path(&after)])
         .map_err(|error| CommandError::InvalidParams(format!("Chamfer at {} would create an invalid outline: {error}", format_corners(&selected))))?;
 
-    // If this drawing is on a Board Outline layer and the board's closed outline contours were
-    // mutually valid before this edit, verify the updated contour set remains mutually valid.
+    // If this drawing is on a Board Outline layer, validate against the board's outline drawings
+    // (closed and open) and footprint-owned outline contours. Full-profile validation runs when
+    // the profile was valid beforehand; pairwise collision and nesting checks also run
+    // independently of any unrelated pre-existing conflicts elsewhere on the board.
     let outline_layers: BTreeSet<Uuid> =
         view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
     let is_outline_layer = outline_layers.contains(&drawing.layer);
-    let before_outline_valid = is_outline_layer && {
-        let paths: Vec<OutlinePath> = data
-            .items
-            .iter()
-            .filter(|item| item.closed && item.text.is_none() && outline_layers.contains(&item.layer))
-            .map(|item| to_outline_path(&item.points))
-            .collect();
-        outline_contours(&paths).is_ok()
-    };
+    if is_outline_layer {
+        let before_authored: Vec<Drawing> =
+            data.items.iter().filter(|item| item.text.is_none() && outline_layers.contains(&item.layer)).cloned().collect();
+        let owned: Vec<Drawing> = view.footprint_outline().collect();
+        let before_profile_valid = resolve_candidate_profile(view, &before_authored, &owned).is_ok();
 
-    data.items[item_index].points = after.clone();
-    if before_outline_valid {
-        let paths: Vec<OutlinePath> = data
-            .items
-            .iter()
-            .filter(|item| item.closed && item.text.is_none() && outline_layers.contains(&item.layer))
-            .map(|item| to_outline_path(&item.points))
-            .collect();
-        outline_contours(&paths).map_err(|error| {
-            CommandError::InvalidParams(format!(
-                "Chamfer at {} would conflict with another board outline or cut-out: {error}",
-                format_corners(&selected)
-            ))
-        })?;
+        data.items[item_index].points = after.clone();
+        let after_authored: Vec<Drawing> =
+            data.items.iter().filter(|item| item.text.is_none() && outline_layers.contains(&item.layer)).cloned().collect();
+
+        if before_profile_valid {
+            resolve_candidate_profile(view, &after_authored, &owned).map_err(|error| {
+                CommandError::InvalidParams(format!(
+                    "Chamfer at {} would conflict with another board outline or cut-out: {error}",
+                    format_corners(&selected)
+                ))
+            })?;
+        }
+
+        let other_contours = collect_other_outline_contours(&data.items, item_index, &outline_layers, &owned);
+        validate_edited_contour_against_others(&before, &after, &other_contours, &selected)?;
+    } else {
+        data.items[item_index].points = after.clone();
     }
     data.validate(project).map_err(CommandError::InvalidParams)?;
 

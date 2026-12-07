@@ -262,3 +262,44 @@ fn same_frame_invalid_distance_edit_and_enter_refuses_without_mutating() {
     assert_eq!(h.state().session.revision(), rev_before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes_before);
 }
+
+/// A live edit that advances the session revision while Chamfer is open suppresses the stale
+/// canvas preview overlay instead of drawing old geometry over the updated board.
+#[test]
+fn stale_source_suppresses_canvas_preview_after_live_edit() {
+    let (mut h, rect_id) = board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
+    h.state_mut().preferences.units = Unit::Mm;
+    h.state_mut().views.active.board.drawing.select(Some(rect_id.to_string()));
+    h.run();
+
+    let view_id = h.state().views.active.id();
+    click(&mut h, "Chamfer corners…");
+    assert!(matches!(h.state().dialog, Dialog::OutlineCorners(_)));
+    assert!(h.state().outline_corners_preview_for(view_id).is_some(), "preview should render while source is current");
+
+    // Simulate a live external/MCP edit advancing the board revision while Chamfer remains open.
+    let layer = h.state().views.active.board.active_layer.clone().unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            ADD_DRAWING,
+            &json!({
+                "layer": layer,
+                "points": [
+                    {"x_nm": 30_000_000, "y_nm": 0},
+                    {"x_nm": 40_000_000, "y_nm": 0},
+                    {"x_nm": 40_000_000, "y_nm": 10_000_000},
+                    {"x_nm": 30_000_000, "y_nm": 10_000_000}
+                ],
+                "closed": true,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    h.run();
+
+    assert!(h.state().outline_corners_preview_for(view_id).is_none(), "stale canvas preview must be suppressed after live edit");
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    assert!(h.query_by_label_contains("View or project changed").is_some());
+}

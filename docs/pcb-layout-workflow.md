@@ -53,8 +53,9 @@ directly.
 
 For closed Board Outline graphics, select an edge, then drag the edge to move
 that side parallel to itself. Drag inside the selected outline to move the whole
-shape or drag a corner to reshape it. Right-click a selected edge or corner to
-add or remove a vertex, or choose **Chamfer corner…** / **Chamfer all corners…**.
+shape or drag a corner to reshape it. Right-click a selected edge to add a
+vertex or choose **Chamfer corners…**, or right-click a selected corner to
+remove a vertex or choose **Chamfer corner…** / **Chamfer all corners…**.
 You can also chamfer selected corners or the whole outline from **Draw → Corners →
 Chamfer** or **Properties → Chamfer corners…**. Enter the chamfer distance in the
 board's display units (remembered for the next use), review the live preview on

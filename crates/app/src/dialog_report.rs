@@ -285,7 +285,7 @@ impl PcbApp {
 
     /// The window that draws the open dialog: its owning view's or initiating window when the
     /// dialog has one, as the editor frames route it, otherwise the main window.
-    fn dialog_host(&self) -> HostId {
+    pub(crate) fn dialog_host(&self) -> HostId {
         let owned = self
             .arrangement_dialog_host()
             .or_else(|| self.rule_dialog_host())

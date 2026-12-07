@@ -372,3 +372,258 @@ fn chamfer_conflicting_with_inner_cutout_is_refused() {
     assert!(err.to_string().contains("corner 0"), "expected corner 0 in cutout conflict error: {err}");
     assert_eq!(s.revision(), rev);
 }
+
+/// Even when unrelated outline contours already overlap elsewhere on the board, a chamfer that
+/// introduces a new collision with another contour is refused, while a chamfer that repairs a
+/// pre-existing overlap is permitted.
+#[test]
+fn chamfer_refuses_new_collision_despite_unrelated_overlap_and_allows_repair() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    // Main outer square 20x20 mm and inner cut-out (2,2)..(6,6) mm.
+    let outer = add_drawing(&mut s, layer, &[(0, 0), (20_000_000, 0), (20_000_000, 20_000_000), (0, 20_000_000)], true, None);
+    let _cutout =
+        add_drawing(&mut s, layer, &[(2_000_000, 2_000_000), (6_000_000, 2_000_000), (6_000_000, 6_000_000), (2_000_000, 6_000_000)], true, None);
+    // Two unrelated overlapping outline rectangles off to the right so full-board validation fails before the edit.
+    let _bad_a = add_drawing(&mut s, layer, &[(30_000_000, 0), (40_000_000, 0), (40_000_000, 10_000_000), (30_000_000, 10_000_000)], true, None);
+    let _bad_b = add_drawing(&mut s, layer, &[(35_000_000, 0), (45_000_000, 0), (45_000_000, 10_000_000), (35_000_000, 10_000_000)], true, None);
+    let rev = s.revision();
+
+    // 8 mm chamfer at corner 0 crosses the (2,2)..(6,6) cut-out and must be refused in dry-run and apply.
+    for dry_run in [true, false] {
+        let err = s
+            .execute(
+                EDIT_OUTLINE_CORNERS,
+                &json!({
+                    "expected_revision": rev,
+                    "drawing": outer,
+                    "style": "chamfer",
+                    "size_nm": 8_000_000,
+                    "corners": [0],
+                    "dry_run": dry_run
+                }),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in collision error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+
+    // Repair case: a rectangle overlapping corner 1 of a 20x20 mm outline at (19,-1)..(23,3) mm;
+    // chamfering corner 1 by 5 mm moves the corner behind x - y = 15, clearing the overlap.
+    let mut repair = configured_session();
+    let rlayer = outline_layer(&repair);
+    let board = add_drawing(&mut repair, rlayer, &[(0, 0), (20_000_000, 0), (20_000_000, 20_000_000), (0, 20_000_000)], true, None);
+    let _intruder = add_drawing(
+        &mut repair,
+        rlayer,
+        &[(19_000_000, -1_000_000), (23_000_000, -1_000_000), (23_000_000, 3_000_000), (19_000_000, 3_000_000)],
+        true,
+        None,
+    );
+    repair
+        .execute(
+            EDIT_OUTLINE_CORNERS,
+            &json!({
+                "expected_revision": repair.revision(),
+                "drawing": board,
+                "style": "chamfer",
+                "size_nm": 5_000_000,
+                "corners": [1]
+            }),
+        )
+        .unwrap();
+}
+
+/// Cut-outs drawn as open segment chains on outline layers participate in collision and nesting
+/// validation, while incomplete dangling open segments do not block unrelated valid chamfers.
+#[test]
+fn chamfer_validates_open_segment_cutouts_and_allows_incomplete_open_chains() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outer = add_drawing(&mut s, layer, &[(0, 0), (20_000_000, 0), (20_000_000, 20_000_000), (0, 20_000_000)], true, None);
+    // Cut-out (2,2)..(6,6) mm drawn as four separate open segments.
+    add_drawing(&mut s, layer, &[(2_000_000, 2_000_000), (6_000_000, 2_000_000)], false, None);
+    add_drawing(&mut s, layer, &[(6_000_000, 2_000_000), (6_000_000, 6_000_000)], false, None);
+    add_drawing(&mut s, layer, &[(6_000_000, 6_000_000), (2_000_000, 6_000_000)], false, None);
+    add_drawing(&mut s, layer, &[(2_000_000, 6_000_000), (2_000_000, 2_000_000)], false, None);
+    let rev = s.revision();
+
+    // 8 mm chamfer reaches the open-segment cut-out and must be refused.
+    let err = s
+        .execute(
+            EDIT_OUTLINE_CORNERS,
+            &json!({
+                "expected_revision": rev,
+                "drawing": outer,
+                "style": "chamfer",
+                "size_nm": 8_000_000,
+                "corners": [0]
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("corner 0"), "expected corner 0 in open-segment cutout collision: {err}");
+
+    // 13 mm chamfer would leave the open-segment cut-out outside the board outline.
+    let err = s
+        .execute(
+            EDIT_OUTLINE_CORNERS,
+            &json!({
+                "expected_revision": rev,
+                "drawing": outer,
+                "style": "chamfer",
+                "size_nm": 13_000_000,
+                "corners": [0]
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("corner 0"), "expected corner 0 in open-segment cutout un-nesting: {err}");
+    assert_eq!(s.revision(), rev);
+
+    // 2 mm chamfer stays clear of the open-segment cut-out and succeeds.
+    s.execute(
+        EDIT_OUTLINE_CORNERS,
+        &json!({
+            "expected_revision": rev,
+            "drawing": outer,
+            "style": "chamfer",
+            "size_nm": 2_000_000,
+            "corners": [0]
+        }),
+    )
+    .unwrap();
+    assert!(s.project().unwrap().boards().next().unwrap().profile_drawings().is_ok());
+
+    // An incomplete open chain elsewhere stays on its current path and does not block a valid chamfer.
+    let mut partial = configured_session();
+    let player = outline_layer(&partial);
+    let p_outer = add_drawing(&mut partial, player, &[(0, 0), (20_000_000, 0), (20_000_000, 20_000_000), (0, 20_000_000)], true, None);
+    add_drawing(&mut partial, player, &[(30_000_000, 0), (35_000_000, 0)], false, None);
+    partial
+        .execute(
+            EDIT_OUTLINE_CORNERS,
+            &json!({
+                "expected_revision": partial.revision(),
+                "drawing": p_outer,
+                "style": "chamfer",
+                "size_nm": 2_000_000,
+                "corners": [0]
+            }),
+        )
+        .unwrap();
+}
+
+/// Footprint-owned cutouts participate in candidate profile validation for both dry-run previews
+/// and committed chamfer edits.
+#[test]
+fn chamfer_validates_footprint_owned_cutouts_in_candidate_profile() {
+    use crate::{PLACE_FOOTPRINT, PLACE_RESISTOR, board::definition::USER_ARTWORK_FORMAT};
+    use std::sync::Arc;
+
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outer = add_drawing(&mut s, layer, &[(0, 0), (20_000_000, 0), (20_000_000, 20_000_000), (0, 20_000_000)], true, None);
+    s.apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols()[0].id().to_owned();
+    s.apply(
+        PLACE_FOOTPRINT,
+        &json!({
+            "symbol": symbol,
+            "definition": "resistor-0402",
+            "mapping": {"1": "1", "2": "2"},
+            "x_nm": 10_000_000,
+            "y_nm": 10_000_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    // Attach a footprint-owned cutout spanning board coordinates (2,2)..(6,6) mm (relative to footprint at (10,10) mm).
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.to_owned();
+    definition.outline_cutouts = vec![vec![pt(-8, -8), pt(-4, -8), pt(-4, -4), pt(-8, -4)]];
+    s.open_snapshot(Arc::new(project));
+    assert!(s.project().unwrap().boards().next().unwrap().profile_drawings().is_ok());
+
+    let rev = s.revision();
+    // 8 mm chamfer at corner 0 crosses the footprint-owned cutout at (2,2)..(6,6) mm.
+    for dry_run in [true, false] {
+        let err = s
+            .execute(
+                EDIT_OUTLINE_CORNERS,
+                &json!({
+                    "expected_revision": rev,
+                    "drawing": outer,
+                    "style": "chamfer",
+                    "size_nm": 8_000_000,
+                    "corners": [0],
+                    "dry_run": dry_run
+                }),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in footprint cutout collision (dry_run={dry_run}): {err}");
+    }
+    // 13 mm chamfer removes the region enclosing the footprint-owned cutout.
+    let err = s
+        .execute(
+            EDIT_OUTLINE_CORNERS,
+            &json!({
+                "expected_revision": rev,
+                "drawing": outer,
+                "style": "chamfer",
+                "size_nm": 13_000_000,
+                "corners": [0]
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("corner 0"), "expected corner 0 in footprint cutout un-nesting: {err}");
+    assert_eq!(s.revision(), rev);
+
+    // 2 mm chamfer stays clear of the footprint-owned cutout and preserves valid fabrication output.
+    s.execute(
+        EDIT_OUTLINE_CORNERS,
+        &json!({
+            "expected_revision": rev,
+            "drawing": outer,
+            "style": "chamfer",
+            "size_nm": 2_000_000,
+            "corners": [0]
+        }),
+    )
+    .unwrap();
+    assert!(s.project().unwrap().boards().next().unwrap().profile_drawings().is_ok());
+    assert!(s.project().unwrap().boards().next().unwrap().fabrication_outputs().is_ok());
+}
+
+/// A chamfer that cuts completely past an enclosed cut-out without touching it must still be
+/// refused so the former cut-out cannot become solid board material.
+#[test]
+fn chamfer_refuses_turning_cutout_into_board_material() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outer = add_drawing(&mut s, layer, &[(0, 0), (20_000_000, 0), (20_000_000, 20_000_000), (0, 20_000_000)], true, None);
+    let _cutout =
+        add_drawing(&mut s, layer, &[(2_000_000, 2_000_000), (6_000_000, 2_000_000), (6_000_000, 6_000_000), (2_000_000, 6_000_000)], true, None);
+    let rev = s.revision();
+
+    // 13 mm chamfer at corner 0 puts diagonal x + y = 13 strictly past (6,6), so boundaries do
+    // not touch, yet the cut-out is left outside the board outline.
+    for dry_run in [true, false] {
+        let err = s
+            .execute(
+                EDIT_OUTLINE_CORNERS,
+                &json!({
+                    "expected_revision": rev,
+                    "drawing": outer,
+                    "style": "chamfer",
+                    "size_nm": 13_000_000,
+                    "corners": [0],
+                    "dry_run": dry_run
+                }),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in un-nesting error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+}
