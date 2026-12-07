@@ -1976,7 +1976,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: netlist::COMPARE_NETLIST,
         title: "Compare Netlist",
-        summary: "Read a netlist file back and compare it with what the open project exports now: the project netlist, or the named board's accepted netlist for a board file. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net), notes for annotation or net-metadata changes, and net_changes, the terminals each net present on both sides gained or lost. Edits nothing.",
+        summary: "Compare a netlist file with the current project. Uses the named board's accepted netlist for a board file. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net), notes for annotation or net-metadata changes, and net_changes, the terminals each net present on both sides gained or lost. Edits nothing.",
         params: &[Param {
             name: "netlist",
             required: true,
@@ -2188,13 +2188,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: wire::cleanup::PREVIEW,
         title: "Preview Wire Cleanup",
-        summary: "Review rerouting the selected wires without editing: each rerouted wire with its route before and after, and the bend, crossing and length totals before and after, and the selected locked wires it skips. Endpoints, junctions, locked and unselected wires stay fixed. A selection of only locked wires is refused.",
+        summary: "Preview rerouting selected wires without editing. Includes each changed route, the before-and-after totals for bends, crossings and length, and the locked wires skipped. Endpoints, junctions, locked and unselected wires stay fixed.",
         params: &[ITEMS, Param { required: false, ..EXPECTED_REVISION }],
     },
     Command {
         id: wire::cleanup::CLEAN_UP,
         title: "Clean Up Selected Wires",
-        summary: "Reroute the selected wires between their unchanged endpoints as the preview reports: clear of symbols, labels and other wires' contacts, then the lowest weighted cost of crossings, bends and length. The netlist, locked and unselected wires are unchanged; the reply lists the skipped locked wires. Undoable.",
+        summary: "Reroute selected wires between their existing endpoints. Uses the previewed routes, clear of symbols, labels and other wires' contacts, with the lowest weighted cost of crossings, bends and length. The netlist, locked and unselected wires are unchanged; locked wires are reported as skipped. Undoable.",
         params: &[ITEMS, EXPECTED_REVISION],
     },
     Command {
@@ -2284,7 +2284,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: sheet_split::PREVIEW,
         title: "Preview Split to New Sheet",
-        summary: "Review moving selected objects to a new child sheet without editing: the symbols, part instances, wires and labels that move with their IDs, the boundary nets that become ports, and global or power nets that need none.",
+        summary: "Preview moving selected objects to a new child sheet. Lists the symbols, part instances, wires and labels with their IDs, the boundary nets that become ports, and global or power nets that need none.",
         params: &[ITEMS, sheets::SHEET_NAME, Param { required: false, ..EXPECTED_REVISION }],
     },
     Command {
@@ -2615,7 +2615,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MIRROR_ITEMS,
         title: "Mirror Selected Items",
-        summary: "Reflect symbols, named-net anchors and wire routes together across the screen's horizontal or vertical axis through the selection's center, snapped so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. One undoable edit.",
+        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. One undoable edit.",
         params: &[ITEMS, MIRROR_AXIS, EXPECTED_REVISION],
     },
     Command {
@@ -3266,7 +3266,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::power::TRACK_CAPACITY,
         title: "Analyze Track Capacity",
-        summary: "Check every routed track of one addressed net against a requested current and allowed temperature rise with the published IPC-2221 relationship, without editing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
+        summary: "Check a net's routed tracks against a target current. Uses the published IPC-2221 relationship and the allowed temperature rise. Edits nothing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
         params: &[
             BOARD,
             Param {
@@ -3296,7 +3296,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::power::VOLTAGE_DROP,
         title: "Analyze Voltage Drop",
-        summary: "Accumulate the DC drop from one source pad to load pads over the addressed net's routed tree, straight and arc tracks at true lengths and via barrels bounded by the published plating range, without editing. Unknown inputs, parallel copper and zone crossings are explicit statuses with reasons.",
+        summary: "Report DC voltage drop from a source pad to load pads. Uses the net's routed tree with true straight and arc track lengths and via barrels bounded by the published plating range. Edits nothing. Unknown inputs, parallel copper and zone crossings are explicit statuses with reasons.",
         params: &[
             BOARD,
             Param {
@@ -3324,7 +3324,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::route_quality::ROUTE_QUALITY,
         title: "Route Quality Report",
-        summary: "Report how reasonable routed copper is, per net, without editing: routed length against the pads' minimum spanning distance (detour ratio), closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one layer and via pairs that hop to another layer and back. Findings name the track, arc or via IDs and a location. Filter by net or region; findings and net rows are bounded by limit.",
+        summary: "Report route quality for each net without editing. Includes detour ratio against the pads' minimum spanning distance, closed loops, acute and non-45° corners, dangling ends, single-layer vias, and via pairs that hop to another layer and back. Findings name the track, arc or via IDs and a location. Filter by net or region; findings and net rows are bounded by limit.",
         params: &[
             BOARD,
             Param {
@@ -3350,7 +3350,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::placement_report::PLACEMENT_REPORT,
         title: "Placement Report",
-        summary: "Summarise the airwires the ratsnest draws, without editing: total airwire length and count, crossings between airwires overall and per net pair, and per-net and per-footprint lengths with the longest airwires and their pads, so two placements can be compared before routing.",
+        summary: "Report ratsnest length and crossings without editing. Includes total airwire length and count, crossings overall and per net pair, lengths per net and footprint, and the longest airwires with their pads for comparing placements before routing.",
         params: &[
             BOARD,
             Param {
@@ -3365,7 +3365,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::route_length::MEASURE_ROUTES,
         title: "Measure Routes",
-        summary: "Report one addressed net's routed length without editing: total and per copper layer, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected.",
+        summary: "Measure a net's routed length without editing. Includes total and per-layer length, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected.",
         params: &[
             BOARD,
             Param {
@@ -3560,7 +3560,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber X2 and Excellon drill files from the supplied configuration or the default set, plus the Gerber X3 assembly layers the configuration selects. Returns each file's name and text without editing the project.",
+        summary: "Generate Gerber and drill files. Uses the supplied configuration or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. Returns each file's name and text without editing the project.",
         params: &[
             BOARD,
             Param {
@@ -3807,7 +3807,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::SHEET_OVERVIEW,
         title: "Inter-Sheet Net Overview",
-        summary: "List each net that reaches more than one sheet, with its pages and how it reaches each one: global label, power symbol, hierarchical label, sheet pin or shared part terminal. Edits nothing.",
+        summary: "List nets that connect across sheets. Shows the pages reached and the connection on each: global label, power symbol, hierarchical label, sheet pin or shared part terminal. Edits nothing.",
         params: &[Param {
             name: "sheet",
             kind: ParamKind::SheetId,
