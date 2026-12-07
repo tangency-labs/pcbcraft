@@ -955,8 +955,14 @@ impl PcbApp {
                         intents.borrow_mut().push(Intent::Copy);
                     }
                 });
-                if menu::quick_action(ui, MenuIcon::Save, if IN_BROWSER { "Download Library Item" } else { "Publish Library Item" }, &publish_shortcut, can_save)
-                    .clicked()
+                if menu::quick_action(
+                    ui,
+                    MenuIcon::Save,
+                    if IN_BROWSER { "Download Library Item" } else { "Publish Library Item" },
+                    &publish_shortcut,
+                    can_save,
+                )
+                .clicked()
                 {
                     intents.borrow_mut().push(if IN_BROWSER { Intent::Save(false) } else { Intent::Publish });
                 }
