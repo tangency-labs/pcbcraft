@@ -198,13 +198,45 @@ fn on_segment(a: BoardPoint, b: BoardPoint, p: BoardPoint) -> bool {
     turn(a, b, p) == 0 && between(a, b, p)
 }
 
+/// Whether `p` lies exactly on any edge of closed contour `contour`, including the closing edge.
+fn on_contour(contour: &[BoardPoint], p: BoardPoint) -> bool {
+    contour_edges(contour).any(|(a, b)| on_segment(a, b, p))
+}
+
+/// Whether the proper crossing point of segments `(s, e)` and `(c, d)` lies exactly on the closed
+/// segment `(a, b)`. The crossing point is `s + t (e - s)` with `t = turn(c, d, s) / D` and
+/// `D = turn(c, d, s) - turn(c, d, e)` (non-zero for a proper crossing); every test is scaled by `D`
+/// so it stays exact in integers. A product that would overflow counts as not on the segment.
+fn crossing_on_segment(s: BoardPoint, e: BoardPoint, c: BoardPoint, d: BoardPoint, a: BoardPoint, b: BoardPoint) -> bool {
+    let (ts, te) = (turn(c, d, s), turn(c, d, e));
+    let den = ts - te;
+    if den == 0 {
+        return false;
+    }
+    // turn(a, b, X) * D == ts * turn(a, b, e) - te * turn(a, b, s), since turn(a, b, ·) is affine.
+    match (ts.checked_mul(turn(a, b, e)), te.checked_mul(turn(a, b, s))) {
+        (Some(left), Some(right)) if left == right => {}
+        _ => return false,
+    }
+    let sign = den.signum();
+    let den = den.abs();
+    (0..2).all(|axis| {
+        let (sx, ex) = (i128::from(s.0[axis]), i128::from(e.0[axis]));
+        let num = sign * (sx * (ts - te) + ts * (ex - sx));
+        let (low, high) = (i128::from(a.0[axis].min(b.0[axis])), i128::from(a.0[axis].max(b.0[axis])));
+        low * den <= num && num <= high * den
+    })
+}
+
 /// Whether new-boundary edge `(s, e)` (a chamfer cut, or an adjoining edge whose rounded endpoint
 /// left its original edge) touches or crosses segment `(c, d)` at a point that is new boundary. A
-/// contact at an endpoint is old only when that endpoint lies exactly on the original contour
-/// (`s_on_old` / `e_on_old`): the original edge then touched `(c, d)` there already. An endpoint
-/// rounded off its diagonal original edge gets no exemption, and every other point of the edge is
-/// treated as new boundary.
-fn edge_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old: bool, c: BoardPoint, d: BoardPoint) -> bool {
+/// contact is old only when its point lies exactly on the original contour `old` (any of its edges):
+/// the original contour then touched `(c, d)` there already. For an endpoint of the edge this is
+/// `s_on_old` / `e_on_old` (precomputed against `old`); a contact inside the edge (an endpoint of
+/// `(c, d)`, or a proper crossing) is tested against `old` directly. Points off the original
+/// contour, such as an endpoint rounded off its diagonal original edge, get no exemption, and a
+/// collinear overlap longer than one point is always new.
+fn edge_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old: bool, old: &[BoardPoint], c: BoardPoint, d: BoardPoint) -> bool {
     if !segments_intersect(s, e, c, d) {
         return false;
     }
@@ -217,13 +249,16 @@ fn edge_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old
         let (low, high) = (tc.min(td), tc.max(td));
         return !((high == 0 && s_on_old) || (low == dx * dx + dy * dy && e_on_old));
     }
-    // Not collinear: the segments share exactly one point. It is new when it is an endpoint of
-    // `(c, d)` strictly inside the edge, or a proper crossing.
-    let inside_cut = |p: BoardPoint| p != s && p != e && turn(s, e, p) == 0 && between(s, e, p);
-    if inside_cut(c) || inside_cut(d) {
+    // Not collinear: the segments share exactly one point. An endpoint of `(c, d)` strictly inside
+    // the edge, or a proper crossing, is new unless that point lies on the original contour.
+    let inside_edge = |p: BoardPoint| p != s && p != e && turn(s, e, p) == 0 && between(s, e, p);
+    if [c, d].into_iter().any(|p| inside_edge(p) && !on_contour(old, p)) {
         return true;
     }
-    if se_c.signum() * se_d.signum() < 0 && turn(c, d, s).signum() * turn(c, d, e).signum() < 0 {
+    if se_c.signum() * se_d.signum() < 0
+        && turn(c, d, s).signum() * turn(c, d, e).signum() < 0
+        && !contour_edges(old).any(|(a, b)| crossing_on_segment(s, e, c, d, a, b))
+    {
         return true;
     }
     // The one shared point is an endpoint: new unless that endpoint lies on the old contour.
@@ -231,7 +266,8 @@ fn edge_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old
 }
 
 /// One edge of the edited contour that is new boundary: the corners that made it, its endpoints,
-/// and whether each endpoint lies exactly on the original contour.
+/// and whether each endpoint lies exactly on the original contour (on any of its edges, not only
+/// the edge it was measured along).
 struct NewBoundaryEdge {
     corners: Vec<usize>,
     start: BoardPoint,
@@ -248,19 +284,19 @@ struct NewBoundaryEdge {
 fn new_boundary_edges(before: &[Point], after: &[Point], selected: &[usize]) -> Vec<NewBoundaryEdge> {
     let n = before.len();
     let board = |point: Point| BoardPoint([point.x_nm, point.y_nm]);
+    let old: Vec<BoardPoint> = before.iter().copied().map(board).collect();
     let cuts: BTreeMap<usize, (BoardPoint, BoardPoint)> =
         cut_segments(after, selected).into_iter().map(|(corner, start, end)| (corner, (start, end))).collect();
     let mut edges = Vec::new();
     // The cut starts on the old edge into `corner` and ends on the old edge out of it, unless
-    // rounding moved an endpoint off that edge.
+    // rounding moved an endpoint off that edge (it may then still lie on another original edge).
     for (&corner, &(start, end)) in &cuts {
-        let (prev, curr, next) = (board(before[(corner + n - 1) % n]), board(before[corner]), board(before[(corner + 1) % n]));
         edges.push(NewBoundaryEdge {
             corners: vec![corner],
             start,
-            start_on_old: on_segment(prev, curr, start),
+            start_on_old: on_contour(&old, start),
             end,
-            end_on_old: on_segment(curr, next, end),
+            end_on_old: on_contour(&old, end),
         });
     }
     // The edge of `after` that replaces original edge (a, b) runs from the end of a's cut (or a)
@@ -270,13 +306,13 @@ fn new_boundary_edges(before: &[Point], after: &[Point], selected: &[usize]) -> 
         let (pa, pb) = (board(before[a]), board(before[b]));
         let start = cuts.get(&a).map_or(pa, |&(_, end)| end);
         let end = cuts.get(&b).map_or(pb, |&(start, _)| start);
-        let (start_on_old, end_on_old) = (on_segment(pa, pb, start), on_segment(pa, pb, end));
-        if start_on_old && end_on_old {
+        let (start_on_edge, end_on_edge) = (on_segment(pa, pb, start), on_segment(pa, pb, end));
+        if start_on_edge && end_on_edge {
             continue;
         }
-        let mut corners: Vec<usize> = [(a, start_on_old), (b, end_on_old)].into_iter().filter(|&(_, on_old)| !on_old).map(|(c, _)| c).collect();
+        let mut corners: Vec<usize> = [(a, start_on_edge), (b, end_on_edge)].into_iter().filter(|&(_, on_edge)| !on_edge).map(|(c, _)| c).collect();
         corners.sort_unstable();
-        edges.push(NewBoundaryEdge { corners, start, start_on_old, end, end_on_old });
+        edges.push(NewBoundaryEdge { corners, start, start_on_old: on_contour(&old, start), end, end_on_old: on_contour(&old, end) });
     }
     edges
 }
@@ -412,8 +448,9 @@ fn validate_edited_contour_against_others(before: &[Point], after: &[Point], oth
     // new boundary: it must not touch or cross any other outline drawing, whether or not that
     // drawing already touched the edited contour elsewhere, and whether or not that drawing forms
     // a valid contour.
+    let old = to_outline_path(before).points;
     for edge in new_boundary_edges(before, after, selected) {
-        if others.edges.iter().any(|&(c, d)| edge_makes_new_contact(edge.start, edge.end, edge.start_on_old, edge.end_on_old, c, d)) {
+        if others.edges.iter().any(|&(c, d)| edge_makes_new_contact(edge.start, edge.end, edge.start_on_old, edge.end_on_old, &old, c, d)) {
             return Err(CommandError::InvalidParams(format!(
                 "Chamfer at {} would conflict with another board outline or cut-out: the new boundary touches or crosses it.",
                 format_corners(&edge.corners)

@@ -768,25 +768,93 @@ fn new_boundary_edges_list_cuts_and_only_shortened_edges_off_their_original_edge
 #[test]
 fn cut_endpoint_contact_is_old_only_on_original_contour() {
     let (s, e) = (BoardPoint([800_001, 600_001]), BoardPoint([0, 1_000_001]));
+    let old = [BoardPoint([0, 0]), BoardPoint([0, 10_000_000]), BoardPoint([4_000_000, 3_000_000])];
     // Non-collinear touch at the start endpoint only.
     let (c, d) = (BoardPoint([700_001, 600_001]), BoardPoint([800_001, 600_001]));
-    assert!(edge_makes_new_contact(s, e, false, true, c, d));
-    assert!(!edge_makes_new_contact(s, e, true, true, c, d));
+    assert!(edge_makes_new_contact(s, e, false, true, &old, c, d));
+    assert!(!edge_makes_new_contact(s, e, true, true, &old, c, d));
     // Collinear contact at the start endpoint only.
     let (c, d) = (BoardPoint([1_600_002, 200_001]), BoardPoint([800_001, 600_001]));
-    assert!(edge_makes_new_contact(s, e, false, true, c, d));
-    assert!(!edge_makes_new_contact(s, e, true, false, c, d));
+    assert!(edge_makes_new_contact(s, e, false, true, &old, c, d));
+    assert!(!edge_makes_new_contact(s, e, true, false, &old, c, d));
     // Non-collinear touch at the end endpoint only.
     let (c, d) = (BoardPoint([0, 1_000_001]), BoardPoint([-5, 1_000_001]));
-    assert!(edge_makes_new_contact(s, e, true, false, c, d));
-    assert!(!edge_makes_new_contact(s, e, false, true, c, d));
+    assert!(edge_makes_new_contact(s, e, true, false, &old, c, d));
+    assert!(!edge_makes_new_contact(s, e, false, true, &old, c, d));
     // Collinear contact at the end endpoint only.
     let (c, d) = (BoardPoint([0, 1_000_001]), BoardPoint([-800_001, 1_400_001]));
-    assert!(edge_makes_new_contact(s, e, true, false, c, d));
-    assert!(!edge_makes_new_contact(s, e, false, true, c, d));
-    // A proper crossing is new whatever the endpoint flags say.
+    assert!(edge_makes_new_contact(s, e, true, false, &old, c, d));
+    assert!(!edge_makes_new_contact(s, e, false, true, &old, c, d));
+    // A proper crossing off the original contour is new whatever the endpoint flags say.
     let (c, d) = (BoardPoint([400_000, 0]), BoardPoint([400_000, 2_000_000]));
-    assert!(edge_makes_new_contact(s, e, true, true, c, d));
+    assert!(edge_makes_new_contact(s, e, true, true, &old, c, d));
+}
+
+/// A contact inside a new-boundary edge is old exactly when its point lies on the original contour:
+/// an endpoint of the other segment there, or a proper crossing through it; points off the
+/// original contour stay new.
+#[test]
+fn interior_contact_is_old_only_on_original_contour() {
+    // The closing edge of this triangle, shortened by chamfers at both ends, runs from (3200002,
+    // 2400000) to (800000, 600000) and crosses its original edge only at (2000001, 1500000).
+    let old = [BoardPoint([0, 0]), BoardPoint([0, 10_000_000]), BoardPoint([4_000_002, 3_000_000])];
+    let (s, e) = (BoardPoint([3_200_002, 2_400_000]), BoardPoint([800_000, 600_000]));
+    let mid = BoardPoint([2_000_001, 1_500_000]);
+    // An open segment ending at the shared point touched the original edge there already.
+    assert!(!edge_makes_new_contact(s, e, false, false, &old, mid, BoardPoint([3_000_000, 0])));
+    assert!(!edge_makes_new_contact(s, e, false, false, &old, BoardPoint([3_000_000, 0]), mid));
+    // A segment crossing properly through the shared point is old as well.
+    assert!(!edge_makes_new_contact(s, e, false, false, &old, BoardPoint([2_000_001, 1_000_000]), BoardPoint([2_000_001, 2_000_000])));
+    // A proper crossing of the shortened edge off the original edge is new.
+    assert!(edge_makes_new_contact(s, e, false, false, &old, BoardPoint([1_000_000, 0]), BoardPoint([1_000_000, 2_000_000])));
+    // The crossing point must lie on the original segment, not merely on its supporting line.
+    let (c, d) = (BoardPoint([2_000_001, 1_000_000]), BoardPoint([2_000_001, 2_000_000]));
+    assert!(crossing_on_segment(s, e, c, d, old[2], old[0]));
+    assert!(!crossing_on_segment(s, e, c, d, old[1], old[2]));
+    assert!(!crossing_on_segment(s, e, c, d, old[2], BoardPoint([2_800_001, 2_100_000])));
+}
+
+/// Chamfering both ends of a diagonal edge rounds the shortened edge across its original edge; an
+/// open outline segment that ends at that shared point keeps its old contact, in preview and apply.
+#[test]
+fn chamfer_keeps_contact_where_shortened_edge_crosses_its_original_edge() {
+    let triangle = [(0, 0), (0, 10_000_000), (4_000_002, 3_000_000)];
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outline = add_drawing(&mut s, layer, &triangle, true, None);
+    add_drawing(&mut s, layer, &[(2_000_001, 1_500_000), (3_000_000, 0)], false, None);
+    let preview = chamfer(&mut s, outline, 1_000_000, &[0, 2], true).unwrap();
+    assert!(preview.is_object());
+    chamfer(&mut s, outline, 1_000_000, &[0, 2], false).unwrap();
+    let points = drawing_points(&s, outline);
+    assert_eq!(points.first(), Some(&Point { x_nm: 800_000, y_nm: 600_000 }));
+    assert_eq!(points.last(), Some(&Point { x_nm: 3_200_002, y_nm: 2_400_000 }));
+}
+
+/// A cut endpoint rounded off the edge it was measured along may still lie on another original
+/// edge; a segment that touched the original contour there keeps that old contact, while a
+/// segment ending at the other, new cut endpoint is refused.
+#[test]
+fn chamfer_keeps_contact_at_cut_endpoint_on_another_original_edge() {
+    let outline_points = [(8, 0), (10, 12), (3, 0), (9, 9)];
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outline = add_drawing(&mut s, layer, &outline_points, true, None);
+    add_drawing(&mut s, layer, &[(4, 3), (5, 3)], false, None);
+    chamfer(&mut s, outline, 3, &[2], true).unwrap();
+    chamfer(&mut s, outline, 3, &[2], false).unwrap();
+    assert_eq!(drawing_points(&s, outline)[2..4], [Point { x_nm: 5, y_nm: 3 }, Point { x_nm: 5, y_nm: 2 }]);
+
+    let mut refused = configured_session();
+    let layer = outline_layer(&refused);
+    let outline = add_drawing(&mut refused, layer, &outline_points, true, None);
+    add_drawing(&mut refused, layer, &[(4, 2), (5, 2)], false, None);
+    let rev = refused.revision();
+    for dry_run in [true, false] {
+        let err = chamfer(&mut refused, outline, 3, &[2], dry_run).unwrap_err();
+        assert!(err.to_string().contains("corner 2"), "expected corner 2 in new-endpoint contact error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(refused.revision(), rev);
 }
 
 /// Repairing a self-crossing outline must not swallow a separate contour that was outside it.
