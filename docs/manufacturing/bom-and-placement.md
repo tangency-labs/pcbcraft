@@ -162,6 +162,13 @@ substituted parts adds two columns before **DNP**: **Substitution**, which says
 The check covers the package and pin mapping only; whether the substitute is
 electrically suitable for the circuit is for you to verify.
 
+An overridden value is checked against the part the build lists: the substitute
+while one is set, otherwise the part itself. Setting another substitute, or
+clearing the substitution, is refused while the value override does not fit the
+part that would be listed; change or clear the override first. A variant whose
+overridden value no longer fits its part is refused for export, naming the
+override, until it is changed or cleared.
+
 Overrides and substitutions of a deleted part are kept and reported like its
 choice, and refuse that variant's export until cleared. This version cannot save
 them yet: saving a project whose variants hold overrides or substitutions is

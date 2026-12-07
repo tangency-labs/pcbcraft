@@ -587,6 +587,10 @@ mod substitution {
             part
         };
         put("parts/resistor-alt.json", part("resistor-alt"));
+        // The same resistor with its resistance fixed by the library part.
+        let mut fixed = part("resistor-fixed");
+        fixed["fixed_parameters"] = json!({"pcbcraft:resistance":{"type":"quantity","value":"0.1","unit":"Ohm"}});
+        put("parts/resistor-fixed.json", fixed);
         let mut swapped = part("resistor-swapped");
         swapped["packages"]["0603"]["mapping"] = json!({"1":["2"],"2":["1"]});
         put("parts/resistor-swapped.json", swapped);
@@ -912,5 +916,76 @@ mod substitution {
         assert!(error.contains("cannot save yet") && error.contains(SET_VARIANT_SUBSTITUTION), "{error}");
         substitute(&mut s, &component, Value::Null).unwrap();
         assert!(encode_documents(s.snapshot().unwrap()).is_ok());
+    }
+
+    /// A value override checked against a substitute is checked again against the Base part
+    /// when the substitution is cleared: a value the Base part refuses (its resistance is fixed
+    /// by the library part) refuses the clear, also as a dry run, naming the override, and
+    /// nothing changes. Once the override fits Base or is cleared, the substitution clears.
+    #[test]
+    fn clearing_a_substitution_checks_the_value_override_against_base() {
+        let (mut s, component) = placed("resistor-fixed");
+        let revision = s.revision();
+        let edit = json!({"edits":[{"component":component,"value":"4.7 kOhm"}],"dry_run":true,"expected_revision":revision});
+        let base = s.execute("part.set_fields", &edit).unwrap_err().to_string();
+        assert!(base.contains("fixed by the reusable part"), "{base}");
+        let generic = request(&s, "resistor", None);
+        substitute(&mut s, &component, generic).unwrap();
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": "4.7 kOhm"}}}));
+        let stored = inspect(&mut s)[0]["overrides"][0]["fields"]["value"].as_str().unwrap().to_owned();
+        assert_eq!(rows(&mut s).len(), 1, "the variant exports with the substitute");
+        let revision = s.revision();
+        let steps = s.undo.len();
+        let listed = inspect(&mut s);
+        let error = substitute(&mut s, &component, Value::Null).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("value override {stored:?}"))
+                && message.contains("fixed by the reusable part")
+                && message.contains(SET_VARIANT_OVERRIDES)
+                && message.contains("unchanged"),
+            "{message}"
+        );
+        let dry = json!({"variant":LITE,"component":component,"substitute":null,"dry_run":true,"expected_revision":revision});
+        assert_eq!(s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string(), message);
+        assert_eq!((s.revision(), s.undo.len()), (revision, steps));
+        assert_eq!(inspect(&mut s), listed);
+        // An override Base takes lets the substitution clear.
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": "0.1 Ohm"}}}));
+        substitute(&mut s, &component, Value::Null).unwrap();
+        assert_eq!(inspect(&mut s)[0]["substitutions"], json!([]));
+        assert_eq!(rows(&mut s).len(), 1);
+    }
+
+    /// A stored value override the effective part no longer takes (here: the substitution it
+    /// was checked against is gone without the clear's check, as when Base's library data
+    /// changes) refuses the variant's BOM, BOM export and assembly export, naming the override,
+    /// instead of listing a value a Base edit refuses. Base still exports.
+    #[test]
+    fn an_override_the_part_no_longer_takes_refuses_the_export() {
+        let (mut s, component) = placed("resistor-fixed");
+        let generic = request(&s, "resistor", None);
+        substitute(&mut s, &component, generic).unwrap();
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": "4.7 kOhm"}}}));
+        let mut project = s.project().unwrap().clone();
+        std::sync::Arc::make_mut(&mut project.assembly_variants)[0].substitutions.clear();
+        s.change(project).unwrap();
+        let refusals = [
+            s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err(),
+            s.execute(crate::EXPORT_BOM, &json!({"variant":LITE,"format":"csv"})).unwrap_err(),
+            export(&mut s, json!(LITE)).unwrap_err(),
+        ];
+        for error in refusals {
+            assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
+            let message = error.to_string();
+            assert!(
+                message.contains("overrides the value of R") && message.contains("fixed by the reusable part") && message.contains(SET_VARIANT_OVERRIDES),
+                "{message}"
+            );
+        }
+        assert!(s.execute(crate::BOM, &json!({})).is_ok());
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": null}}}));
+        assert_eq!(rows(&mut s).len(), 1);
     }
 }

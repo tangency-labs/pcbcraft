@@ -211,8 +211,19 @@ fn substitute_into(part: &mut PartInstance, substitute: &Selection) {
     part.part = Some(substitute.clone());
 }
 
+/// Check a stored value override of `part` against the part this variant lists before its
+/// overrides (Base, or `substitute` applied to it) with the typed check of a Base edit.
+fn value_fits(part: &PartInstance, substitute: Option<&Selection>, value: &str) -> Result<(), String> {
+    let mut listed = part.clone();
+    if let Some(substitute) = substitute {
+        substitute_into(&mut listed, substitute);
+    }
+    typed_value(&mut listed, value)
+}
+
 /// Apply one stored override. A value the selection cannot take as its primary quantity (only
-/// possible when Base changed after the override was checked) is listed as typed. A custom
+/// possible when Base's library part changed after the override was checked; the export refuses
+/// such a variant before listing it) is listed as typed. A custom
 /// field of `base` that the substitute's library data removed comes back with Base's name, so
 /// an explicit override always wins over the substitute.
 fn override_into(part: &mut PartInstance, base: &PartInstance, key: &str, value: &str) {
@@ -406,6 +417,17 @@ impl Project {
                 }
             }
         }
+        for (ordinal, fields) in &variant.overrides {
+            let (Some(part), Some(value)) = (self.components.get(ordinal), fields.get("value")) else { continue };
+            if let Err(message) = value_fits(part, variant.substitutions.get(ordinal), value) {
+                return Err(CommandError::Unavailable(format!(
+                    "Variant {} overrides the value of {} ({}) with {value:?}, which the part no longer takes: {message}. Change or clear it with {SET_VARIANT_OVERRIDES}, then export again.",
+                    variant.name,
+                    part.reference(),
+                    component_id(*ordinal)
+                )));
+            }
+        }
         Ok(Some(variant))
     }
 }
@@ -516,13 +538,24 @@ impl Session {
     /// that no longer exists); otherwise the exact library part, package and optional
     /// manufacturer record are resolved as for a placement and must match the Base part's
     /// accepted package, terminals and pad map. A refusal names the first mismatch. A stored
-    /// value override must still pass the substitute's typed value check. Returns whether
-    /// anything changed.
+    /// value override must still pass the typed value check of the part listed afterwards: the
+    /// new substitute, or Base when the substitution is cleared. Returns whether anything changed.
     fn substitute(&self, variant: &mut Variant, params: &Value, project: &Project) -> Result<bool, CommandError> {
         let component = params["component"].as_str().unwrap_or_default();
         let ordinal = ordinal(component).ok_or_else(|| CommandError::InvalidParams(format!("{component}: not a component ID")))?;
         let request = &params["substitute"];
         if request.is_null() {
+            let value = variant.overrides.get(&ordinal).and_then(|fields| fields.get("value"));
+            if let (Some(part), Some(value)) = (project.components.get(&ordinal), value)
+                && variant.substitutions.contains_key(&ordinal)
+            {
+                value_fits(part, None, value).map_err(|message| {
+                    CommandError::InvalidParams(format!(
+                        "{component} ({}): the variant's value override {value:?} does not fit the Base part: {message}. Change or clear it with {SET_VARIANT_OVERRIDES} first. The project is unchanged.",
+                        part.reference()
+                    ))
+                })?;
+            }
             return Ok(variant.substitutions.remove(&ordinal).is_some());
         }
         let part = project.components.get(&ordinal).ok_or_else(|| {
@@ -538,9 +571,7 @@ impl Session {
             )));
         }
         if let Some(value) = variant.overrides.get(&ordinal).and_then(|fields| fields.get("value")) {
-            let mut probe = part.clone();
-            substitute_into(&mut probe, &substitute);
-            typed_value(&mut probe, value).map_err(|message| {
+            value_fits(part, Some(&substitute), value).map_err(|message| {
                 CommandError::InvalidParams(format!("{component}: the variant's value override {value:?} does not fit the substitute: {message}"))
             })?;
         }
