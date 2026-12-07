@@ -1129,6 +1129,32 @@ fn theme_imports_apply_while_open_and_are_only_kept_after_cancel() {
     assert!(h.state().message.as_deref().is_some_and(|message| message.contains("in use")));
 }
 
+/// A theme file picked while Preferences waits behind the Add Agent dialog it opened is used in
+/// that window as if it were in front, so the window's Cancel still undoes it.
+#[test]
+fn theme_import_reaches_preferences_waiting_behind_add_agent() {
+    let file = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2"}}"##;
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    let session = match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        _ => panic!("Preferences is open"),
+    };
+    click(&mut h, "AI");
+    h.get_by_label("Show AI features");
+    click(&mut h, "Add agent…");
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+
+    h.state_mut().theme_import.stand_in(session).send(Ok(Some(file.to_owned()))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().theme_id(), "bench");
+
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+}
+
 /// A theme set through `app.set_preferences`, as live MCP does after the frame's style sync,
 /// repaints at once rather than on the next frame.
 #[test]
