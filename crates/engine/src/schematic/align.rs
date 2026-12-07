@@ -580,16 +580,17 @@ fn landings(before: &Project, after: &Project, motion: &Motion) -> (Vec<Value>, 
         if from == to {
             continue;
         }
-        let mut report = |on: Value| {
+        // Rows past the cap are only counted, so their JSON is never built.
+        let mut report = |on: &dyn Fn() -> Value| {
             total += 1;
             if found.len() < MAX_LANDINGS {
-                found.push(json!({"pin": terminal.inspect(), "at": to, "on": on}));
+                found.push(json!({"pin": terminal.inspect(), "at": to, "on": on()}));
             }
         };
         for other in at_point.get(&(to.x_nm, to.y_nm)).into_iter().flatten() {
             let both_move = motion.symbols.contains_key(&other.symbol) && old.get(other) != new.get(other);
             if other.symbol != terminal.symbol && old.get(other) != Some(&from) && !(both_move && other < terminal) {
-                report(json!({"pin": other.inspect()}));
+                report(&|| json!({"pin": other.inspect()}));
             }
         }
         for (index, wire) in after.wires().iter().enumerate() {
@@ -597,12 +598,12 @@ fn landings(before: &Project, after: &Project, motion: &Motion) -> (Vec<Value>, 
                 && path_contains_point(&new_paths[index], to)
                 && !old_paths.get(index).is_some_and(|path| path_contains_point(path, from))
             {
-                report(json!({"wire": wire.id()}));
+                report(&|| json!({"wire": wire.id()}));
             }
         }
         for label in after.net_labels().iter().filter(|label| label.style.contact() && label.at == to) {
             if !before.net_labels().iter().any(|old| old.id == label.id && old.at == from) {
-                report(json!({"net_label": label.object_id()}));
+                report(&|| json!({"net_label": label.object_id()}));
             }
         }
     }
