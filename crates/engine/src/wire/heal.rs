@@ -96,10 +96,13 @@ struct DrawnPiece {
     path: Vec<Point>,
 }
 
+/// The two halves of a split wire path; both contain the split point.
+type Halves = (Vec<Point>, Vec<Point>);
+
 /// Split a wire path at a point on it into the two halves `Edit::split` stores, sharing the
 /// point. Returns `None` when the point is either end of the path, where nothing is split, and
 /// an error when it is not on exactly one leg or corner (see `locate`).
-fn split_path(path: &[Point], at: Point) -> Result<Option<(Vec<Point>, Vec<Point>)>, CommandError> {
+fn split_path(path: &[Point], at: Point) -> Result<Option<Halves>, CommandError> {
     Ok(match locate(path, at)? {
         OnPath::Corner(0) => None,
         OnPath::Corner(k) if k + 1 == path.len() => None,
