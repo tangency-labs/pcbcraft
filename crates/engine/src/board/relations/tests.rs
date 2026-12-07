@@ -1780,36 +1780,35 @@ fn a_eco_compat_exact_base_command_contracts() {
     assert_eq!(base["command_api_version"], current["command_api_version"]);
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
-        let params = now["params"].as_object_mut().unwrap();
+        if name.as_str() == crate::ADD_TRACKS {
+            let params = now["params"].as_object_mut().unwrap();
+            assert!(params["properties"].as_object_mut().unwrap().remove("segment_widths_nm").is_some());
+            assert!(params.remove("if").is_some());
+            assert!(params.remove("then").is_some());
+        }
+        let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
             update::PREVIEW_UPDATE => {
-                assert!(params["properties"].as_object_mut().unwrap().remove("remap_choices").is_some());
+                assert!(props.remove("remap_choices").is_some());
             }
             update::APPLY_UPDATE => {
-                let props = params["properties"].as_object_mut().unwrap();
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
-            crate::ADD_TRACKS => {
-                assert!(params["properties"].as_object_mut().unwrap().remove("segment_widths_nm").is_some());
-                assert!(params.remove("if").is_some());
-                assert!(params.remove("then").is_some());
-            }
             // Optional drill-spacing inputs (#906); every other rule field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
-                let props = params["properties"].as_object_mut().unwrap();
                 for field in ["hole_to_hole_nm", "hole_to_copper_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
             }
             crate::board::rules::SET_RULES => {
-                assert!(params["properties"].as_object_mut().unwrap().remove("hole_spacing").is_some());
+                assert!(props.remove("hole_spacing").is_some());
             }
             board::arc::SET_ARCS => {
                 // Inspection-only arc fields are accepted and ignored on replacement (#925). The
                 // list is spelled out so a new field in the implementation still shows as drift,
                 // and each must stay unconstrained so a copied row (`net_id: null`) is accepted.
-                let item = params["properties"]["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                let item = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
