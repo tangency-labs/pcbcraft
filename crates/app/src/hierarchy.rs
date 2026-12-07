@@ -562,8 +562,19 @@ pub(super) fn input(
         }
         return Some(None);
     }
-    if let Some(Tool::Hierarchy { offset, .. }) = tool {
+    if let Some(Tool::Hierarchy { offset, held, .. }) = tool {
+        // A held drag ends with the gesture, so a later release cannot drop it.
+        if *held && (!enabled || ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))))) {
+            return Some(Some(Click::HierarchyCancel));
+        }
         if !enabled {
+            return Some(None);
+        }
+        if *held {
+            if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+                let at = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p + *offset, rect));
+                return Some(Some(at.map_or(Click::HierarchyCancel, Click::HierarchyPlace)));
+            }
             return Some(None);
         }
         let point = response.hover_pos().map(|p| camera.snap(p + *offset, rect));
@@ -580,6 +591,15 @@ pub(super) fn input(
     }
     if tool.is_some() {
         return None;
+    }
+    // A drag on a hierarchical label moves it, as a drag on a net label does.
+    if enabled
+        && response.drag_started_by(egui::PointerButton::Primary)
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        && let Some((Kind::Label, id, at)) = hit(project, camera, ui.ctx(), rect, origin, filters)
+        && camera.screen(at, rect).distance_sq(origin) > theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2)
+    {
+        return Some(Some(Click::HierarchyLabelDrag(id, camera.screen(at, rect) - origin)));
     }
     if enabled
         && filters.sheets
@@ -734,7 +754,8 @@ impl PcbApp {
         if self.views.active.snapshot(&self.session).is_none() {
             return;
         }
-        self.views.active.schematic.tool = Some(Tool::Hierarchy { kind, id: None, offset: Vec2::ZERO, revision: self.session.revision() });
+        self.views.active.schematic.tool =
+            Some(Tool::Hierarchy { kind, id: None, offset: Vec2::ZERO, revision: self.session.revision(), held: false });
     }
 
     /// Navigate the originating pane; each view keeps its own sheet and camera.
@@ -783,7 +804,8 @@ impl PcbApp {
                 }
             }
             Action::Move => {
-                self.views.active.schematic.tool = Some(Tool::Hierarchy { kind, id: Some(id), offset: Vec2::ZERO, revision: source.revision });
+                self.views.active.schematic.tool =
+                    Some(Tool::Hierarchy { kind, id: Some(id), offset: Vec2::ZERO, revision: source.revision, held: false });
             }
             Action::Delete => {
                 self.run(
