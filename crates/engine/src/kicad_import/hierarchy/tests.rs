@@ -634,6 +634,74 @@ fn enlarged_sheet_symbol_overlaps_compare_final_extents_and_wire_pieces() {
     assert!(!notes.iter().any(|(what, _)| what.contains("overlaps")), "{notes:?}");
 }
 
+/// A stub that would reach an unrelated terminal refuses the import, naming the sheet symbol and
+/// pin, rather than joining nets the KiCad source keeps apart. A terminal on the pin's own source
+/// wire is already on that net, so the same stub imports.
+#[test]
+fn thin_sheet_symbol_stub_refuses_to_join_an_unrelated_terminal() {
+    const LIBRARY: &str = r#"(lib_symbols (symbol "Fixture:Tap" (property "Reference" "X")
+        (symbol "Tap_1_1" (pin passive line (at 0 0 0) (length 2.54) (number "1")))))"#;
+    let root = |wiring: &str| {
+        project(&format!(
+            r#"{LIBRARY} (sheet (uuid "{A}") (at 10 20) (size 22.86 3.81)
+              (property "Sheetname" "Strip") (property "Sheetfile" "strip.kicad_sch")
+              (pin "DOWN" output (at 15.08 23.81 270)))
+            (symbol (lib_id "Fixture:Tap") (at 15.08 25.08 0) (property "Reference" "X1"))
+            {wiring}"#
+        ))
+    };
+    let child = r#"(kicad_sch (hierarchical_label "DOWN" (shape output) (at 75 40 180)))"#;
+    let import_root = |root: String| {
+        let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() });
+        import(&load("root.kicad_sch", read).unwrap(), "Stubs")
+    };
+
+    let error = import_root(root("")).err().expect("the stub would join X1 to the sheet pin").to_string();
+    assert!(error.contains("sheet symbol \"Strip\""), "{error}");
+    assert!(error.contains("pin \"DOWN\""), "{error}");
+    assert!(error.contains("would touch a symbol pin at (15.08 mm, 25.08 mm)"), "{error}");
+
+    let wired = root(
+        r#"(symbol (lib_id "Fixture:Tap") (at 15.08 35 0) (property "Reference" "X2"))
+           (wire (pts (xy 15.08 23.81) (xy 15.08 35)))"#,
+    );
+    let imported = import_root(wired).unwrap();
+    let project = imported.project;
+    let groups = project
+        .electrical_connectivity()
+        .nets
+        .iter()
+        .filter(|net| net.len() > 1)
+        .map(|net| {
+            net.iter()
+                .map(|pin| project.reference(project.all_symbols().find(|symbol| symbol.ordinal == pin.symbol).unwrap()))
+                .collect::<BTreeSet<_>>()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(groups, BTreeSet::from([BTreeSet::from(["X1".to_owned(), "X2".to_owned()])]));
+}
+
+/// Sheet text and text boxes that the import keeps are covered by the grown area like any other
+/// item; text outside it, or text the import leaves out, isn't.
+#[test]
+fn enlarged_sheet_symbol_overlap_includes_imported_text() {
+    let strip =
+        format!(r#"(sheet (uuid "{A}") (at 10 20) (size 22.86 3.81) (property "Sheetname" "Strip") (property "Sheetfile" "strip.kicad_sch"))"#);
+    let overlaps = |items: &str| {
+        let root = project(&format!("{strip} {items}"));
+        let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { "(kicad_sch)".to_owned() });
+        let imported = import(&load("root.kicad_sch", read).unwrap(), "Text overlaps").unwrap();
+        imported.report.notes().any(|(what, _)| what == "enlarged sheet symbol \"Strip\" now overlaps other items on its sheet; check its placement")
+    };
+    let text = |at: &str, hide: &str| format!(r#"(text "Note" (at {at} 0) (effects (font (size 1.27 1.27)){hide}))"#);
+    assert!(overlaps(&text("15.08 25.08", "")));
+    assert!(!overlaps(&text("15.08 30", "")));
+    assert!(!overlaps(&text("15.08 25.08", " hide")));
+    let text_box = |at: &str| format!(r#"(text_box "Box" (at {at} 0) (size 5 2) (effects (font (size 1.27 1.27))))"#);
+    assert!(overlaps(&text_box("12 24")));
+    assert!(!overlaps(&text_box("12 30")));
+}
+
 /// An imported KiCad pin position and `schematic.move_sheet_pin` share one record: moving an
 /// imported pin to its own point is a no-op, and moving it to a point on the top edge stores
 /// the same edge and offset that importing a KiCad pin at that point does.

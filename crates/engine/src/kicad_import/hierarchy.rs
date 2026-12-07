@@ -174,17 +174,36 @@ fn enlarged_size(size: Point) -> Point {
     Point { x_nm: size.x_nm.max(minimum.x_nm), y_nm: size.y_nm.max(minimum.y_nm) }
 }
 
-/// Prepare a parent sheet's source for sheet symbols that [`build_sheet_structure`] enlarged.
+/// A sheet pin that [`enlarge_sheet_symbols`] moved out with a grown edge. Its stub wire, from
+/// `from` to `to`, is appended to the sheet's wires in the same order as the moved pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MovedPin {
+    /// The sheet symbol's name, clipped for messages.
+    pub(super) sheet: String,
+    /// The pin's name, clipped for messages.
+    pub(super) pin: String,
+    /// The authored pin position, where the source wiring ends.
+    pub(super) from: pcbcraft_kicad::Point,
+    /// The pin's position on the grown edge.
+    pub(super) to: pcbcraft_kicad::Point,
+}
+
+/// Prepare a parent sheet's source for sheet symbols that [`build_sheet_structure`] enlarged,
+/// returning the pins it moved.
 ///
 /// The symbol stays anchored at its authored top-left corner, so pins on its left and top edges
 /// keep their positions. Pins on a right or bottom edge that grew move outward with that edge, at
-/// the same offset along it; each gets a straight wire from its authored position, where the
-/// source wiring ends, to its new one, so connectivity is unchanged. Each enlarged symbol is
-/// reported by name with its old and new size, with a second note when the grown area covers
-/// other sheet items. Symbols already at least the native minimum are left alone.
-fn enlarge_sheet_symbols(schematic: &mut Schematic, report: &mut Report) {
+/// the same offset along it; each gets a straight stub wire from its authored position, where the
+/// source wiring ends, to its new one, appended after the source wires. [`check_stubs`] later
+/// refuses a stub that would touch anything not already on the pin's source net, so connectivity
+/// is unchanged. Each enlarged
+/// symbol is reported by name with its old and new size, with a second note when the grown area
+/// covers other sheet items, imported text included. Symbols already at least the native minimum
+/// are left alone.
+fn enlarge_sheet_symbols(schematic: &mut Schematic, report: &mut Report) -> Vec<MovedPin> {
     let mm = |p: Point| format!("{} × {} mm", super::exact_mm(p.x_nm), super::exact_mm(p.y_nm));
     let mut stubs = Vec::new();
+    let mut moves = Vec::new();
     let mut grown = Vec::new();
     for (index, block) in schematic.sheets.iter_mut().enumerate() {
         let at = native_point(block.at);
@@ -193,6 +212,7 @@ fn enlarge_sheet_symbols(schematic: &mut Schematic, report: &mut Report) {
         if native == size {
             continue;
         }
+        let name = super::symbols::clip(&block.name, 60).unwrap_or_else(|| block.file.clone());
         let mut moved = 0;
         for pin in &mut block.pins {
             let to = match ParentPin::from_border(at, size, native_point(pin.at)).map(|pin| pin.edge) {
@@ -203,11 +223,12 @@ fn enlarge_sheet_symbols(schematic: &mut Schematic, report: &mut Report) {
             };
             if to != pin.at {
                 stubs.push(pcbcraft_kicad::schematic::Line { uuid: None, points: vec![pin.at, to] });
+                let pin_name = super::symbols::clip(&pin.name, 64).unwrap_or_default();
+                moves.push(MovedPin { sheet: name.clone(), pin: pin_name, from: pin.at, to });
                 pin.at = to;
                 moved += 1;
             }
         }
-        let name = super::symbols::clip(&block.name, 60).unwrap_or_else(|| block.file.clone());
         let mut note = format!("sheet symbol {name:?} enlarged from {} to {}, the smallest native sheet symbol", mm(size), mm(native));
         if moved > 0 {
             note.push_str(&format!("; {moved} pin(s) moved with the grown edge, joined to their wires by a short wire"));
@@ -242,12 +263,108 @@ fn enlarge_sheet_symbols(schematic: &mut Schematic, report: &mut Report) {
             || schematic.wires.iter().flat_map(|wire| wire.points.iter().copied()).any(inside)
             || schematic.symbols.iter().any(|symbol| inside(symbol.at))
             || schematic.labels.iter().any(|label| inside(label.at))
-            || schematic.junctions.iter().chain(&schematic.no_connects).any(|marker| inside(marker.at));
+            || schematic.junctions.iter().chain(&schematic.no_connects).any(|marker| inside(marker.at))
+            || schematic.texts.iter().filter(|text| super::notes::imported(text)).any(|text| inside(text.at))
+            || schematic.text_boxes.iter().filter(|text_box| super::notes::imported(&text_box.text)).any(|text_box| {
+                // The box's body, from its top-left corner as KiCad draws it, reaches the grown
+                // area when it meets the enlarged body without lying wholly within the authored one.
+                let (written, extent) = (native_point(text_box.text.at), native_point(text_box.size));
+                let corner = Point { x_nm: written.x_nm + extent.x_nm.min(0), y_nm: written.y_nm + extent.y_nm.min(0) };
+                let extent = Point { x_nm: extent.x_nm.abs(), y_nm: extent.y_nm.abs() };
+                let within = corner.x_nm >= at.x_nm
+                    && corner.y_nm >= at.y_nm
+                    && corner.x_nm + extent.x_nm <= at.x_nm + size.x_nm
+                    && corner.y_nm + extent.y_nm <= at.y_nm + size.y_nm;
+                overlaps(corner, extent, *at, *native) && !within
+            });
         if covers {
             report.note(&format!("enlarged sheet symbol {name:?} now overlaps other items on its sheet; check its placement"));
         }
     }
     schematic.wires.extend(stubs);
+    moves
+}
+
+/// Refuse a stub wire from [`enlarge_sheet_symbols`] that would touch anything on its sheet
+/// that isn't already on the pin's source net, since the native wiring would connect it there
+/// and change the authored nets.
+///
+/// The source net's own wire pieces are the authored ones through the pin's authored position;
+/// a stub may run along them, and items or wire ends lying on them are already connected in
+/// KiCad. Beyond
+/// that, each stub, from the authored position (exclusive) to the new one (inclusive), must stay
+/// clear of other wire pieces, including other stubs and crossings without a dot; symbol pins;
+/// labels and hierarchical labels; junction dots and no-connect marks; and sheet pins other than
+/// its own. The stubs must be the last `moved.len()` wires, in order. The error names the sheet
+/// symbol, the pin, what is in the way and where.
+pub(super) fn check_stubs(
+    schematic: &Schematic,
+    moved: &[MovedPin],
+    placed: &[Placed],
+    sheet_pins: &[pcbcraft_kicad::Point],
+    interface_labels: &[(String, pcbcraft_kicad::Point)],
+) -> Result<(), CommandError> {
+    type P = pcbcraft_kicad::Point;
+    // The closed box two horizontal or vertical pieces share, if any.
+    let common = |(a, b): (P, P), (c, d): (P, P)| {
+        let (x0, x1) = (a.x_nm.min(b.x_nm).max(c.x_nm.min(d.x_nm)), a.x_nm.max(b.x_nm).min(c.x_nm.max(d.x_nm)));
+        let (y0, y1) = (a.y_nm.min(b.y_nm).max(c.y_nm.min(d.y_nm)), a.y_nm.max(b.y_nm).min(c.y_nm.max(d.y_nm)));
+        (x0 <= x1 && y0 <= y1).then_some((P { x_nm: x0, y_nm: y0 }, P { x_nm: x1, y_nm: y1 }))
+    };
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let first_stub = schematic.wires.len().saturating_sub(moved.len());
+    let authored: Vec<(P, P)> =
+        schematic.wires[..first_stub].iter().flat_map(|wire| wire.points.windows(2).map(|piece| (piece[0], piece[1]))).collect();
+    for (offset, pin) in moved.iter().enumerate() {
+        let stub = (pin.from, pin.to);
+        let through = |piece: (P, P)| common(piece, (pin.from, pin.from)).is_some();
+        let source: Vec<_> = authored.iter().copied().filter(|piece| through(*piece)).collect();
+        // A point the stub reaches beyond its authored end that isn't already on its source net.
+        let blocks = |point: P| {
+            point != pin.from && common(stub, (point, point)).is_some() && !source.iter().any(|piece| common(*piece, (point, point)).is_some())
+        };
+        let others = authored.iter().copied().filter(|piece| !through(*piece));
+        let stubs = moved.iter().enumerate().filter(|(index, _)| *index != offset).map(|(_, other)| (other.from, other.to));
+        // The source net's run along the stub is one stretch from the authored end, so a piece
+        // meeting the stub is in the way when either end of what they share is beyond it.
+        let wire = others.chain(stubs).find_map(|piece| {
+            let (low, high) = common(piece, stub)?;
+            [low, high].into_iter().find(|point| blocks(*point)).map(|point| ("a wire", point))
+        });
+        let found = wire
+            .or_else(|| {
+                placed.iter().flat_map(|part| &part.pins).map(|(_, point)| *point).find(|point| blocks(*point)).map(|point| ("a symbol pin", point))
+            })
+            .or_else(|| {
+                let mut labels = schematic.labels.iter().map(|label| label.at).chain(interface_labels.iter().map(|(_, point)| *point));
+                labels.find(|point| blocks(*point)).map(|point| ("a label", point))
+            })
+            .or_else(|| schematic.junctions.iter().map(|marker| marker.at).find(|point| blocks(*point)).map(|point| ("a junction", point)))
+            .or_else(|| schematic.no_connects.iter().map(|marker| marker.at).find(|point| blocks(*point)).map(|point| ("a no-connect mark", point)))
+            .or_else(|| {
+                // The pin's own new place is `to`; any other sheet pin on the stub is in the way.
+                let mut own = false;
+                sheet_pins
+                    .iter()
+                    .copied()
+                    .filter(|point| blocks(*point))
+                    .find(|point| *point != pin.to || std::mem::replace(&mut own, true))
+                    .map(|point| ("another sheet pin", point))
+            });
+        if let Some((what, point)) = found {
+            return Err(CommandError::InvalidParams(format!(
+                "sheet symbol {:?} is smaller than the native minimum of 10.16 × 7.62 mm; the wire joining its pin {:?} to its source wiring \
+                 after enlarging would touch {what} at ({} mm, {} mm) and change the connections. Enlarge the sheet symbol in KiCad or move that item clear",
+                pin.sheet,
+                pin.pin,
+                super::exact_mm(point.x_nm),
+                super::exact_mm(point.y_nm)
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn native_point(point: pcbcraft_kicad::Point) -> Point {
@@ -279,7 +396,7 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
     if let [root] = occurrences
         && root.source.sheets.is_empty()
     {
-        return super::import_sheet((*root.source).clone(), name, None, &mut super::PlacementState::default()).map(|(imported, _)| imported);
+        return super::import_sheet((*root.source).clone(), name, None, &[], &mut super::PlacementState::default()).map(|(imported, _)| imported);
     }
     let mut project = Arc::new(build_sheet_structure(occurrences, name)?);
     let sheets = project.sheets().map(|sheet| sheet.target).collect::<Vec<_>>();
@@ -296,7 +413,7 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
     };
     for (occurrence, sheet) in occurrences.iter().zip(sheets) {
         let mut schematic = (*occurrence.source).clone();
-        enlarge_sheet_symbols(&mut schematic, &mut report);
+        let moved = enlarge_sheet_symbols(&mut schematic, &mut report);
         for (symbol, (reference, unit)) in schematic.symbols.iter_mut().zip(&occurrence.placements) {
             symbol.reference.clone_from(reference);
             symbol.unit = *unit;
@@ -304,7 +421,7 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
                 symbol.reference_from = ReferenceSource::OwnRecord;
             }
         }
-        let (imported, groups) = super::import_sheet(schematic, name, Some((project, sheet)), &mut placement).map_err(|error| {
+        let (imported, groups) = super::import_sheet(schematic, name, Some((project, sheet)), &moved, &mut placement).map_err(|error| {
             let message = format!("{} ({}): {error}", occurrence.file, occurrence.instance_path);
             match error {
                 CommandError::CapExceeded(_) => CommandError::CapExceeded(message),
@@ -331,6 +448,10 @@ pub(super) enum Contact {
 
 /// Resolve KiCad's wired components separately on each source sheet. Explicit interface IDs and
 /// global names are the only keys that can connect nets across sheet boundaries.
+///
+/// `segments` must be the authored wiring, without the stubs of `moved`; a sheet pin that
+/// [`enlarge_sheet_symbols`] moved is resolved at its authored position. The result is then the
+/// partition the KiCad source defines, which the imported wiring, stubs included, must match.
 pub(super) fn source_nets(
     schematic: &Schematic,
     segments: &[wiring::Segment],
@@ -338,6 +459,7 @@ pub(super) fn source_nets(
     converted: &BTreeMap<&str, symbols::Converted>,
     sheet: &Project,
     labels: &[(String, pcbcraft_kicad::Point)],
+    moved: &[MovedPin],
 ) -> Result<SheetNets, CommandError> {
     let mut contacts = wiring::Contacts { pins: Vec::new(), labels: Vec::new(), power: Vec::new() };
     let mut cuts: BTreeSet<_> = schematic.junctions.iter().map(|marker| marker.at).collect();
@@ -368,7 +490,9 @@ pub(super) fn source_nets(
     }
     for (end, point) in sheet.hierarchy_endpoints() {
         if let WireEndpoint::SheetPin(id) = end {
-            contacts.pins.push((Contact::Interface(id), pcbcraft_kicad::Point { x_nm: point.x_nm, y_nm: point.y_nm }));
+            let point = pcbcraft_kicad::Point { x_nm: point.x_nm, y_nm: point.y_nm };
+            let authored = moved.iter().find(|pin| pin.to == point).map_or(point, |pin| pin.from);
+            contacts.pins.push((Contact::Interface(id), authored));
         }
     }
     for (name, point) in labels {
