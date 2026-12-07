@@ -5,11 +5,15 @@
 `list_commands` returns full command descriptors, including titles, summaries
 and parameter schemas, as its first text part. When browsing without `filter`,
 use `detail: false` for a compact list of command IDs, opening summary sentences
-and window scopes. Passing a non-empty `filter` runs the shared ranked keyword
-and EDA-synonym search across command IDs, titles and summaries and returns full
-summaries and parameter schemas for at most the top 5 matches (and compact
-descriptors for any further matches) even when `detail: false`, so callers can
-invoke a discovered command in one round trip.
+and window scopes. Passing a `filter` that is non-empty after trimming runs the
+shared ranked keyword and EDA-synonym search across command IDs, titles and
+summaries. A filtered search ignores `detail`: it returns full summaries and
+parameter schemas for at most the top 5 matches and compact descriptors without
+a parameter schema for any further matches, so a caller can invoke one of the
+top 5 in one round trip but needs `describe_command` for a later match's
+parameter schema before invoking it. A whitespace-only `filter` counts as
+absent: the full unfiltered catalog comes back, honoring `detail` (full
+descriptors by default), without the top-5 cap.
 In a headless session, a command its scope refuses also carries
 `"allowed": false`, and `allowed_only: true` leaves those commands out (before
 applying the top-5 detail cap on filtered searches); see
@@ -23,8 +27,8 @@ second text part reads
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
-honor `filter`, `detail`, and `allowed_only`. The `catalog_revision` covers the
-unfiltered catalog. A headless `describe_command`
+honor `filter` and `allowed_only`, and `detail` when there is no filter. The
+`catalog_revision` covers the unfiltered catalog. A headless `describe_command`
 likewise returns `{"command": <descriptor>, "scope": "edit"}` as
 `structuredContent`; its first text part is the descriptor and its second
 `{"scope": "edit"}`. A live editor's `describe_command` returns the descriptor

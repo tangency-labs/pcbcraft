@@ -163,6 +163,19 @@ const PHRASE_SYNONYMS: &[(&str, &[&str])] = &[
     ("designator", &["annotation", "annotate", "footprint reference", "silkscreen reference"]),
 ];
 
+/// How a command matched a query, compared before relevance scores so a direct title or ID hit
+/// always ranks above a synonym- or phrase-only hit, which in turn ranks above a summary-only hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchClass {
+    /// Some query term reached the command only through its summary.
+    Summary,
+    /// Every query term reached the title or ID, at least one only through a synonym, phrase
+    /// expansion or substring; or a whole-query phrase expansion matched the title or ID.
+    Expanded,
+    /// Every query term matched a title or ID word directly (exactly, by plural stem or as a prefix).
+    Direct,
+}
+
 /// Classified query token: dotted namespace/ID fragment or plain alphanumeric word.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum QueryToken {
@@ -208,18 +221,22 @@ pub fn search_commands(commands: &[SearchableCommand<'_>], query: &str) -> Vec<S
         return Vec::new();
     }
 
-    let mut scored: Vec<(u32, String, String, usize)> = commands
+    let mut scored: Vec<(MatchClass, u32, String, String, usize)> = commands
         .iter()
         .enumerate()
         .filter_map(|(index, cmd)| {
             let indexed = index_command(*cmd);
-            let score = score_command(&indexed, &query_lower, &query_norm, &tokens)?;
-            Some((score, indexed.title_lower, indexed.id_lower, index))
+            let (class, score) = score_command(&indexed, &query_lower, &query_norm, &tokens)?;
+            Some((class, score, indexed.title_lower, indexed.id_lower, index))
         })
         .collect();
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3)));
-    scored.into_iter().map(|(score, _, _, index)| SearchHit { index, score }).collect()
+    // Match class first (direct > expanded > summary-only), then relevance score, then a
+    // deterministic title/id/index tie-break.
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3)).then_with(|| a.4.cmp(&b.4))
+    });
+    scored.into_iter().map(|(_, score, _, _, index)| SearchHit { index, score }).collect()
 }
 
 /// Convenience wrapper around [`search_commands`] for JSON command descriptors such as MCP
@@ -356,8 +373,9 @@ fn index_command(cmd: SearchableCommand<'_>) -> IndexedCommand {
     IndexedCommand { id_lower, id_spaced, title_lower, summary_lower, id_tokens, title_tokens, summary_tokens }
 }
 
-/// Compute a command's relevance score for `query`, or `None` when the command does not match.
-fn score_command(cmd: &IndexedCommand, query_lower: &str, query_norm: &str, tokens: &[QueryToken]) -> Option<u32> {
+/// Compute a command's match class and relevance score for `query`, or `None` when the command
+/// does not match.
+fn score_command(cmd: &IndexedCommand, query_lower: &str, query_norm: &str, tokens: &[QueryToken]) -> Option<(MatchClass, u32)> {
     let mut bonus = 0u32;
 
     // Whole-query exact and prefix bonuses.
@@ -384,15 +402,22 @@ fn score_command(cmd: &IndexedCommand, query_lower: &str, query_norm: &str, toke
 
     // Whole-query phrase synonym expansion (e.g. "drc", "copper pour", "bill of materials", "eco").
     let whole_phrase_score = match_phrase_synonyms(cmd, query_norm, 2_800, 2_400, 700);
+    // A whole-query phrase expansion that reaches the title or ID (weights 2_800 / 2_400) ranks
+    // above summary-only matches; a summary-only phrase hit (700) does not.
+    let phrase_class = if whole_phrase_score >= 2_400 { MatchClass::Expanded } else { MatchClass::Summary };
     let has_id_token = tokens.iter().any(|tok| matches!(tok, QueryToken::Id(_)));
 
     // Evaluate every query token under AND semantics (unless a whole-query phrase synonym matched
     // a plain-word query such as "bill of materials" -> "BOM").
     let mut token_total = 0u32;
+    let mut token_class = MatchClass::Direct;
     let mut all_tokens_matched = true;
     for token in tokens {
         match score_token(cmd, token) {
-            Some(score) => token_total = token_total.saturating_add(score),
+            Some((score, class)) => {
+                token_total = token_total.saturating_add(score);
+                token_class = token_class.min(class);
+            }
             None => {
                 all_tokens_matched = false;
                 break;
@@ -401,42 +426,54 @@ fn score_command(cmd: &IndexedCommand, query_lower: &str, query_norm: &str, toke
     }
 
     if all_tokens_matched {
-        Some(bonus.saturating_add(whole_phrase_score).saturating_add(token_total))
+        Some((token_class.max(phrase_class), bonus.saturating_add(whole_phrase_score).saturating_add(token_total)))
     } else if !has_id_token && whole_phrase_score > 0 {
         // Multi-word phrase synonym matched even though stop-words like "of"/"and" are absent.
-        Some(bonus.saturating_add(whole_phrase_score))
+        Some((phrase_class, bonus.saturating_add(whole_phrase_score)))
     } else {
         None
     }
 }
 
-/// Score a single parsed query token against `cmd`, returning `None` if it does not match.
-fn score_token(cmd: &IndexedCommand, token: &QueryToken) -> Option<u32> {
+/// Score a single parsed query token against `cmd` with its match class, returning `None` if it
+/// does not match. A dotted ID token only ever matches the command ID, so it is a direct match.
+fn score_token(cmd: &IndexedCommand, token: &QueryToken) -> Option<(u32, MatchClass)> {
     match token {
         QueryToken::Id(id_pat) => {
-            if cmd.id_lower == *id_pat {
-                Some(2_000)
+            let score = if cmd.id_lower == *id_pat {
+                2_000
             } else if cmd.id_lower.starts_with(id_pat.as_str()) {
-                Some(1_200)
+                1_200
             } else if cmd.id_lower.contains(id_pat.as_str()) {
-                Some(800)
+                800
             } else {
-                None
-            }
+                return None;
+            };
+            Some((score, MatchClass::Direct))
         }
         QueryToken::Word(word) => score_word_token(cmd, word),
     }
 }
 
-/// Score one alphanumeric word token directly and via curated EDA synonyms.
-fn score_word_token(cmd: &IndexedCommand, word: &str) -> Option<u32> {
+/// Score one alphanumeric word token directly and via curated EDA synonyms, with its match class.
+fn score_word_token(cmd: &IndexedCommand, word: &str) -> Option<(u32, MatchClass)> {
     let stem = stem_token(word);
     let direct = direct_word_score(cmd, word, &stem);
     let synonym = synonym_word_score(cmd, word, &stem);
     // A direct hit that is also reinforced by a title-level EDA synonym (for example "Route Track"
     // matching "track" directly and "route" by synonym) ranks slightly above a plain direct hit.
     let best = if direct > 0 && synonym >= 600 { direct.saturating_add(80) } else { direct.max(synonym) };
-    (best > 0).then_some(best)
+    // Direct: exact, stem or prefix word hit in title or ID (`direct_word_score` >= 650).
+    // Expanded: a title/ID substring hit (>= 450) or a title/ID synonym or phrase hit (>= 550).
+    // Summary: anything weaker reaches the command only through its summary.
+    let class = if direct >= 650 {
+        MatchClass::Direct
+    } else if direct >= 450 || synonym >= 550 {
+        MatchClass::Expanded
+    } else {
+        MatchClass::Summary
+    };
+    (best > 0).then_some((best, class))
 }
 
 /// Direct match score for `word` / `stem` across title, ID and summary tokens.
@@ -590,6 +627,29 @@ mod tests {
         let add_pos = track.iter().position(|&id| id == "pcb.add_tracks").unwrap();
         let plan_pos = track.iter().position(|&id| id == "pcb.plan_route").unwrap();
         assert!(add_pos < plan_pos, "direct track match ({add_pos}) must beat synonym route match ({plan_pos})");
+    }
+
+    #[test]
+    fn direct_title_match_outranks_phrase_expansion_with_higher_raw_score() {
+        let sample = [
+            SearchableCommand { id: "pcb.check_design", title: "Check Design Rules", summary: "" },
+            SearchableCommand { id: "tools.inspect", title: "Show DRC", summary: "" },
+        ];
+        let hits = search_commands(&sample, "drc");
+        let ids: Vec<&str> = hits.iter().map(|hit| sample[hit.index].id).collect();
+        assert_eq!(ids, vec!["tools.inspect", "pcb.check_design"]);
+        // The phrase-only hit keeps its higher raw relevance score; the match class decides.
+        assert!(hits[1].score > hits[0].score, "scores: {hits:?}");
+    }
+
+    #[test]
+    fn phrase_expansion_outranks_summary_only_match() {
+        let sample = [
+            SearchableCommand { id: "pcb.set_arc_tracks", title: "Store Circular Tracks", summary: "Clearance queries and DRC account for arcs." },
+            SearchableCommand { id: "pcb.check_design", title: "Check Design Rules", summary: "" },
+        ];
+        let ids: Vec<&str> = search_commands(&sample, "drc").into_iter().map(|hit| sample[hit.index].id).collect();
+        assert_eq!(ids, vec!["pcb.check_design", "pcb.set_arc_tracks"]);
     }
 
     #[test]
