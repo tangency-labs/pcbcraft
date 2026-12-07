@@ -1634,7 +1634,8 @@ fn m_moving_a_via_keeps_its_track_end_attached() {
     h.key_press(Key::M);
     h.run();
     let target = Point { x_nm: 8_890_000, y_nm: -3_810_000 };
-    click_canvas_at(&mut h, at(&h, target));
+    let point = at(&h, target);
+    click_canvas_at(&mut h, point);
     h.run_steps(5);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1, "one edit per move");
