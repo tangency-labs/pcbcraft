@@ -397,6 +397,28 @@ fn schematic_cases(coverage: &mut Coverage) {
     let sheet = &state["project"]["sheets"][0]["id"];
     let label = &state["project"]["schematic"]["net_labels"][0]["id"];
     let wire = &state["project"]["schematic"]["wires"][0]["id"];
+    let library_key = |session: &mut Session, kind: &str, id: &str| {
+        let items = session.execute("library.search", &json!({"kind":kind,"query":id})).unwrap();
+        let key = &items.as_array().unwrap().iter().find(|item| item["key"]["id"] == id).unwrap()["key"];
+        json!({"library":key["library"],"id":key["id"],"revision":key["revision"]})
+    };
+    let review_part = json!({
+        "format": "pcbcraft-part/2",
+        "library": "parity-check",
+        "id": "resistor-parity",
+        "revision": 1,
+        "name": "Parity resistor",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Parity fixture", "locator": "resistor-parity"},
+        "symbol": library_key(&mut s, "symbol", "resistor"),
+        "packages": {
+            "0402": {
+                "name": "0402",
+                "footprint": library_key(&mut s, "footprint", "resistor-0402"),
+                "mapping": {"1": ["1"], "2": ["2"]}
+            }
+        }
+    });
     let project = s.project().unwrap();
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
@@ -407,6 +429,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("library.available_revisions", Read, json!({})),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
+            ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
             ("library.search", Read, json!({"kind":"symbol","query":"resistor"})),
             (
                 "net_classes.create",
