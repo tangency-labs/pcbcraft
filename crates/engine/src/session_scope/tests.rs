@@ -181,7 +181,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | board::relations::commands::LIST
             | board::relations::commands::FEATURES
             | EXPORT_FABRICATION
-            | EXPORT_ASSEMBLY => json!({}),
+            | EXPORT_ASSEMBLY
+            | crate::INSPECT_VARIANTS => json!({}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
             clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),

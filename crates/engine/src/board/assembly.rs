@@ -1,5 +1,6 @@
-//! Base assembly outputs: a per-part BOM, a grouped BOM and a placement file, generated from one
-//! project snapshot for one physical board.
+//! Assembly outputs: a per-part BOM, a grouped BOM and a placement file, generated from one
+//! project snapshot for one physical board, for Base or one named [`variants`] build.
+//! A variant's fitted choice replaces Base DNP below; it changes nothing else.
 //!
 //! The BOM counts physical part instances, so a multi-unit part is one row. It lists every part
 //! that belongs on the board (not `exclude_from_board`) and is not `exclude_from_bom`, placed or
@@ -24,8 +25,9 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
+use variants::Variant;
 
-/// Generate the Base BOM and placement files of a board without editing it.
+/// Generate the BOM and placement files of a board, for Base or one variant, without editing it.
 pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
 
 /// Standard fields with their own columns, after Manufacturer and MPN.
@@ -33,13 +35,24 @@ const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "D
 /// Standard fields that are the Manufacturer and MPN columns.
 const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
 
-/// The suggested archive name, using the same portable project-name rules as its members.
-pub fn archive_name(project: &str) -> String {
-    format!("{}-assembly.zip", file_part(project))
+/// The suggested archive name, using the same portable name rules as its members: the
+/// project name, then the variant's name when one is exported.
+pub fn archive_name(project: &str, variant: Option<&str>) -> String {
+    format!("{}-assembly.zip", stem(project, variant))
+}
+
+/// The file-name stem of one export: `<project>` for Base, `<project>-<variant>` for a variant.
+fn stem(project: &str, variant: Option<&str>) -> String {
+    match variant {
+        Some(variant) => format!("{}-{}", file_part(project), file_part(variant)),
+        None => file_part(project),
+    }
 }
 
 impl Session {
-    /// Generate the addressed board's Base BOM, grouped BOM and placement file without editing.
+    /// Generate the addressed board's BOM, grouped BOM and placement file without editing: for
+    /// Base when `variant` is absent or null, else for that variant of the board. An unknown
+    /// variant or one with stale choices is refused.
     pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
         self.assembly(params).map(|(_, files)| files)
     }
@@ -62,9 +75,10 @@ impl Session {
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
         let project = view.project();
+        let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
-        let stem = file_part(&project.name);
-        let files = Tables::new(project, origin)?.files(&stem);
+        let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
+        let files = Tables::new(project, origin, variant)?.files(&stem);
         Ok((origin, files))
     }
 }
@@ -159,10 +173,12 @@ struct Tables<'a> {
     placed: BTreeMap<u64, &'a Footprint>,
     /// Each part's package name: its package choice's definition, else a legacy placement's.
     footprints: BTreeMap<u64, String>,
+    /// The exported variant; none exports Base.
+    variant: Option<&'a Variant>,
 }
 
 impl<'a> Tables<'a> {
-    fn new(project: &'a Project, origin: Resolved) -> Result<Self, CommandError> {
+    fn new(project: &'a Project, origin: Resolved, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
         let mut custom = BTreeMap::new();
@@ -199,7 +215,12 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { origin, parts, custom, placed, footprints })
+        Ok(Self { origin, parts, custom, placed, footprints, variant })
+    }
+
+    /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
+    fn fitted(&self, part: &PartInstance) -> bool {
+        self.variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))
     }
 
     fn files(&self, stem: &str) -> Vec<Output> {
@@ -239,7 +260,7 @@ impl<'a> Tables<'a> {
     fn bom(&self, parts: &[Part]) -> String {
         let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]);
         let rows = parts.iter().map(|Part { part, cells }| {
-            let dnp = if part.metadata.attributes.do_not_populate { "DNP" } else { "" };
+            let dnp = if self.fitted(part) { "" } else { "DNP" };
             std::iter::once(part.reference())
                 .chain(cells.iter().map(String::as_str))
                 .chain([dnp, &part.id(), "1"])
@@ -254,7 +275,7 @@ impl<'a> Tables<'a> {
     fn grouped(&self, parts: &[Part]) -> String {
         let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
         let mut index = BTreeMap::<&[String], usize>::new();
-        for Part { part, cells } in parts.iter().filter(|part| !part.part.metadata.attributes.do_not_populate) {
+        for Part { part, cells } in parts.iter().filter(|part| self.fitted(part.part)) {
             match index.entry(cells.as_slice()) {
                 Entry::Occupied(entry) => groups[*entry.get()].1.push(part.reference()),
                 Entry::Vacant(entry) => {
@@ -280,26 +301,22 @@ impl<'a> Tables<'a> {
     fn placement(&self) -> String {
         let frame = self.origin.frame();
         let header = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID".to_owned();
-        let rows = self
-            .parts
-            .iter()
-            .filter(|part| !part.metadata.attributes.do_not_populate && !part.metadata.attributes.exclude_from_position_files)
-            .filter_map(|part| {
-                let footprint = self.placed.get(&part.ordinal)?;
-                let placed = frame.place(footprint.reference_point(), footprint.rotation, footprint.bottom, BottomSide::ViewedFromTop);
-                let side = if footprint.bottom { "bottom" } else { "top" };
-                let row = [
-                    part.reference().to_owned(),
-                    part.display_value().into_owned(),
-                    self.footprint(part),
-                    mm(placed.at.x_nm, 4),
-                    mm(placed.at.y_nm, 4),
-                    placed.rotation.to_string(),
-                    side.to_owned(),
-                    part.id(),
-                ];
-                Some(row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(","))
-            });
+        let rows = self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files).filter_map(|part| {
+            let footprint = self.placed.get(&part.ordinal)?;
+            let placed = frame.place(footprint.reference_point(), footprint.rotation, footprint.bottom, BottomSide::ViewedFromTop);
+            let side = if footprint.bottom { "bottom" } else { "top" };
+            let row = [
+                part.reference().to_owned(),
+                part.display_value().into_owned(),
+                self.footprint(part),
+                mm(placed.at.x_nm, 4),
+                mm(placed.at.y_nm, 4),
+                placed.rotation.to_string(),
+                side.to_owned(),
+                part.id(),
+            ];
+            Some(row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(","))
+        });
         csv(std::iter::once(header).chain(rows))
     }
 }
@@ -362,6 +379,8 @@ fn reference_order(a: &str, b: &str) -> Ordering {
         }
     }
 }
+
+pub mod variants;
 
 #[cfg(test)]
 mod tests;
