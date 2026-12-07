@@ -142,9 +142,11 @@ impl PairIndex {
             Enter(usize, usize),
             Exit(Bounds, usize),
         }
-        let mut nodes = Vec::new();
-        let mut tasks = Vec::new();
-        let mut built = Vec::new();
+        // Reserve up front so no push reallocates (and copies) inside one unit: leaves hold at
+        // least four items, so there are fewer than `n` nodes, and both stacks hold O(log n).
+        let mut nodes = Vec::with_capacity(n);
+        let mut tasks = Vec::with_capacity(2 * usize::BITS as usize + 1);
+        let mut built = Vec::with_capacity(usize::BITS as usize + 1);
         if n > 0 {
             tasks.push(Task::Enter(0, n));
         }
