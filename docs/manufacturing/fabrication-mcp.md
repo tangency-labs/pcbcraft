@@ -57,6 +57,17 @@ Board Outline requires a closed loop, and selecting copper uses the board's
 current zone fill. Only requested files are returned, with an empty drill chart
 or a null outline when those outputs were left out.
 
+Pass optional `variant` (an [assembly variant](bom-and-placement.md#assembly-variants)
+UUID from `project.inspect_variants`) to export fabrication outputs for that build.
+Absent or `null` exports Base, byte-identical to a variant-free export. An unknown
+variant is refused as `invalid_params`, and a variant with choices for deleted parts
+as unavailable, naming them. Parts without an explicit choice in the variant follow
+Base. When a variant marks a placed part not fitted, its reference designator is
+omitted from Gerber silkscreen (while non-reference footprint silkscreen and all
+other parts' silkscreen stay unchanged), its solder paste openings are omitted from
+Gerber paste, and it is omitted from Gerber X3 assembly layers; copper, solder mask,
+board outline, and drill files remain byte-identical across variants.
+
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
 `<stem>-Assembly_Bottom.gbr`, after the drill files and in the same integrity
@@ -64,7 +75,8 @@ manifest. They are written from the same board snapshot, origin and coordinate
 frame as the Gerber X2 and Excellon files, so every file shares one
 `.SameCoordinates` identity. Each layer flashes a main outline and the pins of
 every placed part with a schematic owner, draws the pinned footprint's closed
-body and courtyard contours, and omits parts marked do not populate; a side
+body and courtyard contours, and omits parts that are not fitted (Base do not
+populate, or the selected `variant`'s choice); a side
 without such parts has no file. The switch is additive: the recipe still selects
 at least one Gerber layer or drill, and a recipe that pins an `assembly_profile`
 is refused as before. If an assembly layer cannot be generated, for example when

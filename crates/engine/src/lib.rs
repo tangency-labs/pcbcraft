@@ -3650,7 +3650,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber and drill files. Uses the supplied configuration or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. Returns each file's name and text without editing the project.",
+        summary: "Generate Gerber and drill files. Uses the supplied configuration or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. An optional assembly variant suppresses reference designator silkscreen, solder paste openings, and X3 assembly-layer entries for parts it does not fit while keeping copper, solder mask, outline and drill files identical. Returns each file's name and text without editing the project.",
         params: &[
             BOARD,
             Param {
@@ -3658,6 +3658,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional output recipe content selecting Gerber layers, drill, assembly layers, filename stem and origin for this run",
                 kind: ParamKind::OutputRecipeContent,
+            },
+            Param {
+                name: "variant",
+                required: false,
+                summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
+                kind: ParamKind::VariantSelection,
             },
         ],
     },

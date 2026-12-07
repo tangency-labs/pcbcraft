@@ -4,6 +4,7 @@ use super::{Aperture, ApertureFunction, DrillChart, Fabrication, Gerber, Output,
 use crate::{
     board::{
         Footprint,
+        assembly::variants::Variant,
         definition::{FootprintDefinition, GraphicPurpose, basic_components},
         view::{BoardView, rectangle_points},
         zones::validate_outline,
@@ -33,14 +34,15 @@ impl BoardView<'_> {
     /// This does not select a named assembly variant or change bare-board fabrication.
     pub fn gerber_part_layers(self) -> Result<Fabrication, String> {
         let origin = self.placement_origin()?;
-        self.part_layers_in(origin, file_part(&self.project().name), None, false)
+        self.part_layers_in(origin, file_part(&self.project().name), None, false, None)
     }
 
     /// Render the assembly layers of this snapshot in one resolved export frame under one file
-    /// stem, with the behavior [`Self::gerber_part_layers`] describes. A coordinated export
-    /// passes the `.SameCoordinates` identity of its bare-board files so the package review reads
-    /// every member as registered; `None` writes a standalone render without one. With
-    /// `require_definitions`, a placed, populated component without a resolved footprint
+    /// stem, with the behavior [`Self::gerber_part_layers`] describes. When `variant` is `Some`,
+    /// part population follows [`Variant::fitted`] instead of Base `do_not_populate` alone. A
+    /// coordinated export passes the `.SameCoordinates` identity of its bare-board files so the
+    /// package review reads every member as registered; `None` writes a standalone render without
+    /// one. With `require_definitions`, a placed, populated component without a resolved footprint
     /// definition refuses the whole set by reference instead of getting a main flash alone.
     /// Returns why one file set cannot be written, such as a reused reference, and then
     /// generates nothing.
@@ -50,6 +52,7 @@ impl BoardView<'_> {
         base: String,
         same_coordinates: Option<&str>,
         require_definitions: bool,
+        variant: Option<&Variant>,
     ) -> Result<Fabrication, String> {
         let setup = self.setup().ok_or("Initialize the board setup before generating Gerber assembly layers.")?;
         let copper_count = setup.copper_stack().count();
@@ -74,7 +77,7 @@ impl BoardView<'_> {
             if let Some(first) = references.insert(reference, placement.id) {
                 return Err(format!("Duplicate Gerber reference {reference:?} on placements footprint-{first} and footprint-{}.", placement.id));
             }
-            if part.is_some_and(|part| part.metadata.attributes.do_not_populate) {
+            if part.is_some_and(|part| !variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))) {
                 continue;
             }
             let definition = project.board.definition_for(placement);

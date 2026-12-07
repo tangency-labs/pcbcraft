@@ -4063,3 +4063,206 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
     // The default export is the legacy archive, byte for byte.
     assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
 }
+
+/// Variant B (one part not fitted) omits only that part's reference designator in Gerber silk,
+/// suppresses its paste openings, and omits it from X3 assembly layers while keeping all other
+/// silk plus copper, solder mask, outline, and drill files byte-for-byte identical to Base and
+/// Variant A. Unknown and stale variants are refused; absent or null variant exports Base
+/// unchanged, and a variant with missing part choices follows Base without refusal.
+#[test]
+fn fabrication_variant_omits_only_unfitted_designator_paste_and_assembly() {
+    use crate::{
+        CommandError,
+        authoring::{Action, Primitive},
+        board::definition::Artwork,
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = decorated_aperture_fixture(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        (0, true),
+        (p(0, 0), p(2_000_000, 0)),
+        p(31_000_001, -21_000_003),
+        Some(0),
+        None,
+        |editor| {
+            for (purpose, geometry) in [
+                (GraphicPurpose::Silkscreen, Geometry::Rectangle { min: p(-700_000, -500_000), max: p(700_000, 500_000) }),
+                (GraphicPurpose::Fabrication, Geometry::Rectangle { min: p(-600_000, -400_000), max: p(600_000, 400_000) }),
+                (GraphicPurpose::Courtyard, Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 }),
+            ] {
+                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+            }
+        },
+    );
+    let _r2_symbol = add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 0);
+    let r2_component = s.project().unwrap().components().last().unwrap().id();
+    let r2_footprint = view(&s).footprint_ids().last().unwrap();
+    let _r3_symbol = add_assembly_resistor(&mut s, 20_000_000, p(15_000_000, 14_000_000), 90);
+    // Add routed copper, a via, and board-level top silkscreen so every bare-board layer has content.
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    route_with_vias(&mut s, front, &[p(2_000_000, 2_000_000), p(5_000_000, 2_000_000), p(5_000_000, 5_000_000)], &[(1, back)]).unwrap();
+    let top_silk_layer =
+        view(&s).layers().iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer": top_silk_layer,
+            "points": [p(1_000_000, 1_000_000), p(4_000_000, 1_000_000)],
+            "closed": false,
+            "stroke_nm": 150_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+
+    // Capture the exact Base outputs before any variant exists in the project.
+    let base_before_variants = s.export_fabrication(&json!({})).unwrap();
+    let mut cfg = full_recipe(&s, "kit");
+    cfg["assembly_layers"] = json!(true);
+    let base_cfg_before_variants = s.export_fabrication(&json!({"configuration": cfg})).unwrap();
+
+    // Compute the exact expected top silkscreen when only R2's reference designator is suppressed
+    // (leaving R2's non-reference silkscreen body, R3's silkscreen, and board silkscreen intact).
+    s.apply(
+        crate::SET_FOOTPRINT_REFERENCE_TEXT,
+        &json!({"footprint": r2_footprint, "appearance": {"visible": false}, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let hidden = s.export_fabrication(&json!({})).unwrap();
+    let expected_b_top_silk = hidden.into_iter().find(|file| file.name.ends_with("-Silkscreen_Top.gbr")).unwrap();
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.export_fabrication(&json!({})).unwrap(), base_before_variants);
+
+    // Variant A leaves R1 and R3 without explicit choices (follows Base) and explicitly fits R2.
+    let variant_a = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_0001);
+    let variant_b = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_0002);
+    let unknown_variant = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_9999);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": variant_a, "name": "Variant A", "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": variant_a, "population": {&r2_component: true}, "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": variant_b, "name": "Variant B", "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": variant_b, "population": {&r2_component: false}, "expected_revision": s.revision()}))
+        .unwrap();
+
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let base = s.export_fabrication(&json!({})).unwrap();
+    let base_null = s.export_fabrication(&json!({"variant": null})).unwrap();
+    let files_a = s.export_fabrication(&json!({"variant": variant_a})).unwrap();
+    let files_b = s.export_fabrication(&json!({"variant": variant_b})).unwrap();
+
+    assert_eq!(base, base_before_variants, "adding variants leaves Base fabrication unchanged");
+    assert_eq!(base_null, base, "variant: null exports Base unchanged");
+    assert_eq!(files_a, base, "Variant A (all parts fitted) matches Base byte-for-byte");
+
+    fn by_name<'a>(files: &'a [Output], suffix: &str) -> &'a Output {
+        files.iter().find(|file| file.name.ends_with(suffix)).unwrap()
+    }
+    assert_eq!(by_name(&files_b, "-Silkscreen_Top.gbr"), &expected_b_top_silk, "Variant B omits only R2's reference designator in silkscreen");
+    assert_ne!(by_name(&files_b, "-Silkscreen_Top.gbr"), by_name(&base, "-Silkscreen_Top.gbr"));
+    assert_eq!(by_name(&files_b, "-Silkscreen_Bottom.gbr"), by_name(&base, "-Silkscreen_Bottom.gbr"));
+
+    let paste_base = &by_name(&base, "-Paste_Top.gbr").contents;
+    let paste_b = &by_name(&files_b, "-Paste_Top.gbr").contents;
+    assert_ne!(paste_b, paste_base, "Variant B suppresses R2's SMD paste openings");
+    let flashes = |text: &str| text.lines().filter(|line| line.ends_with("D03*")).count();
+    assert_eq!(flashes(paste_base) - flashes(paste_b), 2, "only R2's two SMD pads are omitted from top paste");
+    assert_eq!(by_name(&files_b, "-Paste_Bottom.gbr"), by_name(&base, "-Paste_Bottom.gbr"));
+
+    for suffix in ["-Top.gbr", "-Bottom.gbr", "-Mask_Top.gbr", "-Mask_Bottom.gbr", "-Outline.gbr", "-PTH.drl"] {
+        assert_eq!(by_name(&files_b, suffix), by_name(&base, suffix), "{suffix} must be byte-identical across Base and Variant B");
+        assert_eq!(by_name(&files_b, suffix), by_name(&files_a, suffix), "{suffix} must be byte-identical across Variant A and Variant B");
+    }
+
+    // Configured output_recipe + X3 assembly layers honors variant.fitted(part).
+    let cfg_base = s.export_fabrication(&json!({"configuration": cfg})).unwrap();
+    let cfg_null = s.export_fabrication(&json!({"configuration": cfg, "variant": null})).unwrap();
+    let cfg_a = s.export_fabrication(&json!({"configuration": cfg, "variant": variant_a})).unwrap();
+    let cfg_b = s.export_fabrication(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    assert_eq!(cfg_base, base_cfg_before_variants);
+    assert_eq!(cfg_null, cfg_base);
+    assert_eq!(cfg_a, cfg_base);
+    let asm_top_base = &by_name(&cfg_base, "-Assembly_Top.gbr").contents;
+    let asm_top_b = &by_name(&cfg_b, "-Assembly_Top.gbr").contents;
+    assert!(asm_top_base.contains("%TO.C,R2*%\n") && asm_top_base.contains("%TO.C,R3*%\n"));
+    assert!(!asm_top_b.contains("R2"), "Variant B omits R2 from X3 top assembly");
+    assert!(asm_top_b.contains("%TO.C,R3*%\n"), "Variant B keeps R3 in X3 top assembly");
+    assert_eq!(by_name(&cfg_b, "-Assembly_Bottom.gbr"), by_name(&cfg_base, "-Assembly_Bottom.gbr"));
+    for suffix in ["-Top.gbr", "-Bottom.gbr", "-Mask_Top.gbr", "-Mask_Bottom.gbr", "-Outline.gbr", "-PTH.drl", "-Silkscreen_Bottom.gbr"] {
+        assert_eq!(by_name(&cfg_b, suffix), by_name(&cfg_base, suffix), "configured {suffix} must stay byte-identical");
+    }
+    let archive_b = s.export_fabrication_archive(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    assert!(review::Package::read(archive_b.bytes()).is_ok());
+
+    // Unknown variant is refused as InvalidParams.
+    assert!(matches!(s.export_fabrication(&json!({"variant": unknown_variant})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.export_fabrication_archive(&json!({"configuration": cfg, "variant": unknown_variant})), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+
+    // Stale variant (choice referencing a deleted component) is refused as Unavailable.
+    let stale_variant = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_0003);
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 30_000_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let deleted_component = s.project().unwrap().components().last().unwrap().id();
+    let deleted_symbol = s.project().unwrap().symbols.last().unwrap().id();
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": stale_variant, "name": "Stale", "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        crate::SET_VARIANT_POPULATION,
+        &json!({"variant": stale_variant, "population": {&deleted_component: false}, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::DELETE_SYMBOL, &json!({"symbol": deleted_symbol, "expected_revision": s.revision()})).unwrap();
+    let err = s.export_fabrication(&json!({"variant": stale_variant})).unwrap_err();
+    assert!(matches!(err, CommandError::Unavailable(_)), "expected Unavailable for stale variant, got {err:?}");
+    assert!(err.to_string().contains(&deleted_component), "{err}");
+    assert!(matches!(s.export_fabrication(&json!({"configuration": cfg, "variant": stale_variant})), Err(CommandError::Unavailable(_))));
+}
+
+/// Gerber X3 assembly layers honor `variant.fitted(part)` rather than Base `do_not_populate`
+/// alone: a variant that fits a Base-DNP part includes it in X3 assembly, while an empty
+/// variant inherits Base DNP across silkscreen reference, paste, and X3 assembly.
+#[test]
+fn fabrication_variant_assembly_layers_override_base_dnp() {
+    use crate::schematic::fields::{Attributes, Metadata};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    outline(&mut s);
+    let _r1_symbol = add_assembly_resistor(&mut s, 0, p(5_000_000, 5_000_000), 0);
+    let r2_symbol = add_assembly_resistor(&mut s, 10_000_000, p(12_000_000, 5_000_000), 0);
+    let r2_component = s.project().unwrap().components().last().unwrap().id();
+    let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
+    s.apply(
+        crate::SET_SYMBOL_FIELDS,
+        &json!({"symbol": r2_symbol, "reference": "R2", "value": "R", "metadata": metadata, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let mut cfg = full_recipe(&s, "kit");
+    cfg["assembly_layers"] = json!(true);
+    let base = s.export_fabrication(&json!({"configuration": cfg})).unwrap();
+    fn by_name<'a>(files: &'a [Output], suffix: &str) -> &'a Output {
+        files.iter().find(|file| file.name.ends_with(suffix)).unwrap()
+    }
+    assert!(by_name(&base, "-Assembly_Top.gbr").contents.contains("%TO.C,R1*%\n"));
+    assert!(!by_name(&base, "-Assembly_Top.gbr").contents.contains("R2"), "Base omits DNP part from X3 assembly");
+
+    let fit_r2 = Uuid::from_u128(0x2222_3333_4444_5555_6666_7777_8888_0001);
+    let inherit_dnp = Uuid::from_u128(0x2222_3333_4444_5555_6666_7777_8888_0002);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": fit_r2, "name": "Fit R2", "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": fit_r2, "population": {&r2_component: true}, "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": inherit_dnp, "name": "Inherit DNP", "expected_revision": s.revision()})).unwrap();
+
+    let fitted = s.export_fabrication(&json!({"configuration": cfg, "variant": fit_r2})).unwrap();
+    assert!(by_name(&fitted, "-Assembly_Top.gbr").contents.contains("%TO.C,R2*%\n"), "variant fitting a Base-DNP part includes it in X3 assembly");
+    assert_eq!(by_name(&fitted, "-Silkscreen_Top.gbr"), by_name(&base, "-Silkscreen_Top.gbr"));
+    assert_eq!(by_name(&fitted, "-Paste_Top.gbr"), by_name(&base, "-Paste_Top.gbr"));
+
+    let inherited = s.export_fabrication(&json!({"configuration": cfg, "variant": inherit_dnp})).unwrap();
+    assert!(!by_name(&inherited, "-Assembly_Top.gbr").contents.contains("R2"));
+    assert_ne!(by_name(&inherited, "-Silkscreen_Top.gbr"), by_name(&base, "-Silkscreen_Top.gbr"));
+    assert_ne!(by_name(&inherited, "-Paste_Top.gbr"), by_name(&base, "-Paste_Top.gbr"));
+}

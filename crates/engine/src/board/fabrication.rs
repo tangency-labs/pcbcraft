@@ -36,6 +36,7 @@ pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
 pub use self::outline_view::OutlineView;
 use super::{
+    assembly::variants::Variant,
     definition::{GraphicPurpose, PadShape},
     origin::{Frame, Resolved},
     output_recipe::{self, Content, Units},
@@ -723,11 +724,12 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
 /// Plot both the boundary stroke and filled interior of an explicit process graphic.
 fn footprint_process_graphics(
     gerber: &mut Gerber,
-    graphics: &[super::view::UserGraphicView],
+    graphics: &[(bool, super::view::UserGraphicView)],
     layers: &[Layer],
     purpose: LayerPurpose,
     side: Side,
     selection: Selection<'_>,
+    omit_unfitted: bool,
 ) {
     if graphics.is_empty() {
         return;
@@ -737,7 +739,7 @@ fn footprint_process_graphics(
         .filter(|layer| layer.purpose == purpose && layer.side == Some(side) && selection.layer(layer.id))
         .map(|layer| layer.id)
         .collect();
-    for graphic in graphics.iter().filter(|graphic| included.contains(&graphic.layer)) {
+    for (_, graphic) in graphics.iter().filter(|(omitted, graphic)| !(omit_unfitted && *omitted) && included.contains(&graphic.layer)) {
         if !graphic.triangles.is_empty() {
             gerber.region(&graphic.points, ApertureFunction::Material);
         }
@@ -840,16 +842,30 @@ impl BoardView<'_> {
     /// Ambiguous routed copper does not acquire an arbitrary net name.
     /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.fabrication_selection(Selection::default())
+        self.fabrication_selection(Selection::default(), None)
+    }
+
+    /// Whether `footprint_id` belongs to a schematic part marked not fitted by `variant`.
+    /// Base (`None`), board-only placements, and placements without a live part stay fitted so
+    /// variant-free and Base bare-board exports stay byte-identical.
+    fn omitted_in_variant(self, footprint_id: &str, variant: Option<&Variant>) -> bool {
+        let Some(variant) = variant else { return false };
+        self.placement(footprint_id)
+            .and_then(super::Footprint::schematic_owner)
+            .and_then(|owner| self.project().components.get(&owner))
+            .is_some_and(|part| !variant.fitted(part))
     }
 
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
     /// Resolve layer IDs at generation time so stale selections cannot silently omit files.
-    /// A configuration that selects assembly layers appends one Gerber X3 component layer per
-    /// populated side, in this frame and under the configuration's file stem. When such a layer
-    /// cannot be generated the whole set is refused and no file is returned. Reading the package
-    /// back, once it is a ZIP, is [`Session::fabrication`]'s step.
-    fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
+    /// When `variant` is `Some`, parts where `!variant.fitted(part)` omit reference designator
+    /// silkscreen, solder paste openings, and X3 assembly-layer entries while copper, solder mask,
+    /// board outline, and drill files remain unchanged. A configuration that selects assembly
+    /// layers appends one Gerber X3 component layer per populated side, in this frame and under
+    /// the configuration's file stem. When such a layer cannot be generated the whole set is
+    /// refused and no file is returned. Reading the package back, once it is a ZIP, is
+    /// [`Session::fabrication`]'s step.
+    fn fabrication_selection(self, selection: Selection<'_>, variant: Option<&Variant>) -> Result<Fabrication, String> {
         self.require_post_machining_support()?;
         let layers = self.layers();
         if let Some(content) = selection.0 {
@@ -920,6 +936,7 @@ impl BoardView<'_> {
             .footprints()
             .flat_map(|footprint| {
                 let placement = self.placement(&footprint.id);
+                let omitted = self.omitted_in_variant(&footprint.id, variant);
                 let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
                 let reference = placement.and_then(super::Footprint::schematic_owner).map(|_| footprint.reference);
                 let placed_cardinal = footprint.rotation.is_multiple_of(90);
@@ -927,7 +944,7 @@ impl BoardView<'_> {
                     pad.copper?;
                     let has_pin = !unconnected.contains(pad.number.as_str());
                     let net = nets.pad_name(&footprint.id, &pad.number);
-                    Some((pad, placed_cardinal, reference.clone(), has_pin, net))
+                    Some((pad, placed_cardinal, reference.clone(), has_pin, net, omitted))
                 })
             })
             .collect();
@@ -947,7 +964,12 @@ impl BoardView<'_> {
                 )
             })
         }) {
-            self.footprints().flat_map(|footprint| footprint.user_graphics).collect()
+            self.footprints()
+                .flat_map(|footprint| {
+                    let omitted = self.omitted_in_variant(&footprint.id, variant);
+                    footprint.user_graphics.into_iter().map(move |graphic| (omitted, graphic))
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -960,7 +982,7 @@ impl BoardView<'_> {
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
             let mut gerber = Gerber::new(frame);
             let outer = index == 0 || index + 1 == order.len();
-            for (pad, placed_cardinal, reference, has_pin, net) in &pads {
+            for (pad, placed_cardinal, reference, has_pin, net, _) in &pads {
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
@@ -1029,7 +1051,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
-            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection);
+            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection, false);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id) });
         }
         for (side, label, layer) in [("Top", "Paste_Top", front), ("Bot", "Paste_Bottom", back)] {
@@ -1038,7 +1060,10 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::new(frame);
-            for (pad, placed_cardinal, ..) in &pads {
+            for (pad, placed_cardinal, _, _, _, omitted) in &pads {
+                if *omitted {
+                    continue;
+                }
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.aperture_copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
@@ -1049,7 +1074,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
-            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
+            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection, true);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id) });
         }
 
@@ -1060,7 +1085,7 @@ impl BoardView<'_> {
             }
             let mut glue = Gerber::new(frame);
             board_graphics(&mut glue, self, LayerPurpose::Adhesive, Some(side), selection);
-            footprint_process_graphics(&mut glue, &process_graphics, &layers, LayerPurpose::Adhesive, side, selection);
+            footprint_process_graphics(&mut glue, &process_graphics, &layers, LayerPurpose::Adhesive, side, selection, false);
             if selection.0.is_some() || !glue.body.is_empty() {
                 files.push(Output { name: format!("{base}-{label}.gbr"), contents: glue.finish(&format!("Glue,{position}"), "Positive", &frame_id) });
             }
@@ -1072,7 +1097,12 @@ impl BoardView<'_> {
             }
             let mut silk = Gerber::new(frame);
             for footprint in self.footprints() {
-                for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side) {
+                let omit_reference = self.omitted_in_variant(&footprint.id, variant);
+                for graphic in footprint
+                    .graphics
+                    .iter()
+                    .filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side && !(omit_reference && graphic.reference))
+                {
                     let mut points = graphic.points.clone();
                     if graphic.closed && points.len() > 2 {
                         points.push(points[0]);
@@ -1118,7 +1148,7 @@ impl BoardView<'_> {
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
-            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true)?.files);
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, variant)?.files);
         }
         unique_file_names(&mut files, copper_count);
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
@@ -1381,8 +1411,9 @@ impl Session {
         if content.as_ref().is_some_and(|content| content.board != target.board) {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
+        let variant = project.selected_variant(params)?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let fabrication = view.fabrication_selection(Selection(content.as_ref())).map_err(CommandError::Unavailable)?;
+        let fabrication = view.fabrication_selection(Selection(content.as_ref()), variant).map_err(CommandError::Unavailable)?;
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {
             Some(_) => {
                 let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;

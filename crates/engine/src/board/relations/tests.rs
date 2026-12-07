@@ -1814,6 +1814,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
+            // Optional assembly variant selection for fabrication outputs.
+            crate::EXPORT_FABRICATION => {
+                assert!(props.remove("variant").is_some());
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
