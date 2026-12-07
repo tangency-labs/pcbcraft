@@ -51,6 +51,7 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod placement_report;
 pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
