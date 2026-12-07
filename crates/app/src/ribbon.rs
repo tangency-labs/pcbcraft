@@ -66,6 +66,7 @@ enum Action {
     Wire,
     NoConnect,
     Bus,
+    BusEntry,
     Label,
     Move,
     Rotate,
@@ -128,7 +129,8 @@ const CAPTURE: &[Group] = &[
         tools: &[
             tool(Action::Wire, "Wire", Icon::Wire, "Draw wire (W)", "W"),
             tool(Action::NoConnect, "No connect", Icon::NoConnect, "Mark unused pins or wire ends (Q)", "Q"),
-            tool(Action::Bus, "Bus", Icon::Bus, "Bus wires are not available yet; for a bus label, set a net label's Scope to Bus.", ""),
+            tool(Action::Bus, "Bus", Icon::Bus, "Draw bus; name it with a net label whose Scope is Bus", ""),
+            tool(Action::BusEntry, "Bus entry", Icon::Bus, "Place bus entries; R rotates, X and Y mirror", ""),
             tool(Action::Label, "Net label", Icon::NetLabel, "Place local label (L); set Scope to Global or Bus, or press Ctrl+L for Global", "L"),
         ],
         extras: &[],
@@ -235,6 +237,8 @@ impl Action {
                 | Self::MoveToNewSheet
                 | Self::Subsheet
                 | Self::Wire
+                | Self::Bus
+                | Self::BusEntry
                 | Self::Move
                 | Self::Rotate
                 | Self::MirrorHorizontal
@@ -311,6 +315,7 @@ impl Action {
                 schematic
                     && (!app.views.active.schematic.selection.is_empty()
                         || app.views.active.schematic.selected_hierarchy.is_some()
+                        || app.views.active.schematic.selected_bus.is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some())
             }
             Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
@@ -338,6 +343,8 @@ impl Action {
             Self::HierarchicalLabel => matches!(app.views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Label, .. })),
             Self::Subsheet => matches!(app.views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Sheet, .. })),
             Self::Wire => matches!(app.views.active.schematic.tool, Some(Tool::Wire { .. })),
+            Self::Bus => matches!(app.views.active.schematic.tool, Some(Tool::Bus { .. })),
+            Self::BusEntry => matches!(app.views.active.schematic.tool, Some(Tool::BusEntry { .. })),
             Self::NoConnect => matches!(app.views.active.schematic.tool, Some(Tool::NoConnect { .. })),
             Self::Text => matches!(app.views.active.schematic.tool, Some(Tool::Text { .. })),
             Self::AutoHeal => app.preferences.auto_heal_wires,
@@ -420,6 +427,8 @@ impl PcbApp {
                 }
             }
             Action::Wire => self.begin_wire(),
+            Action::Bus => self.begin_bus(),
+            Action::BusEntry => self.begin_bus_entry(),
             Action::NoConnect => self.begin_no_connect(),
             Action::Erc => self.run_erc(),
             Action::Components => self.open_component_table(),
@@ -478,6 +487,8 @@ impl PcbApp {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Delete);
                     }
+                } else if let Some(item) = self.views.active.schematic.selected_bus {
+                    self.delete_bus_item(item);
                 } else {
                     self.delete_selection();
                 }

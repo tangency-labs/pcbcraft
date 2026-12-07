@@ -373,6 +373,8 @@ impl Project {
         }
         self.net_labels().iter().map(|label| label.at).chain(self.hierarchical_labels().iter().map(|label| label.at)).for_each(&mut add);
         self.texts().iter().map(|text| text.at).for_each(&mut add);
+        self.buses().iter().flat_map(|bus| bus.points.iter().copied()).for_each(&mut add);
+        self.bus_entries().iter().flat_map(|entry| [entry.at, entry.wire_end()]).for_each(&mut add);
         for block in self.sheet_symbols() {
             let size = self.sheet_symbol_size(block);
             add(block.at);

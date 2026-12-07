@@ -274,6 +274,7 @@ file, sheet occurrence, and contact coordinates.
 | Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port |
 | Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size; a global label keeps its [shape](net-labels.md#global-label-shapes), and one with an unknown shape is placed with the plain outline and reported |
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
+| Buses, 2.54 mm bus entries and local labels on a bus | [Buses, bus entries and bus labels](net-labels.md#bus-wires-and-entries). An entry's bus end is whichever end lies on a bus. None of them joins a net, so the import's net check runs without them |
 | Sheet text and text boxes | [Text notes](../formats/native-project-storage.md#sheet-text-records), one per line, with the source position, quarter-turn rotation, letter height and horizontal alignment. Lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block. A text box's text is anchored inside its margins, or on its centre when centred, and wrapped at spaces to its width; its border is left out. A box written in the older corner form, `(start ...) (end ...)`, imports as KiCad upgrades it: anchored at its start corner and sized to its end corner, in either order. The margins stay on the box's own sides when the box is turned or its size is negative, and default to half the border width plus 0.75 letter heights. Lines longer than 128 characters wrap at spaces; a line that fits keeps its spaces as written. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
 | The paper (`paper`), A4 to A1, landscape or portrait | The sheet's paper and orientation, its top-left corner at the origin the file measures from, so the drawing sits on the paper as in KiCad |
 
@@ -302,7 +303,11 @@ file, sheet occurrence, and contact coordinates.
   group of two or more pins, or with *duplicate pin numbers are jumpers* set
   (even if no number repeats), including through `extends`. The message names
   the part and the joined pins.
-- Buses and bus entries ([#43](https://github.com/tangency-labs/pcbcraft/issues/43)).
+- Bus forms with no exact native counterpart: diagonal buses, bus entries
+  other than 2.54 mm along each axis, labels on a bus that aren't vector names
+  such as `D[0..7]` (bus groups like `{SDA SCL}` included), global labels on a
+  bus, labels with a vector name that aren't on a bus, and buses carried by
+  hierarchical labels or sheet pins.
 - Missing sheet files, cycles, conflicting occurrence records, and parent pins
   without a matching child label. Sub-sheets or hierarchical labels supplied
   through the single-sheet headless command also fail.

@@ -17051,6 +17051,60 @@
         "type": "object"
       }
     },
+    "schematic.delete_bus": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^bus-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.delete_bus_entry": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^bus-entry-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.delete_hierarchical_label": {
       "params": {
         "additionalProperties": false,
@@ -17320,6 +17374,54 @@
         "required": [
           "wire",
           "at",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.draw_bus": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "points": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "x_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                },
+                "y_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "x_nm",
+                "y_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 66,
+            "minItems": 2,
+            "type": "array"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "points",
           "expected_revision"
         ],
         "type": "object"
@@ -17812,6 +17914,19 @@
         "required": [
           "id"
         ],
+        "type": "object"
+      }
+    },
+    "schematic.inspect_buses": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -18520,6 +18635,50 @@
           "text",
           "x_nm",
           "y_nm",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.place_bus_entry": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "enum": [
+              "up_right",
+              "down_right",
+              "down_left",
+              "up_left"
+            ],
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "x_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          },
+          "y_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "x_nm",
+          "y_nm",
+          "direction",
           "expected_revision"
         ],
         "type": "object"
@@ -19536,6 +19695,107 @@
         "additionalProperties": false,
         "properties": {},
         "required": [],
+        "type": "object"
+      }
+    },
+    "schematic.set_bus": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^bus-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "points": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "x_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                },
+                "y_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "x_nm",
+                "y_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 66,
+            "minItems": 2,
+            "type": "array"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "points",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.set_bus_entry": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "enum": [
+              "up_right",
+              "down_right",
+              "down_left",
+              "up_left"
+            ],
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^bus-entry-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "x_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          },
+          "y_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "x_nm",
+          "y_nm",
+          "expected_revision"
+        ],
         "type": "object"
       }
     },

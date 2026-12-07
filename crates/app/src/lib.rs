@@ -37,6 +37,7 @@ mod board_update;
 mod board_voltage_drop;
 mod board_workspace;
 mod board_zones;
+mod bus;
 mod canvas_camera;
 mod clipboard;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1972,6 +1973,8 @@ impl PcbApp {
                     ui.label(dim(format!("{} items selected · Drag to move · Del delete", self.views.active.schematic.selection.len())));
                 } else if let (None, Some(reference)) = (&self.views.active.schematic.tool, self.selected_reference()) {
                     ui.label(dim(format!("{reference} selected · R rotate · E edit fields · Del delete")));
+                } else if let Some(status) = self.bus_status() {
+                    ui.label(dim(status));
                 } else if let Some(tool) = &self.views.active.schematic.tool {
                     ui.label(match tool {
                         Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
@@ -1998,6 +2001,7 @@ impl PcbApp {
                         Tool::BoxSelect { .. } => dim("Select items · Esc to cancel"),
                         Tool::Wire { start: None, .. } => dim("Wire · Click a start point"),
                         Tool::Wire { start: Some(_), .. } => dim("Wire · Click corners · Enter finish · Space flip · Esc cancel"),
+                        Tool::Bus { .. } | Tool::BusEntry { .. } | Tool::BusMove { .. } => dim(""),
                     });
                 } else if self.views.active.schematic.selected_leg.is_some() {
                     ui.label(dim("Wire segment selected · Del delete"));
@@ -2231,6 +2235,7 @@ impl PcbApp {
                             self.views.active.schematic.selected_leg.as_ref(),
                             self.views.active.schematic.whole_wire_drag,
                             self.views.active.schematic.selected_hierarchy,
+                            self.views.active.schematic.selected_bus,
                             &highlight,
                             net.as_deref(),
                             &self.views.active.inspection,
@@ -2313,6 +2318,7 @@ impl PcbApp {
                 self.message = Some("No-connect marks attach to a pin lead or an open wire end.".into())
             }
             (_, Click::ToolAction(action, ctx)) => self.canvas_tool_action(&ctx, action),
+            (_, Click::Bus(event)) => self.bus_event(source, event),
             (None, Click::SplitNetLabel(id)) => self.begin_split_sheet_with_items(Selection::one_net_label(id)),
             (None, Click::GrabField(drag)) => {
                 self.select(Selection::one_symbol(drag.symbol.clone()));
@@ -2822,6 +2828,9 @@ impl PcbApp {
                 self.begin_hierarchy(hierarchy::Kind::Sheet);
             }
             self.consume_inspection_edit_keys(ctx);
+            if self.bus_keys(ctx) {
+                return;
+            }
             let selected_net_label =
                 self.views.active.schematic.selection.single_net_label().is_some() || self.views.active.schematic.selection.single_text().is_some();
             let selected_hierarchy = self.views.active.schematic.selected_hierarchy.is_some();

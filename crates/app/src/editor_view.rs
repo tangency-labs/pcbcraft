@@ -190,6 +190,10 @@ pub(super) struct SchematicState {
     pub(super) properties: crate::properties::State,
     pub(super) selection: Selection,
     pub(super) selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
+    /// A selected bus or bus entry; buses are outside the shared item selection.
+    pub(super) selected_bus: Option<crate::bus::Item>,
+    /// The direction the bus entry tool starts with, kept from its last use in this view.
+    pub(super) bus_entry_direction: pcbcraft_engine::buses::Direction,
     pub(super) selected_leg: Option<LegTarget>,
     pub(super) whole_wire_drag: bool,
     pub(super) tool: Option<Tool>,
@@ -1037,9 +1041,11 @@ impl EditorView {
             if let Some(sheet) = &self.sheet_snapshot {
                 self.schematic.selection.retain(sheet);
                 self.schematic.selected_hierarchy = self.schematic.selected_hierarchy.filter(|(kind, id)| kind.exists(sheet, *id));
+                self.schematic.selected_bus = self.schematic.selected_bus.filter(|item| item.exists(sheet));
             } else {
                 self.schematic.selection = Selection::default();
                 self.schematic.selected_hierarchy = None;
+                self.schematic.selected_bus = None;
             }
             let placed: std::collections::BTreeSet<_> =
                 self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();

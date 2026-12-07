@@ -498,6 +498,7 @@ impl PcbApp {
             None,
             false,
             block.map(|id| (crate::hierarchy::Kind::Sheet, id)),
+            None,
             &Default::default(),
             None,
             &[],

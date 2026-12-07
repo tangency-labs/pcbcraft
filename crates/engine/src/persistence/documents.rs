@@ -435,6 +435,10 @@ struct SheetDocument {
     parameters: Option<crate::parameters::Parameters>,
     #[serde(default, deserialize_with = "present")]
     texts: Option<Vec<crate::sheet_text::Text>>,
+    #[serde(default, deserialize_with = "present")]
+    buses: Option<Vec<crate::buses::Bus>>,
+    #[serde(default, deserialize_with = "present")]
+    bus_entries: Option<Vec<crate::buses::BusEntry>>,
 }
 
 /// Persisted provenance for a leg drawn by a retained named-contact pose. The exact wire
@@ -996,6 +1000,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
             return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
         }
+        // Buses and bus entries are optional records of the current formats too, never empty.
+        if sheet.buses.as_ref().is_some_and(|buses| !current || buses.is_empty())
+            || sheet.bus_entries.as_ref().is_some_and(|entries| !current || entries.is_empty())
+        {
+            return Err(format!("{}: buses and bus entries require sheet format 10 or 11 and at least one record", reference.file));
+        }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
             | (HIERARCHY_FORMAT, true, true, false)
@@ -1108,6 +1118,15 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             validate_id(&mut hierarchy_ids, text.id)?;
         }
         metadata.texts = Arc::new(texts);
+        let mut buses = sheet.buses.take().unwrap_or_default();
+        buses.sort_by_key(|bus| bus.id);
+        let mut entries = sheet.bus_entries.take().unwrap_or_default();
+        entries.sort_by_key(|entry| entry.id);
+        for id in buses.iter().map(|bus| bus.id).chain(entries.iter().map(|entry| entry.id)) {
+            validate_id(&mut hierarchy_ids, id)?;
+        }
+        metadata.buses = Arc::new(buses);
+        metadata.bus_entries = Arc::new(entries);
         hierarchy_sheets.push(metadata);
         parsed_sheets.push(sheet);
     }
@@ -1144,6 +1163,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     metadata.validate_hierarchy()?;
     metadata.validate_net_labels()?;
     metadata.validate_texts()?;
+    metadata.validate_buses()?;
     for sheet in metadata.sheets() {
         let projection = metadata.for_sheet(sheet.target).ok_or("missing sheet")?;
         anchors.extend(projection.hierarchy_endpoints().map(|(end, _)| end));
@@ -1892,6 +1912,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
                 texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
+                buses: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.buses.clone(),
+                bus_entries: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.bus_entries.clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -3003,6 +3025,22 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, text)?;
                         self.cursor += 1;
                     } else {
+                        self.finish_sheet_buses()?;
+                    }
+                }
+                SHEET_BUSES => {
+                    if let Some(bus) = self.project.sheets[self.sheet_cursor].buses.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, bus)?;
+                        self.cursor += 1;
+                    } else {
+                        self.finish_sheet_bus_entries()?;
+                    }
+                }
+                SHEET_BUS_ENTRIES => {
+                    if let Some(entry) = self.project.sheets[self.sheet_cursor].bus_entries.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, entry)?;
+                        self.cursor += 1;
+                    } else {
                         self.finish_sheet()?;
                     }
                 }
@@ -3324,12 +3362,37 @@ impl DocumentsEncoder {
     /// keeps its exact bytes.
     fn finish_sheet_texts(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].texts.is_empty() {
-            return self.finish_sheet();
+            return self.finish_sheet_buses();
         }
         self.bytes.extend_from_slice(b"  ],\n  \"texts\": [\n");
         self.cursor = 0;
         self.first = true;
         self.phase = SHEET_TEXTS;
+        Ok(())
+    }
+
+    /// Append buses after any notes, only on sheets that have them, one record per line, so a
+    /// sheet without buses keeps its exact bytes and an edit to one bus changes only its line.
+    fn finish_sheet_buses(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].buses.is_empty() {
+            return self.finish_sheet_bus_entries();
+        }
+        self.bytes.extend_from_slice(b"  ],\n  \"buses\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_BUSES;
+        Ok(())
+    }
+
+    /// Append bus entries last, only on sheets that have them, one record per line.
+    fn finish_sheet_bus_entries(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].bus_entries.is_empty() {
+            return self.finish_sheet();
+        }
+        self.bytes.extend_from_slice(b"  ],\n  \"bus_entries\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_BUS_ENTRIES;
         Ok(())
     }
     /// Advance to the next list and reset its ordering cursor and separator state.
@@ -3354,6 +3417,8 @@ impl DocumentsEncoder {
 const SHEET_TEXTS: u8 = 41;
 const ASSET_PAYLOADS: u8 = 42;
 const BOARD_RELATIONS: u8 = 43;
+const SHEET_BUSES: u8 = 44;
+const SHEET_BUS_ENTRIES: u8 = 45;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 

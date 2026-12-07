@@ -50,7 +50,8 @@ center coordinates and clipped rectangles. Responses identify the contract as
 published geometry or input destination changes. An optional matching `layout`
 on an input call rejects coordinates obtained from an older layout.
 
-Names currently cover ribbon actions (`toolbar:Connect:Wire`), ribbon group
+Names currently cover ribbon actions (`toolbar:Connect:Wire`,
+`toolbar:Connect:Bus`, `toolbar:Connect:Bus entry`), ribbon group
 menus (`toolbar:Connect:menu`), ribbon tabs
 (`tab:View`), menu triggers/rows (`menu:File`), common button and checkbox adapters
 (`button:OK`, `checkbox:…`), named search/property fields (`field:…`) and the

@@ -69,7 +69,6 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert!(handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "toolbar:Connect:Wire" && t["enabled"] == true), "{handles}");
     let at = command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Connect:Wire"})).unwrap();
     assert!(at["x"].as_f64().unwrap() > 0.0);
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Connect:Bus"})).unwrap_err().contains("disabled"));
     command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Connect:Wire"}})).unwrap();
     assert_eq!(finish(&mut h)["state"], "completed");
     assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Wire { .. })));
@@ -77,6 +76,57 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert_eq!(finish(&mut h)["state"], "completed");
     assert!(h.state().views.active.schematic.tool.is_none());
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// #43: the Bus and Bus entry tools are live targets. Named clicks draw a bus through the
+/// shared command, a named key turns the next entry and a click places it; Escape leaves the
+/// tool and one undo removes only the entry.
+#[test]
+fn named_bus_tools_draw_buses_and_place_entries() {
+    let mut h = ready();
+    let view = h.state().views.active.id().0;
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Connect:Bus"})).unwrap();
+    for name in ["toolbar:Connect:Bus", "toolbar:Connect:Bus entry"] {
+        assert!(handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == name && t["enabled"] == true), "{name} {handles}");
+    }
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    let click = |h: &mut Harness<'_, PcbApp>, x: i64, y: i64| {
+        let at = project(h, view, x, y).unwrap();
+        assert_eq!(at["on_canvas"], true, "{at}");
+        command(h, "ui.click", json!({"window":0,"layout":at["layout"],"target":{"x":at["x"],"y":at["y"]}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+    };
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Connect:Bus"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Bus { .. })));
+    click(&mut h, -6 * g, -10 * g);
+    click(&mut h, 6 * g, -10 * g);
+    click(&mut h, 6 * g, -10 * g);
+    let buses = h.state().session.project().unwrap().buses().to_vec();
+    assert_eq!(buses.len(), 1);
+    assert_eq!(
+        buses[0].points,
+        [pcbcraft_engine::schematic::Point { x_nm: -6 * g, y_nm: -10 * g }, pcbcraft_engine::schematic::Point { x_nm: 6 * g, y_nm: -10 * g }]
+    );
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(crate::Tool::Bus { points, .. }) if points.is_empty()), "the tool stays armed");
+
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Connect:Bus entry"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.key", json!({"window":0,"key":"R"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    click(&mut h, 2 * g, -10 * g);
+    let entries = h.state().session.project().unwrap().bus_entries().to_vec();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].at, entries[0].direction),
+        (pcbcraft_engine::schematic::Point { x_nm: 2 * g, y_nm: -10 * g }, pcbcraft_engine::buses::Direction::UpLeft)
+    );
+    command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(h.state().views.active.schematic.tool.is_none());
+    h.state_mut().run("edit.undo", &json!({}));
+    assert!(h.state().session.project().unwrap().bus_entries().is_empty());
+    assert_eq!(h.state().session.project().unwrap().buses().len(), 1);
 }
 
 /// #1030: the View ribbon's Preferences button is a stable live target that opens the

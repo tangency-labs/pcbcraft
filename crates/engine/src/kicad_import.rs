@@ -7,14 +7,17 @@
 //! ever receives the finished project, as one undoable step, or nothing.
 //!
 //! The import is exact or refused. Whatever would change which pins connect refuses the whole
-//! file with a list of up to 20 reasons, and a count of any others: sub-sheets, buses,
-//! hierarchical labels, every diagonal wire piece, symbols the native format can't represent,
-//! and parts shown in another body style than the normal one. The finished project
+//! file with a list of up to 20 reasons, and a count of any others: sub-sheets, diagonal buses
+//! and other bus forms with no native counterpart (see [`buses`]), hierarchical labels, every
+//! diagonal wire piece, symbols the native format can't represent, and parts shown in another
+//! body style than the normal one. Buses, bus entries and bus labels join no net and are drawn
+//! after the wiring. The finished project
 //! is checked against KiCad's nets, worked out from the file alone. Sheet text and text boxes
 //! become text notes, one per line. Drawings and other appearance the native model doesn't hold
 //! are left out and listed in the [`Report`].
 
 pub mod board;
+mod buses;
 pub mod hierarchy;
 mod notes;
 pub mod project_settings;
@@ -244,10 +247,19 @@ fn import_sheet(
 ) -> Result<(Imported, SheetNets), CommandError> {
     let mut interface_labels = Vec::new();
     let mut interface_pins = Vec::new();
+    let mut bus_pins = Vec::new();
     let hierarchical = scope.is_some();
     if hierarchical {
         // The tree builder has already created the native ports and their repeated anchors.
         interface_pins.extend(schematic.sheets.iter().flat_map(|sheet| sheet.pins.iter().map(|pin| pin.at)));
+        bus_pins.extend(
+            schematic
+                .sheets
+                .iter()
+                .flat_map(|sheet| &sheet.pins)
+                .filter(|pin| crate::net_labels::bus::members(&pin.name).is_ok())
+                .map(|pin| pin.name.clone()),
+        );
         schematic.sheets.clear();
         schematic.labels.retain(|label| {
             if label.kind == LabelKind::Hierarchical {
@@ -290,6 +302,9 @@ fn import_sheet(
             return Err(CommandError::CapExceeded(format!("This KiCad schematic has {count} {what}; an import takes at most {limit} for now.")));
         }
     }
+    // Bus labels leave the file's labels here, before the label checks, the wiring and the net
+    // check, none of which they take part in.
+    let bus_plan = buses::plan(&mut schematic, &interface_labels, &bus_pins, &mut refusals);
     refuse_unsupported(&schematic, &mut refusals);
     report.add("sheet drawings left out", schematic.graphics.len());
 
@@ -404,6 +419,7 @@ fn import_sheet(
     builder.wire(&schematic, &segments, &placed, &converted, &pins, &mut report)?;
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
+    builder.buses(&bus_plan, &mut report)?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
     let groups = if hierarchical {
@@ -699,7 +715,7 @@ fn joining_groups(list: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// Refuse what changes connectivity and has no native form in this slice: sub-sheets, buses,
+/// Refuse what changes connectivity and has no native form in this slice: sub-sheets,
 /// hierarchical labels, labels the native model can't name, and parts that join their own pins
 /// (KiCad 10 jumpers), named by reference and library symbol. Each list of jumper groups is
 /// read once, however many symbols share it through `extends` and however often they are
@@ -707,9 +723,6 @@ fn joining_groups(list: &[Vec<String>]) -> Vec<String> {
 fn refuse_unsupported(schematic: &Schematic, refusals: &mut Refusals) {
     if !schematic.sheets.is_empty() {
         refusals.add(format!("it has {} sub-sheet(s); only self-contained single-sheet schematics are supported", schematic.sheets.len()));
-    }
-    if !schematic.buses.is_empty() || !schematic.bus_entries.is_empty() {
-        refusals.add("it uses buses, which PCBCraft doesn't have yet (#43)".into());
     }
     if schematic.labels.iter().any(|l| l.kind == LabelKind::Hierarchical) {
         refusals.add("it has hierarchical labels, which belong to sub-sheets".into());
@@ -1169,13 +1182,7 @@ impl Builder {
         }
 
         for label in &schematic.labels {
-            let rotation = match label.rotation_mdeg {
-                r if r % 90_000 == 0 => (r.rem_euclid(360_000) / 1000) as u16,
-                _ => {
-                    report.note("labels at other than a quarter turn placed level");
-                    0
-                }
-            };
+            let rotation = label_rotation(label, report);
             let global = label.kind == LabelKind::Global;
             let style = if global { "global" } else { "local" };
             let text = label_layout(label, rotation);
@@ -1415,6 +1422,17 @@ fn field_layouts(symbol: &PlacedSymbol, native: &SymbolPlacement, report: &mut R
             ))
         })
         .collect()
+}
+
+/// A label's quarter turn in degrees; another angle is placed level and noted in the report.
+fn label_rotation(label: &pcbcraft_kicad::schematic::Label, report: &mut Report) -> u16 {
+    match label.rotation_mdeg {
+        r if r % 90_000 == 0 => (r.rem_euclid(360_000) / 1000) as u16,
+        _ => {
+            report.note("labels at other than a quarter turn placed level");
+            0
+        }
+    }
 }
 
 /// Keep an imported net label's authored text size on its existing electrical anchor.

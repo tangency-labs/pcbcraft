@@ -68,6 +68,8 @@ terminal or junction addresses. GUI and MCP share the same engine edits and
 check implementation. The check is also the first rule of the ERC rule registry:
 `schematic.run_erc` evaluates it unchanged, with the same finding keys, and
 `schematic.check_no_connects` evaluates only that rule with its original response.
+The second rule, `bus`, checks bus names and bus entries; see
+[bus wires and entries](net-labels.md#bus-wires-and-entries).
 
 ## Native format review
 

@@ -104,12 +104,23 @@ fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(
         page.text(text.at, text.size_nm, 0, align, &text.text)?;
     }
     draw_wires(sheet, &mut page);
+    draw_buses(sheet, &mut page);
     for symbol in sheet.symbols() {
         draw_symbol(sheet, &mut page, symbol)?;
     }
     draw_labels(sheet, &mut page, nav)?;
     draw_texts(sheet, &mut page)?;
     Ok(page.pdf)
+}
+
+/// Draw buses as heavy lines and bus entries as plain diagonal strokes.
+fn draw_buses(sheet: &Project, page: &mut Drawing) {
+    for bus in sheet.buses() {
+        page.path(bus.points.iter().copied(), 3 * STROKE_NM, false, Fill::None);
+    }
+    for entry in sheet.bus_entries() {
+        page.path([entry.at, entry.wire_end()], STROKE_NM, false, Fill::None);
+    }
 }
 
 /// Draw the sheet's free text notes as searchable text, upright like the canvas.

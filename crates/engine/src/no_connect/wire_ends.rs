@@ -111,7 +111,8 @@ impl Project {
         degree
     }
 
-    /// Exact named/interface contacts are distinct from a name elsewhere on the same net.
+    /// Exact named/interface contacts are distinct from a name elsewhere on the same net. Bus
+    /// entry wire ends count too: a wire ending on an entry is not dangling.
     fn wire_named_contacts(&self) -> BTreeSet<(i64, i64)> {
         self.net_labels()
             .iter()
@@ -119,6 +120,7 @@ impl Project {
             .map(|label| label.at)
             .chain(self.power_terminals().map(|(_, _, at)| at))
             .chain(self.hierarchy_endpoints().map(|(_, at)| at))
+            .chain(self.bus_entry_wire_ends())
             .map(|at| (at.x_nm, at.y_nm))
             .collect()
     }

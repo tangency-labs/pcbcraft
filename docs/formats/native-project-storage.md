@@ -1176,8 +1176,8 @@ field on the next save while retaining the current versions and the net identity
 
 ### Sheet text records
 
-Text notes are an optional `texts` array, the last member of a sheet/10 or
-sheet/11 document. It is written only when the sheet has at least one note, so
+Text notes are an optional `texts` array, after the other records of a sheet/10
+or sheet/11 document and before any [bus records](#sheet-bus-records). It is written only when the sheet has at least one note, so
 sheets without notes keep their exact bytes, and adding or deleting notes never
 changes the sheet's format. Each record has `id` (a project object ID,
 unique among the sheet's objects), `text`, `at` (`x_nm`, `y_nm`), `rotation`
@@ -1190,6 +1190,24 @@ more than 128 characters, a height outside 0.1–10 mm, other rotations and
 lettering outside the schematic area. Notes have no electrical meaning and do
 not take part in connectivity, netlists or board updates. Builds that predate
 text notes refuse a sheet with a `texts` array as an unknown field. See [text notes](../schematic/sheet-text.md).
+
+### Sheet bus records
+
+Buses and bus entries are optional `buses` and `bus_entries` arrays, in that
+order, the last members of a sheet/10 or sheet/11 document. Each is written only
+when the sheet has at least one record, one record per line in ID order, so
+sheets without buses keep their exact bytes and moving one entry changes only
+its line. A bus has `id` and `points` (2 to 66 `x_nm`/`y_nm` points joined by
+nonzero horizontal or vertical legs). An entry has `id`, `at` (its point on the
+bus) and `direction` (`up_right`, `down_right`, `down_left` or `up_left`); its
+wire end is 2.54 mm from `at` along each axis. IDs are project object IDs,
+unique among the sheet's objects.
+
+The reader refuses either array in an older sheet format, an empty array,
+unknown fields, duplicate IDs, more than 256 buses or 512 entries, and geometry
+outside the schematic area. Buses and entries take no part in connectivity,
+netlists or board updates. Builds that predate them refuse these arrays as
+unknown fields. See [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries).
 
 ### Hierarchical sheet records
 

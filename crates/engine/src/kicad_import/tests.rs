@@ -299,7 +299,7 @@ fn what_would_change_connections_refuses_the_whole_file() {
     };
     let sheet = r#"(sheet (at 0 0) (size 10 10) (property "Sheetname" "A") (property "Sheetfile" "a.kicad_sch"))"#;
     assert!(refused(sheet).contains("sub-sheet"));
-    assert!(refused("(bus (pts (xy 0 0) (xy 5 0)))").contains("buses"));
+    assert!(refused("(bus (pts (xy 0 0) (xy 5 5)))").contains("a bus from (0.00 mm, 0.00 mm) to (5.00 mm, 5.00 mm) is diagonal"));
     assert!(refused(r#"(hierarchical_label "X" (at 0 0 0))"#).contains("hierarchical labels"));
     assert!(refused(&wire(&[(0.0, 0.0), (2.54, 2.54)])).contains("diagonal"));
     assert!(refused(&place("T:Missing", "U1", 0.0, 0.0, 0, "")).contains("doesn't hold"));
@@ -377,15 +377,16 @@ fn diagonal_wires_differing_past_two_decimals_are_named_and_counted_apart() {
     assert_eq!(message.lines().last(), Some("- and 2 more"), "{message}");
 }
 
-/// A diagonal wire is refused together with the file's other reasons, such as a bus (#834).
+/// A diagonal wire is refused together with the file's other reasons, such as a diagonal bus
+/// (#834).
 #[test]
 fn diagonal_wires_are_refused_with_other_reasons() {
-    let items = ["(bus (pts (xy 0 20) (xy 5 20)))".to_owned(), wire(&[(0.0, 0.0), (2.54, 2.54)])].concat();
+    let items = ["(bus (pts (xy 0 20) (xy 5 25)))".to_owned(), wire(&[(0.0, 0.0), (2.54, 2.54)])].concat();
     let message = match import(&file(&items), "x") {
         Err(CommandError::InvalidParams(message)) => message,
         other => panic!("expected a refusal, got {other:?}"),
     };
-    assert!(message.contains("buses"), "{message}");
+    assert!(message.contains("a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal"), "{message}");
     assert!(message.contains("- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal"), "{message}");
     assert!(!message.contains("more"), "{message}");
 }
@@ -667,8 +668,8 @@ fn the_command_replaces_the_project_in_one_undoable_step_or_changes_nothing() {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name": "Before"})).unwrap();
     let before = session.snapshot().unwrap();
-    let refused = session.execute(IMPORT, &json!({"name": "Bus", "text": file("(bus (pts (xy 0 0) (xy 5 0)))")}));
-    assert!(matches!(refused, Err(CommandError::InvalidParams(m)) if m.contains("buses")));
+    let refused = session.execute(IMPORT, &json!({"name": "Bus", "text": file("(bus (pts (xy 0 0) (xy 5 5)))")}));
+    assert!(matches!(refused, Err(CommandError::InvalidParams(m)) if m.contains("diagonal")));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     let result = session.execute(IMPORT, &json!({"name": "Divider", "text": DIVIDER})).unwrap();
     assert_eq!(result["revision"], session.revision());
@@ -1754,4 +1755,49 @@ fn global_label_shapes_import_and_survive_reopen() {
         ]
     );
     assert_eq!(encode_documents(reopened).unwrap(), saved);
+}
+
+/// Buses, entries in either orientation and bus labels import (#43). An entry's bus end is the
+/// end on a bus, its wire keeps its label's net, and the bus joins no net.
+#[test]
+fn buses_entries_and_bus_labels_import() {
+    let items = [
+        "(bus (pts (xy 0 -20) (xy 30 -20)))".to_owned(),
+        r#"(label "D[0..1]" (at 0 -20 0))"#.into(),
+        "(bus_entry (at 10 -20) (size 2.54 2.54))".into(),
+        "(bus_entry (at 22.54 -22.54) (size -2.54 2.54))".into(),
+        wire(&[(12.54, -17.46), (12.54, -10.0)]),
+        r#"(label "D0" (at 12.54 -10 0))"#.into(),
+        wire(&[(22.54, -22.54), (22.54, -30.0)]),
+        r#"(label "D1" (at 22.54 -30 0))"#.into(),
+    ]
+    .concat();
+    let imported = import(&file(&items), "Bus").unwrap();
+    let project = &imported.project;
+    let mm = |x: f64, y: f64| crate::schematic::Point { x_nm: (x * 1e6).round() as i64, y_nm: (y * 1e6).round() as i64 };
+    assert_eq!(project.buses().len(), 1);
+    assert_eq!(project.buses()[0].points, [mm(0.0, -20.0), mm(30.0, -20.0)]);
+    let entries: Vec<_> = project.bus_entries().iter().map(|entry| (entry.at, entry.direction)).collect();
+    assert_eq!(entries, [(mm(10.0, -20.0), crate::buses::Direction::DownRight), (mm(20.0, -20.0), crate::buses::Direction::UpRight)]);
+    let label = project.net_labels().iter().find(|label| label.name == "D[0..1]").unwrap();
+    assert_eq!(label.style, crate::net_labels::Style::Bus);
+    let analysis = project.bus_analysis();
+    assert_eq!(analysis.entries.iter().map(|entry| entry.member.clone()).collect::<Vec<_>>(), [Some("D0".into()), Some("D1".into())]);
+    assert_eq!(project.check_buses().total_findings, 0);
+    let saved = encode_documents(imported.project.clone()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+}
+
+/// Bus forms with no exact native counterpart refuse the file, each with its own reason.
+#[test]
+fn unsupported_bus_forms_are_refused() {
+    let refused = |items: &str| match import(&file(items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let bus = "(bus (pts (xy 0 0) (xy 20 0)))";
+    assert!(refused(&format!(r#"{bus}(label "DATA" (at 5 0 0))"#)).contains("isn't a vector bus name"));
+    assert!(refused(&format!(r#"{bus}(global_label "D[0..1]" (at 5 0 0))"#)).contains("only local bus labels import"));
+    assert!(refused(r#"(label "D[0..1]" (at 5 5 0))"#).contains("isn't on a bus"));
+    assert!(refused(&format!("{bus}(bus_entry (at 5 0) (size 1.27 1.27))")).contains("isn't 2.54 mm"));
 }

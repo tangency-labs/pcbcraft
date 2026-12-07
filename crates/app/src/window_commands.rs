@@ -1805,6 +1805,9 @@ mod live {
             Tool::MoveItems { .. } => "move_items",
             Tool::Move { .. } => "move_symbol",
             Tool::Reshape { .. } => "reshape_wire",
+            Tool::Bus { .. } => "bus",
+            Tool::BusEntry { .. } => "bus_entry",
+            Tool::BusMove { .. } => "move_bus_item",
         }
     }
 
@@ -1906,6 +1909,7 @@ mod live {
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
+                entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
                     entry["board"]["selected_straight_track"] = json!(view.board.target
