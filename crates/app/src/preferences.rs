@@ -709,6 +709,8 @@ pub(crate) struct PageData<'a> {
     scheme_file: Option<SchemeFile>,
     scheme_name: &'a mut String,
     scheme_error: &'a mut Option<String>,
+    /// The ID of a scheme Save as kept, whose colours Cancel then restores to the saved ones.
+    saved_scheme: Option<String>,
     libraries: &'a mut crate::placement_filters::Editor,
     pub shortcuts: &'a [(&'static str, &'static str, String)],
     pending_scale: &'a mut Option<u16>,
@@ -752,6 +754,12 @@ impl PreferencesWindow {
     /// replace it.
     pub(crate) fn kept_theme(&self) -> Option<&str> {
         self.kept.theme_file.as_deref()
+    }
+
+    /// Make the saved scheme `id`, as `preferences` holds it now, what Cancel restores its
+    /// colours to; for a scheme imported or kept from a file while this window is open.
+    pub(crate) fn keep_scheme_for_cancel(&mut self, preferences: &Preferences, id: &str) {
+        rebase_scheme(&mut self.kept, preferences, id);
     }
 
     /// Open placement discovery settings while retaining the originating catalog's browsing state.
@@ -824,6 +832,7 @@ impl PreferencesWindow {
             scheme_file: None,
             scheme_name: &mut self.scheme_name,
             scheme_error: &mut self.scheme_error,
+            saved_scheme: None,
             libraries,
             shortcuts,
             pending_scale: &mut self.pending_scale,
@@ -837,6 +846,9 @@ impl PreferencesWindow {
         let action = settings::paged_window(ctx, "preferences_window", "Preferences", &mut self.state, &pages, &mut data, footer);
         self.import_theme |= data.import_theme;
         self.scheme_file = data.scheme_file.or(self.scheme_file);
+        if let Some(id) = data.saved_scheme.take() {
+            rebase_scheme(&mut self.kept, data.preferences, &id);
+        }
         // Discard an interrupted drag even when search or a page switch hid the slider.
         if action != settings::Action::None || !ctx.input(|input| input.focused && input.pointer.primary_down()) {
             *data.pending_scale = None;
@@ -899,9 +911,9 @@ impl PreferencesWindow {
 /// is only kept, never used. When the restored file was replaced meanwhile, the saved dark or
 /// light base follows the file that stays in use.
 ///
-/// Canvas schemes saved, imported or removed meanwhile stay that way, but colour changes to a
-/// scheme that was already kept go back, and so does the scheme choice. A restored scheme ID that
-/// was removed meanwhile goes back to following the interface.
+/// Canvas schemes saved, imported or removed meanwhile stay that way, but colour changes go back
+/// to the colours `kept` holds for the scheme (see [`rebase_scheme`]), and so does the scheme
+/// choice. A restored scheme ID that was removed meanwhile goes back to following the interface.
 fn cancel(kept: &Preferences, preferences: &mut Preferences) {
     let schemes = std::mem::take(&mut preferences.custom_canvas_schemes)
         .into_iter()
@@ -924,6 +936,17 @@ fn cancel(kept: &Preferences, preferences: &mut Preferences) {
             preferences.theme = if dark { ThemeChoice::Dark } else { ThemeChoice::Light };
         }
         Some(_) => {}
+    }
+}
+
+/// Record the saved scheme `id` from `preferences` in `kept`, replacing an older copy, so Cancel
+/// keeps a scheme saved or imported while the window is open, and a late file kept meanwhile,
+/// but still undoes later colour edits to it. An ID `preferences` does not hold changes nothing.
+fn rebase_scheme(kept: &mut Preferences, preferences: &Preferences, id: &str) {
+    let Some(scheme) = preferences.custom_canvas_schemes.iter().find(|s| s.id == id) else { return };
+    match kept.custom_canvas_schemes.iter_mut().find(|s| s.id == id) {
+        Some(old) => *old = scheme.clone(),
+        None => kept.custom_canvas_schemes.push(scheme.clone()),
     }
 }
 
@@ -1195,7 +1218,8 @@ fn canvas_scheme_colors(ui: &mut Ui, data: &mut PageData<'_>) {
             let named = !data.scheme_name.trim().is_empty();
             if pcbcraft_chrome::controls::form_button(ui, named, "Save", "preferences:canvas_scheme_save").clicked() || enter && named {
                 match preferences.save_canvas_scheme(data.scheme_name, dark) {
-                    Ok(_) => {
+                    Ok(id) => {
+                        data.saved_scheme = Some(id);
                         data.scheme_name.clear();
                         *data.scheme_error = None;
                     }
@@ -1994,5 +2018,29 @@ mod tests {
         preferences.select_canvas_scheme("mine").unwrap();
         restore_page_defaults(&mut preferences, APPEARANCE);
         assert_eq!((preferences.canvas_scheme_id(), preferences.custom_canvas_schemes.len()), (canvas_scheme::FOLLOW, 1));
+    }
+
+    /// A scheme saved during the session stays after Cancel, but its colour edits go back to the
+    /// saved colours; a late file another window kept meanwhile survives this window's Cancel.
+    #[test]
+    fn cancel_keeps_new_and_late_schemes_but_undoes_their_edits() {
+        let mut preferences = Preferences::default();
+        let mut window = PreferencesWindow::new(preferences.clone());
+        let id = preferences.save_canvas_scheme("Bench", true).unwrap();
+        window.keep_scheme_for_cancel(&preferences, &id);
+        preferences.set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE)]).unwrap();
+        cancel(&window.kept, &mut preferences);
+        assert!(preferences.custom_canvas_schemes.iter().any(|s| s.id == "bench"), "the new scheme stays");
+        preferences.select_canvas_scheme("bench").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(true).background, canvas_scheme::classic().background, "its edit went back");
+
+        preferences.keep_canvas_scheme_file(MINE).unwrap();
+        let mut window = PreferencesWindow::new(preferences.clone());
+        let replaced = MINE.replace("#fafaf0", "#000000");
+        let id = preferences.keep_canvas_scheme_file(&replaced).unwrap();
+        window.keep_scheme_for_cancel(&preferences, &id);
+        cancel(&window.kept, &mut preferences);
+        preferences.select_canvas_scheme("mine").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(true).background, egui::Color32::BLACK, "the late file stays");
     }
 }
