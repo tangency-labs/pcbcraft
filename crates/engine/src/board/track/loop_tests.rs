@@ -2827,28 +2827,23 @@ fn command_discovery_describes_dry_run_preview_and_displacement_omission() {
     let add_tracks_cmd = crate::command(ADD_TRACKS).unwrap();
     let dry_run_param = add_tracks_cmd.params.iter().find(|p| p.name == "dry_run").unwrap();
     let remove_loops_param = add_tracks_cmd.params.iter().find(|p| p.name == "remove_loops").unwrap();
-    assert!(
-        dry_run_param.summary.contains("remove_loops") && dry_run_param.summary.contains("dry_run"),
-        "dry_run summary must state both flags are required to preview removals: {}",
-        dry_run_param.summary
-    );
-    assert!(
-        dry_run_param.summary.contains("replacements")
-            && dry_run_param.summary.contains("via_moves")
-            && dry_run_param.summary.contains("empty arrays"),
-        "dry_run summary must state omitting replacements and via_moves including empty arrays: {}",
-        dry_run_param.summary
-    );
-    assert!(
-        remove_loops_param.summary.contains("replacements")
-            && remove_loops_param.summary.contains("via_moves")
-            && remove_loops_param.summary.contains("empty arrays"),
-        "remove_loops summary must state omitting replacements and via_moves including empty arrays: {}",
-        remove_loops_param.summary
-    );
+    // Assert the instructions themselves, not only the parameter names: previews need both
+    // flags true, and callers must omit (not send empty) displacement parameters.
+    for clause in [
+        "set both `dry_run` and `remove_loops` to true to preview loop removals",
+        "`dry_run: true` alone reports only added copper",
+        "when either flag is true, omit `replacements` and `via_moves` entirely, including empty arrays",
+    ] {
+        assert!(dry_run_param.summary.contains(clause), "dry_run summary must say {clause:?}: {}", dry_run_param.summary);
+    }
+    let clause = "omit `replacements` and `via_moves` (including empty arrays) when true";
+    assert!(remove_loops_param.summary.contains(clause), "remove_loops summary must say {clause:?}: {}", remove_loops_param.summary);
+}
 
-    // Behavioral check: dry_run alone reports added copper with empty removals, and empty
-    // replacements/via_moves arrays are refused when either flag is true.
+/// Behavior behind the discovery text: `dry_run` alone reports added copper with empty
+/// removals, and empty `replacements`/`via_moves` arrays are refused when either flag is true.
+#[test]
+fn dry_run_alone_previews_no_removals_and_empty_displacements_are_refused() {
     let mut s = tests::routed_fixture();
     let front = tests::copper_layers(&s)[0];
     let pads = accepted_pads(&s);
@@ -2889,4 +2884,161 @@ fn command_discovery_describes_dry_run_preview_and_displacement_omission() {
         let err = s.execute(ADD_TRACKS, &params).unwrap_err();
         assert!(matches!(err, CommandError::InvalidParams(_)), "expected InvalidParams for {flag}+empty {extra_key}, got {err}");
     }
+}
+
+/// Regression: an old segment holding its island's only `board.local_nets` assignment is kept
+/// and reported in `kept_locked`, so removing the loop never erases a board-only island's net;
+/// without the assignment the same route removes the old path.
+#[test]
+fn only_board_local_track_assignment_keeps_its_old_path() {
+    use crate::board::local_nets::{LocalNets, Row};
+
+    let build = |assign: bool| {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        // Free copper away from pads, so board.local_nets is the only net authority.
+        let a = at(pads[0].x_nm, pads[0].y_nm + 14 * MM);
+        let b = at(pads[1].x_nm, a.y_nm);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm + 6 * MM));
+        let old = all_tracks(&s);
+        assert_eq!(old.len(), 3);
+        if assign {
+            let mut project = s.project().unwrap().clone();
+            let board_data = std::sync::Arc::make_mut(&mut project.board);
+            board_data.local_nets = std::sync::Arc::new(
+                LocalNets::from_rows(vec![Row::Net { id: 1, name: "LOCAL_TRACK_NET".into() }, Row::Copper { object: old[1], net: 1 }], board_data)
+                    .unwrap(),
+            );
+            s.open_snapshot(std::sync::Arc::new(project));
+        }
+        (s, front, a, b, old)
+    };
+
+    let (mut s, front, a, b, old) = build(true);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(report["changed"], false, "the island's only board-local assignment must keep its old path");
+    assert_eq!(report["removed_tracks"], json!([]));
+    assert_eq!(report["kept_locked"], json!([old[1]]));
+    assert_eq!(report["kept_narrower"], json!([]));
+    let tracks = all_tracks(&s);
+    assert!(old.iter().all(|id| tracks.contains(id)));
+    assert!(s.project().unwrap().board.local_nets.copper(old[1]).is_some(), "the assignment row must survive");
+
+    let (mut s, front, a, b, old) = build(false);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(report["changed"], true);
+    assert_eq!(report["removed_tracks"], json!(old));
+    assert_eq!(report["kept_locked"], json!([]));
+}
+
+/// Build free 0.6 mm copper: an old path `e -> f` above, and an old spur whose tip touches the
+/// old end cap at `e` at (+0.45, -0.30) mm. Returns the old path and spur IDs.
+fn build_end_cap_spur_board() -> (Session, Uuid, Point, Point, Vec<Uuid>, Uuid) {
+    let w = 600_000;
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let e = at(pads[0].x_nm, pads[0].y_nm + 14 * MM);
+    let f = at(pads[1].x_nm, e.y_nm);
+    add(&mut s, front, w, &detour(e, f, e.y_nm + 6 * MM));
+    let old = all_tracks(&s);
+    let spur_tip = at(e.x_nm + 450_000, e.y_nm - 300_000);
+    add(&mut s, front, w, &[spur_tip, at(spur_tip.x_nm, e.y_nm - 2 * MM)]);
+    let spur: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !old.contains(id)).collect();
+    assert_eq!(spur.len(), 1);
+    (s, front, e, f, old, spur[0])
+}
+
+/// Regression: when the new route and an old spur both touch only the old end cap (not each
+/// other), removing the old path would strand the spur, so the old path stays; when the new
+/// route touches the spur directly, the old path is removed and the spur stays connected.
+#[test]
+fn old_spur_touching_only_a_removed_end_cap_keeps_the_old_path() {
+    let w = 600_000;
+    let (mut s, front, e, f, old, spur) = build_end_cap_spur_board();
+    let tip = at(e.x_nm - 450_000, e.y_nm - 300_000);
+    let before = all_tracks(&s);
+    let report = reroute(&mut s, front, w, &[tip, at(tip.x_nm, e.y_nm - 4 * MM), at(f.x_nm, e.y_nm - 4 * MM), f], false);
+    assert_eq!(report["changed"], false, "deleting the old path would isolate the spur");
+    assert_eq!(report["removed_tracks"], json!([]));
+    let tracks = all_tracks(&s);
+    assert!(before.iter().all(|id| tracks.contains(id)), "old path and spur stay");
+
+    let (mut s, front, e, f, old_control, spur_control) = build_end_cap_spur_board();
+    let tip = at(e.x_nm, e.y_nm - 300_000);
+    let report = reroute(&mut s, front, w, &[tip, at(tip.x_nm, e.y_nm - 4 * MM), at(f.x_nm, e.y_nm - 4 * MM), f], false);
+    assert_eq!(report["changed"], true, "the new route reconnects the spur directly");
+    assert_eq!(report["removed_tracks"], json!(old_control));
+    assert!(all_tracks(&s).contains(&spur_control));
+    let _ = (old, spur);
+}
+
+/// Regression: when the connectivity check cancels one loop's removal, a locked old path in a
+/// second loop closed by the same route is still reported in `kept_locked`.
+#[test]
+fn cancelled_removal_keeps_locked_report_of_another_loop() {
+    let w = 600_000;
+    let (mut s, front, e, f, old, _spur) = build_end_cap_spur_board();
+    let g = at(f.x_nm + 4 * MM, f.y_nm);
+    let before = all_tracks(&s);
+    add(&mut s, front, w, &[f, at(f.x_nm + 2 * MM, f.y_nm + 3 * MM), g]);
+    let locked: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before.contains(id)).collect::<BTreeSet<_>>().into_iter().collect();
+    assert_eq!(locked.len(), 2);
+    s.apply(SET_COPPER_LOCKED, &json!({"board":board(&s),"tracks":locked,"locked":true,"expected_revision":s.revision()})).unwrap();
+
+    let tip = at(e.x_nm - 450_000, e.y_nm - 300_000);
+    let report = reroute(&mut s, front, w, &[tip, at(tip.x_nm, e.y_nm - 4 * MM), at(f.x_nm, e.y_nm - 4 * MM), f, g], false);
+    assert_eq!(report["changed"], false, "the spur cancels removal of the first loop");
+    assert_eq!(report["removed_tracks"], json!([]));
+    assert_eq!(report["kept_locked"], json!(locked), "the locked second loop is still reported");
+    let tracks = all_tracks(&s);
+    assert!(old.iter().chain(&locked).all(|id| tracks.contains(id)));
+}
+
+/// The resumable broad-phase build used by loop removal yields every `WORK_CHUNK` steps and
+/// produces exactly the candidate pairs of the one-shot build.
+#[test]
+fn resumable_pair_index_matches_direct_build_and_yields_in_bounded_units() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let contours: Vec<PadContour> = (0..2000i64)
+        .map(|k| {
+            let (x, y) = ((k % 50) * 700_000, (k / 50) * 700_000);
+            PadContour::capsule(at(x, y), at(x + 900_000, y + (k % 3) * 300_000), 200_000.)
+        })
+        .collect();
+    let pairs = |index: &PairIndex| -> BTreeSet<(usize, usize)> {
+        let mut search = Search::default();
+        let mut out = BTreeSet::new();
+        for i in 0..contours.len() {
+            index.begin(&mut search, 0.);
+            loop {
+                match index.next(i, &mut search) {
+                    Hit::Candidate(j) => {
+                        out.insert((j, i));
+                    }
+                    Hit::Pending => {}
+                    Hit::Done => break,
+                }
+            }
+        }
+        out
+    };
+    let direct = PairIndex::new(contours.iter());
+    let mut build = Box::pin(PairIndex::new_async(&contours, 64));
+    let mut context = Context::from_waker(Waker::noop());
+    let mut polls = 0usize;
+    let built = loop {
+        polls += 1;
+        if let Poll::Ready(index) = build.as_mut().poll(&mut context) {
+            break index;
+        }
+    };
+    // n bounds records plus at least n log2(n) merge moves, in units of 64 steps.
+    assert!(polls > contours.len() * 10 / 64, "expected many bounded polls, got {polls}");
+    let expected = pairs(&direct);
+    assert!(!expected.is_empty());
+    assert_eq!(pairs(&built), expected);
 }

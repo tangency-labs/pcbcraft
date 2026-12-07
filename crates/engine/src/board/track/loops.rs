@@ -4,9 +4,11 @@
 //! existing copper on the same island, redundant old chains in that cycle are removed in
 //! the same undo step while keeping pad connectivity and copper outside the cycle intact.
 //!
-//! Old paths wider than the new route, containing locked copper, or containing an
-//! internal via with an explicit net assignment or a test-point mark are kept and
-//! reported in the result.
+//! Old paths wider than the new route, containing locked copper, a segment holding the
+//! island's only board-local net assignment, or an internal via with an explicit net
+//! assignment or a test-point mark are kept and reported in the result. Locks take
+//! precedence: a wider path that also holds protected copper is reported in `kept_locked`
+//! only. Removals that would disconnect any surviving item are cancelled for the island.
 use super::*;
 use crate::board::{
     local_nets::LocalNets,
@@ -46,9 +48,11 @@ pub struct LoopRemovalReport {
     pub removed_vias: Vec<Uuid>,
     /// Authored teardrops removed because their attached track or via was removed, in UUID order.
     pub removed_teardrops: Vec<Uuid>,
-    /// Old loop track segments kept because the new route is narrower, in UUID order.
+    /// Old loop track segments kept because the new route is narrower and the path holds no
+    /// locked or protected copper (those paths are reported in `kept_locked` only), in UUID order.
     pub kept_narrower: Vec<Uuid>,
-    /// Old loop copper kept by locks or authored via assignments or test-point marks, in UUID order.
+    /// Old loop copper kept by locks, authored via assignments, test-point marks or an island's
+    /// only board-local track assignment, in UUID order.
     pub kept_locked: Vec<Uuid>,
 }
 
@@ -170,6 +174,10 @@ async fn remove_redundant_loops_async(
         let mut island_vias = Vec::new();
         let mut has_added = false;
         let mut has_old_track = false;
+        // Board-local nets carried by island items that always survive loop removal: pads, added
+        // copper, and vias (an old via with a board-local assignment is protected, so never removed).
+        let local_nets = &candidate.board.local_nets;
+        let mut safe_local_nets = BTreeSet::new();
 
         for &node in island {
             member_steps = member_steps.saturating_add(1);
@@ -178,11 +186,15 @@ async fn remove_redundant_loops_async(
             }
             if node < n_lands {
                 island_lands.push(node);
+                if let Some(member) = lands.get(node).and_then(|land| land.role_membership) {
+                    safe_local_nets.insert(member);
+                }
             } else if let Some(ti) = node.checked_sub(n_lands) {
                 if let Some(track) = candidate.board.tracks.get(ti) {
                     island_tracks.push(ti);
                     if added_tracks.contains(&track.id) {
                         has_added = true;
+                        safe_local_nets.extend(local_nets.copper(track.id));
                     } else {
                         has_old_track = true;
                     }
@@ -190,6 +202,7 @@ async fn remove_redundant_loops_async(
                     && let Some(via) = candidate.board.vias.get(vi)
                 {
                     island_vias.push(vi);
+                    safe_local_nets.extend(local_nets.copper(via.id));
                     if added_vias.contains(&via.id) {
                         has_added = true;
                     }
@@ -205,7 +218,8 @@ async fn remove_redundant_loops_async(
             lands: &lands,
             tracks: &candidate.board.tracks,
             vias: &candidate.board.vias,
-            local_nets: &candidate.board.local_nets,
+            local_nets,
+            safe_local_nets: &safe_local_nets,
             direct_pad_ties: &direct_pad_ties,
             island_lands: &island_lands,
             island_tracks: &island_tracks,
@@ -264,6 +278,10 @@ struct IslandOutcome {
     removed_vias: BTreeSet<Uuid>,
     kept_narrower: BTreeSet<Uuid>,
     kept_locked: BTreeSet<Uuid>,
+    /// Retention reasons found in the first pass over each block, before any removal: exactly
+    /// what applies to the restored graph when the final connectivity check cancels removals.
+    initial_kept_narrower: BTreeSet<Uuid>,
+    initial_kept_locked: BTreeSet<Uuid>,
 }
 
 /// One topological junction vertex after merging touching ports.
@@ -549,6 +567,8 @@ struct IslandContext<'a> {
     tracks: &'a [Track],
     vias: &'a [Via],
     local_nets: &'a LocalNets,
+    /// Board-local net memberships held by island items that always survive.
+    safe_local_nets: &'a BTreeSet<usize>,
     direct_pad_ties: &'a DirectPadTies,
     island_lands: &'a [usize],
     island_tracks: &'a [usize],
@@ -659,7 +679,9 @@ impl IslandContext<'_> {
         // connect their touched ports through explicit `is_added` edges rather than unioning
         // them directly, so pre-route bridge detection never merges layers through a new via
         // while the affected post-route cycle still includes the new via's bridge.
-        let index = (n_items >= PAIRWISE_BELOW).then(|| PairIndex::new(contours.iter()));
+        // Large islands build the broad phase in resumable units inside the same work budget;
+        // small islands keep the direct scan.
+        let index = if n_items >= PAIRWISE_BELOW { Some(PairIndex::new_async(&contours, WORK_CHUNK).await) } else { None };
         let mut search = Search::default();
         let mut tested = 0usize;
         let mut contact_pairs = 0usize;
@@ -920,11 +942,12 @@ impl IslandContext<'_> {
         }
 
         // Verify exact surviving-copper connectivity before publishing removals: if deleting the
-        // planned old chains would split any connected pad group (for example when a new route
-        // only touched an old track tip without touching the pad, or two pads were bridged only
-        // by a deleted track's end cap), keep the old copper on this island.
-        if n_pads > 0 && (!outcome.removed_tracks.is_empty() || !outcome.removed_vias.is_empty()) {
-            let preserves_pads = verify_surviving_pad_connectivity_async(
+        // planned old chains would split any surviving item from the copper it touched (a pad
+        // group when a new route only touched an old track tip, two pads bridged only by a
+        // deleted end cap, or an old spur whose only contact was a deleted end cap), keep the
+        // old copper on this island.
+        if !outcome.removed_tracks.is_empty() || !outcome.removed_vias.is_empty() {
+            let preserves_connectivity = verify_surviving_connectivity_async(
                 n_pads,
                 n_vias,
                 n_items,
@@ -934,8 +957,6 @@ impl IslandContext<'_> {
                 island_lands,
                 island_tracks,
                 island_vias,
-                &via_is_added,
-                &track_is_added,
                 &contours,
                 &bounds,
                 &layers,
@@ -945,8 +966,12 @@ impl IslandContext<'_> {
                 &outcome,
             )
             .await;
-            if !preserves_pads {
-                outcome = IslandOutcome::default();
+            if !preserves_connectivity {
+                // Cancel only the removals. Restoring every old chain gives back the pre-removal
+                // graph, so the retention reasons that apply are those of the first pass.
+                let initial_kept_locked = std::mem::take(&mut outcome.initial_kept_locked);
+                let initial_kept_narrower = std::mem::take(&mut outcome.initial_kept_narrower);
+                outcome = IslandOutcome { kept_locked: initial_kept_locked, kept_narrower: initial_kept_narrower, ..IslandOutcome::default() };
             }
         }
 
@@ -1086,6 +1111,7 @@ impl IslandContext<'_> {
 
         let n_cv = orig_v.len();
         let mut cv_to_local = vec![usize::MAX; n_cv];
+        let mut first_pass = true;
         loop {
             yield_unit().await;
 
@@ -1568,6 +1594,13 @@ impl IslandContext<'_> {
                 clear_local_map_async(&mut cv_to_local, &local_verts).await;
             }
 
+            // The first pass sees this block's full pre-removal graph: keep its retention reasons
+            // for the case where the final connectivity check restores every old chain.
+            if first_pass {
+                first_pass = false;
+                extend_set_async(&mut outcome.initial_kept_locked, blocked_locked.iter().copied()).await;
+                extend_set_async(&mut outcome.initial_kept_narrower, blocked_narrower.iter().copied()).await;
+            }
             if !any_removed {
                 extend_set_async(&mut outcome.kept_locked, blocked_locked).await;
                 extend_set_async(&mut outcome.kept_narrower, blocked_narrower).await;
@@ -1745,7 +1778,7 @@ impl IslandContext<'_> {
                         dst.max_width_nm = dst.max_width_nm.max(track.width_nm);
                         dst.length_nm = dst.length_nm.saturating_add(track_length_nm(track));
                         dst.min_id = dst.min_id.min(track.id);
-                        if track.locked {
+                        if self.is_protected_track(track) {
                             dst.locked_ids.push(track.id);
                         }
                     }
@@ -1856,7 +1889,7 @@ impl IslandContext<'_> {
                 max_width_nm = max_width_nm.max(track.width_nm);
                 length_nm = length_nm.saturating_add(track_length_nm(track));
                 min_id = min_id.min(track.id);
-                if track.locked {
+                if self.is_protected_track(track) {
                     locked_ids.push(track.id);
                 }
             }
@@ -1905,6 +1938,14 @@ impl IslandContext<'_> {
             all_old_bridges,
             eligible,
         }
+    }
+
+    /// Whether an old track must stay: it is locked, or it holds a board-local net assignment
+    /// that no surviving pad, via or added copper on this island carries, so deleting it could
+    /// erase the island's only `board.local_nets` membership (finalization drops the row of a
+    /// deleted object and does not move it to replacement copper).
+    fn is_protected_track(&self, track: &Track) -> bool {
+        track.locked || self.local_nets.copper(track.id).is_some_and(|member| !self.safe_local_nets.contains(&member))
     }
 
     /// Whether an old via carries a lock, explicit net assignment (including board-local nets)
@@ -2848,10 +2889,11 @@ fn test_contact_pair(
     share_layer && bi[0] <= bj[2] && bj[0] <= bi[2] && bi[1] <= bj[3] && bj[1] <= bi[3] && ci.touches(cj)
 }
 
-/// Verify that every pad group (and pad-to-added-copper group) connected before loop removal
-/// remains connected through the surviving copper after applying `outcome`.
+/// Verify that every surviving item (pad, via or track, old or added) stays in one component
+/// with every other surviving item it was connected to before loop removal, through the
+/// surviving copper after applying `outcome`.
 #[allow(clippy::too_many_arguments)]
-async fn verify_surviving_pad_connectivity_async(
+async fn verify_surviving_connectivity_async(
     n_pads: usize,
     n_vias: usize,
     n_items: usize,
@@ -2861,8 +2903,6 @@ async fn verify_surviving_pad_connectivity_async(
     island_lands: &[usize],
     island_tracks: &[usize],
     island_vias: &[usize],
-    via_is_added: &[bool],
-    track_is_added: &[bool],
     contours: &[PadContour],
     bounds: &[[f64; 4]],
     layers: &[Option<Vec<Uuid>>],
@@ -2966,15 +3006,16 @@ async fn verify_surviving_pad_connectivity_async(
         }
     }
 
-    // Every anchor (pad or added copper item) that belonged to the same connected island before
-    // loop removal must remain in the same surviving connected component.
+    // Every surviving item that belonged to the same connected group before loop removal must
+    // remain in the same surviving connected component: pads and added copper, and also old
+    // copper outside the removed cycle (a spur that touched only a deleted end cap is caught
+    // here; one the new route touches directly stays connected and does not block removal).
     let mut group_surv_root: BTreeMap<usize, usize> = BTreeMap::new();
     for item in 0..n_items {
         if item > 0 && item.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        let is_anchor = item < n_pads || is_added_item(item, n_pads, track_port_base, via_is_added, track_is_added);
-        if !is_anchor {
+        if !surviving.get(item).copied().unwrap_or(false) {
             continue;
         }
         let pre_root = post_add_item_uf.find(item);

@@ -1245,7 +1245,9 @@ connectivity and copper outside the cycle unchanged; a ring that already had two
 old paths keeps both. Loop removal keeps and reports old paths that are wider
 than the new route, contain locked copper, or contain an internal via with an
 explicit net assignment (including board-local net assignments) or a test-point
-mark. Previewing loop removals without changing the board requires both
+mark, or a segment holding the island's only board-local net assignment. Locked
+copper is reported in place of the wider-path reason when a path has both.
+Previewing loop removals without changing the board requires both
 `remove_loops: true` and `dry_run: true`, with `replacements` and `via_moves`
 omitted.
 
