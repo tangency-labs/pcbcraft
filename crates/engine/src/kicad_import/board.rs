@@ -2410,7 +2410,7 @@ mod tests {
         let [first, second] = view.zones() else { panic!("expected one zone on each copper face") };
         let stack = view.setup().unwrap();
         let layers = stack.copper_stack().map(|row| row.layer).collect::<Vec<_>>();
-        assert_eq!(BTreeSet::from([first.layer, second.layer]), BTreeSet::from([layers[0], layers[3]]));
+        assert_eq!(BTreeSet::from([first.layers[0], second.layers[0]]), BTreeSet::from([layers[0], layers[3]]));
         assert_eq!(first.net, second.net);
         assert_eq!(view.zone_net_state(first.net), "active");
         assert_eq!(first.points.len(), 4);
