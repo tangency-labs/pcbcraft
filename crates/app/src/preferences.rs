@@ -141,8 +141,8 @@ impl RouteClickModifier {
             Self::Alt => m.alt && !m.shift && !m.ctrl && !cmd_only,
             Self::AltShift => m.alt && m.shift && !m.ctrl && !cmd_only,
             Self::Command => cmd_only && !m.alt && !m.shift && !m.ctrl,
-            Self::CtrlAlt => m.ctrl && m.alt && !m.shift,
-            Self::CtrlShift => m.ctrl && m.shift && !m.alt,
+            Self::CtrlAlt => m.ctrl && m.alt && !m.shift && !cmd_only,
+            Self::CtrlShift => m.ctrl && m.shift && !m.alt && !cmd_only,
         }
     }
 

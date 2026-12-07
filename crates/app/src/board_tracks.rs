@@ -306,7 +306,7 @@ pub(super) struct State {
     merge_same_net: bool,
     pub(super) drag_policy: DragPolicy,
     preview_target: Option<(Point, bool)>,
-    snap: Option<(String, Point, RouteContact)>,
+    snap: Option<(String, Point, RouteContact, Option<(String, String)>)>,
     snap_source: Option<ViewInput>,
     retry_route: Option<Draft>,
     rules_source: Option<(BoardTarget, Option<pcbcraft_engine::board::rules::Settings>)>,
@@ -808,14 +808,14 @@ impl State {
     }
 
     fn snap_route_target(&mut self, candidate: SnapResult, pointer: Pos2, camera: &Camera, rect: Rect, layer: &str) -> SnapResult {
-        if let Some((previous_layer, at, contact)) = &self.snap
+        if let Some((previous_layer, at, contact, pad)) = &self.snap
             && previous_layer == layer
             && camera.screen(*at, rect).distance(pointer) <= SNAP_PX * 1.5
         {
-            return SnapResult { point: *at, contact: Some(contact.clone()), pad: None, mid_segment: false };
+            return SnapResult { point: *at, contact: Some(contact.clone()), pad: pad.clone(), mid_segment: false };
         }
         self.snap = (!candidate.mid_segment)
-            .then(|| candidate.contact.as_ref().map(|contact| (layer.to_owned(), candidate.point, contact.clone())))
+            .then(|| candidate.contact.as_ref().map(|contact| (layer.to_owned(), candidate.point, contact.clone(), candidate.pad.clone())))
             .flatten();
         candidate
     }
@@ -1038,15 +1038,25 @@ fn route_target(
     };
     if let Some(track) = body_match {
         let point = if snap_to_grid && track.start.y_nm == track.end.y_nm {
-            let grid_x = camera.snap(pointer, rect).x_nm;
             let lo = track.start.x_nm.min(track.end.x_nm);
             let hi = track.start.x_nm.max(track.end.x_nm);
-            Point { x_nm: grid_x.clamp(lo, hi), y_nm: track.start.y_nm }
+            let grid_x = camera.snap(pointer, rect).x_nm.clamp(lo, hi);
+            let axis_x = if (camera.screen(Point { x_nm: grid_x, y_nm: track.start.y_nm }, rect).x - pointer.x).abs() <= GRID_SNAP_PX {
+                grid_x
+            } else {
+                free.x_nm.clamp(lo, hi)
+            };
+            Point { x_nm: axis_x, y_nm: track.start.y_nm }
         } else if snap_to_grid && track.start.x_nm == track.end.x_nm {
-            let grid_y = camera.snap(pointer, rect).y_nm;
             let lo = track.start.y_nm.min(track.end.y_nm);
             let hi = track.start.y_nm.max(track.end.y_nm);
-            Point { x_nm: track.start.x_nm, y_nm: grid_y.clamp(lo, hi) }
+            let grid_y = camera.snap(pointer, rect).y_nm.clamp(lo, hi);
+            let axis_y = if (camera.screen(Point { x_nm: track.start.x_nm, y_nm: grid_y }, rect).y - pointer.y).abs() <= GRID_SNAP_PX {
+                grid_y
+            } else {
+                free.y_nm.clamp(lo, hi)
+            };
+            Point { x_nm: track.start.x_nm, y_nm: axis_y }
         } else {
             let (along, _) = pcbcraft_engine::board::movement::track_projection(free, track);
             let at = |a: i64, b: i64| a + ((b - a) as f64 * along).round() as i64;

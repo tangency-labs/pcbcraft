@@ -489,6 +489,21 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
     h.run();
     assert_eq!(h.state().session.revision(), rev_after_other);
     assert!(h.state().loop_notice.as_deref().is_some_and(|n| n.contains("No recent route")));
+
+    // Place another loop route, then Undo immediately: Undo must also invalidate last_route.
+    click_route(&mut h, pt_a);
+    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    click_route(&mut h, pt_b);
+    assert!(h.state().views.active.board.tracks.last_route.is_some());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert!(h.state().views.active.board.tracks.last_route.is_none(), "undo must invalidate last_route");
+    let rev_after_undo = h.state().session.revision();
+    h.key_press_modifiers(Modifiers::ALT, Key::L);
+    h.run();
+    assert_eq!(h.state().session.revision(), rev_after_undo);
+    assert!(h.state().loop_notice.as_deref().is_some_and(|n| n.contains("No recent route")));
 }
 
 /// Remove loops with vias OFF preserves an old via loop; ON removes the redundant internal via and span.
@@ -555,7 +570,8 @@ fn per_net_override_controls_loop_removal_and_persists() {
     let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
     let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
 
-    // 1. Automatic ON + AllowLoops override -> loop kept (e.g. power/ground ring).
+    // 1. Automatic ON + AllowLoops override -> loop kept (e.g. power/ground ring), both mid-segment
+    //    and when starting/ending on hovered pads (latched pad snap preserves net identity).
     h.state_mut().preferences.routing.auto_remove_loops = true;
     h.key_press(Key::X);
     h.run();
@@ -566,6 +582,22 @@ fn per_net_override_controls_loop_removal_and_persists() {
     assert!(
         tracks(&h).iter().any(|t| t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm == a1.x_nm && t.end.x_nm == a2.x_nm),
         "AllowLoops override must preserve old span even when Automatic is ON"
+    );
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+
+    // Hover pad a1 before clicking so pad snap latches, route below to hovered pad a2: AllowLoops must still apply.
+    h.hover_at(at(&h, a1));
+    h.run_steps(10);
+    click_route(&mut h, a1);
+    click_route(&mut h, p(a1.x_nm, 5_080_000));
+    click_route(&mut h, p(a2.x_nm, 5_080_000));
+    h.hover_at(at(&h, a2));
+    h.run_steps(10);
+    click_route(&mut h, a2);
+    assert!(
+        tracks(&h).iter().any(|t| t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm == a1.x_nm && t.end.x_nm == a2.x_nm),
+        "AllowLoops override must still apply when starting and ending on hovered pads"
     );
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
