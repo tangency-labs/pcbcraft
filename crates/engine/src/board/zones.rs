@@ -589,7 +589,9 @@ impl Session {
 
     /// Add/edit/delete zone intent atomically. Net promotion shares the creation transaction;
     /// malformed paths, foreign owners, stale requests and resource limits publish nothing.
-    pub(crate) fn edit_zone(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
+    /// Returns the new zone's ID when `pcb.add_zone` published one, otherwise `None`.
+    pub(crate) fn edit_zone(&mut self, command: &str, params: &Value) -> Result<Option<Uuid>, CommandError> {
+        let mut created = None;
         self.check_revision(params)?;
         let original = self.open_project()?;
         original.resolve_board(params["board"].as_str())?;
@@ -637,7 +639,8 @@ impl Session {
                         .map_err(|e| CommandError::InvalidParams(e.to_string()))?
                         .unwrap_or_default(),
                 };
-                return self.add_zone_to_candidate(next, draft).map(drop);
+                created = Some(self.add_zone_to_candidate(next, draft)?);
+                return Ok(created);
             } else {
                 let zones = &mut Arc::make_mut(&mut next.board).zones;
                 let id: Uuid = serde_json::from_value(params["zone"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
@@ -663,8 +666,9 @@ impl Session {
         validate(&next).map_err(CommandError::InvalidParams)?;
         if next.board != original.board || next.net_registry != original.net_registry {
             self.change(next)?;
+            return Ok(created);
         }
-        Ok(())
+        Ok(None)
     }
 }
 

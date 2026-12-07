@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod arc;
+pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub mod class_rules;
@@ -51,6 +52,7 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod placement_report;
 pub mod plane_zone;
 pub mod post_machining;
 pub mod power;

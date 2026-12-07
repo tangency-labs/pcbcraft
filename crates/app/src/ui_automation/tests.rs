@@ -1880,6 +1880,62 @@ fn named_board_defaults_use_their_existing_validation() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// The optional drill-spacing fields publish named handles, apply through the shared command,
+/// and an emptied field leaves its rule unchecked again.
+#[test]
+fn named_board_defaults_edit_optional_hole_rules() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    // Enable board values, then scroll the drill-spacing rows into view with named input.
+    let scroll = |h: &mut Harness<'_, PcbApp>, over: &str, delta_y: i64| {
+        command(h, "ui.scroll", json!({"window":0,"target":{"handle":over},"delta_x":0,"delta_y":delta_y})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+    };
+    click_handle(&mut h, &builtin);
+    scroll(&mut h, &builtin, -2000);
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:hole_")})).unwrap();
+    let names: Vec<_> = targets["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    assert!(
+        names.contains(&format!("{scope}:hole_to_hole_nm").as_str()) && names.contains(&format!("{scope}:hole_to_copper_nm").as_str()),
+        "{names:?}"
+    );
+    let (hole, copper) = (format!("{scope}:hole_to_hole_nm"), format!("{scope}:hole_to_copper_nm"));
+    replace_named_text(&mut h, &hole, "0.25 mm");
+    replace_named_text(&mut h, &copper, "0.2 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().hole_spacing;
+    assert_eq!((rules.hole_to_hole_nm, rules.hole_to_copper_nm), (Some(250_000), Some(200_000)));
+
+    click_handle(&mut h, &copper);
+    for (key, modifiers) in [("A", json!({"command":true})), ("Backspace", json!({}))] {
+        command(&mut h, "ui.key", json!({"window":0,"key":key,"modifiers":modifiers})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().hole_spacing;
+    assert_eq!((rules.hole_to_hole_nm, rules.hole_to_copper_nm), (Some(250_000), None));
+    click_handle(&mut h, "button:Cancel");
+    for _ in 0..2 {
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Rule page handles distinguish editable class fields, assignment targets and voltage owners.
 #[test]
 fn named_net_classes_create_and_assign_a_class() {

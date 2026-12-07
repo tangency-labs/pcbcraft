@@ -911,7 +911,7 @@ fn smd_geometry_and_three_terminal_mappings_are_pinned_and_persistent() {
     }
     let bytes = encode_documents(snapshot.clone()).unwrap();
     assert!(bytes.contains_key("library/footprints/basic-components/resistor-0402.r4.json"));
-    assert!(bytes.contains_key("library/footprints/basic-components/sot23.r4.json"));
+    assert!(bytes.contains_key("library/footprints/basic-components/sot23.r5.json"));
     assert!(std::str::from_utf8(&bytes[&crate::persistence::test_board_path(&bytes)]).unwrap().contains(crate::persistence::CURRENT_BOARD_FORMAT));
     assert_eq!(encode_documents(decode_documents(&bytes).unwrap()).unwrap(), bytes);
     assert_eq!(encode_documents(decode_packed(&encode_packed(snapshot.clone()).unwrap()).unwrap().project).unwrap(), bytes);
@@ -971,7 +971,7 @@ fn invalid_physical_footprints_and_mappings_are_atomic() {
     }
     assign(&mut s, &q, "sot23", json!({"1":"1","2":"2","3":"3"}));
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
-    let path = "library/footprints/basic-components/sot23.r4.json";
+    let path = "library/footprints/basic-components/sot23.r5.json";
     for (pointer, value) in [
         ("/pads/0/width_nm", json!(0)),
         ("/pads/1/number", json!("1")),
