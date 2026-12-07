@@ -177,17 +177,17 @@ fn frame_rate_readout_ignores_clicks_while_parts_catalog_is_modal() {
     assert!(h.state().parts.is_modal(), "expanded Parts Catalog must be modal");
     assert!(target(&h, "viewport:frame_rate").is_none(), "readout must not publish interactive target over modal catalog");
 
-    // Clicking where the readout sits must not toggle `frame_rate_details`.
+    // Clicking where the readout sits hits the modal backdrop (dismissing the catalog) rather than
+    // toggling `frame_rate_details`.
     h.hover_at(at);
     h.run_steps(1);
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     h.input_mut().events.extend([button(true), button(false)]);
     h.run_steps(3);
     assert!(!h.state().preferences.frame_rate_details, "modal catalog must block readout click");
+    assert!(!h.state().parts.is_modal(), "backdrop click dismisses the modal catalog");
 
-    // Closing the modal catalog restores readout interactivity.
-    click_button(&mut h, "Close Parts Catalog");
-    assert!(!h.state().parts.is_modal());
+    // With the modal catalog dismissed, readout interactivity resumes.
     assert!(target(&h, "viewport:frame_rate").is_some(), "readout becomes interactive again after closing modal");
     click_target(&mut h, "viewport:frame_rate");
     assert!(h.state().preferences.frame_rate_details);
