@@ -142,6 +142,7 @@ pub(crate) const RELATIONS_BOARD_FORMAT: &str = "pcbcraft-board/69";
 /// How the reader treats a `relations` record under board/59 through board/68: the headers
 /// that builds before board/69 wrote next to relations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "outside tests only the side EARLY_RELATION_HEADERS selects is constructed")]
 pub(crate) enum EarlyRelationHeaders {
     /// Read the board; its next save writes board/69.
     Read,
