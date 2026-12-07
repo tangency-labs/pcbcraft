@@ -1830,6 +1830,7 @@ fn dragging_a_symbol_preserves_connectivity_and_is_one_undo_step() {
 mod live_mcp {
     mod coordinate_properties;
     mod file_commands;
+    mod sheet_pins;
 
     use std::{
         thread,

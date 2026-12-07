@@ -269,7 +269,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
-    ("no_connect_check", |h| h.state_mut().inspect_no_connects()),
+    ("no_connect_check", |h| h.state_mut().run_erc()),
     ("sheet", |h| {
         let app = h.state_mut();
         app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
@@ -1184,6 +1184,166 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     h.run();
 }
 
+/// A DRC finding row is a live target scoped to its view. A named click selects and frames the
+/// reported track as a pointer click does, without editing the project; once an edit makes the
+/// result out of date the row stays listed but its target is disabled.
+#[test]
+fn named_drc_finding_selects_and_frames_its_track() {
+    use pcbcraft_engine::schematic::Point;
+    let mut h = ready();
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+    h.state_mut().browser.open = false;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let top = {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id.to_string()
+    };
+    let ends = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    let revision = h.state().session.revision();
+    // Narrower than the default minimum track width, so the check reports this one track.
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":ends,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let track = h.state().session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.state_mut().run_drc();
+    for _ in 0..1000 {
+        h.step();
+        if !h.state().views.active.board.drc.pending() {
+            break;
+        }
+    }
+    h.run();
+    assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
+    let board = h.state().views.active.board.target.unwrap().board;
+    let report = h.state().session.check_design(&json!({"board":board})).unwrap();
+    let index = report["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|finding| finding["kind"] == "track_width" && finding["items"] == json!([track.to_string()]))
+        .expect("a track width finding for the narrow track");
+    let shown = |h: &Harness<'_, PcbApp>, at: Point| {
+        let camera = &h.state().views.active.camera;
+        camera.shows(egui::Rect::from_pos(camera.screen(at, egui::Rect::ZERO)))
+    };
+    assert!(!ends.iter().any(|&end| shown(&h, end)), "the track starts outside the view");
+
+    let handle = format!("board_drc:{view}:finding:{index}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == true), "{handles}");
+    let before = h.state().session.inspect();
+    click_handle(&mut h, &handle);
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([track]));
+    assert!(ends.iter().all(|&end| shown(&h, end)), "the track is framed");
+    assert_eq!(h.state().session.inspect(), before, "selecting a finding edits nothing");
+
+    let revision = h.state().session.revision();
+    let moved = [Point { x_nm: 40_000_000, y_nm: 35_000_000 }, Point { x_nm: 45_000_000, y_nm: 35_000_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":moved,"expected_revision":revision}));
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == false), "{handles}");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap_err().contains("disabled"));
+}
+
+/// A finding over two overlapping Board Outline drawings frames both and focuses its marker
+/// whatever the selection filters say, but only an enabled Graphics filter puts the outlines in
+/// the editable selection. With Graphics off, Delete removes nothing and the status bar names
+/// the excluded filter, as a click on a filtered object does.
+#[test]
+fn named_drc_finding_honours_selection_filters_for_editing() {
+    use pcbcraft_engine::schematic::Point;
+    for graphics in [false, true] {
+        let mut h = ready();
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+        let ctx = h.ctx.clone();
+        let view = h.state().views.active.id().0;
+        h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+        h.state_mut().browser.open = false;
+        h.run();
+        let view = h.state().views.active.id().0;
+        let outline = {
+            let project = h.state().session.project().unwrap();
+            let layers = project.boards().next().unwrap().layers();
+            layers.into_iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id.to_string()
+        };
+        let square = |x: i64, y: i64| {
+            let mm = 1_000_000;
+            [(x, y), (x + 20, y), (x + 20, y + 20), (x, y + 20)].map(|(x, y)| Point { x_nm: x * mm, y_nm: y * mm })
+        };
+        let squares = [square(40, 30), square(50, 40)];
+        for points in &squares {
+            let revision = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::ADD_DRAWING, &json!({"layer":outline,"closed":true,"points":points,"expected_revision":revision}));
+            assert_eq!(h.state().message, None);
+        }
+        let drawings: std::collections::BTreeSet<_> =
+            h.state().session.project().unwrap().boards().next().unwrap().drawings().iter().map(|drawing| drawing.id).collect();
+        assert_eq!(drawings.len(), 2);
+        h.state_mut().views.active.filters.graphics = graphics;
+        h.state_mut().views.active.camera.center_on(Point { x_nm: -500_000_000, y_nm: -500_000_000 });
+        h.state_mut().run_drc();
+        for _ in 0..1000 {
+            h.step();
+            if !h.state().views.active.board.drc.pending() {
+                break;
+            }
+        }
+        h.run();
+        assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
+        let board = h.state().views.active.board.target.unwrap();
+        let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+        let mut ids: Vec<String> = drawings.iter().map(ToString::to_string).collect();
+        ids.sort();
+        let index = report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|finding| {
+                let mut items: Vec<String> = serde_json::from_value(finding["items"].clone()).unwrap_or_default();
+                items.sort();
+                finding["kind"] == "ambiguous_outline" && items == ids
+            })
+            .expect("an ambiguous outline finding naming both drawings");
+        let corners = || squares.iter().flatten().copied();
+        let shown = |h: &Harness<'_, PcbApp>, at: Point| {
+            let camera = &h.state().views.active.camera;
+            camera.shows(egui::Rect::from_pos(camera.screen(at, egui::Rect::ZERO)))
+        };
+        assert!(!corners().any(|at| shown(&h, at)), "the outlines start outside the view");
+
+        let before = h.state().session.inspect();
+        click_handle(&mut h, &format!("board_drc:{view}:finding:{index}"));
+        assert!(corners().all(|at| shown(&h, at)), "both outlines are framed");
+        let markers = h.state().views.active.board.drc.markers(Some(board));
+        assert_eq!(markers.iter().filter(|(_, focused)| *focused).count(), 1, "the finding stays highlighted");
+        assert!(markers[index].1);
+        let selected = h.state().views.active.board.drawing.selection();
+        let hint = h.state().views.active.board.filter_hint.clone();
+        if graphics {
+            assert_eq!(selected, drawings);
+            assert_eq!(hint, None);
+        } else {
+            assert!(selected.is_empty(), "{selected:?}");
+            assert_eq!(hint.as_deref(), Some("Selection filters exclude graphics"));
+        }
+        assert_eq!(h.state().session.inspect(), before, "selecting a finding edits nothing");
+
+        h.state_mut().delete_board_items();
+        h.run();
+        let left = h.state().session.project().unwrap().boards().next().unwrap().drawings().len();
+        assert_eq!(left, if graphics { 0 } else { 2 }, "Delete removes only the editable selection");
+    }
+}
+
 /// A symbol row's named Zoom to Selection action selects and frames the symbol for live
 /// automation, as the context menu does for a person, without editing the project.
 #[test]
@@ -1578,6 +1738,62 @@ fn named_board_defaults_use_their_existing_validation() {
     assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().values.clearance_nm, 350_000);
     click_handle(&mut h, "button:Cancel");
     h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The optional drill-spacing fields publish named handles, apply through the shared command,
+/// and an emptied field leaves its rule unchecked again.
+#[test]
+fn named_board_defaults_edit_optional_hole_rules() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    // Enable board values, then scroll the drill-spacing rows into view with named input.
+    let scroll = |h: &mut Harness<'_, PcbApp>, over: &str, delta_y: i64| {
+        command(h, "ui.scroll", json!({"window":0,"target":{"handle":over},"delta_x":0,"delta_y":delta_y})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+    };
+    click_handle(&mut h, &builtin);
+    scroll(&mut h, &builtin, -2000);
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:hole_")})).unwrap();
+    let names: Vec<_> = targets["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    assert!(
+        names.contains(&format!("{scope}:hole_to_hole_nm").as_str()) && names.contains(&format!("{scope}:hole_to_copper_nm").as_str()),
+        "{names:?}"
+    );
+    let (hole, copper) = (format!("{scope}:hole_to_hole_nm"), format!("{scope}:hole_to_copper_nm"));
+    replace_named_text(&mut h, &hole, "0.25 mm");
+    replace_named_text(&mut h, &copper, "0.2 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().hole_spacing;
+    assert_eq!((rules.hole_to_hole_nm, rules.hole_to_copper_nm), (Some(250_000), Some(200_000)));
+
+    click_handle(&mut h, &copper);
+    for (key, modifiers) in [("A", json!({"command":true})), ("Backspace", json!({}))] {
+        command(&mut h, "ui.key", json!({"window":0,"key":key,"modifiers":modifiers})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().hole_spacing;
+    assert_eq!((rules.hole_to_hole_nm, rules.hole_to_copper_nm), (Some(250_000), None));
+    click_handle(&mut h, "button:Cancel");
+    for _ in 0..2 {
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    }
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
@@ -2203,6 +2419,58 @@ fn named_copper_properties_follow_the_current_selection() {
         click_handle(&mut h, &format!("{scope}:lock:locked"));
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":width})).unwrap_err().contains("disabled"));
         assert_eq!(h.state().session.revision(), revision + 2);
+    }
+}
+
+/// Via protection is chosen through named Properties targets in both themes, reaches the
+/// engine as one undo step through `pcb.set_via_protection`, and stays editable on locked vias.
+#[test]
+fn named_via_protection_choice_sets_and_restores_the_board_default() {
+    use pcbcraft_engine::{ADD_VIA, INITIALIZE_BOARD_SETUP, board::via_protection::ViaProtection};
+
+    /// The authored protection of the single test board's first via.
+    fn protection(h: &Harness<'_, PcbApp>) -> Option<ViaProtection> {
+        h.state().session.project().unwrap().boards().next().unwrap().vias()[0].protection
+    }
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let session = &mut h.state_mut().session;
+        session
+            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+            .unwrap();
+        session.apply(ADD_VIA, &json!({"at":{"x_nm":2_540_000,"y_nm":20_000_000},"expected_revision":session.revision()})).unwrap();
+        let via = session.project().unwrap().boards().next().unwrap().vias()[0].id;
+        let view = h.state().views.active.id().0;
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.tracks.selected = [via].into();
+        h.run();
+        let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("copper_properties:{view}:")})).unwrap();
+        let choice = targets["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|target| target["name"].as_str())
+            .find(|name| name.ends_with(":via_protection"))
+            .unwrap()
+            .to_owned();
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &choice);
+        click_handle(&mut h, &format!("{choice}:filled_capped"));
+        assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+        assert_eq!(h.state().session.revision(), revision + 1);
+
+        let scope = choice.strip_suffix(":via_protection").unwrap();
+        click_handle(&mut h, &format!("{scope}:lock"));
+        click_handle(&mut h, &format!("{scope}:lock:locked"));
+        click_handle(&mut h, &choice);
+        click_handle(&mut h, &format!("{choice}:board_default"));
+        assert_eq!(protection(&h), None);
+        assert_eq!(h.state().session.revision(), revision + 3);
+        h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
     }
 }
 

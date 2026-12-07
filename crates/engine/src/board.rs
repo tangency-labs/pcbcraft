@@ -51,12 +51,15 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod placement_report;
 pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
 pub mod reference;
+pub mod region;
 pub(crate) mod relations;
 pub mod route;
+pub mod route_length;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
@@ -524,6 +527,8 @@ pub(crate) struct Board {
     pub(crate) tracks: Vec<track::Track>,
     /// Through vias in stable ID order, saved beside tracks.
     pub(crate) vias: Vec<track::Via>,
+    /// Protection of vias without their own value; `None` leaves them unspecified.
+    pub(crate) via_protection: Option<via_protection::ViaProtection>,
     /// Exact circular tracks; unsupported conductive consumers must refuse this board.
     pub(crate) arcs: Vec<arc::ArcTrack>,
     /// Board-owned straight via intent, never generated polygon coordinates.
@@ -554,6 +559,7 @@ impl Board {
             assembly_profiles,
             tracks,
             vias,
+            via_protection,
             arcs,
             teardrops,
             definitions,
@@ -576,6 +582,7 @@ impl Board {
             && assembly_profiles == &other.assembly_profiles
             && tracks == &other.tracks
             && vias == &other.vias
+            && via_protection == &other.via_protection
             && arcs == &other.arcs
             && teardrops == &other.teardrops
             && definitions == &other.definitions
@@ -850,3 +857,5 @@ pub(crate) fn parse_mapping(value: &Value) -> Option<BTreeMap<String, crate::lib
 
 /// Explicit via assignments and accepted physical membership projection.
 pub mod via_nets;
+/// Authored via protection (open, tented, plugged or filled) and its board default.
+pub mod via_protection;

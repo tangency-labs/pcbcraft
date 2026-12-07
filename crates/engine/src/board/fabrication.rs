@@ -14,7 +14,10 @@
 //! Openings use the pad exporter without process expansion: mask includes pads on the outer
 //! copper layer, while paste excludes through-hole pads. Rounded pad macros use circular
 //! primitives; exceptional snapped contours and obround strokes retain their existing fallbacks.
-//! Vias receive no automatic mask opening; authored mask artwork can still open them.
+//! Vias receive no automatic mask opening unless their stated protection opens that face (open
+//! vias and the uncovered face of a one-sided tent), at the via pad diameter; authored mask
+//! artwork can still open any via. A via protection schedule lists every via with a stated
+//! protection beside the drill files; see [`via_schedule`].
 //! Mounting-side pads follow the placement side; silkscreen follows the top or bottom legend.
 //! X2 aperture functions describe the emitted features without changing their geometry.
 //! Copper object attributes describe intended nets and component pins.
@@ -26,6 +29,8 @@ mod drill_chart;
 mod object_attributes;
 mod outline_view;
 mod pours;
+mod via_schedule;
+pub(super) use pours::check_island as check_pour_island;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
@@ -1006,6 +1011,11 @@ impl BoardView<'_> {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
+            for via in self.vias() {
+                if self.via_protection(via).is_some_and(|protection| protection.opens_mask(surface == Side::Back)) {
+                    gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::Material));
+                }
+            }
             for footprint in board.footprints() {
                 let Some(definition) = board.definition_for(footprint) else { continue };
                 let mounting = (surface == Side::Back) == footprint.bottom;
@@ -1087,11 +1097,11 @@ impl BoardView<'_> {
         let span = order.len();
         let drill_chart = DrillChart::new(&plated, &non_plated);
         if selection.drill() {
-            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated)? });
+            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
             if !non_plated.is_empty() {
                 files.push(Output {
                     name: format!("{base}-NPTH.drl"),
-                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated)?,
+                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
                 });
             }
         }
@@ -1100,6 +1110,9 @@ impl BoardView<'_> {
                 if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated))) {
                     files.push(Output { name: format!("{base}{suffix}"), contents });
                 }
+            }
+            if let Some(contents) = via_schedule::schedule(self, frame)? {
+                files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
         }
         if selection.assembly_layers() {
@@ -1172,8 +1185,13 @@ fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSl
     Ok(())
 }
 
+/// Decimal places of drill tool diameters (0.001 mm). Hole and slot sizes are rounded to this.
 const DRILL_DECIMALS: usize = 3;
 const DRILL_UNIT_NM: i64 = 10_i64.pow(6 - DRILL_DECIMALS as u32);
+/// Decimal places of drill and machining coordinates: whole nanometres, the same resolution as
+/// the Gerber layers (format 4.6), so a hole centre is written exactly in any output frame and
+/// stays aligned with the Gerber features cut around it (XNC 2021.11 §2.6).
+const DRILL_COORDINATE_DECIMALS: usize = 6;
 
 /// Match the through-drill tool diameter written to both Excellon and the machining schedule.
 pub(super) fn written_drill_nm(nm: i64) -> i64 {
@@ -1234,8 +1252,8 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
         let _ = writeln!(
             csv,
             "{},{},{face},{operation},{},{},{depth},{angle}",
-            mm(at.x_nm, DRILL_DECIMALS),
-            mm(at.y_nm, DRILL_DECIMALS),
+            mm(at.x_nm, DRILL_COORDINATE_DECIMALS),
+            mm(at.y_nm, DRILL_COORDINATE_DECIMALS),
             mm(r.pilot_nm, DRILL_DECIMALS),
             mm(diameter, 6)
         );
@@ -1244,11 +1262,13 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
 }
 
 /// Write one Excellon file from resolved through hits using absolute metric coordinates.
+/// Coordinates are exact nanometres (six decimals) and tool diameters are 0.001 mm, so the
+/// written hole centres do not depend on where the output origin is.
 /// Tools are sorted by diameter and hits in board coordinates, independent of the output origin.
 /// The header carries X2 file attributes as XNC standard comments (`; #@! `, XNC 2021.11 §4.1):
 /// the generating software, the shared coordinate frame of this export's Gerber layers (Gerber
 /// §5.6.5) and the file function spanning copper layers 1 to `copper_layers` (§5.6.3).
-fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: DrillHits) -> Result<String, String> {
+fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: DrillHits) -> String {
     let (description, kind, function) = match plating {
         DrillPlating::Plated => ("plated", "PLATED", format!("Plated,1,{copper_layers},PTH")),
         DrillPlating::NonPlated => ("non-plated", "NON_PLATED", format!("NonPlated,1,{copper_layers},NPTH")),
@@ -1268,23 +1288,20 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
         for [a, b] in points {
             let xy = |point| {
                 let point = frame.to_output(point);
-                format!("X{}Y{}", mm(point.x_nm, DRILL_DECIMALS), mm(point.y_nm, DRILL_DECIMALS))
+                format!("X{}Y{}", mm(point.x_nm, DRILL_COORDINATE_DECIMALS), mm(point.y_nm, DRILL_COORDINATE_DECIMALS))
             };
             let start = xy(*a);
             if a == b {
                 let _ = writeln!(text, "{start}");
             } else {
                 let end = xy(*b);
-                if start == end {
-                    return Err("A slot's routing endpoints coincide at the 0.001 mm drill output resolution.".into());
-                }
                 // Ucamco XNC 2021.11 §§3.6–3.12. Use the finished width, after plating for PTH.
                 let _ = writeln!(text, "G00{start}\nM15\nG01{end}\nM16\nG05");
             }
         }
     }
     text.push_str("M30\n");
-    Ok(text)
+    text
 }
 
 /// Pack the outputs and their `manifest.json` with fixed timestamps and Unix file metadata.

@@ -65,7 +65,6 @@ enum Action {
     Subsheet,
     Wire,
     NoConnect,
-    NoConnectCheck,
     Bus,
     Label,
     Move,
@@ -168,11 +167,11 @@ const ANALYZE: &[Group] = &[
     Group {
         title: "Electrical",
         tools: &[
-            tool(Action::Erc, "ERC", Icon::Erc, "Electrical rule checking is not available yet.", ""),
+            tool(Action::Erc, "ERC", Icon::Erc, "Run electrical rules check", ""),
             tool(Action::Rules, "Rules", Icon::Rules, "Edit net classes, assignments and board defaults.", ""),
             tool(Action::Annotate, "Annotate", Icon::Annotate, "Annotate schematic references", ""),
         ],
-        extras: &[tool(Action::NoConnectCheck, "No-connect check", Icon::Erc, "Inspect unused pins, wire ends and marker conflicts", "")],
+        extras: &[],
     },
     Group {
         title: "Reports",
@@ -216,7 +215,7 @@ impl Action {
         matches!(
             self,
             Self::NoConnect
-                | Self::NoConnectCheck
+                | Self::Erc
                 | Self::Components
                 | Self::Rules
                 | Self::Ground
@@ -261,7 +260,9 @@ impl Action {
         let schematic = app.views.active.workspace == Workspace::Schematic && !app.views.active.unavailable();
         match self {
             Self::Copy | Self::Cut | Self::Duplicate => {
-                project && schematic && (!app.views.active.schematic.selection.is_empty() || app.views.active.schematic.selected_hierarchy.is_some())
+                // A sheet pin alone gives the clipboard nothing (see `schematic_clipboard_objects`).
+                let hierarchy = app.views.active.schematic.selected_hierarchy.is_some_and(|(kind, _)| kind != crate::hierarchy::Kind::SheetPin);
+                project && schematic && (!app.views.active.schematic.selection.is_empty() || hierarchy)
             }
             Self::Paste | Self::PasteOptions => project && schematic,
             Self::Sources => true,
@@ -415,7 +416,7 @@ impl PcbApp {
             }
             Action::Wire => self.begin_wire(),
             Action::NoConnect => self.begin_no_connect(),
-            Action::NoConnectCheck => self.inspect_no_connects(),
+            Action::Erc => self.run_erc(),
             Action::Components => self.open_component_table(),
             Action::Move | Action::Rotate => {
                 if action == Action::Move
