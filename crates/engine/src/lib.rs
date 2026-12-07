@@ -47,6 +47,8 @@ pub mod sheet_text;
 pub mod sheets;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
+pub use board::assembly::bom::{BOM, EXPORT_BOM};
+pub use board::assembly::variants::{CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_POPULATION};
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
@@ -282,6 +284,14 @@ enum ParamKind {
     OutputRecipeId,
     /// Complete authored output recipe content, or null to remove it.
     OutputRecipeContent,
+    /// Stable non-nil UUID of an assembly variant; a new UUID when creating one.
+    VariantId,
+    /// An assembly variant UUID, or null for Base.
+    VariantSelection,
+    /// A BOM file format.
+    BomFormat,
+    /// Fitted choices by component ID: true, false, or null to follow Base again.
+    VariantPopulation,
     ClassRules,
     ClassSet,
     ClassId,
@@ -517,6 +527,11 @@ impl ParamKind {
             Self::ViaProtection => board::via_protection::schema(),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
+            Self::VariantId => non_nil_uuid_schema(),
+            Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
+            Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
+            Self::VariantPopulation => json!({"type":"object","minProperties":1,
+                "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
@@ -1023,6 +1038,23 @@ impl ParamKind {
             Self::ViaProtection => Err("must be open, tented_top, tented_bottom, tented, plugged, filled, filled_capped or null"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
+            Self::VariantId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
+            Self::VariantId => Err("must identify an assembly variant by non-nil UUID"),
+            Self::VariantSelection if value.is_null() || serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
+            Self::VariantSelection => Err("must be an assembly variant UUID, or null for Base"),
+            Self::BomFormat if value.as_str().is_some_and(|format| board::assembly::bom::FORMATS.contains(&format)) => Ok(()),
+            Self::BomFormat => Err("must be csv, tsv, xlsx or html"),
+            Self::VariantPopulation
+                if value.as_object().is_some_and(|choices| {
+                    !choices.is_empty()
+                        && choices.iter().all(|(component, fitted)| {
+                            (fitted.is_null() || fitted.is_boolean()) && schematic::wiring::parse_id(component, "component-").is_some()
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::VariantPopulation => Err("must map one or more component IDs to true, false or null"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
             Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
             Self::AssemblyProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -1422,6 +1454,12 @@ const UPDATE_PLAN_TOKEN: Param = Param {
     name: "plan_token",
     summary: "Opaque token returned by the current session's board-update preview",
     kind: ParamKind::Text,
+};
+const MOVE_DRY_RUN: Param = Param {
+    required: false,
+    name: "dry_run",
+    summary: "Plan and report the move, its dragged tracks and courtyard overlaps, without changing the project or history",
+    kind: ParamKind::Flag,
 };
 const LABEL_SHAPE: Param = Param {
     name: "shape",
@@ -2489,7 +2527,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_FOOTPRINT_TRANSFORM,
         title: "Move, Rotate or Flip Footprint",
-        summary: "Set one footprint's center, counterclockwise orientation and optionally its board side without changing its pad mapping. Track ends on its pads follow them; refused if the moved pads or tracks would join two nets. One undoable edit; unchanged values are a no-op.",
+        summary: "Set one footprint's center, counterclockwise orientation and optionally its board side without changing its pad mapping. Track ends on its pads follow them; refused if the moved pads or tracks would join two nets. Courtyard overlaps with neighbours are reported as warnings, not refused. One undoable edit; unchanged values are a no-op.",
         params: &[
             BOARD,
             Param { required: true, name: "footprint", summary: "Placed footprint ID from board inspection", kind: ParamKind::FootprintId },
@@ -2507,6 +2545,7 @@ const CATALOG: &[Command] = &[
                 summary: "front or back; a back footprint is mirrored and uses the back copper and technical layers. Omitted keeps the side",
                 kind: ParamKind::BoardSide,
             },
+            MOVE_DRY_RUN,
             EXPECTED_REVISION,
         ],
     },
@@ -3094,7 +3133,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ALIGN_FOOTPRINTS,
         title: "Align Footprints",
-        summary: "Align footprints by bounds, optionally to a fixed reference footprint; distribute by equal gaps with fixed outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused. One undo step.",
+        summary: "Align footprints by bounds, optionally to a fixed reference footprint; distribute by equal gaps with fixed outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused; courtyard overlaps with neighbours are reported as warnings, not refused, except by a committed exact-pitch distribution, which answers like other copper edits. One undo step.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -3112,6 +3151,7 @@ const CATALOG: &[Command] = &[
                 summary: "Fixed footprint ID for edge or center alignment only. A locked reference is allowed and is never moved, even if listed in footprints. Select at least one other footprint.",
                 kind: ParamKind::FootprintId,
             },
+            MOVE_DRY_RUN,
         ],
     },
     Command {
@@ -3554,9 +3594,69 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
-        summary: "Generate the Base per-part BOM, grouped BOM and placement CSV files of a board from one snapshot. Every part that belongs on the board is listed once, placed or not; do-not-populate parts are marked and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply. Returns each file's name and text without editing the project.",
-        params: &[BOARD],
+        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply, and for an unknown variant or one with choices for deleted parts. Returns each file's name and text without editing the project.",
+        params: &[
+            BOARD,
+            Param {
+                name: "variant",
+                required: false,
+                summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
+                kind: ParamKind::VariantSelection,
+            },
+        ],
     },
+    Command {
+        id: CREATE_VARIANT,
+        title: "Create Assembly Variant",
+        summary: "Create a named assembly variant. It is one undo step on the project; no board is needed. It starts with no choices, so every part follows Base do-not-populate until project.set_variant_population changes it. Names are 1-80 characters, unique in the project without regard to case, and never Base. A project keeps at most 128 variants.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "A new stable variant UUID chosen by the caller", kind: ParamKind::VariantId },
+            Param { name: "name", required: true, summary: "Variant name, used in its export file names", kind: ParamKind::Name },
+        ],
+    },
+    Command {
+        id: RENAME_VARIANT,
+        title: "Rename Assembly Variant",
+        summary: "Rename an assembly variant. It is one undo step; its choices and identity are unchanged.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
+            Param { name: "name", required: true, summary: "New variant name", kind: ParamKind::Name },
+        ],
+    },
+    Command {
+        id: SET_VARIANT_POPULATION,
+        title: "Set Variant Population",
+        summary: "Set which listed parts a variant fits. One undo step: true fits a part, false leaves it off, null clears the choice so the part follows Base do-not-populate again. A choice for a deleted part is kept as stale and can only be cleared. Base do-not-populate, the board and connectivity are not changed.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
+            Param {
+                name: "population",
+                required: true,
+                summary: "Object of component IDs from project inspection to true, false or null",
+                kind: ParamKind::VariantPopulation,
+            },
+        ],
+    },
+    Command {
+        id: DELETE_VARIANT,
+        title: "Delete Assembly Variant",
+        summary: "Delete an assembly variant. Its choices go with it, in one undo step.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
+        ],
+    },
+    Command {
+        id: INSPECT_VARIANTS,
+        title: "Inspect Assembly Variants",
+        summary: "List the project's assembly variants. Edits nothing. Each has its ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export.",
+        params: &[],
+    },
+    board::assembly::bom::BOM_COMMAND,
+    board::assembly::bom::EXPORT_COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -4111,6 +4211,8 @@ pub struct Project {
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
+    /// Authored assembly variants of the board, sorted by stable variant ID and shared by Undo.
+    assembly_variants: Arc<Vec<board::assembly::variants::Variant>>,
     /// Authored part groups, independent of membership.
     part_groups: Arc<part_groups::Catalog>,
     /// Explicit part-group memberships, sorted by part instance and group; stored with the instances.
@@ -4791,6 +4893,13 @@ impl Session {
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
             | SET_OUTPUT_RECIPE
+            | CREATE_VARIANT
+            | RENAME_VARIANT
+            | SET_VARIANT_POPULATION
+            | DELETE_VARIANT
+            | INSPECT_VARIANTS
+            | BOM
+            | EXPORT_BOM
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
             | SET_SILKSCREEN
@@ -4956,8 +5065,9 @@ impl Session {
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
-    /// that drag attached track ends add a bounded `dragged_tracks` report to it, and
-    /// creating board commands add the IDs they created. Circular
+    /// add bounded `dragged_tracks` and `courtyard_overlaps` reports to it, and their dry runs
+    /// answer the revision and those reports alone; creating board commands add the IDs they
+    /// created. Circular
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
@@ -5079,6 +5189,14 @@ impl Session {
         if id == EXPORT_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"assembly":self.assembly_report(params)?}));
+        }
+        if id == INSPECT_VARIANTS {
+            self.validate_project_command(id, params)?;
+            return self.inspect_variants();
+        }
+        if id == BOM || id == EXPORT_BOM {
+            self.validate_project_command(id, params)?;
+            return self.bom_report(id, params);
         }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
@@ -5242,11 +5360,12 @@ impl Session {
 
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
     /// clients that asked for none. Creating a differential pair returns the stored record in
-    /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks`, and
-    /// `pcb.place_near_pad` also returns `placement`. Wire cleanup returns
-    /// `skipped_locked_wires`. Creating board commands include the identities they created (see
-    /// [`Self::create_with_ids`]). Every other command returns the revision from [`Self::apply`].
-    /// Scope and stale-revision refusals come first, as in `execute`.
+    /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks` and
+    /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`, and a footprint-move
+    /// dry run adds `"dry_run": true`. Wire cleanup returns `skipped_locked_wires`. Creating board
+    /// commands include the identities they created (see [`Self::create_with_ids`]). Every other
+    /// command returns the revision from [`Self::apply`]. Scope and stale-revision refusals come
+    /// first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if id == wire::cleanup::CLEAN_UP {
             let revision = self.apply(id, params)?;
@@ -5266,17 +5385,16 @@ impl Session {
         }
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
-        let (dragged, placement) = self.move_footprints(id, params, |_, _, _| Ok::<(), CommandError>(()))?;
-        let mut reply = json!({"revision":self.revision,"dragged_tracks":dragged.report()});
-        if let Some(placement) = placement {
-            reply["placement"] = placement;
-        }
+        let feedback = self.move_footprints(id, params, |_, _| Ok::<(), CommandError>(()))?;
+        let mut reply = json!({"revision":self.revision});
+        feedback.add_to(&mut reply, board::transform::is_dry_run(params));
         Ok(reply)
     }
 
     /// Run a footprint move (see [`reports_dragged_tracks`]) as [`Self::execute`] answers it, the
-    /// project inspection with `dragged_tracks`, but hand that complete reply to `check_reply`
-    /// before the edit is published. A refusal from `check_reply` returns its error and leaves
+    /// project inspection with `dragged_tracks` and `courtyard_overlaps`, but hand that complete
+    /// reply to `check_reply` before the edit is published. A dry run answers without the
+    /// inspection and publishes nothing. A refusal from `check_reply` returns its error and leaves
     /// the project, revision, Undo/Redo and the observer untouched. Scope, stale-revision and
     /// move refusals come first, as in `execute`. Any other command is an invalid-params error.
     pub fn execute_footprint_move_with_reply_check<E: From<CommandError>>(
@@ -5293,64 +5411,68 @@ impl Session {
         self.move_footprints_with_inspection(id, params, check_reply)
     }
 
-    /// Build the inspection reply of a footprint move against the prospective project and let
-    /// `check_reply` accept it before publication. A no-op move checks the unchanged inspection.
-    /// `pcb.place_near_pad` adds its chosen `placement` to the reply before it is checked.
+    /// Build the reply of a footprint move against the prospective project and let `check_reply`
+    /// accept it before publication: the inspection with the move feedback (including the
+    /// `pcb.place_near_pad` placement), or for a dry run the revision, `dry_run: true` and the
+    /// feedback alone. A no-op move checks the unchanged inspection.
     fn move_footprints_with_inspection<E: From<CommandError>>(
         &mut self,
         id: &str,
         params: &Value,
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
     ) -> Result<Value, E> {
+        let dry_run = board::transform::is_dry_run(params);
         let mut reply = None;
-        self.move_footprints(id, params, |session: &Self, dragged: &board::track::DraggedTracks, placement: Option<&Value>| -> Result<(), E> {
-            let mut inspection = session.inspect();
-            inspection["dragged_tracks"] = dragged.report();
-            if let Some(placement) = placement {
-                inspection["placement"] = placement.clone();
-            }
-            check_reply(&inspection)?;
-            reply = Some(inspection);
+        self.move_footprints(id, params, |session: &Self, feedback: &board::transform::MoveFeedback| -> Result<(), E> {
+            let mut answer = if dry_run { json!({"revision":session.revision}) } else { session.inspect() };
+            feedback.add_to(&mut answer, dry_run);
+            check_reply(&answer)?;
+            reply = Some(answer);
             Ok(())
         })?;
         reply.ok_or_else(|| CommandError::Unavailable("the footprint move produced no reply".into()).into())
     }
 
-    /// Validate and plan a footprint move, show `check` the session as it would be after the
-    /// move (with the `pcb.place_near_pad` placement report, if any), then publish it and tell
-    /// the edit observer. Callers check scope and revision first.
+    /// Validate and plan a footprint move, report the dragged tracks, the courtyard overlaps
+    /// that involve a moved footprint and, for `pcb.place_near_pad`, the chosen placement, show
+    /// `check` the session as it would be after the move, then publish it and tell the edit
+    /// observer. Callers check scope and revision first.
     /// A refusal from `check` restores the session exactly (see [`Self::publish_change_checked`]).
-    /// A no-op move publishes nothing, is not reported to the observer and reports no tracks.
-    /// Returns the dragged tracks and, for `pcb.place_near_pad`, the chosen placement report.
+    /// A no-op move publishes nothing, is not reported to the observer and reports no tracks or
+    /// overlaps. A dry run (`dry_run: true`) plans, prepares and reports the move as it would be
+    /// published, then shows `check` the unchanged session and publishes nothing;
+    /// `pcb.place_near_pad` declares no `dry_run`, so catalog validation refuses one. The reported
+    /// overlaps come from the same prepared candidate that the edit publishes. Courtyard
+    /// overlaps are warnings and never refuse the move; zones are not refilled.
     fn move_footprints<E: From<CommandError>>(
         &mut self,
         id: &str,
         params: &Value,
-        check: impl FnOnce(&Self, &board::track::DraggedTracks, Option<&Value>) -> Result<(), E>,
-    ) -> Result<(board::track::DraggedTracks, Option<Value>), E> {
+        check: impl FnOnce(&Self, &board::transform::MoveFeedback) -> Result<(), E>,
+    ) -> Result<board::transform::MoveFeedback, E> {
         self.validate_project_command(id, params)?;
-        let (next, dragged, placement) = match id {
-            SET_FOOTPRINT_TRANSFORM => {
-                let (next, dragged) = self.transformed_footprint(params)?;
-                (next, dragged, None)
-            }
+        let (planned, placement) = match id {
+            SET_FOOTPRINT_TRANSFORM => (self.transformed_footprint(params)?, None),
             PLACE_NEAR_PAD => {
-                let (next, dragged, placement) = self.placed_near_pad(params)?;
-                (next, dragged, Some(placement))
+                let (planned, placement) = self.placed_near_pad(params)?;
+                (planned, Some(placement))
             }
-            _ => {
-                let (next, dragged) = self.aligned_footprints(params)?;
-                (next, dragged, None)
-            }
+            _ => (self.aligned_footprints(params)?, None),
         };
-        let Some(next) = next else {
-            check(self, &dragged, placement.as_ref())?;
-            return Ok((dragged, placement));
+        let Some(next) = planned.next else {
+            let feedback = board::transform::MoveFeedback::unchanged(planned.dragged).with_placement(placement);
+            check(self, &feedback)?;
+            return Ok(feedback);
         };
         let prepared = self.prepare_change(next)?;
-        self.publish_checked(prepared, |session| check(session, &dragged, placement.as_ref()))?;
+        let feedback = board::transform::MoveFeedback::new(&prepared.snapshot, &planned.moved, planned.dragged).with_placement(placement);
+        if board::transform::is_dry_run(params) {
+            check(self, &feedback)?;
+            return Ok(feedback);
+        }
+        self.publish_checked(prepared, |session| check(session, &feedback))?;
         self.report_committed(id, params);
-        Ok((dragged, placement))
+        Ok(feedback)
     }
 
     /// Run the shared command without building an inspection snapshot. Returns the current
@@ -5788,6 +5910,7 @@ impl Session {
                     assembly_profiles: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
+                    assembly_variants: Arc::default(),
                     part_groups: Arc::default(),
                     part_group_memberships: Arc::default(),
                     prefer_compact_part_groups: false,
@@ -5977,7 +6100,7 @@ impl Session {
             }
             PLACE_NEAR_PAD => {
                 // Published here so that `apply` alone reports the edit to the observer.
-                if let (Some(next), _, _) = self.placed_near_pad(params)? {
+                if let Some(next) = self.placed_near_pad(params)?.0.next {
                     self.change(next)?;
                 }
             }
@@ -5993,6 +6116,13 @@ impl Session {
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
+            CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,
+            INSPECT_VARIANTS => {
+                self.inspect_variants()?;
+            }
+            BOM | EXPORT_BOM => {
+                self.bom_report(id, params)?;
+            }
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
             SET_SILKSCREEN => self.set_silkscreen(params)?,
