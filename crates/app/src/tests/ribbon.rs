@@ -12,19 +12,25 @@ fn view_ribbon_buttons_have_consistent_sizes() {
             let mut h = Harness::builder().with_size(egui::vec2(width, 850.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
             h.run();
             click(&mut h, "View");
+            let panels = [("Toggle Browser", "Browser"), ("Open Parts Catalog", "Parts Catalog"), ("Toggle Net Inspector", "Nets"), ("Toggle Properties", "Properties"), ("Toggle Selection filters", "Selection filters")];
+            if width < 1000.0 {
+                // Too narrow for every group: buttons that don't fit fold into their group's drop-down.
+                for (name, label) in panels {
+                    assert!(shown_or_folded(&h, name, label), "{workspace:?} {width}: {name} is reachable");
+                }
+                continue;
+            }
             let expected = h.get_by_label("Show grid").rect().size();
-            for name in ["Toggle Browser", "Open Parts Catalog", "Toggle Net Inspector", "Toggle Properties", "Toggle Selection filters"] {
-                h.get_by_label(name).scroll_to_me();
-                h.run();
-                assert_eq!(h.get_by_label(name).rect().size(), expected, "{workspace:?} {width}: {name}");
+            // A group whose caption is wider than its buttons widens them by a fraction of a point.
+            let same = |a: egui::Vec2, b: egui::Vec2| (a - b).abs().max_elem() <= 0.5;
+            for (name, _) in panels {
+                let size = h.get_by_label(name).rect().size();
+                assert!(same(size, expected), "{workspace:?} {width}: {name} {size:?} != {expected:?}");
             }
             let last = if workspace == Workspace::Board { "View the board from below" } else { "Zoom to selection" };
-            h.get_by_label(last).scroll_to_me();
-            h.run();
             let first_button = h.get_by_label("Zoom to selection").rect();
             let last_button = h.get_by_label(last).rect();
-            assert_eq!(first_button.size(), expected);
-            assert_eq!(last_button.size(), expected);
+            assert!(same(first_button.size(), expected) && same(last_button.size(), expected));
             let center = (first_button.center().x + last_button.center().x) / 2.0;
             assert!((center - h.get_by_label("Navigate menu").rect().center().x).abs() <= 1.0);
 
@@ -201,7 +207,8 @@ fn clicks_reach_a_tool_scrolled_under_the_ribbon_edge() {
 #[test]
 fn pcb_tasks_are_grouped_on_separate_tabs() {
     let mut h = harness();
-    h.set_size(egui::vec2(1400., 900.));
+    // Wide enough that no Layout group folds into a drop-down.
+    h.set_size(egui::vec2(2000., 900.));
     resistor_with_board_at_origin(&mut h);
     click(&mut h, "Choose workspace");
     click(&mut h, "PCB Layout");
@@ -278,7 +285,7 @@ fn all_pcb_tabs_fit_compact_headers() {
             click_tab(&mut h, tab);
         }
         click(&mut h, "Layout");
-        h.get_by_label("Place vias");
+        assert!(shown_or_folded(&h, "Place vias", "Via"), "{width}: Via is on the ribbon or in a drop-down");
     }
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
@@ -555,4 +562,13 @@ fn workspace_and_ribbon_cards_share_vertical_bounds() {
             }
         }
     }
+}
+
+/// Whether the ribbon command `description` is a visible button, or is folded into a group
+/// drop-down or the » menu as `toolbar:GROUP:label` (still reachable by a named click).
+fn shown_or_folded(h: &Harness<'_, PcbApp>, description: &str, label: &str) -> bool {
+    let targets = pcbcraft_chrome::automation::targets(&h.ctx);
+    let suffix = format!(":{label}");
+    h.query_by_label(description).is_some()
+        || pcbcraft_chrome::automation::folded(&h.ctx, &targets).iter().any(|folded| folded.name.starts_with("toolbar:") && folded.name.ends_with(&suffix))
 }
