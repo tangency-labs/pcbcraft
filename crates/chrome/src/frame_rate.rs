@@ -216,7 +216,7 @@ fn slide_left_clear(mut readout: Rect, min_left: f32, covered: &[Rect], nav_bars
 /// Prefers sliding left beside right-side panes and lifting above intersecting navigation bars,
 /// re-checking covered panes after every lift. If lifting hits a wide pane, tries sliding left
 /// past the navigation bar on the bottom row. Returns `None` when no clear position exists so the
-/// readout never covers a card or navigation bar.
+/// readout never covers a card or navigation bar, and when `size` cannot fit inside `view`.
 pub fn place_readout(size: egui::Vec2, view: Rect, covered: &[Rect], nav_bars: &[Rect]) -> Option<Rect> {
     if !view.is_finite() || !view.is_positive() || !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
         return None;
@@ -225,7 +225,7 @@ pub fn place_readout(size: egui::Vec2, view: Rect, covered: &[Rect], nav_bars: &
     let min_left = view.left() + MARGIN;
     let min_top = view.top() + MARGIN;
     if initial.left() < min_left || initial.top() < min_top {
-        return is_clear(initial, covered, nav_bars).then_some(initial);
+        return (view.contains_rect(initial) && is_clear(initial, covered, nav_bars)).then_some(initial);
     }
 
     // Pass 1: preserve the preferred bottom-right / lifted-above-nav-bar placement, re-running
@@ -737,6 +737,17 @@ mod tests {
         // `paint` omits both the readout and details areas rather than overlapping a card.
         let full_cover = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 700.0));
         assert!(place_readout(size, view, &[full_cover], &[nav]).is_none());
+
+        // A view narrower than the readout cannot hold it: no placement, even with no obstacles.
+        let narrow = Rect::from_min_max(pos2(0.0, 0.0), pos2(150.0, 120.0));
+        assert!(place_readout(size, narrow, &[], &[]).is_none());
+        // A view that holds the readout but not both margins still places it inside the view.
+        let tight = Rect::from_min_max(pos2(0.0, 0.0), pos2(180.0, 120.0));
+        let tight_placed = place_readout(size, tight, &[], &[]).expect("readout fits inside tight view");
+        assert!(tight.contains_rect(tight_placed), "{tight_placed:?} inside {tight:?}");
+        // An ordinary view keeps the bottom-right placement.
+        let open = place_readout(size, view, &[], &[]).expect("clear bottom-right slot");
+        assert_eq!(open, Rect::from_min_size(pos2(1000.0 - MARGIN - 168.0, 700.0 - MARGIN - 28.0), size));
 
         let ctx = Context::default();
         crate::theme::apply(&ctx, true);
