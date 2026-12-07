@@ -319,8 +319,8 @@ pub(super) fn check_stubs(
         schematic.wires[..first_stub].iter().flat_map(|wire| wire.points.windows(2).map(|piece| (piece[0], piece[1]))).collect();
     for (offset, pin) in moved.iter().enumerate() {
         let stub = (pin.from, pin.to);
-        let through = |piece: (P, P)| common(piece, (pin.from, pin.from)).is_some();
-        let source: Vec<_> = authored.iter().copied().filter(|piece| through(*piece)).collect();
+        let source = source_pieces(&authored, pin.from, common);
+        let through = |piece: (P, P)| source.contains(&piece);
         // A point the stub reaches beyond its authored end that isn't already on its source net.
         let blocks = |point: P| {
             point != pin.from && common(stub, (point, point)).is_some() && !source.iter().any(|piece| common(*piece, (point, point)).is_some())
@@ -365,6 +365,39 @@ pub(super) fn check_stubs(
         }
     }
     Ok(())
+}
+
+/// The authored wire pieces connected to `start`: the pieces through it, then every piece that
+/// meets one already found at an end of either piece (a shared end or a T-join), so a source
+/// wire split into several pieces is followed whole. Pieces that only cross mid-segment are
+/// not joined, as in the source tool. `common` gives the closed box two pieces share.
+fn source_pieces(
+    authored: &[(pcbcraft_kicad::Point, pcbcraft_kicad::Point)],
+    start: pcbcraft_kicad::Point,
+    common: impl Fn(
+        (pcbcraft_kicad::Point, pcbcraft_kicad::Point),
+        (pcbcraft_kicad::Point, pcbcraft_kicad::Point),
+    ) -> Option<(pcbcraft_kicad::Point, pcbcraft_kicad::Point)>,
+) -> Vec<(pcbcraft_kicad::Point, pcbcraft_kicad::Point)> {
+    let touches = |piece: (pcbcraft_kicad::Point, pcbcraft_kicad::Point), point| common(piece, (point, point)).is_some();
+    let mut found = vec![false; authored.len()];
+    let mut queue: Vec<usize> = Vec::new();
+    for (index, piece) in authored.iter().enumerate() {
+        if touches(*piece, start) {
+            found[index] = true;
+            queue.push(index);
+        }
+    }
+    while let Some(index) = queue.pop() {
+        let (a, b) = authored[index];
+        for (other, piece) in authored.iter().enumerate() {
+            if !found[other] && (touches(*piece, a) || touches(*piece, b) || touches((a, b), piece.0) || touches((a, b), piece.1)) {
+                found[other] = true;
+                queue.push(other);
+            }
+        }
+    }
+    authored.iter().zip(found).filter(|(_, found)| *found).map(|(piece, _)| *piece).collect()
 }
 
 fn native_point(point: pcbcraft_kicad::Point) -> Point {

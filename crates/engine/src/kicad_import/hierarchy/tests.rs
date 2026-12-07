@@ -662,24 +662,26 @@ fn thin_sheet_symbol_stub_refuses_to_join_an_unrelated_terminal() {
     assert!(error.contains("pin \"DOWN\""), "{error}");
     assert!(error.contains("would touch a symbol pin at (15.08 mm, 25.08 mm)"), "{error}");
 
-    let wired = root(
-        r#"(symbol (lib_id "Fixture:Tap") (at 15.08 35 0) (property "Reference" "X2"))
-           (wire (pts (xy 15.08 23.81) (xy 15.08 35)))"#,
-    );
-    let imported = import_root(wired).unwrap();
-    let project = imported.project;
-    let groups = project
-        .electrical_connectivity()
-        .nets
-        .iter()
-        .filter(|net| net.len() > 1)
-        .map(|net| {
-            net.iter()
-                .map(|pin| project.reference(project.all_symbols().find(|symbol| symbol.ordinal == pin.symbol).unwrap()))
-                .collect::<BTreeSet<_>>()
-        })
-        .collect::<BTreeSet<_>>();
-    assert_eq!(groups, BTreeSet::from([BTreeSet::from(["X1".to_owned(), "X2".to_owned()])]));
+    // The pin's own wire, whole or split at X1, is the source net: the stub may run along it.
+    let wires =
+        ["(wire (pts (xy 15.08 23.81) (xy 15.08 35)))", "(wire (pts (xy 15.08 23.81) (xy 15.08 25.08))) (wire (pts (xy 15.08 25.08) (xy 15.08 35)))"];
+    for wires in wires {
+        let wired = root(&format!(r#"(symbol (lib_id "Fixture:Tap") (at 15.08 35 0) (property "Reference" "X2")) {wires}"#));
+        let imported = import_root(wired).unwrap_or_else(|error| panic!("{wires}: {error}"));
+        let project = imported.project;
+        let groups = project
+            .electrical_connectivity()
+            .nets
+            .iter()
+            .filter(|net| net.len() > 1)
+            .map(|net| {
+                net.iter()
+                    .map(|pin| project.reference(project.all_symbols().find(|symbol| symbol.ordinal == pin.symbol).unwrap()))
+                    .collect::<BTreeSet<_>>()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(groups, BTreeSet::from([BTreeSet::from(["X1".to_owned(), "X2".to_owned()])]), "{wires}");
+    }
 }
 
 /// Sheet text and text boxes that the import keeps are covered by the grown area like any other
