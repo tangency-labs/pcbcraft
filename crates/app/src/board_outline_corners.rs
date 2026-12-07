@@ -168,6 +168,14 @@ impl Edit {
         format!("outline_corners:{}", self.source.view().0)
     }
 
+    /// Window title of the dialog for its active style, also reported by `editor.inspect`.
+    pub(crate) fn title(&self) -> &'static str {
+        match self.style {
+            CornerStyle::Chamfer => "Chamfer Outline Corners",
+            CornerStyle::Fillet => "Fillet Outline Corners",
+        }
+    }
+
     /// The dialog's Cancel target reported by `editor.inspect`.
     pub(crate) fn dismiss_target(&self) -> String {
         format!("{}:cancel", self.scope())
@@ -507,10 +515,7 @@ impl PcbApp {
     pub(super) fn outline_corners_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source));
         let scope = edit.scope();
-        let title = match edit.style {
-            CornerStyle::Chamfer => "Chamfer Outline Corners",
-            CornerStyle::Fillet => "Fillet Outline Corners",
-        };
+        let title = edit.title();
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "outline_corners_dialog", title, 460.0, |ui| {
             ui.horizontal(|ui| {

@@ -1272,3 +1272,70 @@ fn chamfer_refuses_exceeding_combined_profile_vertex_limit_on_invalid_profile() 
     }
     assert_eq!(s.revision(), rev);
 }
+
+/// Run one fillet on `drawing` at the session's current revision.
+fn fillet(s: &mut Session, drawing: Uuid, radius_nm: i64, corners: &[usize], dry_run: bool) -> Result<Value, CommandError> {
+    let rev = s.revision();
+    s.execute(
+        EDIT_OUTLINE_CORNERS,
+        &json!({
+            "expected_revision": rev,
+            "drawing": drawing,
+            "style": "fillet",
+            "size_nm": radius_nm,
+            "corners": corners,
+            "dry_run": dry_run
+        }),
+    )
+}
+
+/// A self-crossing outline drawing forms no valid contour, yet its edges still block a new fillet
+/// arc that crosses them; a fillet that stays clear of it still succeeds.
+#[test]
+fn fillet_refuses_crossing_edges_of_invalid_outline_drawing() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outer = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (0, 20)]), true, None);
+    add_drawing(&mut s, layer, &mm(&[(2, 2), (6, 6), (2, 6), (6, 2)]), true, None);
+    let rev = s.revision();
+    // A 9 mm fillet around (9, 9) mm crosses the bow tie's (2, 2)-(6, 6) diagonal.
+    for dry_run in [true, false] {
+        let err = fillet(&mut s, outer, 9_000_000, &[0], dry_run).unwrap_err();
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in crossing error (dry_run={dry_run}): {err}");
+        assert!(err.to_string().contains("new arc"), "expected the new arc named in crossing error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+    fillet(&mut s, outer, 1_000_000, &[0], false).unwrap();
+    assert_eq!(drawing_points(&s, outer)[..2], [pt(0, 1), pt(1, 0)]);
+    assert_eq!(drawing_arcs(&s, outer), vec![DrawingArc { edge: 0, center: pt(1, 1), direction: Direction::Clockwise }]);
+}
+
+/// Nesting with a fillet follows the arc, not its chord: a cut-out between the chord and the arc
+/// stays inside the board, while one between the arc and the old corner would be left outside.
+#[test]
+fn fillet_nesting_follows_the_arc_not_its_chord() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outer = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (0, 20)]), true, None);
+    // A 10 mm fillet at corner 0 runs from (0, 10) to (10, 0) around (10, 10). The square
+    // (3.5, 3.5)-(4.5, 4.5) mm lies past the chord x + y = 10 yet inside the arc's disk.
+    let near = add_drawing(&mut s, layer, &[(3_500_000, 3_500_000), (4_500_000, 3_500_000), (4_500_000, 4_500_000), (3_500_000, 4_500_000)], true, None);
+    fillet(&mut s, outer, 10_000_000, &[0], true).unwrap();
+
+    // The square (0.5, 0.5)-(1.5, 1.5) mm lies between the arc and the old corner.
+    let far = add_drawing(&mut s, layer, &[(500_000, 500_000), (1_500_000, 500_000), (1_500_000, 1_500_000), (500_000, 1_500_000)], true, None);
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = fillet(&mut s, outer, 10_000_000, &[0], dry_run).unwrap_err();
+        assert!(err.to_string().contains("outside the board outline"), "expected un-nesting error (dry_run={dry_run}): {err}");
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in un-nesting error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+
+    // Without the far cut-out the fillet applies and keeps the near one enclosed.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert!(s.project().unwrap().boards().next().unwrap().drawings().iter().all(|d| d.id != far));
+    fillet(&mut s, outer, 10_000_000, &[0], false).unwrap();
+    assert_eq!(drawing_points(&s, outer)[..2], [pt(0, 10), pt(10, 0)]);
+    assert_eq!(drawing_points(&s, near)[0], Point { x_nm: 3_500_000, y_nm: 3_500_000 });
+}
