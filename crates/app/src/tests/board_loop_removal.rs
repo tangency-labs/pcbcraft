@@ -1,0 +1,680 @@
+//! Interactive PCB track loop removal, mid-segment snapping, contact-finish, and per-net override tests.
+use super::*;
+use crate::board_appearance::NetLoopOverride;
+use crate::preferences::{CustomShortcut, RouteClickModifier, ShortcutKey};
+use pcbcraft_engine::{
+    CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL,
+    board::{route::Mode, track::Track, update::INITIALIZE_BASELINE},
+    persistence::encode_documents,
+    schematic::Point,
+};
+use uuid::Uuid;
+
+fn p(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+fn at(h: &Harness<'_, PcbApp>, point: Point) -> egui::Pos2 {
+    h.state().views.active.camera.screen(point, h.get_by_label("PCB canvas").rect())
+}
+
+fn tracks(h: &Harness<'_, PcbApp>) -> Vec<Track> {
+    h.state().session.project().unwrap().boards().next().unwrap().tracks().to_vec()
+}
+
+fn vias(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::track::Via> {
+    h.state().session.project().unwrap().boards().next().unwrap().vias().to_vec()
+}
+
+fn layer_named(h: &Harness<'_, PcbApp>, name: &str) -> String {
+    h.state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.name == name)
+        .unwrap()
+        .id
+        .to_string()
+}
+
+fn click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
+    let pos = at(h, point);
+    click_canvas_at(h, pos);
+    h.run_steps(40);
+}
+
+fn click_route_with_modifiers(h: &mut Harness<'_, PcbApp>, point: Point, modifiers: Modifiers) {
+    let pos = at(h, point);
+    h.hover_at(pos);
+    h.run_steps(10);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers });
+        h.step();
+    }
+    h.run_steps(40);
+}
+
+fn right_click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
+    let pos = at(h, point);
+    h.hover_at(pos);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+}
+
+/// Build a two-layer board with two distinct nets (`net_a` connecting R1.1–R2.1 and `net_b`
+/// connecting R1.2–R2.2) and generous spacing for mid-segment routing and loop replacement.
+fn two_net_board() -> (Harness<'static, PcbApp>, (Point, Point), (Point, Point), (Uuid, Uuid)) {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for index in 0..2 {
+        let rev = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index*10_000_000,"y_nm":0,"expected_revision":rev}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"R_0603","mapping":{"1":"2","2":"1"},"x_nm":index*15_240_000,"y_nm":0,"expected_revision":rev}),
+        );
+    }
+    for terminal in ["1", "2"] {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal},"expected_revision":rev}),
+        );
+    }
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    click(&mut h, "Activate layer Top");
+
+    let target = h.state().views.active.board.target.unwrap();
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(target).unwrap();
+    let presentation = board.copper_presentation(true).unwrap();
+    let fps: Vec<_> = board.footprints().collect();
+    let pad_pos = |fp_idx: usize, num: &str| fps[fp_idx].pads.iter().find(|pad| pad.number == num).unwrap().center;
+    let pad_net = |fp_idx: usize, num: &str| {
+        let island = presentation.copper.pads.get(&(fps[fp_idx].id.clone(), num.to_owned())).copied().unwrap();
+        presentation.net_ids.get(island).copied().flatten().unwrap()
+    };
+    let a1 = pad_pos(0, "2");
+    let a2 = pad_pos(1, "2");
+    let b1 = pad_pos(0, "1");
+    let b2 = pad_pos(1, "1");
+    let net_a = pad_net(0, "2");
+    let net_b = pad_net(0, "1");
+    assert_ne!(net_a, net_b);
+    (h, (a1, a2), (b1, b2), (net_a, net_b))
+}
+
+/// Add a straight horizontal track on Top copper connecting the two `net_a` pads via a top trunk
+/// at `y_nm = -5_080_000` (giving a long clean mid-segment body to intercept and replace).
+fn add_horizontal_trunk(h: &mut Harness<'_, PcbApp>, p1: Point, p2: Point, y_nm: i64, width_nm: i64) -> Uuid {
+    let top = layer_named(h, "Top");
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": width_nm,
+            "points": [p1, p(p1.x_nm, y_nm), p(p2.x_nm, y_nm), p2],
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    tracks(h)
+        .into_iter()
+        .find(|t| t.start.y_nm == y_nm && t.end.y_nm == y_nm && t.start.x_nm != t.end.x_nm)
+        .expect("horizontal trunk track")
+        .id
+}
+
+/// While actively routing on net A, hovering near a same-net track snaps onto its mid-segment body,
+/// whereas hovering near a nearby other-net track does NOT snap onto the other-net track body.
+#[test]
+fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
+    let (mut h, (a1, a2), (b1, b2), _) = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    add_horizontal_trunk(&mut h, b1, b2, -10_160_000, 250_000);
+
+    // Disable grid snap so any exact projection onto y = -5_080_000 or y = -10_160_000 comes strictly from mid-segment snapping.
+    h.state_mut().views.active.camera.set_snap_enabled(false);
+    h.key_press(Key::X);
+    h.run();
+
+    // Start routing on net A at a1.
+    click_route(&mut h, a1);
+    assert!(h.state().views.active.board.tracks.routing());
+
+    // Hover slightly off the centerline of net A's trunk (within track width / snap margin): must snap to y = -5_080_000.
+    let mid_x = (a1.x_nm + a2.x_nm) / 2;
+    let near_same_net = p(mid_x, -5_080_000 + 80_000);
+    h.hover_at(at(&h, near_same_net));
+    h.run_steps(10);
+    let preview_same = h.state().views.active.board.tracks.preview_target_for_test();
+    assert!(
+        preview_same.is_some_and(|(pt, contacted)| contacted && pt.y_nm == -5_080_000),
+        "expected same-net mid-segment snap onto y=-5_080_000, got {preview_same:?}"
+    );
+
+    // Hover directly over net B's trunk body: must NOT snap mid-segment to net B (contacted == false).
+    let near_other_net = p(mid_x, -10_160_000 + 80_000);
+    h.hover_at(at(&h, near_other_net));
+    h.run_steps(10);
+    let preview_other = h.state().views.active.board.tracks.preview_target_for_test();
+    assert!(
+        preview_other.is_some_and(|(_, contacted)| !contacted),
+        "other-net track body must NOT snap mid-route, got {preview_other:?}"
+    );
+}
+
+/// Automatically finish on contact ON finishes immediately on same-net contact; OFF drops the
+/// vertex and continues until explicit finish; Option/Alt + Left Click places all 3 previewed
+/// sections onto a same-net contact in one click and continues routing without ending early.
+#[test]
+fn auto_finish_on_contact_and_continue_past_contact_modifier() {
+    let (mut h, (a1, a2), _, _) = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    h.state_mut().preferences.routing.auto_remove_loops = false;
+
+    // 1. Automatically finish on contact = ON (default): clicking mid-segment finishes immediately.
+    assert!(h.state().preferences.routing.auto_finish_on_contact);
+    let rev0 = h.state().session.revision();
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, p(a1.x_nm + 2_540_000, -5_080_000));
+    click_route(&mut h, p(a1.x_nm + 2_540_000, -7_620_000));
+    click_route(&mut h, p(a1.x_nm + 7_620_000, -7_620_000));
+    click_route(&mut h, p(a1.x_nm + 7_620_000, -5_080_000));
+    assert!(!h.state().views.active.board.tracks.routing(), "auto_finish_on_contact ON must finish on same-net mid-segment contact");
+    assert_eq!(h.state().session.revision(), rev0 + 1);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+
+    // 2. Automatically finish on contact = OFF: clicking same-net contact drops vertex and continues until Enter.
+    h.state_mut().preferences.routing.auto_finish_on_contact = false;
+    let rev1 = h.state().session.revision();
+    click_route(&mut h, p(a1.x_nm + 2_540_000, -5_080_000));
+    click_route(&mut h, p(a1.x_nm + 2_540_000, -7_620_000));
+    click_route(&mut h, p(a1.x_nm + 7_620_000, -7_620_000));
+    click_route(&mut h, p(a1.x_nm + 7_620_000, -5_080_000));
+    assert!(h.state().views.active.board.tracks.routing(), "auto_finish_on_contact OFF must keep routing after contact");
+    assert_eq!(h.state().session.revision(), rev1);
+    h.key_press(Key::Enter);
+    h.run_steps(40);
+    assert!(!h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().session.revision(), rev1 + 1);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+
+    // 3. Automatically finish on contact = ON + Option/Alt + Left Click places a multi-section
+    //    (3-section walkaround detour around a via obstacle) onto a same-net contact in ONE click
+    //    and keeps routing without ending early.
+    h.state_mut().preferences.routing.auto_finish_on_contact = true;
+    h.state_mut().preferences.routing.continue_past_contact_modifier = RouteClickModifier::Alt;
+    let rev_via = h.state().session.revision();
+    let mid_x = a1.x_nm + 5_080_000;
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":mid_x,"y_nm":-7_620_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev_via}),
+    );
+    let via_id = vias(&h)[0].id;
+    let target = h.state().views.active.board.target.unwrap().board;
+    let rev_lock = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via_id],"locked":true,"expected_revision":rev_lock}));
+    h.run();
+
+    let rev2 = h.state().session.revision();
+    click_route(&mut h, p(a1.x_nm + 2_540_000, -5_080_000));
+    click_route(&mut h, p(a1.x_nm + 2_540_000, -7_620_000));
+    let before_pts = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
+    let contact_pt = p(a1.x_nm + 7_620_000, -5_080_000);
+    // Hover first so walkaround plans a 3+ section detour around the locked via up to the contact.
+    h.hover_at(at(&h, contact_pt));
+    h.run_steps(60);
+    // Alt + Left Click lands ALL previewed sections onto contact_pt and continues routing!
+    click_route_with_modifiers(&mut h, contact_pt, Modifiers::ALT);
+    assert!(h.state().views.active.board.tracks.routing(), "Option/Alt + Left Click must continue routing past same-net contact");
+    assert_eq!(h.state().session.revision(), rev2, "must not auto-finish on Alt+Click");
+    let after_pts = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+    assert!(
+        after_pts.len() >= before_pts + 3,
+        "expected all previewed sections (>=3 segments) to land in one Alt+Click; before={before_pts}, after={}",
+        after_pts.len()
+    );
+    assert_eq!(after_pts.last(), Some(&contact_pt));
+    h.key_press(Key::Escape);
+    h.run();
+}
+
+/// Automatic loop removal replaces a mid-segment A->B span cleanly in ONE undo step across
+/// Walkaround, Highlight, Shove, and ShoveVias modes (preserving outer tails and displaced tracks).
+#[test]
+fn automatic_loop_removal_works_across_all_routing_modes_in_one_undo_step() {
+    for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+        let (mut h, (a1, a2), _, _) = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        assert!(h.state().views.active.board.tracks.select_mode(mode));
+        assert!(h.state().preferences.routing.auto_remove_loops);
+
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let rev0 = h.state().session.revision();
+        let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
+        let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+
+        h.key_press(Key::X);
+        h.run();
+        click_route(&mut h, pt_a);
+        click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+        click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+        click_route(&mut h, pt_b);
+
+        assert_eq!(h.state().message, None, "mode={mode:?}");
+        assert_eq!(h.state().session.revision(), rev0 + 1, "mode={mode:?} must commit as 1 undo step");
+        let after_tracks = tracks(&h);
+        // Old middle span between pt_a and pt_b along y=-5_080_000 must be gone, while outer tails survive.
+        let middle_present = after_tracks.iter().any(|t| {
+            t.start.y_nm == -5_080_000
+                && t.end.y_nm == -5_080_000
+                && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
+                && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
+                && t.start.x_nm != t.end.x_nm
+        });
+        assert!(!middle_present, "mode={mode:?}: old middle span should be removed; tracks={after_tracks:?}");
+        let has_detour = after_tracks.iter().any(|t| t.start.y_nm == -8_890_000 && t.end.y_nm == -8_890_000);
+        assert!(has_detour, "mode={mode:?}: new detour track should exist");
+        let has_left_tail = after_tracks.iter().any(|t| {
+            t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm.min(t.end.x_nm) == a1.x_nm && t.start.x_nm.max(t.end.x_nm) == pt_a.x_nm
+        });
+        let has_right_tail = after_tracks.iter().any(|t| {
+            t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm.min(t.end.x_nm) == pt_b.x_nm && t.start.x_nm.max(t.end.x_nm) == a2.x_nm
+        });
+        assert!(has_left_tail && has_right_tail, "mode={mode:?}: outer tails should survive mid-segment split");
+
+        // Single Undo restores the exact original board.
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "mode={mode:?}: single undo must restore original");
+    }
+}
+
+/// Shift+D toggles automatic loop removal live while routing; loops closed while off remain intact
+/// even after toggling Shift+D back on.
+#[test]
+fn shift_d_toggles_automatic_loop_removal_live_and_preserves_closed_loops() {
+    let (mut h, (a1, a2), _, _) = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
+    let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, pt_a);
+    // Toggle OFF mid-route via Shift+D.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+    h.run();
+    assert!(!h.state().preferences.routing.auto_remove_loops);
+    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    click_route(&mut h, pt_b);
+
+    // Old trunk AND new detour both exist (loop kept).
+    let with_loop = tracks(&h);
+    assert!(with_loop.iter().any(|t| t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm == a1.x_nm && t.end.x_nm == a2.x_nm));
+    assert!(with_loop.iter().any(|t| t.start.y_nm == -8_890_000 && t.end.y_nm == -8_890_000));
+
+    // Toggle back ON via Shift+D: previously closed loop stays intact!
+    h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+    h.run();
+    assert!(h.state().preferences.routing.auto_remove_loops);
+    assert_eq!(tracks(&h), with_loop, "toggling Shift+D back on must leave previously closed loops intact");
+}
+
+/// Modifier-during-placement removes a loop ONLY when held, working when Automatic is off globally,
+/// toggled off via Shift+D, or disabled by per-net AllowLoops override.
+#[test]
+fn modifier_during_placement_removes_loop_only_when_held() {
+    #[derive(Clone, Copy, Debug)]
+    enum OffReason {
+        Global,
+        ShiftD,
+        PerNetOverride,
+    }
+
+    for reason in [OffReason::Global, OffReason::ShiftD, OffReason::PerNetOverride] {
+        let (mut h, (a1, a2), _, (net_a, _)) = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        let board_target = h.state().views.active.board.target.unwrap();
+
+        h.state_mut().preferences.routing.modifier_loop_removal = true;
+        h.state_mut().preferences.routing.remove_loops_modifier = RouteClickModifier::AltShift;
+        match reason {
+            OffReason::Global => h.state_mut().preferences.routing.auto_remove_loops = false,
+            OffReason::ShiftD => {}
+            OffReason::PerNetOverride => {
+                h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::AllowLoops);
+            }
+        }
+
+        let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
+        let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+        h.key_press(Key::X);
+        h.run();
+        if matches!(reason, OffReason::ShiftD) {
+            h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+            h.run();
+            assert!(!h.state().preferences.routing.auto_remove_loops);
+        }
+
+        // 1. Finish WITHOUT holding the modifier -> loop is NOT removed.
+        click_route(&mut h, pt_a);
+        click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+        click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+        click_route(&mut h, pt_b);
+        assert!(
+            tracks(&h).iter().any(|t| t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm == a1.x_nm && t.end.x_nm == a2.x_nm),
+            "{reason:?}: loop must remain when modifier is not held"
+        );
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+
+        // 2. Finish WITH holding Alt+Shift -> loop IS removed in 1 undo step!
+        let rev0 = h.state().session.revision();
+        click_route(&mut h, pt_a);
+        click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+        click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+        click_route_with_modifiers(&mut h, pt_b, Modifiers::ALT | Modifiers::SHIFT);
+        assert_eq!(h.state().session.revision(), rev0 + 1, "{reason:?}: modifier loop removal must be 1 undo step");
+        let after = tracks(&h);
+        assert!(
+            !after.iter().any(|t| {
+                t.start.y_nm == -5_080_000
+                    && t.end.y_nm == -5_080_000
+                    && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
+                    && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
+                    && t.start.x_nm != t.end.x_nm
+            }),
+            "{reason:?}: modifier held must remove old middle span; tracks={after:?}"
+        );
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Post-placement shortcut calls `pcb.remove_loops` on the last route as one separate undo step
+/// (1st Undo restores old span while keeping new route; 2nd Undo removes new route), and clears /
+/// refuses with a status hint after any subsequent board edit or undo.
+#[test]
+fn post_placement_shortcut_separate_undo_step_and_invalidation() {
+    let (mut h, (a1, a2), _, _) = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    h.state_mut().preferences.routing.auto_remove_loops = false;
+    h.state_mut().preferences.routing.post_placement_loop_removal = true;
+    h.state_mut().preferences.routing.post_placement_shortcut =
+        CustomShortcut { command: false, shift: false, alt: true, key: ShortcutKey::L };
+
+    let before_route = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
+    let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, pt_a);
+    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    click_route(&mut h, pt_b);
+    let after_route = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let rev_after_route = h.state().session.revision();
+    assert!(h.state().views.active.board.tracks.last_route.is_some());
+
+    // Invoke post-placement shortcut (Alt+L): removes old middle span in a separate undo step.
+    h.key_press_modifiers(Modifiers::ALT, Key::L);
+    h.run_steps(40);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), rev_after_route + 1);
+    assert!(h.state().views.active.board.tracks.last_route.is_none());
+    let cleaned = tracks(&h);
+    assert!(!cleaned.iter().any(|t| {
+        t.start.y_nm == -5_080_000
+            && t.end.y_nm == -5_080_000
+            && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
+            && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
+            && t.start.x_nm != t.end.x_nm
+    }));
+
+    // 1st Undo restores old span while keeping the new route; 2nd Undo removes the new route.
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after_route);
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_route);
+
+    // Invoking post-placement shortcut with no eligible last route does nothing and shows a brief status hint.
+    let rev_idle = h.state().session.revision();
+    h.key_press_modifiers(Modifiers::ALT, Key::L);
+    h.run();
+    assert_eq!(h.state().session.revision(), rev_idle);
+    assert!(h.state().loop_notice.as_deref().is_some_and(|n| n.contains("No recent route")));
+
+    // Place another loop route, then make another board edit (add a via): last_route must be cleared.
+    click_route(&mut h, pt_a);
+    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    click_route(&mut h, pt_b);
+    assert!(h.state().views.active.board.tracks.last_route.is_some());
+    let rev_other = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":a1.x_nm,"y_nm":-12_700_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev_other}),
+    );
+    h.run();
+    assert!(h.state().views.active.board.tracks.last_route.is_none(), "any subsequent board edit must invalidate last_route");
+    let rev_after_other = h.state().session.revision();
+    h.key_press_modifiers(Modifiers::ALT, Key::L);
+    h.run();
+    assert_eq!(h.state().session.revision(), rev_after_other);
+    assert!(h.state().loop_notice.as_deref().is_some_and(|n| n.contains("No recent route")));
+}
+
+/// Remove loops with vias OFF preserves an old via loop; ON removes the redundant internal via and span.
+#[test]
+fn remove_loops_with_vias_controls_via_loop_removal() {
+    for remove_vias in [false, true] {
+        let (mut h, (a1, a2), _, _) = two_net_board();
+        let top = layer_named(&h, "Top");
+        let bottom = layer_named(&h, "Bottom");
+        let mid_x = a1.x_nm + 5_080_000;
+        let rev = h.state().session.revision();
+        // Existing route: a1 -> (a1.x, -5.08mm) -> (mid_x, -5.08mm) [via to Bottom] -> (a2.x, -5.08mm) [via to Top] -> a2
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({
+                "layer": top,
+                "width_nm": 250_000,
+                "points": [a1, p(a1.x_nm, -5_080_000), p(mid_x, -5_080_000), p(a2.x_nm, -5_080_000), a2],
+                "layer_changes": [{"at": 2, "layer": bottom}, {"at": 3, "layer": top}],
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": rev
+            }),
+        );
+        assert_eq!(h.state().message, None);
+        assert_eq!(vias(&h).len(), 2);
+        h.run();
+
+        h.state_mut().preferences.routing.auto_remove_loops = true;
+        h.state_mut().preferences.routing.remove_loops_with_vias = remove_vias;
+
+        h.key_press(Key::X);
+        h.run();
+        // Re-route cleanly on Top copper from a1 to a2 around the via span.
+        click_route(&mut h, a1);
+        click_route(&mut h, p(a1.x_nm, -8_890_000));
+        click_route(&mut h, p(a2.x_nm, -8_890_000));
+        click_route(&mut h, a2);
+        assert_eq!(h.state().message, None);
+
+        if remove_vias {
+            assert!(vias(&h).is_empty(), "remove_loops_with_vias=true must remove redundant internal vias");
+        } else {
+            assert_eq!(vias(&h).len(), 2, "remove_loops_with_vias=false must preserve the via loop");
+        }
+    }
+}
+
+/// Per-net override AllowLoops keeps loops on a net even when Automatic is ON, RemoveLoops removes
+/// loops on a net even when Automatic is OFF, and overrides persist through Appearance storage.
+#[test]
+fn per_net_override_controls_loop_removal_and_persists() {
+    let (mut h, (a1, a2), _, (net_a, _)) = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    let board_target = h.state().views.active.board.target.unwrap();
+
+    // Persistence round-trip.
+    h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::AllowLoops);
+    let saved = h.state().board_appearance.storage_text();
+    let restored = crate::board_appearance::Appearance::from_storage(saved);
+    assert_eq!(restored.net_loop_override(board_target, net_a), NetLoopOverride::AllowLoops);
+
+    let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
+    let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+
+    // 1. Automatic ON + AllowLoops override -> loop kept (e.g. power/ground ring).
+    h.state_mut().preferences.routing.auto_remove_loops = true;
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, pt_a);
+    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    click_route(&mut h, pt_b);
+    assert!(
+        tracks(&h).iter().any(|t| t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm == a1.x_nm && t.end.x_nm == a2.x_nm),
+        "AllowLoops override must preserve old span even when Automatic is ON"
+    );
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+
+    // 2. Automatic OFF + RemoveLoops override -> loop removed.
+    h.state_mut().preferences.routing.auto_remove_loops = false;
+    h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::RemoveLoops);
+    click_route(&mut h, pt_a);
+    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    click_route(&mut h, pt_b);
+    assert!(
+        !tracks(&h).iter().any(|t| {
+            t.start.y_nm == -5_080_000
+                && t.end.y_nm == -5_080_000
+                && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
+                && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
+                && t.start.x_nm != t.end.x_nm
+        }),
+        "RemoveLoops override must remove old span even when Automatic is OFF"
+    );
+}
+
+/// Non-blocking status notice appears when `kept_narrower` or `kept_locked` preserves an old loop.
+#[test]
+fn status_notice_reports_kept_narrower_and_kept_locked() {
+    // 1. kept_narrower: existing trunk is 500um, new route is 250um.
+    {
+        let (mut h, (a1, a2), _, _) = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 500_000);
+        h.state_mut().views.active.board.tracks.select_width(250_000);
+        let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
+        let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+        h.key_press(Key::X);
+        h.run();
+        click_route(&mut h, pt_a);
+        click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+        click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+        click_route(&mut h, pt_b);
+        assert_eq!(h.state().message, None);
+        assert!(
+            h.state().loop_notice.as_deref().is_some_and(|n| n.contains("narrower")),
+            "expected narrower loop preservation notice, got {:?}",
+            h.state().loop_notice
+        );
+    }
+
+    // 2. kept_locked: existing trunk is locked.
+    {
+        let (mut h, (a1, a2), _, _) = two_net_board();
+        let trunk = add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        let board = h.state().views.active.board.target.unwrap().board;
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":board,"tracks":[trunk],"locked":true,"expected_revision":rev}));
+        h.run();
+        let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
+        let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+        h.key_press(Key::X);
+        h.run();
+        click_route(&mut h, pt_a);
+        click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+        click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+        click_route(&mut h, pt_b);
+        assert_eq!(h.state().message, None);
+        assert!(
+            h.state().loop_notice.as_deref().is_some_and(|n| n.contains("locked")),
+            "expected locked loop preservation notice, got {:?}",
+            h.state().loop_notice
+        );
+    }
+}
+
+/// Active route context menu and Router Settings panel provide quick toggles for Remove loops
+/// and Remove loops with vias.
+#[test]
+fn route_context_menu_and_router_settings_toggle_loop_removal() {
+    let (mut h, (a1, a2), _, _) = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+
+    // Route context menu quick toggles.
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, p(a1.x_nm + 2_540_000, -8_890_000));
+    click(&mut h, "Remove loops");
+    assert!(!h.state().preferences.routing.auto_remove_loops);
+    right_click_route(&mut h, p(a1.x_nm + 2_540_000, -8_890_000));
+    click(&mut h, "Remove loops");
+    assert!(h.state().preferences.routing.auto_remove_loops);
+    right_click_route(&mut h, p(a1.x_nm + 2_540_000, -8_890_000));
+    click(&mut h, "Remove loops with vias");
+    assert!(!h.state().preferences.routing.remove_loops_with_vias);
+    h.key_press(Key::Escape);
+    h.run();
+
+    // Router Settings panel quick toggles.
+    h.state_mut().views.active.board.router_settings_open = true;
+    h.run();
+    h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops (Shift+D)").click();
+    h.run();
+    assert!(!h.state().preferences.routing.auto_remove_loops);
+    h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops (Shift+D)").click();
+    h.run();
+    assert!(h.state().preferences.routing.auto_remove_loops);
+    h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").click();
+    h.run();
+    assert!(h.state().preferences.routing.remove_loops_with_vias);
+}

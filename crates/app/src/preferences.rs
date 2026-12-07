@@ -1743,4 +1743,109 @@ mod tests {
         assert_eq!(Preferences::parse(r#"{"language":"unknown-lang"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"theme":"Light","language":123}"#), Preferences::default());
     }
+
+    #[test]
+    fn routing_preferences_round_trip_and_sanitize_modifier_collisions() {
+        let defaults = Preferences::default();
+        assert!(defaults.routing.auto_finish_on_contact);
+        assert_eq!(defaults.routing.continue_past_contact_modifier, RouteClickModifier::Alt);
+        assert!(defaults.routing.auto_remove_loops);
+        assert!(!defaults.routing.modifier_loop_removal);
+        assert_eq!(defaults.routing.remove_loops_modifier, RouteClickModifier::AltShift);
+        assert!(!defaults.routing.post_placement_loop_removal);
+        assert_eq!(defaults.routing.post_placement_shortcut, CustomShortcut::default());
+        assert!(defaults.routing.remove_loops_with_vias);
+
+        let mut custom = Preferences {
+            routing: RoutingPreferences {
+                auto_finish_on_contact: false,
+                continue_past_contact_modifier: RouteClickModifier::Command,
+                auto_remove_loops: false,
+                modifier_loop_removal: true,
+                remove_loops_modifier: RouteClickModifier::Alt,
+                post_placement_loop_removal: true,
+                post_placement_shortcut: CustomShortcut { command: true, shift: true, alt: false, key: ShortcutKey::K },
+                remove_loops_with_vias: false,
+            },
+            ..Preferences::default()
+        };
+        assert_eq!(Preferences::parse(&custom.to_text()).routing, custom.routing);
+
+        // Collision prevention: setting one modifier to match the other rejects the collision,
+        // and deserializing a hand-edited collision auto-sanitizes to a non-colliding fallback.
+        assert!(!custom.routing.set_remove_loops_modifier(RouteClickModifier::Command));
+        assert_eq!(custom.routing.remove_loops_modifier, RouteClickModifier::Alt);
+        let colliding = r#"{"routing":{"continue_past_contact_modifier":"alt","remove_loops_modifier":"alt"}}"#;
+        let sanitized = Preferences::parse(colliding);
+        assert!(!sanitized.routing.modifier_collision());
+        assert_ne!(sanitized.routing.continue_past_contact_modifier, sanitized.routing.remove_loops_modifier);
+    }
+
+    #[test]
+    fn pcb_editor_loop_checkboxes_stay_editable_and_gate_remove_vias() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        struct Host {
+            window: PreferencesWindow,
+            preferences: Preferences,
+            library: crate::placement_filters::Settings,
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant: crate::assistant::Assistant,
+        }
+        let preferences = Preferences::default();
+        let host = Host {
+            window: PreferencesWindow::at_pcb_editor(preferences),
+            preferences,
+            library: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant: Default::default(),
+        };
+        let mut h = Harness::builder()
+            .with_context_setup(pcbcraft_chrome::install)
+            .with_size(egui::vec2(1000., 760.))
+            .build_state(
+                |ctx, host: &mut Host| {
+                    let shortcuts = crate::shortcut_list(ctx, host.preferences.navigation, host.preferences.routing);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &[], &mut host.assistant);
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &[]);
+                },
+                host,
+            );
+        h.run();
+
+        // All three loop-removal checkboxes must remain enabled/editable even when Automatic is ON.
+        let auto = h.get_by_role_and_label(egui::Role::CheckBox, "Automatic loop removal");
+        let modifier = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops when holding modifier during placement");
+        let post = h.get_by_role_and_label(egui::Role::CheckBox, "Post-placement \"Remove loops from last route\" shortcut");
+        let vias = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+        assert!(!auto.accesskit_node().is_disabled());
+        assert!(!modifier.accesskit_node().is_disabled());
+        assert!(!post.accesskit_node().is_disabled());
+        assert!(!vias.accesskit_node().is_disabled());
+
+        // Turn Automatic OFF: all three remain editable, and Remove loops with vias disables once all three are off.
+        h.get_by_role_and_label(egui::Role::CheckBox, "Automatic loop removal").click();
+        h.run();
+        assert!(!h.state().preferences.routing.auto_remove_loops);
+        assert!(h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").accesskit_node().is_disabled());
+
+        // Enabling ONLY modifier re-enables Remove loops with vias.
+        h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops when holding modifier during placement").click();
+        h.run();
+        assert!(h.state().preferences.routing.modifier_loop_removal);
+        assert!(!h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").accesskit_node().is_disabled());
+
+        // Disabling modifier and enabling ONLY post-placement also enables Remove loops with vias.
+        h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops when holding modifier during placement").click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::CheckBox, "Post-placement \"Remove loops from last route\" shortcut").click();
+        h.run();
+        assert!(h.state().preferences.routing.post_placement_loop_removal);
+        assert!(!h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").accesskit_node().is_disabled());
+    }
 }
