@@ -521,7 +521,7 @@ on no-op save. The format-15 board extension provides an explicit version for
 placed overrides.
 
 Slot-bearing editor drafts use `pcbcraft-library-item/4`, or `/13` when they also
-record courtyard height content. Schematic and board
+record a courtyard height band or `courtyard_required: true`. Schematic and board
 clipboard envelopes carrying slots use `pcbcraft-clipboard/7` and `/8`
 respectively. With device supply ranges in the same fragment, they use `/10`
 and `/11`. These checks follow the actual slot geometry in the pinned definition.
