@@ -458,7 +458,7 @@ show both, or hide Value to show only the part number.
 
 Through MCP, set the field with `part.set_fields`, then show it with
 `schematic.set_symbol_fields`, passing the `revision` from the first reply as
-`expected_revision` (if the field already held the number, the first edit changes
+`expected_revision` (42 here; if the field already held the number, the first edit changes
 nothing and the revision stays the same):
 
 ```json
@@ -466,7 +466,7 @@ nothing and the revision stays the same):
 ```
 
 ```json
-{"symbol":"symbol-7","field_layout":{"value":{"offset":{"x_nm":0,"y_nm":2540000},"visible":false,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000},"manufacturer_part_number":{"offset":{"x_nm":0,"y_nm":2540000},"visible":true,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000}},"expected_revision":<revision from the first reply>}
+{"symbol":"symbol-7","field_layout":{"value":{"offset":{"x_nm":0,"y_nm":2540000},"visible":false,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000},"manufacturer_part_number":{"offset":{"x_nm":0,"y_nm":2540000},"visible":true,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000}},"expected_revision":42}
 ```
 
 `field_layout` replaces the unit's whole appearance map, so start from the
