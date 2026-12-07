@@ -116,13 +116,54 @@ pub struct Remote {
     token: Token,
     wait: Duration,
     /// The editor's catalog as last discovered, revalidated by revision before every use.
-    catalog: Option<CachedCatalog>,
+    catalog: CatalogCache,
 }
 
 /// A discovered live catalog and the session scope it was read under.
+#[derive(Debug)]
 struct CachedCatalog {
     catalog: Arc<Catalog>,
     scope: Option<pcbcraft_engine::SessionScope>,
+}
+
+/// The live bridge's catalog cache: at most one catalog, for one session scope, revalidated with
+/// the editor by `catalog_revision` before every use.
+#[derive(Debug, Default)]
+pub(crate) struct CatalogCache {
+    entry: Option<CachedCatalog>,
+}
+
+impl CatalogCache {
+    /// The catalog for `scope`. `discover` sends `engine.commands` with the given params and
+    /// returns the editor's whole reply. A cached catalog read under the same scope is offered as
+    /// `if_none_match` and reused only when the editor answers unchanged for exactly its revision;
+    /// a catalog read under another scope is dropped unoffered. A whole catalog in the reply (a new
+    /// revision, or an older editor that ignores `if_none_match`) replaces the cache, and an
+    /// unchanged answer for any other revision triggers one whole discovery. The entry is taken out
+    /// before the request, so a failed or lost request (the connection changed or dropped) leaves
+    /// nothing cached.
+    pub(crate) fn get(
+        &mut self,
+        scope: Option<pcbcraft_engine::SessionScope>,
+        mut discover: impl FnMut(Value) -> Result<Value, Failure>,
+    ) -> Result<Arc<Catalog>, Failure> {
+        let known = self.entry.take().filter(|cached| cached.scope == scope).map(|cached| cached.catalog);
+        let params = known.as_ref().map_or_else(|| json!({}), |known| json!({IF_NONE_MATCH: known.revision()}));
+        let mut reply = discover(params)?;
+        let result = reply["result"].take();
+        let catalog = match known {
+            Some(known) if result["unchanged"] == true && result["catalog_revision"] == known.revision() => known,
+            _ if result.is_array() => Arc::new(Catalog::new(result, discovery_metadata(&mut reply))),
+            // Unchanged for a revision this cache does not hold: discover the whole catalog.
+            _ => {
+                let mut reply = discover(json!({}))?;
+                let metadata = discovery_metadata(&mut reply);
+                Arc::new(Catalog::new(reply["result"].take(), metadata))
+            }
+        };
+        self.entry = Some(CachedCatalog { catalog: Arc::clone(&catalog), scope });
+        Ok(catalog)
+    }
 }
 
 /// The `engine.commands` parameter naming the catalog revision a client already holds. An editor
@@ -165,7 +206,7 @@ impl Remote {
         if port == 0 {
             return Err("the editor port must be nonzero".to_owned());
         }
-        Ok(Self { port, token: Token::parse(token).map_err(|error| error.to_string())?, wait: TIMEOUT, catalog: None })
+        Ok(Self { port, token: Token::parse(token).map_err(|error| error.to_string())?, wait: TIMEOUT, catalog: CatalogCache::default() })
     }
 
     /// Read the credential from a token file the editor wrote (the in-app chat's bridge), so it
@@ -259,22 +300,10 @@ impl Backend for Remote {
     /// or drops the cache, so a stale descriptor is never served.
     fn catalog(&mut self) -> Result<Arc<Catalog>, Failure> {
         let scope = self.scope();
-        // Taken out first: a failed request below leaves no cache behind.
-        let known = self.catalog.take().filter(|cached| cached.scope == scope).map(|cached| cached.catalog);
-        let params = known.as_ref().map_or_else(|| json!({}), |known| json!({IF_NONE_MATCH: known.revision()}));
-        let mut reply = self.request("engine.commands", params)?;
-        let result = reply["result"].take();
-        let catalog = match known {
-            Some(known) if result["unchanged"] == true && result["catalog_revision"] == known.revision() => known,
-            _ if result.is_array() => Arc::new(Catalog::new(result, discovery_metadata(&mut reply))),
-            // Unchanged for a revision this bridge does not hold: discover the whole catalog.
-            _ => {
-                let (commands, metadata) = self.command_catalog()?;
-                Arc::new(Catalog::new(commands, metadata))
-            }
-        };
-        self.catalog = Some(CachedCatalog { catalog: Arc::clone(&catalog), scope });
-        Ok(catalog)
+        let mut cache = std::mem::take(&mut self.catalog);
+        let catalog = cache.get(scope, |params| self.request("engine.commands", params));
+        self.catalog = cache;
+        catalog
     }
 
     /// A headless-only command is refused here, before a request that may be too large for the

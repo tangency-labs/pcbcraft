@@ -215,3 +215,66 @@ fn remote_bridge_caches_the_catalog_by_revision_and_drops_it_with_the_connection
     assert_eq!(refreshed["structuredContent"]["error"]["code"], "unknown_command", "{refreshed}");
     peer.join().unwrap();
 }
+
+/// The bridge's cache never crosses a session scope or a lost connection: a catalog read under
+/// one scope is never offered or served under another, and a failed discovery leaves nothing
+/// cached, so the next call discovers the whole catalog again. Within one scope an unchanged
+/// answer reuses the very same built catalog.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_catalog_cache_is_dropped_on_a_scope_change_and_on_a_lost_connection() {
+    use crate::{
+        Failure,
+        live::{CatalogCache, unchanged_catalog},
+    };
+    use pcbcraft_engine::error_codes::ErrorCode;
+    use std::sync::Arc;
+
+    let commands = json!([{"id": "project.new", "summary": "Create a project."}, {"id": "view.fit", "summary": "Fit the view."}]);
+    let revision = catalog_revision(commands.as_array().unwrap());
+    let meta = json!({"command_api_version": 1, "capabilities": ["command_api"]});
+    let mut sent = Vec::new();
+    let mut editor = |params: Value| -> Result<Value, Failure> {
+        sent.push(params.clone());
+        Ok(match params["if_none_match"].as_str() {
+            Some(known) if known == revision => json!({"result": unchanged_catalog(known), "command_api": meta}),
+            _ => json!({"result": commands, "command_api": meta}),
+        })
+    };
+    let mut cache = CatalogCache::default();
+
+    let unscoped = cache.get(None, &mut editor).unwrap();
+    assert_eq!(unscoped.commands(), commands.as_array().unwrap().as_slice());
+    let reused = cache.get(None, &mut editor).unwrap();
+    assert!(Arc::ptr_eq(&unscoped, &reused), "an unchanged revision reuses the built catalog");
+    // Another scope: the cached catalog is neither offered nor served; a new one is built.
+    let read_only = cache.get(Some(SessionScope::ReadOnly), &mut editor).unwrap();
+    assert!(!Arc::ptr_eq(&unscoped, &read_only));
+    let read_only_again = cache.get(Some(SessionScope::ReadOnly), &mut editor).unwrap();
+    assert!(Arc::ptr_eq(&read_only, &read_only_again));
+    let edit = cache.get(Some(SessionScope::Edit), &mut editor).unwrap();
+    assert!(!Arc::ptr_eq(&read_only, &edit));
+    let back = cache.get(None, &mut editor).unwrap();
+    assert!(!Arc::ptr_eq(&edit, &back) && !Arc::ptr_eq(&unscoped, &back));
+    drop(editor);
+    let known = json!({"if_none_match": revision});
+    assert_eq!(sent, vec![json!({}), known.clone(), json!({}), known.clone(), json!({}), json!({})]);
+
+    // A lost connection fails the call and drops the cache; the next call starts afresh.
+    let mut sent = Vec::new();
+    let mut editor = |params: Value, lost: bool| -> Result<Value, Failure> {
+        sent.push(params);
+        if lost {
+            Err(Failure::new(ErrorCode::NoReply, "lost"))
+        } else {
+            Ok(json!({"result": commands, "command_api": meta}))
+        }
+    };
+    let mut cache = CatalogCache::default();
+    let first = cache.get(None, |params| editor(params, false)).unwrap();
+    assert!(cache.get(None, |params| editor(params, true)).is_err());
+    let after = cache.get(None, |params| editor(params, false)).unwrap();
+    assert!(!Arc::ptr_eq(&first, &after));
+    assert_eq!(after.revision(), revision);
+    assert_eq!(sent, vec![json!({}), known, json!({})]);
+}
