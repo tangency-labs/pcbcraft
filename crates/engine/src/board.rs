@@ -56,6 +56,7 @@ mod pair_index;
 pub mod placement_report;
 pub mod post_machining;
 pub mod power;
+pub mod projection;
 pub mod ratsnest;
 pub mod reference;
 pub mod region;

@@ -2777,6 +2777,47 @@ fn footprint_assignment_is_discoverable_and_separate_from_placement() {
     );
     assert_eq!(stale["isError"], true);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), body(&placed));
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({"board_view":"compatibility"}))), body(&placed));
+}
+
+/// `inspect_project` places footprints under the addressed board on request, without the
+/// compatibility copy; an unknown `board_view` is refused rather than falling back.
+#[test]
+fn inspect_project_board_view_moves_footprints_to_the_addressed_board() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT};
+    let mut s = server();
+    call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}}));
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    let component = before["project"]["components"][0]["id"].clone();
+    let package = before["footprint_catalog"].as_array().unwrap().iter().find(|p| p["id"] == "resistor-0402").unwrap();
+    call(
+        &mut s,
+        "execute",
+        json!({"command":ASSIGN_FOOTPRINT,"params":{
+        "component":component,"library":package["library"],"definition":package["id"],"definition_revision":package["revision"],
+        "mapping":{"1":"1","2":"2"},"expected_revision":2}}),
+    );
+    let placed = body(&call(
+        &mut s,
+        "execute",
+        json!({"command":PLACE_ASSIGNED_FOOTPRINT,"params":{"component":component,"x_nm":0,"y_nm":0,"expected_revision":3}}),
+    ));
+    let footprints = &placed["project"]["board"]["footprints"];
+    assert_eq!(footprints.as_array().unwrap().len(), 1);
+    assert!(placed["project"]["boards"][0].get("footprints").is_none());
+
+    let boards = body(&call(&mut s, "inspect_project", json!({"board_view":"boards"})));
+    assert_eq!(&boards["project"]["boards"][0]["footprints"], footprints);
+    assert!(boards["project"]["board"].get("footprints").is_none());
+    assert_eq!(boards["project"]["board"]["assignments"], placed["project"]["board"]["assignments"]);
+    let both = body(&call(&mut s, "inspect_project", json!({"board_view":"both"})));
+    assert_eq!(&both["project"]["boards"][0]["footprints"], footprints);
+    assert_eq!(&both["project"]["board"]["footprints"], footprints);
+
+    let refused = call(&mut s, "inspect_project", json!({"board_view":"board"}));
+    assert_eq!(refused["isError"], true);
+    assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params");
 }
 
 /// Headless clients start schematic-only and create the same addressed board as the GUI.

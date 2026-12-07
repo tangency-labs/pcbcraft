@@ -4990,13 +4990,25 @@ impl Session {
     /// coordinates. Editable board drawings and the assembled fabrication profile are separate.
     /// Each board's `tracks`, `arcs` and `vias` report their resolved `net`, `net_status` and
     /// `connected_to_pad` from one shared copper island pass; see `BoardView::inspect_routed`.
+    /// Placed footprints appear under the `project.board` compatibility view; see
+    /// [`Self::inspect_projected`] for the board-addressed `project.boards[]` view.
     pub fn inspect(&self) -> Value {
+        self.inspect_projected(board::projection::BoardProjection::default())
+    }
+
+    /// Inspect as [`Self::inspect`], placing footprints as `projection` selects: under
+    /// `project.board` (the default), under each `project.boards[]` entry without the
+    /// compatibility copy, or under both. Every other field is the same for each projection.
+    pub fn inspect_projected(&self, projection: board::projection::BoardProjection) -> Value {
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| { let routed = board.inspect_routed(); json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})}).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| { let routed = board.inspect_routed(); let mut entry = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
+                    if projection.in_boards() { entry["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
+                    entry
+                }).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -5018,7 +5030,8 @@ impl Session {
                 };
             }
             if p.board.baseline.is_some() || !p.board.assignments.is_empty() || p.board.setup.is_some() || p.board.silkscreen.is_some() || p.board.outline.is_some() || p.board.drawings.is_some() || !p.board.footprints().is_empty() {
-                inspected["board"] = json!({"id":p.board_target().map(|target|target.board), "footprints": p.board.footprints().iter().map(|footprint| footprint.inspect(p)).collect::<Vec<_>>()});
+                inspected["board"] = json!({"id":p.board_target().map(|target|target.board)});
+                if projection.in_compatibility() { inspected["board"]["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
                 inspected["board"]["assignments"] = json!(p.footprint_assignments());
                 if let Some(board) = p.board_target().and_then(|target|p.board_view(target)) {
                     inspected["board"]["netlist"] = board.inspect_netlist();
