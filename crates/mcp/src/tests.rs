@@ -846,8 +846,9 @@ fn drawing_arc_wire_refuses_duplicate_members_without_editing() {
         "closed":false,"expected_revision":opened["revision"]}}),
     );
     assert_ne!(initial["isError"], true, "{initial}");
-    let before = body(&initial);
+    let before = body(&call(&mut server, "inspect_project", json!({})));
     let drawing = &before["project"]["boards"][0]["drawings"][0]["id"];
+    assert_eq!(&body(&initial)["drawing_id"], drawing);
     let bytes = encode_documents(session.borrow().snapshot().unwrap()).unwrap();
     let reply = |server: &mut Server, wire: &str| serde_json::from_str::<Value>(&server.handle_line(wire).unwrap()).unwrap();
     for (command, identity_key, id) in [(ADD_DRAWING, "layer", layer), (SET_DRAWING, "drawing", drawing)] {
