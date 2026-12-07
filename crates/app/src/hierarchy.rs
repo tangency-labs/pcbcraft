@@ -1002,7 +1002,7 @@ mod tests {
         let themed = Tokens::get().accent;
         assert_ne!(themed, plain, "the test needs a theme with its own accent");
         let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
-        let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0 };
+        let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0, held: false };
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
             paint(ui.painter(), rect, &Camera::default(), &project, Some(&tool), Some(rect.center()), None);
