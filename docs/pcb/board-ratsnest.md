@@ -83,8 +83,8 @@ same placement always gives the same report.
 Crossings are found with a sweep over X that keeps the airwires still in reach ordered
 by their lowest Y, so airwires with disjoint Y ranges are not compared. The sweep
 examines at most 20,000,000 candidate pairs, counting every pair it looks at, including
-pairs whose boxes turn out not to overlap. If it reaches that limit, it stops and the
-report still returns: `crossings_complete` is `false`, `crossings_incomplete_reason`
+pairs whose boxes turn out not to overlap. If another candidate remains after that
+many, it stops there and the report still returns: `crossings_complete` is `false`, `crossings_incomplete_reason`
 says why, and `crossings`, per-net crossings and `crossing_net_pairs` are lower bounds.
 Airwire counts, lengths and the other lists stay exact. Otherwise `crossings_complete`
 is `true` and `crossings_incomplete_reason` is `null`.
@@ -92,11 +92,12 @@ is `true` and `crossings_incomplete_reason` is `null`.
 A board without accepted connectivity is refused as `unavailable`; it needs an
 [accepted baseline](single-board-update.md), and narrowing with `footprints` does not
 help there.
-If the sweep finds crossings between more than 65,536 pairs of nets before it reaches
-the candidate limit above, the report is refused as `cap_exceeded` with no partial
-totals; when the candidate limit is reached first, the report returns as described
-above instead. Narrow a `cap_exceeded` board with `footprints`, which also lowers the
-number of candidate pairs.
+If one of the candidates the sweep examines adds a crossing between a 65,537th pair of
+nets, the report is refused as `cap_exceeded` with no partial totals; if the sweep
+stops at the candidate limit first, the report returns as described above instead.
+`footprints` is applied before the sweep, so it helps with either limit only when it
+leaves out enough airwires: selecting a footprint that every airwire touches keeps
+them all.
 The report does not cover per net class totals, decoupling distances or a dry-run
 move; compare two placements by running it before and after a move.
 
