@@ -1684,9 +1684,10 @@ was incorporated. Existing passive/LED/package notices remain with the pinned
 records. Project documents and archives are generated through shared native
 commands and production codecs; the tests independently state the intended nets.
 
-The revised SOT-23 body outline and sensor-node SOT-563 pin-one mark are original
-PCBcraft silkscreen drawings under MIT OR Apache-2.0. Both revisions retain the
-previous land geometry and its source notices.
+The revised SOT-23 body outline and the SOT-563 pin-one mark, in the sensor-node
+library and in Basic components revision 2, are original PCBcraft silkscreen
+drawings under MIT OR Apache-2.0. These revisions retain the previous land
+geometry and its source notices.
 
 The ferrite bead redraw follows @travle1's further visual feedback. Its tilted
 rectangular outline and leads ending at the body follow the schematic convention
