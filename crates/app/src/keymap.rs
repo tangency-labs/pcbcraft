@@ -195,6 +195,13 @@ pub fn inactive_in_definition_editors() -> Vec<&'static str> {
         .collect()
 }
 
+/// Action ids of every workspace-scoped editor (Schematic, Board, Library editor), which cannot
+/// run in a workspace without such an editor (3D Render, Parts Library catalog). Passed as the
+/// ignore list there so their bindings never block a modifier-tolerant application shortcut.
+pub fn inactive_outside_editors() -> Vec<&'static str> {
+    SHORTCUTS.iter().filter(|spec| spec.scope != Scope::Everywhere).map(|spec| spec.id).collect()
+}
+
 /// Editable action ids that a Symbol/Footprint definition editor can run.
 pub fn active_in_definition_editors() -> Vec<&'static str> {
     let inactive = inactive_in_definition_editors();

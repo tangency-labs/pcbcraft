@@ -2859,3 +2859,58 @@ fn library_canvas_modifier_tolerant_keys_preserve_m_e_r_p_l_t_and_command_chords
         assert_eq!(after_cw.objects, before_rotate.objects, "{kind:?}: Ctrl+Shift+R must reverse Ctrl+R");
     }
 }
+
+/// One press runs at most one canvas action: with Move rebound to Alt+A, Ctrl+Alt+A selects
+/// all without also starting a group move, while plain Ctrl+A still selects all and plain
+/// Alt+A still moves only the original selection.
+#[test]
+fn library_canvas_select_all_event_does_not_also_start_move() {
+    let ctrl = egui::Modifiers::COMMAND;
+    let alt = egui::Modifiers::ALT;
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        let mut app = PcbApp::default();
+        app.new_library_item(kind);
+        app.keymap_mut().bind(crate::keymap::LIBRARY_MOVE, "Alt+A", false).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        let id = h.state().library_editors.active.unwrap();
+        let objects = h.state().library_editors.documents[&id].session.snapshot().objects.len();
+        assert!(objects > 1, "{kind:?}: a new definition holds more than one object");
+        let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+        let select_first = |h: &mut Harness<'_, PcbApp>| {
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            doc.tool = canvas::Tool::Select;
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
+        };
+        let area = h.get_by_label("Library canvas").rect();
+        h.hover_at(area.center());
+        h.run();
+
+        select_first(&mut h);
+        h.run();
+        h.key_press_modifiers(ctrl | alt, egui::Key::A);
+        h.run();
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.selection.len(), objects, "{kind:?}: Ctrl+Alt+A must select all");
+        assert!(matches!(doc.tool, canvas::Tool::Select), "{kind:?}: Ctrl+Alt+A must not also start Move");
+
+        select_first(&mut h);
+        h.run();
+        h.key_press_modifiers(alt, egui::Key::A);
+        h.run();
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.selection.len(), 1, "{kind:?}: Alt+A must keep the original selection");
+        assert!(matches!(doc.tool, canvas::Tool::Move { .. }), "{kind:?}: Alt+A must move the original selection");
+        h.key_press(egui::Key::Escape);
+        h.run();
+
+        select_first(&mut h);
+        h.run();
+        h.key_press_modifiers(ctrl, egui::Key::A);
+        h.run();
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.selection.len(), objects, "{kind:?}: Ctrl+A must select all");
+        assert!(matches!(doc.tool, canvas::Tool::Select), "{kind:?}: Ctrl+A must not start Move");
+    }
+}
