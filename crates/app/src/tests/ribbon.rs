@@ -1,8 +1,9 @@
 //! Acceptance for the ported toolbar's command routing and compact presentation.
 use super::*;
 
-/// Short and long labels retain matching targets, including disabled panel commands and
-/// controls scrolled into view on compact windows in either workspace.
+/// Short and long labels retain matching targets, including disabled panel commands, with the
+/// standard button height in either workspace. On compact windows commands that don't fit fold
+/// into their group's drop-down and stay reachable.
 #[test]
 fn view_ribbon_buttons_have_consistent_sizes() {
     for workspace in [Workspace::Schematic, Workspace::Board] {
@@ -29,8 +30,9 @@ fn view_ribbon_buttons_have_consistent_sizes() {
                 continue;
             }
             let expected = h.get_by_label("Show grid").rect().size();
-            // A group whose caption is wider than its buttons widens them by a fraction of a point.
-            let same = |a: egui::Vec2, b: egui::Vec2| (a - b).abs().max_elem() <= 0.5;
+            // The toolkit ribbon sizes a button to its label: every button has the standard
+            // height and at least the standard width, so a longer label gets a wider button.
+            let same = |a: egui::Vec2, b: egui::Vec2| (a.y - b.y).abs() <= 0.5 && a.x >= b.x - 0.5;
             for (name, _) in panels {
                 let size = h.get_by_label(name).rect().size();
                 assert!(same(size, expected), "{workspace:?} {width}: {name} {size:?} != {expected:?}");
