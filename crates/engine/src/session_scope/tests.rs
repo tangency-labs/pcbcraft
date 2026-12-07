@@ -1,10 +1,12 @@
 use super::*;
 use crate::{
-    ADD_DRAWING, ADD_TRACKS, INITIALIZE_BOARD_SETUP, MOVE_SYMBOL, PLACE_RESISTOR, Project, SET_ASSEMBLY_PROFILE, authoring, catalog,
+    ADD_DRAWING, ADD_TRACKS, DETACH_JUNCTION_BRANCH, DRAW_WIRE, INITIALIZE_BOARD_SETUP, MOVE_SYMBOL, PLACE_RESISTOR, Project, SET_ASSEMBLY_PROFILE,
+    authoring, catalog,
     error_codes::ErrorCode,
     library::parts::{Package, Reference},
     part_authoring::Record,
     persistence::encode_documents,
+    schematic::WireEndpoint,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -310,6 +312,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            INSPECT_JUNCTION => {
+                // A read: this fixture has no wires, so both hosts give the same lookup failure,
+                // never a scope refusal. A successful read-only inspection is tested below.
+                let params = json!({"junction":"junction-999999"});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
@@ -494,6 +507,37 @@ fn library_check_runs_read_only_without_changing_the_session() {
     assert_eq!(reader.inspect(), before);
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
     assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
+/// A read-only reviewer can inspect a junction and preview detaching a branch, matching an
+/// editing session exactly, but the detach itself is refused before it changes anything.
+#[test]
+fn read_only_sessions_inspect_junctions_but_cannot_detach_branches() {
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name":"Junction scope"})).unwrap();
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    editor.apply(DRAW_WIRE, &json!({"from":point(0,0),"to":point(10,0),"bends":[],"expected_revision":editor.revision()})).unwrap();
+    let wire = editor.project().unwrap().wires()[0].id();
+    let branch = json!({"from":{"wire":wire,"at":point(5,0)},"to":point(5,6),"bends":[],"expected_revision":editor.revision()});
+    editor.apply(DRAW_WIRE, &branch).unwrap();
+    let project = editor.snapshot().unwrap();
+    let (junction, _) = project.junctions().find(|(id, _)| project.junction_degree(*id) == 3).unwrap();
+    let detached = project.wires().iter().find(|w| w.endpoints().contains(&WireEndpoint::Junction(junction))).unwrap().id();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let mut control = Session::default();
+    control.open_snapshot(project.clone());
+    let revision = reader.revision();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":detached,"expected_revision":revision});
+    let inspected = reader.execute(INSPECT_JUNCTION, &params).unwrap();
+    assert_eq!(inspected, control.execute(INSPECT_JUNCTION, &params).unwrap());
+    assert_eq!(inspected["branches"].as_array().map(Vec::len), Some(3));
+    assert!(inspected["detach_preview"].is_object());
+    assert_eq!(reader.apply(INSPECT_JUNCTION, &params).unwrap(), revision);
+    let error = reader.apply(DETACH_JUNCTION_BRANCH, &params).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::OutOfScope);
+    assert_eq!(reader.revision(), revision);
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
 }
 
 /// A valid move and its undo still work in the default scope. Reopening a snapshot does not

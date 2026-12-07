@@ -471,8 +471,13 @@ pub(crate) struct LegTarget {
     pub(crate) split: Option<Point>,
     /// Whether the captured leg has a corner, pin or shared junction that Break can release.
     pub(crate) breakable: bool,
+    /// The junction this leg ends at, and where, when enough wire ends meet there for Detach
+    /// Branch. If both ends of a one-leg wire qualify, the end nearer the click.
+    pub(crate) junction: Option<(u64, Point)>,
     /// The revision the menu was opened at; an edit after another change is refused.
     pub(crate) revision: u64,
+    /// Chosen in the Detach Branch dialog: its junction end is painted as the end that comes free.
+    pub(crate) detaching: bool,
 }
 
 impl LegTarget {
@@ -491,7 +496,38 @@ impl LegTarget {
         if hits.next().is_some() || route.contains(&at) {
             return None;
         }
-        Some(Self { wire: wire.to_owned(), route, leg, split: Some(at), breakable: project.wire_segment_can_break(wire, at), revision })
+        Some(Self {
+            wire: wire.to_owned(),
+            route,
+            leg,
+            split: Some(at),
+            breakable: project.wire_segment_can_break(wire, at),
+            junction: None,
+            revision,
+            detaching: false,
+        })
+    }
+
+    /// The leg of `wire` that ends at `junction`, marked as the branch the Detach Branch dialog
+    /// will release. None when the wire is missing or does not end there.
+    pub(crate) fn at_junction(project: &Project, wire: &str, junction: u64, revision: u64) -> Option<Self> {
+        let found = project.wires().iter().find(|candidate| candidate.id() == wire)?;
+        let route = project.wire_path(found);
+        let last_leg = route.len().checked_sub(2)?;
+        let end = found.endpoints().iter().position(|endpoint| *endpoint == WireEndpoint::Junction(junction))?;
+        let (leg, point) = if end == 0 { (0, *route.first()?) } else { (last_leg, *route.last()?) };
+        let (a, b) = (*route.get(leg)?, *route.get(leg + 1)?);
+        let midpoint = Point { x_nm: a.x_nm + (b.x_nm - a.x_nm) / 2, y_nm: a.y_nm + (b.y_nm - a.y_nm) / 2 };
+        Some(Self {
+            wire: wire.to_owned(),
+            breakable: project.wire_segment_can_break(wire, midpoint),
+            route,
+            leg,
+            split: None,
+            junction: Some((junction, point)),
+            revision,
+            detaching: true,
+        })
     }
 
     /// A point strictly inside the leg, naming it for Break and Delete Segment. Legs join grid points, so
@@ -505,11 +541,18 @@ impl LegTarget {
 /// Paint only the selected leg at its validated movement offset, including both axes for
 /// a detached piece. The rest keeps ordinary ink so Delete's scope is visible before use. The
 /// accent leg is a narrower stroke of the same color as a selected wire, so it gets the same
-/// contrasting underlay to stay visible when the wire's net color is also the accent.
+/// contrasting underlay to stay visible when the wire's net color is also the accent. A leg
+/// chosen in the Detach Branch dialog also marks its junction end as the end that comes free.
 pub(super) fn paint_selected_leg(painter: &Painter, rect: Rect, camera: &Camera, leg: &LegTarget, offset: Point) {
     let points =
         leg.route[leg.leg..=leg.leg + 1].iter().map(|point| Point { x_nm: point.x_nm + offset.x_nm, y_nm: point.y_nm + offset.y_nm }).collect();
     paint_emphasized(painter, rect, camera, points, Tokens::get().accent, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
+    if leg.detaching
+        && let Some((_, point)) = leg.junction
+    {
+        let at = Point { x_nm: point.x_nm + offset.x_nm, y_nm: point.y_nm + offset.y_nm };
+        paint_dangling(painter, camera.screen(at, rect), Tokens::get().accent);
+    }
 }
 
 /// Find the wire leg nearest the pointer, within the wire hit radius, and the grid point on it
@@ -537,7 +580,31 @@ pub(super) fn leg_at(project: &Project, camera: &Camera, rect: Rect, pointer: Po
     let split = (!ends.contains(&Some(on_leg))).then_some(on_leg);
     let midpoint = Point { x_nm: a.x_nm + (b.x_nm - a.x_nm) / 2, y_nm: a.y_nm + (b.y_nm - a.y_nm) / 2 };
     let breakable = project.wire_segment_can_break(&id, midpoint);
-    Some(LegTarget { wire: id, route, leg, split, breakable, revision })
+    let junction = junction_end(project, wire.endpoints(), &route, leg, |point| camera.screen(point, rect).distance_sq(pointer));
+    Some(LegTarget { wire: id, route, leg, split, breakable, junction, revision, detaching: false })
+}
+
+/// The junction at an end of `route` that leg `leg` touches, where at least
+/// [`pcbcraft_engine::wire::MIN_DETACH_BRANCHES`] wire ends meet, with its point. When both ends
+/// qualify, the one with the smaller `distance` wins.
+fn junction_end(
+    project: &Project,
+    endpoints: [WireEndpoint; 2],
+    route: &[Point],
+    leg: usize,
+    distance: impl Fn(Point) -> f32,
+) -> Option<(u64, Point)> {
+    let last_leg = route.len().checked_sub(2);
+    let [from, to] = endpoints;
+    let ends = [(leg == 0, from, route.first()), (Some(leg) == last_leg, to, route.last())];
+    ends.into_iter()
+        .filter_map(|(touches, endpoint, point)| match (touches, endpoint, point) {
+            (true, WireEndpoint::Junction(id), Some(point)) if project.junction_degree(id) >= pcbcraft_engine::wire::MIN_DETACH_BRANCHES => {
+                Some((id, *point))
+            }
+            _ => None,
+        })
+        .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
 }
 
 /// Two selected wires and the crossing their group menu offers to join, captured when the menu
@@ -623,7 +690,8 @@ fn distance_sq(pointer: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 /// What the hovered row of a wire's menu will change: the whole route or one leg in the error
 /// colour for deletion, a ring where Slice will split it, or the leg in the accent colour with
-/// unconnected-end squares where Break will separate it. With no row hovered, the leg under the
+/// unconnected-end squares where Break will separate it, or at the junction Detach Branch will
+/// leave. With no row hovered, the leg under the
 /// click is drawn in the accent colour. Previews use a heavier stroke and the same contrasting
 /// underlay as selection, so they stand out from a wire styled with that accent or error colour.
 pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, target: &LegTarget, hovered: Option<super::WireAction>) {
@@ -646,6 +714,12 @@ pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, 
         Some(super::WireAction::Break) => {
             paint_route(painter, rect, camera, leg.clone(), tokens.accent);
             for point in leg {
+                paint_dangling(painter, camera.screen(point, rect), tokens.accent);
+            }
+        }
+        Some(super::WireAction::DetachBranch) => {
+            paint_route(painter, rect, camera, leg, tokens.accent);
+            if let Some((_, point)) = target.junction {
                 paint_dangling(painter, camera.screen(point, rect), tokens.accent);
             }
         }

@@ -40,7 +40,16 @@ fn cleanup_review_shows_counts_and_applies_as_one_undo_step() {
     let before = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
     let wire = &before.wires()[0];
-    let leg = schematic_canvas::LegTarget { wire: wire.id(), route: before.wire_path(wire), leg: 0, split: None, breakable: false, revision };
+    let leg = schematic_canvas::LegTarget {
+        wire: wire.id(),
+        route: before.wire_path(wire),
+        leg: 0,
+        split: None,
+        breakable: false,
+        junction: None,
+        revision,
+        detaching: false,
+    };
     h.state_mut().select_leg(leg);
     h.run();
     open(&mut h);

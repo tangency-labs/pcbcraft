@@ -258,6 +258,8 @@ pub(crate) enum WireAction {
     Slice,
     /// Detach the leg under the click from neighboring legs, pins and shared junctions.
     Break,
+    /// Open the junction inspector at the junction the clicked leg ends at, to detach one branch.
+    DetachBranch,
     /// Remove the leg under the click, leaving free ends.
     DeleteSegment,
     /// Remove the whole wire.
@@ -1263,7 +1265,8 @@ pub(crate) fn show(
 }
 
 /// The wire context menu offers Slice (when the leg
-/// has a grid point to split at), Break (when the leg has any attachment), Delete Segment
+/// has a grid point to split at), Break (when the leg has any attachment), Detach Branch (when
+/// the leg ends at a junction where two or more wire ends meet), Delete Segment
 /// and Delete Wire, plus Select Wire for whole-route selection. The hovered row previews
 /// its effect on the canvas.
 fn wire_menu(ui: &mut Ui, painter: &Painter, rect: Rect, camera: &Camera, leg: wires::LegTarget, grab: Option<wires::ReshapeDrag>) -> Option<Click> {
@@ -1273,6 +1276,7 @@ fn wire_menu(ui: &mut Ui, painter: &Painter, rect: Rect, camera: &Camera, leg: w
     let rows = [
         (MenuItem::new("Slice").enabled(leg.split.is_some()), WireAction::Slice),
         (MenuItem::new("Break").enabled(leg.breakable), WireAction::Break),
+        (MenuItem::new("Detach Branch…").enabled(leg.junction.is_some()), WireAction::DetachBranch),
         (MenuItem::new("Heal Wire"), WireAction::Heal),
         (MenuItem::new("Clean Up Wire…"), WireAction::CleanUp),
         (MenuItem::new("Delete Segment").shortcut("Del"), WireAction::DeleteSegment),

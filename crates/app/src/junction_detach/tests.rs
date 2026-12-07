@@ -1,0 +1,437 @@
+use crate::{Dialog, PcbApp, tests::click};
+use egui::{Modifiers, PointerButton, Pos2, vec2};
+use egui_kittest::{Harness, kittest::Queryable};
+use pcbcraft_chrome::{Tokens, theme};
+use pcbcraft_engine::{
+    DRAW_WIRE,
+    schematic::{GRID_NM, Point, WireEndpoint},
+    wire::Side,
+};
+use serde_json::json;
+
+/// A model point on the schematic grid.
+fn grid(x: i64, y: i64) -> Point {
+    Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }
+}
+
+/// Draw one wire through the shared command at the current revision.
+fn draw(app: &mut PcbApp, params: serde_json::Value) {
+    let mut params = params;
+    params["expected_revision"] = json!(app.session.revision());
+    app.session.apply(DRAW_WIRE, &params).unwrap();
+}
+
+/// A T: a trunk (-4, 0)–(6, 0) with a branch from (1, 0) down to a free end at (1, 6), so three
+/// wire ends meet at (1, 0). Beside it, a separate free wire (-8, 4)–(-5, 4).
+fn tee() -> PcbApp {
+    let mut app = PcbApp::default();
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    app.session.apply("project.new", &json!({"name":"Junctions"})).unwrap();
+    draw(&mut app, json!({"from":grid(-4, 0),"to":grid(6, 0),"bends":[]}));
+    let trunk = app.session.project().unwrap().wires()[0].id();
+    draw(&mut app, json!({"from":{"wire":trunk,"at":grid(1, 0)},"to":grid(1, 6),"bends":[]}));
+    draw(&mut app, json!({"from":grid(-8, 4),"to":grid(-5, 4),"bends":[]}));
+    app
+}
+
+/// The T with one more wire from the branch's foot at (1, 6) round to the trunk's end at
+/// (6, 0), so the branch still reaches the junction the other way.
+fn looped() -> PcbApp {
+    let mut app = tee();
+    let project = app.session.project().unwrap();
+    let end_at = |at: Point| project.junctions().find(|(_, point)| *point == at).map(|(id, _)| format!("junction-{id}")).unwrap();
+    let (foot, corner) = (end_at(grid(1, 6)), end_at(grid(6, 0)));
+    draw(&mut app, json!({"from":{"junction":foot},"to":{"junction":corner},"bends":[grid(6, 6)],"auto_heal":false}));
+    app
+}
+
+/// A desktop-sized harness on `app`, settled.
+fn harness_on(app: PcbApp) -> Harness<'static, PcbApp> {
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(20).build_ui_state(|ui, app| app.frame(ui), app);
+    h.run();
+    h
+}
+
+/// A harness on the plain T.
+fn harness() -> Harness<'static, PcbApp> {
+    harness_on(tee())
+}
+
+/// The screen position of a model point through the actual canvas transform.
+fn screen(h: &Harness<'_, PcbApp>, point: Point) -> Pos2 {
+    h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect())
+}
+
+/// Press and release the secondary button `offset` points from a model point.
+fn right_click(h: &mut Harness<'_, PcbApp>, point: Point, offset: egui::Vec2) {
+    let pos = screen(h, point) + offset;
+    h.hover_at(pos);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+}
+
+/// The junction at (1, 0).
+fn junction(h: &Harness<'_, PcbApp>) -> u64 {
+    let project = h.state().session.project().unwrap();
+    let ends = project.wires().iter().flat_map(|wire| wire.endpoints()).collect::<Vec<_>>();
+    ends.into_iter()
+        .find_map(|end| match end {
+            WireEndpoint::Junction(id) if project.endpoint_position(end) == Some(grid(1, 0)) && project.junction_degree(id) > 1 => Some(id),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// The ID of the wire that runs from (1, 0) down to (1, 6).
+fn branch(h: &Harness<'_, PcbApp>) -> String {
+    let project = h.state().session.project().unwrap();
+    project.wires().iter().find(|wire| [grid(1, 0), grid(1, 6)].iter().all(|point| project.wire_path(wire).contains(point))).unwrap().id()
+}
+
+/// Whether `wire` still ends at `junction`.
+fn attached(h: &Harness<'_, PcbApp>, wire: &str, junction: u64) -> bool {
+    let project = h.state().session.project().unwrap();
+    project.wires().iter().find(|w| w.id() == wire).unwrap().endpoints().contains(&WireEndpoint::Junction(junction))
+}
+
+/// Every wire's drawn route.
+fn routes(h: &Harness<'_, PcbApp>) -> Vec<Vec<Point>> {
+    let project = h.state().session.project().unwrap();
+    project.wires().iter().map(|wire| project.wire_path(wire)).collect()
+}
+
+/// Whether the last frame drew a wide accent stroke along exactly `points` (screen positions).
+fn accent_path(h: &Harness<'_, PcbApp>, points: &[Pos2]) -> bool {
+    h.output().shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Path(path) => {
+            path.points == points
+                && path.stroke.width == 2.0 * theme::SCHEMATIC_SYMBOL_STROKE
+                && path.stroke.color == egui::epaint::ColorMode::Solid(Tokens::get().accent)
+        }
+        _ => false,
+    })
+}
+
+/// Whether the last frame drew the accent free-end square centred at `at`: the open square a
+/// wire end gets once it comes free, distinct from the larger selection handles.
+fn free_end_mark(h: &Harness<'_, PcbApp>, at: Pos2) -> bool {
+    let size = 2.0 * theme::SCHEMATIC_DANGLING_HALF_SIZE;
+    h.output().shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Rect(rect) => {
+            rect.rect.center().distance(at) < 0.5
+                && (rect.rect.width() - size).abs() < 0.01
+                && rect.stroke.width == 1.0
+                && rect.stroke.color == Tokens::get().accent
+        }
+        _ => false,
+    })
+}
+
+/// The open dialog's state.
+fn edit(h: &Harness<'_, PcbApp>) -> &super::Edit {
+    match &h.state().dialog {
+        Dialog::DetachBranch(edit) => edit,
+        other => panic!("no dialog: {other:?}, message {:?}", h.state().message),
+    }
+}
+
+/// The wire chosen in the open dialog.
+fn chosen(h: &Harness<'_, PcbApp>) -> String {
+    let edit = edit(h);
+    edit.branches.get(edit.selected).unwrap().wire.clone()
+}
+
+/// Whether the canvas selection is `wire`'s leg at the junction, marked as the end to free.
+fn canvas_follows(h: &Harness<'_, PcbApp>, wire: &str) -> bool {
+    let view = &h.state().views.active.schematic;
+    view.selection.single_wire() == Some(wire) && view.selected_leg.as_ref().is_some_and(|leg| leg.wire == wire && leg.detaching)
+}
+
+/// Right-click the branch near the junction and open the dialog.
+fn open(h: &mut Harness<'_, PcbApp>) {
+    right_click(h, grid(1, 2), vec2(2.0, 0.0));
+    click(h, "Detach Branch…");
+    assert!(matches!(h.state().dialog, Dialog::DetachBranch(_)), "{:?}", h.state().message);
+}
+
+/// Shot "menu hover": hovering the row highlights the clicked leg and marks the end at the
+/// junction that will come free, before anything changes.
+#[test]
+fn hovering_the_menu_row_previews_the_end_that_comes_free() {
+    let mut h = harness();
+    let (at, foot) = (screen(&h, grid(1, 0)), screen(&h, grid(1, 6)));
+    let revision = h.state().session.revision();
+    right_click(&mut h, grid(1, 2), vec2(2.0, 0.0));
+    assert!(!h.get_by_label("Detach Branch…").accesskit_node().is_disabled());
+    assert!(!free_end_mark(&h, at), "no mark before hovering the row");
+    h.hover_at(h.get_by_label("Detach Branch…").rect().center());
+    h.run();
+    assert!(free_end_mark(&h, at));
+    assert!(accent_path(&h, &[at, foot]));
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Shot "menu disabled": a leg with no junction at either end offers the row disabled.
+#[test]
+fn the_menu_row_is_disabled_away_from_a_junction() {
+    let mut h = harness();
+    right_click(&mut h, grid(-6, 4), vec2(2.0, 2.0));
+    assert!(h.get_by_label("Detach Branch…").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Break").accesskit_node().is_disabled(), "the rest of the menu stays usable");
+}
+
+/// Shot "junction entry": right-clicking the junction dot itself offers Detach Branch… and
+/// opens the dialog on that junction.
+#[test]
+fn right_clicking_the_junction_dot_opens_the_dialog() {
+    let mut h = harness();
+    let junction = junction(&h);
+    right_click(&mut h, grid(1, 0), vec2(0.0, 0.0));
+    assert!(!h.get_by_label("Detach Branch…").accesskit_node().is_disabled());
+    click(&mut h, "Detach Branch…");
+    let edit = edit(&h);
+    assert_eq!(edit.junction, junction);
+    assert_eq!(edit.branches.len(), 3);
+    assert!(edit.preview.is_some());
+    h.get_by_label("3 wire ends meet at this junction. Choose the branch to detach.");
+}
+
+/// Shot "dialog open": the dialog lists every branch with the clicked one chosen, previews the
+/// split, and the canvas marks the end that will come free.
+#[test]
+fn the_dialog_opens_on_the_clicked_branch_with_its_preview() {
+    let mut h = harness();
+    let branch = branch(&h);
+    let (at, foot) = (screen(&h, grid(1, 0)), screen(&h, grid(1, 6)));
+    open(&mut h);
+    let edit = edit(&h);
+    assert_eq!(edit.branches.len(), 3);
+    assert_eq!(chosen(&h), branch);
+    let preview = edit.preview.as_ref().unwrap();
+    assert_eq!(preview.wire, branch);
+    assert_eq!(preview.separates.wires, vec![branch.clone()]);
+    assert_eq!(preview.stays.wires.len(), 2);
+    assert!(!preview.still_connected);
+    h.get_by_label(&format!("Choose branch Down to a free end ({branch})"));
+    assert!(h.query_by_label_contains("Separates with this branch: 1 wire").is_some());
+    assert!(h.query_by_label_contains("Stays connected at the junction: 2 wires").is_some());
+    assert!(h.query_by_label_contains("still reaches the junction").is_none());
+    assert!(!h.get_by_role_and_label(egui::Role::Button, "Detach").accesskit_node().is_disabled());
+    assert!(canvas_follows(&h, &branch));
+    assert!(free_end_mark(&h, at));
+    assert!(accent_path(&h, &[at, foot]));
+}
+
+/// Shot "branch chosen": clicking another branch re-reads its preview, and the canvas
+/// selection and free-end mark move to it.
+#[test]
+fn choosing_another_branch_moves_the_preview_and_the_canvas_mark() {
+    let mut h = harness();
+    let branch = branch(&h);
+    // Screen points are taken before the dialog covers the canvas; the camera does not move.
+    let points = [grid(-4, 0), grid(1, 0), grid(6, 0)].map(|point| (point, screen(&h, point)));
+    let on_screen = |point: Point| points.iter().find(|(model, _)| *model == point).map(|(_, pos)| *pos).unwrap();
+    open(&mut h);
+    let other = edit(&h).branches.iter().find(|b| b.wire != branch).unwrap().clone();
+    let row = format!("Choose branch {}", super::branch_text(&other));
+    click(&mut h, &row);
+    assert_eq!(chosen(&h), other.wire);
+    let preview = edit(&h).preview.as_ref().unwrap();
+    assert_eq!(preview.wire, other.wire);
+    assert_eq!(preview.separates.wires, vec![other.wire.clone()]);
+    assert!(canvas_follows(&h, &other.wire));
+    assert!(!canvas_follows(&h, &branch));
+    assert!(free_end_mark(&h, on_screen(grid(1, 0))));
+    let route = h.state().views.active.schematic.selected_leg.as_ref().unwrap().route.clone();
+    assert_eq!(route.len(), 2, "each trunk half is one leg");
+    assert!(route.contains(&grid(1, 0)));
+    assert!(accent_path(&h, &route.iter().map(|point| on_screen(*point)).collect::<Vec<_>>()));
+}
+
+/// Shot "still connected": a branch that loops back to the junction another way says so, and
+/// detaching it leaves the net count unchanged.
+#[test]
+fn a_looped_branch_is_reported_as_still_connected() {
+    let mut h = harness_on(looped());
+    let branch = branch(&h);
+    open(&mut h);
+    assert_eq!(chosen(&h), branch);
+    assert!(edit(&h).preview.as_ref().unwrap().still_connected);
+    h.get_by_label("This branch still reaches the junction through another route.");
+    assert!(!h.get_by_role_and_label(egui::Role::Button, "Detach").accesskit_node().is_disabled());
+}
+
+/// Shot "stale": a change made while the dialog is open disables Detach and says so, and
+/// Enter does nothing.
+#[test]
+fn a_stale_dialog_cannot_detach() {
+    let mut h = harness();
+    let (junction, branch) = (junction(&h), branch(&h));
+    open(&mut h);
+    h.state_mut().session.apply("project.rename", &json!({"name":"Peer revision"})).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::DetachBranch(_)));
+    h.get_by_label("The project changed. Reopen to inspect current branches.");
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Detach").accesskit_node().is_disabled());
+    let revision = h.state().session.revision();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(attached(&h, &branch, junction));
+    assert!(matches!(h.state().dialog, Dialog::DetachBranch(_)), "the message stays until dismissed");
+}
+
+/// Shot "menu refused": a row picked from a menu captured before another change reports it
+/// and opens nothing.
+#[test]
+fn a_stale_menu_row_reports_the_change_and_opens_nothing() {
+    let mut h = harness();
+    right_click(&mut h, grid(1, 2), vec2(2.0, 0.0));
+    h.state_mut().session.apply("project.rename", &json!({"name":"Peer revision"})).unwrap();
+    let revision = h.state().session.revision();
+    click(&mut h, "Detach Branch…");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("project changed")), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Shot "keyboard": Down or Up moves the choice, re-reads its preview and moves the canvas
+/// mark, without detaching anything.
+#[test]
+fn the_keyboard_moves_the_choice_and_the_canvas_mark() {
+    let mut h = harness();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    let (selected, last) = (edit(&h).selected, edit(&h).branches.len() - 1);
+    let (key, expected) = if selected == last { (egui::Key::ArrowUp, last - 1) } else { (egui::Key::ArrowDown, selected + 1) };
+    h.key_press(key);
+    h.run();
+    assert_eq!(edit(&h).selected, expected);
+    let wire = chosen(&h);
+    assert_eq!(edit(&h).preview.as_ref().map(|p| p.wire.as_str()), Some(wire.as_str()));
+    assert!(canvas_follows(&h, &wire));
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Enter after a keyboard choice detaches that branch.
+#[test]
+fn enter_detaches_the_branch_chosen_by_keyboard() {
+    let mut h = harness();
+    let junction = junction(&h);
+    open(&mut h);
+    let (selected, last) = (edit(&h).selected, edit(&h).branches.len() - 1);
+    h.key_press(if selected == last { egui::Key::ArrowUp } else { egui::Key::ArrowDown });
+    h.run();
+    let wire = chosen(&h);
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!attached(&h, &wire, junction));
+    assert_eq!(h.state().session.project().unwrap().junction_degree(junction), 2);
+}
+
+/// Shot "after detach": Detach gives only the chosen wire end a free end in place; nothing
+/// moves, the junction keeps its other branches and the canvas mark is gone.
+#[test]
+fn detach_frees_only_the_chosen_end() {
+    let mut h = harness();
+    let (junction, branch) = (junction(&h), branch(&h));
+    let before = routes(&h);
+    open(&mut h);
+    click(&mut h, "Detach");
+    assert_eq!(h.state().message, None);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!attached(&h, &branch, junction));
+    assert_eq!(h.state().session.project().unwrap().junction_degree(junction), 2);
+    assert_eq!(routes(&h), before, "nothing moves");
+    assert!(h.state().views.active.schematic.selected_leg.is_none());
+}
+
+/// Shot "after undo": Ctrl+Z undoes the detach in one step and Ctrl+Y redoes it.
+#[test]
+fn ctrl_z_restores_the_junction_in_one_step() {
+    let mut h = harness();
+    let (junction, branch) = (junction(&h), branch(&h));
+    let before = h.state().session.inspect()["project"].clone();
+    open(&mut h);
+    click(&mut h, "Detach");
+    let after = h.state().session.inspect()["project"].clone();
+    assert_ne!(after, before);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.inspect()["project"], before);
+    assert!(attached(&h, &branch, junction));
+    assert_eq!(h.state().session.project().unwrap().junction_degree(junction), 3);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Y);
+    h.run();
+    assert_eq!(h.state().session.inspect()["project"], after);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    h.run();
+    assert_eq!(h.state().session.inspect()["project"], before);
+}
+
+/// Shot "Cancel focused": keyboard focus can rest on Cancel with the dialog unchanged.
+#[test]
+fn cancel_takes_keyboard_focus() {
+    let mut h = harness();
+    open(&mut h);
+    h.get_by_label("Cancel").focus();
+    h.run();
+    assert!(h.get_by_label("Cancel").is_focused());
+    assert!(matches!(h.state().dialog, Dialog::DetachBranch(_)));
+}
+
+/// Enter on a focused Cancel cancels: nothing is detached, the dialog closes, and the canvas
+/// mark is dropped while the wire stays selected.
+#[test]
+fn enter_on_a_focused_cancel_detaches_nothing() {
+    let mut h = harness();
+    let (junction, branch) = (junction(&h), branch(&h));
+    let revision = h.state().session.revision();
+    open(&mut h);
+    h.get_by_label("Cancel").focus();
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(attached(&h, &branch, junction));
+    assert!(h.state().views.active.schematic.selected_leg.is_none());
+    assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(branch.as_str()));
+}
+
+/// Esc closes without an edit and drops the canvas mark.
+#[test]
+fn escape_closes_without_an_edit() {
+    let mut h = harness();
+    let at = screen(&h, grid(1, 0));
+    let revision = h.state().session.revision();
+    open(&mut h);
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(h.state().views.active.schematic.selected_leg.is_none());
+    assert!(!free_end_mark(&h, at));
+}
+
+/// A preview line names at most five pins and labels and counts the rest; five or fewer are
+/// all named.
+#[test]
+fn long_name_lists_are_capped() {
+    let side = |names: usize| Side {
+        wires: vec!["wire-1".into(), "wire-2".into()],
+        names: (1..=names).map(|n| format!("U{n} pin 1")).collect(),
+        ..Side::default()
+    };
+    assert_eq!(super::describe(&side(8)), "U1 pin 1, U2 pin 1, U3 pin 1, U4 pin 1, U5 pin 1 and 3 more (2 wires)");
+    assert_eq!(super::describe(&side(5)), "U1 pin 1, U2 pin 1, U3 pin 1, U4 pin 1, U5 pin 1 (2 wires)");
+    assert_eq!(super::describe(&Side { wires: vec!["wire-1".into()], ..Side::default() }), "1 wire");
+}

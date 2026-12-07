@@ -2453,6 +2453,59 @@ fn mcp_attaches_junctions_and_rejects_stale_retries() {
     assert_eq!(undone["project"], state["project"]);
 }
 
+/// MCP discovers junction inspection and branch detaching, previews the split read-only, and
+/// commits exactly what the preview showed, matching the engine session the editor uses. The
+/// detach undoes in one step; a free end is refused.
+#[test]
+fn mcp_inspects_a_junction_and_detaches_the_previewed_branch() {
+    let mut server = server();
+    let (inspect, detach) = (pcbcraft_engine::INSPECT_JUNCTION, pcbcraft_engine::DETACH_JUNCTION_BRANCH);
+    assert_eq!(body(&call(&mut server, "describe_command", json!({"command":inspect})))["params"]["required"], json!(["junction"]));
+    let described = body(&call(&mut server, "describe_command", json!({"command":detach})));
+    assert_eq!(described["params"]["required"], json!(["junction", "wire", "expected_revision"]));
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    let mut local = pcbcraft_engine::Session::default();
+    let mut steps = vec![("project.new".to_owned(), json!({"name":"Branches"}))];
+    steps.push((pcbcraft_engine::DRAW_WIRE.to_owned(), json!({"from":point(0,0),"to":point(10,0),"bends":[]})));
+    let mut state = Value::Null;
+    for (index, (command, mut params)) in steps.into_iter().enumerate() {
+        if index > 0 {
+            params["expected_revision"] = state["revision"].clone();
+        }
+        local.apply(&command, &params).unwrap();
+        state = body(&call(&mut server, "execute", json!({"command":command,"params":params})));
+    }
+    let trunk = state["project"]["schematic"]["wires"][0]["id"].clone();
+    let params = json!({"from":{"wire":trunk,"at":point(5,0)},"to":point(5,6),"bends":[],"expected_revision":state["revision"]});
+    local.apply(pcbcraft_engine::DRAW_WIRE, &params).unwrap();
+    let drawn = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::DRAW_WIRE,"params":params})));
+    let wires = drawn["project"]["schematic"]["wires"].as_array().unwrap().clone();
+    let branch = wires.iter().find(|wire| wire["path"].as_array().unwrap().contains(&point(5, 6))).unwrap();
+    let shared = wires
+        .iter()
+        .flat_map(|wire| [wire["from"].clone(), wire["to"].clone()])
+        .find(|end| wires.iter().filter(|wire| wire["from"] == *end || wire["to"] == *end).count() == 3);
+    let junction = shared.unwrap()["junction"].clone();
+    let request = json!({"junction":junction,"wire":branch["id"],"expected_revision":drawn["revision"]});
+
+    let preview = body(&call(&mut server, "execute", json!({"command":inspect,"params":request,"inspect":false})));
+    assert_eq!(preview, local.execute(inspect, &request).unwrap());
+    assert_eq!(preview["branches"].as_array().unwrap().len(), 3);
+    assert_eq!(preview["detach_preview"]["separates"]["wires"], json!([branch["id"]]));
+    assert_eq!(preview["detach_preview"]["still_connected"], false);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["revision"], drawn["revision"]);
+
+    let detached = body(&call(&mut server, "execute", json!({"command":detach,"params":request})));
+    local.apply(detach, &request).unwrap();
+    assert_eq!(detached["project"]["schematic"]["wires"], local.inspect()["project"]["schematic"]["wires"]);
+    let moved = detached["project"]["schematic"]["wires"].as_array().unwrap().iter().find(|wire| wire["id"] == branch["id"]).unwrap().clone();
+    assert!(moved["from"]["junction"] == preview["detach_preview"]["new_end"] || moved["to"]["junction"] == preview["detach_preview"]["new_end"]);
+    let free = json!({"junction":preview["detach_preview"]["new_end"],"wire":branch["id"],"expected_revision":detached["revision"]});
+    assert_eq!(call(&mut server, "execute", json!({"command":detach,"params":free}))["isError"], true);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"], drawn["project"]);
+}
+
 /// MCP discovers the default-on boolean, preserves a loop when it is explicitly false, and
 /// can later heal that selected route through the same revision-checked command as the GUI.
 #[test]
