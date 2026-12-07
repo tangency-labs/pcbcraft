@@ -298,6 +298,11 @@ pub(crate) struct Edit {
 }
 
 impl Edit {
+    /// The drawing this draft edits.
+    pub(crate) const fn graphic_id(&self) -> u64 {
+        self.graphic.id
+    }
+
     /// Controls of the inline form address the drawing in its own view.
     fn scope(&self) -> String {
         format!("properties:{}:graphic:{}", self.source.view().0, self.graphic.id)

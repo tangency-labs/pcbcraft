@@ -358,6 +358,64 @@ fn a_drawing_draft_is_dropped_while_properties_is_hidden() {
     assert!(h.query_by_label("Apply changes").is_none(), "the old draft must not return");
 }
 
+/// Selecting another drawing and back while Properties is hidden drops the first drawing's
+/// draft: only the drawing that stays selected keeps one.
+#[test]
+fn a_drawing_draft_is_dropped_when_another_drawing_is_selected_while_hidden() {
+    let mut h = editor();
+    h.state_mut().properties_open = true;
+    let first = rectangle(&mut h, grid(0, 0), grid(10, 6));
+    let second = rectangle(&mut h, grid(20, 0), grid(30, 6));
+    h.state_mut().select(Selection::one_graphic(first.id));
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Width").click();
+    h.run();
+    clear_name(&mut h);
+    h.get_by_role_and_label(egui::Role::TextInput, "Width").type_text("0.5 mm");
+    h.run();
+    assert!(h.query_by_label("Apply changes").is_some(), "the edit is pending");
+    h.state_mut().properties_open = false;
+    h.run();
+    h.state_mut().select(Selection::one_graphic(second.id));
+    h.run();
+    assert!(h.state().views.active.schematic.properties.graphic_draft.is_none());
+    h.state_mut().select(Selection::one_graphic(first.id));
+    h.run();
+    h.state_mut().properties_open = true;
+    h.run();
+    assert!(h.query_by_label("Apply changes").is_none(), "the old draft must not return");
+}
+
+/// The draft is also dropped while the Net Inspector holds the card.
+#[test]
+fn a_drawing_draft_is_dropped_while_the_net_inspector_is_open() {
+    let mut h = editor();
+    h.state_mut().properties_open = true;
+    let drawing = rectangle(&mut h, grid(0, 0), grid(10, 6));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheet_text::ADD, &json!({"text":"Note","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":revision}));
+    h.run();
+    let note = h.state().session.project().unwrap().texts()[0].id;
+    h.state_mut().select(Selection::one_graphic(drawing.id));
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Width").click();
+    h.run();
+    clear_name(&mut h);
+    h.get_by_role_and_label(egui::Role::TextInput, "Width").type_text("0.5 mm");
+    h.run();
+    assert!(h.query_by_label("Apply changes").is_some(), "the edit is pending");
+    h.state_mut().net_inspector.open = true;
+    h.run();
+    h.state_mut().select(Selection::one_text(note));
+    h.run();
+    assert!(h.state().views.active.schematic.properties.graphic_draft.is_none());
+    h.state_mut().select(Selection::one_graphic(drawing.id));
+    h.run();
+    h.state_mut().net_inspector.open = false;
+    h.run();
+    assert!(h.query_by_label("Apply changes").is_none(), "the old draft must not return");
+}
+
 /// A line refused at the sheet's drawing limit keeps every clicked point: Enter retries without
 /// losing a point, and Esc drops the refused line before a second Esc leaves the tool.
 #[test]

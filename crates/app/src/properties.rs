@@ -200,15 +200,21 @@ impl PcbApp {
         })
     }
 
+    /// Drop a drawing's unapplied draft once that drawing is no longer the single selection.
+    /// Called every frame before either card is drawn, so it also runs while Properties is
+    /// hidden or the Net Inspector holds the card: reselecting the drawing never restores an
+    /// edit made before the selection moved.
+    pub(super) fn drop_stale_graphic_draft(&mut self) {
+        let selected = self.views.active.schematic.selection.single_graphic();
+        let properties = &mut self.views.active.schematic.properties;
+        if properties.graphic_draft.as_ref().is_some_and(|draft| Some(draft.graphic_id()) != selected) {
+            properties.graphic_draft = None;
+        }
+    }
+
     /// Keep the inspector's geometry stable across selection changes. A modal replaces its
     /// controls with a read-only summary, preserving clearance without competing field editors.
-    /// A drawing's unapplied draft survives only while that drawing stays the single selection.
     pub(super) fn selection_properties(&mut self, ui: &mut Ui, canvas: Rect, area: Rect) -> Rect {
-        // Drop a drawing's draft as soon as the selection moves away, even while the card is
-        // hidden, so reselecting that drawing never restores an edit made before.
-        if self.views.active.schematic.selection.single_graphic().is_none() {
-            self.views.active.schematic.properties.graphic_draft = None;
-        }
         if !self.properties_open || (area.width() < 600.0 && self.parts.open) {
             self.views.active.schematic.properties.rect = Rect::NOTHING;
             return Rect::NOTHING;

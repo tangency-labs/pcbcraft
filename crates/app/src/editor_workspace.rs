@@ -1639,6 +1639,7 @@ impl PcbApp {
                     .err();
                 self.repaint_editors(ui.ctx());
             }
+            self.drop_stale_graphic_draft();
             properties_rect = if self.net_inspector.open { self.net_inspector.rect } else { self.selection_properties(ui, area, properties_area) };
             covered.push(properties_rect);
         }
