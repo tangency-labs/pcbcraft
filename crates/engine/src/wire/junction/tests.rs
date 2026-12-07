@@ -200,12 +200,26 @@ fn undo_and_redo_restore_the_detach_in_one_step() {
 }
 
 /// The new free end survives save and reopen and is not merged back by healing: coincident
-/// endpoints stay separate unless joined explicitly.
+/// endpoints stay separate unless joined explicitly. Healing may join the two trunk halves,
+/// which now meet straight at a two-wire joint, but the trunk still runs end to end.
 #[test]
 fn the_detached_end_survives_save_reopen_and_healing() {
     let (mut s, junction, branch) = tee();
     run(&mut s, DETACH_JUNCTION_BRANCH, json!({"junction":format!("junction-{junction}"),"wire":branch}));
     let after = s.snapshot().unwrap();
+    let fresh = after
+        .wires()
+        .iter()
+        .find(|w| w.id() == branch)
+        .unwrap()
+        .endpoints
+        .into_iter()
+        .find_map(|end| match end {
+            WireEndpoint::Junction(id) => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(fresh, junction);
     let saved = persistence::encode_documents(after.clone()).unwrap();
     let reopened = persistence::decode_documents(&saved).unwrap();
     assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), saved);
@@ -216,10 +230,32 @@ fn the_detached_end_survives_save_reopen_and_healing() {
     let wires: Vec<_> = reopened_session.project().unwrap().wires().iter().map(|w| w.id()).collect();
     run(&mut reopened_session, HEAL_WIRES, json!({"items":{"symbols":[],"wires":wires}}));
     let healed = reopened_session.project().unwrap();
-    assert_eq!(healed.junction_degree(junction), 2);
     let moved = healed.wires().iter().find(|w| w.id() == branch).unwrap();
     assert!(!moved.endpoints.contains(&WireEndpoint::Junction(junction)));
+    assert!(moved.endpoints.contains(&WireEndpoint::Junction(fresh)));
+    assert!(moved.endpoints.iter().any(|end| matches!(end, WireEndpoint::Terminal(_))), "the branch keeps its pin");
+    assert_eq!(healed.endpoint_position(WireEndpoint::Junction(fresh)), Some(p(5, 0)), "the free end stays in place");
+    assert_eq!(healed.junction_degree(fresh), 1, "nothing joins the free end");
     assert_eq!(healed.connectivity().nets.len(), after.connectivity().nets.len());
+    // The trunk is one wire from (0,0) to (10,0), or still two halves meeting at the junction.
+    let trunk: Vec<_> = healed
+        .wires()
+        .iter()
+        .filter(|w| healed.wire_path(w).iter().all(|at| at.y_nm == 0 && (0..=p(10, 0).x_nm).contains(&at.x_nm)))
+        .collect();
+    match trunk.as_slice() {
+        [whole] => {
+            let mut ends = whole.endpoints.map(|end| healed.endpoint_position(end));
+            ends.sort_by_key(|at| at.map(|at| at.x_nm));
+            assert_eq!(ends, [Some(p(0, 0)), Some(p(10, 0))]);
+        }
+        [left, right] => {
+            assert!(left.endpoints.contains(&WireEndpoint::Junction(junction)));
+            assert!(right.endpoints.contains(&WireEndpoint::Junction(junction)));
+            assert_eq!(healed.junction_degree(junction), 2);
+        }
+        other => panic!("the trunk lost its run: {} wires", other.len()),
+    }
 }
 
 /// Two wires joined end to end meet the default threshold, so the joint can be pulled apart;
