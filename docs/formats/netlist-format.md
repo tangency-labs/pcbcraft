@@ -193,7 +193,7 @@ These are separate from the transport limits:
   snapshot. The engine's **8 MiB** limit on decoded netlist text still applies.
 
 The engine also refuses a comparison report that would exceed **16 MiB** of
-encoded JSON or **16,384** entries across `differences` and `notes`. It checks
+encoded JSON or **16,384** entries across `differences`, `notes` and `net_changes`. It checks
 this as it assembles the report; it does not return a truncated comparison.
 
 The reader rejects duplicate definitions or persistent net IDs, and repeated
@@ -217,8 +217,9 @@ or terminal originally moved.
 | `expected`, `found` | Counts for the design and the file: `components`, `terminals` in the components' tables, `nets`, `connections` (terminals listed across all nets) and `unconnected`. |
 | `differences` | Connectivity differences: project, basis and board first; then, for each design component in order, the component missing, or its missing and re-padded terminals in its terminal order, then its extra terminals, then its moved ones; then components only the file has; then design nets with no counterpart, in design order; then nets only the file has. |
 | `notes` | Differences that leave connectivity unchanged. |
+| `net_changes` | Nets present in both the design and the file whose terminals differ, in design net order. |
 
-Each entry has a `kind` and a `message`, plus `part`, `terminal`, `field`,
+Each `differences` and `notes` entry has a `kind` and a `message`, plus `part`, `terminal`, `field`,
 `expected` and `found` where they apply. Use the structured fields to identify
 what changed. Net-level rows have `expected_net`, `found_net` or both: the
 zero-based indices in the design export's and the file's `nets` arrays. A
@@ -240,6 +241,23 @@ are `net_renamed` (`field` is `name` or `names`), `net_id_changed`, `header`
 renamed or reordered therefore matches, with the renames as notes. Reordering the
 component, terminal, net or pad lists alone can leave both result lists empty while
 `identical` is false.
+
+### Net membership changes
+
+Each `net_changes` entry describes one net that has a counterpart on both sides,
+paired by the rules above: persistent `id` first, then terminal membership,
+never by name. `expected_net` and `found_net` are its indices in the design
+export's and the file's `nets` arrays. `gained` lists the `{part, terminal}`
+addresses only the design's net has, and `lost` those only the file's net has,
+each sorted by part ID and then terminal number as plain text. Read against an older export,
+this is how each existing net changed since then: adding a part whose pin joins
+GND lists that pin under GND's `gained`, besides the `part_missing` row (the
+part is not in the file), and removing one lists its pins under `lost`. A
+terminal moved between two paired nets is lost by one and gained by the other.
+Nets with unchanged terminals are not listed, so a renamed net is only a
+`net_renamed` note. Whole nets only one side has stay `net_missing` and
+`net_extra` differences. Entries summarize rows already in `differences` and
+never change `matches`. They do not repeat net display names.
 
 ## Not yet covered
 
