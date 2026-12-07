@@ -420,10 +420,13 @@ sheet: `created` lists the drawn wires that survive, `split` lists each existing
 wire the draw cut (for example at a `{"wire":"wire-N","at":...}` T-join) or
 healing merged into another as `wire` with the wires that now carry its route
 in `into`, and `changed` and `removed` cover any other existing wire that
-healing altered or dropped. Pieces are tracked by identity, not geometry: a new
-branch drawn back along the wire it splits is created, not a piece, and a piece
-that healing joins to an older neighbouring wire is listed under that wire's ID,
-which also appears in `changed`. Created, split and changed wires come with
+healing altered or dropped. Pieces are tracked by identity, not geometry: with
+healing off, a new branch drawn back along the wire it splits is created, not a
+piece. With healing on, a drawn leg that healing keeps in place of an
+overlapping run of an older wire takes that wire's place and is listed in its
+`split.into`. A piece that healing joins to an older neighbouring wire is
+listed under that wire's ID, which is also reported, in `changed` or `split`,
+only when its own endpoints or route change. Created, split and changed wires come with
 their `route` points, so the next join can target the piece that covers its
 point without reading the project back. The first piece of a split wire usually
 keeps its ID, but healing can merge it into a neighbouring wire and drop that

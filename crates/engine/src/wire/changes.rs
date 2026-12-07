@@ -20,8 +20,11 @@ pub struct WirePiece {
 /// drawn, at least in part, by wires descending from it: pieces cut from it, or a wire that
 /// healing merged it into. `into` lists those wires with their current routes. A wire that
 /// keeps its ID appears both as `wire` and first in `into`. A piece may be another older wire
-/// that absorbed part of this one while keeping its own ID; that wire is also reported for its
-/// own change. A newly drawn wire is never a piece, even where it overlaps the old route.
+/// that absorbed part of this one while keeping its own ID; that wire is also reported, in
+/// `changed` or `split`, only when its own endpoints or route change. With healing off, a newly
+/// drawn wire is never a piece, even where it overlaps the old route. With healing on, a drawn
+/// leg that deduplication keeps in place of an overlapping run of an older wire takes that
+/// wire's lineage and is reported as one of its pieces.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WireSplit {
     pub wire: String,
@@ -30,7 +33,7 @@ pub struct WireSplit {
 
 /// How one edit changed the addressed sheet's wires, each list in ascending wire ID order.
 /// `created` holds new wires that descend from no changed older wire, such as the drawn
-/// route; `split` the older wires now drawn by other wires descending from them; `changed`
+/// route (less any leg healing kept in place of an older wire's run, see [`WireSplit`]); `split` the older wires now drawn by other wires descending from them; `changed`
 /// older wires kept under their ID with a different route or endpoints and no other
 /// descendant; and `removed` the IDs of older wires that are gone without a descendant. Wires
 /// after the edit are reported with their routes, so a client can pick the piece under its
@@ -53,7 +56,8 @@ fn on_leg(p: Point, a: Point, b: Point) -> bool {
 /// Compare the same sheet before and after one edit. `before` and `after` must be views of one
 /// sheet (see `Project::for_sheet`), and `lineage` must come from the edit that turned `before`
 /// into `after` (see [`Lineage`]); identities, not geometry, decide what each wire is, so a new
-/// wire overlapping an old route is still reported as created. An older wire whose endpoints
+/// wire overlapping an old route is still reported as created unless healing kept it in place
+/// of that route's run (see [`WireSplit`]). An older wire whose endpoints
 /// and route are unchanged is not reported. Each changed older wire is reported once: in
 /// `split` when any other wire after the edit descends from it, in `changed` when it is its
 /// own only descendant, and in `removed` when nothing descends from it. Every wire after the
