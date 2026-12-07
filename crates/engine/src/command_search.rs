@@ -52,7 +52,13 @@ impl<'a> SearchableCommand<'a> {
 pub struct SearchHit {
     /// Position of the matched command in the input slice.
     pub index: usize,
-    /// Relevance score (higher ranks earlier; `0` for an unfiltered empty query).
+    /// Relevance score (`0` for an unfiltered empty query).
+    ///
+    /// Hits are ranked by match class first (direct title/ID match, then synonym or phrase
+    /// expansion, then summary-only), and the score orders hits only within one match class: a
+    /// hit with a lower score can rank before a hit with a higher score from a weaker class.
+    /// Scores are not comparable across classes, so callers must preserve the order in which hits
+    /// are returned instead of re-sorting them by score.
     pub score: u32,
 }
 
