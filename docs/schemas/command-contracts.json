@@ -1859,6 +1859,34 @@
               },
               {
                 "additionalProperties": false,
+                "properties": {
+                  "clear": {
+                    "items": {
+                      "enum": [
+                        "color",
+                        "width_cp"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "color": {
+                    "items": {
+                      "maximum": 255,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  },
+                  "width_cp": {
+                    "maximum": 800,
+                    "minimum": 50,
+                    "type": "integer"
+                  }
+                },
                 "allOf": [
                   {
                     "not": {
@@ -1903,34 +1931,6 @@
                     }
                   }
                 ],
-                "properties": {
-                  "clear": {
-                    "items": {
-                      "enum": [
-                        "color",
-                        "width_cp"
-                      ],
-                      "type": "string"
-                    },
-                    "minItems": 1,
-                    "type": "array"
-                  },
-                  "color": {
-                    "items": {
-                      "maximum": 255,
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    "maxItems": 3,
-                    "minItems": 3,
-                    "type": "array"
-                  },
-                  "width_cp": {
-                    "maximum": 800,
-                    "minimum": 50,
-                    "type": "integer"
-                  }
-                },
                 "type": "object"
               }
             ]
@@ -16075,6 +16075,32 @@
         "type": "object"
       }
     },
+    "project.bom": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "grouped": {
+            "type": "boolean"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "project.compare_netlist": {
       "params": {
         "additionalProperties": false,
@@ -16136,6 +16162,43 @@
         "required": [
           "expected_revision",
           "variant"
+        ],
+        "type": "object"
+      }
+    },
+    "project.export_bom": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "enum": [
+              "csv",
+              "tsv",
+              "xlsx",
+              "html"
+            ],
+            "type": "string"
+          },
+          "grouped": {
+            "type": "boolean"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [
+          "format"
         ],
         "type": "object"
       }

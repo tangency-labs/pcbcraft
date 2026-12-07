@@ -604,7 +604,7 @@ impl PcbApp {
         }
         workspace::ribbon_separator(ui);
         match workspace::ribbon_group(ui, "Reports", &[self.bom_tool(), self.variants_tool()]) {
-            Some(0) => self.export_bom(ui.ctx()),
+            Some(0) => self.open_bom(),
             Some(_) => self.open_variants(),
             None => {}
         }

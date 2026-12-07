@@ -3138,6 +3138,98 @@ fn assembly_files_match_through_headless_and_live_mcp() {
     assert_eq!(call_editor(&mut editor, &request).unwrap()["assembly"], lite);
 }
 
+/// A project with no board answers the BOM rows and files through headless MCP, also in a
+/// read-only session, and the same through live MCP. A variant made through MCP marks its part
+/// DNP and names the files; nothing is edited by either read.
+#[test]
+fn schematic_bom_rows_and_files_through_headless_read_only_and_live_mcp() {
+    use crate::live::{Editor, call_editor};
+    use pcbcraft_engine::{BOM, CREATE_VARIANT, EXPORT_BOM, SET_VARIANT_POPULATION, SessionScope};
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"name":"Sensor"})).unwrap();
+    for x in [0, 10_000_000] {
+        setup.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    }
+    assert!(setup.project().unwrap().board_target().is_none());
+    let r2 = setup.inspect()["project"]["components"][1]["id"].as_str().unwrap().to_owned();
+    let variant = "00000000-0000-0000-0000-000000000084";
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    for (command, params) in [
+        (CREATE_VARIANT, json!({"variant":variant,"name":"Lite"})),
+        (SET_VARIANT_POPULATION, json!({"variant":variant,"population":{r2.as_str():false}})),
+    ] {
+        let mut params = params;
+        params["expected_revision"] = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+        let response = call(&mut server, "execute", json!({"command":command,"params":params.clone(),"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        params["expected_revision"] = json!(setup.revision());
+        setup.apply(command, &params).unwrap();
+    }
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let execute = |server: &mut Server, command: &str, params: Value| {
+        let response = call(server, "execute", json!({"command":command,"params":params,"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        body(&response)
+    };
+    let rows = execute(&mut server, BOM, json!({"variant":variant}));
+    assert_eq!(rows["variant"], json!({"id":variant,"name":"Lite"}));
+    assert_eq!(rows["columns"][7], "DNP");
+    assert_eq!(rows["rows"].as_array().unwrap().len(), 2, "{rows}");
+    assert_eq!(rows["rows"][1][7], "DNP");
+    let grouped = execute(&mut server, BOM, json!({"variant":variant,"grouped":true}));
+    assert_eq!(grouped["rows"], json!([["R1", "R", "", "", "", "", "", "1"]]));
+    let csv = execute(&mut server, EXPORT_BOM, json!({"format":"csv","variant":variant}));
+    assert_eq!(csv["file"]["name"], "Sensor-Lite-BOM.csv");
+    assert_eq!(csv["file"]["encoding"], "utf-8");
+    assert!(csv["file"]["contents"].as_str().unwrap().starts_with("Reference,Value,Footprint"), "{csv}");
+    let xlsx = execute(&mut server, EXPORT_BOM, json!({"format":"xlsx"}));
+    assert_eq!(xlsx["file"]["name"], "Sensor-BOM.xlsx");
+    assert_eq!(xlsx["file"]["encoding"], "base64");
+    assert!(xlsx["file"]["contents"].as_str().unwrap().starts_with("UEsDB"), "a ZIP container");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before, "reading the BOM edits nothing");
+
+    let mut read_only = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, setup.snapshot())));
+    // Each host counts its own revisions; the rest of every answer must agree.
+    let same = |mut answer: Value, expected: &Value| {
+        answer["revision"] = expected["revision"].clone();
+        assert_eq!(&answer, expected);
+    };
+    same(execute(&mut read_only, BOM, json!({"variant":variant})), &rows);
+    same(execute(&mut read_only, EXPORT_BOM, json!({"format":"csv","variant":variant})), &csv);
+    let refused = call(
+        &mut read_only,
+        "execute",
+        json!({"command":CREATE_VARIANT,"params":{"variant":variant,"name":"Again","expected_revision":rows["revision"]}}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+
+    let mut live = Session::default();
+    live.open_snapshot(setup.snapshot().unwrap());
+    let mut editor = OpenEditor(live);
+    for (command, params, expected) in [(BOM, json!({"variant":variant}), &rows), (EXPORT_BOM, json!({"format":"csv","variant":variant}), &csv)] {
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":params,"inspect":false}});
+        same(call_editor(&mut editor, &request).unwrap(), expected);
+    }
+}
+
 /// The placement origin is set through the shared dispatcher, and the fabrication result names
 /// the origin its coordinates are measured from.
 #[test]

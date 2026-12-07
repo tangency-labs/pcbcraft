@@ -47,6 +47,7 @@ pub mod sheet_text;
 pub mod sheets;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
+pub use board::assembly::bom::{BOM, EXPORT_BOM};
 pub use board::assembly::variants::{CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_POPULATION};
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
@@ -287,6 +288,8 @@ enum ParamKind {
     VariantId,
     /// An assembly variant UUID, or null for Base.
     VariantSelection,
+    /// A BOM file format.
+    BomFormat,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
     ClassRules,
@@ -526,6 +529,7 @@ impl ParamKind {
             Self::OutputRecipeId => non_nil_uuid_schema(),
             Self::VariantId => non_nil_uuid_schema(),
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
+            Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
             Self::VariantPopulation => json!({"type":"object","minProperties":1,
                 "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
@@ -1038,6 +1042,8 @@ impl ParamKind {
             Self::VariantId => Err("must identify an assembly variant by non-nil UUID"),
             Self::VariantSelection if value.is_null() || serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::VariantSelection => Err("must be an assembly variant UUID, or null for Base"),
+            Self::BomFormat if value.as_str().is_some_and(|format| board::assembly::bom::FORMATS.contains(&format)) => Ok(()),
+            Self::BomFormat => Err("must be csv, tsv, xlsx or html"),
             Self::VariantPopulation
                 if value.as_object().is_some_and(|choices| {
                     !choices.is_empty()
@@ -3631,6 +3637,8 @@ const CATALOG: &[Command] = &[
         summary: "List the project's assembly variants. Edits nothing. Each has its ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export.",
         params: &[],
     },
+    board::assembly::bom::BOM_COMMAND,
+    board::assembly::bom::EXPORT_COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -4871,6 +4879,8 @@ impl Session {
             | SET_VARIANT_POPULATION
             | DELETE_VARIANT
             | INSPECT_VARIANTS
+            | BOM
+            | EXPORT_BOM
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
             | SET_SILKSCREEN
@@ -5163,6 +5173,10 @@ impl Session {
         if id == INSPECT_VARIANTS {
             self.validate_project_command(id, params)?;
             return self.inspect_variants();
+        }
+        if id == BOM || id == EXPORT_BOM {
+            self.validate_project_command(id, params)?;
+            return self.bom_report(id, params);
         }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
@@ -6069,6 +6083,9 @@ impl Session {
             CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,
             INSPECT_VARIANTS => {
                 self.inspect_variants()?;
+            }
+            BOM | EXPORT_BOM => {
+                self.bom_report(id, params)?;
             }
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),

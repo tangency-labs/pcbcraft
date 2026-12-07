@@ -42,7 +42,7 @@ pub fn archive_name(project: &str, variant: Option<&str>) -> String {
 }
 
 /// The file-name stem of one export: `<project>` for Base, `<project>-<variant>` for a variant.
-fn stem(project: &str, variant: Option<&str>) -> String {
+pub(crate) fn stem(project: &str, variant: Option<&str>) -> String {
     match variant {
         Some(variant) => format!("{}-{}", file_part(project), file_part(variant)),
         None => file_part(project),
@@ -78,7 +78,7 @@ impl Session {
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
         let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
-        let files = Tables::new(project, origin, variant)?.files(&stem);
+        let files = Tables::new(project, variant)?.files(&stem, origin);
         Ok((origin, files))
     }
 }
@@ -162,9 +162,22 @@ struct Part<'a> {
     cells: Vec<String>,
 }
 
-/// The three tables of one snapshot, sharing one column set.
-struct Tables<'a> {
-    origin: Resolved,
+/// A BOM as raw cell text: the header, then one row per part or group.
+pub(crate) struct Grid {
+    pub(crate) header: Vec<String>,
+    pub(crate) rows: Vec<Vec<String>>,
+}
+
+impl Grid {
+    /// The CSV file of the module docs: RFC 4180 cells, formula-like cells guarded, CRLF.
+    pub(crate) fn csv(&self) -> String {
+        csv(std::iter::once(&self.header).chain(&self.rows).map(|row| row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(",")))
+    }
+}
+
+/// The three tables of one snapshot, sharing one column set. The BOM needs only the schematic;
+/// the placement file also needs the board's placements and origin.
+pub(crate) struct Tables<'a> {
     /// Parts that belong on the board, in natural reference order.
     parts: Vec<&'a PartInstance>,
     /// Custom field columns: lower-case name to its header, the spelling first seen.
@@ -178,7 +191,9 @@ struct Tables<'a> {
 }
 
 impl<'a> Tables<'a> {
-    fn new(project: &'a Project, origin: Resolved, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
+    /// Collect the parts, columns and packages of `project` for Base or `variant`. A project
+    /// with no board has no placements, so its footprints come from the package choices alone.
+    pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
         let mut custom = BTreeMap::new();
@@ -215,7 +230,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { origin, parts, custom, placed, footprints, variant })
+        Ok(Self { parts, custom, placed, footprints, variant })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -223,13 +238,18 @@ impl<'a> Tables<'a> {
         self.variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))
     }
 
-    fn files(&self, stem: &str) -> Vec<Output> {
-        let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
+    fn files(&self, stem: &str, origin: Resolved) -> Vec<Output> {
         vec![
-            Output { name: format!("{stem}-BOM.csv"), contents: self.bom(&bom) },
-            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grouped(&bom) },
-            Output { name: format!("{stem}-Placement.csv"), contents: self.placement() },
+            Output { name: format!("{stem}-BOM.csv"), contents: self.grid(false).csv() },
+            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid(true).csv() },
+            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin) },
         ]
+    }
+
+    /// The per-part BOM, or the grouped BOM when `grouped`.
+    pub(crate) fn grid(&self, grouped: bool) -> Grid {
+        let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
+        if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
     /// Value, Footprint, Manufacturer, MPN, then the named and custom field cells.
@@ -257,22 +277,20 @@ impl<'a> Tables<'a> {
             .chain(self.custom.values().map(String::as_str))
     }
 
-    fn bom(&self, parts: &[Part]) -> String {
-        let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]);
-        let rows = parts.iter().map(|Part { part, cells }| {
-            let dnp = if self.fitted(part) { "" } else { "DNP" };
-            std::iter::once(part.reference())
-                .chain(cells.iter().map(String::as_str))
-                .chain([dnp, &part.id(), "1"])
-                .map(cell)
-                .collect::<Vec<_>>()
-                .join(",")
-        });
-        csv(std::iter::once(header.map(cell).collect::<Vec<_>>().join(",")).chain(rows))
+    fn bom(&self, parts: &[Part]) -> Grid {
+        let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
+        let rows = parts
+            .iter()
+            .map(|Part { part, cells }| {
+                let dnp = if self.fitted(part) { "" } else { "DNP" };
+                std::iter::once(part.reference().to_owned()).chain(cells.iter().cloned()).chain([dnp.to_owned(), part.id(), "1".to_owned()]).collect()
+            })
+            .collect();
+        Grid { header, rows }
     }
 
     /// Populated parts with equal cells share a row; references keep their natural order.
-    fn grouped(&self, parts: &[Part]) -> String {
+    fn grouped(&self, parts: &[Part]) -> Grid {
         let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
         let mut index = BTreeMap::<&[String], usize>::new();
         for Part { part, cells } in parts.iter().filter(|part| self.fitted(part.part)) {
@@ -284,22 +302,19 @@ impl<'a> Tables<'a> {
                 }
             }
         }
-        let header = std::iter::once("References").chain(self.columns()).chain(["Quantity"]);
-        let rows = groups.iter().map(|(cells, references)| {
-            let quantity = references.len().to_string();
-            std::iter::once(references.join(","))
-                .chain(cells.iter().cloned())
-                .chain([quantity])
-                .map(|text| cell(&text).into_owned())
-                .collect::<Vec<_>>()
-                .join(",")
-        });
-        csv(std::iter::once(header.map(cell).collect::<Vec<_>>().join(",")).chain(rows))
+        let header = std::iter::once("References").chain(self.columns()).chain(["Quantity"]).map(str::to_owned).collect();
+        let rows = groups
+            .iter()
+            .map(|(cells, references)| {
+                std::iter::once(references.join(",")).chain(cells.iter().cloned()).chain([references.len().to_string()]).collect()
+            })
+            .collect();
+        Grid { header, rows }
     }
 
     /// Placed, populated parts measured from the origin in millimeters, X right and Y up.
-    fn placement(&self) -> String {
-        let frame = self.origin.frame();
+    fn placement(&self, origin: Resolved) -> String {
+        let frame = origin.frame();
         let header = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID".to_owned();
         let rows = self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files).filter_map(|part| {
             let footprint = self.placed.get(&part.ordinal)?;
@@ -339,9 +354,13 @@ fn csv(lines: impl Iterator<Item = String>) -> String {
 /// carriage return, CWE-1236) gets a leading single quote first. A plain decimal number, such
 /// as a negative coordinate, is not a formula and keeps its sign.
 fn cell(text: &str) -> Cow<'_, str> {
-    let text: Cow<'_, str> =
-        if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() };
+    let text = guard(text);
     if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text }
+}
+
+/// Give a cell a spreadsheet would read as a formula a leading single quote (see [`cell`]).
+pub(crate) fn guard(text: &str) -> Cow<'_, str> {
+    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() }
 }
 
 /// An optionally signed decimal number: digits with at most one interior decimal point.
@@ -380,6 +399,7 @@ fn reference_order(a: &str, b: &str) -> Ordering {
     }
 }
 
+pub mod bom;
 pub mod variants;
 
 #[cfg(test)]

@@ -289,7 +289,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
     ("variants", |h| h.state_mut().open_variants()),
-    ("bom_export", |h| h.state_mut().dialog = crate::Dialog::BomExport(String::new())),
+    ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
     ("sheet", |h| {
         let app = h.state_mut();
