@@ -1575,12 +1575,20 @@ impl PcbApp {
             let navigates =
                 |button: egui::PointerButton| button == egui::PointerButton::Middle || (right_pans && button == egui::PointerButton::Secondary);
             let press_of = |wanted: &dyn Fn(egui::PointerButton) -> bool| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton { pos, button, pressed: true, .. } if wanted(*button) => Some(*pos),
+                input.events.iter().enumerate().find_map(|(index, event)| match event {
+                    egui::Event::PointerButton { pos, button, pressed: true, .. } if wanted(*button) => Some((index, *pos, *button)),
                     _ => None,
                 })
             };
-            let actionable_press = press_of(&|button| button == egui::PointerButton::Primary).or_else(|| press_of(&|button| !navigates(button)));
+            // Note whether a held move's Primary release came before the press in this frame.
+            let actionable_press =
+                press_of(&|button| button == egui::PointerButton::Primary).or_else(|| press_of(&|button| !navigates(button))).map(|(index, pos, button)| {
+                    let follows_drop = held_group
+                        && input.events[..index].iter().any(|event| {
+                            matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. })
+                        });
+                    (pos, button, follows_drop)
+                });
             let mut press: Option<egui::Pos2> = None;
             let mut moved = false;
             let mut follows_drop = false;
@@ -1607,10 +1615,22 @@ impl PcbApp {
             }
             // A completed click wins over a navigation-only press, even its own press in
             // the same frame. Only the fallback is navigation-only, not the whole frame.
-            (actionable_press, clicks, press_of(&|_| true))
+            (actionable_press, clicks, press_of(&|_| true).map(|(_, pos, _)| pos))
         });
-        if let Some(pointer) = actionable_press {
+        if let Some((pointer, button, after_drop)) = actionable_press {
             if let Some(target) = self.pointer_focus_target(ctx, pointer, false) {
+                if held_group && button != egui::PointerButton::Primary && target != owner {
+                    if after_drop {
+                        // The peer takes focus only after the owner paints its drop, and then
+                        // reads its own press; no canvas click is routed.
+                        return Some(RoutedClick { owner, target, at: None, after_drop: true });
+                    }
+                    if self.split_pan_peer(ctx, owner, pointer) != Some(target) {
+                        // Before the release, a press on a peer header or a card over the
+                        // peer canvas keeps the held move and its focus.
+                        return None;
+                    }
+                }
                 self.activate_editor(ctx, target);
             }
             return None;

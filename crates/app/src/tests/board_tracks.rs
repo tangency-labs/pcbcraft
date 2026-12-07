@@ -1961,11 +1961,12 @@ fn split_group_drag_honors_peer_click_and_primary_release_order() {
     }
 }
 
-/// A Secondary tap on a peer header neither ends a held move nor discards the drop it follows.
+/// A Secondary tap on a peer header neither ends a held move nor discards the drop it follows,
+/// whether right-drag pans (a click) or not (the press itself would focus).
 #[test]
 fn split_group_drag_peer_header_tap_waits_for_the_drop() {
     for mixed in [false, true] {
-        for case in ["peer header tap while held", "drop peer header tap"] {
+        for case in ["peer header tap while held", "drop peer header tap", "peer header press while held", "drop peer header press"] {
             split_group_secondary_case_in(case, mixed);
         }
     }
@@ -2005,7 +2006,8 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
     let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
     let (mut h, track, _, _) = group_drag_board();
     h.set_size(egui::vec2(1600., 1000.));
-    h.state_mut().preferences.navigation.right_drag_pan = true;
+    // The "press" header cases keep the default preference, where a right press focuses at once.
+    h.state_mut().preferences.navigation.right_drag_pan = !matches!(case, "peer header press while held" | "drop peer header press");
     #[cfg(not(target_arch = "wasm32"))]
     {
         h.state_mut().automation.observing = true;
@@ -2092,13 +2094,13 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
         return;
     }
 
-    if matches!(case, "peer header tap while held" | "drop peer header tap") {
+    if matches!(case, "peer header tap while held" | "drop peer header tap" | "peer header press while held" | "drop peer header press") {
         let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(id, _)| *id == other).unwrap().1;
         let header = egui::pos2(pane.right() - pane.width() / 4., pane.top() + pcbcraft_chrome::editor::header_height() / 2.);
         assert!(pane.contains(header) && !other_rect.contains(header), "tap lands in the peer header ({case})");
         assert_eq!(h.state().split_pan_peer(&h.ctx, owner, header), None, "the header is not a peer canvas ({case})");
         let tap = [Event::PointerMoved(header), button(header, PointerButton::Secondary, true), button(header, PointerButton::Secondary, false)];
-        if case == "drop peer header tap" {
+        if matches!(case, "drop peer header tap" | "drop peer header press") {
             h.input_mut().events.extend([Event::PointerMoved(end), button(end, PointerButton::Primary, false)].into_iter().chain(tap));
             h.run();
             assert_eq!(h.state().views.active.id(), other, "the header takes focus after the drop ({case})");
