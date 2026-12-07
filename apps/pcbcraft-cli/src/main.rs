@@ -369,7 +369,7 @@ mod tests {
     /// Run `file.save_as` through the MCP `execute` tool.
     fn save_as(session: &mut Headless, path: &Path, format: &str) -> serde_json::Value {
         let params = serde_json::json!({"path": path.to_str().unwrap(), "format": format});
-        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save_as", "params": params}))
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save_as", "params": params}), None)
     }
 
     /// The published code of a failed tool result.
@@ -391,11 +391,11 @@ mod tests {
         let before = files(&root.join("source"));
         let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(opened));
 
-        let listed = pcbcraft_mcp::call_tool(&mut session, "list_commands", &serde_json::json!({"filter": "file.save"}));
+        let listed = pcbcraft_mcp::call_tool(&mut session, "list_commands", &serde_json::json!({"filter": "file.save"}), None);
         let listed: serde_json::Value = serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == pcbcraft_mcp::SAVE_AS), "{listed}");
         assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == pcbcraft_mcp::SAVE), "{listed}");
-        let described = pcbcraft_mcp::call_tool(&mut session, "describe_command", &serde_json::json!({"command": "file.save_as"}));
+        let described = pcbcraft_mcp::call_tool(&mut session, "describe_command", &serde_json::json!({"command": "file.save_as"}), None);
         assert_eq!(described["structuredContent"]["scope"], "edit", "{described}");
         assert_eq!(described["structuredContent"]["command"]["id"], pcbcraft_mcp::SAVE_AS, "{described}");
 
@@ -492,13 +492,13 @@ mod tests {
     /// Run `project.rename` through the MCP `execute` tool and require success.
     fn rename(session: &mut Headless, name: &str) {
         let params = serde_json::json!({"command": "project.rename", "params": {"name": name}, "inspect": false});
-        let renamed = pcbcraft_mcp::call_tool(session, "execute", &params);
+        let renamed = pcbcraft_mcp::call_tool(session, "execute", &params, None);
         assert_ne!(renamed["isError"], true, "{renamed}");
     }
 
     /// Run `file.save` through the MCP `execute` tool.
     fn save(session: &mut Headless) -> serde_json::Value {
-        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save", "params": {}}))
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save", "params": {}}), None)
     }
 
     /// A current-format copy of the two-resistor project at `root/project` (a folder) or
@@ -609,7 +609,7 @@ mod tests {
             let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
             let before = project_bytes(&path);
             let params = serde_json::json!({"command": "project.new", "params": {"name": "Other"}, "inspect": false});
-            let created = pcbcraft_mcp::call_tool(&mut session, "execute", &params);
+            let created = pcbcraft_mcp::call_tool(&mut session, "execute", &params, None);
             assert_ne!(created["isError"], true, "{created}");
 
             let refused = save(&mut session);
@@ -629,6 +629,7 @@ mod tests {
             &mut session,
             "execute",
             &serde_json::json!({"command": "project.new", "params": {"name": "Scratch"}, "inspect": false}),
+            None,
         );
         assert_ne!(created["isError"], true, "{created}");
         let refused = save(&mut session);

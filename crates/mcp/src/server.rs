@@ -19,10 +19,7 @@ use crate::{
     tools::{call_tool, check_arguments, failure, tool_definitions},
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{
-    timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns},
-    tools::call_tool_timed,
-};
+use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns};
 use serde::{
     Deserializer,
     de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
@@ -409,7 +406,7 @@ impl Server {
                 if let Some(message) = remap_error {
                     return Ok(failure(&Failure::new(ErrorCode::InvalidParams, message)));
                 }
-                Ok(call_tool(self.backend.as_mut(), name, &args))
+                Ok(call_tool(self.backend.as_mut(), name, &args, None))
             }
             "resources/list" => Ok(json!({"resources": [
                 {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
@@ -806,7 +803,7 @@ impl Server {
                     details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
                     return Ok((value, false));
                 }
-                let result = call_tool_timed(self.backend.as_mut(), name, &args, details);
+                let result = call_tool(self.backend.as_mut(), name, &args, Some(&mut *details));
                 let ok = result.get("isError").and_then(Value::as_bool) != Some(true);
                 Ok((result, ok))
             }

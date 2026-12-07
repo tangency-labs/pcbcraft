@@ -552,3 +552,104 @@ fn timed_live_replies_keep_the_untimed_size_limit() {
         }
     }
 }
+
+/// A backend that answers every method the tools reach, the same way each time, and reports a
+/// phase detail of its own only while timing is on.
+struct EveryToolBackend {
+    timed: bool,
+}
+
+impl Backend for EveryToolBackend {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, crate::Failure> {
+        match method {
+            "engine.commands" => Ok(json!([{"id": "mock.command", "summary": "A mock command. It does nothing."}])),
+            _ => Ok(json!({"method": method, "params": params})),
+        }
+    }
+    fn has_live_editor(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "a mock backend".into()
+    }
+    fn set_timing_enabled(&mut self, enabled: bool) {
+        self.timed = enabled;
+    }
+    fn take_timing(&mut self) -> Option<PhaseDetails> {
+        self.timed.then(|| PhaseDetails { execute_ns: 1, ..PhaseDetails::default() })
+    }
+}
+
+/// Arguments that pass a tool's schema check: each required argument with a value of its type.
+fn required_arguments(tool: &Value) -> Value {
+    let schema = &tool["inputSchema"];
+    let mut args = serde_json::Map::new();
+    for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let value = match schema["properties"][key]["type"].as_str() {
+            Some("string") => json!("mock.command"),
+            Some("integer") => json!(0),
+            Some("boolean") => json!(true),
+            _ => json!({}),
+        };
+        args.insert(key.to_owned(), value);
+    }
+    Value::Object(args)
+}
+
+/// Remove every `_timing` member, the only place timing may show in a reply.
+fn without_timing(mut value: Value) -> Value {
+    match &mut value {
+        Value::Object(fields) => {
+            fields.remove(WIRE_TIMING_KEY);
+            for field in fields.values_mut() {
+                *field = without_timing(field.take());
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                *item = without_timing(item.take());
+            }
+        }
+        _ => {}
+    }
+    value
+}
+
+/// Timed and untimed sessions run one dispatch: for every listed tool, the same `tools/call`
+/// answers the same with and without timing on the same mock backend, and no listed tool is an
+/// unknown tool when timed.
+#[test]
+fn every_listed_tool_answers_the_same_timed_and_untimed() {
+    let tools = crate::tool_definitions();
+    assert!(!tools.is_empty());
+    let mut untimed = Server::new(Box::new(EveryToolBackend { timed: false }));
+    let (sink, captured) = TimingSink::memory();
+    let mut timed = Server::new(Box::new(EveryToolBackend { timed: false })).with_timing(sink);
+    for (id, tool) in tools.iter().enumerate() {
+        let name = tool["name"].as_str().unwrap();
+        let args = required_arguments(tool);
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string();
+        let plain: Value = serde_json::from_str(&untimed.handle_line(&line).unwrap()).unwrap();
+        let measured: Value = serde_json::from_str(&timed.handle_line(&line).unwrap()).unwrap();
+        assert_eq!(without_timing(measured.clone()), without_timing(plain.clone()), "`{name}` answered differently when timed");
+        assert!(measured.get("error").is_none(), "`{name}` failed when timed: {measured}");
+        assert!(!measured.to_string().contains("unknown tool"), "`{name}` is an unknown tool when timed: {measured}");
+        assert_ne!(measured["result"]["isError"], true, "`{name}` failed when timed: {measured}");
+
+        let mut direct = EveryToolBackend { timed: false };
+        let mut recorded = EveryToolBackend { timed: true };
+        let mut details = PhaseDetails::default();
+        assert_eq!(
+            crate::call_tool(&mut recorded, name, &args, Some(&mut details)),
+            crate::call_tool(&mut direct, name, &args, None),
+            "`{name}` dispatched differently with a recorder"
+        );
+        assert!(details.execute_ns >= 1, "`{name}` did not reach the backend through the recorder: {details:?}");
+    }
+    let records = captured.lock().unwrap().clone();
+    assert_eq!(records.len(), tools.len());
+    for (record, tool) in records.iter().zip(&tools) {
+        assert_eq!(record.tool.as_deref(), tool["name"].as_str());
+        assert!(record.ok, "{record:?}");
+    }
+}

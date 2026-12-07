@@ -4,9 +4,10 @@ use pcbcraft_engine::{SessionScope, command_api::catalog_revision, error_codes::
 use serde_json::{Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::timing::{PhaseDetails, elapsed_ns};
+use crate::timing::elapsed_ns;
 use crate::{
     Failure,
+    timing::PhaseDetails,
     backend::{Backend, is_window_command, needs_live_editor},
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -123,12 +124,12 @@ fn text(value: &Value) -> Value {
 }
 
 /// The command list as clients have always read it, followed by the command API version, the
-/// revision of the whole unfiltered catalog `all`, the optional features this build offers and
-/// the session scope when the backend has one. The structured result carries the same metadata
-/// with the listed commands under `commands`, so a client that reads only `structuredContent`
-/// still sees the requested list (#860).
-fn listing(commands: Value, all: &[Value], mut about: Value, scope: Option<SessionScope>) -> Value {
-    about["catalog_revision"] = Value::String(catalog_revision(all));
+/// revision `revision` of the whole unfiltered catalog, the optional features this build offers
+/// and the session scope when the backend has one. The structured result carries the same
+/// metadata with the listed commands under `commands`, so a client that reads only
+/// `structuredContent` still sees the requested list (#860).
+fn listing(commands: Value, mut about: Value, revision: String, scope: Option<SessionScope>) -> Value {
+    about["catalog_revision"] = Value::String(revision);
     if let Some(scope) = scope {
         about["scope"] = json!(scope.as_str());
     }
@@ -186,8 +187,14 @@ pub(crate) fn failure(failure: &Failure) -> Value {
 /// and puts the same descriptor under `command` beside `scope` in the structured result (#860).
 /// An unscoped session sends the descriptor as text. A missing window command in a headless
 /// session reports that it needs the live editor. Other missing IDs report `unknown_command`.
-fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failure> {
-    let commands = backend.call("engine.commands", json!({}))?;
+fn describe_command(backend: &mut dyn Backend, id: &str, recorder: &mut Recorder<'_>) -> Value {
+    let commands = on_backend(backend, recorder, |backend| backend.call("engine.commands", json!({})));
+    measure(recorder, serialize_slot, || described(&*backend, id, commands).unwrap_or_else(|error| failure(&error)))
+}
+
+/// The `describe_command` result for `id` from the discovered `commands`.
+fn described(backend: &dyn Backend, id: &str, commands: Result<Value, Failure>) -> Result<Value, Failure> {
+    let commands = commands?;
     match commands.as_array().into_iter().flatten().find(|command| command["id"] == id) {
         Some(command) => Ok(match backend.scope() {
             Some(scope) => {
@@ -226,13 +233,16 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
 /// text part and returns `{"result": ..., "warnings": [...]}` as the structured result, so a
 /// client that reads only `structuredContent` still sees the result (#860); a success without
 /// warnings is text only. A failure is a coded tool error.
-fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
-    let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
-    if let Some(version) = args.get("version") {
-        request["version"] = version.clone();
-    }
-    let picture = args["command"] == "ui.screenshot";
-    match backend.execute(request) {
+fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
+    let (request, picture) = measure(recorder, check_args_slot, || {
+        let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
+        if let Some(version) = args.get("version") {
+            request["version"] = version.clone();
+        }
+        (request, args["command"] == "ui.screenshot")
+    });
+    let executed = on_backend(backend, recorder, |backend| backend.execute(request));
+    measure(recorder, serialize_slot, || match executed {
         Ok((result, warnings)) if picture => screenshot(result, warnings),
         Ok((result, warnings)) if warnings.is_empty() => text(&result),
         Ok((result, warnings)) => {
@@ -241,183 +251,112 @@ fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
             json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": structured})
         }
         Err(error) => failure(&error),
-    }
+    })
 }
 
-/// Run a tool whose arguments have been checked. `list_commands` and `describe_command` mark
-/// commands the session's scope refuses, and `allowed_only` drops them from the list.
-pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
-    let result = match name {
-        "list_commands" => {
-            return match backend.command_catalog() {
-                Ok((all, metadata)) => {
-                    let all = all.as_array().cloned().unwrap_or_default();
-                    let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
-                    let keeps = |c: &&Value| {
-                        let field = |key: &str| c[key].as_str().unwrap_or_default().to_lowercase();
-                        field("id").contains(&filter) || field("summary").contains(&filter)
-                    };
-                    let detail = args["detail"].as_bool().unwrap_or(true);
-                    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
-                    let scope = backend.scope();
-                    let listed = all
-                        .iter()
-                        .filter(keeps)
-                        .map(|command| {
-                            let mut command = if detail { command.clone() } else { brief(command) };
-                            mark_refused(&mut command, scope);
-                            command
-                        })
-                        .filter(|command| !allowed_only || command["allowed"] != false)
-                        .collect();
-                    listing(Value::Array(listed), &all, metadata, scope)
-                }
-                Err(message) => failure(&message),
-            };
-        }
-        "describe_command" => {
-            return describe_command(backend, args["command"].as_str().unwrap_or_default()).unwrap_or_else(|error| failure(&error));
-        }
-        "execute" => return execute(backend, args),
-        "cross_probe" => backend.call("project.cross_probe", args.clone()),
-        "resolve_counterparts" => backend.call("project.resolve_counterparts", args.clone()),
-        "inspect_project" => backend.call("project.inspect", json!({})),
-        "inspect_editor" => backend.call("editor.inspect", json!({})),
-        _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`"))),
+/// `list_commands`: the backend's catalog filtered by `filter`, brief unless `detail`, with
+/// commands the session's scope refuses marked, and dropped when `allowed_only`.
+fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
+    let catalog = on_backend(backend, recorder, |backend| backend.command_catalog());
+    let (all, metadata) = match catalog {
+        Ok(catalog) => catalog,
+        Err(message) => return measure(recorder, serialize_slot, || failure(&message)),
     };
-    match result {
-        Ok(value) => text(&value),
-        Err(error) => failure(&error),
-    }
+    let (all, commands, scope) = measure(recorder, serialize_slot, || {
+        let all = all.as_array().cloned().unwrap_or_default();
+        let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
+        let keeps = |c: &&Value| {
+            let field = |key: &str| c[key].as_str().unwrap_or_default().to_lowercase();
+            field("id").contains(&filter) || field("summary").contains(&filter)
+        };
+        let detail = args["detail"].as_bool().unwrap_or(true);
+        let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
+        let scope = backend.scope();
+        let listed = all
+            .iter()
+            .filter(keeps)
+            .map(|command| {
+                let mut command = if detail { command.clone() } else { brief(command) };
+                mark_refused(&mut command, scope);
+                command
+            })
+            .filter(|command| !allowed_only || command["allowed"] != false)
+            .collect();
+        (all, Value::Array(listed), scope)
+    });
+    let revision = measure(recorder, catalog_hash_slot, || catalog_revision(&all));
+    measure(recorder, serialize_slot, || listing(commands, metadata, revision, scope))
 }
 
-/// Fold a backend's own phase details into `details`, falling back to `fallback_ns` as
-/// `execute_ns` for custom backends that do not report granular timings.
+/// Where a call's phase durations go: `None` leaves the call untimed.
+type Recorder<'a> = Option<&'a mut PhaseDetails>;
+
+fn serialize_slot(details: &mut PhaseDetails) -> &mut u64 {
+    &mut details.serialize_ns
+}
+
+fn check_args_slot(details: &mut PhaseDetails) -> &mut u64 {
+    &mut details.check_args_ns
+}
+
+fn catalog_hash_slot(details: &mut PhaseDetails) -> &mut u64 {
+    &mut details.catalog_hash_ns
+}
+
+/// Run `step`, adding its duration to the field `slot` picks when the call is timed. An untimed
+/// call reads no clock.
 #[cfg(not(target_arch = "wasm32"))]
-fn merge_backend_timing(backend: &mut dyn Backend, details: &mut PhaseDetails, fallback_ns: u64) {
+fn measure<T>(recorder: &mut Recorder<'_>, slot: fn(&mut PhaseDetails) -> &mut u64, step: impl FnOnce() -> T) -> T {
+    let Some(details) = recorder.as_deref_mut() else {
+        return step();
+    };
+    let started = Instant::now();
+    let value = step();
+    let field = slot(details);
+    *field = field.saturating_add(elapsed_ns(started));
+    value
+}
+
+/// The web build has no clock to time with: every call is untimed.
+#[cfg(target_arch = "wasm32")]
+fn measure<T>(_recorder: &mut Recorder<'_>, _slot: fn(&mut PhaseDetails) -> &mut u64, step: impl FnOnce() -> T) -> T {
+    step()
+}
+
+/// Run `step` on the backend. When the call is timed, fold the backend's own phase details in,
+/// or count the whole step as `execute_ns` for a backend that reports none.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_backend<T>(backend: &mut dyn Backend, recorder: &mut Recorder<'_>, step: impl FnOnce(&mut dyn Backend) -> T) -> T {
+    let Some(details) = recorder.as_deref_mut() else {
+        return step(backend);
+    };
+    let started = Instant::now();
+    let value = step(backend);
+    let fallback_ns = elapsed_ns(started);
     if let Some(backend_details) = backend.take_timing() {
         details.add_assign(backend_details);
     } else {
         details.execute_ns = details.execute_ns.saturating_add(fallback_ns);
     }
+    value
 }
 
-/// Like [`call_tool`], recording backend execution, catalog revision hashing and tool-result
-/// formatting into `details`.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn call_tool_timed(backend: &mut dyn Backend, name: &str, args: &Value, details: &mut PhaseDetails) -> Value {
+/// The web build has no clock to time with: every call is untimed.
+#[cfg(target_arch = "wasm32")]
+fn on_backend<T>(backend: &mut dyn Backend, _recorder: &mut Recorder<'_>, step: impl FnOnce(&mut dyn Backend) -> T) -> T {
+    step(backend)
+}
+
+/// Run a tool whose arguments have been checked. `list_commands` and `describe_command` mark
+/// commands the session's scope refuses, and `allowed_only` drops them from the list. With a
+/// `recorder`, the same dispatch also adds backend execution, argument checks, catalog revision
+/// hashing and tool-result formatting to it; `None` runs the call untimed.
+pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut recorder: Option<&mut PhaseDetails>) -> Value {
+    let recorder = &mut recorder;
     match name {
-        "list_commands" => {
-            let backend_start = Instant::now();
-            let catalog = backend.command_catalog();
-            merge_backend_timing(backend, details, elapsed_ns(backend_start));
-            match catalog {
-                Ok((all, mut metadata)) => {
-                    let prep_start = Instant::now();
-                    let all = all.as_array().cloned().unwrap_or_default();
-                    let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
-                    let keeps = |c: &&Value| {
-                        let field = |key: &str| c[key].as_str().unwrap_or_default().to_lowercase();
-                        field("id").contains(&filter) || field("summary").contains(&filter)
-                    };
-                    let detail = args["detail"].as_bool().unwrap_or(true);
-                    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
-                    let scope = backend.scope();
-                    let listed: Vec<Value> = all
-                        .iter()
-                        .filter(keeps)
-                        .map(|command| {
-                            let mut command = if detail { command.clone() } else { brief(command) };
-                            mark_refused(&mut command, scope);
-                            command
-                        })
-                        .filter(|command| !allowed_only || command["allowed"] != false)
-                        .collect();
-                    let commands = Value::Array(listed);
-                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(prep_start));
-
-                    let hash_start = Instant::now();
-                    let revision = catalog_revision(&all);
-                    details.catalog_hash_ns = details.catalog_hash_ns.saturating_add(elapsed_ns(hash_start));
-
-                    let format_start = Instant::now();
-                    metadata["catalog_revision"] = Value::String(revision);
-                    if let Some(scope) = scope {
-                        metadata["scope"] = json!(scope.as_str());
-                    }
-                    let text_meta = metadata.to_string();
-                    let first = commands.to_string();
-                    metadata["commands"] = commands;
-                    let value = json!({
-                        "content": [{"type": "text", "text": first}, {"type": "text", "text": text_meta}],
-                        "structuredContent": metadata,
-                    });
-                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
-                    value
-                }
-                Err(message) => {
-                    let format_start = Instant::now();
-                    let value = failure(&message);
-                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
-                    value
-                }
-            }
-        }
-        "describe_command" => {
-            let id = args["command"].as_str().unwrap_or_default();
-            let backend_start = Instant::now();
-            let commands = backend.call("engine.commands", json!({}));
-            merge_backend_timing(backend, details, elapsed_ns(backend_start));
-            let format_start = Instant::now();
-            let value = match commands {
-                Ok(commands) => match commands.as_array().into_iter().flatten().find(|command| command["id"] == id) {
-                    Some(command) => match backend.scope() {
-                        Some(scope) => {
-                            let mut command = command.clone();
-                            mark_refused(&mut command, Some(scope));
-                            let about = json!({"scope": scope.as_str()});
-                            json!({
-                                "content": [{"type": "text", "text": command.to_string()}, {"type": "text", "text": about.to_string()}],
-                                "structuredContent": {"command": command, "scope": scope.as_str()},
-                            })
-                        }
-                        None => text(command),
-                    },
-                    None if is_window_command(id) && !backend.has_live_editor() => failure(&needs_live_editor(&format!("`{id}`"))),
-                    None => failure(&Failure::new(ErrorCode::UnknownCommand, format!("unknown command `{id}`"))),
-                },
-                Err(error) => failure(&error),
-            };
-            details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
-            value
-        }
-        "execute" => {
-            let dispatch_start = Instant::now();
-            let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
-            if let Some(version) = args.get("version") {
-                request["version"] = version.clone();
-            }
-            let picture = args["command"] == "ui.screenshot";
-            details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
-
-            let backend_start = Instant::now();
-            let executed = backend.execute(request);
-            merge_backend_timing(backend, details, elapsed_ns(backend_start));
-
-            let format_start = Instant::now();
-            let value = match executed {
-                Ok((result, warnings)) if picture => screenshot(result, warnings),
-                Ok((result, warnings)) if warnings.is_empty() => text(&result),
-                Ok((result, warnings)) => {
-                    let metadata = json!({"warnings": warnings});
-                    let structured = json!({"result": result, "warnings": metadata["warnings"]});
-                    json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": structured})
-                }
-                Err(error) => failure(&error),
-            };
-            details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
-            value
-        }
+        "list_commands" => list_commands(backend, args, recorder),
+        "describe_command" => describe_command(backend, args["command"].as_str().unwrap_or_default(), recorder),
+        "execute" => execute(backend, args, recorder),
         "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_editor" => {
             let (method, params) = match name {
                 "cross_probe" => ("project.cross_probe", args.clone()),
@@ -425,23 +364,12 @@ pub(crate) fn call_tool_timed(backend: &mut dyn Backend, name: &str, args: &Valu
                 "inspect_project" => ("project.inspect", json!({})),
                 _ => ("editor.inspect", json!({})),
             };
-            let backend_start = Instant::now();
-            let result = backend.call(method, params);
-            merge_backend_timing(backend, details, elapsed_ns(backend_start));
-
-            let format_start = Instant::now();
-            let value = match result {
+            let result = on_backend(backend, recorder, |backend| backend.call(method, params));
+            measure(recorder, serialize_slot, || match result {
                 Ok(value) => text(&value),
                 Err(error) => failure(&error),
-            };
-            details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
-            value
+            })
         }
-        _ => {
-            let format_start = Instant::now();
-            let value = failure(&Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`")));
-            details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
-            value
-        }
+        _ => measure(recorder, serialize_slot, || failure(&Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`")))),
     }
 }
