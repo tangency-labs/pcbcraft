@@ -4138,6 +4138,71 @@ fn only_board_local_track_assignment_keeps_its_old_path() {
     assert_eq!(report["kept_locked"], json!([]));
 }
 
+/// Regression: a via's board-local row shadowed by an explicit, inactive via net address is not a
+/// surviving assignment, so an old segment carrying the same board-local net keeps its old path;
+/// the same via without an explicit address carries the net, so the old path is removed.
+#[test]
+fn shadowed_via_local_net_does_not_count_as_surviving_assignment() {
+    use crate::board::local_nets::{LocalNets, Row};
+
+    let build = |explicit: bool| {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        // Free copper away from pads, so board.local_nets is the only net authority.
+        let a = at(pads[0].x_nm, pads[0].y_nm + 14 * MM);
+        let b = at(pads[1].x_nm, a.y_nm);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm + 6 * MM));
+        let old = all_tracks(&s);
+        assert_eq!(old.len(), 3);
+        let mut project = s.project().unwrap().clone();
+        // A missing net: the resolver ignores the via's local row and resolves no net.
+        let address = crate::nets::NetAddress { project: project.id, scope: project.net_scope(), net: Uuid::from_u128(0x9876) };
+        assert_eq!(project.via_net_state(address), "missing");
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let via = Uuid::from_u128(0x0000_0000_0000_4000_8000_0002_0000_0001);
+        board_data.vias.push(Via {
+            id: via,
+            net_assignment: explicit.then_some(address),
+            locked: false,
+            protection: None,
+            at: a,
+            diameter_nm: DEFAULT_VIA_DIAMETER_NM,
+            drill_nm: DEFAULT_VIA_DRILL_NM,
+            test_points: crate::board::test_points::Flags::default(),
+        });
+        board_data.vias.sort_by_key(|via| via.id);
+        board_data.local_nets = std::sync::Arc::new(
+            LocalNets::from_rows(
+                vec![Row::Net { id: 1, name: "LOCAL_NET".into() }, Row::Copper { object: old[1], net: 1 }, Row::Copper { object: via, net: 1 }],
+                board_data,
+            )
+            .unwrap(),
+        );
+        s.open_snapshot(std::sync::Arc::new(project));
+        (s, front, a, b, old, via)
+    };
+
+    let (mut s, front, a, b, old, via) = build(true);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(report["changed"], false, "the shadowed via row must not stand in for the old segment's net: {report}");
+    assert_eq!(report["removed_tracks"], json!([]));
+    assert_eq!(report["removed_vias"], json!([]));
+    assert!(report["kept_locked"].as_array().unwrap().contains(&json!(old[1])), "{report}");
+    let tracks = all_tracks(&s);
+    assert!(old.iter().all(|id| tracks.contains(id)));
+    assert!(s.project().unwrap().board.local_nets.copper(old[1]).is_some(), "the assignment row must survive");
+    assert!(all_vias(&s).contains(&via));
+
+    let (mut s, front, a, b, old, via) = build(false);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
+    assert_eq!(report["changed"], true, "the via's own local row carries the net: {report}");
+    assert_eq!(report["removed_tracks"], json!(old));
+    assert_eq!(report["removed_vias"], json!([]));
+    assert!(all_vias(&s).contains(&via));
+    assert!(s.project().unwrap().board.local_nets.copper(via).is_some(), "the via's row must survive");
+}
+
 /// Build free 0.6 mm copper: an old path `e -> f` above, and an old spur whose tip touches the
 /// old end cap at `e` at (+0.45, -0.30) mm. Returns the old path and spur IDs.
 fn build_end_cap_spur_board() -> (Session, Uuid, Point, Point, Vec<Uuid>, Uuid) {

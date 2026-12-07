@@ -1249,8 +1249,10 @@ removal works alongside `replacements` and `via_moves` (excluding displaced
 copper from loop removal) and keeps and reports old paths that are wider than
 the new route, contain locked copper, contain an internal via with an explicit
 net assignment (including board-local net assignments) or a test-point mark,
-contain a segment holding the island's only board-local net assignment (a
-segment that is only split keeps it on its surviving tails), or
+contain a segment whose board-local net no pad, via or new copper on the same
+island also carries (such a segment is kept whenever it would be deleted whole,
+so the island never loses that net; a segment that is only split keeps the
+assignment on its surviving tails), or
 (when `remove_vias: false`) contain an internal old via. Locked copper is
 reported in place of the wider-path reason when a path has both. Previewing loop
 removals without changing the board requires both `remove_loops: true` and
