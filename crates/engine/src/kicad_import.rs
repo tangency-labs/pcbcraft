@@ -10,11 +10,13 @@
 //! file with a list of up to 20 reasons, and a count of any others: sub-sheets, buses,
 //! hierarchical labels, every diagonal wire piece, symbols the native format can't represent,
 //! and parts shown in another body style than the normal one. The finished project
-//! is checked against KiCad's nets, worked out from the file alone. Text, drawings and other
-//! appearance the native model doesn't hold are left out and listed in the [`Report`].
+//! is checked against KiCad's nets, worked out from the file alone. Sheet text and text boxes
+//! become text notes, one per line. Drawings and other appearance the native model doesn't hold
+//! are left out and listed in the [`Report`].
 
 pub mod board;
 pub mod hierarchy;
+mod notes;
 pub mod project_settings;
 mod symbols;
 mod wiring;
@@ -289,7 +291,6 @@ fn import_sheet(
         }
     }
     refuse_unsupported(&schematic, &mut refusals);
-    report.add("sheet texts left out", schematic.texts.len());
     report.add("sheet drawings left out", schematic.graphics.len());
 
     // Convert each library symbol a placed symbol uses, under a distinct native ID.
@@ -401,6 +402,8 @@ fn import_sheet(
     let mut builder = Builder::new(name, &converted, scope)?;
     let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report)?;
     builder.wire(&schematic, &segments, &placed, &converted, &pins, &mut report)?;
+    let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
+    builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
     let groups = if hierarchical {
@@ -827,6 +830,15 @@ impl Builder {
         self.session.apply(id, &params).map(|_| ()).map_err(step(what))
     }
 
+    /// Place each note, in order. [`notes::notes`] already left out what the sheet can't take.
+    fn notes(&mut self, notes: &[crate::sheet_text::Text]) -> Result<(), CommandError> {
+        for text in notes {
+            let params = json!({"text": text.text, "x_nm": text.at.x_nm, "y_nm": text.at.y_nm, "rotation": text.rotation, "height_nm": text.height_nm, "align": text.align});
+            self.apply(crate::sheet_text::ADD, params, "placing a text note")?;
+        }
+        Ok(())
+    }
+
     /// Give the sheet the file's paper with its top-left corner at the origin, where KiCad
     /// measures every position from, so the drawing sits on the paper as in the file. Without a
     /// paper the sheet can take there (a size other than A4 to A1, which would reach past the
@@ -1164,13 +1176,17 @@ impl Builder {
                     0
                 }
             };
-            if label.shape.is_some() {
-                report.note("global label shapes left out");
-            }
-            let style = if label.kind == LabelKind::Global { "global" } else { "local" };
+            let global = label.kind == LabelKind::Global;
+            let style = if global { "global" } else { "local" };
             let text = label_layout(label, rotation);
-            let params =
+            let mut params =
                 json!({"name": label.name, "style": style, "x_nm": label.at.x_nm, "y_nm": label.at.y_nm, "rotation": rotation, "text": text});
+            if global && let Some(shape) = label.shape.as_deref() {
+                match crate::net_labels::parse_shape(shape) {
+                    Some(known) => params["shape"] = json!(known),
+                    None => report.note("global labels with an unknown shape placed with the plain outline"),
+                }
+            }
             self.apply(crate::net_labels::ADD, params, &format!("placing label {}", label.name))?;
         }
 

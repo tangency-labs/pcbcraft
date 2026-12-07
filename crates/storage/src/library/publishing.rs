@@ -153,10 +153,13 @@ pub fn publish(root: &Path, prepared: &impl Publication) -> Result<(), Failure> 
 }
 
 /// Creation uses the same validated manifest and bounded installation as imported libraries.
+/// `root` is a new folder this call creates, or an existing empty folder the person chose, which
+/// becomes the library itself without an extra subfolder (#728). A folder that already holds
+/// anything, a file or a link is refused and nothing is written.
 pub fn create(root: &Path, manifest: &str) -> Result<NativeSource, String> {
     pcbcraft_engine::authoring::publishing::destination(manifest)?;
     let bundle = serde_json::json!({"format":"pcbcraft-library-bundle/1","documents":{"library.json":manifest}});
-    super::install_bundle(&serde_json::to_vec(&bundle).map_err(|e| e.to_string())?, root)
+    super::install(&serde_json::to_vec(&bundle).map_err(|e| e.to_string())?, root, super::Destination::NewOrEmptyFolder)
 }
 
 /// A leftover staging hard link does not invalidate a confirmed immutable final record.

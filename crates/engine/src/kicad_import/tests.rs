@@ -89,7 +89,9 @@ fn imports_the_divider_with_its_parts_values_and_connections() {
     assert!(found.contains(&net(&["R1.2", "R2.1"])), "{found:?}");
     assert!(found.contains(&net(&["#PWR02.1", "R2.2"])), "{found:?}");
     let report: Vec<_> = imported.report.notes().collect();
-    assert!(report.contains(&("sheet texts left out", 1)), "{report:?}");
+    assert!(!report.iter().any(|(what, _)| what.contains("text")), "{report:?}");
+    let texts: Vec<_> = project.texts().iter().map(|t| (t.text.as_str(), t.at.x_nm, t.align)).collect();
+    assert_eq!(texts, [("Divider sets VOUT to half of 3.3 V", 90_170_000, TextAlign::Start)]);
 }
 
 #[test]
@@ -670,7 +672,8 @@ fn the_command_replaces_the_project_in_one_undoable_step_or_changes_nothing() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     let result = session.execute(IMPORT, &json!({"name": "Divider", "text": DIVIDER})).unwrap();
     assert_eq!(result["revision"], session.revision());
-    assert!(result["report"].as_array().unwrap().iter().any(|n| n["what"] == "sheet texts left out" && n["count"] == 1));
+    assert!(result["report"].is_array());
+    assert_eq!(session.project().unwrap().texts().len(), 1);
     assert_eq!(session.project().unwrap().name, "Divider");
     assert_eq!(session.project().unwrap().symbols().len(), 6);
     session.apply("edit.undo", &Value::Null).unwrap();
@@ -1638,6 +1641,18 @@ fn the_files_paper_is_kept_or_replaced_and_reported() {
 }
 
 #[test]
+fn fallback_paper_holds_imported_text_notes() {
+    // A note far right of the only part: the paper fitted around the drawing must reach it.
+    let part = place("T:R", "R1", 50.8, 50.8, 0, "");
+    let note = r#"(text "far note" (at 350 20 0) (effects (font (size 1.27 1.27))))"#;
+    let imported = import(&file(&format!("(paper \"USLetter\") {part} {note}")), "Paper").unwrap();
+    let [low, high] = imported.project.page().unwrap().corners();
+    let at = imported.project.texts()[0].at;
+    assert!(low.x_nm <= at.x_nm && at.x_nm <= high.x_nm && low.y_nm <= at.y_nm && at.y_nm <= high.y_nm, "{at:?} outside {low:?}..{high:?}");
+    assert!(on_paper(&imported.project));
+}
+
+#[test]
 fn fallback_paper_still_holds_small_drawings_near_the_range_edge() {
     use crate::schematic::Point;
 
@@ -1703,4 +1718,40 @@ fn imported_field_visibility_and_text_geometry_survive_native_reopen() {
     assert_eq!(rotated.field_layout["reference"].align, crate::schematic::TextAlign::Start);
     assert_eq!(project.net_labels()[0].text.as_ref().unwrap().height_nm, 750_000);
     assert_eq!(encode_documents(project).unwrap(), saved);
+}
+
+/// Each KiCad global label shape becomes the native shape and survives save and reopen; a
+/// local label has none. An unknown shape is placed with the plain outline and reported.
+#[test]
+fn global_label_shapes_import_and_survive_reopen() {
+    use crate::net_labels::Shape;
+    let labels: String = ["input", "output", "bidirectional", "tri_state", "passive", "diamond"]
+        .iter()
+        .enumerate()
+        .map(|(i, shape)| {
+            let y = 20 + 5 * i;
+            format!(r#"(global_label "G_{shape}" (shape {shape}) (at 20 {y} 0) (effects (font (size 1.27 1.27))))"#)
+        })
+        .chain([r#"(label "LOCAL" (at 20 60 0) (effects (font (size 1.27 1.27))))"#.to_owned()])
+        .collect();
+    let imported = import(&file(&labels), "Shapes").unwrap();
+    let notes: Vec<_> = imported.report.notes().collect();
+    assert!(notes.contains(&("global labels with an unknown shape placed with the plain outline", 1)), "{notes:?}");
+    assert!(!notes.iter().any(|(note, _)| note.contains("global label shapes")), "{notes:?}");
+    let saved = encode_documents(imported.project).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    let shapes: Vec<_> = reopened.net_labels().iter().map(|label| (label.name.as_str(), label.shape)).collect();
+    assert_eq!(
+        shapes,
+        [
+            ("G_input", Some(Shape::Input)),
+            ("G_output", Some(Shape::Output)),
+            ("G_bidirectional", Some(Shape::Bidirectional)),
+            ("G_tri_state", Some(Shape::TriState)),
+            ("G_passive", Some(Shape::Passive)),
+            ("G_diamond", None),
+            ("LOCAL", None),
+        ]
+    );
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
 }

@@ -578,10 +578,14 @@ fn class_routing_queries_and_commits_have_live_headless_parity() {
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
     assert!(Arc::ptr_eq(&project, &live.session.snapshot().unwrap()));
     live.blocked = false;
-    assert_eq!(
-        call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap(),
-        headless.call("engine.execute", edit.clone()).unwrap()
-    );
+    // Each session draws its own track ID; the replies otherwise match.
+    let mut live_reply = call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap();
+    let mut headless_reply = headless.call("engine.execute", edit.clone()).unwrap();
+    for reply in [&mut live_reply, &mut headless_reply] {
+        assert_eq!(reply["track_ids"].as_array().map(Vec::len), Some(1), "{reply}");
+        reply["track_ids"] = Value::Null;
+    }
+    assert_eq!(live_reply, headless_reply);
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
     assert!(headless.call("engine.execute", edit).is_err());
     assert!(live.session.project().unwrap().board_view(board).unwrap().tracks().iter().all(|track| track.width_nm == 500000));
@@ -631,8 +635,14 @@ fn zone_commands_share_live_and_headless_authority() {
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).is_err());
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     editor.blocked = false;
-    let result = call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).unwrap();
-    assert_eq!(result, headless.call("engine.execute", add.clone()).unwrap());
+    // Each session draws its own zone ID; the replies otherwise match.
+    let mut result = call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).unwrap();
+    let mut headless_result = headless.call("engine.execute", add.clone()).unwrap();
+    for reply in [&mut result, &mut headless_result] {
+        assert!(reply["zone_id"].is_string(), "{reply}");
+        reply["zone_id"] = Value::Null;
+    }
+    assert_eq!(result, headless_result);
     assert!(headless.call("engine.execute", add.clone()).is_err());
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).is_err());
     let live_id = editor.session.project().unwrap().boards().next().unwrap().zones()[0].id;
@@ -836,6 +846,54 @@ fn track_capacity_shares_live_and_headless_reports() {
     assert!(report["track_capacity"]["findings"].as_array().unwrap().is_empty());
 }
 
+/// Board region inspection is admitted by live editors, answers the same pages through live
+/// and headless dispatch with ordinary inspection suppressed, stays far below the live reply
+/// limit and refuses a stale continuation with the shared typed error.
+#[test]
+fn region_inspection_shares_live_and_headless_pages() {
+    use pcbcraft_engine::{ADD_TRACKS, INITIALIZE_BOARD_SETUP, board::region, board::setup::LayerPurpose};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let board = setup.project().unwrap().board_target().unwrap().board;
+    let layer =
+        setup.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let points: Vec<_> = (0..121).map(|i| json!({"x_nm":50_000_000 + i * 500_000,"y_nm":50_000_000 + (i % 2) * 1_000_000})).collect();
+    apply(&mut setup, ADD_TRACKS, json!({"board":board,"layer":layer,"points":points,"width_nm":200_000}));
+    let project = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+
+    let catalog = call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap();
+    assert!(catalog.as_array().unwrap().iter().any(|command| command["id"] == region::INSPECT_REGION), "live discovery lists the query");
+
+    let bounds = json!({"min":{"x_nm":49_000_000,"y_nm":49_000_000},"max":{"x_nm":120_000_000,"y_nm":52_000_000}});
+    let mut query = json!({"command":region::INSPECT_REGION,"inspect":false,"params":{"board":board,"bounds":bounds,"kinds":["tracks"],"limit":50}});
+    let mut seen = Vec::new();
+    let first_revision = live.session.revision();
+    loop {
+        let page = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+        assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), page);
+        assert!(serde_json::to_vec(&page).unwrap().len() < crate::live::MAX_REPLY_BYTES / 100);
+        seen.extend(page["region"]["objects"].as_array().unwrap().iter().map(|o| o["id"].clone()));
+        let Some(next) = page["region"]["next"].as_object() else { break };
+        query["params"]["offset"] = next["offset"].clone();
+        query["params"]["expected_revision"] = next["expected_revision"].clone();
+    }
+    assert_eq!(seen.len(), 120);
+    assert_eq!(live.session.revision(), first_revision, "the query publishes nothing");
+    assert!((region::MAX_MAX_BYTES as usize) < crate::live::MAX_REPLY_BYTES / 8);
+
+    query["params"]["offset"] = json!(50);
+    query["params"]["expected_revision"] = json!(first_revision + 1);
+    let refusal = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap_err();
+    assert_eq!(refusal.code(), pcbcraft_engine::error_codes::ErrorCode::StaleRevision.as_str());
+    assert_eq!(headless.call("engine.execute", query).unwrap_err(), refusal);
+}
+
 /// Two placed resistors on one 35 µm two-layer board, with their connected pads
 /// joined by a three-segment front route that detours above the pads. Returns the
 /// snapshot, its board, the net's persistent target, the source and load pads, the
@@ -976,6 +1034,65 @@ fn voltage_drop_shares_live_and_headless_reports() {
     let drop: f64 = analysis["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
     assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
     assert_eq!(analysis["edges"].as_array().unwrap().len(), 3);
+
+    // The route-quality report is the same read on both hosts, leaves the live
+    // revision alone and finds nothing wrong with this square detour.
+    use pcbcraft_engine::board::route_quality::ROUTE_QUALITY;
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == ROUTE_QUALITY).expect("the report is discoverable");
+        assert_eq!(command["params"]["properties"]["limit"]["maximum"], 500);
+    }
+    let quality = json!({"command":ROUTE_QUALITY,"inspect":false,"params":{"target":query["params"]["target"]}});
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":quality})).unwrap();
+    assert_eq!(headless.call("engine.execute", quality).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    assert_eq!(report["revision"], revision);
+    let quality = &report["route_quality"];
+    assert_eq!(quality["net_total"], 1);
+    assert_eq!(quality["nets"][0]["status"], "complete");
+    assert_eq!(quality["nets"][0]["routed_length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
+    assert_eq!(quality["finding_total"], 0, "{}", quality["findings"]);
+}
+
+#[test]
+fn placement_report_shares_live_and_headless_reports() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, board::placement_report::PLACEMENT_REPORT};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
+    let components: Vec<_> = setup.project().unwrap().components().map(|component| component.id().to_owned()).collect();
+    let package = setup.project().unwrap().footprint_catalog().into_iter().find(|package| package.id == "resistor-0402").unwrap();
+    for (index, component) in components.iter().enumerate() {
+        apply(
+            &mut setup,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":package.library,"definition":package.id,
+                "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(&mut setup, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":index as i64 * 4_000_000}));
+    }
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut setup, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let project = setup.snapshot().unwrap();
+    let query = json!({"command":PLACEMENT_REPORT,"inspect":false,"params":{"limit":3}});
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let revision = session.revision();
+    let mut live = OpenEditor { session, blocked: false };
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    let placement = &report["placement_report"];
+    assert_eq!(
+        (placement["airwires"].as_u64(), placement["length_nm"].as_i64(), placement["crossings"].as_u64()),
+        (Some(1), Some(4_000_000), Some(0))
+    );
+    assert_eq!(placement["limit"], 3);
 }
 
 /// Route length is one engine command on both hosts: live and headless MCP list it
@@ -1033,4 +1150,34 @@ fn signal_path_shares_live_and_headless_reports() {
     assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
     assert_eq!(path["series_parts"], json!([]));
     assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
+}
+
+/// Creating a pair through MCP answers with the stored record in both the live and headless
+/// hosts, in the inspection shape, even when the caller disabled project inspection.
+#[test]
+fn create_pair_replies_with_the_record_in_live_and_headless() {
+    let mut setup = circuit(4);
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-4","terminal":"1"},"to":{"symbol":"symbol-5","terminal":"1"}}));
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}}));
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-4","terminal":"1"}}));
+    let snapshot = setup.snapshot().unwrap();
+    let records = snapshot.inspect_net_registry().unwrap()["records"].as_array().unwrap().clone();
+    assert_eq!(records.len(), 2, "two promoted nets");
+    let (positive, negative) = (records[0]["id"].clone(), records[1]["id"].clone());
+    let pair = nets::new_pair_id().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot);
+    let revision = session.revision();
+    let mut editor = OpenEditor { session, blocked: false };
+    let request = json!({"command":nets::CREATE_PAIR,"inspect":false,"params":{"pair":pair,"name":"Data","positive":positive,"negative":negative,"expected_revision":revision}});
+    let headless_reply = headless.call("engine.execute", request.clone()).unwrap();
+    let live_reply = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    assert_eq!(live_reply, headless_reply);
+    for reply in [&headless_reply, &live_reply] {
+        assert_eq!(reply["pair"]["id"], json!(pair));
+        assert_eq!(reply["pair"]["name"], json!("Data"));
+        assert_eq!((reply["pair"]["positive"].clone(), reply["pair"]["negative"].clone()), (positive.clone(), negative.clone()));
+        assert!(reply["pair"].get("state").is_none());
+    }
 }

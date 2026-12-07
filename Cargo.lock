@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "craft-agents"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "log",
  "nix 0.31.3",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "craft-control"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "serde_json",
@@ -3055,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "pcbcraft-app",
@@ -3064,11 +3064,14 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-altium-ascii"
-version = "0.1.1"
+version = "0.2.0"
+dependencies = [
+ "pcbcraft-units",
+]
 
 [[package]]
 name = "pcbcraft-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "craft-agents",
@@ -3112,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-appimage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "backhand",
  "tempfile",
@@ -3120,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-board-solid"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "pcbcraft-engine",
  "pcbcraft-geometry",
@@ -3132,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-chrome"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "egui",
  "egui_extras",
@@ -3148,7 +3151,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "pcbcraft-engine",
  "pcbcraft-mcp",
@@ -3159,7 +3162,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "geo-index",
@@ -3169,6 +3172,7 @@ dependencies = [
  "pcbcraft-units",
  "png 0.18.1",
  "rstar",
+ "rust_xlsxwriter",
  "serde",
  "serde_json",
  "sha2",
@@ -3178,7 +3182,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-geometry"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cavalier_contours",
  "log",
@@ -3196,11 +3200,11 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-kicad"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "pcbcraft-mcp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "craft-control",
  "pcbcraft-engine",
@@ -3210,7 +3214,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-storage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dunce",
  "pcbcraft-engine",
@@ -3224,14 +3228,14 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-units"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "pcbcraft-web"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "js-sys",
@@ -3780,6 +3784,17 @@ dependencies = [
  "num-traits",
  "ordered-float",
  "smallvec",
+]
+
+[[package]]
+name = "rust_xlsxwriter"
+version = "0.105.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2eedbb371a442ed16337a70bcbe143a1a4a2ecea6b0339dd0a62aa763a10604a"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+ "zip",
 ]
 
 [[package]]
@@ -6435,6 +6450,7 @@ dependencies = [
  "nix 0.31.3",
  "typed-path",
  "windows-sys 0.61.2",
+ "zopfli",
 ]
 
 [[package]]
@@ -6448,6 +6464,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zopfli"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
+dependencies = [
+ "bumpalo",
+ "crc32fast",
+ "log",
+ "simd-adler32",
+]
 
 [[package]]
 name = "zune-core"

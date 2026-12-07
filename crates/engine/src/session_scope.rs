@@ -1,8 +1,8 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
-    PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
+    PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -61,10 +61,13 @@ impl Session {
 /// These commands return data or manage only ephemeral review state. In particular, Copy
 /// returns data without setting a system clipboard. Export/publication preparation does
 /// not write files, and netlist comparison only reads the text it is given. Annotation
-/// preview keeps its proposal and Apply token only in the session. Sheet split and wire
+/// preview keeps its proposal and Apply token only in the session. Running ERC replaces only
+/// the session's runtime report. Sheet split and wire
 /// cleanup previews cache no proposal, and zone fill inspection starts no pour. The symbol
 /// overlap check only measures drawings in the open snapshot.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
+/// Relation listing and the reference feature catalog only resolve the open board's relations and native
+/// features; relation previews, Apply and Cancel stay edit-only because they hold or spend a review token.
 /// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
 /// sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut mutate state.
 /// MCP also returns these read commands' own replies when a caller suppresses inspection.
@@ -72,6 +75,8 @@ pub fn is_read_command(id: &str) -> bool {
     matches!(
         id,
         no_connect::CHECK
+            | erc::RUN
+            | erc::REPORT
             | crate::schematic::overlaps::CHECK
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
@@ -93,16 +98,23 @@ pub fn is_read_command(id: &str) -> bool {
             | INSPECT_LAYER_GROUPS
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::route::PLAN_ROUTE
+            | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
+            | EXPORT_ASSEMBLY
+            | crate::INSPECT_VARIANTS
+            | crate::BOM
+            | crate::EXPORT_BOM
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
@@ -129,6 +141,8 @@ pub fn is_read_command(id: &str) -> bool {
             | check::CHECK
             | sources::lifecycle::LOOKUP
             | sources::lifecycle::INSPECT
+            | board::relations::commands::LIST
+            | board::relations::commands::FEATURES
     )
 }
 

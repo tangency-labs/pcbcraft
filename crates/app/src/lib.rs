@@ -10,6 +10,8 @@ use std::sync::Arc;
 mod annotation_review;
 mod app_workspace;
 mod arrangements;
+mod assembly_export;
+mod assembly_variants;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,6 +78,7 @@ mod net_labels;
 mod no_connect;
 mod output_setup;
 mod pad_properties;
+mod pair_editor;
 mod part_documents;
 mod parts_browser;
 mod path_edit;
@@ -85,6 +88,7 @@ mod placement_filters;
 mod preferences;
 mod project_browser;
 mod project_files;
+mod project_thumbnail;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
@@ -125,7 +129,9 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
-pub use editor_windows::{APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
+#[cfg(not(target_arch = "wasm32"))]
+pub use editor_windows::app_icon;
+pub use editor_windows::{APP_ID, APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};
 use project_files::SaveFormat;
@@ -184,6 +190,27 @@ const COMMAND_SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAN
 
 /// A browser keeps Ctrl+N and Ctrl+Q for itself, and has no window of ours to quit.
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
+
+/// Escape a file path for the status bar's fixed UI font: each non-ASCII character becomes a
+/// distinct `\u{...}` escape and a literal backslash doubles, so two different paths cannot
+/// collapse to the same label and the text still rasterises. Kept local to display.
+#[cfg(not(target_arch = "wasm32"))]
+fn status_path(path: &str) -> String {
+    use std::fmt::Write as _;
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            // Double a literal backslash so an ASCII `\u{...}` in the path stays distinct from
+            // an encoded non-ASCII character.
+            '\\' => escaped.push_str("\\\\"),
+            c if c.is_ascii() => escaped.push(c),
+            c => {
+                let _ = write!(escaped, "\\u{{{:x}}}", c as u32);
+            }
+        }
+    }
+    escaped
+}
 
 /// The Help rows, in SolidCraft's order. Returns the row picked this frame.
 /// Connect AI assistants is desktop only: the browser can't host a local connection.
@@ -330,6 +357,10 @@ enum Dialog {
     KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
+    /// The project's named assembly variants and the parts each one fits.
+    Variants(Box<assembly_variants::Table>),
+    /// The BOM table with its build, row mode and export format.
+    Bom(Box<assembly_export::Table>),
     AddLibrary(Option<String>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
@@ -375,6 +406,7 @@ enum Dialog {
     BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
+    Pairs(Box<pair_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
     /// Expanded selection properties retain their originating view and revision.
     EditFields(Box<properties::Edit>),
@@ -452,6 +484,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
+    remote_pair: live_control::RemotePair,
+    #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
     #[cfg(not(target_arch = "wasm32"))]
     remote_screenshots: live_control::RemoteScreenshots,
@@ -470,11 +504,13 @@ pub struct PcbApp {
     /// The ribbon's stable saved slot, mapped to the active workspace's visual tab order.
     ribbon_tab: usize,
     dialog: Dialog,
+    /// The BOM table's last choices, restored when it opens again in this session.
+    bom_table: assembly_export::Table,
     #[cfg(not(target_arch = "wasm32"))]
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
-    /// Schematic previews for Home's bundled example cards, prepared when Home is first drawn.
+    /// Project previews for Home's bundled example cards, prepared when Home is first drawn.
     example_previews: example_projects::ExamplePreviews,
     /// The project path the desktop command line asked to open, spent on the first drawn
     /// frame; `None` keeps startup at Home.
@@ -1597,6 +1633,9 @@ impl PcbApp {
             _ => {}
         }
         workspace::ribbon_separator(ui);
+        // The same Preferences dialog as File → Preferences…, opened at the view options. The
+        // description stays platform-neutral because it names the button's live MCP target. No
+        // shortcut is shown: Command+Comma opens Preferences at its first page, not this one.
         let mut editors = vec![
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -1609,8 +1648,8 @@ impl PcbApp {
             },
             RibbonTool {
                 icon: ToolIcon::Settings,
-                label: "Settings",
-                description: "View settings",
+                label: "Preferences",
+                description: "Open Preferences at the view options",
                 shortcut: "",
                 enabled: true,
                 active: false,
@@ -1780,6 +1819,15 @@ impl PcbApp {
     /// A mirrored board keeps its orientation label alongside action hints and errors.
     fn status(&mut self, ui: &mut Ui) {
         let name = self.session.project().map_or("No project open", |p| p.name.as_str()).to_owned();
+        // Show which local copy is open, so two folders/archives of the same project can be told
+        // apart without leaving the editor. Read-only: this never derives document identity.
+        // The status bar uses a fixed UI font without CJK glyphs, so non-ASCII characters become
+        // distinct `\u{...}` escapes: the label rasterises and two paths that differ only there
+        // stay distinguishable. `ProjectFiles::location` still keeps the real path for logic.
+        #[cfg(not(target_arch = "wasm32"))]
+        let location = self.files.location(&self.session).map(|path| status_path(&path));
+        #[cfg(target_arch = "wasm32")]
+        let location: Option<String> = None;
         let message = self.message.clone();
         let cancelable = if matches!(self.dialog, Dialog::None) && !self.home && self.views.active.workspace == Workspace::Board {
             self.cancelable_pour()
@@ -1858,7 +1906,11 @@ impl PcbApp {
         shell::status_bar(
             ui,
             |ui| {
-                ui.label(dim(name));
+                if let Some(location) = &location {
+                    ui.label(dim(name)).on_hover_text(format!("Location: {location}"));
+                } else {
+                    ui.label(dim(name));
+                }
                 if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
                     ui.label(dim(probe.status()));
                 }
@@ -1924,9 +1976,13 @@ impl PcbApp {
                     ui.label(match tool {
                         Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
                         Tool::Field { .. } => dim("Move symbol field · Esc to cancel"),
-                        Tool::SheetGesture { drag, .. } => {
-                            dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
-                        }
+                        Tool::SheetGesture { drag, .. } => dim(if drag.pin.is_some() {
+                            "Move sheet pin · Esc to cancel"
+                        } else if drag.corner.is_some() {
+                            "Resize sheet · Esc to cancel"
+                        } else {
+                            "Move sheet · Esc to cancel"
+                        }),
                         Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
                         Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
@@ -1955,6 +2011,11 @@ impl PcbApp {
                     ui.label(dim("File operation in progress"));
                 } else if let Some(notice) = &self.file_notice {
                     ui.label(dim(notice.as_str()));
+                }
+                // Last, so a long path truncates behind the errors, hints and notices instead of
+                // pushing them past the clip edge. Hovering the project name still shows it all.
+                if let Some(location) = &location {
+                    ui.label(dim(format!(" · {location}")));
                 }
             },
             |ui| {
@@ -2297,24 +2358,35 @@ impl PcbApp {
             }
             (None, Click::GrabSheetGesture(drag)) => {
                 self.select(Selection::default());
-                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Sheet, drag.block.id));
+                self.views.active.schematic.selected_hierarchy =
+                    Some(drag.pin.map_or((hierarchy::Kind::Sheet, drag.block.id), |pin| (hierarchy::Kind::SheetPin, pin)));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }
             (Some(Tool::SheetGesture { drag, revision }), Click::FinishSheetGesture(geometry)) => {
                 self.views.active.schematic.tool = None;
                 if let Some(geometry) = geometry {
                     let mut params = json!({"id":format!("sheet-symbol-{}",drag.block.id),"x_nm":geometry.at.x_nm,"y_nm":geometry.at.y_nm,"expected_revision":revision});
-                    if drag.corner.is_some() {
+                    let command = if let Some(pin) = drag.pin {
+                        params["pin"] = json!(format!("label-{pin}"));
+                        pcbcraft_engine::hierarchy::MOVE_SHEET_PIN
+                    } else if drag.corner.is_some() {
                         params["width_nm"] = json!(geometry.size.x_nm);
                         params["height_nm"] = json!(geometry.size.y_nm);
-                    }
-                    self.run(
-                        if drag.corner.is_some() { pcbcraft_engine::hierarchy::RESIZE_SHEET } else { pcbcraft_engine::hierarchy::MOVE_SHEET },
-                        &params,
-                    );
+                        pcbcraft_engine::hierarchy::RESIZE_SHEET
+                    } else {
+                        pcbcraft_engine::hierarchy::MOVE_SHEET
+                    };
+                    self.run(command, &params);
                 }
             }
             (Some(Tool::Hierarchy { kind, id, .. }), Click::HierarchyPlace(at)) => self.hierarchy_place(source, kind, id, at),
+            (Some(Tool::Hierarchy { .. }), Click::HierarchyCancel) => self.views.active.schematic.tool = None,
+            (None, Click::HierarchyLabelDrag(id, offset)) => {
+                self.select(Selection::default());
+                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Label, id));
+                self.views.active.schematic.tool =
+                    Some(Tool::Hierarchy { kind: hierarchy::Kind::Label, id: Some(id), offset, revision: source.revision, held: true });
+            }
             (None, Click::HierarchyAction(kind, id, action)) => self.hierarchy_action(source, kind, id, action),
             (None, Click::HierarchyClipboard(kind, id, action, ctx)) => self.hierarchy_clipboard_action(&ctx, kind, id, action),
             (Some(Tool::PlaceSymbol { definition, unit, component, part, value, revision, turns }), Click::Place(point)) => {
@@ -2895,6 +2967,8 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
+            Dialog::Variants(table) => self.variants_dialog(ctx, table),
+            Dialog::Bom(table) => self.bom_dialog(ctx, table),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),
@@ -2967,6 +3041,7 @@ impl PcbApp {
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
+            Dialog::Pairs(edit) => self.pair_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
@@ -3175,12 +3250,22 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
+        self.run_live_request(ctx, request);
+    }
+
+    /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
         }
         if self.defer_copper(request.body()) {
             self.start_remote_copper(ctx, request, false);
+            return;
+        }
+        if self.defer_pair(request.body()) {
+            self.start_remote_pair(ctx, request, false);
             return;
         }
         if self.defer_package_completion(request.body()) {
@@ -3308,13 +3393,13 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some(Ok(board_outputs::Outcome::Saved(_))) => self.file_notice = Some("Saved fabrication ZIP".into()),
+            Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some(Ok(board_outputs::Outcome::DownloadRequested)) => {
-                self.file_notice = Some("Requested fabrication ZIP download; check your browser".into());
+            Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
+                self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
-            Some(Ok(board_outputs::Outcome::Cancelled)) | None => {}
-            Some(Err(error)) => self.message = Some(error),
+            Some((_, Ok(board_outputs::Outcome::Cancelled))) | None => {}
+            Some((_, Err(error))) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]
@@ -3326,6 +3411,7 @@ impl PcbApp {
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
+            self.poll_remote_pair(&ctx);
             self.poll_remote_package_completion(&ctx);
             self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
@@ -3374,6 +3460,8 @@ impl PcbApp {
         let observing = self.automation.observing;
         #[cfg(target_arch = "wasm32")]
         let observing = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let painted_dialog = std::mem::discriminant(&self.dialog);
         pcbcraft_chrome::automation::begin(ui.ctx(), observing);
         self.editor_host_contents(ui, integrated_titlebar);
         // Native host gestures remain outside every workspace's early return,
@@ -3383,7 +3471,7 @@ impl PcbApp {
         }
         self.editor_drag_cursor(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        self.automation_painted(ui.ctx());
+        self.automation_painted(ui.ctx(), painted_dialog);
     }
 
     /// Dispatch workspace content without bypassing the common native-host epilogue.
