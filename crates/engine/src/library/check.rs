@@ -206,8 +206,8 @@ pub enum RuleId {
     /// A package assigns the same pad number more than once.
     #[serde(rename = "package.pad.repeated")]
     PackagePadRepeated,
-    /// Terminals with different names, or a `power_out` and another terminal, share one contact
-    /// of a symbol unit, so every net that touches the contact joins them.
+    /// Terminals with different names or different electrical types share one contact of a
+    /// symbol unit, so every net that touches the contact joins them.
     #[serde(rename = "symbol.contact.mixed")]
     SymbolContactMixed,
 }
