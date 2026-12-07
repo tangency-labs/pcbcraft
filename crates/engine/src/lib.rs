@@ -3094,7 +3094,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: REMOVE_LOOPS,
         title: "Remove Loops",
-        summary: "Remove redundant old loop spans closed by already-placed copper. Preserves keep_tracks and optional keep_vias in one undo step, splitting straight segments at interior contact points when needed. Keeps wider paths, locked copper, paths with internal vias that have an explicit net assignment or a test-point mark, and (when remove_vias is false) paths containing an internal old via. Returns the loop_removal diff; dry_run and no-ops leave revision and history unchanged.",
+        summary: "Remove redundant old loops closed by placed copper. Preserves keep_tracks and optional keep_vias in one undo step, splitting straight segments at interior contact points when needed. Keeps wider paths, locked copper, paths with internal vias that have an explicit net assignment or a test-point mark, and (when remove_vias is false) paths containing an internal old via. Returns the loop_removal diff; dry_run and no-ops leave revision and history unchanged.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
