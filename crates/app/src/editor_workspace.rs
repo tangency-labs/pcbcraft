@@ -1365,11 +1365,9 @@ impl PcbApp {
         let t = pcbcraft_chrome::Tokens::get();
         let plain = || vec![egui::Shape::rect_filled(area, 0, t.canvas)];
         let Some(view) = self.views.view(id) else { return plain() };
-        if view.manufacturing.is_some() {
-            return vec![egui::Shape::rect_filled(area, 0, pcbcraft_chrome::canvas_scheme::active().background)];
-        }
-        if view.render.is_some() {
-            // The 3D view keeps its own fixed palette, which starts from the classic canvas.
+        if view.manufacturing.is_some() || view.render.is_some() {
+            // The fabrication review and the 3D view keep their own fixed palettes, which start
+            // from the classic canvas, whatever scheme the PCB canvas uses.
             return vec![egui::Shape::rect_filled(area, 0, pcbcraft_chrome::canvas_scheme::classic().background)];
         }
         if view.unavailable() || view.library.is_some() {
