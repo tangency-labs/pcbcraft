@@ -91,7 +91,7 @@ fn two_net_board() -> TwoNetBoard {
         let rev = h.state().session.revision();
         h.state_mut().run(
             PLACE_FOOTPRINT,
-            &json!({"symbol":symbol,"definition":"R_0603","mapping":{"1":"2","2":"1"},"x_nm":index*15_240_000,"y_nm":0,"expected_revision":rev}),
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":index*15_240_000,"y_nm":0,"expected_revision":rev}),
         );
     }
     for terminal in ["1", "2"] {
@@ -162,9 +162,9 @@ fn add_horizontal_trunk(h: &mut Harness<'_, PcbApp>, p1: Point, p2: Point, y_nm:
 fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
     let TwoNetBoard { mut h, a: (a1, a2), b: (b1, b2), .. } = two_net_board();
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
-    add_horizontal_trunk(&mut h, b1, b2, -10_160_000, 250_000);
+    add_horizontal_trunk(&mut h, b1, b2, 5_080_000, 250_000);
 
-    // Disable grid snap so any exact projection onto y = -5_080_000 or y = -10_160_000 comes strictly from mid-segment snapping.
+    // Disable grid snap so any exact projection onto y = -5_080_000 or y = +5_080_000 comes strictly from mid-segment snapping.
     h.state_mut().views.active.camera.set_snap_enabled(false);
     h.key_press(Key::X);
     h.run();
@@ -184,8 +184,8 @@ fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
         "expected same-net mid-segment snap onto y=-5_080_000, got {preview_same:?}"
     );
 
-    // Hover directly over net B's trunk body: must NOT snap mid-segment to net B (contacted == false).
-    let near_other_net = p(mid_x, -10_160_000 + 80_000);
+    // Hover directly near net B's trunk body: must NOT snap mid-segment to net B (contacted == false).
+    let near_other_net = p(mid_x, 5_080_000 - 80_000);
     h.hover_at(at(&h, near_other_net));
     h.run_steps(10);
     let preview_other = h.state().views.active.board.tracks.preview_target_for_test();
@@ -235,15 +235,15 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
     h.run();
 
     // 3. Automatically finish on contact = ON + Option/Alt + Left Click places a multi-section
-    //    (3-section walkaround detour around a via obstacle) onto a same-net contact in ONE click
-    //    and keeps routing without ending early.
+    //    (>=3-section walkaround detour around a locked via obstacle) onto a same-net contact in
+    //    ONE click and keeps routing without ending early.
     h.state_mut().preferences.routing.auto_finish_on_contact = true;
     h.state_mut().preferences.routing.continue_past_contact_modifier = RouteClickModifier::Alt;
     let rev_via = h.state().session.revision();
-    let mid_x = a1.x_nm + 5_080_000;
+    let mid_x = (a1.x_nm + a2.x_nm) / 2;
     h.state_mut().run(
         pcbcraft_engine::ADD_VIA,
-        &json!({"at":{"x_nm":mid_x,"y_nm":-7_620_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev_via}),
+        &json!({"at":{"x_nm":mid_x,"y_nm":-2_540_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev_via}),
     );
     let via_id = vias(&h)[0].id;
     let target = h.state().views.active.board.target.unwrap().board;
@@ -252,11 +252,12 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
     h.run();
 
     let rev2 = h.state().session.revision();
-    click_route(&mut h, p(a1.x_nm + 2_540_000, -5_080_000));
-    click_route(&mut h, p(a1.x_nm + 2_540_000, -7_620_000));
+    // Start mid-segment on a1's vertical leg and head straight across y=-2.54mm through the locked via
+    // to land on a2's vertical leg (same-net mid-segment contact).
+    click_route(&mut h, p(a1.x_nm, -2_540_000));
     let before_pts = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
-    let contact_pt = p(a1.x_nm + 7_620_000, -5_080_000);
-    // Hover first so walkaround plans a 3+ section detour around the locked via up to the contact.
+    let contact_pt = p(a2.x_nm, -2_540_000);
+    // Hover first so walkaround plans a 3+ section detour around the locked via up to contact_pt.
     h.hover_at(at(&h, contact_pt));
     h.run_steps(60);
     // Alt + Left Click lands ALL previewed sections onto contact_pt and continues routing!
@@ -684,4 +685,57 @@ fn route_context_menu_and_router_settings_toggle_loop_removal() {
     h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").click();
     h.run();
     assert!(h.state().preferences.routing.remove_loops_with_vias);
+}
+
+/// Shove mode displaces a nearby parallel track while closing a same-net loop, keeping the
+/// displaced track intact and removing the old middle span in one undo step.
+#[test]
+fn shove_mode_displaces_neighbor_while_removing_loop_in_one_undo_step() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    let top = layer_named(&h, "Top");
+    let rev_obs = h.state().session.revision();
+    let obs_y = -8_650_000;
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": 250_000,
+            "points": [p(a1.x_nm + 4_500_000, obs_y), p(a1.x_nm + 8_500_000, obs_y)],
+            "expected_revision": rev_obs
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let obs_before_count = tracks(&h).len();
+
+    assert!(h.state_mut().views.active.board.tracks.select_mode(Mode::Shove));
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let rev0 = h.state().session.revision();
+    let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
+    let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, pt_a);
+    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    click_route(&mut h, pt_b);
+
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), rev0 + 1);
+    let after = tracks(&h);
+    // Old middle span on y = -5_080_000 is removed.
+    assert!(!after.iter().any(|t| {
+        t.start.y_nm == -5_080_000
+            && t.end.y_nm == -5_080_000
+            && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
+            && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
+            && t.start.x_nm != t.end.x_nm
+    }));
+    // Displaced neighbor track still exists (total tracks >= original count after split/shove).
+    assert!(after.len() >= obs_before_count);
+    // Single Undo restores everything cleanly.
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }

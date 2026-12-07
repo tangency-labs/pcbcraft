@@ -1016,7 +1016,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
                 let current = routing.continue_past_contact_modifier;
                 let mut chosen = current;
                 let forbidden = routing.remove_loops_modifier;
-                egui::ComboBox::from_id_salt("preferences_routing_continue_modifier")
+                let combo = egui::ComboBox::from_id_salt("preferences_routing_continue_modifier")
                     .selected_text(chosen.click_label(mac))
                     .show_ui(ui, |ui| {
                         for option in RouteClickModifier::ALL {
@@ -1031,6 +1031,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
                             });
                         }
                     });
+                combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Continue past contact modifier"));
                 if chosen != current {
                     routing.set_continue_past_contact_modifier(chosen);
                 }
@@ -1077,7 +1078,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
                 let current = routing.remove_loops_modifier;
                 let mut chosen = current;
                 let forbidden = routing.continue_past_contact_modifier;
-                egui::ComboBox::from_id_salt("preferences_routing_loop_modifier")
+                let combo = egui::ComboBox::from_id_salt("preferences_routing_loop_modifier")
                     .selected_text(chosen.click_label(mac))
                     .show_ui(ui, |ui| {
                         for option in RouteClickModifier::ALL {
@@ -1092,6 +1093,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
                             });
                         }
                     });
+                combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Loop-removal placement modifier"));
                 if chosen != current {
                     routing.set_remove_loops_modifier(chosen);
                 }
@@ -1384,7 +1386,7 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
                                     let alt_label = if mac { "Option" } else { "Alt" };
                                     let alt = settings::checkbox(ui, alt_label, "Post-placement shortcut Alt or Option", &mut shortcut.alt);
                                     pcbcraft_chrome::automation::publish(ui, &alt, "preferences:shortcuts:remove_loops_alt");
-                                    egui::ComboBox::from_id_salt("preferences_shortcuts_remove_loops_key")
+                                    let key_combo = egui::ComboBox::from_id_salt("preferences_shortcuts_remove_loops_key")
                                         .width(56.0)
                                         .selected_text(shortcut.key.name())
                                         .show_ui(ui, |ui| {
@@ -1392,6 +1394,13 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
                                                 ui.selectable_value(&mut shortcut.key, key, key.name());
                                             }
                                         });
+                                    key_combo.response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::ComboBox,
+                                            ui.is_enabled(),
+                                            "Post-placement shortcut key",
+                                        )
+                                    });
                                     if pcbcraft_chrome::controls::small_button(ui, "Reset").clicked() {
                                         *shortcut = CustomShortcut::default();
                                     }
