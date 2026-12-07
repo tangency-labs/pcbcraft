@@ -878,7 +878,10 @@ its manufacturer/MPN document, with package, optional datasheet and typed
 specifications. Datasheet links are saved as text and are never fetched on load.
 The exact owning generic part must already resolve before its orderable record
 can publish. Both records use the ordinary Parts Catalog placement and offline
-project-pinning path; plain symbol placement remains available.
+project-pinning path; plain symbol placement remains available. Placement fills
+the instance's Manufacturer, part number, Datasheet, Description and text
+specification fields from these records; see
+[library data in instance fields](part-schema.md#library-data-in-instance-fields).
 
 Drawing editors show the loaded generic parts that use their published revision.
 Publishing a later drawing revision offers those parts for review. Each selected
