@@ -194,7 +194,8 @@ for the response, revision requirements, and limits.
 
 `schematic.place_net_label` and
 `schematic.set_net_label` accept optional `text` with the same appearance schema;
-omission preserves a marker's existing appearance. The strict schemas appear in the shared
+omission preserves a marker's existing appearance. They also accept an optional
+global label [`shape`](schematic/net-labels.md#global-label-shapes), or null to clear it. The strict schemas appear in the shared
 command catalog, and dangling field layouts or invalid values reject the entire
 transaction.
 
