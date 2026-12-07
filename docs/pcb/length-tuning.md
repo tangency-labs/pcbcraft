@@ -102,8 +102,10 @@ Each refusal names the limit or object and leaves the board, revision and histor
   refusal gives only the required edge clearance in nanometres;
 - any check of [`pcb.replace_track_path`](../automation/headless-mcp.md) fails.
 
-Only the bumps are checked against other copper. Zone fills are not obstacles: a zone with a
-pour refills around the new path, and the design check covers the result. Zones whose pours
+Only the bumps are checked against other copper. Zone fills are not obstacles: in the editor a
+zone with a pour refills around the new path, and the design check covers the result. A
+headless tuning edit leaves the fill pending, and fabrication export refuses a pending fill,
+so run `pcb.refill_zones` before exporting. Zones whose pours
 were removed with **Remove pours** stay unfilled through the tuning and later design checks
 until **Pour copper** runs again. The straight parts lie on the original
 segment, so a clearance problem the board already had there is left to the design check.

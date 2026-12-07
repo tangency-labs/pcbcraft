@@ -220,10 +220,11 @@ impl Session {
                 }
             }
             // Same-net copper is searched out to the spacing, which can exceed the clearance
-            // the probe above reaches.
+            // the probe above reaches. Only copper sharing the track's one net counts: two
+            // pieces of unassigned copper are not the same net.
             for other in query.candidates_within(&contour, &[track.layer], spacing as f64)? {
                 let object = &query.objects()[other];
-                if other == index || touching.contains(&other) || object.intended_nets != nets {
+                if other == index || touching.contains(&other) || nets.len() != 1 || object.intended_nets != nets {
                     continue;
                 }
                 let gap = contour.gap(&object.contour);
