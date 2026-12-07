@@ -136,8 +136,8 @@ with one undo entry. Escape, focus/view release, hidden or changed active layers
 size changes, shared edits and project replacement revoke pending adoption.
 
 When the current preview shows two or more unconfirmed sections, **Place next
-section** (**Shift+Left Click**, **Space**, the status-bar button, or the routing
-context menu) fixes only the first previewed section—from the last placed vertex
+section** (**Shift+Left Click**, the status-bar button, or the routing context
+menu) fixes only the first previewed section—from the last placed vertex
 to the end of the first previewed leg—after running the same single-section plan
 and `pcb.add_tracks` preparation checks (clearance, shove displacements for that
 section alone, shorts and rule limits). Routing stays active at the end of that

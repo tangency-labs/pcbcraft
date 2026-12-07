@@ -5852,7 +5852,7 @@ fn filled_board_silkscreen_paints_and_obeys_layer_visibility() {
     assert!(!has_mesh(&h));
 }
 
-/// Stepping through a multi-section walkaround preview with Space or the status-bar button
+/// Stepping through a multi-section walkaround preview with Shift+Click or the status-bar button
 /// fixes only the first previewed section, keeps routing active from its end, recomputes the
 /// remaining preview, and undoes cleanly with Backspace and shared Undo.
 #[test]
@@ -5880,14 +5880,22 @@ fn place_next_section_commits_one_section_and_continues_routing() {
     h.hover_at(at(&h, goal));
     h.run_steps(200);
     assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
-    assert!(h.query_by_label_contains("Shift+Click / Space next section").is_some(), "routing hint line lists Shift+Click and Space");
+    assert!(h.query_by_label_contains("Shift+Click next section").is_some(), "routing hint line lists Shift+Click");
+    assert!(h.query_by_label_contains("Space next section").is_none(), "routing hint line does not list Space");
     assert!(h.query_by_label("Place next section").is_some(), "status-bar action button appears while routing");
     let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
     assert!(preview.len() >= 4, "expected at least 3 previewed sections around the via, got {preview:?}");
     let first_end = preview[1];
 
-    // Keyboard shortcut places only the first previewed section and keeps routing active.
+    // Space and Ctrl+Space are unbound while routing and do not place a section.
     h.key_press(Key::Space);
+    h.key_press_modifiers(Modifiers::CTRL, Key::Space);
+    h.run_steps(60);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
+
+    // Shift+Left Click places only the first previewed section and keeps routing active.
+    click_route_with_modifiers(&mut h, goal, Modifiers::SHIFT);
     h.run_steps(200);
     assert_eq!(h.state().message, None);
     assert!(h.state().views.active.board.tracks.routing(), "routing stays active after placing one section");
@@ -5928,8 +5936,8 @@ fn place_next_section_commits_one_section_and_continues_routing() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
-/// With one previewed section, Space matches a click (mid-route or finishing on a pad); with no
-/// valid preview it refuses with a message; left click still places every previewed section.
+/// With one previewed section, Shift+Click matches a click (mid-route or finishing on a pad); with
+/// no valid preview it refuses with a message; left click still places every previewed section.
 #[test]
 fn place_next_section_handles_single_section_refusals_and_keeps_left_click_unchanged() {
     // 1) One previewed section in free space: fixes that section and keeps routing active.
@@ -5942,7 +5950,7 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
     // Zero previewed sections (cursor at head): refuses cleanly without changing the draft.
     h.hover_at(at(&h, start));
     h.run_steps(60);
-    h.key_press(Key::Space);
+    click_route_with_modifiers(&mut h, start, Modifiers::SHIFT);
     h.run_steps(60);
     assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
     assert!(h.state().message.is_some(), "0-section preview should report why nothing was placed");
@@ -5951,7 +5959,7 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
     h.run_steps(100);
     let one = h.state().views.active.board.tracks.preview_route_points().unwrap();
     assert_eq!(one, vec![start, mid], "straight horizontal preview has exactly one section");
-    h.key_press(Key::Space);
+    click_route_with_modifiers(&mut h, mid, Modifiers::SHIFT);
     h.run_steps(100);
     assert_eq!(h.state().message, None);
     assert!(h.state().views.active.board.tracks.routing());
@@ -5974,7 +5982,7 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
     let mut tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
     while tail_preview.len() > fixed_len + 1 {
         let next_vertex = tail_preview[fixed_len];
-        h.key_press(Key::Space);
+        click_route_with_modifiers(&mut h, b, Modifiers::SHIFT);
         h.run_steps(100);
         assert_eq!(h.state().message, None);
         assert!(h.state().views.active.board.tracks.routing(), "multi-section preview to a pad stays active after placing one section");
@@ -5986,7 +5994,7 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
         tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
     }
     assert_eq!(tail_preview.len(), fixed_len + 1, "last leg to pad b is one straight section: {tail_preview:?}");
-    h.key_press(Key::Space);
+    click_route_with_modifiers(&mut h, b, Modifiers::SHIFT);
     h.run_steps(200);
     assert_eq!(h.state().message, None);
     assert!(!h.state().views.active.board.tracks.routing(), "finishing on the destination pad completes the draft");
@@ -6008,9 +6016,10 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
     right_click_route(&mut blocked, start);
     click(&mut blocked, "Highlight collisions");
     click_route(&mut blocked, start);
-    blocked.hover_at(at(&blocked, Point { x_nm: 6_350_000, y_nm: -5_080_000 }));
+    let blocked_goal = Point { x_nm: 6_350_000, y_nm: -5_080_000 };
+    blocked.hover_at(at(&blocked, blocked_goal));
     blocked.run_steps(100);
-    blocked.key_press(Key::Space);
+    click_route_with_modifiers(&mut blocked, blocked_goal, Modifiers::SHIFT);
     blocked.run_steps(100);
     assert!(blocked.state().message.as_deref().is_some_and(|message| message.contains("blocked")));
     assert_eq!(blocked.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
@@ -6042,8 +6051,8 @@ fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     let ctx = egui::Context::default();
     let listed = crate::shortcut_list(&ctx, crate::Navigation::default());
     assert!(
-        listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Shift+Click or Space"),
-        "expected Place next section (Shift+Click or Space) in shortcut_list"
+        listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Shift+Click"),
+        "expected Place next section (Shift+Click) in shortcut_list"
     );
 
     let mut h = routable();
@@ -6071,14 +6080,14 @@ fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     assert!(h.state().views.active.board.tracks.routing());
     assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
 
-    // Preferences > Shortcuts lists Place next section and its Shift+Click or Space binding.
+    // Preferences > Shortcuts lists Place next section and its Shift+Click binding.
     h.key_press(Key::Escape);
     h.run();
     h.key_press(Key::Escape);
     h.run();
     choose(&mut h, "Help", "Keyboard Shortcuts");
     assert!(h.query_by_label("Place next section").is_some(), "Shortcuts page should list Place next section");
-    assert!(h.query_by_label("Shift+Click or Space").is_some(), "Shortcuts page should list Shift+Click or Space");
+    assert!(h.query_by_label("Shift+Click").is_some(), "Shortcuts page should list Shift+Click");
 }
 
 /// Find the painted copper color of a draft track segment matching screen endpoints `[a, b]`.

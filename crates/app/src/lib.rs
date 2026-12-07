@@ -1929,7 +1929,7 @@ impl PcbApp {
                     }
                     if self.views.active.board.tracks.tool {
                         ui.label(dim(if self.views.active.board.tracks.routing() {
-                            "Route · Shift+Click / Space next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
+                            "Route · Shift+Click next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
                         } else {
                             "Route · Click a start point · Esc cancel"
                         }));
@@ -2042,7 +2042,7 @@ impl PcbApp {
                     let response = ui
                         .add_enabled_ui(can_place, |ui| {
                             pcbcraft_chrome::controls::small_button(ui, "Place next section")
-                                .on_hover_text("Place only the first previewed section (Shift+Click or Space)")
+                                .on_hover_text("Place only the first previewed section (Shift+Click)")
                         })
                         .inner;
                     pcbcraft_chrome::automation::publish_enabled(ui, &response, format!("route:{}:place_next_section", view_id.0), can_place);
@@ -2769,7 +2769,6 @@ impl PcbApp {
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter));
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
-                tracks.next_section_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Space));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {
@@ -3664,7 +3663,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("PCB Layout", "Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()));
     list.push(("PCB Layout", "Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()));
     list.push(("PCB Layout", "Flip track posture", "/".to_owned()));
-    list.push(("PCB Layout", "Place next section", "Shift+Click or Space".to_owned()));
+    list.push(("PCB Layout", "Place next section", "Shift+Click".to_owned()));
     list.push(("PCB Layout", "Place via and switch layer while routing", "V".to_owned()));
     list.push(("PCB Layout", "Via to front or back copper while routing", "PgUp / PgDn".to_owned()));
     list.push(("PCB Layout", "Finish track", "Click a pad, double-click or Enter".to_owned()));

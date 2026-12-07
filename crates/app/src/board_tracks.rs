@@ -1020,7 +1020,7 @@ fn route_menu(
         return Some(RouteAction::Cancel);
     }
     let next_section =
-        MenuItem::new("Place next section").tool_icon(ToolIcon::Track).shortcut("Shift+Click / Space").enabled(draft.is_some()).show_response(ui);
+        MenuItem::new("Place next section").tool_icon(ToolIcon::Track).shortcut("Shift+Click").enabled(draft.is_some()).show_response(ui);
     *next_section_hovered = draft.is_some() && next_section.hovered();
     if next_section.clicked() {
         return Some(RouteAction::NextSection);
