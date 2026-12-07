@@ -1511,3 +1511,54 @@ fn fillet_nesting_follows_the_arc_not_its_chord() {
     assert_eq!(drawing_points(&s, outer)[..2], [pt(0, 10), pt(10, 0)]);
     assert_eq!(drawing_points(&s, near)[0], Point { x_nm: 3_500_000, y_nm: 3_500_000 });
 }
+
+/// A fillet's tangent point rounded off its diagonal edge leaves the shortened edge off the old
+/// one, as for a chamfer: an open outline segment that crosses only the sliver between them makes
+/// the fillet refused, while with an exact tangent point the same segment's old contact is kept.
+#[test]
+fn fillet_refuses_new_contact_on_shortened_edge_rounded_off_diagonal_edge() {
+    let segment = [(1_333_305, 1_000_041), (1_333_335, 1_000_001)];
+    // At corner 0 the edges meet at tan(theta / 2) = 1/2, so a 0.5 mm radius has 1 mm tangents.
+    let triangle = [(0, 0), (0, 10_000_000), (4_000_001, 3_000_000)];
+
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outline = add_drawing(&mut s, layer, &triangle, true, None);
+    add_drawing(&mut s, layer, &segment, false, None);
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = fillet(&mut s, outline, 500_000, &[0], dry_run).unwrap_err();
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in shortened-edge contact error (dry_run={dry_run}): {err}");
+        assert!(err.to_string().contains("new boundary"), "expected the shortened edge named (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+    assert_eq!(drawing_points(&s, outline), triangle.iter().map(|&(x_nm, y_nm)| Point { x_nm, y_nm }).collect::<Vec<_>>());
+
+    let mut exact = configured_session();
+    let layer = outline_layer(&exact);
+    let outline = add_drawing(&mut exact, layer, &[(0, 0), (0, 10_000_000), (4_000_000, 3_000_000)], true, None);
+    add_drawing(&mut exact, layer, &segment, false, None);
+    fillet(&mut exact, outline, 500_000, &[0], false).unwrap();
+    assert_eq!(drawing_points(&exact, outline)[..2], [Point { x_nm: 800_000, y_nm: 600_000 }, Point { x_nm: 0, y_nm: 1_000_000 }]);
+    assert_eq!(drawing_arcs(&exact, outline).iter().map(|arc| arc.edge).collect::<Vec<_>>(), [0]);
+}
+
+/// Contact checks treat only straight edges of the original contour as old: a point on the chord
+/// of an existing arc edge is not on the original contour.
+#[test]
+fn corner_boundary_edges_skip_arc_chords_of_the_original_contour() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    // A 10 x 10 mm square whose edge 2 bulges out as a half circle around (5, 10) mm.
+    let before = [p(0, 0), p(10_000_000, 0), p(10_000_000, 10_000_000), p(0, 10_000_000)];
+    let arcs = [DrawingArc { edge: 2, center: p(5_000_000, 10_000_000), direction: Direction::Clockwise }];
+    let old = straight_old_edges(&before, &arcs);
+    assert_eq!(old.len(), 3);
+    assert!(!on_old_edges(&old, BoardPoint([5_000_000, 10_000_000])), "a point on the arc's chord is not old");
+    assert!(on_old_edges(&old, BoardPoint([5_000_000, 0])));
+    let after = [p(0, 0), p(9_000_000, 0), p(10_000_000, 1_000_000), p(10_000_000, 10_000_000), p(0, 10_000_000)];
+    let after_arcs = [DrawingArc { edge: 3, center: p(5_000_000, 10_000_000), direction: Direction::Clockwise }];
+    let (old, edges) = corner_boundary_edges((&before, &arcs), (&after, &after_arcs), &[1]);
+    assert_eq!(old.len(), 3);
+    assert_eq!(edges.len(), 1, "only the exact cut is new boundary; the arc edge is kept whole");
+    assert_eq!((edges[0].what, edges[0].start, edges[0].end), ("cut", BoardPoint([9_000_000, 0]), BoardPoint([10_000_000, 1_000_000])));
+}
