@@ -1932,7 +1932,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: buses::DRAW,
         title: "Draw Bus",
-        summary: "Draw a bus; touching buses join, a bus label names one. Joins no net. Undoable.",
+        summary: "Draw a bus. Touching buses join; a bus label names one. Joins no net. Undoable.",
         params: &[BUS_POINTS, LABEL_DRY_RUN, EXPECTED_REVISION],
     },
     Command {
@@ -1950,7 +1950,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: buses::PLACE_ENTRY,
         title: "Place Bus Entry",
-        summary: "Place a 45° bus-to-wire stub; the wire's net label picks the member. Undoable.",
+        summary: "Place a bus entry. It is a 45° stub from a bus point to a wire end; the wire's net label picks the member. Undoable.",
         params: &[ANCHOR_X, ANCHOR_Y, BUS_ENTRY_DIRECTION, LABEL_DRY_RUN, EXPECTED_REVISION],
     },
     Command {
@@ -1968,7 +1968,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: buses::INSPECT,
         title: "Inspect Buses",
-        summary: "List a sheet's buses, members and entries, and what each entry reaches.",
+        summary: "Inspect a sheet's buses. Lists entries, names and members, and what each entry reaches or why not.",
         params: &[],
     },
     Command {
