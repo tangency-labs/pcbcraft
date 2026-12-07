@@ -264,11 +264,7 @@ fn live_catalog_cache_is_dropped_on_a_scope_change_and_on_a_lost_connection() {
     let mut sent = Vec::new();
     let mut editor = |params: Value, lost: bool| -> Result<Value, Failure> {
         sent.push(params);
-        if lost {
-            Err(Failure::new(ErrorCode::NoReply, "lost"))
-        } else {
-            Ok(json!({"result": commands, "command_api": meta}))
-        }
+        if lost { Err(Failure::new(ErrorCode::NoReply, "lost")) } else { Ok(json!({"result": commands, "command_api": meta})) }
     };
     let mut cache = CatalogCache::default();
     let first = cache.get(None, |params| editor(params, false)).unwrap();
