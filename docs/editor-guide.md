@@ -1248,8 +1248,10 @@ cycle remain unchanged; a ring that already had two old paths keeps both. Loop
 removal works alongside `replacements` and `via_moves` (excluding displaced
 copper from loop removal) and keeps and reports old paths that are wider than
 the new route, contain locked copper, contain an internal via with an explicit
-net assignment (including board-local net assignments) or a test-point mark, or
-(when `remove_vias: false`) contain an internal old via. Previewing loop
+net assignment (including board-local net assignments) or a test-point mark,
+contain a segment holding the island's only board-local net assignment, or
+(when `remove_vias: false`) contain an internal old via. Locked copper is
+reported in place of the wider-path reason when a path has both. Previewing loop
 removals without changing the board requires both `remove_loops: true` and
 `dry_run: true`; the preview returns the same `loop_removal` diff (including
 `split_tracks` and `kept_vias`). The same solver is also available as a
