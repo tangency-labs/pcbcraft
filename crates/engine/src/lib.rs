@@ -5125,6 +5125,7 @@ impl Session {
     /// answer the revision and those reports alone; creating board commands add the IDs they
     /// created. Circular record replacement, track merging, `pcb.remove_loops`, and
     /// `pcb.add_tracks` with `remove_loops` or `dry_run` return their full authored diff. Library
+    /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
