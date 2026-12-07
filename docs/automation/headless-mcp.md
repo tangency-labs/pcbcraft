@@ -229,7 +229,8 @@ is not listed as kept. Old paths wider than the new route are kept and listed in
 (including board-local net assignments) or a test-point mark protect the old
 path and are listed in `kept_locked`. So is an old segment whose board-local
 net assignment no pad, via or new copper on the same island also carries, so
-the island never loses its only board-local net. The lock takes precedence: a
+the island never loses its only board-local net; a segment that is only split
+keeps its assignment on the surviving tails and is not protected. The lock takes precedence: a
 wider old path that also holds locked or protected copper is kept, with only
 those IDs listed in `kept_locked` and nothing listed in `kept_narrower`. When
 `remove_vias` is false, old loop chains that would require deleting an internal
