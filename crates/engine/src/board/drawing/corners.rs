@@ -644,10 +644,12 @@ fn collect_other_outlines(items: &[Drawing], edited_index: usize, outline_layers
             open_paths.push(to_drawing_outline_path(item));
         }
     }
-    contours.extend(open_outline_loops(&open_paths).into_iter().map(|points| OtherContour {
-        points: points.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect(),
-        arcs: Vec::new(),
-    }));
+    contours.extend(
+        open_outline_loops(&open_paths).into_iter().map(|points| OtherContour {
+            points: points.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect(),
+            arcs: Vec::new(),
+        }),
+    );
     OtherOutlines { contours, edges }
 }
 

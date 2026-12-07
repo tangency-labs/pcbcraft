@@ -1491,7 +1491,8 @@ fn fillet_nesting_follows_the_arc_not_its_chord() {
     let outer = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (0, 20)]), true, None);
     // A 10 mm fillet at corner 0 runs from (0, 10) to (10, 0) around (10, 10). The square
     // (3.5, 3.5)-(4.5, 4.5) mm lies past the chord x + y = 10 yet inside the arc's disk.
-    let near = add_drawing(&mut s, layer, &[(3_500_000, 3_500_000), (4_500_000, 3_500_000), (4_500_000, 4_500_000), (3_500_000, 4_500_000)], true, None);
+    let near =
+        add_drawing(&mut s, layer, &[(3_500_000, 3_500_000), (4_500_000, 3_500_000), (4_500_000, 4_500_000), (3_500_000, 4_500_000)], true, None);
     fillet(&mut s, outer, 10_000_000, &[0], true).unwrap();
 
     // The square (0.5, 0.5)-(1.5, 1.5) mm lies between the arc and the old corner.
