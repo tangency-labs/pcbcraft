@@ -259,6 +259,86 @@ fn an_incomplete_net_has_no_ratio() {
     assert_eq!(items(&quality["findings"][0]), sorted(stub));
 }
 
+/// A complete route whose last track stops short of the pad, so its centre
+/// point lies outside the land while its 0.1 mm end cap overlaps the copper.
+/// Copper connectivity joins the pad, and so does the report: the net is
+/// complete with no dangling end.
+#[test]
+fn an_end_cap_touching_a_pad_is_joined_like_connectivity() {
+    let mut session = routed_fixture();
+    let front = copper_layers(&session)[0];
+    let [_, (target, b)] = nets(&session);
+    let (key, land) = view(&session)
+        .footprints()
+        .flat_map(|footprint| {
+            let id = footprint.id.clone();
+            footprint.pads.into_iter().map(move |pad| ((id.clone(), pad.number.clone()), pad))
+        })
+        .find(|(_, pad)| pad.center == b[1])
+        .map(|(key, pad)| (key, pad.copper_land_on(front).unwrap()))
+        .unwrap();
+    // Approach from below; the 0.2 mm track's centre stops 0.08 mm past the land's lower edge.
+    let edge = land.contour().bounds()[3].ceil() as i64;
+    let below = at(b[1].x_nm, b[1].y_nm + 1_500_000);
+    let tip = at(b[1].x_nm, edge + 80_000);
+    assert!(tip.y_nm < below.y_nm, "the fixture pad is smaller than the approach");
+    assert!(!land.contains_point(tip), "the end's centre must lie off the land");
+    let airwires = view(&session).ratsnest().unwrap().lines.len();
+    route(&mut session, front, &[b[0], at(b[0].x_nm + 1_500_000, b[0].y_nm + 1_500_000), below, tip]);
+
+    let presentation = view(&session).routed_copper_presentation().unwrap();
+    let first: Vec<(String, String)> = view(&session)
+        .footprints()
+        .flat_map(|footprint| {
+            let id = footprint.id.clone();
+            footprint.pads.into_iter().filter(|pad| pad.center == b[0]).map(move |pad| (id.clone(), pad.number))
+        })
+        .collect();
+    let island = presentation.copper.pads.get(&key);
+    assert!(island.is_some());
+    assert_eq!(presentation.copper.pads.get(&first[0]), island, "connectivity joins both pads");
+    assert_eq!(view(&session).ratsnest().unwrap().lines.len(), airwires - 1, "the net's airwire is gone");
+
+    let quality = report(&mut session, json!({"target":target}));
+    assert_eq!(quality["nets"][0]["status"], "complete", "{quality:#}");
+    assert_eq!(quality["finding_total"], 0, "{:#}", quality["findings"]);
+}
+
+/// A pad whose land is omitted on the back keeps its plated barrel there, and
+/// copper connectivity joins a back track ending on that barrel. The report
+/// agrees: the route is complete and its end is not dangling.
+#[test]
+fn an_end_on_a_barrel_without_a_land_is_joined_like_connectivity() {
+    use crate::board::padstack::{LayerFeature, SET_PAD_PROPERTIES, tests::route_edit_fixture};
+
+    let mut session = route_edit_fixture();
+    let footprint = view(&session).footprints().next().unwrap();
+    let id = footprint.id.clone();
+    let (from, to) = (footprint.pads[0].center, footprint.pads[1].center);
+    let mut properties = view(&session).pad_properties(&id, "1").unwrap().effective.clone();
+    properties.adopt_legacy_stack();
+    properties.pad_stack.as_mut().unwrap().copper[0].feature = LayerFeature::Omitted;
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":properties,"expected_revision":session.revision()})).unwrap();
+    let symbol = session.project().unwrap().symbols[0].id();
+    session
+        .apply(
+            crate::CONNECT_PINS,
+            &json!({"from":{"symbol":symbol,"terminal":"1"},"to":{"symbol":symbol,"terminal":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+
+    let back = copper_layers(&session)[1];
+    assert!(view(&session).footprint(&id).unwrap().pads[0].copper_land_on(back).is_none());
+    route(&mut session, back, &[from, to]);
+    assert!(view(&session).ratsnest().unwrap().lines.is_empty(), "connectivity joins the barrel");
+
+    let quality = report(&mut session, json!({}));
+    let row = quality["nets"].as_array().unwrap().iter().find(|row| row["pads"] == 2).unwrap();
+    assert_eq!(row["status"], "complete", "{quality:#}");
+    assert_eq!(quality["finding_total"], 0, "{:#}", quality["findings"]);
+}
+
 /// Graph-level cases on hand-built copper, without a project.
 mod graph {
     use super::super::{NetCopper, PROJECTIONS, analyze};
@@ -392,7 +472,7 @@ mod graph {
             [(0, 0), (1_000_000, 0), (1_000_000, 1_000_000), (0, 1_000_000)].into_iter().map(|(x_nm, y_nm)| Point { x_nm, y_nm }).collect();
         // A 0.4 mm stroke widens the copper 0.2 mm past the points; the end sits 0.15 mm out.
         let contour = crate::board::geometry::Contour::polygon(square, 400_000);
-        let pad = super::super::NetPad::new("footprint-1".into(), "1".into(), Point { x_nm: 500_000, y_nm: 500_000 }, vec![(front, contour)]);
+        let pad = super::super::NetPad::new("footprint-1".into(), "1".into(), Point { x_nm: 500_000, y_nm: 500_000 }, vec![(vec![front], contour)]);
         let tracks = [track(0, front, (1_150_000, 500_000), (5_000_000, 500_000))];
         let net = NetCopper { tracks: tracks.iter().collect(), arcs: Vec::new(), vias: Vec::new(), pads: vec![pad] };
         let analysis = analyze(&net, false, false);

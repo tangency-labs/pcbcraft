@@ -9,16 +9,17 @@
 //! caller can rip up exactly those objects. Nothing is edited.
 //!
 //! The track graph is built per net from routed objects: track and arc ends
-//! join a via they end inside, a pad land they end inside on that layer, or
-//! the same end point of other copper on that layer. An end that lies on the
-//! interior of another straight track splits it into a T-junction. Pours, pad
-//! crossings and overlapping collinear copper are not modelled.
+//! join a via or a pad land on their layer that their round end cap touches,
+//! by the same contact test copper connectivity uses, or the same end point of
+//! other copper on that layer. An end that lies on the interior of another
+//! straight track splits it into a T-junction. Pours, pad crossings and
+//! overlapping collinear copper are not modelled.
 
 use super::{
     arc::{ArcTrack, geometry::ArcGeometry},
     geometry::Contour,
     power::resolve_net_membership,
-    track::{Track, Via},
+    track::{Track, Via, linear_copper_touches, round_end, split_lands},
     view::BoardView,
 };
 use crate::{CommandError, Session, nets::ClassTarget, schematic::Point};
@@ -60,43 +61,47 @@ fn conventions() -> Value {
         "dangling_end": "a track or arc end that reaches no other copper, pad or via; stub_length_nm walks back to the first junction, pad or via",
         "single_layer_via": "a via whose tracks all lie on one layer, or that carries no track; not assessed on nets with zones",
         "via_pair": "two vias joined by a plain run on another layer, each with one track on a shared layer, so the run could stay on that layer; obstacles are not checked",
-        "junctions": "ends join a via whose pad their copper touches, a pad land on their layer that covers them, equal points on their layer, or the interior of a straight track on their layer; split pieces keep the trunk's centreline",
+        "junctions": "ends join a via or a pad land on their layer that their round end cap of half their width touches, by the copper connectivity contact test (plated barrels count where a layer omits the land), equal points on their layer, or the interior of a straight track on their layer; split pieces keep the trunk's centreline",
         "grouping": "nets are grouped from routed copper and pads only, so a zone fill does not change the report",
         "net_index": "snapshot-local board net membership, valid only for the reported revision",
         "not_modelled": ["zones and pours", "tracks crossing pads", "overlapping collinear copper", "differential pairs"]
     })
 }
 
-/// One pad of the net: its address, centre and copper land per layer.
+/// One pad of the net: its address, centre and copper lands.
 pub(crate) struct NetPad {
     pub(crate) footprint: String,
     pub(crate) pad: String,
     pub(crate) center: Point,
-    /// Per layer: the land contour and its `[min_x, min_y, max_x, max_y]` bounds,
-    /// taken from the contour itself so polygon strokes and analytic offsets count.
-    lands: Vec<(Uuid, Contour, [f64; 4])>,
+    /// Per layer group: its copper layers, the land contour and its
+    /// `[min_x, min_y, max_x, max_y]` bounds, taken from the contour itself so
+    /// polygon strokes and analytic offsets count.
+    lands: Vec<(Vec<Uuid>, Contour, [f64; 4])>,
 }
 
 impl NetPad {
-    /// A pad with its copper contour per layer; each contour's own bounds become
-    /// the cheap test before the exact one.
-    pub(crate) fn new(footprint: String, pad: String, center: Point, lands: Vec<(Uuid, Contour)>) -> Self {
+    /// A pad with its copper contour per layer group, as copper connectivity
+    /// resolves it; each contour's own bounds become the cheap test before the
+    /// exact one.
+    pub(crate) fn new(footprint: String, pad: String, center: Point, lands: Vec<(Vec<Uuid>, Contour)>) -> Self {
         let lands = lands
             .into_iter()
-            .map(|(layer, contour)| {
+            .map(|(layers, contour)| {
                 let bounds = contour.bounds();
-                (layer, contour, bounds)
+                (layers, contour, bounds)
             })
             .collect();
         NetPad { footprint, pad, center, lands }
     }
 
-    /// Whether this pad's land on `layer` covers `at`: inside the land's bounds,
-    /// then inside its contour.
-    fn covers(&self, layer: Uuid, at: Point) -> bool {
-        let (x, y) = (at.x_nm as f64, at.y_nm as f64);
-        self.lands.iter().any(|(land_layer, contour, [min_x, min_y, max_x, max_y])| {
-            *land_layer == layer && (*min_x..=*max_x).contains(&x) && (*min_y..=*max_y).contains(&y) && contour.overlaps_segment(at, at, 0.)
+    /// Whether `end`, a track or arc end cap on `layer`, touches this pad's land
+    /// on that layer. The bounds test and the contact test are the ones copper
+    /// island building applies, so an end counts here exactly when connectivity
+    /// joins that cap to the pad.
+    fn touches(&self, layer: Uuid, end: &Contour) -> bool {
+        let [left, top, right, bottom] = end.bounds();
+        self.lands.iter().any(|(layers, contour, [min_x, min_y, max_x, max_y])| {
+            layers.contains(&layer) && *min_x <= right && left <= *max_x && *min_y <= bottom && top <= *max_y && linear_copper_touches(contour, end)
         })
     }
 }
@@ -262,14 +267,15 @@ struct Graph {
 
 impl Graph {
     /// The node an end of copper on `layer` at `at` joins: the first via whose
-    /// pad its copper (`half_width_nm` around the end) touches, else the first
-    /// pad whose land on that layer covers the end, else the free point on that
-    /// layer.
+    /// pad its round end cap (`half_width_nm` around the end) touches, else the
+    /// first pad whose land on that layer the cap touches, else the free point
+    /// on that layer. Both contacts use the copper connectivity test.
     fn end_node(&mut self, net: &NetCopper<'_>, layer: Uuid, at: Point, half_width_nm: f64) -> usize {
-        if let Some(index) = net.vias.iter().position(|via| distance(via.at, at) <= via.diameter_nm as f64 / 2. + half_width_nm) {
+        let cap = round_end(at, half_width_nm);
+        if let Some(index) = net.vias.iter().position(|via| linear_copper_touches(&round_end(via.at, via.diameter_nm as f64 / 2.), &cap)) {
             return index + net.pads.len();
         }
-        if let Some(index) = net.pads.iter().position(|pad| pad.covers(layer, at)) {
+        if let Some(index) = net.pads.iter().position(|pad| pad.touches(layer, &cap)) {
             return index;
         }
         let next = self.nodes.len();
@@ -644,15 +650,12 @@ impl<'a> BoardView<'a> {
         for footprint in self.footprints() {
             for pad in footprint.pads {
                 let Some(member) = pad.net_membership.filter(|member| nets.contains_key(member)) else { continue };
-                let resolved: Vec<(Uuid, super::view::PadLand)> = match &pad.copper_layers {
-                    Some(super::view::CopperLayers::Resolved { layers, .. }) => {
-                        layers.iter().filter_map(|layer| pad.copper_land_on(*layer).map(|land| (*layer, land))).collect()
-                    }
-                    _ => Vec::new(),
-                };
-                let lands = resolved.into_iter().map(|(layer, land)| (layer, land.contour())).collect();
+                let (number, center) = (pad.number.clone(), pad.center);
+                // The lands copper connectivity builds: per-layer overrides, and the
+                // plated barrel on layers whose land is omitted.
+                let lands = split_lands(&footprint.id, pad).map(|land| (land.layers.clone(), land.contour())).collect();
                 if let Some(net) = nets.get_mut(&member) {
-                    net.pads.push(NetPad::new(footprint.id.clone(), pad.number.clone(), pad.center, lands));
+                    net.pads.push(NetPad::new(footprint.id.clone(), number, center, lands));
                 }
             }
         }
