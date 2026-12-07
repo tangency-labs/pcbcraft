@@ -42,6 +42,15 @@ registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
 
+On desktop, choosing an empty folder in **Add library** offers **Create a library
+here** instead of an error: the **New library** form opens with that folder
+shown, its name prefilled from the folder name. Enter the library name, portable
+ID and license, then choose **Create library here** to write `library.json` into
+that folder itself and register it. **Cancel** writes nothing, and choosing a
+folder through **Add library** alone never writes files. A folder that contains
+other files but no `library.json` keeps the ordinary load error, and
+**Relocate** does not offer creation.
+
 On desktop a bundle is validated and installed into a new folder chosen in the
 picker. Existing files/folders are never overwritten, and registration happens
 only after the complete installation succeeds. A bundle whose every included
@@ -94,7 +103,17 @@ part in any loaded library, writable or read-only, that references any revision
 of the symbol blocks removal, and the error names those parts. The confirmation
 covers every revision of the symbol in the selected folder and says that only
 loaded libraries could be checked; parts, footprints, categories and existing
-project-pinned copies are retained. Footprints cannot be deleted individually yet.
+project-pinned copies are retained.
+
+A footprint is deleted the same way with **Item › Delete footprint** (#707).
+Close its document in the Footprint Editor and any part drafts with a package
+that uses it first. A generic part in any loaded library, writable or read-only,
+with a package that references any revision of the footprint blocks removal, and
+the error names those parts. The confirmation covers every revision of the
+footprint in the selected folder and says that only loaded libraries could be
+checked. Only the footprint records are removed: parts, symbols, categories,
+existing project-pinned copies, and reference images or 3D models stored in the
+folder are retained, because other footprints may use them.
 
 The host captures the native files, rechecks them under the publisher lock, and
 stages the reviewed records as a small native library folder before sending that
@@ -111,13 +130,13 @@ folder is moved out of the library. The library refreshes after the operation,
 including failure. Per-item deletion works on the Linux, macOS and Windows
 desktop apps (#707). Windows binds the library root by volume serial number and
 file index, and a drive without a Recycle Bin reports an error and follows the
-same recovery process. Symbol deletion uses the same path. The browser does not offer it. When the tool is disabled,
+same recovery process. Symbol and footprint deletion use the same path. The browser does not offer it. When the tool is disabled,
 its tooltip says why. A folder
 restored from trash contains the original manifest and deleted native records;
 there is no in-app undelete or project-Undo operation for library deletion.
 
-Live clients prepare `app.library_delete_part` or `app.library_delete_symbol` in
-the addressed Library pane, then read `library_item_deletion` from editor
+Live clients prepare `app.library_delete_part`, `app.library_delete_symbol` or
+`app.library_delete_footprint` in the addressed Library pane, then read `library_item_deletion` from editor
 inspection. Each command acts only on its own kind and confirms or cancels only
 its own review. Confirmation requires
 `phase: "confirm"` and the reviewed `token`; `phase: "cancel"` dismisses the
@@ -700,8 +719,8 @@ reading the whole project. Give exactly one address:
 Every reply has the unchanged project `revision`, `source` (`library` or
 `project`) and `definition`. The definition uses the native symbol fields
 (`library`, `id`, `revision`, `format`, `name`, `reference_prefix`,
-`default_value`, and `provenance`, `behavior`, `defaults` and `category` when
-present). Each entry in `units` keeps its native `id` and `drawing` and lists
+`default_value`, and `provenance`, `behavior`, `defaults`, `category` and the
+symbol's own [`source`](symbol-schema.md#source-provenance) when present). Each entry in `units` keeps its native `id` and `drawing` and lists
 its `pins` as rows:
 
 | Field | Meaning |

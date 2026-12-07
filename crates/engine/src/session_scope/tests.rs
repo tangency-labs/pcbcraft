@@ -180,7 +180,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | sources::lifecycle::INSPECT
             | board::relations::commands::LIST
             | board::relations::commands::FEATURES
-            | EXPORT_FABRICATION => json!({}),
+            | EXPORT_FABRICATION
+            | EXPORT_ASSEMBLY => json!({}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
             clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
@@ -225,6 +226,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
+            board::region::INSPECT_REGION => {
+                json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
+            }
             board::power::TRACK_CAPACITY => {
                 // A read: the derived target resolves identically on both hosts, never by
                 // scope. Here it has no board counterpart; the successful runs are in
@@ -248,6 +252,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            board::route_length::MEASURE_ROUTES => {
+                // A read with the same derivation story as the power analyses; the
+                // successful runs are in board::route_length::tests.
+                let params = json!({"target":net,"from":{"footprint":"footprint-2","pad":"1"},"to":{"footprint":"footprint-3","pad":"1"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::power::VOLTAGE_DROP_CONTEXT => {
                 let params = json!({"board":board,"track":uuid::Uuid::from_u128(42)});
                 let expected = control.execute(id, &params).unwrap_err();
@@ -258,6 +273,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
+            board::placement_report::PLACEMENT_REPORT => {
+                // A read: both hosts give the same report or the same refusal, never a scope
+                // refusal. The reported figures are checked in board::placement_report::tests.
+                let params = json!({"board":board,"limit":5});
+                let outcome = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
+                let expected = outcome(control.execute(id, &params));
+                assert!(expected.as_ref().err().is_none_or(|(code, _)| *code != ErrorCode::OutOfScope), "{id}: {expected:?}");
+                assert_eq!(outcome(reader.execute(id, &params)), expected, "{id}");
+                assert_eq!(outcome(reader.apply(id, &params).map(|revision| json!(revision))).err(), expected.err(), "{id}");
+                continue;
+            }
             net_classes::RESOLVE => json!({"classes":[]}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
