@@ -2650,6 +2650,229 @@ fn drc_closing_card_cancels_deferred_narrow_pane_frame() {
     assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
 }
 
+/// A zoomed Browser footprint pick replaces DRC's pending deferred frame and drops DRC ownership
+/// so closing the DRC card does not cancel the Browser frame.
+#[test]
+fn drc_browser_zoom_pick_survives_closing_drc_card() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let fp_pos = Point { x_nm: -60_000_000, y_nm: -40_000_000 };
+    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_FOOTPRINT, &json!({"component":component,"x_nm":fp_pos.x_nm,"y_nm":fp_pos.y_nm,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let fp = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids().next().unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
+    // A zoomed Browser footprint pick in the same covered pane replaces the pending frame and
+    // drops DRC's ownership of it.
+    let ctx = h.ctx.clone();
+    let source = h.state().views.active.id();
+    let pick = crate::project_browser::Action::Footprint { board, id: fp.clone(), at: fp_pos, zoom: true };
+    h.state_mut().queue_view_action(&ctx, source, crate::editor_windows::ViewAction::Browse(pick));
+    h.state_mut().finish_view_actions(&ctx);
+    assert!(h.state().views.active.camera.has_pending_frame(), "Browser pick keeps its own deferred frame");
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint(), "Browser pick clears DRC deferred-frame ownership");
+    assert!(h.state().views.active.board.selection.contains(&fp));
+
+    // Closing the DRC card frees canvas space without cancelling the Browser's queued frame.
+    click(&mut h, "Close");
+    assert!(!h.state().views.active.board.drc.open);
+    assert!(!h.state().views.active.camera.has_pending_frame(), "closing DRC lets the uncovered pane apply the Browser frame");
+    assert!(camera_shows(&h.state().views.active.camera, fp_pos), "closing DRC preserves and applies the Browser footprint frame");
+    assert!(h.state().views.active.board.selection.contains(&fp));
+}
+
+/// If the board revision changes while a covered pane holds a deferred DRC frame, the stale frame
+/// is invalidated before layout exposes canvas space so `set_uncovered` cannot apply old bounds.
+#[test]
+fn drc_stale_deferred_frame_cancelled_before_uncovering_layout() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+
+    // Mutate the board revision and expose canvas space before `drc.poll` runs at frame end.
+    let revision = h.state().session.revision();
+    let extra = [Point { x_nm: 0, y_nm: -10_000_000 }, Point { x_nm: 5_000_000, y_nm: -10_000_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":extra,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+
+    assert!(!h.state().views.active.camera.has_pending_frame(), "stale DRC frame must be cancelled before layout");
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint());
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before, "widening after a board edit must not apply stale track bounds");
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
+}
+
+/// Canceling a pending DRC rerun via Escape clears the retained report's focused row, cancels
+/// its queued deferred camera frame, and prevents later sync or widening from recreating the
+/// hidden-layer cue or jumping the camera.
+#[test]
+fn drc_escape_cancel_clears_focus_cue_and_cancels_deferred_frame() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let bottom = layer_named(&h, "Bottom");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    h.state_mut().views.active.board.hidden_layers.insert(bottom);
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let (index, target) = report["violations"].as_array().unwrap().iter().enumerate().find(|(_, v)| v["kind"] == "track_width").unwrap();
+    let at_point = Point { x_nm: target["at"]["x_nm"].as_i64().unwrap(), y_nm: target["at"]["y_nm"].as_i64().unwrap() };
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
+
+    // Start a same-revision rerun, focus a retained Bottom row while covered, then cancel via Escape.
+    h.state_mut().run_drc();
+    h.state_mut().focus_drc_finding(at_point, board, index);
+    assert!(h.state().views.active.board.drc.pending());
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+    assert!(h.state().views.active.board.drc.markers(Some(board)).iter().any(|(_, focused)| *focused));
+
+    h.key_press(Key::Escape);
+    h.step();
+    assert!(!h.state().views.active.board.drc.pending());
+    assert!(!h.state().views.active.camera.has_pending_frame(), "Escape cancel drops the DRC-owned deferred frame");
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint());
+    assert!(h.state().views.active.board.drc.markers(Some(board)).iter().all(|(_, focused)| !focused));
+
+    // Widening and syncing afterwards must neither move the camera nor recreate the Bottom cue.
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "sync must not recreate the Bottom cue after cancel");
+}
+
 /// Focusing a bare-footprint courtyard overlap finding with hidden Bottom copper and default-hidden
 /// Back courtyard / Back fabrication graphics frames the footprints, shows the read-only
 /// hidden-layer cue in stackup/group order, and leaves layer visibility and project state untouched.

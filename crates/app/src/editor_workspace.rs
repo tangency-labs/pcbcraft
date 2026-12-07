@@ -1682,8 +1682,11 @@ impl PcbApp {
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
-                crate::board_drc::Action::Close { cancel_deferred_frame: true } => self.views.active.camera.cancel_pending_frame(),
-                crate::board_drc::Action::Close { cancel_deferred_frame: false } | crate::board_drc::Action::None => {}
+                crate::board_drc::Action::Cancel { cancel_deferred_frame: true }
+                | crate::board_drc::Action::Close { cancel_deferred_frame: true } => self.views.active.camera.cancel_pending_frame(),
+                crate::board_drc::Action::Cancel { cancel_deferred_frame: false }
+                | crate::board_drc::Action::Close { cancel_deferred_frame: false }
+                | crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
             if self.views.active.board.voltage_drop.open {
@@ -1792,9 +1795,13 @@ impl PcbApp {
                 pcbcraft_chrome::automation::region(ui, format!("canvas:{}", id.0), uncovered, matches!(self.dialog, Dialog::None));
                 if self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board) {
                     if let Some(view) = self.views.view_mut(id) {
+                        let invalidated = view.board.drc.invalidate_stale_deferred_frame(&self.session, view.board.target);
+                        if invalidated {
+                            view.camera.cancel_pending_frame();
+                        }
                         let settled = view.camera.set_uncovered(canvas, uncovered);
                         let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
-                        if settled || cleared {
+                        if invalidated || settled || cleared {
                             ui.ctx().request_repaint();
                         }
                     }

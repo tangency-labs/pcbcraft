@@ -1795,6 +1795,7 @@ impl PcbApp {
             view.snapshot(&self.session).map_or(egui::Rect::NOTHING, |project| view.camera.selection_bounds(&project, &view.schematic.selection))
         };
         if view.camera.request_frame(bounds) {
+            view.board.drc.clear_deferred_frame_hint();
             ctx.request_repaint();
         }
     }
@@ -2682,7 +2683,9 @@ impl PcbApp {
         } else if !assistant_keys && !egui::Popup::is_any_open(ctx) && self.views.active.workspace == Workspace::Board {
             self.consume_inspection_edit_keys(ctx);
             if self.views.active.board.drc.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.views.active.board.drc.cancel();
+                if self.views.active.board.drc.cancel() {
+                    self.views.active.camera.cancel_pending_frame();
+                }
                 return;
             }
             // Ctrl temporarily bypasses the routing grid while these tool controls stay available.

@@ -76,6 +76,11 @@ pub(super) enum Action {
         index: usize,
     },
     Rerun,
+    /// An outstanding check was canceled; callers cancel any DRC-owned deferred camera frame so
+    /// newly uncovered canvas space does not frame the cleared finding.
+    Cancel {
+        cancel_deferred_frame: bool,
+    },
     /// The card closed; callers cancel any DRC-owned deferred camera frame so newly uncovered
     /// canvas space does not frame the closed finding.
     Close {
@@ -130,13 +135,20 @@ impl Drc {
     }
 
     /// Invalidate this view's generation before signaling cooperative worker cancellation.
-    pub(super) fn cancel(&mut self) {
+    /// Returns true when cancellation dropped a DRC-owned deferred camera frame that the owning
+    /// camera must cancel.
+    pub(super) fn cancel(&mut self) -> bool {
         if self.waiting {
             self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
             self.notice = Some("Check canceled".into());
+            self.focus = None;
+            let cancel_deferred_frame = self.deferred_frame_hint;
             self.clear_focus_hints();
             self.queue.cancel();
+            cancel_deferred_frame
+        } else {
+            false
         }
     }
 
@@ -149,7 +161,7 @@ impl Drc {
             }
         }
         if self.waiting && !self.queue.current(session, target) {
-            self.cancel();
+            let _ = self.cancel();
             self.notice = Some("Board changed; check discarded".into());
         }
         let completion = self.queue.poll();
@@ -158,6 +170,7 @@ impl Drc {
             && completion.id == self.generation
         {
             self.waiting = false;
+            self.focus = None;
             self.clear_focus_hints();
             if Some(completion.source.target()) != target || !completion.source.is_current(session) {
                 self.notice = Some("Board changed; check discarded".into());
@@ -199,6 +212,22 @@ impl Drc {
     /// Returns true when the hint transitioned from shown to cleared so callers can repaint.
     pub(super) fn clear_deferred_frame_hint(&mut self) -> bool {
         std::mem::take(&mut self.deferred_frame_hint)
+    }
+
+    /// Whether this view's open DRC report still backs a DRC-owned deferred frame request.
+    fn deferred_frame_current(&self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
+        self.open && self.result.as_ref().is_some_and(|ran| !ran.outdated && Some(ran.source.target()) == target && ran.source.is_current(session))
+    }
+
+    /// Discard a DRC-owned deferred frame request if its report is no longer open and current
+    /// for `target` on `session`. Returns true when callers must cancel the camera's pending
+    /// frame before pane layout can consume it.
+    pub(super) fn invalidate_stale_deferred_frame(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
+        if self.deferred_frame_hint && !self.deferred_frame_current(session, target) {
+            self.clear_focus_hints();
+            return true;
+        }
+        false
     }
 
     /// Recompute the focused finding's hidden-layer cue whenever view-local layer visibility
@@ -313,12 +342,13 @@ impl Drc {
         }
         let mut action = Action::None;
         let mut close = false;
+        let mut cancel_deferred_frame = false;
         let width = if area.width() < 600. { area.width() } else { 300. };
         let (rect, collapse) = workspace::floating_card_width(ui, ui.scope_id().with("board_drc"), "DRC", area, self.collapsed, true, width, |ui| {
             properties::inspector_body(ui);
             ui.horizontal(|ui| {
                 if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
-                    self.cancel();
+                    cancel_deferred_frame |= self.cancel();
                 }
                 if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
                     action = Action::Rerun;
@@ -395,13 +425,15 @@ impl Drc {
             self.collapsed = !self.collapsed;
         }
         if close {
-            let cancel_deferred_frame = self.deferred_frame_hint;
-            self.cancel();
+            cancel_deferred_frame |= self.deferred_frame_hint;
+            cancel_deferred_frame |= self.cancel();
             self.clear_focus_hints();
             self.focus = None;
             self.open = false;
             self.rect = Rect::NOTHING;
             action = Action::Close { cancel_deferred_frame };
+        } else if cancel_deferred_frame && matches!(action, Action::None) {
+            action = Action::Cancel { cancel_deferred_frame: true };
         }
         action
     }
@@ -433,8 +465,8 @@ fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
     selection
 }
 
-/// Record hidden copper layer IDs for one pad when [`crate::board_canvas::pad_visible`] reports
-/// that the pad has no visible copper.
+/// Record hidden copper layer IDs for one pad when none of its effective copper lands are
+/// visible, using the same per-layer override/default rule as [`PadView::copper_land_on`].
 fn record_hidden_pad(
     pad: &PadView,
     board: BoardView<'_>,
@@ -443,15 +475,25 @@ fn record_hidden_pad(
     all_copper_hidden: bool,
     hidden_ids: &mut BTreeSet<Uuid>,
 ) {
-    if !crate::board_canvas::pad_visible(pad, board, hidden) {
-        match &pad.copper_layers {
-            Some(CopperLayers::Resolved { layers: pad_layers, .. }) => {
-                hidden_ids.extend(pad_layers.iter().copied().filter(|id| hidden.contains(&id.to_string())));
+    match &pad.copper_layers {
+        Some(CopperLayers::Resolved { layers: pad_layers, .. }) => {
+            let mut hidden_land_layers = Vec::new();
+            for &id in pad_layers {
+                if pad.copper_land_on(id).is_some() {
+                    if hidden.contains(&id.to_string()) {
+                        hidden_land_layers.push(id);
+                    } else {
+                        return;
+                    }
+                }
             }
-            Some(CopperLayers::Unconfigured { .. }) => {}
-            None if all_copper_hidden => hidden_ids.extend(copper_layers.iter().copied()),
-            None => {}
+            hidden_ids.extend(hidden_land_layers);
         }
+        Some(CopperLayers::Unconfigured { .. }) => {}
+        None if !crate::board_canvas::pad_visible(pad, board, hidden) && all_copper_hidden => {
+            hidden_ids.extend(copper_layers.iter().copied());
+        }
+        None => {}
     }
 }
 
@@ -472,10 +514,10 @@ fn record_hidden_technical(purpose: GraphicPurpose, side: Side, layers: &[Layer]
 
 /// Collect the display names of currently hidden layers containing any resolved object from a
 /// finding's reported addresses, in the Layers panel's deterministic stackup and group order.
-/// Tracks, arc tracks, zones and drawings check their own layer; pads (`owner:pad`) check
-/// [`crate::board_canvas::pad_visible`]; bare footprint IDs check every pad, technical/courtyard
-/// graphic and user graphic on the footprint; vias count as hidden only when every copper layer
-/// on the board is hidden.
+/// Tracks, arc tracks, zones and drawings check their own layer; pads (`owner:pad`) check their
+/// effective copper lands via [`PadView::copper_land_on`]; bare footprint IDs check every pad,
+/// technical/courtyard graphic and user graphic on the footprint; vias count as hidden only when
+/// every copper layer on the board is hidden.
 fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeSet<String>) -> Vec<String> {
     if hidden.is_empty() || items.is_empty() {
         return Vec::new();
@@ -1040,5 +1082,179 @@ mod tests {
 
         let hide_user = BTreeSet::from([user_layer.to_string()]);
         assert_eq!(finding_hidden_layers(&[fp], board, &hide_user), vec![user_layer_name]);
+    }
+
+    /// A through-hole pad whose Top copper land is omitted only has copper on Bottom: hiding
+    /// Bottom while Top stays shown reports Bottom in the hidden-layer cue, hiding only Top
+    /// reports nothing, hiding both reports only Bottom, and ordinary pads without omissions keep
+    /// their existing behavior.
+    #[test]
+    fn finding_hidden_layers_omitted_top_land_reports_hidden_bottom_copper() {
+        use pcbcraft_engine::board::{
+            definition::{CopperBinding, PadShape},
+            padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, SET_PAD_PROPERTIES},
+        };
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut definition = (*session.libraries().footprint("basic-components", "resistor-0402", 4).unwrap()).clone();
+        definition.format = "pcbcraft-footprint/21".into();
+        definition.library = "parts-demo".into();
+        definition.id = "omitted-top-th".into();
+        definition.revision = 1;
+        for pad in &mut definition.pads {
+            pad.width_nm = 1_600_000;
+            pad.height_nm = 1_600_000;
+            pad.corner_radius_nm = 0;
+            pad.shape = PadShape::Circle;
+            pad.copper = CopperBinding::AllCopper;
+            pad.drill_nm = Some(800_000);
+        }
+        definition.pads[0].pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            ..PadStack::default()
+        }));
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/omitted-top-th.json".into(), serde_json::to_string(&definition).unwrap()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"omitted-top-th","documents":documents})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().next().unwrap().id();
+        session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({
+                    "component":component,"library":"parts-demo","definition":"omitted-top-th","definition_revision":1,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let fp = board.footprint_ids().next().unwrap();
+        let layers = board.layers();
+        let top = layers.iter().find(|layer| layer.name == "Top").unwrap().id.to_string();
+        let bottom = layers.iter().find(|layer| layer.name == "Bottom").unwrap().id.to_string();
+        let hide_top = BTreeSet::from([top.clone()]);
+        let hide_bottom = BTreeSet::from([bottom.clone()]);
+        let hide_both = BTreeSet::from([top, bottom]);
+
+        assert_eq!(finding_hidden_layers(&[format!("{fp}:1")], board, &hide_bottom), vec!["Bottom"]);
+        assert!(finding_hidden_layers(&[format!("{fp}:1")], board, &hide_top).is_empty(), "Bottom copper is still visible when only Top is hidden");
+        assert_eq!(
+            finding_hidden_layers(&[format!("{fp}:1")], board, &hide_both),
+            vec!["Bottom"],
+            "omitted Top layer must not be named as hidden copper"
+        );
+        assert_eq!(finding_hidden_layers(std::slice::from_ref(&fp), board, &hide_bottom), vec!["Bottom"]);
+
+        // Ordinary through-hole pad (no omitted layers) keeps existing visibility behavior.
+        assert!(finding_hidden_layers(&[format!("{fp}:2")], board, &hide_bottom).is_empty());
+        assert!(finding_hidden_layers(&[format!("{fp}:2")], board, &hide_top).is_empty());
+        assert_eq!(finding_hidden_layers(&[format!("{fp}:2")], board, &hide_both), vec!["Top", "Bottom"]);
+
+        // Omitting every copper layer leaves no hidden copper layer to report.
+        let mut pad1 = board.pad_properties(&fp, "1").unwrap().effective.clone();
+        pad1.pad_stack = Some(Box::new(PadStack {
+            copper: vec![
+                CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted },
+                CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted },
+            ],
+            ..PadStack::default()
+        }));
+        session.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":pad1,"expected_revision":session.revision()})).unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        assert!(finding_hidden_layers(&[format!("{fp}:1")], board, &hide_both).is_empty());
+    }
+
+    /// Canceling a rerun clears focused row state and signals deferred-frame cancellation so
+    /// subsequent sync cannot recreate a hidden-layer cue; installing a replacement report also
+    /// clears focus; and stale deferred frames are invalidated only when the report stops being
+    /// current.
+    #[test]
+    fn drc_cancel_replacement_and_stale_invalidation_clear_focus_state() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let bottom =
+            session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Bottom").unwrap().id.to_string();
+        let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+
+        let mut drc = Drc::default();
+        drc.run(&session, target).unwrap();
+        for _ in 0..200 {
+            drc.poll(&session, Some(target));
+            if !drc.pending() && drc.result.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!drc.pending());
+        let index = drc
+            .result
+            .as_ref()
+            .unwrap()
+            .report
+            .violations
+            .iter()
+            .position(|violation| violation.kind == Kind::TrackWidth)
+            .expect("expected narrow Bottom track violation");
+        let hide_bottom = BTreeSet::from([bottom.clone()]);
+
+        // 1. Focus a retained row during a rerun, then cancel: focus, cue and deferred frame clear
+        //    and a follow-up hidden-layer refresh does not recreate the cue.
+        drc.run(&session, target).unwrap();
+        assert!(drc.pending());
+        drc.set_focus_hints(index, format_hidden_layers_hint(&["Bottom".into()]), &hide_bottom, true);
+        assert!(drc.cancel(), "canceling while a deferred frame is owned must signal camera cancellation");
+        assert_eq!(drc.focus, None);
+        assert_eq!(drc.hidden_layers_hint, None);
+        assert!(!drc.has_deferred_frame_hint());
+        assert!(drc.markers(Some(target)).iter().all(|(_, focused)| !focused));
+        assert!(!drc.refresh_hidden_layers_hint(&session, Some(target), &hide_bottom));
+        assert_eq!(drc.hidden_layers_hint, None);
+
+        // 2. Focus a retained row during a rerun, then let the replacement report finish: focus
+        //    and cues do not carry into the replacement report.
+        drc.run(&session, target).unwrap();
+        drc.set_focus_hints(index, format_hidden_layers_hint(&["Bottom".into()]), &hide_bottom, true);
+        for _ in 0..200 {
+            drc.poll(&session, Some(target));
+            if !drc.pending() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!drc.pending());
+        assert_eq!(drc.focus, None);
+        assert_eq!(drc.hidden_layers_hint, None);
+        assert!(!drc.has_deferred_frame_hint());
+        assert!(drc.markers(Some(target)).iter().all(|(_, focused)| !focused));
+        assert!(!drc.refresh_hidden_layers_hint(&session, Some(target), &hide_bottom));
+        assert_eq!(drc.hidden_layers_hint, None);
+
+        // 3. Stale deferred-frame validation preserves current reports and invalidates once the
+        //    board revision changes.
+        drc.set_focus_hints(index, None, &BTreeSet::new(), true);
+        assert!(!drc.invalidate_stale_deferred_frame(&session, Some(target)));
+        assert!(drc.has_deferred_frame_hint());
+        let extra = [Point { x_nm: 0, y_nm: 2_000_000 }, Point { x_nm: 5_000_000, y_nm: 2_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":250_000,"points":extra,"expected_revision":session.revision()}))
+            .unwrap();
+        assert!(drc.invalidate_stale_deferred_frame(&session, Some(target)));
+        assert!(!drc.has_deferred_frame_hint());
+        assert!(!drc.invalidate_stale_deferred_frame(&session, Some(target)));
     }
 }

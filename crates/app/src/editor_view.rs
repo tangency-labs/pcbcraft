@@ -881,7 +881,9 @@ impl EditorView {
 
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
-        self.board.drc.cancel();
+        if self.board.drc.cancel() {
+            self.camera.cancel_pending_frame();
+        }
         self.schematic.clipboard = crate::clipboard::State::default();
         self.board.clipboard = crate::board_clipboard::State::default();
         self.board.movement.cancel();
@@ -1097,6 +1099,9 @@ impl EditorView {
                     });
                 self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
+        }
+        if self.board.drc.invalidate_stale_deferred_frame(session, self.board.target) {
+            self.camera.cancel_pending_frame();
         }
         self.board.drc.refresh_hidden_layers_hint(session, self.board.target, &self.board.hidden_layers);
         changed
