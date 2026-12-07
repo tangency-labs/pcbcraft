@@ -46,6 +46,7 @@ pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
 pub mod wire;
+pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
@@ -309,6 +310,8 @@ enum ParamKind {
     SheetId,
     CopperLayers,
     HierarchyId,
+    /// A parent sheet pin, addressed by its child label's `label-N` ID.
+    SheetPinId,
     Direction,
     SheetExtent,
     /// An ISO paper size spelling, such as `a4`.
@@ -332,6 +335,8 @@ enum ParamKind {
     RouteFixed,
     /// A route planner's probe budget.
     RouteBudget,
+    /// Rows per ranked list in a placement report.
+    PlacementReportLimit,
     /// A bounded text whose references are resolved.
     ParameterText,
     /// Bounded CSV/TSV pin-table text for preview.
@@ -538,8 +543,10 @@ impl ParamKind {
             Self::RouteMode => json!({"type":"string","enum":["walkaround","shove","shove_vias","highlight"]}),
             Self::RouteFixed => board::route::fixed_schema(),
             Self::RouteBudget => board::route::budget_schema(),
+            Self::PlacementReportLimit => board::placement_report::limit_schema(),
             Self::SheetExtent => json!({"type":"integer","minimum":1,"maximum":2*MAX_CENTER_NM}),
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
+            Self::SheetPinId => json!({"type":"string", "pattern":"^label-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
             Self::Paper => json!({"type":"string", "enum":sheets::page::Paper::ALL.map(sheets::page::Paper::as_str)}),
             Self::Orientation => json!({"type":"string", "enum":sheets::page::Orientation::ALL.map(sheets::page::Orientation::as_str)}),
@@ -956,6 +963,7 @@ impl ParamKind {
             Self::CurrentAmpere => board::power::validate_current(value),
             Self::DropLoads => board::power::validate_loads(value),
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
+            Self::PlacementReportLimit => board::placement_report::validate_limit(value),
             Self::TemperatureKelvin => board::power::validate_temperature(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
@@ -1151,6 +1159,8 @@ impl ParamKind {
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
+            Self::SheetPinId if value.as_str().and_then(|s| schematic::wiring::parse_id(s, "label-")).is_some() => Ok(()),
+            Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
             Self::SheetExtent => Err("must be a positive extent within schematic bounds"),
             Self::Direction => Err("must be input, output, bidirectional, tri_state or passive"),
             Self::Paper => Err("must be a4, a3, a2, a1 or a0"),
@@ -1703,6 +1713,33 @@ const CATALOG: &[Command] = &[
         params: &[HIERARCHY_OBJECT, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
     },
     Command {
+        id: hierarchy::MOVE_SHEET_PIN,
+        title: "Move Sheet Pin",
+        summary: "Move a sheet pin to the nearest grid point on its sheet symbol's outline, on any edge; attached wires follow. Refuses corners, points off the outline and occupied points. Undoable.",
+        params: &[
+            Param { required: true, name: "id", summary: "Sheet-symbol ID from inspection", kind: ParamKind::HierarchyId },
+            Param {
+                required: true,
+                name: "pin",
+                summary: "The pin's label ID (its `sheet_pin` endpoint in inspection)",
+                kind: ParamKind::SheetPinId,
+            },
+            Param {
+                required: true,
+                name: "x_nm",
+                summary: "Target X in nanometers on the outline, snapped to the grid",
+                kind: ParamKind::Coordinate,
+            },
+            Param {
+                required: true,
+                name: "y_nm",
+                summary: "Target Y in nanometers on the outline, snapped to the grid",
+                kind: ParamKind::Coordinate,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: hierarchy::REMOVE_SHEET,
         title: "Remove Sheet Symbol",
         summary: "Detach a child to the project root; remove parent wires attached to its pins. Child contents are retained. Undoable.",
@@ -1915,7 +1952,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: netlist::COMPARE_NETLIST,
         title: "Compare Netlist",
-        summary: "Read a netlist file back and compare it with what the open project exports now: the project netlist, or the named board's accepted netlist for a board file. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net) and notes for annotation or net-metadata changes. Edits nothing.",
+        summary: "Read a netlist file back and compare it with what the open project exports now: the project netlist, or the named board's accepted netlist for a board file. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net), notes for annotation or net-metadata changes, and net_changes, the terminals each net present on both sides gained or lost. Edits nothing.",
         params: &[Param {
             name: "netlist",
             required: true,
@@ -2644,7 +2681,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
-        summary: "Add an authored copper-zone outline without fill; derived net promotion shares one undo step.",
+        summary: "Add an authored copper-zone outline without fill; derived net promotion shares one undo step. Returns the new zone ID as `zone_id`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -2685,7 +2722,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_DRAWING,
         title: "Draw Board Graphic",
-        summary: "Add a physical-width graphic on a non-copper layer. Copper linework uses pcb.add_tracks. Legacy Board Outline hairlines remain supported.",
+        summary: "Add a physical-width graphic on a non-copper layer. Copper linework uses pcb.add_tracks. Legacy Board Outline hairlines remain supported. Returns the new drawing ID as `drawing_id`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -2782,7 +2819,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via wherever it changes layer, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer.",
+        summary: "Add a path of straight copper segments, with a through via wherever it changes layer, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, and the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -2840,7 +2877,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_VIA,
         title: "Place Via",
-        summary: "Place one standalone through via, in one undo step. Refused if its pad would join two different nets or enter a footprint rule area that forbids vias.",
+        summary: "Place one standalone through via, in one undo step. Refused if its pad would join two different nets or enter a footprint rule area that forbids vias. Returns the new via ID as `via_id`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -3210,6 +3247,21 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::placement_report::PLACEMENT_REPORT,
+        title: "Placement Report",
+        summary: "Summarise the airwires the ratsnest draws, without editing: total airwire length and count, crossings between airwires overall and per net pair, and per-net and per-footprint lengths with the longest airwires and their pads, so two placements can be compared before routing.",
+        params: &[
+            BOARD,
+            Param {
+                name: "footprints",
+                required: false,
+                summary: "Only airwires with an end on these placed footprints; omit for the whole board",
+                kind: ParamKind::FootprintIds,
+            },
+            Param { name: "limit", required: false, summary: "Rows per ranked list, 1 to 1000; default 20", kind: ParamKind::PlacementReportLimit },
+        ],
+    },
+    Command {
         id: board::route_length::MEASURE_ROUTES,
         title: "Measure Routes",
         summary: "Report one addressed net's routed length without editing: total and per copper layer, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected.",
@@ -3396,6 +3448,12 @@ const CATALOG: &[Command] = &[
         id: CHECK_ASSEMBLY,
         title: "Check Assembly Orientation",
         summary: "Warn about each polarized package on the board that shows no pin 1 or polarity mark and states no zero orientation. Edits nothing; execute returns the findings.",
+        params: &[BOARD],
+    },
+    Command {
+        id: EXPORT_ASSEMBLY,
+        title: "Generate BOM and Placement Files",
+        summary: "Generate the Base per-part BOM, grouped BOM and placement CSV files of a board from one snapshot. Every part that belongs on the board is listed once, placed or not; do-not-populate parts are marked and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply. Returns each file's name and text without editing the project.",
         params: &[BOARD],
     },
     Command {
@@ -4544,6 +4602,7 @@ impl Session {
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
             | hierarchy::MOVE_SHEET
+            | hierarchy::MOVE_SHEET_PIN
             | hierarchy::REMOVE_SHEET
             | hierarchy::ADD_LABEL
             | hierarchy::EDIT_LABEL
@@ -4655,9 +4714,11 @@ impl Session {
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
+            | EXPORT_ASSEMBLY
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
             | ADD_VIA
@@ -4797,7 +4858,8 @@ impl Session {
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
-    /// that drag attached track ends add a bounded `dragged_tracks` report to it. Circular
+    /// that drag attached track ends add a bounded `dragged_tracks` report to it, and
+    /// creating board commands add the IDs they created. Circular
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
@@ -4916,6 +4978,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"fabrication":self.fabrication_report(params)?}));
         }
+        if id == EXPORT_ASSEMBLY {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"assembly":self.assembly_report(params)?}));
+        }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
@@ -4973,6 +5039,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.voltage_drop_context(params);
         }
+        if id == board::placement_report::PLACEMENT_REPORT {
+            self.validate_project_command(id, params)?;
+            return self.placement_report_query(params);
+        }
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
             return self.measure_routes_query(params);
@@ -5029,6 +5099,14 @@ impl Session {
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()));
         }
+        if returns_created_ids(id) {
+            let created = self.create_with_ids(id, params)?;
+            let mut result = self.inspect();
+            if let Some(fields) = result.as_object_mut() {
+                fields.extend(created);
+            }
+            return Ok(result);
+        }
         self.apply(id, params)?;
         if id == board::identity::CREATE_BOARD {
             let mut result = self.inspect();
@@ -5058,8 +5136,14 @@ impl Session {
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
     /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
     /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// [`Self::apply`]. Creating board commands add the identities they created
+    /// (see [`Self::create_with_ids`]). Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if returns_created_ids(id) {
+            let mut result = self.create_with_ids(id, params)?;
+            result.insert("revision".into(), json!(self.revision));
+            return Ok(Value::Object(result));
+        }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
         }
@@ -5193,6 +5277,30 @@ impl Session {
         Ok(revision)
     }
 
+    /// Run a creating board command (see [`returns_created_ids`]) with the same scope, revision
+    /// and parameter checks as [`Self::apply`], and return reply fields naming what it created:
+    /// `track_ids` (in path order), `via_ids` (in vertex order) and `replacement_track_ids` (new
+    /// legs of replaced tracks, in replacement then leg order) for a route, `via_id` for a
+    /// standalone via, `zone_id` for a zone and `drawing_id` for a board drawing. A published
+    /// zone or drawing is reported to the edit observer; copper edits report from their commit.
+    /// A refused edit changes nothing and returns its error.
+    fn create_with_ids(&mut self, id: &str, params: &Value) -> Result<serde_json::Map<String, Value>, CommandError> {
+        self.authorize_command(id)?;
+        self.refuse_stale(id, params)?;
+        self.validate_project_command(id, params)?;
+        let (field, created) = match id {
+            board::zones::ADD_ZONE => ("zone_id", self.edit_zone(id, params)?),
+            ADD_DRAWING => ("drawing_id", self.edit_board_drawing(id, params)?),
+            _ => return Ok(self.edit_tracks(id, params)?.map(|created| created.report()).unwrap_or_default()),
+        };
+        let mut fields = serde_json::Map::new();
+        if let Some(created) = created {
+            self.report_committed(id, params);
+            fields.insert(field.into(), json!(created));
+        }
+        Ok(fields)
+    }
+
     /// Replace the open project with one imported from the KiCad schematic text in `params`, as
     /// one undoable change. A refused or unreadable file leaves the session unchanged.
     fn import_kicad(&mut self, params: &Value) -> Result<kicad_import::Report, CommandError> {
@@ -5275,7 +5383,7 @@ impl Session {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY);
         if check_copper_geometry
             && !matches!(
                 id,
@@ -5286,6 +5394,7 @@ impl Session {
                     | board::fill::INSPECT_FILL
                     | board::power::TRACK_CAPACITY
                     | board::power::VOLTAGE_DROP
+                    | board::placement_report::PLACEMENT_REPORT
                     | board::region::INSPECT_REGION
                     | board::route_length::MEASURE_ROUTES
             )
@@ -5352,9 +5461,11 @@ impl Session {
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
+                | board::placement_report::PLACEMENT_REPORT
                 | board::route_length::MEASURE_ROUTES
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
+                | EXPORT_ASSEMBLY
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
                 | ADD_VIA
@@ -5609,6 +5720,7 @@ impl Session {
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
             | hierarchy::MOVE_SHEET
+            | hierarchy::MOVE_SHEET_PIN
             | hierarchy::REMOVE_SHEET
             | hierarchy::ADD_LABEL
             | hierarchy::EDIT_LABEL
@@ -5732,9 +5844,15 @@ impl Session {
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
             SET_SILKSCREEN => self.set_silkscreen(params)?,
-            board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => self.edit_zone(id, params)?,
-            ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => self.edit_board_drawing(id, params)?,
-            ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => self.edit_tracks(id, params)?,
+            board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => {
+                self.edit_zone(id, params)?;
+            }
+            ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => {
+                self.edit_board_drawing(id, params)?;
+            }
+            ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => {
+                self.edit_tracks(id, params)?;
+            }
             ALIGN_FOOTPRINTS => {
                 self.align_footprints(params)?;
             }
@@ -5763,6 +5881,9 @@ impl Session {
             board::power::VOLTAGE_DROP_CONTEXT => {
                 self.voltage_drop_context(params)?;
             }
+            board::placement_report::PLACEMENT_REPORT => {
+                self.placement_report_query(params)?;
+            }
             board::route_length::MEASURE_ROUTES => {
                 self.measure_routes_query(params)?;
             }
@@ -5774,6 +5895,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            EXPORT_ASSEMBLY => {
+                self.export_assembly(params)?;
             }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {
@@ -5792,7 +5916,7 @@ impl Session {
                 self.unroute_connection(params)?;
             }
             ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
-                self.edit_tracks(id, params)?
+                self.edit_tracks(id, params)?;
             }
             "edit.undo" => self.step(false),
             "edit.redo" => self.step(true),
@@ -6769,6 +6893,12 @@ impl Session {
 /// instead of a new revision: symbol fields and net labels with `dry_run: true`.
 pub fn is_document_preview(id: &str, params: &Value) -> bool {
     matches!(id, SET_SYMBOL_FIELDS | net_labels::ADD | net_labels::SET | net_labels::DELETE) && params["dry_run"].as_bool() == Some(true)
+}
+
+/// Whether a command's reply names the objects it created: `pcb.add_tracks`, `pcb.add_via`,
+/// `pcb.add_zone` and `pcb.add_drawing`.
+fn returns_created_ids(id: &str) -> bool {
+    matches!(id, ADD_TRACKS | ADD_VIA | board::zones::ADD_ZONE | ADD_DRAWING)
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:

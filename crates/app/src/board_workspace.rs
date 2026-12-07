@@ -602,6 +602,10 @@ impl PcbApp {
         if workspace::ribbon_group(ui, "Cross-probe", &reveal).is_some() {
             self.views.reveal_highlight(self.views.active.id(), &self.session, self.preferences.selection_follow);
         }
+        workspace::ribbon_separator(ui);
+        if workspace::ribbon_group(ui, "Reports", &[self.bom_tool()]).is_some() {
+            self.export_bom(ui.ctx());
+        }
     }
 
     /// Expose setup, package review and saved output recipes from the PCB Layout workspace.
@@ -675,7 +679,11 @@ impl PcbApp {
             .export_fabrication_archive(&serde_json::json!({"board": target.board, "recipe": recipe}))
             .map_err(|error| error.to_string())
             .and_then(|archive| {
-                let source = crate::board_outputs::Source { board: target, opening: self.session.history_root_revision() };
+                let source = crate::board_outputs::Source {
+                    board: target,
+                    opening: self.session.history_root_revision(),
+                    kind: crate::board_outputs::Kind::Fabrication,
+                };
                 let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
                 self.fabrication_exports.start(ctx, source, name, archive, directory)
             });
