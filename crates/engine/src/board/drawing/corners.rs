@@ -291,13 +291,7 @@ fn new_boundary_edges(before: &[Point], after: &[Point], selected: &[usize]) -> 
     // The cut starts on the old edge into `corner` and ends on the old edge out of it, unless
     // rounding moved an endpoint off that edge (it may then still lie on another original edge).
     for (&corner, &(start, end)) in &cuts {
-        edges.push(NewBoundaryEdge {
-            corners: vec![corner],
-            start,
-            start_on_old: on_contour(&old, start),
-            end,
-            end_on_old: on_contour(&old, end),
-        });
+        edges.push(NewBoundaryEdge { corners: vec![corner], start, start_on_old: on_contour(&old, start), end, end_on_old: on_contour(&old, end) });
     }
     // The edge of `after` that replaces original edge (a, b) runs from the end of a's cut (or a)
     // to the start of b's cut (or b).
