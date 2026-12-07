@@ -2979,13 +2979,13 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "remove_loops",
                 required: false,
-                summary: "Remove redundant old loop segments in the same undo step; keep wider paths, locked copper, and paths with internal vias that have an explicit net assignment or a test-point mark",
+                summary: "Remove redundant old loop segments in the same undo step; keep wider paths, locked copper, and paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark; omit `replacements` and `via_moves` (including empty arrays) when true",
                 kind: ParamKind::Flag,
             },
             Param {
                 name: "dry_run",
                 required: false,
-                summary: "Report the loop removal diff without changing revision or history",
+                summary: "Preview `pcb.add_tracks` without changing revision or history; set both `dry_run` and `remove_loops` to true to preview loop removals (`dry_run: true` alone reports only added copper); when either flag is true, omit `replacements` and `via_moves` entirely, including empty arrays",
                 kind: ParamKind::Flag,
             },
         ],

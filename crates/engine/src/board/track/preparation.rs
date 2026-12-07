@@ -758,10 +758,11 @@ impl CopperEditJob {
     }
 
     /// Take the loop-removal report (or synthesize the empty/added-only report when
-    /// `remove_loops` or `dry_run` was requested without running the planner).
+    /// `remove_loops` or `dry_run` was requested without running the planner), reconciling
+    /// `removed_teardrops` against the final regenerated board so dry runs match applied edits.
     fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, bool) {
         let (remove_loops, dry_run) = add_tracks_loop_flags(self.command, &self.params);
-        let loop_removal = self.loop_removal.take().or_else(|| {
+        let mut loop_removal = self.loop_removal.take().or_else(|| {
             if remove_loops || dry_run {
                 Some(match candidate {
                     Some(project) => {
@@ -775,6 +776,23 @@ impl CopperEditJob {
                 None
             }
         });
+        if let (Some(report), Some(project)) = (&mut loop_removal, candidate)
+            && !self.context.source.snapshot.board.teardrops.is_empty()
+        {
+            let surviving: BTreeSet<Uuid> = project.board.teardrops.iter().map(|td| td.id).collect();
+            let mut removed_teardrops: Vec<Uuid> = self
+                .context
+                .source
+                .snapshot
+                .board
+                .teardrops
+                .iter()
+                .filter(|td| !surviving.contains(&td.id))
+                .map(|td| td.id)
+                .collect();
+            removed_teardrops.sort_unstable();
+            report.removed_teardrops = removed_teardrops;
+        }
         (loop_removal, dry_run)
     }
 
@@ -855,10 +873,11 @@ impl CopperEditJob {
         };
         let prepared = planner.step(budget);
         self.work = planner.completed();
-        let Some((candidate, report)) = prepared else {
+        let Some(prepared) = prepared else {
             return Ok(false);
         };
         self.loop_planner = None;
+        let (candidate, report) = prepared?;
         let needs_revalidation = !candidate.board.teardrops.is_empty()
             || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
         if needs_revalidation && let Some(lands) = &self.lands {
