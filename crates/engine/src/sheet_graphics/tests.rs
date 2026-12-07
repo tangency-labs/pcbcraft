@@ -302,8 +302,10 @@ fn move_to_new_sheet_carries_selected_drawings() {
 fn per_sheet_drawing_limit_is_enforced() {
     let mut s = session();
     let sheet = s.project().unwrap().sheet_target();
+    // Short lines on a 64-wide grid, so all of them stay on the sheet.
     for i in 0..super::MAX_GRAPHICS as i64 {
-        apply(&mut s, "schematic.place_graphic", json!({"shape":{"kind":"line","points":[at(0, i), at(1, i)]}}));
+        let (x, y) = ((i % 64) * 2 - 100, (i / 64) * 2 - 40);
+        apply(&mut s, "schematic.place_graphic", json!({"shape":{"kind":"line","points":[at(x, y), at(x + 1, y)]}}));
     }
     let before = s.snapshot().unwrap();
     let add = json!({"shape":{"kind":"line","points":[at(0, 0), at(0, 1)]},"expected_revision":s.revision()});
