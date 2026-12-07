@@ -811,6 +811,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.erc_report",
             "schematic.inspect_bus_members",
             "schematic.join_wires",
+            "schematic.move_sheet_pin",
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
