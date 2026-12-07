@@ -193,10 +193,17 @@ fn contours_intersect(a: &[BoardPoint], b: &[BoardPoint]) -> bool {
     contour_edges(a).any(|(a0, a1)| contour_edges(b).any(|(b0, b1)| segments_intersect(a0, a1, b0, b1)))
 }
 
-/// Whether chamfer cut `(s, e)` touches or crosses segment `(c, d)` anywhere other than at one of
-/// the cut's own endpoints. Both endpoints lie on the edited contour's old edges, so a contact
-/// there already existed before the edit; every other point of the cut is new boundary.
-fn cut_makes_new_contact(s: BoardPoint, e: BoardPoint, c: BoardPoint, d: BoardPoint) -> bool {
+/// Whether `p` lies on the closed segment `(a, b)`, exactly in integer nanometres.
+fn on_segment(a: BoardPoint, b: BoardPoint, p: BoardPoint) -> bool {
+    turn(a, b, p) == 0 && between(a, b, p)
+}
+
+/// Whether chamfer cut `(s, e)` touches or crosses segment `(c, d)` at a point that is new
+/// boundary. A contact at a cut endpoint is old only when that endpoint lies exactly on the
+/// original contour (`s_on_old` / `e_on_old`): the original edge then touched `(c, d)` there
+/// already. A diagonal edge's endpoint rounded off its original edge gets no exemption, and every
+/// other point of the cut is new boundary.
+fn cut_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old: bool, c: BoardPoint, d: BoardPoint) -> bool {
     if !segments_intersect(s, e, c, d) {
         return false;
     }
@@ -207,7 +214,7 @@ fn cut_makes_new_contact(s: BoardPoint, e: BoardPoint, c: BoardPoint, d: BoardPo
         let along = |BoardPoint([x, y]): BoardPoint| (i128::from(x) - i128::from(s.0[0])) * dx + (i128::from(y) - i128::from(s.0[1])) * dy;
         let (tc, td) = (along(c), along(d));
         let (low, high) = (tc.min(td), tc.max(td));
-        return !(high == 0 || low == dx * dx + dy * dy);
+        return !((high == 0 && s_on_old) || (low == dx * dx + dy * dy && e_on_old));
     }
     // Not collinear: the segments share exactly one point. It is new when it is an endpoint of
     // `(c, d)` strictly inside the cut, or a proper crossing.
@@ -215,7 +222,11 @@ fn cut_makes_new_contact(s: BoardPoint, e: BoardPoint, c: BoardPoint, d: BoardPo
     if inside_cut(c) || inside_cut(d) {
         return true;
     }
-    se_c.signum() * se_d.signum() < 0 && turn(c, d, s).signum() * turn(c, d, e).signum() < 0
+    if se_c.signum() * se_d.signum() < 0 && turn(c, d, s).signum() * turn(c, d, e).signum() < 0 {
+        return true;
+    }
+    // The one shared point is a cut endpoint: new unless that endpoint lies on the old contour.
+    (!s_on_old && on_segment(c, d, s)) || (!e_on_old && on_segment(c, d, e))
 }
 
 /// The chamfer cut segments of `after`, one per corner of ascending `selected`, each paired with
@@ -348,8 +359,14 @@ fn validate_edited_contour_against_others(before: &[Point], after: &[Point], oth
     // Every chamfer cut is new boundary: it must not touch or cross any other outline drawing,
     // whether or not that drawing already touched the edited contour elsewhere, and whether or
     // not that drawing forms a valid contour.
+    let n = before.len();
+    let board = |point: Point| BoardPoint([point.x_nm, point.y_nm]);
     for (corner, start, end) in cut_segments(after, selected) {
-        if others.edges.iter().any(|&(c, d)| cut_makes_new_contact(start, end, c, d)) {
+        // The cut starts on the old edge into `corner` and ends on the old edge out of it; a
+        // rounded endpoint on a diagonal edge may have moved off that edge.
+        let (prev, curr, next) = (board(before[(corner + n - 1) % n]), board(before[corner]), board(before[(corner + 1) % n]));
+        let (start_on_old, end_on_old) = (on_segment(prev, curr, start), on_segment(curr, next, end));
+        if others.edges.iter().any(|&(c, d)| cut_makes_new_contact(start, end, start_on_old, end_on_old, c, d)) {
             return Err(CommandError::InvalidParams(format!(
                 "Chamfer at {} would conflict with another board outline or cut-out: the new cut touches or crosses it.",
                 format_corners(&[corner])

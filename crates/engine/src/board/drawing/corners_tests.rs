@@ -685,6 +685,50 @@ fn chamfer_refuses_new_crossing_with_contour_that_already_touches() {
     assert_eq!(drawing_points(&s, outline)[3..5], [pt(9, 8), pt(8, 9)]);
 }
 
+/// A cut endpoint rounded off its diagonal edge is new boundary: an open outline segment that ends
+/// there, and never touched the original edge, makes the chamfer refused. When the endpoint stays
+/// exactly on the original edge, a segment that already touched it there is an old contact.
+#[test]
+fn chamfer_refuses_new_contact_at_endpoint_rounded_off_diagonal_edge() {
+    let triangle = [(0, 0), (0, 10_000_000), (4_000_000, 3_000_000)];
+
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outline = add_drawing(&mut s, layer, &triangle, true, None);
+    add_drawing(&mut s, layer, &[(700_001, 600_001), (800_001, 600_001)], false, None);
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = chamfer(&mut s, outline, 1_000_001, &[0], dry_run).unwrap_err();
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in rounded-endpoint contact error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+    assert_eq!(drawing_points(&s, outline), triangle.iter().map(|&(x_nm, y_nm)| Point { x_nm, y_nm }).collect::<Vec<_>>());
+
+    let mut exact = configured_session();
+    let layer = outline_layer(&exact);
+    let outline = add_drawing(&mut exact, layer, &triangle, true, None);
+    add_drawing(&mut exact, layer, &[(700_000, 600_000), (800_000, 600_000)], false, None);
+    chamfer(&mut exact, outline, 1_000_000, &[0], false).unwrap();
+    assert_eq!(drawing_points(&exact, outline)[..2], [Point { x_nm: 800_000, y_nm: 600_000 }, Point { x_nm: 0, y_nm: 1_000_000 }]);
+}
+
+/// The endpoint exemption of [`cut_makes_new_contact`] holds only for an endpoint on the old contour.
+#[test]
+fn cut_endpoint_contact_is_old_only_on_original_contour() {
+    let (s, e) = (BoardPoint([800_001, 600_001]), BoardPoint([0, 1_000_001]));
+    let (c, d) = (BoardPoint([700_001, 600_001]), BoardPoint([800_001, 600_001]));
+    assert!(cut_makes_new_contact(s, e, false, true, c, d));
+    assert!(!cut_makes_new_contact(s, e, true, true, c, d));
+    // Collinear contact at the start endpoint only.
+    let (c, d) = (BoardPoint([1_600_002, 200_001]), BoardPoint([800_001, 600_001]));
+    assert!(cut_makes_new_contact(s, e, false, true, c, d));
+    assert!(!cut_makes_new_contact(s, e, true, false, c, d));
+    // Contact at the end endpoint only.
+    let (c, d) = (BoardPoint([0, 1_000_001]), BoardPoint([-5, 1_000_001]));
+    assert!(cut_makes_new_contact(s, e, true, false, c, d));
+    assert!(!cut_makes_new_contact(s, e, false, true, c, d));
+}
+
 /// Repairing a self-crossing outline must not swallow a separate contour that was outside it.
 #[test]
 fn chamfer_repairing_self_crossing_outline_refuses_enclosing_other_contour() {
