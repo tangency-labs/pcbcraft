@@ -1,6 +1,62 @@
 //! Net-name patterns only preview candidates; applying them is an ordinary explicit edit.
 use super::*;
-use crate::nets::{FIND_CLASS_CANDIDATES, SET_PROPERTIES};
+use crate::nets::{
+    FIND_CLASS_CANDIDATES, SET_PROPERTIES,
+    candidates::{DEFAULT_LIMIT, DEFAULT_MAX_BYTES, MAX_LIMIT, MAX_MAX_BYTES, MIN_MAX_BYTES},
+};
+
+/// Drain every bounded page of `nets.find_class_candidates` starting from `initial`, asserting
+/// revision pinning, exact byte accounting, page size bounds and forward progress on every page.
+fn collect_all_pages(session: &mut Session, initial: Value, max_bytes: u64, limit: u64) -> (Vec<Value>, Vec<Value>, usize) {
+    let mut params = initial;
+    let expected_rev = session.revision();
+    let mut candidates = Vec::new();
+    let mut unregistered = Vec::new();
+    let mut expected_offset = 0u64;
+    let mut pages = 0usize;
+    let mut expected_totals: Option<(u64, u64, u64)> = None;
+    loop {
+        let page = session.execute(FIND_CLASS_CANDIDATES, &params).unwrap();
+        pages += 1;
+        let encoded_len = serde_json::to_vec(&page).unwrap().len() as u64;
+        assert_eq!(page["bytes"], json!(encoded_len), "page {pages} bytes field matches compact JSON length");
+        assert!(encoded_len <= max_bytes, "page {pages} compact JSON length {encoded_len} exceeded {max_bytes}");
+        assert_eq!(page["revision"], json!(expected_rev));
+        assert_eq!(page["offset"], json!(expected_offset));
+        let totals = (page["total"].as_u64().unwrap(), page["total_candidates"].as_u64().unwrap(), page["total_unregistered"].as_u64().unwrap());
+        assert_eq!(totals.0, totals.1 + totals.2);
+        if let Some(prev) = expected_totals {
+            assert_eq!(totals, prev);
+        } else {
+            expected_totals = Some(totals);
+        }
+        let page_candidates = page["candidates"].as_array().unwrap();
+        let page_unregistered = page["unregistered"].as_array().unwrap();
+        let returned = page["returned"].as_u64().unwrap();
+        assert_eq!(returned, (page_candidates.len() + page_unregistered.len()) as u64);
+        assert!(returned <= limit, "page {pages} returned {returned} > limit {limit}");
+        if totals.0 > 0 {
+            assert!(returned >= 1, "page {pages} made no progress");
+        }
+        candidates.extend(page_candidates.iter().cloned());
+        unregistered.extend(page_unregistered.iter().cloned());
+        expected_offset += returned;
+        let Some(next) = page["next"].as_object() else {
+            assert_eq!(page["next"], Value::Null);
+            assert_eq!(expected_offset, totals.0);
+            break;
+        };
+        assert_eq!(next["offset"], json!(expected_offset));
+        assert_eq!(next["expected_revision"], json!(expected_rev));
+        params["offset"] = next["offset"].clone();
+        params["expected_revision"] = next["expected_revision"].clone();
+    }
+    let (total, total_candidates, total_unregistered) = expected_totals.unwrap();
+    assert_eq!(candidates.len() as u64, total_candidates);
+    assert_eq!(unregistered.len() as u64, total_unregistered);
+    assert_eq!((candidates.len() + unregistered.len()) as u64, total);
+    (candidates, unregistered, pages)
+}
 
 /// Add independent labelled nets at separate positions, returning their registered UUIDs by name.
 fn labelled(session: &mut Session, names: &[&str]) -> Vec<Uuid> {
@@ -158,11 +214,23 @@ fn unregistered_matches_are_listed_with_derived_targets_and_not_promoted() {
 #[test]
 fn malformed_patterns_and_missing_projects_are_refused() {
     let schema = crate::command(FIND_CLASS_CANDIDATES).unwrap().to_json();
-    let pattern_schema = &schema["params"]["properties"]["pattern"];
+    let properties = &schema["params"]["properties"];
+    let pattern_schema = &properties["pattern"];
     assert_eq!(pattern_schema["type"], "string");
     assert_eq!(pattern_schema["minLength"], 1);
     assert_eq!(pattern_schema["maxLength"], crate::glob::MAX_PATTERN_CHARS);
     assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])");
+    assert_eq!(properties["offset"]["type"], "integer");
+    assert_eq!(properties["offset"]["minimum"], 0);
+    assert_eq!(properties["offset"]["maximum"], u32::MAX);
+    assert_eq!(properties["limit"]["type"], "integer");
+    assert_eq!(properties["limit"]["minimum"], 1);
+    assert_eq!(properties["limit"]["maximum"], MAX_LIMIT);
+    assert_eq!(properties["max_bytes"]["type"], "integer");
+    assert_eq!(properties["max_bytes"]["minimum"], MIN_MAX_BYTES);
+    assert_eq!(properties["max_bytes"]["maximum"], MAX_MAX_BYTES);
+    assert_eq!(properties["expected_revision"]["type"], "integer");
+    assert_eq!(properties["expected_revision"]["minimum"], 0);
 
     let (mut s, _) = circuit(1, false);
     let before = s.snapshot().unwrap();
@@ -176,11 +244,23 @@ fn malformed_patterns_and_missing_projects_are_refused() {
         json!({"pattern":"x".repeat(201)}),
         json!({"pattern":"é".repeat(201)}),
         json!({"pattern":7}),
+        json!({"pattern":"*","offset":1}),
+        json!({"pattern":"*","offset":-1,"expected_revision":before_state.0}),
+        json!({"pattern":"*","offset":u64::from(u32::MAX) + 1,"expected_revision":before_state.0}),
+        json!({"pattern":"*","limit":0}),
+        json!({"pattern":"*","limit":MAX_LIMIT + 1}),
+        json!({"pattern":"*","max_bytes":MIN_MAX_BYTES - 1}),
+        json!({"pattern":"*","max_bytes":MAX_MAX_BYTES + 1}),
+        json!({"pattern":"*","expected_revision":-1}),
     ] {
         assert!(matches!(s.execute(FIND_CLASS_CANDIDATES, &params), Err(crate::CommandError::InvalidParams(_))), "{params}");
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "{params}");
         assert_eq!((s.revision(), s.undo.len(), s.redo.len()), before_state, "{params}");
     }
+    assert!(matches!(
+        s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","expected_revision":before_state.0 + 1})),
+        Err(crate::CommandError::StaleRevision { current }) if current == before_state.0
+    ));
     for valid in ["x".repeat(200), "é".repeat(200)] {
         let reply = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":valid})).unwrap();
         assert_eq!(reply["candidates"], json!([]));
@@ -243,8 +323,10 @@ fn multi_sheet_same_name_labels_and_merged_or_deleted_nets_resolve_cleanly() {
     assert_eq!(after_delete["candidates"].as_array().unwrap().len(), 1);
 }
 
-/// Previewing 1,000 separate labelled nets across four sheets stays fast and linear even on a
-/// worst-case 200-character alternating-star pattern.
+/// Previewing 1,000 separate labelled nets across four sheets stays fast, linear and bounded:
+/// a 100-match prefix fits on one page, `*` paginates deterministically within the default byte
+/// budget so clients can retrieve all 1,000 nets across bounded pages against one revision, and
+/// a worst-case 200-character alternating-star pattern completes linearly.
 #[test]
 fn pattern_preview_scales_on_thousand_labelled_nets() {
     let (mut s, _) = circuit(0, false);
@@ -277,15 +359,138 @@ fn pattern_preview_scales_on_thousand_labelled_nets() {
     let prefix = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"NET_05*"})).unwrap();
     let prefix_us = start_prefix.elapsed().as_micros();
     assert_eq!(prefix["candidates"].as_array().unwrap().len(), 100);
+    assert_eq!(prefix["total"], 100);
+    assert_eq!(prefix["returned"], 100);
+    assert_eq!(prefix["next"], Value::Null);
+    assert!(serde_json::to_vec(&prefix).unwrap().len() as u64 <= DEFAULT_MAX_BYTES);
     assert_eq!(prefix["candidates"][0]["names"], json!(["NET_0500"]));
     assert_eq!(prefix["candidates"][99]["names"], json!(["NET_0599"]));
+
+    // Broad `*` query must return bounded pages that reassemble to all 1,000 nets deterministically.
+    let start_all = std::time::Instant::now();
+    let (all_default, unreg_default, default_pages) = collect_all_pages(&mut s, json!({"pattern":"*"}), DEFAULT_MAX_BYTES, DEFAULT_LIMIT);
+    let all_us = start_all.elapsed().as_micros();
+    assert!(default_pages > 1, "1,000 matches must be split across multiple bounded pages");
+    assert_eq!(all_default.len(), 1000);
+    assert!(unreg_default.is_empty());
+    let expected_names: Vec<Value> = (0..1000).map(|i| json!([format!("NET_{i:04}")])).collect();
+    let actual_names: Vec<Value> = all_default.iter().map(|row| row["names"].clone()).collect();
+    assert_eq!(actual_names, expected_names);
+    let distinct_nets: BTreeSet<String> = all_default.iter().map(|row| row["target"]["net"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(distinct_nets.len(), 1000);
+
+    // Tighter byte budget and smaller record limit yield the exact same complete deterministic list.
+    let (all_small_bytes, _, small_byte_pages) =
+        collect_all_pages(&mut s, json!({"pattern":"*","limit":MAX_LIMIT,"max_bytes":MIN_MAX_BYTES}), MIN_MAX_BYTES, MAX_LIMIT);
+    assert!(small_byte_pages > default_pages);
+    assert_eq!(all_small_bytes, all_default);
+
+    let (all_small_limit, _, small_limit_pages) = collect_all_pages(&mut s, json!({"pattern":"*","limit":77}), DEFAULT_MAX_BYTES, 77);
+    assert_eq!(small_limit_pages, 13);
+    assert_eq!(all_small_limit, all_default);
+
+    // Offset past the end returns an empty final page without error when pinned to the current revision.
+    let past_end = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","offset":5000,"expected_revision":rev})).unwrap();
+    assert_eq!(past_end["candidates"], json!([]));
+    assert_eq!(past_end["unregistered"], json!([]));
+    assert_eq!(past_end["offset"], 1000);
+    assert_eq!(past_end["returned"], 0);
+    assert_eq!(past_end["next"], Value::Null);
 
     let worst = "a*".repeat(crate::glob::MAX_PATTERN_CHARS / 2);
     let start_worst = std::time::Instant::now();
     let empty = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":worst})).unwrap();
     let worst_us = start_worst.elapsed().as_micros();
     assert_eq!(empty["candidates"], json!([]));
+    assert_eq!(empty["unregistered"], json!([]));
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["next"], Value::Null);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), rev);
-    eprintln!("bench: nets.find_class_candidates 1000_nets prefix_us={prefix_us} worst_200char_stars_us={worst_us}");
+    eprintln!(
+        "bench: nets.find_class_candidates 1000_nets prefix_us={prefix_us} all_star_pages={default_pages} all_star_us={all_us} worst_200char_stars_us={worst_us}"
+    );
+}
+
+/// Pagination spans `candidates` then `unregistered` under one shared byte and record budget,
+/// bounds large unregistered-only replies identically, and refuses stale continuations.
+#[test]
+fn pagination_spans_candidates_and_unregistered_and_refuses_stale_continuations() {
+    let (mut s, _) = circuit(0, false);
+    let names = ["A_0", "A_1", "A_2", "A_3", "A_4", "U_0", "U_1", "U_2", "U_3", "U_4"];
+    let ids = labelled(&mut s, &names);
+    let keep: BTreeSet<Uuid> = ids[..5].iter().copied().collect();
+    let mut mixed = s.project().unwrap().clone();
+    mixed.net_registry = Arc::new(crate::nets::Registry {
+        records: Arc::new(mixed.net_registry.records.iter().filter(|record| keep.contains(&record.id)).cloned().collect()),
+        pairs: Arc::clone(&mixed.net_registry.pairs),
+    });
+    s.open_snapshot(Arc::new(mixed));
+    let rev = s.revision();
+
+    let first = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","limit":3})).unwrap();
+    assert_eq!(first["total"], 10);
+    assert_eq!(first["total_candidates"], 5);
+    assert_eq!(first["total_unregistered"], 5);
+    assert_eq!(first["candidates"].as_array().unwrap().len(), 3);
+    assert_eq!(first["unregistered"].as_array().unwrap().len(), 0);
+    assert_eq!(first["next"], json!({"offset":3,"expected_revision":rev}));
+
+    // Second page crosses from the tail of `candidates` into the head of `unregistered`.
+    let crossing = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","limit":3,"offset":3,"expected_revision":rev})).unwrap();
+    assert_eq!(crossing["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(crossing["unregistered"].as_array().unwrap().len(), 1);
+    assert_eq!(crossing["candidates"][0]["names"], json!(["A_3"]));
+    assert_eq!(crossing["candidates"][1]["names"], json!(["A_4"]));
+    assert_eq!(crossing["unregistered"][0]["names"], json!(["U_0"]));
+    assert_eq!(crossing["next"], json!({"offset":6,"expected_revision":rev}));
+
+    let (paged_candidates, paged_unregistered, pages) = collect_all_pages(&mut s, json!({"pattern":"*","limit":3}), DEFAULT_MAX_BYTES, 3);
+    assert_eq!(pages, 4);
+    let single = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","limit":100})).unwrap();
+    assert_eq!(Value::Array(paged_candidates), single["candidates"]);
+    assert_eq!(Value::Array(paged_unregistered), single["unregistered"]);
+
+    // Editing the project invalidates any previously issued continuation token.
+    let stale_next = first["next"].clone();
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"Z_NEW","style":"local","x_nm":0,"y_nm":203_200_000}));
+    let stale = s.execute(
+        FIND_CLASS_CANDIDATES,
+        &json!({"pattern":"*","limit":3,"offset":stale_next["offset"],"expected_revision":stale_next["expected_revision"]}),
+    );
+    assert!(matches!(stale, Err(crate::CommandError::StaleRevision { current }) if current == s.revision()), "{stale:?}");
+    let unanchored = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","limit":3,"offset":3}));
+    assert!(matches!(unanchored, Err(crate::CommandError::InvalidParams(_))), "{unanchored:?}");
+
+    // Large unregistered-only projects are bounded by the same byte budget and paginate cleanly.
+    let (mut unreg_session, _) = circuit(0, false);
+    let first_sheet = unreg_session.project().unwrap().sheet_target().id();
+    apply(&mut unreg_session, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let second_sheet = unreg_session.project().unwrap().sheets().nth(1).unwrap().target.id();
+    for (sheet_pos, sheet_id) in [first_sheet, second_sheet].into_iter().enumerate() {
+        for local_index in 0..150usize {
+            let global_index = sheet_pos * 150 + local_index;
+            apply(
+                &mut unreg_session,
+                crate::net_labels::ADD,
+                json!({
+                    "sheet": sheet_id,
+                    "name": format!("UNREG_{global_index:03}"),
+                    "style": "local",
+                    "x_nm": (local_index % 25) as i64 * 10_000_000,
+                    "y_nm": (local_index / 25) as i64 * 10_000_000,
+                }),
+            );
+        }
+    }
+    let mut legacy = unreg_session.project().unwrap().clone();
+    legacy.net_registry = Arc::default();
+    unreg_session.open_snapshot(Arc::new(legacy));
+    let (cand, unreg, unreg_pages) = collect_all_pages(&mut unreg_session, json!({"pattern":"*"}), DEFAULT_MAX_BYTES, DEFAULT_LIMIT);
+    assert!(cand.is_empty());
+    assert!(unreg_pages > 1, "300 unregistered matches must split into bounded pages");
+    assert_eq!(unreg.len(), 300);
+    let expected_unreg: Vec<Value> = (0..300).map(|i| json!([format!("UNREG_{i:03}")])).collect();
+    let actual_unreg: Vec<Value> = unreg.iter().map(|row| row["names"].clone()).collect();
+    assert_eq!(actual_unreg, expected_unreg);
 }

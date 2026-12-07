@@ -51,10 +51,25 @@ matches any run of characters (including none), `?` exactly one, and every other
 character only itself. Label, port and power names count, including every alias
 of a net with several; generated numbers and display names never match. Each
 registered match is returned under `candidates` with its persistent `target`, the
-matching `names` and its current complete `classes`, sorted by name. Matching
-meaningful nets without a saved identity are listed under `unregistered` with a
-derived target. Including one in an explicit assignment can give it a saved
-identity; review these matches separately before including them.
+matching `names` and its current complete `classes`, sorted by name (with a
+deterministic target tie-breaker). Matching meaningful nets without a saved
+identity are listed under `unregistered` with a derived target. Including one in
+an explicit assignment can give it a saved identity; review these matches
+separately before including them.
+
+Replies are paged across the combined deterministic order (`candidates` followed
+by `unregistered`) so broad patterns such as `*` stay bounded. Optional `offset`
+(default `0`), `limit` (`1`–`1000`, default `200`) and `max_bytes`
+(`16000`–`1000000`, default `32000`) bound each page's match count and compact
+JSON reply byte length while always returning at least one match when any remain.
+Each reply includes `total`, `total_candidates`, `total_unregistered`, `offset`,
+`returned`, `bytes` (the exact compact JSON byte length of the reply) and `next`:
+when more matches remain, `next` is `{"offset": <n>, "expected_revision": <rev>}`;
+on the final page it is `null`. Request the next page by passing `next.offset`
+and `next.expected_revision` with the same `pattern`. A nonzero `offset` without
+`expected_revision` is refused as invalid parameters, and a mismatched
+`expected_revision` is refused with `stale_revision` so pages never silently mix
+different revisions.
 
 The query returns the unchanged `revision` and saves no pattern or history step.
 To assign a class, pass the chosen `target` objects as `targets` to

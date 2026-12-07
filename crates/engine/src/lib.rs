@@ -3820,13 +3820,39 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::FIND_CLASS_CANDIDATES,
         title: "Find Net Class Candidates",
-        summary: "Preview authored net names matching a case-sensitive `*`/`?` pattern and return targets and current classes for explicit edits with nets.set_properties.",
-        params: &[Param {
-            name: "pattern",
-            kind: ParamKind::GlobPattern,
-            required: true,
-            summary: "Whole-name pattern of 1–200 characters; `*` matches any run and `?` one character",
-        }],
+        summary: "Preview authored net names matching a case-sensitive `*`/`?` pattern and return targets and current classes for explicit edits with nets.set_properties. Replies are paged by matches and serialized bytes across `candidates` then `unregistered`; a continuation names the revision it belongs to.",
+        params: &[
+            Param {
+                name: "pattern",
+                kind: ParamKind::GlobPattern,
+                required: true,
+                summary: "Whole-name pattern of 1–200 characters; `*` matches any run and `?` one character",
+            },
+            Param {
+                name: "offset",
+                kind: ParamKind::PageOffset,
+                required: false,
+                summary: "First matched net of the page across candidates then unregistered, from a previous page's next.offset; default 0",
+            },
+            Param {
+                name: "limit",
+                kind: ParamKind::PageLimit,
+                required: false,
+                summary: "Most matched nets in the page across candidates and unregistered, default 200",
+            },
+            Param {
+                name: "max_bytes",
+                kind: ParamKind::PageBytes,
+                required: false,
+                summary: "Most serialized reply bytes in the page, default 32000",
+            },
+            Param {
+                name: "expected_revision",
+                kind: ParamKind::Revision,
+                required: false,
+                summary: "Revision of the page being continued; required with a nonzero offset",
+            },
+        ],
     },
     Command {
         id: nets::SET_APPEARANCE,

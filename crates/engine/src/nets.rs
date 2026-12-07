@@ -2,7 +2,7 @@
 
 mod anchor;
 mod appearance;
-mod candidates;
+pub mod candidates;
 pub use candidates::FIND_CLASS_CANDIDATES;
 mod classes;
 mod commands;

@@ -269,8 +269,11 @@ See the [property, conflict and storage contract](../formats/net-classes.md) for
 and precedence. `nets.inspect_classes` discovers current typed targets without
 promotion; with a target it returns bindings, origins and conflicts.
 `nets.find_class_candidates` previews authored names matching a `*`/`?` pattern
-and returns typed targets and current classes. It returns data with
-`inspect: false` and does not edit the project. See [pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+and returns typed targets and current classes in bounded pages (`offset`,
+`limit`, `max_bytes`, `expected_revision`) across `candidates` then
+`unregistered`, with a revision-pinned `next` continuation when more matches
+remain. It returns data with `inspect: false` and does not edit the project. See
+[pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
 for applying reviewed choices with `nets.set_properties`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
