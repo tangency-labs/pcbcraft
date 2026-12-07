@@ -655,13 +655,16 @@ fn board_canvas_and_ribbon_remain_distinct_from_schematic() {
         h.get_by_label("Layout");
         assert!(h.query_by_label("Capture").is_none());
         let rect = h.get_by_label("PCB canvas").rect();
+        // Following the interface: Classic with the dark interface, Light with the light one.
+        let expected = if theme == crate::preferences::ThemeChoice::Dark {
+            pcbcraft_chrome::canvas_scheme::classic()
+        } else {
+            pcbcraft_chrome::canvas_scheme::light()
+        };
         assert!(
-            h.output()
-                .shapes
-                .iter()
-                .any(|shape| matches!(&shape.shape,egui::Shape::Rect(fill) if fill.rect==rect && fill.fill==pcbcraft_chrome::canvas_scheme::active().background))
+            h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Rect(fill) if fill.rect==rect && fill.fill==expected.background))
         );
-        assert!(h.output().shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && rect.contains(text.pos) && text.fallback_color==pcbcraft_chrome::canvas_scheme::active().text)));
+        assert!(h.output().shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && rect.contains(text.pos) && text.fallback_color==expected.text)));
         h.state_mut().preferences.grid_opacity_percent = 0;
         h.run();
         assert_eq!(h.state().session.inspect(), before);
