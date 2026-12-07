@@ -261,7 +261,7 @@ impl Server {
     /// Serve newline-delimited JSON-RPC until `input` closes. Only protocol messages go to
     /// `output`; diagnostics belong on stderr. Consume oversized lines in bounded space so an
     /// agent cannot exhaust memory by sending an arbitrarily long request without a newline.
-    pub fn serve(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+    pub fn serve(&mut self, input: impl BufRead, output: impl Write) -> std::io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.timing.is_some() {
             return self.serve_timed(input, output);
