@@ -47,7 +47,7 @@ mod footprint_assignment;
 mod grab;
 mod grid_snap;
 mod grid_spacing;
-mod hierarchy;
+pub(super) mod hierarchy;
 mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
