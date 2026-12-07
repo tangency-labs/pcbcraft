@@ -3820,7 +3820,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::FIND_CLASS_CANDIDATES,
         title: "Find Net Class Candidates",
-        summary: "Preview authored net names matching a case-sensitive `*`/`?` pattern and return targets and current classes for explicit edits with nets.set_properties. Replies are paged by matches and serialized bytes across `candidates` then `unregistered`; a continuation names the revision it belongs to.",
+        summary: "Preview authored net names matching a `*`/`?` pattern. Matches are case-sensitive and return targets and current classes for explicit edits with nets.set_properties. Replies are paged by matches and serialized bytes across `candidates` then `unregistered`; a continuation names the revision it belongs to.",
         params: &[
             Param {
                 name: "pattern",

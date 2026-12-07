@@ -494,3 +494,36 @@ fn pagination_spans_candidates_and_unregistered_and_refuses_stale_continuations(
     let actual_unreg: Vec<Value> = unreg.iter().map(|row| row["names"].clone()).collect();
     assert_eq!(actual_unreg, expected_unreg);
 }
+
+/// A single matching net whose serialized entry alone exceeds `max_bytes` is still returned on
+/// its own page so pagination always makes forward progress without truncating its names or
+/// squeezing a second net onto the oversized page.
+#[test]
+fn oversized_single_record_still_makes_forward_progress() {
+    let (mut s, _) = circuit(0, false);
+    let prefix = "A".repeat(184);
+    for alias in 0..90usize {
+        apply(&mut s, crate::net_labels::ADD, json!({"name":format!("{prefix}_{alias:03}"),"style":"local","x_nm":0,"y_nm":0}));
+    }
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"ZZ_NEXT","style":"local","x_nm":25_400_000,"y_nm":0}));
+    let rev = s.revision();
+
+    let first = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","max_bytes":MIN_MAX_BYTES})).unwrap();
+    let first_bytes = serde_json::to_vec(&first).unwrap().len() as u64;
+    assert_eq!(first["bytes"], json!(first_bytes));
+    assert!(first_bytes > MIN_MAX_BYTES, "single net with 90 long aliases should exceed MIN_MAX_BYTES");
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["returned"], 1);
+    assert_eq!(first["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(first["candidates"][0]["names"].as_array().unwrap().len(), 90);
+    assert_eq!(first["next"], json!({"offset":1,"expected_revision":rev}));
+
+    let second = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","max_bytes":MIN_MAX_BYTES,"offset":1,"expected_revision":rev})).unwrap();
+    let second_bytes = serde_json::to_vec(&second).unwrap().len() as u64;
+    assert_eq!(second["bytes"], json!(second_bytes));
+    assert!(second_bytes <= MIN_MAX_BYTES);
+    assert_eq!(second["returned"], 1);
+    assert_eq!(second["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(second["candidates"][0]["names"], json!(["ZZ_NEXT"]));
+    assert_eq!(second["next"], Value::Null);
+}
