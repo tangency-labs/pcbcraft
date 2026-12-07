@@ -34,6 +34,12 @@
   <a href="https://github.com/tangency-labs/pcbcraft"><img src="https://img.shields.io/github/stars/tangency-labs/pcbcraft?style=flat" alt="Stars" /></a>
 </p>
 
+<p align="center">
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/mcp-live-edits-still.webp" /><img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="An MCP client edits the dual LED example in a schematic and PCB split: it highlights the COL_B net, changes the C2 value and moves J2 and J1 while their tracks follow." /></picture>
+  <br />
+  <sub>An MCP client edits the bundled dual LED example in the open editor. Each command shows on the canvas at once.</sub>
+</p>
+
 ## Download
 
 - **Windows:** the [portable zip][windows-zip] (x64). Unzip it and run `pcbcraft.exe`.
@@ -52,56 +58,115 @@ may warn: choose **More info**, then **Run anyway**. On macOS, if the first laun
 choose **Open Anyway** in System Settings > Privacy & Security (System Preferences > Security &
 Privacy on macOS 11 and 12).
 
-## What works
+## See it
+
+<table>
+  <tr>
+    <td width="50%"><a href="docs/quickstart.md"><img src="docs/book/images/led-flasher-schematic.png" alt="The dual LED transistor flasher in the schematic editor." /></a><br /><sub>Schematic editor with the dual LED flasher. <a href="docs/quickstart.md">Quickstart</a></sub></td>
+    <td width="50%"><a href="docs/pcb-layout-workflow.md#bring-the-schematic-onto-the-board"><img src="docs/book/images/update-pcb.png" alt="Update PCB from Schematic dialog with its list of changes." /></a><br /><sub>Review schematic changes before they reach the board. <a href="docs/pcb-layout-workflow.md#bring-the-schematic-onto-the-board">Layout guide</a></sub></td>
+  </tr>
+  <tr>
+    <td><a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper"><img src="docs/book/images/route-preview.png" alt="Track tool active with a route preview and one unrouted connection." /></a><br /><sub>Track tool with a live route preview. <a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper">Routing</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#check-the-board"><img src="docs/book/images/drc-unrouted.png" alt="DRC panel reporting one unconnected item on the dual LED board." /></a><br /><sub>DRC marks an unrouted connection on the board. <a href="docs/pcb-layout-workflow.md#check-the-board">Checks</a></sub></td>
+  </tr>
+  <tr>
+    <td><a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files"><img src="docs/book/images/manufacturing-review.png" alt="Manufacturing workspace reviewing a verified fabrication ZIP with layer toggles and drill tools." /></a><br /><sub>Review an exported Gerber and drill ZIP. <a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files">Fabrication output</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d"><img src="docs/book/images/board-3d-bga-finished.png" alt="3D render of a multilayer BGA board with connectors." /></a><br /><sub>3D render workspace on a 10-layer BGA example. <a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d">3D preview</a></sub></td>
+  </tr>
+  <tr>
+    <td><a href="docs/libraries/library-workspace.md"><img src="docs/book/images/parts-library.png" alt="Parts Library searching the built-in source for resistor 0603 with a footprint preview." /></a><br /><sub>Parts Library search with footprint preview. <a href="docs/libraries/library-workspace.md">Libraries</a></sub></td>
+    <td><a href="docs/libraries/properties-and-library-editors.md#authoring-basics"><img src="docs/book/images/footprint-editor.png" alt="Footprint Editor with an editable copy of the Resistor 0603 footprint." /></a><br /><sub>Footprint Editor on a copy of Resistor 0603. <a href="docs/libraries/properties-and-library-editors.md#authoring-basics">Library editors</a></sub></td>
+  </tr>
+</table>
+
+## What you can do today
 
 PCBCraft is in early development, with schematic and PCB editing on desktop and
-in the browser. You can draw a circuit, assign footprints, review changes before
-applying them to the board, place and edit copper tracks and through vias, and
-save the schematic and board together with shared undo/redo.
+in the browser.
 
-- **Schematics:** place and edit symbols, draw and reshape orthogonal wires,
-  move or grab groups, mark unused pins and wire ends, name nets with local/global
-  labels and power/ground symbols, and organize flat or hierarchical sheets.
-- **PCB layout:** assign pinned footprints, review package and connection changes
-  before applying them, draw a Board Outline, move/rotate/flip footprints, and
-  place, move and resize tracks and through vias, and route around fixed copper. Layer controls, net highlighting
-  and schematic/PCB component highlights help navigate the board; see the
-  [layout guide](docs/pcb-layout-workflow.md).
-- **Checks:** review DRC findings for shorts, copper clearance,
-  track width, via annular rings, unrouted connections, board edges and courtyard
-  overlap, using saved board rules and supported dimensional net-class rules.
-- **Outputs:** export supported board geometry as Gerber X2 copper, mask, paste,
-  silkscreen and outline layers with aperture functions, plus net and pin attributes
-  on copper. Circular plated holes are included as an Excellon drill file, and
-  circular non-plated footprint holes go in a separate drill file, in the same archive.
-- **Views:** work with schematic and PCB panes side by side, or use multiple
-  desktop windows with independent cameras and a shared project session.
-- **3D preview:** inspect the board substrate, pads and round through holes, or view the tracks
-  and pads on selected copper layers in the desktop [3D render workspace](docs/pcb-layout-workflow.md#preview-the-board-in-3d).
-- **Libraries:** browse built-in, project-pinned and registered native libraries
-  in Parts Library. Place generic or orderable parts, choose packages and assign
-  footprints. Author symbols and footprints in their own workspaces, then publish
-  revisions to writable native folders on desktop.
-- **Projects:** save a Git-friendly project folder or share a `.pc` archive.
-  Pinned symbol and footprint definitions travel with the project. The CLI can
-  explicitly convert the previous split layout into a new copy.
-- **AI tools:** use the desktop Assistant with an installed agent or model
-  endpoint, connect an MCP client to the open editor, or run a headless session.
+| Area | What works | Guide |
+| --- | --- | --- |
+| Schematics | Place and edit symbols, draw and reshape orthogonal wires, mark unused pins, name nets with labels and power symbols, flat or hierarchical sheets, run an on-demand ERC report | [Editor guide](docs/editor-guide.md) |
+| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, draw copper zones with derived pours, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
+| Checks | DRC for shorts, copper clearance, track width, via annular rings, unrouted connections, board edges and courtyard overlap | [Check the board](docs/pcb-layout-workflow.md#check-the-board) |
+| Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers, all in one archive; a BOM and placement CSV from **Analyze → Reports → BOM** | [Manufacturing](docs/capabilities/manufacturing.md) |
+| Views | Schematic and PCB panes side by side, or several desktop windows on one project session | [Quickstart](docs/quickstart.md) |
+| 3D preview | Board substrate, pads, round through holes and selected copper layers in the desktop 3D render workspace | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
+| Libraries | Browse built-in, project-pinned and registered native libraries; author symbols and footprints, with plated and non-plated slots and separate pad mask and paste openings, and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
+| Projects | Git-friendly project folder or a shareable `.pc` archive; KiCad 6 to 10 schematic import, and desktop and CLI KiCad project import | [Projects](docs/capabilities/projects.md) |
+| AI tools | Desktop Assistant with an installed agent or model endpoint, a live MCP connection to the open editor, or a headless MCP session | [AI and MCP](docs/mcp.md) |
 
-Full ERC, broader DRC coverage, advanced routing, copper-zone fill
-and assembled 3D models and STEP export remain in development. Footprint slots and independent
-footprint mask/paste controls are not yet supported.
-The current checks and exporters do not establish manufacturing readiness.
+**Not there yet**
+
+- Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
+  assembled 3D models and STEP export remain in development.
+- Arbitrary pad shapes, slot contours in the Outline Gerber, assembly variants and
+  assembly drawings are not yet supported.
+- The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from
 remaining work. The [MVP milestone](https://github.com/tangency-labs/pcbcraft/milestone/1)
 tracks the first collaboration-ready preview; [VISION.md](VISION.md) explains
 the longer-term direction, including familiar KiCad controls and links with SolidCraft.
 
+## Watch it work
+
+### Place a part and wire it
+
+A resistor is placed on the dual LED schematic, then the Wire tool joins it to the COL_B net and the ground rail.
+
+<p align="center">
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/schematic-place-and-wire-still.webp" /><img src="docs/media/readme/schematic-place-and-wire.webp" width="100%" alt="Placing a resistor R5 on the dual LED schematic and drawing two wires with the Wire tool." /></picture>
+</p>
+
+### Route a track
+
+On the dual LED board, the Track tool routes the open COL_B connection from J2 to Q2 and the unrouted count drops to zero.
+
+<p align="center">
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/pcb-route-track-still.webp" /><img src="docs/media/readme/pcb-route-track.webp" width="100%" alt="Routing a track with the Track tool from connector J2 to transistor Q2 on the dual LED board." /></picture>
+</p>
+
+### An agent edits through MCP
+
+The header animation shows a live MCP client driving the open editor: `view.highlight_net`,
+`schematic.set_symbol_fields` and `pcb.set_footprint_transform`. Its edits run through the
+editor's commands and share the undo history with your own. See [AI assistants and MCP](#ai-assistants-and-mcp) to connect one.
+
+## How it fits together
+
+An authored edit belongs in the engine, and the GUI calls it through the same command path MCP
+uses, so a person and an agent edit one project model.
+
+<p align="center">
+  <img src="docs/media/readme/architecture.svg" width="100%" alt="PCBCraft crates: the desktop, web and CLI launchers feed the app and mcp crates, which send commands to the engine; storage, geometry, units and kicad sit around the engine">
+</p>
+
+| Crate | Role |
+| --- | --- |
+| `crates/engine` | Project model, commands and undo/redo, with no UI |
+| `crates/app` | Desktop and browser composition, canvas tools |
+| `crates/chrome` | Shared presentation primitives |
+| `crates/mcp` | Tool discovery and dispatch over the engine: a restricted live adapter and a separate headless session |
+| `crates/craft-control` | Bounded framing and authenticated local transport |
+| `crates/craft-agents` | Coding agents and model endpoints for the Assistant chat |
+| `crates/storage` | Native folder and archive I/O and publication |
+| `crates/geometry` · `crates/units` | Regions, solids and STEP behind a kernel-neutral API; units |
+| `crates/board-solid` | Read-only board substrate geometry and the STEP assembly writer |
+| `crates/kicad` · `crates/altium-ascii` | KiCad schematic reader; read-only Altium ASCII schematic reader |
+| `crates/appimage` | Packs and launches the Linux AppImage |
+| `apps/` | Thin desktop, CLI and web launchers |
+
+The [code map in CONTRIBUTING.md](CONTRIBUTING.md#build-and-find-your-way-around) has the details.
+
 ## Get started
 
-Use **Rust 1.95 or later**. From the repository root, build the desktop app and
-its companion CLI, then launch the editor:
+**Download a build:** the scheduled PCBcraft Nightly workflow builds desktop packages from `main`
+and updates the rolling [Nightly prerelease](https://github.com/tangency-labs/pcbcraft/releases/tag/nightly)
+after package checks pass ([release notes](docs/releasing.md)).
+
+**Build from source** with **Rust 1.95 or later**. From the repository root, build the desktop app
+and its companion CLI, then launch the editor:
 
 ```sh
 cargo build --locked -p pcbcraft -p pcbcraft-cli
@@ -148,6 +213,8 @@ Build prerequisites and troubleshooting are in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## AI assistants and MCP
 
+<img src="docs/book/images/assistant.png" width="240" align="right" alt="The Assistant panel before an agent is connected." />
+
 Open **Assistant** beside Preferences in the desktop app to connect an installed
 coding agent or a compatible model endpoint. Edits run through the editor's
 commands, appear on the canvas and share its undo history.
@@ -166,6 +233,8 @@ headless sessions operate separately from the open editor.
 
 The [AI and MCP guide](docs/mcp.md) covers agent setup, permissions, live
 connections and command examples.
+
+<br clear="right" />
 
 ## Documentation
 

@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod arc;
+pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub mod class_rules;
@@ -43,6 +44,7 @@ std::thread_local! {
 }
 pub mod materials;
 pub mod movement;
+pub mod near;
 pub mod orientation;
 pub mod origin;
 pub mod outline;
@@ -51,6 +53,7 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod placement_report;
 pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
@@ -59,6 +62,7 @@ pub mod region;
 pub(crate) mod relations;
 pub mod route;
 pub mod route_length;
+pub mod route_quality;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
