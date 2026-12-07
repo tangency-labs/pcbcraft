@@ -1,5 +1,5 @@
 use super::*;
-use crate::live_control::WINDOW_CATALOG_BUILDS;
+use crate::live_control::{WINDOW_CATALOG_BUILDS, live_catalog_revision};
 
 /// Run several MCP tool calls through one bridge, as one client session does, while the real
 /// editor handles their frames. Returns each call's result.
@@ -29,7 +29,8 @@ fn tools(harness: &mut Harness<'_, PcbApp>, connection: (u16, &str), calls: Vec<
     })
 }
 
-/// How often this test's editor thread has described its window commands for discovery.
+/// How often this test's editor thread has described its window commands, which every editor
+/// catalog build (a whole discovery or the one-time revision) does.
 fn builds() -> usize {
     WINDOW_CATALOG_BUILDS.with(std::cell::Cell::get)
 }
@@ -53,6 +54,15 @@ fn live_bridge_reuses_the_catalog_while_its_revision_is_current() {
     assert_eq!(fresh_full["structuredContent"]["catalog_revision"], revision);
     assert!(fresh_compact["structuredContent"].get("scope").is_none(), "live editor is unscoped");
 
+    // The editor computes its revision with one catalog build the first time any test in this
+    // process asks for it, and never again; warm it so the count below is the same either way.
+    let warm = builds();
+    assert_eq!(live_catalog_revision(), revision, "the editor's own revision is the one discovery reports");
+    let warmed = builds();
+    assert!(warmed - warm <= 1, "the editor's revision costs at most one catalog build per process");
+    assert_eq!(live_catalog_revision(), revision);
+    assert_eq!(builds(), warmed, "the editor's revision is computed once");
+
     let start = builds();
     let replies = tools(
         &mut h,
@@ -68,7 +78,7 @@ fn live_bridge_reuses_the_catalog_while_its_revision_is_current() {
             ("describe_command", json!({"command": "view.fit"})),
         ],
     );
-    assert_eq!(builds() - start, 1, "one bridge discovers the whole catalog once, then revalidates by revision");
+    assert_eq!(builds() - start, 1, "one bridge's 8 calls cost the editor exactly one catalog build, its first whole discovery");
 
     assert_eq!(replies[0], fresh_compact);
     assert_eq!(replies[1], fresh_compact);
