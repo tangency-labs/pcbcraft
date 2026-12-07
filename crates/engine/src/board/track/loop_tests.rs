@@ -3400,51 +3400,60 @@ fn standalone_remove_loops_refuses_invalid_inputs_and_stale_revision() {
         Err(CommandError::StaleRevision { .. })
     ));
     // Missing or empty `keep_tracks`.
-    assert!(matches!(s.execute(REMOVE_LOOPS, &json!({"board": board(&s)})), Err(CommandError::InvalidParams(_))));
-    assert!(matches!(s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": []})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": rev})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [], "expected_revision": rev})),
+        Err(CommandError::InvalidParams(_))
+    ));
     // Unknown track ID, via ID passed as track, duplicate track ID, nil UUID, malformed string.
-    assert!(matches!(s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [unknown_id]})), Err(CommandError::InvalidParams(_))));
-    assert!(matches!(s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [via_id]})), Err(CommandError::InvalidParams(_))));
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id, track_id]})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [unknown_id], "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [Uuid::nil()]})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [via_id], "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": ["not-a-uuid"]})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id, track_id], "expected_revision": rev})),
+        Err(CommandError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [Uuid::nil()], "expected_revision": rev})),
+        Err(CommandError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": ["not-a-uuid"], "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     // Invalid `keep_vias`: unknown via, track ID passed as via, duplicate via, non-array.
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "keep_vias": [unknown_id]})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "keep_vias": [unknown_id], "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "keep_vias": [track_id]})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "keep_vias": [track_id], "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "keep_vias": [via_id, via_id]})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "keep_vias": [via_id, via_id], "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "keep_vias": "bad"})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "keep_vias": "bad", "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     // Non-boolean flags & unknown parameter.
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "remove_vias": "false"})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "remove_vias": "false", "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "dry_run": 1})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "dry_run": 1, "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     assert!(matches!(
-        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "unknown_key": true})),
+        s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "unknown_key": true, "expected_revision": rev})),
         Err(CommandError::InvalidParams(_))
     ));
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
@@ -3454,7 +3463,7 @@ fn standalone_remove_loops_refuses_invalid_inputs_and_stale_revision() {
     let mut ro = Session::with_scope(crate::SessionScope::ReadOnly);
     ro.open_snapshot(before.clone());
     assert!(matches!(
-        ro.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "dry_run": true})),
+        ro.execute(REMOVE_LOOPS, &json!({"board": board(&s), "keep_tracks": [track_id], "dry_run": true, "expected_revision": ro.revision()})),
         Err(CommandError::OutOfScope { .. })
     ));
 }
@@ -3545,7 +3554,7 @@ fn bounded_cooperative_yields_for_standalone_remove_loops() {
             _ => {}
         }
     }
-    assert!(setup_steps >= keep_step.len(), "expected cooperative Phase 0 setup yields, got {setup_steps}");
+    assert_eq!(setup_steps, keep_step.len() - 1, "expected cooperative Phase 0 setup yields, got {setup_steps}");
     assert!(loop_steps >= 20, "expected >=20 cooperative loop-removal yields, got {loop_steps}");
     let prepared = job.take_result().unwrap().unwrap();
     let actual = prepared.loop_removal().unwrap().report(board(&s_step), false);

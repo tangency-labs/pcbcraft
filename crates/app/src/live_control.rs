@@ -2935,6 +2935,7 @@ mod copper_tests {
         let target = app.session.project().unwrap().board_target().unwrap();
         let old_tracks: Vec<_> = app.session.project().unwrap().board_view(target).unwrap().tracks().iter().map(|t| t.id).collect();
         let mut new_route = base["params"]["params"].clone();
+        new_route["expected_revision"] = json!(app.session.revision());
         new_route["points"] = json!([
             {"x_nm": 0, "y_nm": 0},
             {"x_nm": 0, "y_nm": -6_000_000},

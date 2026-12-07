@@ -223,9 +223,9 @@ moved vias are excluded from old-loop removal and from `added_tracks` / `added_v
 
 `pcb.remove_loops` runs the same loop solver as a standalone post-placement
 cleanup step for an already-placed route, taking required non-empty `keep_tracks`
-(unique existing track UUIDs to preserve), optional `keep_vias` (unique existing
-via UUIDs from that route), optional `remove_vias` (default true), optional
-`dry_run`, optional `board` and optional `expected_revision`. It treats
+(unique existing track UUIDs to preserve), required `expected_revision`, optional
+`keep_vias` (unique existing via UUIDs from that route), optional `remove_vias`
+(default true), optional `dry_run` and optional `board`. It treats
 `keep_tracks` and `keep_vias` as the protected new copper, splits straight old
 segments at interior contact points when needed, preserves pads, T-branches,
 pre-existing rings, wider old paths (`kept_narrower`), locked copper and

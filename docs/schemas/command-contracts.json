@@ -12724,6 +12724,7 @@
           }
         },
         "required": [
+          "expected_revision",
           "keep_tracks"
         ],
         "type": "object"
