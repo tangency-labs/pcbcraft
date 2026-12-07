@@ -53,11 +53,12 @@ directly.
 
 For closed Board Outline graphics, select an edge, then drag the edge to move
 that side parallel to itself. Drag inside the selected outline to move the whole
-shape or drag a corner to reshape it. Right-click a selected edge or corner to
-add or remove a vertex, or choose **Chamfer corner…**, **Chamfer all corners…**,
-**Fillet corner…**, or **Fillet all corners…**. You can also chamfer or fillet
-selected corners or the whole outline from **Draw → Corners → Chamfer / Fillet**
-or **Properties → Chamfer corners… / Fillet corners…**, and switch between
+shape or drag a corner to reshape it. Right-click a selected edge to add a
+vertex or choose **Chamfer corners…** / **Fillet corners…**, or right-click a
+selected corner to remove a vertex or choose **Chamfer corner…**, **Chamfer all
+corners…**, **Fillet corner…**, or **Fillet all corners…**. You can also chamfer
+or fillet selected corners or the whole outline from **Draw → Corners → Chamfer /
+Fillet** or **Properties → Chamfer corners… / Fillet corners…**, and switch between
 **Chamfer** and **Fillet** in the dialog. Enter the chamfer distance or fillet
 radius in the board's display units (remembered separately for the next use),
 review the live preview on the canvas and in the dialog, and apply the edit as
