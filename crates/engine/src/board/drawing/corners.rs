@@ -158,8 +158,7 @@ fn to_drawing_outline_path(drawing: &Drawing) -> OutlinePath {
 
 /// Exact 2D orientation of three board points using widened integer arithmetic.
 fn turn(BoardPoint([ax, ay]): BoardPoint, BoardPoint([bx, by]): BoardPoint, BoardPoint([cx, cy]): BoardPoint) -> i128 {
-    (i128::from(bx) - i128::from(ax)) * (i128::from(cy) - i128::from(ay))
-        - (i128::from(by) - i128::from(ay)) * (i128::from(cx) - i128::from(ax))
+    (i128::from(bx) - i128::from(ax)) * (i128::from(cy) - i128::from(ay)) - (i128::from(by) - i128::from(ay)) * (i128::from(cx) - i128::from(ax))
 }
 
 /// Whether `p` lies within the closed axis-aligned bounding box of segment `(a, b)`.
