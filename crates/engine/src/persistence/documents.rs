@@ -135,6 +135,39 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+/// Format 68 vocabulary plus stored reference-only dimensions (`relations`). Written only
+/// when the board has at least one relation, so boards without one keep their earlier format.
+pub(crate) const RELATIONS_BOARD_FORMAT: &str = "pcbcraft-board/69";
+
+/// How the reader treats a `relations` record under board/59 through board/68: the headers
+/// that builds before board/69 wrote next to relations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyRelationHeaders {
+    /// Read the board; its next save writes board/69.
+    Read,
+    /// Refuse the board like any other older header that carries relations.
+    Refuse,
+}
+
+/// The one switch for boards whose relations were saved under board/59 through board/68.
+/// Headers before board/59 never carried relations and are refused either way.
+pub(crate) const EARLY_RELATION_HEADERS: EarlyRelationHeaders = EarlyRelationHeaders::Read;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`EARLY_RELATION_HEADERS`] so each side is exercised end to end.
+    pub(crate) static EARLY_RELATION_HEADERS_OVERRIDE: std::cell::Cell<Option<EarlyRelationHeaders>> = const { std::cell::Cell::new(None) };
+}
+
+/// The policy in force for this read.
+fn early_relation_headers() -> EarlyRelationHeaders {
+    #[cfg(test)]
+    if let Some(policy) = EARLY_RELATION_HEADERS_OVERRIDE.with(std::cell::Cell::get) {
+        return policy;
+    }
+    EARLY_RELATION_HEADERS
+}
+
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1239,11 +1272,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_via_protection = board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let relations_format = board.format == RELATIONS_BOARD_FORMAT;
+    let supports_via_protection = relations_format || board.format == VIA_PROTECTION_BOARD_FORMAT;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
-    if supports_via_protection != has_via_protection {
-        return Err("board.json: via protection requires board format 68, and format 68 requires a via protection or board default".into());
+    if (!supports_via_protection && has_via_protection) || (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) {
+        return Err("board.json: via protection requires board format 68 or later, and format 68 requires a via protection or board default".into());
     }
     let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
     let has_windowed_paste =
@@ -1599,7 +1633,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            VIA_PROTECTION_BOARD_FORMAT
+            RELATIONS_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1615,7 +1650,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            VIA_PROTECTION_BOARD_FORMAT
+            RELATIONS_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1689,6 +1725,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    {
+        let path = board_path.as_deref().unwrap_or("board.json");
+        let has_relations = board.relations.is_some();
+        let early_relations = has_island_policy && !relations_format && early_relation_headers() == EarlyRelationHeaders::Read;
+        if has_relations && !relations_format && !early_relations {
+            return Err(format!("{path}: reference-only relations require board format 69; {} cannot carry a relations record", board.format));
+        }
+        if relations_format && !has_relations {
+            return Err(format!("{path}: board format 69 requires a relations record"));
+        }
+    }
     let relations = board
         .relations
         .as_deref()
@@ -2143,7 +2190,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = VIA_PROTECTION_BOARD_FORMAT;
+    const NEWEST: &'static str = RELATIONS_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3536,7 +3583,7 @@ impl BoardSizeCheck {
                     }
                 }
                 SIZE_RELATIONS => {
-                    // Relations are optional data under the current board format and are omitted when none exist.
+                    // Relations select board format 69 and are omitted when none exist.
                     let Some(relations) = &board.relations else {
                         self.phase = SIZE_BASELINE;
                         continue;
@@ -3849,12 +3896,14 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Via protection needs the newest header and a
-/// windowed pad override the one before it, so placement facts are always read; metered writers supply them from their existing
-/// footprint pass.
+/// header needs keeps its earlier format and bytes. Relations need the newest header, via
+/// protection the one before it and a windowed pad override the one before that, so placement
+/// facts are always read; metered writers supply them from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
+    if board.relations.is_some() {
+        RELATIONS_BOARD_FORMAT
+    } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT
     } else if placements.has_windowed_overrides {
         WINDOWED_PASTE_BOARD_FORMAT

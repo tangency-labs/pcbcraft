@@ -375,6 +375,12 @@ same historical records.
 
 ### Current board records
 
+Boards with [reference-only relations](#reference-only-board-relations) use
+`pcbcraft-board/69`. Format 69 requires a `relations` record and accepts all
+format 68 records, including via protection. Boards without relations retain
+their existing storage format, and deleting the last relation returns the board
+to it.
+
 Boards with [via protection](../pcb/via-protection.md#storage) use
 `pcbcraft-board/68`. A via record may carry `protection`, and the board may
 carry a top-level `via_protection` default; each is one of `open`,
@@ -671,12 +677,19 @@ registry's retained identities.
 
 ### Reference-only board relations
 
-Any supported board header may carry a nonempty `relations` record for stored
-reference-only dimensions. The record is omitted when the last relation is
-removed and does not select a format. Native folder and packed saves use the
-current board write format, and a board can store both `relations` and `test_points`.
-Readers without relation support reject the unknown field rather than dropping
-it. The single-document diagnostic encoder also refuses relations. As with other
+A board stores reference-only dimensions in a nonempty `relations` record
+under `pcbcraft-board/69`. Native folder and packed saves write format 69 only
+while the board has at least one relation; the record is omitted when the last
+relation is removed, and the board then saves the header it would have without
+relations. A board can store both `relations` and `test_points`. Format 69
+without a `relations` record is refused, and so is a `relations` record under
+an older header, as with via protection under a header before format 68.
+Builds before format 69 wrote `relations` under the header the rest of the
+board selected (`pcbcraft-board/59` through `pcbcraft-board/68`); such a board
+is still read, and its next save writes format 69. Headers before format 59
+never carried relations and are refused with them. Readers without format 69
+support refuse the board as newer. The single-document diagnostic encoder
+refuses relations. As with other
 non-teardrop board edits, relation edits are refused while teardrops exist.
 
 ### Test-point records
