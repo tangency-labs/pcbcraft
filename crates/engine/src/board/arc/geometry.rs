@@ -153,6 +153,12 @@ impl ArcGeometry {
         self.end
     }
 
+    /// Point on the start-radius circle along the ray to the authored end, where the sweep
+    /// ends and the radial join to the authored end begins.
+    pub fn circular_end(&self) -> (f64, f64) {
+        self.circular_end
+    }
+
     /// Exact integer start point.
     pub fn start_point(&self) -> Point {
         self.start_point

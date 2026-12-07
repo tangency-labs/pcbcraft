@@ -240,7 +240,7 @@ async fn copy_map<K: Clone + Ord, V: Clone>(map: &BTreeMap<K, V>) -> BTreeMap<K,
     copy
 }
 
-/// Copy authored board drawings, their layers, and their vertices one item per unit.
+/// Copy authored board drawings, their layers, and their vertices and arcs one item per unit.
 async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Option<crate::board::drawing::Drawings> {
     let drawings = drawings?;
     let layers = copy_items(&drawings.layers).await;
