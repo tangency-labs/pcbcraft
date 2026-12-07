@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Dialog, PcbApp, dialog_target, editor_layout::HostId, name_prompt};
+use crate::{Dialog, PcbApp, dialog_target, name_prompt};
 
 /// The Add library action menu's kind; it has no dismiss target, and Escape closes it.
 const ADD_LIBRARY: &str = "add_library";
@@ -281,26 +281,6 @@ impl PcbApp {
         } else {
             None
         }
-    }
-
-    /// The window that draws the open dialog: its owning view's or initiating window when the
-    /// dialog has one, as the editor frames route it, otherwise the main window.
-    pub(crate) fn dialog_host(&self) -> HostId {
-        let owned = self
-            .arrangement_dialog_host()
-            .or_else(|| self.rule_dialog_host())
-            .or_else(|| match &self.dialog {
-                Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
-                Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
-                _ => None,
-            })
-            .or_else(|| self.copper_pour_host())
-            .or_else(|| self.paste_options_host())
-            .or_else(|| self.board_paste_options_host())
-            .or_else(|| self.external_paste_options_host());
-        #[cfg(not(target_arch = "wasm32"))]
-        let owned = owned.or_else(|| self.render_browse_host());
-        owned.or_else(|| self.window_dialog_host()).unwrap_or(self.views.main)
     }
 }
 

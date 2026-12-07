@@ -627,3 +627,153 @@ fn chamfer_refuses_turning_cutout_into_board_material() {
     }
     assert_eq!(s.revision(), rev);
 }
+
+/// Convert whole-millimetre coordinates to nanometre tuples for [`add_drawing`].
+fn mm(points: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    points.iter().map(|&(x, y)| (x * 1_000_000, y * 1_000_000)).collect()
+}
+
+/// Run one chamfer on `drawing` at the session's current revision.
+fn chamfer(s: &mut Session, drawing: Uuid, size_nm: i64, corners: &[usize], dry_run: bool) -> Result<Value, CommandError> {
+    let rev = s.revision();
+    s.execute(
+        EDIT_OUTLINE_CORNERS,
+        &json!({
+            "expected_revision": rev,
+            "drawing": drawing,
+            "style": "chamfer",
+            "size_nm": size_nm,
+            "corners": corners,
+            "dry_run": dry_run
+        }),
+    )
+}
+
+/// A self-crossing outline drawing forms no valid contour, yet its edges still block a new cut
+/// that crosses them; a chamfer that stays clear of it still succeeds.
+#[test]
+fn chamfer_refuses_crossing_edges_of_invalid_outline_drawing() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outer = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (0, 20)]), true, None);
+    add_drawing(&mut s, layer, &mm(&[(2, 2), (6, 6), (2, 6), (6, 2)]), true, None);
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = chamfer(&mut s, outer, 9_000_000, &[0], dry_run).unwrap_err();
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in crossing error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+    chamfer(&mut s, outer, 2_000_000, &[0], false).unwrap();
+    assert_eq!(drawing_points(&s, outer)[..2], [pt(0, 2), pt(2, 0)]);
+}
+
+/// A contour that already touches the edited outline is still checked for new contacts made by
+/// the cut; a chamfer that leaves only the old contact in place is accepted.
+#[test]
+fn chamfer_refuses_new_crossing_with_contour_that_already_touches() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outline = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 8), (8, 8), (8, 20), (0, 20)]), true, None);
+    add_drawing(&mut s, layer, &mm(&[(8, 10), (13, 10), (13, 11), (8, 11)]), true, None);
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = chamfer(&mut s, outline, 6_000_000, &[3], dry_run).unwrap_err();
+        assert!(err.to_string().contains("corner 3"), "expected corner 3 in crossing error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+    chamfer(&mut s, outline, 1_000_000, &[3], false).unwrap();
+    assert_eq!(drawing_points(&s, outline)[3..5], [pt(9, 8), pt(8, 9)]);
+}
+
+/// Repairing a self-crossing outline must not swallow a separate contour that was outside it.
+#[test]
+fn chamfer_repairing_self_crossing_outline_refuses_enclosing_other_contour() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outline = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, -10), (3, -10), (3, 2), (-3, 2), (-3, 20), (0, 20)]), true, None);
+    add_drawing(&mut s, layer, &mm(&[(5, 5), (6, 5), (6, 6), (5, 6)]), true, None);
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = chamfer(&mut s, outline, 13_000_000, &[0], dry_run).unwrap_err();
+        assert!(err.to_string().contains("enclose another"), "expected enclosure error (dry_run={dry_run}): {err}");
+        assert!(err.to_string().contains("corner 0"), "expected corner 0 in enclosure error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+}
+
+/// Chamfering a self-touching outline must not leave its enclosed cut-out outside the board.
+#[test]
+fn chamfer_on_self_touching_outline_refuses_leaving_cutout_outside() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outline =
+        add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (40, 20), (40, 40), (20, 40), (20, 20), (0, 20)]), true, None);
+    add_drawing(&mut s, layer, &mm(&[(2, 2), (6, 2), (6, 6), (2, 6)]), true, None);
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = chamfer(&mut s, outline, 13_000_000, &[0, 2], dry_run).unwrap_err();
+        assert!(err.to_string().contains("outside the board outline"), "expected un-nesting error (dry_run={dry_run}): {err}");
+        assert!(err.to_string().contains("corners 0 and 2"), "expected corners in un-nesting error (dry_run={dry_run}): {err}");
+    }
+    assert_eq!(s.revision(), rev);
+}
+
+/// A closed comb-shaped outline drawing with `vertices` vertices, its lower-left corner at
+/// (`x_nm`, `y_nm`): a straight bottom edge and a zigzag top.
+fn comb(x_nm: i64, y_nm: i64, vertices: usize) -> Vec<(i64, i64)> {
+    let teeth = vertices - 2;
+    let step = 100_000;
+    let mut points = vec![(x_nm, y_nm), (x_nm + (teeth as i64 - 1) * step, y_nm)];
+    points.extend((0..teeth).rev().map(|k| (x_nm + k as i64 * step, y_nm + 2_000_000 + (k as i64 % 2) * 500_000)));
+    points
+}
+
+/// Even when the profile is already invalid, a chamfer may not push the combined authored and
+/// footprint-owned outline past the substrate's 4,096-vertex limit.
+#[test]
+fn chamfer_refuses_exceeding_combined_profile_vertex_limit_on_invalid_profile() {
+    use crate::{PLACE_FOOTPRINT, PLACE_RESISTOR, board::definition::USER_ARTWORK_FORMAT};
+    use std::sync::Arc;
+
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let outer = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (0, 20)]), true, None);
+    for row in 0..15 {
+        add_drawing(&mut s, layer, &comb(30_000_000, 30_000_000 + row * 5_000_000, 256), true, None);
+    }
+    // The last comb overlaps row 14, so the profile is invalid before the edit.
+    add_drawing(&mut s, layer, &comb(30_000_000, 30_000_000 + 14 * 5_000_000 + 1_000_000, 248), true, None);
+    s.apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols()[0].id().to_owned();
+    s.apply(
+        PLACE_FOOTPRINT,
+        &json!({
+            "symbol": symbol,
+            "definition": "resistor-0402",
+            "mapping": {"1": "1", "2": "2"},
+            "x_nm": 10_000_000,
+            "y_nm": 10_000_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.to_owned();
+    definition.outline_cutouts = vec![vec![pt(-8, -8), pt(-4, -8), pt(-4, -4), pt(-8, -4)]];
+    s.open_snapshot(Arc::new(project));
+    let view = s.project().unwrap().boards().next().unwrap();
+    let authored: usize = view.drawings().into_iter().filter(|d| d.layer == layer).map(|d| d.points.len()).sum();
+    assert_eq!((authored, view.footprint_outline().map(|d| d.points.len()).sum::<usize>()), (4092, 4));
+    assert!(view.profile_drawings().is_err());
+
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = chamfer(&mut s, outer, 1_000_000, &[2], dry_run).unwrap_err();
+        assert!(matches!(err, CommandError::CapExceeded(_)), "expected vertex cap error (dry_run={dry_run}): {err}");
+        assert!(err.to_string().contains("corner 2") && err.to_string().contains("4097"), "expected corner and count: {err}");
+    }
+    assert_eq!(s.revision(), rev);
+}
