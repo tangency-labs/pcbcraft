@@ -204,7 +204,7 @@ impl PcbApp {
         // Assistant focus only withholds editing keys, so Ctrl+, below stays available.
         #[cfg(not(target_arch = "wasm32"))]
         if main {
-            self.assistant_shortcuts(&ctx);
+            self.assistant_shortcuts(&ctx, &[]);
         }
         let had_dialog = !matches!(self.dialog, Dialog::None);
         let enabled = !had_dialog && !self.files.busy() && !self.project_action_pending();

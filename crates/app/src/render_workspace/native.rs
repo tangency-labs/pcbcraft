@@ -646,7 +646,7 @@ impl PcbApp {
         self.integrated_titlebar = previous;
         let main = self.views.host == self.views.main;
         if main {
-            self.assistant_shortcuts(&ctx);
+            self.assistant_shortcuts(&ctx, &[]);
         }
         ui.add_enabled_ui(enabled, |ui| {
             self.render_ribbon(ui);

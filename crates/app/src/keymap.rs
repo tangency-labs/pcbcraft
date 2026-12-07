@@ -178,9 +178,11 @@ pub const SCHEMATIC_ZOOM: &[&str] = &[
 ];
 
 /// Application-wide actions that Symbol/Footprint definition editors never dispatch (`#418`
-/// keeps them unbound there). Together with every Schematic- and Board-scoped action they are
-/// ignored when resolving conflicts for the definition editors' `Shift`+Save Publish alias, and
-/// their exact bindings never block modifier-tolerant matching of `Scope::LibraryEditor` actions.
+/// keeps them unbound there). Together with every Schematic- and Board-scoped action
+/// ([`inactive_in_definition_editors`]) they are passed as the ignore list of every
+/// modifier-tolerant dispatch in the definition editors (Save/Publish, Undo/Redo, Preferences,
+/// Command Search, Quit, Select All, Duplicate, Assistant), and their exact bindings never block
+/// modifier-tolerant matching of `Scope::LibraryEditor` actions.
 const DEFINITION_EDITOR_INACTIVE: &[&str] =
     &[FILE_NEW, FILE_OPEN, FILE_SAVE_AS, EDIT_PASTE_OPTIONS, VIEW_SWITCH_UNITS, VIEW_GRID_FINER, VIEW_GRID_COARSER, VIEW_HIGHLIGHT_NET];
 
@@ -741,7 +743,13 @@ impl Keymap {
     /// chords (`Ctrl`/`Cmd` held) are taken: plain, `Shift`, `Alt`, and AltGr chords produce text
     /// and stay with the editor. When not typing this is exactly [`Self::consume`].
     pub fn consume_unless_typing(&self, ctx: &egui::Context, id: &str, typing: bool) -> bool {
-        ctx.input_mut(|input| self.consume_with(input, id, ConsumeOptions { command_only: typing, ..ConsumeOptions::new(&[]) }))
+        self.consume_unless_typing_ignoring(ctx, id, typing, &[])
+    }
+
+    /// Like [`Self::consume_unless_typing`], ignoring exact bindings on inactive actions listed in
+    /// `ignore` (as [`Self::consume_ignoring`] does).
+    pub fn consume_unless_typing_ignoring(&self, ctx: &egui::Context, id: &str, typing: bool, ignore: &[&str]) -> bool {
+        ctx.input_mut(|input| self.consume_with(input, id, ConsumeOptions { command_only: typing, ..ConsumeOptions::new(ignore) }))
     }
 
     /// Consume the first pressed key event matching `id` in `ctx`, ignoring exact bindings on
@@ -1893,6 +1901,34 @@ mod tests {
         let mut move_tool = Keymap::default();
         assert_eq!(move_tool.bind(LIBRARY_MOVE, "Shift+P", true), Ok(()));
         assert!(!move_tool.matches_key_event(LIBRARY_PLACE_PIN_PAD, egui::Key::P, shift), "an active library action keeps its chord");
+    }
+
+    #[test]
+    fn definition_editor_everywhere_fallbacks_ignore_inactive_actions() {
+        let ctrl_alt = egui::Modifiers { alt: true, ..CTRL };
+        let inactive = inactive_in_definition_editors();
+        assert!(inactive.contains(&VIEW_SWITCH_UNITS) && inactive.contains(&FILE_OPEN) && !inactive.contains(&EDIT_UNDO));
+        let mut units = Keymap::default();
+        assert_eq!(units.bind(VIEW_SWITCH_UNITS, "Ctrl+Alt+Z", false), Ok(()));
+        // Project workspaces (no ignore list): the exact Switch Units binding wins.
+        let mut input = input_with(vec![pressed(egui::Key::Z, ctrl_alt)]);
+        assert!(!units.consume_in_input_on(&mut input, EDIT_UNDO, false, false, &[]));
+        // Definition editors ignore inactive actions, so Ctrl+Alt+Z still reaches Undo.
+        assert!(units.consume_in_input_on(&mut input, EDIT_UNDO, false, false, &inactive));
+        assert!(input.events.is_empty());
+        let mut open = Keymap::default();
+        assert_eq!(open.bind(FILE_OPEN, "Ctrl+Alt+D", false), Ok(()));
+        let event = ChordKey { key: egui::Key::D, pressed: true, repeat: false, raw: ctrl_alt, modifiers: ctrl_alt };
+        assert!(!open.matches_chord_key(EDIT_DUPLICATE, event));
+        assert!(open.matches_chord_key_ignoring(EDIT_DUPLICATE, event, &inactive), "inactive Open does not block Duplicate");
+        // Exact bindings on actions active in the definition editors still block the fallback.
+        let mut active = Keymap::default();
+        assert_eq!(active.bind(LIBRARY_MOVE, "Ctrl+Alt+Z", false), Ok(()));
+        let mut input = input_with(vec![pressed(egui::Key::Z, ctrl_alt)]);
+        assert!(!active.consume_in_input_on(&mut input, EDIT_UNDO, false, false, &inactive));
+        let mut preferences = Keymap::default();
+        assert_eq!(preferences.bind(FILE_PREFERENCES, "Ctrl+Alt+D", false), Ok(()));
+        assert!(!preferences.matches_chord_key_ignoring(EDIT_DUPLICATE, event, &inactive), "active Preferences keeps its chord");
     }
 
     #[test]
