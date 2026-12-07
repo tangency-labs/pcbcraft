@@ -55,9 +55,7 @@ fn live_describe_commands_matches_describe_command_and_reports_per_entry_refusal
 
     // Verify live server initialize instructions and JSON-RPC validation bounds on the live server.
     let mut server = Server::new(Box::new(Remote::new(connection.0, connection.1).unwrap()));
-    let init = server
-        .handle(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}}))
-        .unwrap();
+    let init = server.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}})).unwrap();
     assert!(init["result"]["instructions"].as_str().unwrap().contains("describe_commands"), "{init}");
     for bad in [json!({"commands": []}), json!({"commands": vec!["view.fit"; pcbcraft_mcp::MAX_DESCRIBE_COMMANDS + 1]})] {
         let reply = server
