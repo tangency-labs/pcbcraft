@@ -494,7 +494,7 @@ mod tests {
         let n = engine::MAX_POINTS - 1;
         for k in 0..n as i64 {
             let (a, b) = ((k + 1) / 2, k / 2);
-            assert!(!extend_capped(&mut points, if n % 2 == 0 { p(b, a) } else { p(a, b) }));
+            assert!(!extend_capped(&mut points, if n.is_multiple_of(2) { p(b, a) } else { p(a, b) }));
         }
         assert_eq!(points.len(), engine::MAX_POINTS - 1);
         let last = *points.last().unwrap();
