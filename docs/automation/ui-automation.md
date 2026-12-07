@@ -86,10 +86,12 @@ operation completes like any other click: poll `ui.inspect` until its ticket
 reports `completed` or `cancelled` before sending the next input. A folded
 command that is disabled is refused, as a disabled button is. `ui.at` and the
 other input commands do not reveal; their error names the control to open
-first. While a drop-down or the **»** flyout is open, each row is
+first. While a drop-down or the **»** flyout is open, each command row is
 `toolbar:GROUP:menu:ACTION`; a folded command's row also carries the command's
 own name. A command whose button is still on the ribbon keeps that name on the
-button, so select its row by the menu name.
+button, so select its row by the menu name. A group with an inline control, such
+as a grid field, is one row in **»** named `toolbar:GROUP:menu` (labelled
+`GROUP…`); clicking it opens that group's drop-down with the control.
 
 `ui.at` takes `window` and `handle`, returning the enabled target's `x`, `y` and
 `layout`. Missing or duplicate names produce errors. Identical names in separate
