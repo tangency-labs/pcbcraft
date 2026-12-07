@@ -2914,3 +2914,133 @@ fn library_canvas_select_all_event_does_not_also_start_move() {
         assert!(matches!(doc.tool, canvas::Tool::Select), "{kind:?}: Ctrl+A must not start Move");
     }
 }
+
+/// The definition editors' Publish, Undo and Redo quick actions show the keys of the same keymap
+/// entries their keyboard dispatch consumes, and follow a remap of those entries.
+#[test]
+fn library_quick_actions_show_the_keys_their_dispatch_uses() {
+    fn shows_tooltip(h: &mut Harness<'_, PcbApp>, label: &str, tooltip: &str) -> bool {
+        let at = h.get_by_role_and_label(egui::Role::Button, label).rect().center();
+        h.hover_at(at);
+        h.run_steps(3);
+        h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == tooltip))
+    }
+    let publish = if IN_BROWSER { "Download Library Item" } else { "Publish Library Item" };
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        let mut app = PcbApp::default();
+        app.new_library_item(kind);
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        h.run();
+        for (label, action) in
+            [(publish, crate::keymap::FILE_SAVE), ("Undo Library Edit", crate::keymap::EDIT_UNDO), ("Redo Library Edit", crate::keymap::EDIT_REDO)]
+        {
+            let key = h.state().keymap.display_or_empty(action);
+            assert!(!key.is_empty(), "{kind:?}: {action} has a default key");
+            let tooltip = format!("{label} ({key})");
+            assert!(shows_tooltip(&mut h, label, &tooltip), "{kind:?}: {label} must show {tooltip}");
+        }
+        h.state_mut().keymap_mut().bind(crate::keymap::EDIT_UNDO, "Ctrl+J", true).unwrap();
+        h.run();
+        let key = h.state().keymap.display_or_empty(crate::keymap::EDIT_UNDO);
+        assert!(shows_tooltip(&mut h, "Undo Library Edit", &format!("Undo Library Edit ({key})")), "{kind:?}: Undo must follow the remap to {key}");
+    }
+}
+
+/// Save, Undo and Redo pressed in a definition editor while a project is open act on the library
+/// document only: the project's revision, undo and redo steps, symbols and save state stay as
+/// they were. The same keys pressed in the project act on the project only.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
+    type ProjectState = (u64, Option<Arc<pcbcraft_engine::Project>>, bool, bool, bool);
+    fn project(h: &Harness<'_, PcbApp>) -> ProjectState {
+        let app = h.state();
+        (
+            app.session.revision(),
+            app.session.snapshot(),
+            app.session.available("edit.undo"),
+            app.session.available("edit.redo"),
+            app.files.stand_in_waiting(),
+        )
+    }
+    fn same_project(a: &ProjectState, b: &ProjectState) -> bool {
+        a.0 == b.0 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4 && matches!((&a.1, &b.1), (Some(x), Some(y)) if Arc::ptr_eq(x, y))
+    }
+    fn symbols(h: &Harness<'_, PcbApp>) -> usize {
+        h.state().session.project().map_or(0, |project| project.symbols().len())
+    }
+    fn press(h: &mut Harness<'_, PcbApp>, modifiers: egui::Modifiers, key: egui::Key) {
+        h.key_press_modifiers(modifiers, key);
+        h.run();
+    }
+
+    let mut h = crate::tests::harness();
+    h.state_mut().files.use_stand_in();
+    crate::tests::resistor_at_origin(&mut h);
+    // Give the project both an undo step and a redo step.
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":revision}));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(symbols(&h), 1);
+
+    choose_workspace(&mut h, "Footprint Editor");
+    let id = h.state().library_editors.active.unwrap();
+    let original = h.state().library_editors.documents[&id].session.snapshot();
+    assert!(original.objects.contains_key(&3), "the new footprint has object 3");
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    h.state_mut().library_editors.edit(id, revision, Action::Delete { objects: vec![3] }).unwrap();
+    h.run();
+    let edited = h.state().library_editors.documents[&id].session.snapshot();
+    let project_before = project(&h);
+    assert!(project_before.2 && project_before.3, "the project has undo and redo steps");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Z);
+    let doc = &h.state().library_editors.documents[&id];
+    assert_eq!(doc.session.snapshot().native().unwrap(), original.native().unwrap(), "Undo reverts the library edit");
+    assert!(doc.session.can_redo());
+    assert!(same_project(&project(&h), &project_before), "library Undo leaves the project alone");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Y);
+    let doc = &h.state().library_editors.documents[&id];
+    assert_eq!(doc.session.snapshot().native().unwrap(), edited.native().unwrap(), "Redo reapplies the library edit");
+    assert!(same_project(&project(&h), &project_before), "library Redo leaves the project alone");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::S);
+    assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)), "library Save publishes the library item");
+    assert!(same_project(&project(&h), &project_before), "library Save neither saves nor changes the project");
+    assert!(!h.state().files.busy());
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+
+    // The reverse: the same keys in the project leave the library document alone.
+    choose_workspace(&mut h, "Schematic");
+    let library = |h: &Harness<'_, PcbApp>| {
+        let doc = &h.state().library_editors.documents[&id];
+        (doc.session.revision(), doc.session.snapshot(), doc.session.can_undo(), doc.session.can_redo())
+    };
+    let library_before = library(&h);
+    let unchanged = |h: &Harness<'_, PcbApp>| {
+        let now = library(h);
+        now.0 == library_before.0 && Arc::ptr_eq(&now.1, &library_before.1) && now.2 == library_before.2 && now.3 == library_before.3
+    };
+    let revision = h.state().session.revision();
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Z);
+    assert_eq!(symbols(&h), 0, "project Undo removes the first resistor");
+    assert_ne!(h.state().session.revision(), revision);
+    assert!(unchanged(&h), "project Undo leaves the library document alone");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Y);
+    assert_eq!(symbols(&h), 1, "project Redo restores the first resistor");
+    assert!(unchanged(&h), "project Redo leaves the library document alone");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::S);
+    assert!(h.state().files.stand_in_waiting(), "project Save starts a project save");
+    assert!(!matches!(h.state().dialog, Dialog::LibraryPublish(_)), "project Save does not publish the library item");
+    assert!(unchanged(&h), "project Save leaves the library document alone");
+}
