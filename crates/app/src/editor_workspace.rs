@@ -1582,9 +1582,8 @@ impl PcbApp {
             };
             // Note whether a held move's Primary release came before the press in this frame.
             let first_press = press_of(&|button| button == egui::PointerButton::Primary).or_else(|| press_of(&|button| !navigates(button)));
-            let release = |event: &egui::Event| {
-                matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. })
-            };
+            let release =
+                |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
             let actionable_press = first_press.map(|(index, pos, button)| (pos, button, held_group && input.events[..index].iter().any(release)));
             let mut press: Option<egui::Pos2> = None;
             let mut moved = false;
