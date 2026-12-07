@@ -168,6 +168,7 @@ fn t_junction_rail_spreads_with_junctions_sliding_and_grounds_following() {
     assert_eq!(s.revision(), revision, "a dry run changes nothing");
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(plan["landings"], json!([]), "{plan}");
+    assert_eq!(plan["landings_total"], 0, "{plan}");
     assert_eq!(plan["connectivity_changes"], json!([]), "{plan}");
     assert!(plan.get("refusal").is_none(), "{plan}");
     let planned: Vec<_> = plan["symbols"].as_array().unwrap().iter().map(|entry| entry["to"]["x_nm"].as_i64().unwrap()).collect();
@@ -306,6 +307,7 @@ fn landing_on_another_net_is_reported_and_refused_unless_allowed() {
     let plan = run(&mut s, ALIGN_SYMBOLS, dry)["arrangement"].clone();
     let landings = plan["landings"].as_array().unwrap();
     assert_eq!(landings.len(), 1, "{plan}");
+    assert_eq!(plan["landings_total"], 1, "{plan}");
     assert_eq!(landings[0]["on"], json!({"wire": wire}));
     assert_eq!(landings[0]["at"], point(10 * G, 0));
     let changes = plan["connectivity_changes"].as_array().unwrap();
@@ -358,4 +360,109 @@ fn align_anchors_pick_the_target_coordinate() {
         let xs: Vec<_> = caps.iter().map(|cap| position(s.project().unwrap(), cap).x_nm / G).collect();
         assert_eq!(xs, [0, 6, 13], "{anchor}: symbols move only along the axis");
     }
+}
+
+/// Distributing symbols with off-grid origins keeps the anchor symbol where it is and puts
+/// every other symbol on the grid.
+#[test]
+fn distribution_rounds_the_other_targets_to_the_grid() {
+    let mut s = session();
+    let caps: Vec<_> = [1, 2 * G + 1, 6 * G + 1].into_iter().map(|x| capacitor(&mut s, x, 0, 90)).collect();
+    run(&mut s, DISTRIBUTE_SYMBOLS, json!({"symbols":caps,"axis":"x"}));
+    let xs: Vec<_> = caps.iter().map(|cap| position(s.project().unwrap(), cap).x_nm).collect();
+    assert_eq!(xs, [1, 3 * G, 6 * G]);
+}
+
+/// A selected ground symbol that the alignment does not move keeps its place instead of being
+/// carried along by the capacitor wired to it; the wire between them stretches.
+#[test]
+fn a_selected_power_symbol_that_stays_is_not_carried_along() {
+    let mut s = session();
+    let cap = capacitor(&mut s, 0, 0, 90);
+    let (bottom, at) = pins(s.project().unwrap(), &cap).pop().unwrap();
+    let gnd = ground(&mut s, at.x_nm + 4 * G, at.y_nm + 4 * G);
+    let terminal = pins(s.project().unwrap(), &gnd)[0].0.clone();
+    run(&mut s, CONNECT_PINS, json!({"from":{"symbol":cap,"terminal":bottom},"to":{"symbol":gnd,"terminal":terminal}}));
+    let before = s.snapshot().unwrap();
+    let params = json!({"symbols":[gnd, cap],"axis":"x"});
+    let mut dry = params.clone();
+    dry["dry_run"] = json!(true);
+    let plan = run(&mut s, ALIGN_SYMBOLS, dry)["arrangement"].clone();
+    assert_eq!(plan["following"]["symbols"], json!([]), "{plan}");
+    run(&mut s, ALIGN_SYMBOLS, params);
+    let after = s.snapshot().unwrap();
+    assert_eq!(position(&after, &gnd), position(&before, &gnd), "the selected ground symbol stays");
+    assert_eq!(position(&after, &cap).x_nm, position(&before, &gnd).x_nm);
+    assert_eq!(nets(&after), nets(&before));
+}
+
+/// A label on a pin that a pin-to-pin rail runs through moves with the pin when the rail
+/// moves with it.
+#[test]
+fn a_label_on_a_pin_moves_with_the_rail_through_it() {
+    let (mut s, caps, _) = through_rail();
+    let (_, at) = pins(s.project().unwrap(), &caps[1])[0].clone();
+    run(&mut s, net_labels::ADD, json!({"name":"VCC","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let label = s.project().unwrap().net_labels().iter().find(|label| label.at == at).unwrap().id;
+    let before = s.snapshot().unwrap();
+    run(&mut s, ALIGN_SYMBOLS, json!({"symbols":caps,"axis":"y","at_nm":4 * G}));
+    let after = s.snapshot().unwrap();
+    let moved = after.net_labels().iter().find(|candidate| candidate.id == label).unwrap().at;
+    assert_eq!(moved, Point { x_nm: at.x_nm, y_nm: at.y_nm + 4 * G });
+    assert_eq!(nets(&after), nets(&before));
+}
+
+/// A tail that comes to run across a stationary label joins it: the dry run reports the
+/// change and the default commit refuses it. A tail that stops short changes nothing.
+#[test]
+fn a_tail_running_across_a_label_is_a_connectivity_change() {
+    let mut s = session();
+    let cap = capacitor(&mut s, 0, 0, 90);
+    let (bottom, at) = pins(s.project().unwrap(), &cap).pop().unwrap();
+    run(&mut s, DRAW_WIRE, json!({"from":{"symbol":cap,"terminal":bottom},"to":point(at.x_nm + 6 * G, at.y_nm),"bends":[]}));
+    run(&mut s, net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":at.x_nm + 8 * G,"y_nm":at.y_nm}));
+    let short = json!({"symbols":[cap],"axis":"x","at_nm":G});
+    let mut dry = short.clone();
+    dry["dry_run"] = json!(true);
+    let plan = run(&mut s, ALIGN_SYMBOLS, dry)["arrangement"].clone();
+    assert_eq!(plan["connectivity_changes"], json!([]), "{plan}");
+
+    let across = json!({"symbols":[cap],"axis":"x","at_nm":4 * G});
+    let mut dry = across.clone();
+    dry["dry_run"] = json!(true);
+    let plan = run(&mut s, ALIGN_SYMBOLS, dry)["arrangement"].clone();
+    assert!(!plan["connectivity_changes"].as_array().unwrap().is_empty(), "{plan}");
+    let before = s.snapshot().unwrap();
+    let error = refused(&mut s, ALIGN_SYMBOLS, across);
+    assert!(error.contains("connectivity"), "{error}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "a refusal changes nothing");
+
+    run(&mut s, ALIGN_SYMBOLS, short);
+    assert_eq!(position(s.project().unwrap(), &cap).x_nm, G);
+}
+
+/// A stretched pin-to-pin wire whose new middle leg runs through another net's label is
+/// refused by default, and joined when the caller passes `allow_connectivity_change`.
+#[test]
+fn a_stretched_wire_through_a_label_joins_with_consent() {
+    let mut s = session();
+    let a = capacitor(&mut s, 0, 0, 0);
+    let b = capacitor(&mut s, 10 * G, 0, 0);
+    let from = pins(s.project().unwrap(), &a)[1].0.clone();
+    let to = pins(s.project().unwrap(), &b)[0].0.clone();
+    run(&mut s, CONNECT_PINS, json!({"from":{"symbol":a,"terminal":from},"to":{"symbol":b,"terminal":to}}));
+    run(&mut s, net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":5 * G,"y_nm":2 * G}));
+    let params = json!({"symbols":[b],"axis":"y","at_nm":4 * G});
+    let error = refused(&mut s, ALIGN_SYMBOLS, params.clone());
+    assert!(error.contains("SIG"), "{error}");
+
+    let mut allowed = params;
+    allowed["allow_connectivity_change"] = json!(true);
+    let mut dry = allowed.clone();
+    dry["dry_run"] = json!(true);
+    let plan = run(&mut s, ALIGN_SYMBOLS, dry)["arrangement"].clone();
+    assert!(plan.get("refusal").is_none(), "{plan}");
+    assert!(!plan["connectivity_changes"].as_array().unwrap().is_empty(), "{plan}");
+    run(&mut s, ALIGN_SYMBOLS, allowed);
+    assert_eq!(position(s.project().unwrap(), &b).y_nm, 4 * G);
 }

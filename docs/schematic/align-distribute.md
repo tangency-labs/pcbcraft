@@ -17,7 +17,9 @@ choose one of:
 | Align to Horizontal Center | Move the symbols vertically onto the grid line nearest the middle of their Y range |
 | Distribute Horizontally / Vertically | Keep the outer symbols and space the others evenly between them, rounded to the grid (three or more symbols) |
 
-Only the selected symbols are arranged; other selected items stay where they
+Only the selected symbols decide the arrangement. Wires, net labels and power
+symbols attached to them can still follow them as described below, even when
+they are selected too; selected items that are not attached stay where they
 are. A choice that would change connectivity is refused and the reason appears
 in the status bar. The menu rows are live MCP targets named
 `toolbar:Modify:menu:<choice>`.
@@ -39,9 +41,10 @@ how each wire follows:
   bends; its end legs stretch orthogonally, as when a symbol is moved on its own.
   A rail running pin to pin through a row of capacitors stretches between them.
 
-Net labels and power symbols sitting directly on a moving pin move with it,
-unless a wire that stays behind also passes through them. A wire whose two ends
-move by the same amount keeps its shape. All symbols move at once, so the order
+A wire whose two ends move by the same amount keeps its shape. Net labels and
+power symbols sitting directly on a moving pin move with it, unless a wire
+through them stays behind, stretches or moves by a different amount. A selected
+symbol never follows another one, even when it does not move itself. All symbols move at once, so the order
 of the moves does not matter.
 
 ## Through MCP
@@ -66,7 +69,8 @@ by:
   rounded to the grid; or neither, to spread them over their current extent.
 
 Its `anchor` says which part stays in place: `min` (default), `max`, or
-`center`, the grid line nearest the middle.
+`center`, the grid line nearest the middle. The other symbols' targets are
+rounded to the grid even when the anchor symbol sits off it.
 
 Both commands take `expected_revision`, optional `sheet` (required when the
 project has several sheets), `auto_heal` (default true) and:
@@ -75,12 +79,16 @@ project has several sheets), `auto_heal` (default true) and:
   `{"revision", "dry_run": true, "arrangement": {...}}`. The arrangement lists
   each symbol's `from` and `to` positions, the `following` symbols, net labels,
   junctions and wires, the `landings` where a moved pin would come to rest on
-  another symbol's pin, a wire or a net label it did not touch before, and the
+  another symbol's pin, a wire or a net label it did not touch before (at most
+  100, with `landings_total` counting all of them), and the
   `connectivity_changes`: nets `joined`, `split` or `renamed`, found by comparing
-  which pins and named anchors share a net before and after. A plan that wire
-  healing would refuse carries the reason as `refusal`.
+  which pins and named anchors share a net before and after. A plan that the
+  commit would refuse, because wire healing refuses it, a stretched wire would
+  run through another net's label or power symbol, or a moved pin would leave
+  the sheet, carries the reason as `refusal`.
 - `allow_connectivity_change: true`, which commits a move that joins, splits or
-  renames a net. Without it such a move is refused and nothing changes. Landings
+  renames a net, including a stretched wire that comes to run through another
+  net's label. Without it such a move is refused and nothing changes. Landings
   that leave every net as it was are not refused.
 
 Symbols on another sheet than the addressed one are refused by name. A request

@@ -14,11 +14,13 @@
 //! - Any other wire keeps its far end and its bends, and its end legs stretch orthogonally as
 //!   when a symbol is moved alone. A rail running pin to pin through the symbols stretches.
 //!
-//! Net labels and power symbols sitting directly on a moving pin move with it unless another
-//! wire also holds them. A wire whose two ends move by the same displacement keeps its shape.
+//! A wire whose two ends move by the same displacement keeps its shape. Net labels and power
+//! symbols sitting directly on a moving pin move with it unless a wire through them stays,
+//! stretches or moves by another displacement.
 //!
 //! The plan reports the planned positions, the objects that follow, pins that would land on
-//! another pin, wire or net label, and every change of connectivity (nets joined, split or
+//! another pin, wire or net label (at most 100 of them, with their total), and every
+//! change of connectivity (nets joined, split or
 //! renamed), comparing net membership before and after. A committed move that changes
 //! connectivity is refused unless the caller passes `allow_connectivity_change: true`.
 
@@ -45,6 +47,8 @@ pub const ALIGN_ANCHORS: [&str; 5] = ["first", "last", "min", "max", "center"];
 pub const DISTRIBUTE_ANCHORS: [&str; 3] = ["min", "max", "center"];
 /// Most wires one tail may hold; a larger attached network is treated as fixed wiring.
 const MAX_TAIL_WIRES: usize = 32;
+/// Most landings a plan lists; `landings_total` still counts every one.
+const MAX_LANDINGS: usize = 100;
 
 /// The coordinate a symbol arrangement changes. Symbols move only along it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +180,8 @@ fn align_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Vec<(u6
 /// Symbols keep their order along the axis; ties follow request order. Offsets from the first
 /// symbol are whole multiples of a grid `pitch_nm`, or spread a `span_nm` (default: the current
 /// extent) as evenly as the grid allows. The `anchor` keeps the smallest coordinate (default),
-/// the largest one, or the grid line nearest the middle in place.
+/// the largest one, or the grid line nearest the middle in place. Every other symbol's target
+/// is rounded to the grid, so an off-grid anchor symbol does not pull the others off the grid.
 fn distribute_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Vec<(u64, i64)>, CommandError> {
     let symbols = requested(project, params, axis, 2)?;
     let (pitch, span) = (params["pitch_nm"].as_i64(), params["span_nm"].as_i64());
@@ -201,15 +206,15 @@ fn distribute_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Ve
         })
         .collect();
     let last = offsets[offsets.len() - 1];
-    let base = match params["anchor"].as_str().unwrap_or("min") {
-        "min" => min,
-        "max" => max.saturating_sub(last),
-        "center" => snap((min + max).div_euclid(2)).saturating_sub(snap(last.div_euclid(2))),
+    let (base, fixed) = match params["anchor"].as_str().unwrap_or("min") {
+        "min" => (min, Some(0)),
+        "max" => (max.saturating_sub(last), Some(order.len() - 1)),
+        "center" => (snap((min + max).div_euclid(2)).saturating_sub(snap(last.div_euclid(2))), None),
         _ => return Err(CommandError::InvalidParams("anchor must be min, max or center".into())),
     };
     let mut deltas = vec![(0, 0); symbols.len()];
     for (rank, &index) in order.iter().enumerate() {
-        let target = base.saturating_add(offsets[rank]);
+        let target = if fixed == Some(rank) { symbols[index].1 } else { snap(base.saturating_add(offsets[rank])) };
         if !(-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&target) {
             return Err(CommandError::InvalidParams("the distribution would move a symbol outside the schematic bounds".into()));
         }
@@ -325,15 +330,18 @@ struct Sheet<'a> {
     incident: BTreeMap<WireEndpoint, Vec<usize>>,
     /// Contact-making net labels: ID and position.
     labels: Vec<(u64, Point)>,
-    /// One-pin power symbols that are not requested themselves, with their pin position.
+    /// One-pin power symbols that are not selected themselves, with their pin position. A
+    /// selected one keeps its planned place, even when its displacement is zero.
     power: BTreeMap<u64, Point>,
     /// Requested symbols and their displacement.
     requested: &'a BTreeMap<u64, Point>,
 }
 
 impl<'a> Sheet<'a> {
-    /// Index the sheet once for planning.
-    fn new(project: &'a Project, requested: &'a BTreeMap<u64, Point>) -> Self {
+    /// Index the sheet once for planning. `requested` holds the selected symbols that move;
+    /// `selected` holds every selected symbol, including those that stay put, none of which
+    /// may be carried as a follower.
+    fn new(project: &'a Project, requested: &'a BTreeMap<u64, Point>, selected: &BTreeSet<u64>) -> Self {
         let mut incident: BTreeMap<WireEndpoint, Vec<usize>> = BTreeMap::new();
         for (index, wire) in project.wires().iter().enumerate() {
             for end in wire.endpoints() {
@@ -347,7 +355,7 @@ impl<'a> Sheet<'a> {
                 _ => None,
             })
             .filter(|(symbol, _)| {
-                !requested.contains_key(symbol) && project.symbol_index(*symbol).is_some_and(|index| project.symbols()[index].terminals().len() == 1)
+                !selected.contains(symbol) && project.symbol_index(*symbol).is_some_and(|index| project.symbols()[index].terminals().len() == 1)
             })
             .collect();
         Self {
@@ -361,15 +369,17 @@ impl<'a> Sheet<'a> {
     }
 
     /// Decide what follows each requested symbol, in symbol ID order so the plan is
-    /// deterministic: tails first, then sliding junctions, then markers on the pins. A wire
-    /// whose two ends then move by the same displacement keeps its shape.
+    /// deterministic: tails first, then sliding junctions. A wire whose two ends then move by
+    /// the same displacement keeps its shape. Markers on the pins are decided against that
+    /// settled wire motion, and the sweep and marker pass repeat until neither adds anything,
+    /// so a rail that moves through a pin carries the pin's marker along.
     fn plan(&self, axis: Axis) -> Motion {
         let mut motion = Motion { symbols: self.requested.clone(), ..Motion::default() };
         for (&symbol, &delta) in self.requested {
             let Some(index) = self.project.symbol_index(symbol) else { continue };
             let placement = &self.project.symbols()[index];
             let pins = placement.pins();
-            for (terminal, pin) in placement.terminals().into_iter().zip(pins.iter().copied()) {
+            for terminal in placement.terminals() {
                 let start = WireEndpoint::Terminal(terminal);
                 for &wire in self.incident.get(&start).into_iter().flatten() {
                     if motion.wires.contains_key(&wire) {
@@ -379,11 +389,28 @@ impl<'a> Sheet<'a> {
                         motion.claim(group, delta);
                     }
                 }
-                if let Some(group) = self.markers_at(pin, &motion) {
-                    motion.claim(group, delta);
-                }
             }
         }
+        loop {
+            self.carry_rigid_wires(&mut motion);
+            let claimed = (motion.labels.len(), motion.symbols.len());
+            for (&symbol, &delta) in self.requested {
+                let Some(index) = self.project.symbol_index(symbol) else { continue };
+                for pin in self.project.symbols()[index].pins() {
+                    if let Some(group) = self.markers_at(pin, delta, &motion) {
+                        motion.claim(group, delta);
+                    }
+                }
+            }
+            if (motion.labels.len(), motion.symbols.len()) == claimed {
+                return motion;
+            }
+        }
+    }
+
+    /// Move every wire whose two ends both move by the same displacement by that displacement,
+    /// so it keeps its shape. Wires already planned keep their displacement.
+    fn carry_rigid_wires(&self, motion: &mut Motion) {
         for (index, wire) in self.project.wires().iter().enumerate() {
             if motion.wires.contains_key(&index) {
                 continue;
@@ -394,7 +421,6 @@ impl<'a> Sheet<'a> {
                 motion.wires.insert(index, a);
             }
         }
-        motion
     }
 
     /// Follow `wire` away from `start`, an endpoint of the moving symbol `owner`. Return the
@@ -501,23 +527,26 @@ impl<'a> Sheet<'a> {
         Some(group)
     }
 
-    /// Net labels and power symbols directly on a moving pin at `at`, when no wire that stays
-    /// behind passes through that point.
-    fn markers_at(&self, at: Point, motion: &Motion) -> Option<Group> {
+    /// Net labels and power symbols directly on a pin at `at` moving by `delta`, when every wire
+    /// through that point moves by `delta` too. A wire that stays behind, stretches, or moves
+    /// by another displacement holds the markers in place.
+    fn markers_at(&self, at: Point, delta: Point, motion: &Motion) -> Option<Group> {
         let labels: BTreeSet<u64> = self.labels.iter().filter(|(_, point)| *point == at).map(|&(id, _)| id).collect();
         let symbols: BTreeSet<u64> = self.power.iter().filter(|(_, point)| **point == at).map(|(&symbol, _)| symbol).collect();
         if labels.is_empty() && symbols.is_empty() {
             return None;
         }
-        let held = self.paths.iter().enumerate().any(|(index, path)| !motion.wires.contains_key(&index) && path_contains_point(path, at));
+        let held = self.paths.iter().enumerate().any(|(index, path)| motion.wires.get(&index) != Some(&delta) && path_contains_point(path, at));
         (!held).then_some(Group { labels, symbols, ..Group::default() })
     }
 }
 
 /// Pins of moved symbols that would come to rest on another symbol's pin, a wire or a net
 /// label they did not touch before. Measured on the unhealed candidate, so healing cannot hide
-/// a landing by connecting it. A pin pair where both symbols move is reported once.
-fn landings(before: &Project, after: &Project, motion: &Motion) -> Vec<Value> {
+/// a landing by connecting it. A pin pair where both symbols move is reported once. Returns at
+/// most [`MAX_LANDINGS`] landings and the total count, so stacking many symbols on one point
+/// keeps the reply bounded.
+fn landings(before: &Project, after: &Project, motion: &Motion) -> (Vec<Value>, usize) {
     let pins = |project: &Project| -> BTreeMap<Terminal, Point> {
         project.symbols().iter().flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins())).collect()
     };
@@ -529,12 +558,18 @@ fn landings(before: &Project, after: &Project, motion: &Motion) -> Vec<Value> {
     let old_paths: Vec<_> = before.wires().iter().map(|wire| before.wire_path(wire)).collect();
     let new_paths: Vec<_> = after.wires().iter().map(|wire| after.wire_path(wire)).collect();
     let mut found = Vec::new();
+    let mut total = 0;
     for (terminal, &to) in new.iter().filter(|(terminal, _)| motion.symbols.contains_key(&terminal.symbol)) {
         let Some(&from) = old.get(terminal) else { continue };
         if from == to {
             continue;
         }
-        let mut report = |on: Value| found.push(json!({"pin": terminal.inspect(), "at": to, "on": on}));
+        let mut report = |on: Value| {
+            total += 1;
+            if found.len() < MAX_LANDINGS {
+                found.push(json!({"pin": terminal.inspect(), "at": to, "on": on}));
+            }
+        };
         for other in at_point.get(&(to.x_nm, to.y_nm)).into_iter().flatten() {
             let both_move = motion.symbols.contains_key(&other.symbol) && old.get(other) != new.get(other);
             if other.symbol != terminal.symbol && old.get(other) != Some(&from) && !(both_move && other < terminal) {
@@ -555,7 +590,7 @@ fn landings(before: &Project, after: &Project, motion: &Motion) -> Vec<Value> {
             }
         }
     }
-    found
+    (found, total)
 }
 
 /// A readable name for one pin: its symbol's reference and pin number.
@@ -650,8 +685,12 @@ pub(crate) struct Arrangement {
 impl Project {
     /// Plan `command` ([`ALIGN_SYMBOLS`] or [`DISTRIBUTE_SYMBOLS`]) on this sheet projection
     /// at `revision`, which seeds identities allocated by healing. Invalid requests are errors.
-    /// A plan that healing or the followed-wire check refuses carries that refusal in `next`
-    /// and as the report's `refusal`, so a dry run can still show its positions and landings.
+    /// A plan that puts a moved symbol's pin outside the sheet, or that healing or the
+    /// followed-wire check refuses, carries that refusal in `next` and as the report's
+    /// `refusal`, so a dry run can still show its positions and landings and refuses what a
+    /// commit would. With `allow_connectivity_change: true` the followed-wire check is skipped:
+    /// a stretched wire running through another net's marker is then reported among the
+    /// connectivity changes, which compare freshly computed nets, and accepted.
     pub(crate) fn symbol_arrangement(&self, command: &str, params: &Value, revision: u64) -> Result<Arrangement, CommandError> {
         let axis = params["axis"].as_str().and_then(Axis::parse).ok_or_else(|| CommandError::InvalidParams("axis must be x or y".into()))?;
         let deltas = if command == DISTRIBUTE_SYMBOLS { distribute_deltas(self, params, axis)? } else { align_deltas(self, params, axis)? };
@@ -663,25 +702,45 @@ impl Project {
             positions.push(json!({"symbol": symbol.id(), "reference": self.reference(symbol), "from": symbol.position, "to": to}));
         }
         let requested: BTreeMap<u64, Point> = deltas.iter().filter(|(_, delta)| *delta != 0).map(|&(id, delta)| (id, axis.along(delta))).collect();
+        let selected: BTreeSet<u64> = deltas.iter().map(|&(id, _)| id).collect();
         let mut report = json!({
             "axis": axis.name(),
             "symbols": positions,
             "following": {"symbols": [], "net_labels": [], "junctions": [], "wires": []},
             "landings": [],
+            "landings_total": 0,
             "connectivity_changes": [],
         });
         if requested.is_empty() {
             return Ok(Arrangement { next: Ok(None), report, changes: Vec::new() });
         }
-        let motion = Sheet::new(self, &requested).plan(axis);
+        let motion = Sheet::new(self, &requested, &selected).plan(axis);
         let moved = motion.apply(self)?;
         report["following"] = motion.followers(self, &requested);
-        report["landings"] = json!(landings(self, &moved, &motion));
+        let (landed, total) = landings(self, &moved, &motion);
+        report["landings"] = json!(landed);
+        report["landings_total"] = json!(total);
         let followed: BTreeSet<String> = motion.wires.keys().filter_map(|&index| self.wires().get(index)).map(crate::schematic::Wire::id).collect();
-        let next = moved.healed(self, revision, crate::wire::auto_heal(params)).and_then(|next| {
-            next.check_followed_wires(self, &followed)?;
-            Ok(next)
-        });
+        let allowed = params["allow_connectivity_change"].as_bool() == Some(true);
+        let outside = motion
+            .symbols
+            .keys()
+            .filter_map(|&id| moved.symbol_index(id))
+            .map(|index| &moved.symbols()[index])
+            .find(|symbol| !symbol.pins_fit_sheet());
+        let next = match outside {
+            Some(symbol) => Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", moved.reference(symbol)))),
+            None => moved.healed(self, revision, crate::wire::auto_heal(params)).and_then(|mut next| {
+                // Healing may keep the source's connectivity cache when no wire endpoint
+                // changed, but moved routes and labels can still make new contacts.
+                next.sheet_mut().connectivity = Arc::default();
+                next.named_graph = Arc::default();
+                if !allowed {
+                    next.check_followed_wires(self, &followed)?;
+                }
+                Ok(next)
+            }),
+        };
         let mut changes = Vec::new();
         match &next {
             Ok(next) => {
