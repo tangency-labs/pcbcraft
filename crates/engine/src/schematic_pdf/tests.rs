@@ -859,7 +859,8 @@ fn every_line_of_a_multi_line_note_is_drawn() {
         json!({"sheet":id,"text":"Turned one\nTurned two","x_nm":80*GRID_NM,"y_nm":40*GRID_NM,"rotation":90}),
     );
     let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
-    let objects = objects(&export(&project, target).unwrap());
+    let pdf = export(&project, target).unwrap();
+    let objects = objects(&pdf);
     let runs = text_runs(&objects, 3);
     let run = |name: &str| runs.iter().find(|(text, _)| text == name).unwrap_or_else(|| panic!("{name} is drawn: {runs:?}")).1.clone();
     let mm = |pt: f64| pt * 25.4 / 72.;
