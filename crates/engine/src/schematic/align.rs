@@ -708,8 +708,10 @@ impl Project {
     /// `refusal`, so a dry run can still show its positions and landings and refuses what a
     /// commit would. With `allow_connectivity_change: true` the followed-wire check is skipped:
     /// a stretched wire running through another net's marker is then reported among the
-    /// connectivity changes, which compare freshly computed nets, and accepted.
-    pub(crate) fn symbol_arrangement(&self, command: &str, params: &Value, revision: u64) -> Result<Arrangement, CommandError> {
+    /// connectivity changes, which compare freshly computed nets, and accepted. With
+    /// `reporting: false` (a commit) the followers and landings are not collected, so the
+    /// report holds only the positions and connectivity changes.
+    pub(crate) fn symbol_arrangement(&self, command: &str, params: &Value, revision: u64, reporting: bool) -> Result<Arrangement, CommandError> {
         let axis = params["axis"].as_str().and_then(Axis::parse).ok_or_else(|| CommandError::InvalidParams("axis must be x or y".into()))?;
         let deltas = if command == DISTRIBUTE_SYMBOLS { distribute_deltas(self, params, axis)? } else { align_deltas(self, params, axis)? };
         let mut positions = Vec::with_capacity(deltas.len());
@@ -734,10 +736,12 @@ impl Project {
         }
         let motion = Sheet::new(self, &requested, &selected).plan(axis);
         let moved = motion.apply(self)?;
-        report["following"] = motion.followers(self, &requested);
-        let (landed, total) = landings(self, &moved, &motion);
-        report["landings"] = json!(landed);
-        report["landings_total"] = json!(total);
+        if reporting {
+            report["following"] = motion.followers(self, &requested);
+            let (landed, total) = landings(self, &moved, &motion);
+            report["landings"] = json!(landed);
+            report["landings_total"] = json!(total);
+        }
         let followed: BTreeSet<String> = motion.wires.keys().filter_map(|&index| self.wires().get(index)).map(crate::schematic::Wire::id).collect();
         let allowed = params["allow_connectivity_change"].as_bool() == Some(true);
         let outside = motion
@@ -779,7 +783,7 @@ impl Session {
     /// returned as they are. A plan that moves nothing leaves the revision and history alone.
     pub(crate) fn arrange_symbols(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        let arrangement = self.open_project()?.symbol_arrangement(command, params, self.revision())?;
+        let arrangement = self.open_project()?.symbol_arrangement(command, params, self.revision(), false)?;
         if crate::board::transform::is_dry_run(params) {
             return Ok(());
         }
@@ -804,7 +808,7 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
         let view = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
-        let arrangement = view.symbol_arrangement(command, params, self.revision())?;
+        let arrangement = view.symbol_arrangement(command, params, self.revision(), true)?;
         Ok(json!({"revision": self.revision(), "dry_run": true, "arrangement": arrangement.report}))
     }
 }
