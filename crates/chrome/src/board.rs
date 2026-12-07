@@ -93,11 +93,17 @@ pub fn drawing(p: &Painter, points: Vec<Pos2>, closed: bool, width: Option<f32>,
     }
 }
 
-/// Draw the shared handles for an editable canvas path.
+/// Draw the shared handles for an editable PCB canvas path, in the canvas scheme's selection
+/// colour.
 pub fn drawing_vertices(p: &Painter, points: impl IntoIterator<Item = Pos2>) {
-    let accent = canvas_scheme::active().selection;
+    vertex_handles(p, points, canvas_scheme::active().selection);
+}
+
+/// Draw the shared handles for an editable canvas path in `color`; canvases outside the PCB
+/// scheme, such as the symbol editor, pass their own.
+pub fn vertex_handles(p: &Painter, points: impl IntoIterator<Item = Pos2>, color: Color32) {
     for point in points {
-        p.rect_filled(Rect::from_center_size(point, vec2(7., 7.)), 0, accent);
+        p.rect_filled(Rect::from_center_size(point, vec2(7., 7.)), 0, color);
     }
 }
 

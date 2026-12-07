@@ -102,6 +102,12 @@ pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
     if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().grid } else { Tokens::plain().canvas_grid }
 }
 
+/// Vertex and resize handle colour for a definition kind: the canvas scheme's selection colour
+/// on a footprint, the plain accent on a symbol, which the PCB scheme never recolours.
+pub(super) fn handle_color(kind: Kind) -> egui::Color32 {
+    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().selection } else { Tokens::plain().accent }
+}
+
 /// Use the existing drawing-tool glyphs in Browser rows, without deriving identity from labels.
 pub(super) fn browser_icon(primitive: &Primitive) -> pcbcraft_chrome::workspace::ToolIcon {
     use pcbcraft_chrome::workspace::ToolIcon;
@@ -1367,7 +1373,7 @@ impl Document {
                 None => path_preview.is_some(),
             };
             if vertices && let Some(path) = DefinitionPath::of(primitive) {
-                board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
+                board::vertex_handles(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)), handle_color(item.kind));
             }
         }
         if let Some(snap) = path_alignment {
@@ -1439,7 +1445,11 @@ impl Document {
             None
         };
         if let Some(primitive) = resize_handles {
-            board::drawing_vertices(&painter, shape_handles::handles(primitive).into_iter().map(|(_, at)| self.camera.screen(at, area)));
+            board::vertex_handles(
+                &painter,
+                shape_handles::handles(primitive).into_iter().map(|(_, at)| self.camera.screen(at, area)),
+                handle_color(item.kind),
+            );
         }
         if let Tool::Box { start, .. } = self.tool
             && let Some(point) = pointer
