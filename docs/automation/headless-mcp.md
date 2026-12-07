@@ -227,15 +227,19 @@ listed as kept. Old paths wider than the new route are kept and listed in
 test-point mark protect the old path and are listed in `kept_locked`. When
 `remove_vias` is false, old loop chains that would require deleting an internal
 old via are kept and those internal via IDs are listed in `kept_vias`.
-When `remove_loops` or `dry_run` is true, the response is `revision` plus
+When `remove_loops` is true without `dry_run`, the response is `revision`,
 `loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
 `removed_vias`, `split_tracks`, `kept_narrower`, `kept_locked`, `kept_vias`,
-`changed`, `dry_run`). `removed_tracks` includes the original UUID of any split
-old track, while `split_tracks` lists `{original, kept_tracks}` for each split
-track and `added_tracks` / `added_vias` list only the newly routed copper. With
-`dry_run` true, revision and history stay unchanged. `remove_loops` and `dry_run`
-also work alongside `replacements` and `via_moves`: displaced neighbor tracks and
-moved vias are excluded from old-loop removal and from `added_tracks` / `added_vias`.
+`changed`, `dry_run`), and the created-copper ID fields (`track_ids`, `via_ids`,
+`replacement_track_ids`). When `dry_run` is true (with or without
+`remove_loops`), the response is `revision` plus `loop_removal` only
+(`track_ids`, `via_ids`, and `replacement_track_ids` are omitted), and revision
+and history stay unchanged. `removed_tracks` includes the original UUID of any
+split old track, while `split_tracks` lists `{original, kept_tracks}` for each
+split track and `added_tracks` / `added_vias` list only the newly routed copper.
+`remove_loops` and `dry_run` also work alongside `replacements` and `via_moves`:
+displaced neighbor tracks and moved vias are excluded from old-loop removal and
+from `added_tracks` / `added_vias`.
 
 `pcb.remove_loops` runs the same loop solver as a standalone post-placement
 cleanup step for an already-placed route, taking required non-empty `keep_tracks`
