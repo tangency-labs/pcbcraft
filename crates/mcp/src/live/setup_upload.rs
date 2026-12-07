@@ -4,8 +4,9 @@ use craft_control::loopback::{AUTH_LIMIT, Connection};
 use pcbcraft_engine::{PREVIEW_BOARD_SETUP, SET_BOARD_SETUP, error_codes::ErrorCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::Instant;
 
-use crate::Failure;
+use crate::{Failure, timing::elapsed_ns};
 
 use super::VERSIONED_EXECUTE;
 
@@ -55,6 +56,14 @@ impl Upload {
         }
         Ok(body)
     }
+
+    /// Like [`Self::receive`], returning `(body, bytes, elapsed_ns)` for live timing records.
+    pub fn receive_timed(self, peer: &mut Connection) -> Result<(Value, usize, u64), Failure> {
+        let started = Instant::now();
+        let bytes = self.bytes;
+        let body = self.receive(peer)?;
+        Ok((body, bytes, elapsed_ns(started)))
+    }
 }
 
 /// Select the upload path only if the serialized legacy request with credential would not fit.
@@ -86,6 +95,30 @@ pub(super) fn send_body(peer: &mut Connection, bytes: &[u8]) -> Result<(), Failu
         return peer.send_frame(bytes).map_err(|_| {
             Failure::new(ErrorCode::ConnectionFailed, "Could not finish sending Board Setup. Inspect the project before retrying an edit.")
         });
+    }
+    if let Some(error) = answer["error"].as_str() {
+        if error == format!("Unknown live control method `{METHOD}`") {
+            return Err(Failure::new(
+                ErrorCode::Unavailable,
+                "The editor does not support large Board Setup requests. Update the editor or use headless MCP.",
+            ));
+        }
+        return Err(Failure::from_reply(&answer, error));
+    }
+    Err(missing_ack())
+}
+
+/// Like [`send_body`], returning `(ack_wait_ns, send_ns)` for live timing records.
+pub(super) fn send_body_timed(peer: &mut Connection, bytes: &[u8]) -> Result<(u64, u64), Failure> {
+    let ack_start = Instant::now();
+    let answer = peer.receive(ACK_LIMIT).map_err(|_| missing_ack())?.ok_or_else(missing_ack)?;
+    let ack_wait_ns = elapsed_ns(ack_start);
+    if answer == json!({"upload":READY}) {
+        let send_start = Instant::now();
+        peer.send_frame(bytes).map_err(|_| {
+            Failure::new(ErrorCode::ConnectionFailed, "Could not finish sending Board Setup. Inspect the project before retrying an edit.")
+        })?;
+        return Ok((ack_wait_ns, elapsed_ns(send_start)));
     }
     if let Some(error) = answer["error"].as_str() {
         if error == format!("Unknown live control method `{METHOD}`") {

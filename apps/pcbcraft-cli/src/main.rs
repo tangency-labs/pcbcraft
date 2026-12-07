@@ -15,6 +15,7 @@ use pcbcraft_engine::{
 use pcbcraft_mcp::{
     Backend, Failure, Headless, Save, SaveAs, SavedProject, Server,
     live::{Remote, TOKEN_ENV},
+    timing::{TimingSink, format_summary, summarize_file},
 };
 use pcbcraft_storage::in_place::Baseline;
 
@@ -35,6 +36,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli timing-summary FILE
+                        Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -61,6 +64,7 @@ fn main() -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
+        [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, flag, target, options @ ..] if command == "mcp" && (flag == "--connect" || flag == "--connection-file") => {
             let explicit_port = flag == "--connect";
             match connect_options(options, explicit_port) {
@@ -288,9 +292,18 @@ fn connect_editor(port: &std::ffi::OsStr, token_file: Option<&Path>) -> Result<R
     }
 }
 
-/// Serve the selected backend on stdio.
+/// Read a JSONL per-phase timing file and print its per-method and per-phase summary.
+fn timing_summary(path: &Path) -> Result<(), String> {
+    let summary = summarize_file(path)?;
+    print!("{}", format_summary(&summary));
+    Ok(())
+}
+
+/// Serve the selected backend on stdio, enabling per-phase call timing when `PCBCRAFT_MCP_TIMING`
+/// names an output file.
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
-    Server::new(backend).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
+    let timing = TimingSink::from_env()?;
+    Server::new(backend).with_optional_timing(timing).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

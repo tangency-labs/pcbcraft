@@ -1,9 +1,13 @@
 //! The live editor's MCP adapter. Document commands run on the editor's own session, sharing
 //! its undo history; window commands run through the editor's own handlers.
 
-use std::{io, path::Path, time::Duration};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use craft_control::loopback::{Connection, Token};
+use craft_control::loopback::{AUTH_LIMIT, Connection, Token};
 use pcbcraft_engine::{
     CommandError, Session,
     command_api::{self, COMMAND_API_VERSION, DEPRECATIONS},
@@ -13,7 +17,11 @@ use serde_json::{Value, json};
 
 use crate::{
     Failure,
-    backend::{Backend, api_metadata, call_session, command_id, describe_engine_commands, execute_warnings, is_window_command, legacy_api_metadata},
+    backend::{
+        Backend, api_metadata, call_session, call_session_timed, command_id, describe_engine_commands, execute_warnings, is_window_command,
+        legacy_api_metadata,
+    },
+    timing::{EditorTiming, PhaseDetails, TIMING_ENVELOPE_OVERHEAD, WIRE_TIMING_KEY, elapsed_ns},
 };
 
 /// Environment variable used by the desktop configuration and the MCP CLI.
@@ -112,6 +120,8 @@ pub struct Remote {
     port: u16,
     token: Token,
     wait: Duration,
+    timing_enabled: bool,
+    last_timing: Option<PhaseDetails>,
 }
 
 impl Remote {
@@ -120,7 +130,7 @@ impl Remote {
         if port == 0 {
             return Err("the editor port must be nonzero".to_owned());
         }
-        Ok(Self { port, token: Token::parse(token).map_err(|error| error.to_string())?, wait: TIMEOUT })
+        Ok(Self { port, token: Token::parse(token).map_err(|error| error.to_string())?, wait: TIMEOUT, timing_enabled: false, last_timing: None })
     }
 
     /// Read the credential from a token file the editor wrote (the in-app chat's bridge), so it
@@ -155,7 +165,10 @@ impl Remote {
     /// Open one authenticated connection per call. Never retry a call after a lost reply.
     /// A connect or send failure reports `connection_failed`; a lost or unreadable reply
     /// reports `no_reply`. Either can follow a delivered request, so inspect before retrying.
-    fn request(&self, method: &str, params: Value) -> Result<Value, Failure> {
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        if self.timing_enabled {
+            return self.request_timed(method, params);
+        }
         // An older editor ignores new fields on engine.execute. It refuses this distinct
         // method instead, so a pinned edit never runs without a version check.
         let method = if method == "engine.execute" && !params["version"].is_null() { VERSIONED_EXECUTE } else { method };
@@ -175,6 +188,89 @@ impl Remote {
             .receive(MAX_REPLY_BYTES)
             .map_err(|error| Failure::new(ErrorCode::NoReply, format!("{LOST_REPLY} ({error})")))?
             .ok_or_else(|| Failure::new(ErrorCode::NoReply, LOST_REPLY))?;
+        match (reply.get("result"), reply.get("error").and_then(Value::as_str)) {
+            (Some(_), None) => Ok(reply),
+            (None, Some(error)) => Err(Failure::from_reply(&reply, error)),
+            _ => Err(Failure::new(ErrorCode::NoReply, "Invalid reply from the PCBCraft editor")),
+        }
+    }
+
+    /// Like [`Self::request`], asking the live editor for inline phase timings and recording
+    /// loopback transport and editor durations into [`Self::last_timing`].
+    fn request_timed(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        self.last_timing = None;
+        let mut details = PhaseDetails::default();
+        let method = if method == "engine.execute" && !params["version"].is_null() { VERSIONED_EXECUTE } else { method };
+        let request = json!({"method": method, "params": params});
+        let timing_overhead = b",\"_timing\":true".len();
+        let (mut first, upload) = match setup_upload::payload(&request, self.token.secret().len().saturating_add(timing_overhead)) {
+            Ok(Some((header, bytes))) => (header, Some(bytes)),
+            Ok(None) => (request, None),
+            Err(error) => {
+                self.last_timing = Some(details);
+                return Err(error);
+            }
+        };
+        // Attach the timing opt-in flag when it fits the authenticated first-frame budget.
+        let estimated_len = serde_json::to_vec(&first).map_or(AUTH_LIMIT, |encoded| encoded.len());
+        let auth_budget =
+            estimated_len.saturating_add(b",\"token\":\"\"".len()).saturating_add(self.token.secret().len()).saturating_add(timing_overhead);
+        if auth_budget <= AUTH_LIMIT
+            && let Some(fields) = first.as_object_mut()
+        {
+            fields.insert(WIRE_TIMING_KEY.to_owned(), Value::Bool(true));
+        }
+        let mut peer = match Connection::connect_timed(self.port, &self.token, first, self.wait) {
+            Ok((peer, connect)) => {
+                details.connect_ns = details.connect_ns.saturating_add(connect.connect_ns);
+                details.send_ns = details.send_ns.saturating_add(connect.serialize_ns).saturating_add(connect.send_ns);
+                peer
+            }
+            Err(error) => {
+                self.last_timing = Some(details);
+                return Err(Failure::new(
+                    ErrorCode::ConnectionFailed,
+                    format!("Could not send request to the PCBCraft editor on port {}: {error}", self.port),
+                ));
+            }
+        };
+        if let Some(bytes) = upload {
+            match setup_upload::send_body_timed(&mut peer, &bytes) {
+                Ok((ack_wait_ns, send_ns)) => {
+                    details.authenticate_ns = details.authenticate_ns.saturating_add(ack_wait_ns);
+                    details.send_ns = details.send_ns.saturating_add(send_ns);
+                }
+                Err(error) => {
+                    self.last_timing = Some(details);
+                    return Err(error);
+                }
+            }
+        }
+        const LOST_REPLY: &str = "No reply from the PCBCraft editor. Check the connection and inspect the project before retrying an edit.";
+        let (reply, recv_timing) = match peer.receive_timed(MAX_REPLY_BYTES.saturating_add(TIMING_ENVELOPE_OVERHEAD)) {
+            Ok((Some(reply), timing)) => (reply, timing),
+            Ok((None, timing)) => {
+                details.receive_ns = details.receive_ns.saturating_add(timing.read_ns).saturating_add(timing.parse_ns);
+                self.last_timing = Some(details);
+                return Err(Failure::new(ErrorCode::NoReply, LOST_REPLY));
+            }
+            Err(error) => {
+                self.last_timing = Some(details);
+                return Err(Failure::new(ErrorCode::NoReply, format!("{LOST_REPLY} ({error})")));
+            }
+        };
+        let mut reply = reply;
+        let editor_timing = reply
+            .as_object_mut()
+            .and_then(|fields| fields.remove(WIRE_TIMING_KEY))
+            .and_then(|value| serde_json::from_value::<EditorTiming>(value).ok());
+        match editor_timing {
+            Some(editor_timing) => editor_timing.merge_into_live(&mut details, recv_timing.read_ns, recv_timing.parse_ns),
+            None => {
+                details.receive_ns = details.receive_ns.saturating_add(recv_timing.read_ns).saturating_add(recv_timing.parse_ns);
+            }
+        }
+        self.last_timing = Some(details);
         match (reply.get("result"), reply.get("error").and_then(Value::as_str)) {
             (Some(_), None) => Ok(reply),
             (None, Some(error)) => Err(Failure::from_reply(&reply, error)),
@@ -217,11 +313,27 @@ impl Backend for Remote {
     /// live transport is sent, with the editor's own answer.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
         if let Some(id) = request["command"].as_str().filter(|id| pcbcraft_engine::headless_only(id)) {
+            if self.timing_enabled {
+                self.last_timing = Some(PhaseDetails::default());
+            }
             return Err(headless_only_refusal(id));
         }
         let mut reply = self.request("engine.execute", request)?;
         let warnings = reply["warnings"].as_array().into_iter().flatten().filter(|value| value.is_object()).cloned().collect();
         Ok((reply["result"].take(), warnings))
+    }
+
+    /// Enable or disable per-phase timing on this live remote backend.
+    fn set_timing_enabled(&mut self, enabled: bool) {
+        self.timing_enabled = enabled;
+        if !enabled {
+            self.last_timing = None;
+        }
+    }
+
+    /// Take and clear the loopback and editor phase timings captured by the last live call.
+    fn take_timing(&mut self) -> Option<PhaseDetails> {
+        self.last_timing.take()
     }
 
     /// Name the selected local editor and what its commands reach during MCP initialization.
@@ -359,6 +471,17 @@ pub fn call_editor_with_package_commit(
     call_editor_with_commit_limit(editor, request, MAX_REPLY_BYTES, authorize)
 }
 
+/// Like [`call_editor_with_package_commit`], recording editor-side dispatch checks, command
+/// execution, post-edit inspection and reply-size checks into `timing`.
+pub fn call_editor_with_package_commit_timed(
+    editor: &mut dyn Editor,
+    request: &Value,
+    timing: &mut EditorTiming,
+    authorize: impl FnOnce() -> Result<(), Failure>,
+) -> Result<Value, Failure> {
+    call_editor_with_commit_limit_timed(editor, request, MAX_REPLY_BYTES, timing, authorize)
+}
+
 fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -477,6 +600,275 @@ fn call_editor_with_commit_limit(
             if params["inspect"].as_bool() == Some(false) { Ok(json!({"revision": editor.session().revision()})) } else { Ok(editor.inspect()) }
         }
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("Unknown live control method `{method}`"))),
+    }
+}
+
+/// Timed counterpart to [`call_editor_with_commit_limit`] used only when live timing is active.
+fn call_editor_with_commit_limit_timed(
+    editor: &mut dyn Editor,
+    request: &Value,
+    reply_limit: usize,
+    timing: &mut EditorTiming,
+    authorize: impl FnOnce() -> Result<(), Failure>,
+) -> Result<Value, Failure> {
+    let dispatch_start = Instant::now();
+    let Some(method) = request["method"].as_str() else {
+        timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+        return Err(Failure::new(ErrorCode::InvalidRequest, "missing control method"));
+    };
+    let params = &request["params"];
+    match method {
+        "engine.commands" => {
+            timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+            let exec_start = Instant::now();
+            let mut commands = describe_engine_commands(DEPRECATIONS);
+            commands.retain(|command| !command["id"].as_str().is_some_and(pcbcraft_engine::headless_only));
+            commands.extend(editor.window_commands().into_iter().map(|mut command| {
+                command_api::mark_deprecations(&mut command, DEPRECATIONS);
+                command
+            }));
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+            Ok(Value::Array(commands))
+        }
+        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => {
+            timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+            call_session_timed(editor.session(), method, params, timing)
+        }
+        "editor.inspect" => {
+            timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+            let exec_start = Instant::now();
+            let value = editor.inspect();
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+            Ok(value)
+        }
+        "engine.execute" => {
+            let id = match command_id(params) {
+                Ok(id) => id,
+                Err(error) => {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+            };
+            if id.starts_with("ui.") {
+                if let Err(error) = check_window_version(editor, id, &params["version"]) {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                let result = editor.ui_command(id, &params["params"]);
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                return result;
+            }
+            if pcbcraft_engine::headless_only(id) {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                return Err(headless_only_refusal(id));
+            }
+            if let Some(failure) = editor.refusal_failure(id) {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                return Err(failure);
+            }
+            if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES)
+                && let Err(error) = check_deferred_version(id, params)
+            {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                return Err(error);
+            }
+            if id == pcbcraft_engine::UNFILL_ZONES {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                if let Some(result) = editor.zone_unfill(&params["params"]) {
+                    timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                    return result.map_err(Failure::from);
+                }
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+            } else if id == pcbcraft_engine::REFILL_ZONES {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                if let Some(result) = editor.zone_refill(&params["params"]) {
+                    timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                    return result.map_err(Failure::from);
+                }
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+            } else if id == pcbcraft_engine::COMPLETE_PACKAGES {
+                if let Err(error) = check_deferred_version(id, params) {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                let prepared = editor.session().prepare_package_completion(&params["params"])?.finish()?;
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+
+                let size_start = Instant::now();
+                check_package_completion_reply_size_limit(request, prepared.report(), prepared.is_effectful(), reply_limit)?;
+                timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+
+                let commit_start = Instant::now();
+                if prepared.is_effectful() {
+                    authorize()?;
+                }
+                let result = editor.session().commit_package_completion(prepared).map_err(Failure::from);
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(commit_start));
+                return result;
+            } else if id == pcbcraft_engine::part_instances::SET_FIELDS {
+                if let Err(error) = check_deferred_version(id, params) {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                let mut size_ns: u64 = 0;
+                let result = editor.session().set_part_fields_with_commit(&params["params"], |reply, effectful| {
+                    let size_start = Instant::now();
+                    let checked = check_execute_reply_size(request, reply, reply_limit).map_err(|_| {
+                        Failure::new(
+                            ErrorCode::CapExceeded,
+                            "Bulk component field report exceeds the 16 MiB live reply limit; no edit was applied. Use fewer rows or a headless session.",
+                        )
+                    });
+                    size_ns = size_ns.saturating_add(elapsed_ns(size_start));
+                    checked?;
+                    if effectful {
+                        authorize()?;
+                    }
+                    Ok(())
+                });
+                let wall_ns = elapsed_ns(exec_start);
+                timing.execute_ns = timing.execute_ns.saturating_add(wall_ns.saturating_sub(size_ns));
+                timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(size_ns);
+                return result;
+            } else if id == pcbcraft_engine::PREVIEW_BOARD_SETUP {
+                if let Err(error) = check_deferred_version(id, params) {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                let result = editor.session().preview_board_setup_with_commit(&params["params"], authorize);
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                return result;
+            } else if id == pcbcraft_engine::SET_BOARD_SETUP {
+                if let Err(error) = check_deferred_version(id, params) {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let session = editor.session();
+                let exec_start = Instant::now();
+                let revision = session.apply_board_setup_with_commit(&params["params"], authorize)?;
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                if params["inspect"] == false {
+                    return Ok(json!({"revision": revision}));
+                }
+                let inspect_start = Instant::now();
+                let value = session.inspect();
+                timing.post_edit_inspect_ns = timing.post_edit_inspect_ns.saturating_add(elapsed_ns(inspect_start));
+                return Ok(value);
+            } else if params["inspect"].as_bool() != Some(false) && pcbcraft_engine::reports_dragged_tracks(id, &params["params"]) {
+                if let Err(error) = check_deferred_version(id, params) {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                let mut inspect_ns: u64 = 0;
+                let mut size_ns: u64 = 0;
+                let result = editor.session().execute_footprint_move_with_reply_check_and_inspector(
+                    id,
+                    &params["params"],
+                    |reply| {
+                        let size_start = Instant::now();
+                        let checked = check_execute_reply_size(request, reply, reply_limit).map_err(|_| {
+                            Failure::new(
+                                ErrorCode::CapExceeded,
+                                "The footprint move's reply, the project inspection with `dragged_tracks` and `courtyard_overlaps`, exceeds the 16 MiB live reply limit; no edit was applied. Retry with `inspect: false`.",
+                            )
+                        });
+                        size_ns = size_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    },
+                    |session| {
+                        let inspect_start = Instant::now();
+                        let value = session.inspect();
+                        inspect_ns = inspect_ns.saturating_add(elapsed_ns(inspect_start));
+                        value
+                    },
+                );
+                let wall_ns = elapsed_ns(exec_start);
+                timing.execute_ns = timing.execute_ns.saturating_add(wall_ns.saturating_sub(inspect_ns.saturating_add(size_ns)));
+                timing.post_edit_inspect_ns = timing.post_edit_inspect_ns.saturating_add(inspect_ns);
+                timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(size_ns);
+                return result;
+            } else {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+            }
+
+            if !is_window_command(id) {
+                let result = call_session_timed(editor.session(), method, params, timing)?;
+                if matches!(id, "edit.undo" | "edit.redo") {
+                    let restore_start = Instant::now();
+                    editor.restore_local_history();
+                    timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(restore_start));
+                }
+                if pcbcraft_engine::is_document_preview(id, &params["params"]) {
+                    let size_start = Instant::now();
+                    let ok = check_reply_size(&result).is_ok();
+                    timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                    if !ok {
+                        let what = if id == pcbcraft_engine::SET_SYMBOL_FIELDS { "symbol-field" } else { "net-label" };
+                        return Err(Failure::new(
+                            ErrorCode::CapExceeded,
+                            format!("The {what} preview exceeds the 16 MiB live reply limit; no edit was applied."),
+                        ));
+                    }
+                }
+                if id == pcbcraft_engine::board::fill::INSPECT_FILL {
+                    let size_start = Instant::now();
+                    let checked = check_zone_fill_reply_size(request, &result, reply_limit);
+                    timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                    checked?;
+                }
+                return match id {
+                    pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => {
+                        let size_start = Instant::now();
+                        let checked = board_netlist_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
+                    pcbcraft_engine::netlist::COMPARE_NETLIST => {
+                        let size_start = Instant::now();
+                        let checked = comparison_netlist_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
+                    _ => Ok(result),
+                };
+            }
+            let win_dispatch_start = Instant::now();
+            if let Err(error) = check_window_version(editor, id, &params["version"]) {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(win_dispatch_start));
+                return Err(error);
+            }
+            timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(win_dispatch_start));
+
+            let exec_start = Instant::now();
+            editor.run_window_command(id, &params["params"])?;
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+
+            if params["inspect"].as_bool() == Some(false) {
+                Ok(json!({"revision": editor.session().revision()}))
+            } else {
+                let inspect_start = Instant::now();
+                let value = editor.inspect();
+                timing.post_edit_inspect_ns = timing.post_edit_inspect_ns.saturating_add(elapsed_ns(inspect_start));
+                Ok(value)
+            }
+        }
+        _ => {
+            timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+            Err(Failure::new(ErrorCode::InvalidRequest, format!("Unknown live control method `{method}`")))
+        }
     }
 }
 

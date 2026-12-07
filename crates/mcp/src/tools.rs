@@ -3,10 +3,14 @@
 use pcbcraft_engine::{SessionScope, command_api::catalog_revision, error_codes::ErrorCode};
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::timing::{PhaseDetails, elapsed_ns};
 use crate::{
     Failure,
     backend::{Backend, is_window_command, needs_live_editor},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// What a tool may do, for the client's approval prompts (MCP tool annotations). Clients that
 /// auto-approve on these hints must not be told less than the truth.
@@ -284,5 +288,160 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
     match result {
         Ok(value) => text(&value),
         Err(error) => failure(&error),
+    }
+}
+
+/// Fold a backend's own phase details into `details`, falling back to `fallback_ns` as
+/// `execute_ns` for custom backends that do not report granular timings.
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_backend_timing(backend: &mut dyn Backend, details: &mut PhaseDetails, fallback_ns: u64) {
+    if let Some(backend_details) = backend.take_timing() {
+        details.add_assign(backend_details);
+    } else {
+        details.execute_ns = details.execute_ns.saturating_add(fallback_ns);
+    }
+}
+
+/// Like [`call_tool`], recording backend execution, catalog revision hashing and tool-result
+/// formatting into `details`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn call_tool_timed(backend: &mut dyn Backend, name: &str, args: &Value, details: &mut PhaseDetails) -> Value {
+    match name {
+        "list_commands" => {
+            let backend_start = Instant::now();
+            let catalog = backend.command_catalog();
+            merge_backend_timing(backend, details, elapsed_ns(backend_start));
+            match catalog {
+                Ok((all, mut metadata)) => {
+                    let prep_start = Instant::now();
+                    let all = all.as_array().cloned().unwrap_or_default();
+                    let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
+                    let keeps = |c: &&Value| {
+                        let field = |key: &str| c[key].as_str().unwrap_or_default().to_lowercase();
+                        field("id").contains(&filter) || field("summary").contains(&filter)
+                    };
+                    let detail = args["detail"].as_bool().unwrap_or(true);
+                    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
+                    let scope = backend.scope();
+                    let listed: Vec<Value> = all
+                        .iter()
+                        .filter(keeps)
+                        .map(|command| {
+                            let mut command = if detail { command.clone() } else { brief(command) };
+                            mark_refused(&mut command, scope);
+                            command
+                        })
+                        .filter(|command| !allowed_only || command["allowed"] != false)
+                        .collect();
+                    let commands = Value::Array(listed);
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(prep_start));
+
+                    let hash_start = Instant::now();
+                    let revision = catalog_revision(&all);
+                    details.catalog_hash_ns = details.catalog_hash_ns.saturating_add(elapsed_ns(hash_start));
+
+                    let format_start = Instant::now();
+                    metadata["catalog_revision"] = Value::String(revision);
+                    if let Some(scope) = scope {
+                        metadata["scope"] = json!(scope.as_str());
+                    }
+                    let text_meta = metadata.to_string();
+                    let first = commands.to_string();
+                    metadata["commands"] = commands;
+                    let value = json!({
+                        "content": [{"type": "text", "text": first}, {"type": "text", "text": text_meta}],
+                        "structuredContent": metadata,
+                    });
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+                    value
+                }
+                Err(message) => {
+                    let format_start = Instant::now();
+                    let value = failure(&message);
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+                    value
+                }
+            }
+        }
+        "describe_command" => {
+            let id = args["command"].as_str().unwrap_or_default();
+            let backend_start = Instant::now();
+            let commands = backend.call("engine.commands", json!({}));
+            merge_backend_timing(backend, details, elapsed_ns(backend_start));
+            let format_start = Instant::now();
+            let value = match commands {
+                Ok(commands) => match commands.as_array().into_iter().flatten().find(|command| command["id"] == id) {
+                    Some(command) => match backend.scope() {
+                        Some(scope) => {
+                            let mut command = command.clone();
+                            mark_refused(&mut command, Some(scope));
+                            let about = json!({"scope": scope.as_str()});
+                            json!({
+                                "content": [{"type": "text", "text": command.to_string()}, {"type": "text", "text": about.to_string()}],
+                                "structuredContent": {"command": command, "scope": scope.as_str()},
+                            })
+                        }
+                        None => text(command),
+                    },
+                    None if is_window_command(id) && !backend.has_live_editor() => failure(&needs_live_editor(&format!("`{id}`"))),
+                    None => failure(&Failure::new(ErrorCode::UnknownCommand, format!("unknown command `{id}`"))),
+                },
+                Err(error) => failure(&error),
+            };
+            details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+            value
+        }
+        "execute" => {
+            let dispatch_start = Instant::now();
+            let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
+            if let Some(version) = args.get("version") {
+                request["version"] = version.clone();
+            }
+            let picture = args["command"] == "ui.screenshot";
+            details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+
+            let backend_start = Instant::now();
+            let executed = backend.execute(request);
+            merge_backend_timing(backend, details, elapsed_ns(backend_start));
+
+            let format_start = Instant::now();
+            let value = match executed {
+                Ok((result, warnings)) if picture => screenshot(result, warnings),
+                Ok((result, warnings)) if warnings.is_empty() => text(&result),
+                Ok((result, warnings)) => {
+                    let metadata = json!({"warnings": warnings});
+                    let structured = json!({"result": result, "warnings": metadata["warnings"]});
+                    json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": structured})
+                }
+                Err(error) => failure(&error),
+            };
+            details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+            value
+        }
+        "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_editor" => {
+            let (method, params) = match name {
+                "cross_probe" => ("project.cross_probe", args.clone()),
+                "resolve_counterparts" => ("project.resolve_counterparts", args.clone()),
+                "inspect_project" => ("project.inspect", json!({})),
+                _ => ("editor.inspect", json!({})),
+            };
+            let backend_start = Instant::now();
+            let result = backend.call(method, params);
+            merge_backend_timing(backend, details, elapsed_ns(backend_start));
+
+            let format_start = Instant::now();
+            let value = match result {
+                Ok(value) => text(&value),
+                Err(error) => failure(&error),
+            };
+            details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+            value
+        }
+        _ => {
+            let format_start = Instant::now();
+            let value = failure(&Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`")));
+            details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+            value
+        }
     }
 }
