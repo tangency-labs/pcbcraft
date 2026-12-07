@@ -2444,7 +2444,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_NEAR_PAD,
         title: "Place Footprint Near Pad",
-        summary: "Move one footprint next to a pad of another footprint. Its courtyard sits gap_nm beyond the anchor footprint's courtyard in the chosen direction, with its pad on the anchor pad's net (or its origin) level with that pad. auto tries every direction, nearest first. Refused, naming each direction's reason, when the spot overlaps another courtyard, enters a footprint rule area or leaves the board. Track ends on its pads follow them. One undoable edit.",
+        summary: "Move one footprint next to a pad of another footprint. Its courtyard sits gap_nm beyond the anchor footprint's courtyard in the chosen direction, with its pad in the anchor pad's net membership (or its origin) level with that pad. auto tries every direction, nearest first. Refused, naming each direction's reason, when the spot overlaps another courtyard, enters a footprint rule area or leaves the board. Track ends on its pads follow them. One undoable edit.",
         params: &[
             BOARD,
             Param { required: true, name: "footprint", summary: "Placed footprint ID to move", kind: ParamKind::FootprintId },

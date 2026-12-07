@@ -25,11 +25,11 @@ impl BoardView<'_> {
     /// its own rule areas now cover; footprint rule areas that cannot be resolved; then a spot
     /// that leaves the closed board outline. Touching courtyards pass, as in DRC. A footprint
     /// without a courtyard is not checked for courtyard overlaps or entered rule areas; its own
-    /// rule areas and unresolved areas still count, and its pad copper bounds stand in for the
-    /// outline check (skipped when it has no pads either). The outline is checked when a closed
-    /// outline exists; an outline whose footprint cut-outs or outline paths cannot be resolved
-    /// refuses every spot, as it refuses all copper. Empty when nothing conflicts or for an
-    /// unknown ID.
+    /// rule areas and unresolved areas still count, and its effective pad copper bounds
+    /// ([`copper_bounds`]) stand in for the outline check (skipped when it has no pads either).
+    /// The outline is checked when a closed outline exists; an outline whose footprint cut-outs
+    /// or outline paths cannot be resolved refuses every spot, as it refuses all copper. Empty
+    /// when nothing conflicts or for an unknown ID.
     pub(crate) fn placement_conflicts(self, footprint: &str) -> Vec<String> {
         let Some(target) = self.footprint(footprint) else { return Vec::new() };
         let courtyard = Courtyard::capture(&target);
@@ -85,11 +85,21 @@ impl BoardView<'_> {
     }
 }
 
-/// Bounds `[min_x, min_y, max_x, max_y]` of the placement's pad copper (pad centers for
-/// center-only markers), or `None` for a footprint without pads.
+/// Bounds `[min_x, min_y, max_x, max_y]` of the placement's effective pad copper, or `None`
+/// for a footprint without pads. Each pad counts every distinct land it has on any copper
+/// layer, as DRC measures it: per-layer overrides replace the shared land, and resolved
+/// pad-owned artwork widens its land. A pad without any land (a legacy center-only marker)
+/// counts its center.
 pub(crate) fn copper_bounds(footprint: &FootprintView<'_>) -> Option<[i64; 4]> {
-    let points = footprint.pads.iter().flat_map(|pad| pad.copper.map_or_else(|| vec![pad.center], |corners| corners.to_vec()));
-    points.fold(None, |found: Option<[i64; 4]>, p| {
-        Some(found.map_or([p.x_nm, p.y_nm, p.x_nm, p.y_nm], |[a, b, c, d]| [a.min(p.x_nm), b.min(p.y_nm), c.max(p.x_nm), d.max(p.y_nm)]))
-    })
+    let boxes = footprint.pads.iter().flat_map(|pad| {
+        let lands: Vec<[i64; 4]> = pad
+            .copper_lands()
+            .map(|land| {
+                let [left, top, right, bottom] = land.contour().bounds();
+                [left.floor() as i64, top.floor() as i64, right.ceil() as i64, bottom.ceil() as i64]
+            })
+            .collect();
+        if lands.is_empty() { vec![[pad.center.x_nm, pad.center.y_nm, pad.center.x_nm, pad.center.y_nm]] } else { lands }
+    });
+    boxes.reduce(|[a, b, c, d], [x, y, x2, y2]| [a.min(x), b.min(y), c.max(x2), d.max(y2)])
 }

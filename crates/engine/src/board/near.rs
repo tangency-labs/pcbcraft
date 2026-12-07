@@ -56,8 +56,9 @@ fn requested(params: &Value) -> Result<Vec<Direction>, CommandError> {
     }
 }
 
-/// `[min_x, min_y, max_x, max_y]` of a placement's courtyard, or of its pad copper (pad centers
-/// for center-only markers) when it has no courtyard; `None` for a footprint with neither.
+/// `[min_x, min_y, max_x, max_y]` of a placement's courtyard, or of its effective pad copper
+/// (per-layer overrides and pad-owned artwork included; pad centers for center-only markers)
+/// when it has no courtyard; `None` for a footprint with neither.
 fn extents(footprint: &FootprintView<'_>) -> Option<[i64; 4]> {
     courtyard_bounds(footprint).or_else(|| copper_bounds(footprint))
 }
@@ -72,7 +73,8 @@ struct Anchor {
 }
 
 /// The moved part measured at its requested orientation and side, relative to its origin:
-/// courtyard (or copper) bounds, and the offset of the pad that shares the anchor pad's net.
+/// courtyard (or copper) bounds, and the offset of the pad that shares the anchor pad's net
+/// membership.
 struct Moved {
     bounds: [i64; 4],
     aligned_pad: Option<(String, Point)>,
@@ -151,7 +153,12 @@ impl Session {
             Some("back") => true,
             Some(_) => return Err(CommandError::InvalidParams("side must be front or back".to_owned())),
         };
-        let moved = measure(project, current.id, rotation, bottom, (anchor_id, &anchor.pad))?;
+        // Match by the snapshot's membership identity: separate nets can share a display name
+        // such as `Unconnected`.
+        let aligned = pad
+            .net_membership
+            .and_then(|membership| view.footprint(id)?.pads.iter().position(|candidate| candidate.net_membership == Some(membership)));
+        let moved = measure(project, current.id, rotation, bottom, aligned)?;
         let gap = params.get("gap_nm").and_then(Value::as_i64).unwrap_or(0);
         let mut candidates: Vec<_> = directions.into_iter().map(|direction| (direction, position(direction, &anchor, &moved, gap))).collect();
         candidates.sort_by_key(|(_, at)| reach(&anchor, &moved, *at));
@@ -211,9 +218,10 @@ fn label(footprint: &FootprintView<'_>) -> String {
 }
 
 /// Measure placement `id` turned to `rotation` on the given side, in a disposable copy of the
-/// project, relative to its origin. The aligned pad is the first of its pads on the net of the
-/// anchor pad `(footprint ID, pad number)`, if that pad has a net and the part shares it.
-fn measure(project: &Project, id: u64, rotation: u16, bottom: bool, anchor: (&str, &str)) -> Result<Moved, CommandError> {
+/// project, relative to its origin. `aligned` is the index, in the part's pad order, of the pad
+/// that shares the anchor pad's net membership; `None` leaves no aligned pad, so the caller
+/// aligns the origin. Bounds come from the courtyard, else the effective pad copper.
+fn measure(project: &Project, id: u64, rotation: u16, bottom: bool, aligned: Option<usize>) -> Result<Moved, CommandError> {
     let mut probe = project.clone();
     let board = Arc::make_mut(&mut probe.board);
     let index = board.footprints.binary_search_by_key(&id, |f| f.id).map_err(|_| CommandError::NotFound("unknown footprint ID".into()))?;
@@ -228,11 +236,7 @@ fn measure(project: &Project, id: u64, rotation: u16, bottom: bool, anchor: (&st
         let (low, high) = (relative(Point { x_nm: a, y_nm: b }), relative(Point { x_nm: c, y_nm: d }));
         [low.x_nm, low.y_nm, high.x_nm, high.y_nm]
     });
-    let net = view.footprint(anchor.0).and_then(|footprint| footprint.pads.into_iter().find(|pad| pad.number == anchor.1)).and_then(|pad| pad.net);
-    let aligned_pad = net
-        .as_deref()
-        .and_then(|net| moved.pads.iter().find(|pad| pad.net.as_deref() == Some(net)))
-        .map(|pad| (pad.number.clone(), relative(pad.center)));
+    let aligned_pad = aligned.and_then(|index| moved.pads.get(index)).map(|pad| (pad.number.clone(), relative(pad.center)));
     Ok(Moved { bounds, aligned_pad })
 }
 

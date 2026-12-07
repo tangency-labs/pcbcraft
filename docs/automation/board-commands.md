@@ -357,9 +357,14 @@ serves without working out coordinates:
 - The moved part's courtyard sits `gap_nm` (default 0, touching) beyond the
   anchor footprint's courtyard on the `direction` side: `left`, `right`, `above`
   or `below`, as seen from the top with Y pointing down. Parts without a
-  courtyard are measured by their pad copper.
-- Across that direction, the moved part's first pad on the anchor pad's net is
-  level with the anchor pad. When it shares no net, its origin is.
+  courtyard are measured by their effective pad copper: every land the pad has
+  on any copper layer, including per-layer overrides and pad-owned copper
+  artwork. A legacy center-only pad counts its center.
+- Across that direction, the moved part's first pad in the same net membership
+  as the anchor pad is level with the anchor pad. Membership is the board's net
+  identity, not its display name: two separate unwired terminals that both show
+  `Unconnected` do not match. When no pad shares the membership, the origin is
+  level with the anchor pad.
 - `rotation` and `side` (`front` or `back`) set the moved part's orientation;
   omitted, it keeps its own. The position is computed at that orientation.
 - `auto` (the default) tries the four directions nearest first, by the distance
@@ -372,8 +377,8 @@ courtyard, and stays inside a closed board outline when one exists. A rule
 area that cannot be resolved refuses every spot, and so does a board outline
 whose footprint cut-outs or outline paths cannot be resolved. A part without a courtyard is
 not checked for courtyard overlaps or for entering rule areas, since DRC does
-not check those either. It is still checked against the board outline, by its
-pad copper, and still refused when its own rule areas would cover another
+not check those either. It is still checked against the board outline, by the
+bounds of its effective pad copper, and still refused when its own rule areas would cover another
 courtyard or when a rule area cannot be resolved. A part with neither a
 courtyard nor pads is not checked against the board outline. When no
 tried spot is free, the command is refused as `unavailable` and nothing
@@ -385,7 +390,7 @@ part is refused, track ends on its pads follow ([dragged tracks](#footprint-move
 moves that would join two nets are refused, and Undo restores it in one step.
 The result adds `placement` with the chosen `x_nm`, `y_nm`, `rotation`, `side`,
 `direction`, `gap_nm`, `anchor` and `aligned_pad` (null when no pad shares the
-anchor's net), also with `inspect: false`.
+anchor pad's net membership), also with `inspect: false`.
 
 Not yet covered: choosing which pad faces the anchor, a distance limit, a list
 of anchor pads, a dry run that lists the candidates, and batch placement

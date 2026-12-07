@@ -19,10 +19,24 @@ fn bundled(id: &str) -> FootprintDefinition {
     (*basic_components(id).unwrap()).clone()
 }
 
-/// A board with one placed part per `(definition, x_nm, y_nm)`, in order, each definition
-/// seeded into the board before its assignment, and the first part's pin 2 connected to the
-/// second part's pin 2. Returns the placed footprint IDs in the same order.
+/// A board with one placed part per `(definition, x_nm, y_nm)`, in order, and the first
+/// part's pin 2 connected to the second part's pin 2. Returns the placed footprint IDs in the
+/// same order.
 fn board_with(parts: Vec<(FootprintDefinition, i64, i64)>) -> (Session, Vec<String>) {
+    let (mut session, symbols, footprints) = unwired_board(parts, &json!({"1":"1","2":"2"}));
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    (session, footprints)
+}
+
+/// A board with one placed, unwired part per `(definition, x_nm, y_nm)`, in order, each
+/// definition seeded into the board before its assignment with the terminal-to-pad `mapping`.
+/// Returns the session, the symbol IDs and the placed footprint IDs in the same order.
+fn unwired_board(parts: Vec<(FootprintDefinition, i64, i64)>, mapping: &Value) -> (Session, Vec<Value>, Vec<String>) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
@@ -41,19 +55,13 @@ fn board_with(parts: Vec<(FootprintDefinition, i64, i64)>) -> (Session, Vec<Stri
             .apply(
                 ASSIGN_FOOTPRINT,
                 &json!({"component":component,"library":definition.library,"definition":definition.id,
-                    "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+                    "definition_revision":definition.revision,"mapping":mapping,"expected_revision":session.revision()}),
             )
             .unwrap();
         session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":y,"expected_revision":session.revision()})).unwrap();
         footprints.push(view(&session).footprints().find(|footprint| footprint.component == component).unwrap().id);
     }
-    session
-        .apply(
-            CONNECT_PINS,
-            &json!({"from":{"symbol":symbols[0].0,"terminal":"2"},"to":{"symbol":symbols[1].0,"terminal":"2"},"expected_revision":session.revision()}),
-        )
-        .unwrap();
-    (session, footprints)
+    (session, symbols.iter().map(|(symbol, _)| json!(symbol)).collect(), footprints)
 }
 
 /// A board with a 1206 part standing in for an IC (`anchor`), a capacitor (`cap`) whose pin 2
@@ -329,4 +337,95 @@ fn many_unrelated_rule_areas_cannot_hide_the_moved_parts_own_area() {
     let before_fenced = footprints[2..footprints.len() - 1].iter().filter(|owner| owner.as_str() < fenced.as_str()).count() * 128;
     assert!(before_fenced > 1000, "only {before_fenced} unrelated hits sort before {fenced}");
     refused_right(&mut session, anchor, fenced, &format!("R1 ({anchor}) would be inside this part's rule area: Footprint courtyard overlaps"));
+}
+
+/// A 0402 resistor with a second land per terminal, 1 mm below the first: terminal 1 maps to
+/// pads 1 and 3, terminal 2 to pads 2 and 4.
+fn doubled_resistor() -> FootprintDefinition {
+    variant("resistor-0402", "doubled-resistor", |definition| {
+        let extra: Vec<_> = definition
+            .pads
+            .iter()
+            .map(|pad| {
+                let mut copy = pad.clone();
+                copy.number = if pad.number == "1" { "3".into() } else { "4".into() };
+                copy.center.y_nm += 1_000_000;
+                copy
+            })
+            .collect();
+        definition.pads.extend(extra);
+    })
+}
+
+/// Two unwired parts whose multi-pad terminals each form a separate accepted membership all
+/// display `Unconnected`. A shared display name is not a shared net: the turned part aligns its
+/// origin with the anchor pad and reports no aligned pad.
+#[test]
+fn separate_unconnected_memberships_align_the_origin() {
+    let parts = vec![(doubled_resistor(), 0, 0), (doubled_resistor(), 30_000_000, 0)];
+    let (mut session, _, footprints) = unwired_board(parts, &json!({"1":["1","3"],"2":["2","4"]}));
+    session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let [anchor, moved] = footprints.try_into().unwrap();
+    let anchor_pad = view(&session).footprint(&anchor).unwrap().pads.into_iter().find(|pad| pad.number == "2").unwrap();
+    let moved_pads = view(&session).footprint(&moved).unwrap().pads;
+    // The reproduction depends on equal display names over distinct memberships.
+    assert_eq!(anchor_pad.net.as_deref(), Some("Unconnected"));
+    assert!(moved_pads.iter().all(|pad| pad.net.as_deref() == Some("Unconnected") && pad.net_membership.is_some()));
+    assert!(moved_pads.iter().all(|pad| pad.net_membership != anchor_pad.net_membership));
+
+    // The gap keeps the lands outside each courtyard clear of the other part's copper.
+    let request = json!({"footprint":moved,"anchor_footprint":anchor,"anchor_pad":"2","direction":"right","rotation":90,"gap_nm":3_000_000});
+    let reply = place(&mut session, request).unwrap();
+    assert_eq!(reply["placement"]["aligned_pad"], Value::Null);
+    assert_eq!(view(&session).footprint(&moved).unwrap().position.y_nm, anchor_pad.center.y_nm);
+}
+
+/// The moved part's pads: the largest X of every effective copper land, and of the shared
+/// default lands alone.
+fn right_edges(session: &Session, footprint: &str) -> (i64, i64) {
+    let pads = view(session).footprint(footprint).unwrap().pads;
+    let effective = pads.iter().flat_map(|pad| pad.copper_lands().flat_map(|land| land.corners)).map(|p| p.x_nm).max().unwrap();
+    let default = pads.iter().flat_map(|pad| pad.copper.unwrap()).map(|p| p.x_nm).max().unwrap();
+    (effective, default)
+}
+
+/// A part without a courtyard is measured by its effective copper: a 4 mm mounting-layer land
+/// override on pad 2 decides where the part goes on the anchor's left, and a board edge that
+/// clears the shared lands but crosses the override refuses the right-hand spot.
+#[test]
+fn a_pad_stack_override_positions_the_part_and_keeps_it_on_the_board() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+        setup::LayerPurpose,
+    };
+    let (mut session, anchor, cap, _) = fixture_with(bare_capacitor(), bundled("resistor-0402"));
+    let mut pad = view(&session).pad_properties(&cap, "2").unwrap().effective.clone();
+    let geometry = LandGeometry { width_nm: 4_000_000, height_nm: 4_000_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    let land = OffsetLand { geometry, offset: Point { x_nm: 1_500_000, y_nm: 0 } };
+    pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+        ..PadStack::default()
+    }));
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":cap,"pad":"2","properties":pad,"expected_revision":session.revision()})).unwrap();
+
+    let (pad_number, _) = right_pad(&session, &anchor);
+    place(&mut session, json!({"footprint":cap,"anchor_footprint":anchor,"anchor_pad":pad_number,"direction":"left"})).unwrap();
+    let (effective, default) = right_edges(&session, &cap);
+    assert!(effective > default + 2_000_000, "the override reaches past the shared lands");
+    assert_eq!(effective, courtyard(&session, &anchor)[0]);
+    session.apply("edit.undo", &json!({})).unwrap();
+
+    let (x, _) = right_spot(&mut session, &anchor, &cap);
+    let offset = x - view(&session).footprint(&cap).unwrap().position.x_nm;
+    let (effective, default) = right_edges(&session, &cap);
+    let (effective, default) = (effective + offset, default + offset);
+    // The edge clears the shared lands by 1 mm, but the override crosses it.
+    let edge = default + 1_000_000;
+    assert!(edge < effective);
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points =
+        [(-20_000_000, -20_000_000), (edge, -20_000_000), (edge, 20_000_000), (-20_000_000, 20_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    session.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"expected_revision":session.revision()})).unwrap();
+    refused_right(&mut session, &anchor, &cap, "pad copper leaves the board");
 }
