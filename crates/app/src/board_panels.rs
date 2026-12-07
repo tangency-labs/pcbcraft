@@ -177,6 +177,7 @@ impl PcbApp {
         let mut reference_pick = None;
         let mut net_rules = false;
         let mut via_net_pick = None;
+        let mut net_loop_change: Option<(uuid::Uuid, crate::board_appearance::NetLoopOverride)> = None;
         let (properties, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
             ui,
             host.with("properties"),
@@ -207,6 +208,18 @@ impl PcbApp {
                             crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, revision, settings_enabled)
                         {
                             copper_edit = Some((pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES, params));
+                        }
+                        if let Some(net) = selected_net {
+                            ui.separator();
+                            let mut mode = self.board_appearance.net_loop_override(target.target, net);
+                            let changed = ui
+                                .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| {
+                                    net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:pad:net_loop_override", view_id.0))
+                                })
+                                .inner;
+                            if changed {
+                                net_loop_change = Some((net, mode));
+                            }
                         }
                         return;
                     }
@@ -239,14 +252,21 @@ impl PcbApp {
                         .show(ui, |ui| {
                             ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
                                 if let Some(zone) = target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()))
-                                    && ui
-                                        .add_enabled_ui(target.zone_net_state(zone.net) == "active", |ui| {
-                                            pcbcraft_chrome::controls::button(ui, "Net color…")
-                                        })
+                                {
+                                    let active_net = target.zone_net_state(zone.net) == "active";
+                                    if ui
+                                        .add_enabled_ui(active_net, |ui| pcbcraft_chrome::controls::button(ui, "Net color…"))
                                         .inner
                                         .clicked()
-                                {
-                                    net_color_pick = Some((zone.net, Some(zone.layer)));
+                                    {
+                                        net_color_pick = Some((zone.net, Some(zone.layer)));
+                                    }
+                                    if active_net {
+                                        let mut mode = self.board_appearance.net_loop_override(target.target, zone.net);
+                                        if net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:zone:net_loop_override", view_id.0)) {
+                                            net_loop_change = Some((zone.net, mode));
+                                        }
+                                    }
                                 }
                                 crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
                             })
@@ -347,12 +367,23 @@ impl PcbApp {
                 }
                 if state.selection.is_empty()
                     && let Some(net) = selected_net
-                    && ui
+                {
+                    if ui
                         .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| pcbcraft_chrome::controls::button(ui, "Net color…"))
                         .inner
                         .clicked()
-                {
-                    net_color_pick = Some((net, None));
+                    {
+                        net_color_pick = Some((net, None));
+                    }
+                    let mut mode = self.board_appearance.net_loop_override(target.target, net);
+                    let changed = ui
+                        .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| {
+                            net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:net_loop_override", view_id.0))
+                        })
+                        .inner;
+                    if changed {
+                        net_loop_change = Some((net, mode));
+                    }
                 }
                 if !state.tracks.selected.is_empty() {
                     net_rules = ui
@@ -404,6 +435,11 @@ impl PcbApp {
             self.begin_board_net_color(view_id, net, layer);
             self.repaint_editors(ui.ctx());
         }
+        if let Some((net, mode)) = net_loop_change {
+            self.board_appearance.set_net_loop_override(target.target, net, mode);
+            self.views.active.board.tracks.invalidate_preview_preparation();
+            self.repaint_editors(ui.ctx());
+        }
         if net_rules {
             self.begin_net_rules();
         }
@@ -426,6 +462,23 @@ impl PcbApp {
         };
         ([browser, layers, properties, router], filters)
     }
+}
+
+/// Per-net loop removal override selector shared by PCB Layout Properties and Net Rules.
+pub(super) fn net_loop_override_row(ui: &mut Ui, mode: &mut crate::board_appearance::NetLoopOverride, automation_id: &str) -> bool {
+    use crate::board_appearance::NetLoopOverride;
+    ui.label("Loop removal");
+    pcbcraft_chrome::menu::named_choice(
+        ui,
+        "Loop removal",
+        mode,
+        &[
+            (NetLoopOverride::Default, "default", "Follow global"),
+            (NetLoopOverride::RemoveLoops, "remove_loops", "Remove loops"),
+            (NetLoopOverride::AllowLoops, "allow_loops", "Allow loops"),
+        ],
+        automation_id,
+    )
 }
 
 /// Show values supported by the model without inventing editable geometry or guessed dimensions.

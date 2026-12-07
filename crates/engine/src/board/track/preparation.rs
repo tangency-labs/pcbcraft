@@ -120,6 +120,8 @@ pub struct PreparedCopperEdit {
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
     loop_removal: Option<LoopRemovalReport>,
+    added_tracks: Vec<Uuid>,
+    added_vias: Vec<Uuid>,
     dry_run: bool,
 }
 impl PreparedCopperEdit {
@@ -165,6 +167,14 @@ impl PreparedCopperEdit {
     /// or when standalone `pcb.remove_loops` runs.
     pub fn loop_removal(&self) -> Option<&LoopRemovalReport> {
         self.loop_removal.as_ref()
+    }
+    /// Newly added track IDs for `pcb.add_tracks`, excluding displaced neighbor tracks.
+    pub fn added_tracks(&self) -> &[Uuid] {
+        &self.added_tracks
+    }
+    /// Newly added via IDs for `pcb.add_tracks`, excluding displaced neighbor vias.
+    pub fn added_vias(&self) -> &[Uuid] {
+        &self.added_vias
     }
     /// Whether this prepared edit is a dry run that must not publish or touch history.
     pub fn dry_run(&self) -> bool {
@@ -799,37 +809,29 @@ impl CopperEditJob {
         Ok(())
     }
 
+    /// Collect newly added track and via IDs for `pcb.add_tracks`, excluding displaced neighbors.
+    fn collect_added_copper(&self, candidate: Option<&Project>) -> (Vec<Uuid>, Vec<Uuid>) {
+        let Some(view) = candidate.filter(|_| self.command == ADD_TRACKS).and_then(|project| project.board_view(self.context.source.target)) else {
+            return (Vec::new(), Vec::new());
+        };
+        let added_tracks = view.tracks().iter().filter(|t| self.added.contains(&t.id) && !self.displaced.contains(&t.id)).map(|t| t.id).collect();
+        let added_vias = view.vias().iter().filter(|v| self.added.contains(&v.id) && !self.displaced.contains(&v.id)).map(|v| v.id).collect();
+        (added_tracks, added_vias)
+    }
+
     /// Take the loop-removal report (or synthesize the empty/added-only report when
     /// `remove_loops` or `dry_run` was requested without running the planner).
-    fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, bool) {
+    fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, Vec<Uuid>, Vec<Uuid>, bool) {
         let (remove_loops, dry_run, _) = loop_flags(self.command, &self.params);
+        let (added_tracks, added_vias) = self.collect_added_copper(candidate);
         let loop_removal = self.loop_removal.take().or_else(|| {
             if remove_loops || dry_run {
-                Some(match candidate {
-                    Some(project) => {
-                        let added_tracks = project
-                            .board
-                            .tracks
-                            .iter()
-                            .filter(|t| self.added.contains(&t.id) && !self.displaced.contains(&t.id))
-                            .map(|t| t.id)
-                            .collect();
-                        let added_vias = project
-                            .board
-                            .vias
-                            .iter()
-                            .filter(|v| self.added.contains(&v.id) && !self.displaced.contains(&v.id))
-                            .map(|v| v.id)
-                            .collect();
-                        LoopRemovalReport { added_tracks, added_vias, ..LoopRemovalReport::default() }
-                    }
-                    None => LoopRemovalReport::default(),
-                })
+                Some(LoopRemovalReport { added_tracks: added_tracks.clone(), added_vias: added_vias.clone(), ..LoopRemovalReport::default() })
             } else {
                 None
             }
         });
-        (loop_removal, dry_run)
+        (loop_removal, added_tracks, added_vias, dry_run)
     }
 
     /// Finish the existing path immediately after its own checks. Compound routes reach this
@@ -839,7 +841,7 @@ impl CopperEditJob {
     /// apply and committing on the editor thread only publishes the prepared snapshot.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
-        let (loop_removal, dry_run) = self.take_loop_removal_report(candidate.as_deref());
+        let (loop_removal, added_tracks, added_vias, dry_run) = self.take_loop_removal_report(candidate.as_deref());
         let mut prepared_highest = None;
         let relation_groups = self.relation_groups.take();
         if !self.capturing_review
@@ -880,6 +882,8 @@ impl CopperEditJob {
             class_rules: self.class_rules.take(),
             report: self.report.take(),
             loop_removal,
+            added_tracks,
+            added_vias,
             dry_run,
         }));
         self.phase = PHASE_DONE;
@@ -1545,7 +1549,7 @@ impl CopperEditJob {
                 let Some(finalize) = self.finalize.take() else {
                     return Err(CommandError::Unavailable("board finalization state is unavailable".into()));
                 };
-                let (loop_removal, dry_run) = self.take_loop_removal_report(Some(&finalize.project));
+                let (loop_removal, added_tracks, added_vias, dry_run) = self.take_loop_removal_report(Some(&finalize.project));
                 let source = &self.context.source;
                 self.result = Some(Ok(PreparedCopperEdit {
                     shove_landing: None,
@@ -1560,6 +1564,8 @@ impl CopperEditJob {
                     class_rules: finalize.class_rules,
                     report: self.report.take(),
                     loop_removal,
+                    added_tracks,
+                    added_vias,
                     dry_run,
                 }));
                 self.phase = PHASE_DONE;

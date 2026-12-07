@@ -113,7 +113,8 @@ The app bar shows the project name and an unsaved marker beside **Undo**, **Redo
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
 pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, units), Navigation (whether the wheel
 zooms or pans, zoom direction, speed and anchor, and how middle- and right-button drag behave), Views (selection following),
-a list of Shortcuts and, on the desktop, the AI page for the Assistant. The
+PCB Editor (interactive routing contact finish, continue-past-contact modifier, and loop removal),
+a list of Shortcuts (including the customizable post-placement loop-removal shortcut) and, on the desktop, the AI page for the Assistant. The
 [schematic keyboard shortcuts](schematic/keyboard-shortcuts.md) page inventories the
 schematic bindings with their focus and selection conditions; the
 [board keyboard shortcuts](pcb/board-keyboard-shortcuts.md) page does the same for
@@ -1224,6 +1225,51 @@ MCP; both join the selected segments that lie on one line with the same layer an
 width into one segment per run, in one undo step. Two segments join only at an
 end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
+
+While interactively routing (**X**), the cursor snaps onto pads, vias, track ends,
+and — strictly for **same-net** tracks on the active layer — mid-segment track bodies,
+so nearby other-net tracks never pull the route off path. In **Preferences → PCB Editor**,
+**Automatically finish on contact** defaults **on**: clicking a same-net pad, via, track
+endpoint, or mid-segment track body snaps onto it and finishes the route immediately.
+Turn it off to drop vertices at same-net contacts and keep routing until you double-click,
+press **Enter**, or choose **Finish track**. Even when **Automatically finish on contact**
+is on, holding the **Continue past contact** modifier (default **Option/Alt + Left Click**,
+customizable in **Preferences → PCB Editor** and distinct from **Ctrl** grid-snap bypass
+and **Shift**) lands all previewed sections onto a same-net contact and continues routing
+without ending early.
+
+Interactive loop removal is configured in **Preferences → PCB Editor** through three
+independent checkboxes (all three remain editable regardless of whether Automatic is
+checked, because **Shift+D** or a per-net override can disable Automatic on the fly) plus
+the **Remove loops with vias** sub-option (default **on**, active whenever any of the
+three modes is enabled):
+
+- **Automatic loop removal** (default **on**): closing a loop on the same net removes the
+  redundant old span in the same undo step as the new route, across Walkaround, Highlight,
+  Shove, and Shove-through-vias modes. Press **Shift+D** while routing — or use the
+  **Remove loops** and **Remove loops with vias** toggles in **Router Settings** or the
+  route context menu — to toggle loop removal on the fly; loops closed while toggled off
+  stay intact when toggled back on.
+- **Remove loops when holding modifier during placement** (default **off**): when
+  Automatic is off globally, toggled off with **Shift+D**, or overridden to **Allow loops**
+  on the net, holding the chosen placement modifier (customizable in **Preferences → PCB
+  Editor**, preventing collision with **Ctrl**, **Shift**, and the continue-past-contact
+  modifier) on a route-finishing click or **Enter** removes the redundant old loop in the
+  same undo step.
+- **Post-placement "Remove loops from last route" shortcut** (default **off**;
+  customizable in **Preferences → Shortcuts**, default **Alt+L**): whenever an interactive
+  route finishes without loop removal, the editor remembers that route's tracks, vias, and
+  board revision until the next board edit or Undo. Pressing the shortcut runs
+  `pcb.remove_loops` as one separate undo step (the first Undo restores the old span while
+  keeping the new route; a second Undo removes the new route). If no eligible last route
+  exists, it leaves the board unchanged and shows a brief status hint.
+
+To keep intentional power or ground rings even when Automatic loop removal is on (or force
+loop removal on a specific net when Automatic is off), set the per-net **Loop removal**
+override (**Follow global**, **Remove loops**, or **Allow loops**) in PCB Layout
+**Properties** (with a track, via, pad, or zone selected) or in **Rules → Effective net
+rules**. When an old loop is preserved because the new route is narrower than the old
+tracks or an old track is locked, the status bar shows a brief non-blocking notice.
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
 `remove_loops: true` deletes the redundant old span (and any now-redundant

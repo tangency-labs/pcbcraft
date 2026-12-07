@@ -9,7 +9,7 @@ use pcbcraft_engine::{
 /// A click fixes one target; pointer motion cannot replace it before its plan is adopted.
 #[derive(Clone, Debug)]
 pub(super) enum Action {
-    Vertex { finish: bool },
+    Vertex { finish: bool, remove_loops_modifier: bool },
     Via(String),
 }
 
@@ -36,6 +36,8 @@ struct Wanted {
     action: Option<Action>,
     /// Explicit finish arriving while the captured vertex is still validating.
     finish_requested: bool,
+    /// Modifier held on a route-finishing click/key while the captured vertex is still validating.
+    finish_remove_loops_modifier: bool,
 }
 #[derive(Clone)]
 struct Ready {
@@ -165,7 +167,7 @@ impl Planning {
         }
         self.queue.cancel();
         self.generation = self.generation.wrapping_add(1);
-        self.wanted = Some(Wanted { key, generation: self.generation, action, finish_requested: false });
+        self.wanted = Some(Wanted { key, generation: self.generation, action, finish_requested: false, finish_remove_loops_modifier: false });
         self.prepared_generation = None;
         self.submitted = false;
         self.error = None;
@@ -201,11 +203,12 @@ impl Planning {
     }
     /// Retain Enter/double-click finishing while an already captured vertex is still pending.
     /// Via actions keep their separate layer-transition intent.
-    pub(super) fn finish_pending_vertex(&mut self) {
+    pub(super) fn finish_pending_vertex(&mut self, remove_loops_modifier: bool) {
         if let Some(wanted) = &mut self.wanted
             && matches!(wanted.action, Some(Action::Vertex { .. }))
         {
             wanted.finish_requested = true;
+            wanted.finish_remove_loops_modifier |= remove_loops_modifier;
         }
     }
     /// Whether the displayed path resolves the current target or its explicit legal adjustment.
@@ -374,12 +377,17 @@ impl Planning {
                 }
             }
             let mut action = wanted.action.take()?;
+            let existing_modifier = match action {
+                Action::Vertex { remove_loops_modifier, .. } => remove_loops_modifier,
+                Action::Via(_) => false,
+            };
+            let remove_loops_modifier = existing_modifier || wanted.finish_remove_loops_modifier;
             if adjusted {
                 // The actual endpoint is clear of the contacted object, so this fixes a bend
                 // without automatically terminating on copper beneath the blocked cursor.
-                action = Action::Vertex { finish: wanted.finish_requested };
+                action = Action::Vertex { finish: wanted.finish_requested, remove_loops_modifier };
             } else if wanted.finish_requested {
-                action = Action::Vertex { finish: true };
+                action = Action::Vertex { finish: true, remove_loops_modifier };
             }
             self.wanted = None;
             return Some(Ok(Adoption { points, replacements: ready.plan.replacements.clone(), via_moves: ready.plan.via_moves.clone(), action }));
@@ -456,6 +464,7 @@ mod tests {
             via_moves: Vec::new(),
             replacements: Vec::new(),
             contact: None,
+            route_net: RouteNet::default(),
             start: layer.clone(),
             layer,
             points: vec![Point { x_nm: 0, y_nm: 0 }],
@@ -510,7 +519,7 @@ mod tests {
         assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
         // Exercise the deferred branch even when this clear target could finish inline.
         p.inline_source = None;
-        p.request(&draft, view.board.target.unwrap(), b, false, sizes, Some(Action::Vertex { finish: true }));
+        p.request(&draft, view.board.target.unwrap(), b, false, sizes, Some(Action::Vertex { finish: true, remove_loops_modifier: false }));
         assert!(!p.current_ready());
         assert!(!p.validation_current());
         assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
@@ -525,7 +534,7 @@ mod tests {
         }
         let Adoption { points, action, .. } = result.unwrap().unwrap();
         assert_eq!(points.last(), Some(&b));
-        assert!(matches!(action, Action::Vertex { finish: true }));
+        assert!(matches!(action, Action::Vertex { finish: true, .. }));
         assert_eq!(s.revision(), draft.source.revision);
     }
 
@@ -546,7 +555,14 @@ mod tests {
                 }
                 assert!(p.current_ready());
             }
-            p.request(&draft, view.board.target.unwrap(), Point { x_nm: 5_000_000, y_nm: 0 }, false, sizes, Some(Action::Vertex { finish: true }));
+            p.request(
+                &draft,
+                view.board.target.unwrap(),
+                Point { x_nm: 5_000_000, y_nm: 0 },
+                false,
+                sizes,
+                Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+            );
             // Warm planning may finish inline, but still cannot adopt before validation.
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             match mode {
@@ -587,7 +603,7 @@ mod tests {
         let mut p = Planning::default();
         let sizes = (250_000, 600_000, 300_000);
         let target = Point { x_nm: 5_000_000, y_nm: 0 };
-        p.request(&draft, view.board.target.unwrap(), target, false, sizes, Some(Action::Vertex { finish: true }));
+        p.request(&draft, view.board.target.unwrap(), target, false, sizes, Some(Action::Vertex { finish: true, remove_loops_modifier: false }));
         for _ in 0..100 {
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         }
@@ -636,7 +652,14 @@ mod tests {
         assert!(!p.current_ready());
         assert!(p.current_path().is_none(), "display fallback cannot authorize validation");
         assert_eq!(p.preview(&draft, sizes.0), visible, "a failed search must not erase legal geometry");
-        p.request(&draft, view.board.target.unwrap(), Point { x_nm: 5_000_000, y_nm: 0 }, false, sizes, Some(Action::Vertex { finish: true }));
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            Point { x_nm: 5_000_000, y_nm: 0 },
+            false,
+            sizes,
+            Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+        );
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().is_err());
         assert!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks().is_empty());
         p.cancel();

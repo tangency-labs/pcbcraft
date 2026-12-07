@@ -139,6 +139,8 @@ pub(super) struct Interaction {
     pub(super) reference_pick: Option<String>,
     pub(super) placement: Option<Placement>,
     pub(super) net_probe: Option<Option<usize>>,
+    pub(super) toggle_auto_remove_loops: bool,
+    pub(super) toggle_remove_loops_with_vias: bool,
 }
 
 /// Keep world-space footprint geometry across camera-only frames. The view input
@@ -198,6 +200,7 @@ pub(super) fn show(
     owner_enabled: bool,
     navigation_enabled: bool,
     navigation: Navigation,
+    routing: crate::preferences::RoutingPreferences,
     opacity: u8,
     grid_style: pcbcraft_chrome::grid::Style,
     label: &str,
@@ -425,6 +428,10 @@ pub(super) fn show(
         state.move_requested = false;
         state.tracks.move_requested = true;
     }
+    // Resolve cached connectivity with net IDs ahead of routing interaction so active routes can
+    // snap mid-segment strictly onto same-net tracks and honor per-net loop overrides.
+    let palette = appearance.net_palette(project.target, state.net_colors_visible());
+    let route_connectivity = state.tracks.tool.then(|| state.copper_connectivity(project, source, true).ok()).flatten();
     // An actual pad can claim its click. The footprint envelope never masks exposed copper.
     let route = crate::board_tracks::interact(
         ui,
@@ -445,6 +452,9 @@ pub(super) fn show(
             && state.drawing.source().is_none(),
         if primary_drag { press_on_pad } else { over_pad.is_some() },
         copper_kinds,
+        routing,
+        appearance,
+        route_connectivity.as_deref(),
     );
     let zone = crate::board_drawing::interact(
         ui,
@@ -501,6 +511,8 @@ pub(super) fn show(
         track_edit: route.command,
         reference_edit,
         reference_pick,
+        toggle_auto_remove_loops: route.toggle_auto_remove_loops,
+        toggle_remove_loops_with_vias: route.toggle_remove_loops_with_vias,
         ..Interaction::default()
     };
     if !extend_selection && (edge.consumed || route.consumed || zone.consumed) && (!state.selection.is_empty() || state.reference.selected.is_some())
@@ -682,7 +694,6 @@ pub(super) fn show(
     board::canvas(&p, rect, camera.screen(Point { x_nm: 0, y_nm: 0 }, rect), camera.snap_step(), opacity, grid_style);
     let ratsnest = state.ratsnest(project, source);
     let requested = std::mem::take(&mut state.net_highlight_requested) && enabled;
-    let palette = appearance.net_palette(project.target, state.net_colors_visible());
     let connectivity = (!state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)
         || requested
         || palette.is_some()
@@ -702,8 +713,18 @@ pub(super) fn show(
             net_under(pointer, camera, rect, project, footprints, (&state.hidden_layers, &colors), state.active_layer.as_deref(), connectivity)
         }));
     }
+    let active_route_connectivity = route_connectivity.as_deref().or(connectivity.as_deref());
     if route.consumed {
-        crate::board_tracks::prepare_preview(&response, camera, project, &mut state.tracks, state.active_layer.as_deref());
+        crate::board_tracks::prepare_preview(
+            &response,
+            camera,
+            project,
+            &mut state.tracks,
+            state.active_layer.as_deref(),
+            routing,
+            appearance,
+            active_route_connectivity,
+        );
     }
     let net_colors = palette.zip(connectivity.as_deref()).map(|(palette, connectivity)| crate::board_appearance::NetColors { palette, connectivity });
     let focus =
@@ -926,7 +947,16 @@ pub(super) fn show(
         }
     }
     if route.consumed {
-        crate::board_tracks::paint_draft(&p, &response, camera, project, &mut state.tracks, state.active_layer.as_deref(), appearance);
+        crate::board_tracks::paint_draft(
+            &p,
+            &response,
+            camera,
+            project,
+            &mut state.tracks,
+            state.active_layer.as_deref(),
+            appearance,
+            active_route_connectivity,
+        );
     }
     crate::board_tracks::paint_collisions(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
     if !collision_pads.is_empty() {

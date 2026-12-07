@@ -165,6 +165,7 @@ const ADD_HIERARCHICAL_LABEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers
 const ADD_TEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::T);
 const POUR_COPPER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::B);
 const REMOVE_POURS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
+pub(crate) const POST_PLACEMENT_SHORTCUT_ACTION: &str = "Remove loops from last route";
 const PLACE_VIA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::X);
 const ADD_WIRE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::W);
 const ROTATE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::R);
@@ -483,6 +484,9 @@ pub struct PcbApp {
     remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
+    /// Brief non-blocking status notice from interactive loop removal (`kept_narrower`, `kept_locked`,
+    /// live `Shift+D` toggle, or post-placement shortcut hint).
+    pub(crate) loop_notice: Option<String>,
     preferences: Preferences,
     board_appearance: board_appearance::Appearance,
     board_profile_files: board_setup::profile_io::Files,
@@ -733,6 +737,7 @@ impl PcbApp {
     /// Share command errors, recovery and view synchronization with immediate canvas nudges.
     fn run_project_command(&mut self, id: &str, params: &Value, nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>) {
         self.file_notice = None;
+        self.loop_notice = None;
         let mut params = params.clone();
         self.window_defaults(id, &mut params);
         #[cfg(not(target_arch = "wasm32"))]
@@ -882,6 +887,7 @@ impl PcbApp {
     fn pick_project_file(&mut self, ctx: &egui::Context) {
         self.message = self.files.open(&self.session, ctx).err();
         self.file_notice = None;
+        self.loop_notice = None;
     }
 
     /// Start the open the desktop command line asked for, once, on the frame that first runs
@@ -896,6 +902,7 @@ impl PcbApp {
         let Some(path) = self.startup_open.take() else { return };
         let path = Self::resolve_startup_path(path);
         self.file_notice = None;
+        self.loop_notice = None;
         if let Some(error) = self.files.open_startup_path(path, self.session.revision(), ctx).err() {
             self.startup_live_mcp = None;
             self.print_startup_failure(&error);
@@ -1935,6 +1942,9 @@ impl PcbApp {
                     if cancelable.is_some() {
                         cancel_pour = pcbcraft_chrome::controls::small_button(ui, "Cancel pour").clicked();
                     }
+                    if let Some(notice) = &self.loop_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                     // File results, such as a saved fabrication archive, would otherwise be hidden
                     // behind the board status in this workspace.
                     if let Some(notice) = &self.file_notice {
@@ -2734,11 +2744,33 @@ impl PcbApp {
             self.views.active.board.tracks.connected_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::U));
             self.views.active.board.tracks.drag_segment_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D));
             if self.views.active.board.tracks.tool {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::D)) {
+                    self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
+                    self.views.active.board.tracks.invalidate_preview_preparation();
+                    self.loop_notice = Some(if self.preferences.routing.auto_remove_loops {
+                        "Automatic loop removal enabled.".to_owned()
+                    } else {
+                        "Automatic loop removal disabled.".to_owned()
+                    });
+                }
+                let remove_mod = self.preferences.routing.remove_loops_modifier;
+                let remove_mod_held = self.preferences.routing.modifier_loop_removal && ctx.input(|i| remove_mod.matches(i.modifiers));
+                let enter_keys = if remove_mod_held { ctx.input(|i| i.modifiers) } else { route_keys };
                 let tracks = &mut self.views.active.board.tracks;
-                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter));
+                let enter = ctx.input_mut(|i| i.consume_key(enter_keys, Key::Enter));
+                tracks.finish_requested = enter;
+                tracks.finish_remove_loops_modifier = enter && remove_mod_held;
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
+            }
+            if !self.views.active.board.editing_footprint()
+                && !self.views.active.board.tracks.routing()
+                && !self.views.active.board.tracks.committing()
+                && self.preferences.routing.post_placement_loop_removal
+                && pressed(&self.preferences.routing.post_placement_shortcut.egui_shortcut())
+            {
+                self.trigger_post_placement_loop_removal();
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {
                 self.views.active.board.zones.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -3072,7 +3104,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
-                let shortcuts = shortcut_list(ctx, self.preferences.navigation);
+                let shortcuts = shortcut_list(ctx, self.preferences.navigation, self.preferences.routing);
                 #[cfg(not(target_arch = "wasm32"))]
                 let outcome =
                     window.show(ctx, &mut self.preferences, &shortcuts, &mut self.library_preferences, self.session.libraries(), &mut self.assistant);
@@ -3575,7 +3607,8 @@ fn pointer_on_canvas(ui: &Ui, camera: &schematic_canvas::Camera) -> Option<pcbcr
 /// Browser builds leave out the shortcuts the browser keeps for itself. The View rows follow
 /// `navigation`: a panning wheel is listed under Pan with Ctrl/⌘+wheel under Zoom, and the
 /// Pan row is omitted only when no wheel or drag gesture pans.
-fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, &'static str, String)> {
+fn shortcut_list(ctx: &egui::Context, navigation: Navigation, routing: preferences::RoutingPreferences) -> Vec<(&'static str, &'static str, String)> {
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let key = |shortcut: &KeyboardShortcut| ctx.format_shortcut(shortcut);
     let mut list = Vec::new();
     if !IN_BROWSER {
@@ -3635,6 +3668,9 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("PCB Layout", "Place via and switch layer while routing", "V".to_owned()));
     list.push(("PCB Layout", "Via to front or back copper while routing", "PgUp / PgDn".to_owned()));
     list.push(("PCB Layout", "Finish track", "Click a pad, double-click or Enter".to_owned()));
+    list.push(("PCB Layout", "Continue routing past same-net contact", routing.continue_past_contact_modifier.click_label(mac)));
+    list.push(("PCB Layout", "Toggle automatic loop removal while routing", "Shift+D".to_owned()));
+    list.push(("PCB Layout", POST_PLACEMENT_SHORTCUT_ACTION, routing.post_placement_shortcut.format(mac)));
     list.push(("PCB Layout", "Remove last track vertex", "Backspace".to_owned()));
     list.push(("PCB Layout", "Next layer", "+".to_owned()));
     list.push(("PCB Layout", "Previous layer", "−".to_owned()));

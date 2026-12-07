@@ -1000,6 +1000,15 @@ impl EditorView {
             self.binding = binding;
         }
         self.board.target = board_target;
+        if self
+            .board
+            .tracks
+            .last_route
+            .as_ref()
+            .is_some_and(|last| last.revision != session.revision() || Some(last.board) != self.board.target)
+        {
+            self.board.tracks.last_route = None;
+        }
         let snapshot_changed = !self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| std::sync::Arc::ptr_eq(old, new));
         if snapshot_changed || self.sheet_snapshot.as_ref().map(|p| p.sheet_target()) != self.sheet {
             self.sheet_snapshot = root.as_ref().and_then(|p| {

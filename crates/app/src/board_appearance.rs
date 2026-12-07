@@ -137,6 +137,27 @@ struct NetOverride {
     rgb: [u8; 3],
 }
 
+/// Per-net loop-removal override stored per board and persistent net identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NetLoopOverride {
+    /// Follow the global automatic loop-removal setting (and Shift+D toggle).
+    #[default]
+    Default,
+    /// Remove redundant loops on this net even when global automatic loop removal is off.
+    RemoveLoops,
+    /// Keep intentional loops on this net (for example power/ground rings) even when automatic loop removal is on.
+    AllowLoops,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetLoopRule {
+    board: BoardTarget,
+    net: Uuid,
+    mode: NetLoopOverride,
+}
+
 /// Colors resolved once for one canvas pass, including the current theme and personal overrides.
 /// This disposable palette never survives a layer, visibility, theme or preference change.
 pub(super) struct FootprintColors {
@@ -211,10 +232,14 @@ pub(super) struct Appearance {
     colors: Vec<Override>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     net_colors: Vec<NetOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    net_loops: Vec<NetLoopRule>,
     #[serde(skip)]
     lookup: BTreeMap<(BoardTarget, String), [u8; 3]>,
     #[serde(skip)]
     net_lookup: BTreeMap<BoardTarget, BTreeMap<Uuid, egui::Color32>>,
+    #[serde(skip)]
+    net_loop_lookup: BTreeMap<BoardTarget, BTreeMap<Uuid, NetLoopOverride>>,
     #[serde(skip)]
     pub(super) dirty: bool,
 }
@@ -241,7 +266,9 @@ impl Appearance {
             .filter(|data| {
                 let mut keys = BTreeSet::new();
                 let mut net_keys = BTreeSet::new();
+                let mut loop_keys = BTreeSet::new();
                 data.colors.len() + data.net_colors.len() <= MAX_COLORS
+                    && data.net_loops.len() <= MAX_COLORS
                     && data.colors.iter().all(|item| {
                         !item.board.project.is_nil()
                             && !item.board.board.is_nil()
@@ -251,12 +278,22 @@ impl Appearance {
                     && data.net_colors.iter().all(|item| {
                         !item.board.project.is_nil() && !item.board.board.is_nil() && !item.net.is_nil() && net_keys.insert((item.board, item.net))
                     })
+                    && data.net_loops.iter().all(|item| {
+                        !item.board.project.is_nil()
+                            && !item.board.board.is_nil()
+                            && !item.net.is_nil()
+                            && item.mode != NetLoopOverride::Default
+                            && loop_keys.insert((item.board, item.net))
+                    })
             })
             .map(|mut data| {
                 data.lookup = data.colors.iter().map(|item| ((item.board, item.layer.clone()), item.rgb)).collect();
                 for item in &data.net_colors {
                     let [r, g, b] = item.rgb;
                     data.net_lookup.entry(item.board).or_default().insert(item.net, egui::Color32::from_rgb(r, g, b));
+                }
+                for item in &data.net_loops {
+                    data.net_loop_lookup.entry(item.board).or_default().insert(item.net, item.mode);
                 }
                 data
             })
@@ -308,6 +345,35 @@ impl Appearance {
     /// Return only the addressed board's custom net palette when this view displays it.
     pub(super) fn net_palette(&self, board: BoardTarget, enabled: bool) -> Option<&BTreeMap<Uuid, egui::Color32>> {
         self.net_lookup.get(&board).filter(|palette| enabled && !palette.is_empty())
+    }
+
+    /// Return the per-net loop-removal override for this board and persistent net identity.
+    pub(super) fn net_loop_override(&self, board: BoardTarget, net: Uuid) -> NetLoopOverride {
+        self.net_loop_lookup.get(&board).and_then(|map| map.get(&net)).copied().unwrap_or(NetLoopOverride::Default)
+    }
+
+    /// Set or clear a per-net loop-removal override for this board and persistent net identity.
+    pub(super) fn set_net_loop_override(&mut self, board: BoardTarget, net: Uuid, mode: NetLoopOverride) {
+        if board.project.is_nil() || board.board.is_nil() || net.is_nil() {
+            return;
+        }
+        let current = self.net_loop_override(board, net);
+        if current == mode {
+            return;
+        }
+        if let Some(index) = self.net_loops.iter().position(|item| item.board == board && item.net == net) {
+            self.net_loops.remove(index);
+        }
+        if mode == NetLoopOverride::Default {
+            if let Some(map) = self.net_loop_lookup.get_mut(&board) {
+                map.remove(&net);
+            }
+        } else if self.net_loops.len() < MAX_COLORS {
+            self.net_loops.push(NetLoopRule { board, net, mode });
+            self.net_loops.sort_by_key(|item| (item.board, item.net));
+            self.net_loop_lookup.entry(board).or_default().insert(net, mode);
+        }
+        self.dirty = true;
     }
 
     /// Replace or reset a local net override without changing electrical intent or history.

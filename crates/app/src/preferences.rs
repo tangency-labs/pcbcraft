@@ -112,6 +112,326 @@ pub enum PanelPlacement {
     FocusedPane,
 }
 
+/// Customizable click modifier used during interactive PCB routing.
+/// Bare `Ctrl` (grid-snap bypass) and bare `Shift` (place-next-section) are intentionally
+/// excluded so routing modifiers never collide with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteClickModifier {
+    /// Option (macOS) / Alt (Linux, Windows).
+    Alt,
+    /// Option+Shift (macOS) / Alt+Shift (Linux, Windows).
+    AltShift,
+    /// Command (⌘ on macOS; distinct from Ctrl on all platforms).
+    #[serde(alias = "super", alias = "meta")]
+    Command,
+    /// Ctrl+Alt.
+    CtrlAlt,
+    /// Ctrl+Shift.
+    CtrlShift,
+}
+
+impl RouteClickModifier {
+    pub const ALL: [Self; 5] = [Self::Alt, Self::AltShift, Self::Command, Self::CtrlAlt, Self::CtrlShift];
+
+    /// Whether `modifiers` matches this click modifier unambiguously.
+    pub fn matches(self, m: egui::Modifiers) -> bool {
+        let cmd_only = m.mac_cmd || (m.command && !m.ctrl);
+        match self {
+            Self::Alt => m.alt && !m.shift && !m.ctrl && !cmd_only,
+            Self::AltShift => m.alt && m.shift && !m.ctrl && !cmd_only,
+            Self::Command => cmd_only && !m.alt && !m.shift && !m.ctrl,
+            Self::CtrlAlt => m.ctrl && m.alt && !m.shift,
+            Self::CtrlShift => m.ctrl && m.shift && !m.alt,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Alt => "alt",
+            Self::AltShift => "alt_shift",
+            Self::Command => "command",
+            Self::CtrlAlt => "ctrl_alt",
+            Self::CtrlShift => "ctrl_shift",
+        }
+    }
+
+    pub fn label(self, mac: bool) -> &'static str {
+        match (self, mac) {
+            (Self::Alt, true) => "Option",
+            (Self::Alt, false) => "Alt",
+            (Self::AltShift, true) => "Option+Shift",
+            (Self::AltShift, false) => "Alt+Shift",
+            (Self::Command, true) => "⌘ (Cmd)",
+            (Self::Command, false) => "Cmd / Super",
+            (Self::CtrlAlt, true) => "Ctrl+Option",
+            (Self::CtrlAlt, false) => "Ctrl+Alt",
+            (Self::CtrlShift, _) => "Ctrl+Shift",
+        }
+    }
+
+    pub fn click_label(self, mac: bool) -> String {
+        format!("{} + Left Click", self.label(mac))
+    }
+}
+
+/// Letter key for customizable editor shortcuts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShortcutKey {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    #[default]
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+}
+
+impl ShortcutKey {
+    pub const ALL: [Self; 26] = [
+        Self::A,
+        Self::B,
+        Self::C,
+        Self::D,
+        Self::E,
+        Self::F,
+        Self::G,
+        Self::H,
+        Self::I,
+        Self::J,
+        Self::K,
+        Self::L,
+        Self::M,
+        Self::N,
+        Self::O,
+        Self::P,
+        Self::Q,
+        Self::R,
+        Self::S,
+        Self::T,
+        Self::U,
+        Self::V,
+        Self::W,
+        Self::X,
+        Self::Y,
+        Self::Z,
+    ];
+
+    pub fn egui_key(self) -> egui::Key {
+        match self {
+            Self::A => egui::Key::A,
+            Self::B => egui::Key::B,
+            Self::C => egui::Key::C,
+            Self::D => egui::Key::D,
+            Self::E => egui::Key::E,
+            Self::F => egui::Key::F,
+            Self::G => egui::Key::G,
+            Self::H => egui::Key::H,
+            Self::I => egui::Key::I,
+            Self::J => egui::Key::J,
+            Self::K => egui::Key::K,
+            Self::L => egui::Key::L,
+            Self::M => egui::Key::M,
+            Self::N => egui::Key::N,
+            Self::O => egui::Key::O,
+            Self::P => egui::Key::P,
+            Self::Q => egui::Key::Q,
+            Self::R => egui::Key::R,
+            Self::S => egui::Key::S,
+            Self::T => egui::Key::T,
+            Self::U => egui::Key::U,
+            Self::V => egui::Key::V,
+            Self::W => egui::Key::W,
+            Self::X => egui::Key::X,
+            Self::Y => egui::Key::Y,
+            Self::Z => egui::Key::Z,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+            Self::E => "E",
+            Self::F => "F",
+            Self::G => "G",
+            Self::H => "H",
+            Self::I => "I",
+            Self::J => "J",
+            Self::K => "K",
+            Self::L => "L",
+            Self::M => "M",
+            Self::N => "N",
+            Self::O => "O",
+            Self::P => "P",
+            Self::Q => "Q",
+            Self::R => "R",
+            Self::S => "S",
+            Self::T => "T",
+            Self::U => "U",
+            Self::V => "V",
+            Self::W => "W",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+        }
+    }
+}
+
+/// Customizable keyboard shortcut persisted with personal preferences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomShortcut {
+    pub ctrl_or_cmd: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: ShortcutKey,
+}
+
+impl Default for CustomShortcut {
+    fn default() -> Self {
+        Self { ctrl_or_cmd: false, shift: false, alt: true, key: ShortcutKey::L }
+    }
+}
+
+impl CustomShortcut {
+    pub fn modifiers(self) -> egui::Modifiers {
+        let mut m = egui::Modifiers::NONE;
+        if self.ctrl_or_cmd {
+            m |= egui::Modifiers::COMMAND;
+        }
+        if self.shift {
+            m |= egui::Modifiers::SHIFT;
+        }
+        if self.alt {
+            m |= egui::Modifiers::ALT;
+        }
+        m
+    }
+
+    pub fn egui_shortcut(self) -> egui::KeyboardShortcut {
+        egui::KeyboardShortcut::new(self.modifiers(), self.key.egui_key())
+    }
+
+    pub fn format(self, ctx: &egui::Context) -> String {
+        ctx.format_shortcut(&self.egui_shortcut())
+    }
+
+    /// Warn when a custom binding overlaps a built-in PCB Layout or global shortcut.
+    pub fn conflict_warning(self) -> Option<&'static str> {
+        match (self.ctrl_or_cmd, self.shift, self.alt, self.key) {
+            (false, true, false, ShortcutKey::D) => Some("Conflicts with Shift+D (toggle automatic loop removal)."),
+            (true, false, false, ShortcutKey::Z | ShortcutKey::Y | ShortcutKey::S | ShortcutKey::O | ShortcutKey::N | ShortcutKey::A | ShortcutKey::Q) => {
+                Some("Conflicts with a built-in Command/Ctrl shortcut.")
+            }
+            (false, false, false, ShortcutKey::X | ShortcutKey::D | ShortcutKey::M | ShortcutKey::R | ShortcutKey::F | ShortcutKey::U | ShortcutKey::V) => {
+                Some("Conflicts with a built-in PCB Layout key.")
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Interactive PCB routing preferences persisted via `eframe::Storage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingPreferences {
+    /// Clicking a same-net pad, via, track endpoint, or mid-segment track body snaps and finishes immediately.
+    pub auto_finish_on_contact: bool,
+    /// Modifier held with Left Click to place all previewed sections onto a same-net contact and keep routing.
+    pub continue_past_contact_modifier: RouteClickModifier,
+    /// Automatically remove redundant same-net loops when finishing a route (Altium default: ON).
+    pub auto_remove_loops: bool,
+    /// Remove loops when holding `remove_loops_modifier` on a route-finishing click (OFF by default).
+    pub modifier_loop_removal: bool,
+    /// Modifier key held during placement to trigger loop removal when automatic loop removal is off.
+    pub remove_loops_modifier: RouteClickModifier,
+    /// Enable the post-placement "Remove loops from last route" shortcut (OFF by default).
+    pub post_placement_loop_removal: bool,
+    /// Customizable shortcut for "Remove loops from last route" (Settings → Shortcuts).
+    pub post_placement_shortcut: CustomShortcut,
+    /// Remove redundant internal vias inside a removed loop span (ON by default).
+    pub remove_loops_with_vias: bool,
+}
+
+impl Default for RoutingPreferences {
+    fn default() -> Self {
+        Self {
+            auto_finish_on_contact: true,
+            continue_past_contact_modifier: RouteClickModifier::Alt,
+            auto_remove_loops: true,
+            modifier_loop_removal: false,
+            remove_loops_modifier: RouteClickModifier::AltShift,
+            post_placement_loop_removal: false,
+            post_placement_shortcut: CustomShortcut::default(),
+            remove_loops_with_vias: true,
+        }
+    }
+}
+
+impl RoutingPreferences {
+    /// Whether any of the three loop-removal mechanisms is enabled.
+    pub fn any_loop_removal_enabled(self) -> bool {
+        self.auto_remove_loops || self.modifier_loop_removal || self.post_placement_loop_removal
+    }
+
+    /// Return a warning if the placement loop-removal modifier collides with the continue-past-contact modifier.
+    pub fn modifier_collision(self) -> Option<&'static str> {
+        (self.remove_loops_modifier == self.continue_past_contact_modifier)
+            .then_some("Collides with the Continue past contact modifier; choose a distinct modifier.")
+    }
+
+    /// Update the continue-past-contact modifier only when it does not collide with `remove_loops_modifier`.
+    pub fn set_continue_past_contact_modifier(&mut self, value: RouteClickModifier) -> bool {
+        if value == self.remove_loops_modifier {
+            return false;
+        }
+        self.continue_past_contact_modifier = value;
+        true
+    }
+
+    /// Update the modifier-during-placement key only when it does not collide with `continue_past_contact_modifier`.
+    pub fn set_remove_loops_modifier(&mut self, value: RouteClickModifier) -> bool {
+        if value == self.continue_past_contact_modifier {
+            return false;
+        }
+        self.remove_loops_modifier = value;
+        true
+    }
+
+    fn sanitize(&mut self) {
+        if self.remove_loops_modifier == self.continue_past_contact_modifier {
+            self.remove_loops_modifier = if self.continue_past_contact_modifier == RouteClickModifier::AltShift {
+                RouteClickModifier::Alt
+            } else {
+                RouteClickModifier::AltShift
+            };
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -161,6 +481,8 @@ pub struct Preferences {
     /// Clean up touched wire routes after editing. Explicit Heal is available in either mode.
     /// This is a user preference, never part of a project or its undo history.
     pub auto_heal_wires: bool,
+    /// Interactive PCB routing preferences (contact finishing, loop removal, and post-placement shortcut).
+    pub routing: RoutingPreferences,
     /// Automatic counterpart navigation; highlighting remains enabled when this is Off.
     pub selection_follow: SelectionFollow,
     /// The unit lengths and coordinates are shown in, and that numbers typed without a unit are
@@ -209,6 +531,7 @@ impl Default for Preferences {
             schematic_grid_snap: true,
             board_grid_snap: true,
             auto_heal_wires: true,
+            routing: RoutingPreferences::default(),
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
             panel_style: PanelStyle::default(),
@@ -329,6 +652,7 @@ impl Preferences {
         if !valid_interval(preferences.save_to_project_minutes) {
             preferences.save_to_project_minutes = defaults.save_to_project_minutes;
         }
+        preferences.routing.sanitize();
         preferences
     }
 
@@ -379,17 +703,18 @@ const APPEARANCE: usize = 0;
 const NAVIGATION: usize = 1;
 const VIEWS: usize = 2;
 const SCHEMATIC: usize = 3;
-const LIBRARIES: usize = 4;
-const SHORTCUTS: usize = 5;
+const PCB_EDITOR: usize = 4;
+const LIBRARIES: usize = 5;
+const SHORTCUTS: usize = 6;
 /// Recovery snapshots and timed saves to the project folder. Desktop only: the browser keeps
 /// no recovery store and saves by download.
 #[cfg(not(target_arch = "wasm32"))]
-const SAVING: usize = 6;
+const SAVING: usize = 7;
 /// The AI page follows Shortcuts and Saving, as SolidCraft's Assistant page does. Desktop only.
 #[cfg(not(target_arch = "wasm32"))]
-const AI: usize = 7;
+const AI: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
-const UPDATES: usize = 8;
+const UPDATES: usize = 9;
 
 /// The settings a page draws, and the shortcut list the read-only Shortcuts page shows.
 pub(crate) struct PageData<'a> {
@@ -429,6 +754,12 @@ impl PreferencesWindow {
         Self { state: WindowState { page: VIEWS, query: String::new() }, ..Self::new(preferences) }
     }
 
+    /// Open on PCB Editor / Routing preferences.
+    #[cfg(test)]
+    pub(crate) fn at_pcb_editor(preferences: Preferences) -> Self {
+        Self { state: WindowState { page: PCB_EDITOR, query: String::new() }, ..Self::new(preferences) }
+    }
+
     /// Open on the Shortcuts page, for Help › Keyboard Shortcuts.
     pub(crate) fn at_shortcuts(preferences: Preferences) -> Self {
         Self { state: WindowState { page: SHORTCUTS, query: String::new() }, ..Self::new(preferences) }
@@ -461,6 +792,7 @@ impl PreferencesWindow {
             Page { icon: MenuIcon::Navigation, label: "Navigation", draw: navigation },
             Page { icon: MenuIcon::Settings, label: "Views", draw: views },
             Page { icon: MenuIcon::Settings, label: "Schematic", draw: schematic },
+            Page { icon: MenuIcon::Settings, label: "PCB Editor", draw: pcb_editor },
             Page { icon: MenuIcon::Settings, label: "Libraries", draw: library_page },
             Page { icon: MenuIcon::Keyboard, label: "Shortcuts", draw: shortcuts_page },
         ];
@@ -477,8 +809,9 @@ impl PreferencesWindow {
         #[cfg(target_arch = "wasm32")]
         let native_page_defaults = false;
         // Search results span pages, so there is no single page whose defaults to restore.
-        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || native_page_defaults)
-            && !settings::searching(&self.state.query);
+        let defaults_enabled =
+            (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | PCB_EDITOR | LIBRARIES | SHORTCUTS) || native_page_defaults)
+                && !settings::searching(&self.state.query);
         #[cfg(not(target_arch = "wasm32"))]
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
         #[cfg(target_arch = "wasm32")]
@@ -583,6 +916,12 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
         SCHEMATIC => preferences.auto_heal_wires = defaults.auto_heal_wires,
+        PCB_EDITOR => {
+            let shortcut = preferences.routing.post_placement_shortcut;
+            preferences.routing = defaults.routing;
+            preferences.routing.post_placement_shortcut = shortcut;
+        }
+        SHORTCUTS => preferences.routing.post_placement_shortcut = defaults.routing.post_placement_shortcut,
         #[cfg(not(target_arch = "wasm32"))]
         SAVING => {
             preferences.autosave_minutes = defaults.autosave_minutes;
@@ -645,6 +984,162 @@ fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::hint(
             ui,
             "Simplifies overlapping routes, detours and loops while drawing or moving. Turn off to preserve their shape; use Heal for manual cleanup.",
+        );
+    });
+}
+
+/// Interactive PCB routing preferences: contact finishing, continue-past-contact modifier, and
+/// three independent loop-removal controls that remain editable regardless of each other's state.
+fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let routing = &mut data.preferences.routing;
+    settings::heading(ui, "PCB Editor", "Interactive routing contact behavior and loop removal.");
+    settings::section(ui, "Routing", |ui| {
+        settings::row_with_keywords(
+            ui,
+            "Automatically finish on contact",
+            &["routing", "contact", "finish", "snap", "mid-segment", "pad", "via"],
+            |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Automatically finish on contact", &mut routing.auto_finish_on_contact);
+                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:auto_finish_on_contact");
+            },
+        );
+        settings::hint(
+            ui,
+            "When on, clicking a same-net pad, via, track endpoint, or mid-segment track body snaps onto it and finishes the route immediately. When off, clicking drops vertices there and keeps routing until double-click, Enter, or Finish.",
+        );
+        settings::row_with_keywords(
+            ui,
+            "Continue past contact modifier",
+            &["routing", "continue", "contact", "modifier", "alt", "option", "click"],
+            |ui| {
+                let current = routing.continue_past_contact_modifier;
+                let mut chosen = current;
+                let forbidden = routing.remove_loops_modifier;
+                egui::ComboBox::from_id_salt("preferences_routing_continue_modifier")
+                    .selected_text(chosen.click_label(mac))
+                    .show_ui(ui, |ui| {
+                        for option in RouteClickModifier::ALL {
+                            let collides = option == forbidden;
+                            let text = if collides {
+                                format!("{} (used by loop removal)", option.click_label(mac))
+                            } else {
+                                option.click_label(mac)
+                            };
+                            ui.add_enabled_ui(!collides, |ui| {
+                                ui.selectable_value(&mut chosen, option, text);
+                            });
+                        }
+                    });
+                if chosen != current {
+                    routing.set_continue_past_contact_modifier(chosen);
+                }
+            },
+        );
+        settings::hint(
+            ui,
+            "Hold this modifier with Left Click to place all previewed sections onto a same-net contact and keep routing without ending early. Ctrl (grid snap off) and Shift (place next section) are reserved.",
+        );
+    });
+    settings::section(ui, "Loop removal", |ui| {
+        settings::row_with_keywords(
+            ui,
+            "Automatic loop removal",
+            &["routing", "loop", "loops", "remove", "shift+d", "altium"],
+            |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Automatic loop removal", &mut routing.auto_remove_loops);
+                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:auto_remove_loops");
+            },
+        );
+        settings::hint(
+            ui,
+            "Removes the redundant old span when a route reconnects to the same net. Press Shift+D while routing to toggle on the fly; loops closed while off remain intact.",
+        );
+        settings::row_with_keywords(
+            ui,
+            "Remove loops when holding modifier during placement",
+            &["routing", "loop", "loops", "modifier", "placement", "click"],
+            |ui| {
+                let response = settings::checkbox(
+                    ui,
+                    "Enabled",
+                    "Remove loops when holding modifier during placement",
+                    &mut routing.modifier_loop_removal,
+                );
+                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:modifier_loop_removal");
+            },
+        );
+        settings::row_with_keywords(
+            ui,
+            "Loop-removal placement modifier",
+            &["routing", "loop", "modifier", "placement", "cmd", "alt", "shift"],
+            |ui| {
+                let current = routing.remove_loops_modifier;
+                let mut chosen = current;
+                let forbidden = routing.continue_past_contact_modifier;
+                egui::ComboBox::from_id_salt("preferences_routing_loop_modifier")
+                    .selected_text(chosen.click_label(mac))
+                    .show_ui(ui, |ui| {
+                        for option in RouteClickModifier::ALL {
+                            let collides = option == forbidden;
+                            let text = if collides {
+                                format!("{} (used by continue past contact)", option.click_label(mac))
+                            } else {
+                                option.click_label(mac)
+                            };
+                            ui.add_enabled_ui(!collides, |ui| {
+                                ui.selectable_value(&mut chosen, option, text);
+                            });
+                        }
+                    });
+                if chosen != current {
+                    routing.set_remove_loops_modifier(chosen);
+                }
+            },
+        );
+        if let Some(warning) = routing.modifier_collision() {
+            ui.label(pcbcraft_chrome::shell::error(warning));
+        }
+        settings::hint(
+            ui,
+            "Whenever automatic loop removal is off (globally, via Shift+D, or by per-net override), holding this modifier on a route-finishing click removes redundant loops. Ctrl (grid snap off), Shift (place next section), and the Continue past contact modifier are reserved.",
+        );
+        settings::row_with_keywords(
+            ui,
+            "Post-placement \"Remove loops from last route\" shortcut",
+            &["routing", "loop", "loops", "post-placement", "shortcut", "last route"],
+            |ui| {
+                ui.horizontal(|ui| {
+                    let response = settings::checkbox(
+                        ui,
+                        "Enabled",
+                        "Post-placement \"Remove loops from last route\" shortcut",
+                        &mut routing.post_placement_loop_removal,
+                    );
+                    pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:post_placement_loop_removal");
+                    settings::key_chip(ui, &routing.post_placement_shortcut.format(ui.ctx()));
+                });
+            },
+        );
+        settings::hint(
+            ui,
+            "Remembers the last route placed without loop removal until the next board edit or undo, so the shortcut removes its redundant loop as one separate undo step. Customize the key in Preferences → Shortcuts.",
+        );
+        let vias_enabled = routing.any_loop_removal_enabled();
+        settings::row_with_keywords(
+            ui,
+            "Remove loops with vias",
+            &["routing", "loop", "loops", "vias", "remove_vias"],
+            |ui| {
+                ui.add_enabled_ui(vias_enabled, |ui| {
+                    let response = settings::checkbox(ui, "Enabled", "Remove loops with vias", &mut routing.remove_loops_with_vias);
+                    pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:remove_loops_with_vias");
+                });
+            },
+        );
+        settings::hint(
+            ui,
+            "Also removes redundant internal vias along a replaced loop span. Active whenever any loop-removal option above is enabled.",
         );
     });
 }
@@ -857,9 +1352,10 @@ fn ai_page(ui: &mut Ui, data: &mut PageData<'_>) {
     data.request = data.assistant.settings_page(ui);
 }
 
-/// The keys PCBCraft answers to, grouped as in the menus. Read-only for now.
+/// The keys PCBCraft answers to, grouped as in the menus. Custom shortcuts can be edited here.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
-    settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. They can't be changed yet.");
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. Customizable shortcuts can be edited below.");
     let mut sections: Vec<&str> = Vec::new();
     for (section, _, _) in data.shortcuts {
         if !sections.contains(section) {
@@ -869,9 +1365,48 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     for section in sections {
         settings::section(ui, section, |ui| {
             for (_, action, keys) in data.shortcuts.iter().filter(|(s, _, _)| *s == section) {
-                settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
-                    settings::key_chip(ui, keys);
-                });
+                if *action == crate::POST_PLACEMENT_SHORTCUT_ACTION {
+                    let shortcut = &mut data.preferences.routing.post_placement_shortcut;
+                    let formatted = shortcut.format(ui.ctx());
+                    settings::row_with_keywords(
+                        ui,
+                        action,
+                        &[formatted.as_str(), "loop", "loops", "remove", "post-placement", "last route"],
+                        |ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    settings::key_chip(ui, &formatted);
+                                    let cmd_label = if mac { "⌘" } else { "Ctrl" };
+                                    let cmd = settings::checkbox(ui, cmd_label, "Post-placement shortcut Command or Ctrl", &mut shortcut.ctrl_or_cmd);
+                                    pcbcraft_chrome::automation::publish(ui, &cmd, "preferences:shortcuts:remove_loops_cmd");
+                                    let shift = settings::checkbox(ui, "Shift", "Post-placement shortcut Shift", &mut shortcut.shift);
+                                    pcbcraft_chrome::automation::publish(ui, &shift, "preferences:shortcuts:remove_loops_shift");
+                                    let alt_label = if mac { "Option" } else { "Alt" };
+                                    let alt = settings::checkbox(ui, alt_label, "Post-placement shortcut Alt or Option", &mut shortcut.alt);
+                                    pcbcraft_chrome::automation::publish(ui, &alt, "preferences:shortcuts:remove_loops_alt");
+                                    egui::ComboBox::from_id_salt("preferences_shortcuts_remove_loops_key")
+                                        .width(56.0)
+                                        .selected_text(shortcut.key.name())
+                                        .show_ui(ui, |ui| {
+                                            for key in ShortcutKey::ALL {
+                                                ui.selectable_value(&mut shortcut.key, key, key.name());
+                                            }
+                                        });
+                                    if pcbcraft_chrome::controls::small_button(ui, "Reset").clicked() {
+                                        *shortcut = CustomShortcut::default();
+                                    }
+                                });
+                                if let Some(warning) = shortcut.conflict_warning() {
+                                    ui.label(pcbcraft_chrome::shell::error(warning));
+                                }
+                            });
+                        },
+                    );
+                } else {
+                    settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
+                        settings::key_chip(ui, keys);
+                    });
+                }
             }
         });
     }
@@ -933,6 +1468,16 @@ mod tests {
             schematic_grid_snap: false,
             board_grid_snap: false,
             auto_heal_wires: false,
+            routing: RoutingPreferences {
+                auto_finish_on_contact: false,
+                continue_past_contact_modifier: RouteClickModifier::Command,
+                auto_remove_loops: false,
+                modifier_loop_removal: true,
+                remove_loops_modifier: RouteClickModifier::CtrlAlt,
+                post_placement_loop_removal: true,
+                post_placement_shortcut: CustomShortcut { ctrl_or_cmd: true, shift: true, alt: false, key: ShortcutKey::K },
+                remove_loops_with_vias: false,
+            },
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,

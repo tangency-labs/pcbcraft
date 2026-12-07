@@ -320,6 +320,26 @@ impl Preparation {
         self.queue.busy()
     }
 }
+/// Format a brief non-blocking status notice when loop removal preserves an old loop because the
+/// new route is narrower or an old segment is locked.
+fn loop_preservation_notice(report: &pcbcraft_engine::board::track::loops::LoopRemovalReport) -> Option<String> {
+    let narrower = report.kept_narrower.len();
+    let locked = report.kept_locked.len();
+    match (narrower > 0, locked > 0) {
+        (true, true) => Some(format!(
+            "Loop kept: {narrower} wider old track{} (narrower new route) and {locked} locked track{}",
+            if narrower == 1 { "" } else { "s" },
+            if locked == 1 { "" } else { "s" },
+        )),
+        (true, false) => Some(format!(
+            "Loop kept: new route is narrower than {narrower} existing track{}",
+            if narrower == 1 { "" } else { "s" },
+        )),
+        (false, true) => Some(format!("Loop kept: {locked} locked existing track{} preserved", if locked == 1 { "" } else { "s" })),
+        (false, false) => None,
+    }
+}
+
 impl PcbApp {
     /// Consume completed read-only plans before a new pointer target can supersede them,
     /// releasing a rejected first click while keeping the route tool armed.
@@ -380,8 +400,13 @@ impl PcbApp {
                             draft.via_moves = via_moves;
                             draft.shove_prefix_dirty = false;
                             match action {
-                                planning::Action::Vertex { finish: true } => {
-                                    if let Some(mut edit) = add(tracks, draft) {
+                                planning::Action::Vertex { finish: true, remove_loops_modifier } => {
+                                    let net_override = target
+                                        .zip(draft.route_net.net_id)
+                                        .map_or(NetLoopOverride::Default, |(board, net)| self.board_appearance.net_loop_override(board, net));
+                                    let (remove_loops, remove_vias) =
+                                        effective_loop_removal(self.preferences.routing, net_override, remove_loops_modifier);
+                                    if let Some(mut edit) = add(tracks, draft, remove_loops, remove_vias) {
                                         if let Some(target) = target {
                                             edit.params["board"] = json!(target.board);
                                         }
@@ -390,7 +415,7 @@ impl PcbApp {
                                         }
                                     }
                                 }
-                                planning::Action::Vertex { finish: false } => tracks.draft = Some(draft),
+                                planning::Action::Vertex { finish: false, .. } => tracks.draft = Some(draft),
                                 planning::Action::Via(next) => {
                                     let index = draft.points.len() - 1;
                                     if index > 0 && !view.board.hidden_layers.contains(&next) && !draft.changes.iter().any(|(at, _)| *at == index) {
@@ -420,15 +445,44 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    self.session.commit_copper_edit(edit).map_err(|e| e.to_string())
+                    let command = edit.command();
+                    let edit_board = edit.source().target();
+                    let report = edit.loop_removal().cloned();
+                    let added_tracks = edit.added_tracks().to_vec();
+                    let added_vias = edit.added_vias().to_vec();
+                    let new_revision = self.session.commit_copper_edit(edit).map_err(|e| e.to_string())?;
+                    Ok((command, edit_board, new_revision, report, added_tracks, added_vias))
                 });
                 tracks.committed = None;
                 tracks.committed_paths.clear();
                 tracks.committed_move = None;
                 match result {
-                    Ok(_) => {
+                    Ok((command, edit_board, new_revision, report, added_tracks, added_vias)) => {
                         tracks.retry_route = None;
                         self.message = None;
+                        if command == pcbcraft_engine::ADD_TRACKS {
+                            if report.is_none() && self.preferences.routing.post_placement_loop_removal && !added_tracks.is_empty() {
+                                tracks.last_route = Some(LastRoute {
+                                    board: edit_board,
+                                    revision: new_revision,
+                                    tracks: added_tracks,
+                                    vias: added_vias,
+                                });
+                            } else {
+                                tracks.last_route = None;
+                            }
+                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice);
+                        } else if command == pcbcraft_engine::REMOVE_LOOPS {
+                            tracks.last_route = None;
+                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice).or_else(|| {
+                                report
+                                    .as_ref()
+                                    .is_some_and(|r| !r.changed())
+                                    .then(|| "No redundant loop found on the last route.".to_owned())
+                            });
+                        } else {
+                            tracks.last_route = None;
+                        }
                         changed = true;
                     }
                     Err(error) => {
