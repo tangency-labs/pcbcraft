@@ -508,15 +508,15 @@ fn a_dry_run_changes_nothing() {
 }
 
 /// Edits and fills that are not a save keep working while a variant holds overrides: a footprint
-/// assignment under an accepted baseline, a group placement, an update preview and the browser
-/// pour fill worker. Only the save refuses them, and the override is kept throughout.
+/// assignment under an accepted baseline, its reviewed update (preview and apply), a group
+/// placement and the browser pour fill worker. Only the save refuses them, and the override is kept throughout.
 #[test]
 fn edits_and_fills_keep_working_while_a_variant_holds_overrides() {
     use crate::board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS},
         definition, fill,
         track::tests::view,
-        update::PREVIEW_UPDATE,
+        update::{APPLY_UPDATE, PREVIEW_UPDATE},
         zones::Connection,
     };
     let mut s = fill::tests::fixture(Connection::Solid, 0);
@@ -534,9 +534,10 @@ fn edits_and_fills_keep_working_while_a_variant_holds_overrides() {
         json!({"component":component,"library":footprint.library,"definition":footprint.id,
             "definition_revision":footprint.revision,"mapping":{"1":"1","2":"2"}}),
     );
+    let review = s.execute(PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
+    apply(&mut s, APPLY_UPDATE, json!({"plan_token":review["board_update_preview"]["plan_token"]}));
     let board = s.project().unwrap().board_target().unwrap().board;
     apply(&mut s, PLACE_ASSIGNED_FOOTPRINTS, json!({"board":board,"components":[component],"x_nm":10_000_000,"y_nm":20_000_000}));
-    s.execute(PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
     let mut job = s.prepare_zone_fill(view(&s).target, false).unwrap();
     let request = job.worker_request().unwrap();
     let response = fill::worker::execute(&request);
