@@ -66,6 +66,15 @@ or removed by a save. Other unknown files under `sheets/`, `library/` and `asset
 Only the exact registered board and instance files are read under the selected board area;
 unregistered folders and related user files are left alone and are not packaged.
 
+The desktop editor's Save and an editable headless `pcbcraft-cli mcp --project`
+session's `file.save` share one implementation in `pcbcraft-storage`
+(`in_place`): opening records the documents (or archive bytes) as the save
+baseline, and Save publishes only changed documents through the journaled folder
+save or an atomic archive replacement after checking, under the save lock, that
+the disk still matches that baseline. Neither holds the lock between saves, so a
+project saved by one of them is refused by the other's next Save rather than
+overwritten.
+
 ```text
 my-board/
   project.json
@@ -365,6 +374,18 @@ same historical records.
 
 ### Current board records
 
+Boards with [via protection](../pcb/via-protection.md#storage) use
+`pcbcraft-board/68`. A via record may carry `protection`, and the board may
+carry a top-level `via_protection` default; each is one of `open`,
+`tented_top`, `tented_bottom`, `tented`, `plugged`, `filled` or
+`filled_capped`. Absence means the board default for a via and an unspecified
+default for the board; explicit null and unknown values are refused. Format 68
+requires at least one of these fields and accepts all format 67 records,
+including windowed paste openings and an optional local net table. Earlier
+formats refuse both fields. Boards without via protection retain their
+existing storage format, and clearing the last protection returns the board to
+it.
+
 Boards with a board-local pad override that lists
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
 use `pcbcraft-board/67`. The override's `pad_stack` carries
@@ -373,8 +394,8 @@ a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
 record. A board whose overrides list no openings keeps its earlier format, an
 older board header that carries a list is refused, and format 67 without one
 is refused. Pinned footprints keep their own format, so a library footprint
-with windows is stored as `pcbcraft-footprint/15` without changing the board
-format.
+with windows is stored as `pcbcraft-footprint/15` or `pcbcraft-footprint/21`
+without changing the board format.
 
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
 `local_nets` array declares a positive numeric net ID and its display name, then
@@ -622,6 +643,16 @@ are refused. Diagnostic single-file encoding refuses zone intent; folders,
 archives and recovery use the production split codec. Deleting the last zone removes the extension without dropping the
 registry's retained identities.
 
+### Reference-only board relations
+
+Any supported board header may carry a nonempty `relations` record for stored
+reference-only dimensions. The record is omitted when the last relation is
+removed and does not select a format. Native folder and packed saves use the
+current board write format, and a board can store both `relations` and `test_points`.
+Readers without relation support reject the unknown field rather than dropping
+it. The single-document diagnostic encoder also refuses relations. As with other
+non-teardrop board edits, relation edits are refused while teardrops exist.
+
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
@@ -649,11 +680,11 @@ encoder refuses test-point marks rather than dropping them. See
 
 ## Document ownership
 
-Plated slots change the pinned footprint document, not the board placement or
-accepted baseline record. A footprint with at least one slot uses format 5 in
-both folder and archive saves. The placement still refers to the same
-library/item/revision key; a save without slot or non-plated hole data does not
-advance the footprint format.
+Plated slots and assembly label settings change the pinned footprint document,
+not the board placement or accepted baseline record. A pinned copy keeps its
+published format in both folder and archive saves; newly exported definitions
+use format 21. The placement still refers to the same library/item/revision key,
+so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
@@ -662,7 +693,7 @@ advance the footprint format.
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
-| `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance and any authored assembly orientation statement |
+| `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
