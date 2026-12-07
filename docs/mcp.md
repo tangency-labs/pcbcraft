@@ -173,6 +173,14 @@ the selected symbol origins, net-label anchors and wire vertices, snapped so gri
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
 
+`schematic.preview_wire_cleanup` and `schematic.clean_up_wires` redraw selected wires
+between their endpoints; see [wire cleanup](schematic/wire-cleanup.md). Cleanup never
+leaves the selection's weighted cost of crossings, bends and length higher than drawn,
+except to move a wire out of a symbol, sheet symbol, label glyph or off a pin. Both replies
+carry `wire_cleanup.obstructed`, the selected wires that still pass through or along a
+symbol body or over a pin, each with the wire `id`, the `symbol` and its `reference`, and the
+`pin` number for a pin. Apply reports the same list as the preview at that revision.
+
 `schematic.set_symbol_fields` applies `reference`, `value`, `rotation`, `x_nm`
 and `y_nm` together as one revision-checked undo step, matching the schematic
 Properties inspector. Each is optional and an omitted one retains its value, so
