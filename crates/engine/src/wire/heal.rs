@@ -85,6 +85,26 @@ fn return_corner(path: &[Point]) -> Option<Point> {
     (at != a && at != b && at != d && on_segment(at, a, b)).then_some(at)
 }
 
+/// One piece of a route drawn in this edit, with the endpoints and path it has in the
+/// candidate. `connect_drawn_pins` keeps these current through its own splits and merges.
+struct DrawnPiece {
+    id: u64,
+    endpoints: [WireEndpoint; 2],
+    path: Vec<Point>,
+}
+
+/// Split a wire path at a point on it into the two halves `Edit::split` stores, sharing the
+/// point. Returns `None` when the point is either end of the path, where nothing is split, and
+/// an error when it is not on exactly one leg or corner (see `locate`).
+fn split_path(path: &[Point], at: Point) -> Result<Option<(Vec<Point>, Vec<Point>)>, CommandError> {
+    Ok(match locate(path, at)? {
+        OnPath::Corner(0) => None,
+        OnPath::Corner(k) if k + 1 == path.len() => None,
+        OnPath::Corner(k) => Some((path[..=k].to_vec(), path[k..].to_vec())),
+        OnPath::Leg(k) => Some((path[..=k].iter().copied().chain([at]).collect(), [at].into_iter().chain(path[k + 1..].iter().copied()).collect())),
+    })
+}
+
 /// A strictly positive collinear overlap; perpendicular crossings and point contact are excluded.
 pub(super) fn overlap(a: &[Point], b: &[Point]) -> Option<(Point, Point)> {
     if a[0].y_nm == a[1].y_nm && b[0].y_nm == b[1].y_nm && a[0].y_nm == b[0].y_nm {
@@ -258,12 +278,16 @@ impl Edit {
     /// no-connect marker on a pin under the route refuses the edit, and so do unjoined pins
     /// stacked at one point of the route (see `pin_contact`). A pin where the route crosses
     /// itself is left unattached rather than refusing the draw. A straight piece left between
-    /// both pins of a two-pin part is removed, as placing the part on the wire does.
+    /// both pins of a two-pin part is removed, as placing the part on the wire does, also when
+    /// one of those pins shares an exact contact with a pin the route attached first.
     ///
     /// Each drawn route gathers the pins on it in one pass over the sheet, skipping pins
     /// outside its bounds without spending the comparison budget, and then only searches its
-    /// own pieces for each pin. The budget therefore grows with the pins on the route, not
-    /// with the pins on the sheet times the splits.
+    /// own pieces for each pin. Those pieces are carried with their paths and endpoints through
+    /// each split and merge, so one comparison reads one piece rather than the sheet's wire
+    /// list. The budget therefore grows with the pins on the route, not with the pins or wires
+    /// on the sheet times the splits. Each attachment's own split and merge still pass over
+    /// the wire list once, like every other split and merge in an edit.
     pub(super) fn connect_drawn_pins(&mut self) -> Result<(), CommandError> {
         // A named marker already joins coincident pins and the routes through its anchor.
         let named: BTreeSet<_> = self
@@ -317,25 +341,31 @@ impl Edit {
                     self.pin_contact(at, None)?;
                 }
             }
-            // The drawn route and the pieces it is split into; only these can hold a hit.
-            let mut pieces = vec![id];
+            // Every pin at a hit point is one exact contact: stacked pins that are not already
+            // joined were refused above. The part-span cut works on these contacts, so a pin
+            // the route reaches through an earlier joined pin still counts as attached.
+            let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+            for &(pin, at) in &hits {
+                contacts.entry((at.x_nm, at.y_nm)).or_default().push(pin);
+            }
+            // The drawn route and the pieces it is split into, carried with their endpoints and
+            // paths through each split and merge, so finding a hit's piece never rescans the
+            // sheet's wire list. Only these pieces can hold a hit.
+            let mut pieces = vec![DrawnPiece { id, endpoints: wire.endpoints, path: path.clone() }];
             let mut attached = BTreeSet::new();
             for (pin, at) in hits {
                 let mut found = None;
-                for &piece in &pieces {
+                for (slot, piece) in pieces.iter().enumerate() {
                     self.compare()?;
-                    let Some(wire) = self.project.wires.iter().find(|w| w.ordinal == piece) else {
-                        continue;
-                    };
-                    let path = self.project.wire_path(wire);
-                    if path.windows(2).any(|s| on_segment(at, s[0], s[1])) {
-                        found = Some((piece, wire.endpoints, path));
+                    if piece.path.windows(2).any(|s| on_segment(at, s[0], s[1])) {
+                        found = Some(slot);
                         break;
                     }
                 }
-                let Some((piece, endpoints, path)) = found else {
+                let Some(slot) = found else {
                     continue;
                 };
+                let DrawnPiece { id: piece, endpoints, ref path } = pieces[slot];
                 if endpoints.contains(&pin) {
                     continue;
                 }
@@ -346,48 +376,66 @@ impl Edit {
                 } else {
                     None
                 };
-                match end {
-                    Some(end @ WireEndpoint::Junction(_)) => {
-                        self.merge(end, pin)?;
-                        attached.insert(pin);
+                let node = match end {
+                    Some(end @ WireEndpoint::Junction(_)) => end,
+                    // A pin of this contact is already on the piece's end at this point.
+                    Some(_) => {
+                        attached.insert((at.x_nm, at.y_nm));
+                        continue;
                     }
-                    Some(_) => {}
                     None => {
                         let before = self.project.wires.len();
+                        let halves = split_path(path, at)?;
                         let node = self.split(piece, at)?;
-                        self.merge(node, pin)?;
-                        attached.insert(pin);
-                        pieces.extend(self.project.wires[before..].iter().map(|w| w.ordinal));
+                        // `split` keeps the first half under the piece's ID and appends the second.
+                        if let (Some((left, right_path)), Some(right)) = (halves, self.project.wires.get(before)) {
+                            pieces.push(DrawnPiece { id: right.ordinal, endpoints: right.endpoints, path: right_path });
+                            pieces[slot] = DrawnPiece { id: piece, endpoints: [endpoints[0], node], path: left };
+                        }
+                        node
+                    }
+                };
+                let keep = self.merge(node, pin)?;
+                for end in pieces.iter_mut().flat_map(|piece| piece.endpoints.iter_mut()) {
+                    if *end == node {
+                        *end = keep;
                     }
                 }
+                attached.insert((at.x_nm, at.y_nm));
             }
-            self.cut_part_spans(&pieces, &attached);
+            contacts.retain(|at, _| attached.contains(at));
+            self.cut_part_spans(&pieces, &contacts);
         }
         Ok(())
     }
 
     /// Remove each straight piece of a drawn route that runs between the two pins of one
-    /// two-pin part, both attached by this route, as placing the part on the wire cuts that
-    /// span. Without this the part would be shorted, depending on edit order.
-    fn cut_part_spans(&mut self, pieces: &[u64], attached: &BTreeSet<WireEndpoint>) {
+    /// two-pin part, as placing the part on the wire cuts that span. Without this the part
+    /// would be shorted, depending on edit order. `contacts` holds the pins of each exact
+    /// contact this route attached, keyed by position; a pin counts when it belongs to the
+    /// contact at a piece's end, even if the route reached it through another pin already
+    /// joined to it there. Pieces ending at a fixed end of the drawn route have no entry and
+    /// are kept.
+    fn cut_part_spans(&mut self, pieces: &[DrawnPiece], contacts: &BTreeMap<(i64, i64), Vec<WireEndpoint>>) {
         let two_pin = |symbol: u64| self.project.symbols.iter().find(|s| s.ordinal == symbol).is_some_and(|s| s.terminals().len() == 2);
-        let spans: BTreeSet<u64> = self
-            .project
-            .wires
+        let contact = |at: Point| contacts.get(&(at.x_nm, at.y_nm));
+        let spans: BTreeSet<u64> = pieces
             .iter()
-            .filter(|wire| pieces.contains(&wire.ordinal))
-            .filter(|wire| match wire.endpoints {
-                [WireEndpoint::Terminal(a), WireEndpoint::Terminal(b)] => {
-                    a != b
-                        && a.symbol == b.symbol
-                        && attached.contains(&wire.endpoints[0])
-                        && attached.contains(&wire.endpoints[1])
-                        && two_pin(a.symbol)
-                        && self.project.wire_path(wire).len() == 2
-                }
-                _ => false,
+            .filter(|piece| {
+                let [first, last] = piece.path[..] else {
+                    return false;
+                };
+                let (Some(near), Some(far)) = (contact(first), contact(last)) else {
+                    return false;
+                };
+                first != last
+                    && near.iter().any(|a| {
+                        far.iter().any(|b| {
+                            matches!((a, b), (WireEndpoint::Terminal(a), WireEndpoint::Terminal(b)) if a != b && a.symbol == b.symbol && two_pin(a.symbol))
+                        })
+                    })
             })
-            .map(|wire| wire.ordinal)
+            .map(|piece| piece.id)
             .collect();
         if !spans.is_empty() {
             Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|wire| !spans.contains(&wire.ordinal));
@@ -564,11 +612,10 @@ impl Edit {
         let index = self.project.wires.iter().position(|w| w.ordinal == id).ok_or_else(|| CommandError::NotFound("wire does not exist".into()))?;
         let wire = self.project.wires[index].clone();
         let path = self.project.wire_path(&wire);
-        let (left, right) = match locate(&path, at)? {
-            OnPath::Corner(0) => return Ok(wire.endpoints[0]),
-            OnPath::Corner(k) if k + 1 == path.len() => return Ok(wire.endpoints[1]),
-            OnPath::Corner(k) => (path[..=k].to_vec(), path[k..].to_vec()),
-            OnPath::Leg(k) => (path[..=k].iter().copied().chain([at]).collect(), [at].into_iter().chain(path[k + 1..].iter().copied()).collect()),
+        let (left, right) = match split_path(&path, at)? {
+            Some(halves) => halves,
+            None if path.first() == Some(&at) => return Ok(wire.endpoints[0]),
+            None => return Ok(wire.endpoints[1]),
         };
         if self.project.wires.len() >= MAX_WIRES {
             return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));

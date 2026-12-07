@@ -1215,4 +1215,41 @@ mod tests {
         };
         assert_eq!(outcome(true), outcome(false));
     }
+
+    /// A straight wire through a resistor whose first pin already shares an explicitly joined
+    /// contact with another part's pin keeps that join and still cuts the span between the
+    /// resistor's pins, so its ends stay on separate nets. The route reaches the shared point
+    /// through the earlier part's pin, which must count as the resistor's contact (#967).
+    #[test]
+    fn a_wire_through_a_part_sharing_a_joined_contact_keeps_the_join_without_a_short() {
+        for auto_heal in [false, true] {
+            let mut session = empty();
+            for (x, y, rotation) in [(-4, 4, 90), (0, 0, 0)] {
+                let at =
+                    json!({"definition":"resistor","x_nm":x * GRID_NM,"y_nm":y * GRID_NM,"rotation":rotation,"expected_revision":session.revision()});
+                session.apply(PLACE_SYMBOL, &at).unwrap();
+            }
+            let project = session.snapshot().unwrap();
+            let shared = Point { x_nm: -4 * GRID_NM, y_nm: 0 };
+            let pin_at = |index: usize, at: Point| {
+                let symbol = &project.symbols[index];
+                symbol.terminals().into_iter().zip(symbol.pins()).find(|(_, pin)| *pin == at).map(|(terminal, _)| terminal)
+            };
+            let vertical = pin_at(0, shared).expect("the vertical resistor has a pin at the shared point");
+            let left = pin_at(1, shared).expect("the horizontal resistor has a pin at the shared point");
+            let right = pin_at(1, Point { x_nm: 4 * GRID_NM, y_nm: 0 }).expect("the horizontal resistor's other pin");
+            let [from, to] = [vertical, left].map(|terminal| WireEndpoint::Terminal(terminal).inspect());
+            session.apply(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
+            let join = session.snapshot().unwrap().wires().last().unwrap().id();
+            let route = json!({"from":point(-12, 0),"to":point(12, 0),"bends":[],"auto_heal":auto_heal,"expected_revision":session.revision()});
+            session.apply(DRAW_WIRE, &route).unwrap();
+            let project = session.snapshot().unwrap();
+            let kept = project.wires().iter().find(|wire| wire.id() == join).expect("the explicit join is kept");
+            assert!(kept.terminals().contains(&vertical) && kept.terminals().contains(&left), "auto_heal={auto_heal}");
+            let nets = &session.project().unwrap().connectivity().nets;
+            assert!(nets.iter().any(|net| net.contains(&vertical) && net.contains(&left)), "auto_heal={auto_heal}: {nets:?}");
+            assert!(nets.iter().any(|net| net.contains(&right)), "the far pin attaches, auto_heal={auto_heal}: {nets:?}");
+            assert!(!nets.iter().any(|net| net.contains(&left) && net.contains(&right)), "the resistor is shorted, auto_heal={auto_heal}: {nets:?}");
+        }
+    }
 }

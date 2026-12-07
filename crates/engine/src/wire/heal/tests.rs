@@ -383,3 +383,38 @@ fn invalid_draft_geometry_is_refused() {
         assert!(normalized_path(&path).is_err());
     }
 }
+
+/// A route drawn through many pins finds each pin among its own carried pieces, so the
+/// comparison budget it spends is the same with thousands of unrelated wires on the sheet and
+/// stays within one comparison per pin in its bounds plus one per carried piece for each
+/// attached pin. Every span between a resistor's two pins is still cut (#967).
+#[test]
+fn drawn_pin_contacts_spend_the_same_budget_beside_many_unrelated_wires() {
+    const PARTS: i64 = 20;
+    let outcome = |unrelated: i64| {
+        let mut s = session();
+        for index in 0..PARTS {
+            run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(20 * index, 0).x_nm,"y_nm":0}));
+        }
+        let mut edit = Edit::new(&s.snapshot().unwrap(), s.revision());
+        for index in 0..unrelated {
+            let (x, y) = (index % 100, 40 + 4 * (index / 100));
+            let path = [p(x, y), p(x, y + 2)];
+            let ends = path.map(|at| edit.resolve(Anchor::Free(at)).unwrap());
+            edit.draw(ends, &path).unwrap();
+        }
+        let project = edit.finish(false).unwrap();
+        let mut edit = Edit::new(&project, s.revision());
+        let path = [p(-10, 0), p(20 * PARTS, 0)];
+        let ends = path.map(|at| edit.resolve(Anchor::Free(at)).unwrap());
+        edit.draw(ends, &path).unwrap();
+        let before = edit.budget;
+        edit.connect_drawn_pins().unwrap();
+        (before - edit.budget, edit.project.wires.len() - project.wires.len())
+    };
+    let (spent, added) = outcome(0);
+    let hits = 2 * PARTS as usize;
+    assert!(spent <= hits + hits * (hits + 1) / 2, "spent {spent} comparisons for {hits} pins");
+    assert_eq!(added, PARTS as usize + 1, "the route keeps one piece between neighbouring parts and one at each end");
+    assert_eq!(outcome(2_000), (spent, added), "unrelated wires change the comparisons spent");
+}
