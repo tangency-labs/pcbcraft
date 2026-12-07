@@ -628,8 +628,10 @@ fn flat_block_keeps_mixed_anchored_bus_members_and_isolates_disjoint_same_prefix
 /// Build a native symbol source containing one published lifecycle assertion for adoption tests.
 fn lifecycle_fixture() -> (crate::library::sources::Documents, crate::library::sources::lifecycle::Assertion) {
     use crate::authoring::{Item, Kind as DraftKind, publishing};
-    use crate::library::parts::Reference;
-    use crate::library::sources::{Key, Kind, lifecycle};
+    use crate::library::{
+        parts::Reference,
+        sources::{Key, Kind, lifecycle},
+    };
 
     let manifest = publishing::new_library("block-lifecycle", "Block lifecycle", "MIT OR Apache-2.0").unwrap();
     let native = publishing::prepare(Arc::new(Item::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
@@ -700,6 +702,12 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
     );
     apply(&mut source, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_track_width_nm":400_000}}));
     apply(&mut source, crate::parameters::SET, json!({"scope":"project","name":"Customer","value":"SecretCo"}));
+    // A project assembly variant with a choice for every source part, captured or not.
+    apply(&mut source, crate::CREATE_VARIANT, json!({"variant":Uuid::from_u128(0x789),"name":"Secret Lite"}));
+    let population: serde_json::Map<String, Value> =
+        source.project().unwrap().components.keys().map(|ordinal| (format!("component-{ordinal}"), json!(false))).collect();
+    assert_eq!(population.len(), 2);
+    apply(&mut source, crate::SET_VARIANT_POPULATION, json!({"variant":Uuid::from_u128(0x789),"population":population}));
     source
         .execute(
             lifecycle::ADOPT,
@@ -724,6 +732,8 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
     assert!(source_entry["assembly_profiles"].is_object());
     assert!(source_entry["net_classes"].is_object());
     assert!(source_entry["parameters"].is_object());
+    assert_eq!(source_entry["assembly_variants"], json!([Uuid::from_u128(0x789)]));
+    assert!(source_saved.keys().any(|path| path.starts_with("variants/")));
 
     let sheet_capture =
         source.execute(CAPTURE, &json!({"name":"Clean Stage","sheet":child.id(),"expected_revision":source.revision()})).unwrap()["block"]
@@ -759,6 +769,9 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
         assert!(entry.get("assembly_profiles").is_none(), "{label} leaked assembly_profiles");
         assert!(entry.get("net_classes").is_none(), "{label} leaked net_classes");
         assert!(entry.get("parameters").is_none(), "{label} leaked parameters");
+        assert!(entry.get("assembly_variants").is_none(), "{label} leaked assembly_variants");
+        assert!(!documents.keys().any(|path| path.starts_with("variants/")), "{label} leaked variant documents");
+        assert!(!text.contains("Secret Lite"), "{label} leaked a variant name");
         assert_ne!(entry["schematic_instances"]["circuit_uses"][0]["id"], json!(source_circuit_use), "{label} leaked source circuit_use");
         assert!(entry["schematic_instances"].get("net_registry").is_none(), "{label} leaked net_registry");
 
@@ -766,6 +779,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
         target.apply("project.new", &json!({"name":"Offline destination"})).unwrap();
         apply(&mut target, INSERT, json!({"text":text,"x_nm":0,"y_nm":0}));
         assert_eq!(target.project().unwrap().all_symbols().count(), 1, "{label} insert failed");
+        assert!(target.project().unwrap().assembly_variants().is_empty(), "{label} inserted source variants");
         assert!(crate::persistence::encode_documents(target.snapshot().unwrap()).is_ok(), "{label} save failed");
     }
 }
@@ -831,16 +845,16 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
         (
             "assembly_profiles",
             tamper(&|s| {
-                let mut authored = Session::default();
-                authored.apply("project.new", &json!({"name":"Profile author","create_board":true})).unwrap();
+                let mut donor = Session::default();
+                donor.apply("project.new", &json!({"name":"Donor","create_board":true})).unwrap();
                 apply(
-                    &mut authored,
+                    &mut donor,
                     crate::SET_ASSEMBLY_PROFILE,
                     json!({"profile":Uuid::from_u128(0x456),"content":{"name":"Line A","revision":1,"provenance":{"kind":"authored"}}}),
                 );
-                let mut next = s.project().unwrap().clone();
-                next.assembly_profiles = authored.project().unwrap().assembly_profiles.clone();
-                s.open_snapshot(Arc::new(next));
+                let mut project = Project::clone(&s.snapshot().unwrap());
+                project.assembly_profiles = donor.snapshot().unwrap().assembly_profiles.clone();
+                s.open_snapshot(Arc::new(project));
             }),
         ),
         (
@@ -877,6 +891,18 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
             tamper(&|s| {
                 let sym = s.project().unwrap().symbols()[1].id();
                 apply(s, crate::nets::PROMOTE, json!({"anchor":{"symbol":sym,"terminal":"1"}}));
+            }),
+        ),
+        (
+            "assembly_variants",
+            tamper(&|s| {
+                apply(s, crate::CREATE_VARIANT, json!({"variant":Uuid::from_u128(0x789),"name":"Lite"}));
+                let ordinal = s.project().unwrap().symbols()[1].component;
+                apply(
+                    s,
+                    crate::SET_VARIANT_POPULATION,
+                    json!({"variant":Uuid::from_u128(0x789),"population":{format!("component-{ordinal}"): false}}),
+                );
             }),
         ),
         (
@@ -922,6 +948,19 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
     clipboard_env["documents"].as_object_mut().unwrap().insert(asset_path, Value::String("clipboard utf8 asset".into()));
     let err = Fragment::from_text(&clipboard_env.to_string()).unwrap_err();
     assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("binary project assets")), "{err:?}");
+
+    // Clipboard copy omits the source project's assembly variants, and a crafted clipboard
+    // fragment listing a variant is refused.
+    let mut variant_session = Session::default();
+    variant_session.open_snapshot(base_project.clone());
+    apply(&mut variant_session, crate::CREATE_VARIANT, json!({"variant":Uuid::from_u128(0x789),"name":"Lite"}));
+    let variant_project = variant_session.snapshot().unwrap();
+    assert_eq!(variant_project.assembly_variants().len(), 1);
+    let copied = Fragment::capture(&variant_project, &Selection::one_symbol(variant_project.symbols()[0].id())).unwrap();
+    assert!(copied.project.assembly_variants().is_empty(), "clipboard copy kept source variants");
+    let crafted = Fragment { project: variant_project.clone(), anchor: copied.anchor, cut_sheets: false };
+    let err = Fragment::from_text(&crafted.to_text().unwrap()).unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("assembly variants")), "{err:?}");
 }
 
 /// Compare every touched net and added wire reported by `block_preview.electrical` against the

@@ -252,6 +252,13 @@ the initial development build took about 5.9 seconds. This isolates headless fil
 calculation and does not qualify physical presentation, large-board throughput,
 retained-topology memory growth or a vendor comparison.
 
+The [#873 measurements](../../tools/performance/baselines/issue873/README.md)
+compare a zone crossed by a 32 × 32 and a 33 × 33 track grid, built by the
+`zone_fill_grid_fixture` example, with 12 `ci`-profile calculation samples per
+build. The fill past 1,024 result loops fell from a 53.7 s median to 565 ms, with
+matching islands and areas. The via and segment limits named in the issue
+remain unmeasured.
+
 The [#248 measurements](../../tools/performance/baselines/issue248/README.md) record
 matched native replay of four track-only shove cases and three candidate samples
 for each new operation. The via moved with both layer contacts and the connected

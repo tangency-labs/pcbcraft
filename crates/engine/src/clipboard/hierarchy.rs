@@ -128,7 +128,7 @@ impl Fragment {
         fragment.validate_scope(true)?;
         Ok(fragment)
     }
-    /// Reject board owners, project-owned part groups, orphan payload sheets/components, legacy
+    /// Reject board owners, project-owned part groups, project assembly variants, orphan payload sheets/components, legacy
     /// extended payloads and empty roots. Native decoding already checked geometry and hierarchy.
     pub(super) fn validate_scope(&self, extended: bool) -> Result<(), CommandError> {
         let p = &self.project;
@@ -137,6 +137,9 @@ impl Fragment {
         }
         if !p.asset_payloads.is_empty() {
             return Err(invalid("clipboard cannot carry binary project assets"));
+        }
+        if !p.assembly_variants.is_empty() {
+            return Err(invalid("clipboard cannot carry project assembly variants"));
         }
         if p.board_target().is_some()
             || self.has_hierarchy() != extended

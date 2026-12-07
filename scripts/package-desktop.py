@@ -146,6 +146,10 @@ def package_appimage(work, artifacts, resources, portable, packager, version):
         dependency_notices(TARGETS["linux-x86_64"], (*PROGRAMS, "pcbcraft-appimage")), encoding="utf-8",
     )
     shutil.copy2(ROOT / "packaging/linux/io.tangencylabs.pcbcraft.desktop", appdir)
+    # The desktop entry's Icon= names this file; AppImage tools look for it beside the entry.
+    icon = ROOT / "crates/app/assets/icon/io.tangencylabs.pcbcraft.svg"
+    shutil.copy2(icon, appdir / icon.name)
+    shutil.copy2(ROOT / "crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png", appdir / ".DirIcon")
     shutil.copy2(ROOT / "packaging/linux/AppRun", appdir / "AppRun")
     (appdir / "AppRun").chmod(0o755)
     image = artifacts / f"{portable.name}.AppImage"

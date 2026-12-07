@@ -10,6 +10,7 @@ use serde_json::json;
 
 mod capacity;
 mod fields;
+mod library_fields;
 mod metadata;
 mod retained;
 mod supply_range;

@@ -20,7 +20,11 @@ bounded to 8 MiB) containing:
 No source file path, board state, or project binary assets (`assets/<sha256>`)
 are embedded. Capturing strips project asset payloads (such as pinned
 library-relative reference images or unrelated board assets), and `.pcblock`
-decoding rejects embedded `assets/<sha256>` documents. A destination project can
+decoding rejects embedded `assets/<sha256>` documents. Project-level records
+(assembly variants, assembly profiles, output recipes, net classes, project
+parameters, lifecycle assessments and the net registry) stay with the source
+project: capture omits them and decoding rejects a block that carries any of
+them. A destination project can
 insert the `.pcblock` document without having the source library loaded, and
 saving and reopening preserves the existing schematic alongside every newly
 inserted part, wire, label, free text note, no-connect marker, designator lock
@@ -67,27 +71,7 @@ allocating IDs or modifying project state:
   keep their authored names.
 - Pass `dry_run: true` to run the same validation and preparation path without
   mutating the project, returning `block_preview` (`id`, `revision`, `name`,
-  `references`, `labels`, `ports`, `sheets`, `texts`, `counts` and
-  `electrical`).
-- `block_preview.electrical` summarizes the electrical changes the validated
-  candidate would introduce:
-  - `wires`: newly added wires with their sheet name, provisional `id`,
-    endpoints and authored bends
-  - `sheet_symbols`: newly added sheet symbols with parent/child sheet names and
-    parent `sheet_pin` to child `label` port bindings
-  - `nets`: every resulting electrical group that contains at least one newly
-    added endpoint, with its resulting display `name`, authored `names`,
-    `added_endpoints`, `existing_endpoints` and `prior_nets` (`name` plus an
-    identifying endpoint from each existing destination net merged into the
-    group). Existing terminals that were unconnected before insertion appear in
-    `existing_endpoints` when contacted but are not listed in `prior_nets`;
-    unchanged destination groups and isolated unconnected terminals are omitted.
-  - Addresses in `block_preview.electrical` are provisional for that candidate
-    revision and do not consume object IDs.
-  - The serialized `block_preview.electrical` payload is bounded to 4 MiB; an
-    oversized dry-run preview refuses with `cap_exceeded` without mutating
-    project state, while committing (`dry_run: false`) skips building the
-    electrical preview report and is not blocked by the preview response cap.
+  `references`, `labels`, `ports`, `sheets`, `texts` and `counts`).
 - Committing (`dry_run: false` or omitted) applies the insertion as one undo
   step. Invalid envelopes, unsupported formats, stale `expected_revision`,
   project/sheet capacity limits or exhausted net-identity registries refuse the
