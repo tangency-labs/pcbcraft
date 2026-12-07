@@ -30,7 +30,10 @@ use crate::open_lock_file;
 use pcbcraft_engine::{
     Project,
     edits::{CommittedEdit, EditObserver},
-    persistence::{Documents, MAX_ARCHIVE_BYTES, MAX_DOCUMENTS_BYTES, decode_documents, decode_packed, encode_documents, encode_packed_documents},
+    persistence::{
+        Documents, MAX_ARCHIVE_BYTES, MAX_DOCUMENTS_BYTES, decode_documents, decode_packed, encode_packed_documents, encode_work_documents,
+        unrecorded_variant_entries,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -923,6 +926,8 @@ struct Pending {
     stop: Option<Option<Instant>>,
     exited: bool,
     fault: Option<RecordingFault>,
+    /// What the last recorded state left out (see [`JournalRecorder::unrecorded`]).
+    unrecorded: Option<String>,
 }
 
 #[derive(Default)]
@@ -1196,6 +1201,14 @@ impl JournalRecorder {
     /// Read the worker's current health without waiting for any I/O.
     pub fn fault(&self) -> Option<RecordingFault> {
         self.mailbox.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fault.clone()
+    }
+
+    /// What the last recorded state could not keep, as a sentence for the user, or None when it
+    /// kept everything. Assembly variant field overrides and substituted parts have no native
+    /// storage yet: the recorder keeps the rest of the project (Base edits included) and names
+    /// the variants whose overrides and substitutions a recovery would lose.
+    pub fn unrecorded(&self) -> Option<String> {
+        self.mailbox.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unrecorded.clone()
     }
 
     /// Wait until the worker has processed notifications reported so far. Returns the first error
@@ -1595,13 +1608,20 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
             Err(stop) => break stop,
         };
         let full = matches!(&message, Message::Opened(_) | Message::Snapshot(_) | Message::Compacted { .. });
+        let unrecorded = match &message {
+            Message::Opened(project) | Message::Snapshot(project) | Message::Compacted { project, .. } => {
+                Some(unrecorded_variant_entries(project))
+            }
+            Message::Committed(edit) => Some(unrecorded_variant_entries(&edit.project)),
+            Message::Sync(_) => None,
+        };
         let result = match message {
             Message::Sync(reply) => {
                 let _ = reply.send(error.take().map_or(Ok(()), Err));
                 continue;
             }
             Message::Opened(project) => {
-                let result = encode_documents(project).and_then(|documents| write(&mut journal, dir, id, None, documents));
+                let result = encode_work_documents(project).and_then(|documents| write(&mut journal, dir, id, None, documents));
                 // A root that could not be snapshotted must not be journaled as an edit.
                 if result.is_err()
                     && let Some(journal) = &mut journal
@@ -1640,18 +1660,19 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
                     }
                 }
             }
-            Message::Committed(edit) => match encode_documents(edit.project.clone()) {
+            Message::Committed(edit) => match encode_work_documents(edit.project.clone()) {
                 Ok(documents) => write(&mut journal, dir, id, Some(&edit), documents),
                 Err(encode_error) => {
                     let _ = record_fallback(&mut journal, dir, id, fallbacks, false);
                     Err(encode_error)
                 }
             },
-            Message::Snapshot(project) => encode_documents(project).and_then(|documents| match journal.as_mut() {
+            Message::Snapshot(project) => encode_work_documents(project).and_then(|documents| match journal.as_mut() {
                 Some(journal) => journal.snapshot(documents).map(drop),
                 None => write(&mut journal, dir, id, None, documents),
             }),
         };
+        let recorded = result.is_ok();
         let mut pending = mailbox.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = pending.fault.clone();
         match result {
@@ -1662,7 +1683,11 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
             Ok(()) if full => pending.fault = None,
             Ok(()) => {}
         }
-        let changed = pending.fault != before;
+        let unrecorded_before = pending.unrecorded.clone();
+        if recorded && let Some(unrecorded) = unrecorded {
+            pending.unrecorded = unrecorded;
+        }
+        let changed = pending.fault != before || pending.unrecorded != unrecorded_before;
         drop(pending);
         if changed {
             wake();
@@ -1694,12 +1719,12 @@ fn record_fallback(journal: &mut Option<EditJournal>, dir: &Path, id: &str, fall
                 Ok((documents, packed)) => write_snapshot(journal, dir, id, documents, &packed),
                 Err(_) => continue,
             },
-            Message::Committed(edit) => match encode_documents(edit.project.clone()) {
+            Message::Committed(edit) => match encode_work_documents(edit.project.clone()) {
                 Ok(documents) => write(journal, dir, id, Some(&edit), documents),
                 Err(_) => continue,
             },
             Message::Snapshot(project) => match journal.as_mut() {
-                Some(journal) if !needs_snapshot => match encode_documents(project) {
+                Some(journal) if !needs_snapshot => match encode_work_documents(project) {
                     Ok(documents) => journal.snapshot(documents).map(drop),
                     Err(_) => continue,
                 },
@@ -1717,7 +1742,7 @@ fn record_fallback(journal: &mut Option<EditJournal>, dir: &Path, id: &str, fall
 /// Encode and pack a project snapshot before staging it, so a manifest-limit packing failure is
 /// classified like an encoding failure instead of an I/O write error.
 fn encode_snapshot(project: Arc<Project>) -> Result<(Documents, Vec<u8>), String> {
-    let documents = encode_documents(project)?;
+    let documents = encode_work_documents(project)?;
     let packed = encode_packed_documents(documents.clone())?;
     Ok((documents, packed))
 }

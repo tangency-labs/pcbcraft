@@ -340,8 +340,8 @@ fn set_overrides(s: &mut Session, id: Uuid, overrides: Value) {
     apply(s, SET_VARIANT_OVERRIDES, json!({"variant":id,"overrides":overrides}));
 }
 
-/// Overridden values and fields replace the Base cells of this variant's BOM and placement
-/// files and decide which parts group together; Base and the board are unchanged. project.bom
+/// Overridden values and fields replace the Base cells of this variant's BOM, a value override
+/// also in its placement file, and decide which parts group together; Base and the board are unchanged. project.bom
 /// lists the same cells.
 #[test]
 fn overrides_drive_the_variant_bom_cells_and_grouping() {
@@ -390,8 +390,8 @@ fn overrides_drive_the_variant_bom_cells_and_grouping() {
     let listed = inspect(&mut f.s);
     assert_eq!(
         listed[0]["overrides"],
-        json!([{"component":r1,"reference":"R1","fields":{"value":"4k7"}},
-        {"component":r2,"reference":"R2","fields":{"value":"4k7"}}])
+        json!([{"component":r1,"reference":"R1","fields":{"value":"4k7"},"missing_fields":[]},
+        {"component":r2,"reference":"R2","fields":{"value":"4k7"},"missing_fields":[]}])
     );
 }
 
@@ -454,7 +454,7 @@ fn a_deleted_part_leaves_a_stale_override() {
     apply(&mut f.s, DELETE_SYMBOL, json!({"symbol":r3_symbol}));
     let listed = inspect(&mut f.s);
     assert_eq!(listed[0]["stale"], json!([r3]), "{listed}");
-    assert_eq!(listed[0]["overrides"], json!([{"component":r3,"reference":null,"fields":{"value":"4k7"}}]));
+    assert_eq!(listed[0]["overrides"], json!([{"component":r3,"reference":null,"fields":{"value":"4k7"},"missing_fields":[]}]));
     let error = export(&mut f.s, json!(LITE)).unwrap_err().to_string();
     assert!(error.contains(&r3) && error.contains("no longer exist"), "{error}");
     let error = try_apply(&mut f.s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{r3.clone(): {"value": "1k"}}})).unwrap_err();
@@ -497,7 +497,7 @@ fn a_dry_run_changes_nothing() {
     let params = json!({"variant":LITE,"overrides":{r1.clone(): {"value": "4k7"}},"dry_run":true,"expected_revision":revision});
     let reply = f.s.execute(SET_VARIANT_OVERRIDES, &params).unwrap();
     assert_eq!(reply["dry_run"], true);
-    assert_eq!(reply["variant"]["overrides"], json!([{"component":r1,"reference":"R1","fields":{"value":"4k7"}}]));
+    assert_eq!(reply["variant"]["overrides"], json!([{"component":r1,"reference":"R1","fields":{"value":"4k7"},"missing_fields":[]}]));
     assert_eq!((f.s.revision(), f.s.undo.len()), (revision, steps));
     assert_eq!(inspect(&mut f.s)[0]["overrides"], json!([]));
     let mut refused = params.clone();
@@ -989,5 +989,193 @@ mod substitution {
         assert!(s.execute(crate::BOM, &json!({})).is_ok());
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": null}}}));
         assert_eq!(rows(&mut s).len(), 1);
+    }
+
+    /// Set Base component fields of `component` with part.set_fields (null removes one).
+    fn set_base_fields(s: &mut Session, component: &str, fields: Value) {
+        apply(s, "part.set_fields", json!({"edits":[{"component":component,"fields":fields}]}));
+    }
+
+    /// The first custom field identity a substitute gets: a Base field already holding it keeps
+    /// its value, and the substitute's new field (Technology) takes the next free identity.
+    #[test]
+    fn a_substitute_never_takes_the_identity_of_a_base_field() {
+        let (mut s, component) = fixture();
+        let first = "5b5b0000-0000-4000-8000-000000000001";
+        set_base_fields(&mut s, &component, json!({first: {"name":"Supplier SKU","value":"SKU-1"}}));
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        let row = &rows(&mut s)[0];
+        assert_eq!(row["Supplier SKU"], "SKU-1", "{row:?}");
+        assert_eq!(row["Technology"], "thick-film", "{row:?}");
+        let variant = &s.project().unwrap().assembly_variants[0];
+        let part = s.project().unwrap().components().next().unwrap();
+        let effective = variant.effective(part);
+        assert_eq!(effective.metadata.fields[first].name, "Supplier SKU");
+        assert!(effective.metadata.fields.values().any(|field| field.name == "Technology"));
+        // An override keyed to the Base field writes into the Base field only.
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {first: "SKU-LITE"}}}));
+        let row = &rows(&mut s)[0];
+        assert_eq!((row["Supplier SKU"].as_str(), row["Technology"].as_str()), ("SKU-LITE", "thick-film"), "{row:?}");
+    }
+
+    /// A substituted row orders the substitute: its manufacturer and MPN replace Base's, even
+    /// when Base's MPN text was edited, and a substitute without a manufacturer record lists
+    /// none. Base keeps its edited MPN; explicit overrides still win.
+    #[test]
+    fn a_substituted_row_lists_the_substitutes_manufacturer_and_mpn() {
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let fields = s.project().unwrap().components().next().unwrap().metadata.fields.clone();
+        let name = fields["manufacturer_part_number"].name.clone();
+        set_base_fields(&mut s, &component, json!({"manufacturer_part_number": {"name":name,"value":"A-ALIAS"}}));
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        let row = &rows(&mut s)[0];
+        assert_eq!((row["Manufacturer"].as_str(), row["MPN"].as_str()), ("Other Maker", "OTHER-R100M-0603"), "{row:?}");
+        let other = request(&s, "resistor-alt", None);
+        substitute(&mut s, &component, other).unwrap();
+        let row = &rows(&mut s)[0];
+        assert_eq!((row["Manufacturer"].as_str(), row["MPN"].as_str()), ("", ""), "{row:?}");
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"manufacturer_part_number": "MY-MPN"}}}));
+        assert_eq!(rows(&mut s)[0]["MPN"], "MY-MPN");
+        let base = s.execute(crate::BOM, &json!({})).unwrap();
+        assert!(base["rows"].to_string().contains("A-ALIAS"), "Base keeps its edited MPN: {base}");
+    }
+
+    /// An override whose custom field was removed from Base is listed in `missing_fields` and
+    /// refuses the variant's exports, naming the field, until it is cleared with null.
+    #[test]
+    fn an_override_of_a_removed_field_refuses_the_export_until_cleared() {
+        let (mut s, component) = fixture();
+        let sku = "aaaaaaaa-0000-4000-8000-000000000001";
+        set_base_fields(&mut s, &component, json!({sku: {"name":"Supplier SKU","value":"SKU-1"}}));
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {sku: "SKU-LITE"}}}));
+        assert_eq!(inspect(&mut s)[0]["overrides"][0]["missing_fields"], json!([]));
+        assert_eq!(rows(&mut s)[0]["Supplier SKU"], "SKU-LITE");
+        set_base_fields(&mut s, &component, json!({sku: null}));
+        let listed = inspect(&mut s)[0]["overrides"][0].clone();
+        assert_eq!(listed["missing_fields"], json!([sku]), "{listed}");
+        assert_eq!(listed["fields"][sku], "SKU-LITE", "{listed}");
+        let refusals = [
+            s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err(),
+            s.execute(crate::EXPORT_BOM, &json!({"variant":LITE,"format":"csv"})).unwrap_err(),
+            export(&mut s, json!(LITE)).unwrap_err(),
+        ];
+        for error in refusals {
+            assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("no longer has") && message.contains(sku) && message.contains(SET_VARIANT_OVERRIDES), "{message}");
+        }
+        assert!(s.execute(crate::BOM, &json!({})).is_ok(), "Base still exports");
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {sku: null}}}));
+        assert_eq!(inspect(&mut s)[0]["overrides"], json!([]));
+        assert!(!rows(&mut s)[0].contains_key("Supplier SKU"));
+    }
+
+    /// The part a variant lists keeps the 64 component field limit of a Base edit: a
+    /// substitution that would take it past 64 with a stored override is refused without any
+    /// change, as is an override that would do so with a stored substitution.
+    #[test]
+    fn substitutions_and_overrides_keep_the_component_field_limit() {
+        let (mut s, component) = fixture();
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        let count = |s: &Session| {
+            let part = s.project().unwrap().components().next().unwrap();
+            (part.metadata.fields.len(), s.project().unwrap().assembly_variants[0].effective(part).metadata.fields.len())
+        };
+        substitute(&mut s, &component, alternative.clone()).unwrap();
+        let (base, merged) = count(&s);
+        substitute(&mut s, &component, Value::Null).unwrap();
+        let added = merged - base;
+        assert!(added >= 2, "the substitute adds its manufacturer and MPN: {base} -> {merged}");
+        assert!(!s.project().unwrap().components().next().unwrap().metadata.fields.contains_key("description"));
+        // Fill Base so that Base with the substitute holds exactly 64 fields.
+        let extra: serde_json::Map<String, Value> = (0..64 - added - base)
+            .map(|n| (format!("aaaaaaaa-0000-4000-8000-{:012x}", n + 1), json!({"name":format!("Field {n}"),"value":"x"})))
+            .collect();
+        set_base_fields(&mut s, &component, Value::Object(extra));
+        assert_eq!(count(&s).0 + added, 64);
+        let description = json!({"variant":LITE,"overrides":{component.clone(): {"description": "Lite build"}}});
+        apply(&mut s, SET_VARIANT_OVERRIDES, description.clone());
+        let revision = s.revision();
+        let listed = inspect(&mut s);
+        let error = substitute(&mut s, &component, alternative.clone()).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+        assert!(error.to_string().contains("at most 64"), "{error}");
+        assert_eq!((s.revision(), inspect(&mut s)), (revision, listed));
+        // Without the override the substitution fits; the override is then refused.
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): null}}));
+        substitute(&mut s, &component, alternative).unwrap();
+        assert_eq!(count(&s).1, 64);
+        let revision = s.revision();
+        let error = try_apply(&mut s, SET_VARIANT_OVERRIDES, description).unwrap_err();
+        assert!(error.to_string().contains("at most 64"), "{error}");
+        assert_eq!(s.revision(), revision);
+        assert_eq!(inspect(&mut s)[0]["overrides"], json!([]));
+    }
+
+    /// Selecting the Base part itself (the same library part and manufacturer record) is
+    /// refused without any change; another record of the same part, or none where Base has
+    /// one, is accepted.
+    #[test]
+    fn the_base_part_itself_is_not_a_substitute() {
+        let (mut s, component) = fixture();
+        let revision = s.revision();
+        let itself = request(&s, "resistor", None);
+        let error = substitute(&mut s, &component, itself).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)) && error.to_string().contains("the Base part itself"), "{error:?}");
+        assert_eq!(s.revision(), revision);
+        assert_eq!(inspect(&mut s)[0]["substitutions"], json!([]));
+        assert!(encode_documents(s.snapshot().unwrap()).is_ok(), "nothing blocks Save");
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let itself = request(&s, "resistor", Some("test-resistor-100m"));
+        assert!(substitute(&mut s, &component, itself).unwrap_err().to_string().contains("the Base part itself"));
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        let without = request(&s, "resistor", None);
+        substitute(&mut s, &component, without).unwrap();
+        assert_eq!(inspect(&mut s)[0]["substitutions"][0]["mapping"], "mapping-compatible");
+    }
+
+    /// A named manufacturer record needs its digest: a request without it is refused as a
+    /// missing digest, not as a changed record. The discovery schema says so.
+    #[test]
+    fn a_manufacturer_record_needs_its_digest() {
+        let (mut s, component) = fixture();
+        let mut alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        alternative.as_object_mut().unwrap().remove("manufacturer_digest");
+        let revision = s.revision();
+        let error = substitute(&mut s, &component, alternative).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+        assert!(error.to_string().contains("manufacturer_digest") && !error.to_string().contains("changed"), "{error}");
+        assert_eq!(s.revision(), revision);
+        let schema = crate::command(SET_VARIANT_SUBSTITUTION).unwrap().to_json().to_string();
+        assert!(schema.contains(r#""then":{"required":["manufacturer_digest"]}"#), "{schema}");
+    }
+
+    /// An explicit value override takes the listed part's typed check even when it equals the
+    /// text the part already holds: Base's unchanged-text shortcut still accepts it as a Base
+    /// edit, but neither the override nor a substitution under it lists unparsed text.
+    #[test]
+    fn a_value_override_equal_to_the_inherited_text_is_still_typed() {
+        let (mut s, component) = fixture();
+        let mut project = s.project().unwrap().clone();
+        let ordinal = project.components.keys().next().copied().unwrap();
+        std::sync::Arc::make_mut(&mut project.components).get_mut(&ordinal).unwrap().value = "abc".into();
+        s.change(project).unwrap();
+        let base = json!({"edits":[{"component":component,"value":"abc"}],"dry_run":true,"expected_revision":s.revision()});
+        assert!(s.execute("part.set_fields", &base).is_ok(), "the Base shortcut keeps unchanged text");
+        let fresh = json!({"edits":[{"component":component,"value":"xyz"}],"dry_run":true,"expected_revision":s.revision()});
+        let typed = s.execute("part.set_fields", &fresh).unwrap_err().to_string().replace("xyz", "abc");
+        let revision = s.revision();
+        let error = try_apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": "abc"}}})).unwrap_err();
+        assert_eq!(error.to_string(), typed);
+        assert_eq!(s.revision(), revision);
+        // Substitution first: the override is checked against the substitute's quantity.
+        let other = request(&s, "resistor-alt", None);
+        substitute(&mut s, &component, other).unwrap();
+        let error = try_apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": "abc"}}})).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+        assert_eq!(inspect(&mut s)[0]["overrides"], json!([]));
     }
 }

@@ -52,6 +52,25 @@ pub fn encode_work_documents(project: Arc<Project>) -> Result<Documents, String>
     encode_documents(without_unsaved_variant_entries(project))
 }
 
+/// What [`encode_work_documents`] leaves out of `project`, for a recovery record to report:
+/// None when no variant holds field overrides or substitutions, else a sentence naming each
+/// variant that does. Desktop recovery records the rest of the project, so Base edits made
+/// while a variant holds them are still recovered.
+pub fn unrecorded_variant_entries(project: &Project) -> Option<String> {
+    let names: Vec<&str> = project
+        .assembly_variants
+        .iter()
+        .filter(|variant| variant.has_unsaved_entries())
+        .map(|variant| variant.name.as_str())
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "Recovery keeps your other edits but not the field overrides or substituted parts of variant {}, which this version cannot store yet.",
+            names.join(", ")
+        )
+    })
+}
+
 /// `project` without variant field overrides and substitutions, for the native writer's checks
 /// that are not a save. A project without them is returned as it is.
 pub(crate) fn without_unsaved_variant_entries(project: Arc<Project>) -> Arc<Project> {

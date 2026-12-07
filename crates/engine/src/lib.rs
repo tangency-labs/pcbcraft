@@ -548,7 +548,8 @@ impl ParamKind {
                 "required":["library","definition","definition_revision","definition_digest"],
                 "properties":{"library":Self::LibrarySource.schema(),"definition":Self::LibrarySource.schema(),
                     "definition_revision":Self::DefinitionRevision.schema(),"definition_digest":Self::LibraryDigest.schema(),
-                    "package":Self::LibrarySource.schema(),"manufacturer":Self::NativeReference.schema(),"manufacturer_digest":Self::LibraryDigest.schema()}}]}),
+                    "package":Self::LibrarySource.schema(),"manufacturer":Self::NativeReference.schema(),"manufacturer_digest":Self::LibraryDigest.schema()},
+                "if":{"required":["manufacturer"],"properties":{"manufacturer":{"type":"object"}}},"then":{"required":["manufacturer_digest"]}}]}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
@@ -1114,6 +1115,9 @@ impl ParamKind {
                     if let Some(field) = fields.get(key) {
                         kind.validate(field)?;
                     }
+                }
+                if fields.get("manufacturer").is_some_and(|record| !record.is_null()) && !fields.contains_key("manufacturer_digest") {
+                    return Err("needs manufacturer_digest with a manufacturer record");
                 }
                 Ok(())
             }
@@ -3695,7 +3699,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VARIANT_OVERRIDES,
         title: "Set Variant Field Overrides",
-        summary: "Set or clear field overrides of a variant's parts. The variant lists them in its BOM and placement files. One undo step: a text replaces value or a component field (a standard field ID or one of the part's custom field IDs) in this variant only; null clears one override, and null for a part clears all of its overrides. value takes the same typed check as a Base edit and is refused with the same error. reference and footprint cannot be overridden. Overrides win over a substitute's own fields. An override for a deleted part is kept as stale and can only be cleared. Base fields, the board and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold overrides is refused until they are cleared.",
+        summary: "Set or clear field overrides of a variant's parts. The variant lists them in its BOM. A value override also changes the placement file. One undo step: a text replaces value or a component field (a standard field ID or one of the part's custom field IDs) in this variant only; null clears one override, and null for a part clears all of its overrides. value takes the same typed check as a Base edit and is refused with the same error. reference and footprint cannot be overridden. Overrides win over a substitute's own fields. An override for a deleted part is kept as stale and can only be cleared. Base fields, the board and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold overrides is refused until they are cleared.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
@@ -3716,7 +3720,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VARIANT_SUBSTITUTION,
         title: "Set Variant Substitution",
-        summary: "Set or clear one part's substitute in a variant. Substitute another orderable part, or clear it with null, in one undo step. The substitute is an exact library part revision with its digest, an optional package and an optional manufacturer record: a manufacturer alternative of the same library part or another pinned library part. It is accepted only when its package footprint, its terminal functions (each terminal's name and electrical type, and any alternate pin function selected on the Base part, which the substitute must declare with the same type) and its terminal-to-pad map equal those of the Base part and its accepted package; otherwise the first mismatch (package, terminal function or pad) is named and nothing changes. A stored value override of the part must fit the part listed after the edit (the substitute, or the Base part when cleared). This is a mapping check only: inspection and the BOM report the substitution as mapping-compatible and its electrical suitability as not verified. The board, routing and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold substitutions is refused until they are cleared.",
+        summary: "Set or clear one part's substitute in a variant. Substitute another orderable part, or clear it with null, in one undo step. The substitute is an exact library part revision with its digest, an optional package and an optional manufacturer record with its manufacturer_digest: a manufacturer alternative of the same library part or another pinned library part. It is accepted only when its package footprint, its terminal functions (each terminal's name and electrical type, and any alternate pin function selected on the Base part, which the substitute must declare with the same type) and its terminal-to-pad map equal those of the Base part and its accepted package; otherwise the first mismatch (package, terminal function or pad) is named and nothing changes. The Base part itself (the same library part and manufacturer record) is refused. The substituted row lists the substitute's manufacturer and MPN. A stored value override of the part must fit the part listed after the edit (the substitute, or the Base part when cleared). This is a mapping check only: inspection and the BOM report the substitution as mapping-compatible and its electrical suitability as not verified. The board, routing and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold substitutions is refused until they are cleared.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
@@ -5458,9 +5462,14 @@ impl Session {
     /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks` and
     /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`, and a footprint-move
     /// dry run adds `"dry_run": true`. Creating board commands include the identities they
-    /// created (see [`Self::create_with_ids`]). Every other command returns the revision from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// created (see [`Self::create_with_ids`]). A dry run of `project.set_variant_overrides` or
+    /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
+    /// project inspection. Every other command returns the revision from [`Self::apply`]. Scope
+    /// and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
+            return self.execute(id, params);
+        }
         if id == nets::CREATE_PAIR && params["dry_run"].as_bool() != Some(true) {
             let revision = self.apply(id, params)?;
             return Ok(json!({"revision":revision,"pair":self.created_pair_reply(params)?}));

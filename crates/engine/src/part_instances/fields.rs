@@ -106,13 +106,25 @@ fn ordinal(text: &str) -> Option<u64> {
     text.strip_prefix("component-").and_then(|id| id.parse::<u64>().ok()).filter(|id| *id > 0 && text == format!("component-{id}"))
 }
 
-/// Set a part's Value as a Base edit does, and as a variant's value override is checked: the text
-/// is trimmed; a part whose selection declares a primary quantity parses it with that quantity
-/// and stores the canonical value; the result must be a valid Value. A refusal leaves `part` as
-/// it was only in its value; callers discard the part on error.
+/// Set a part's Value as a Base edit does: the text is trimmed; a part whose selection declares
+/// a primary quantity parses it with that quantity and stores the canonical value; the result
+/// must be a valid Value. Text equal to the current Value is kept without parsing, so an
+/// unchanged field never re-stores or refuses what the part already holds. A refusal leaves
+/// `part` as it was only in its value; callers discard the part on error.
 pub(crate) fn typed_value(part: &mut schematic::PartInstance, value: &str) -> Result<(), String> {
+    set_value(part, value, false)
+}
+
+/// Check a variant's explicit value override as [`typed_value`] does, but always with the
+/// listed part's typed parser, also when the text equals the Value the part inherits: an
+/// override is the variant's own text, so a substitute's quantity must accept it.
+pub(crate) fn typed_override(part: &mut schematic::PartInstance, value: &str) -> Result<(), String> {
+    set_value(part, value, true)
+}
+
+fn set_value(part: &mut schematic::PartInstance, value: &str, always_parse: bool) -> Result<(), String> {
     let mut value = value.trim().to_owned();
-    if value != part.value
+    if (always_parse || value != part.value)
         && let Some(selection) = &mut part.part
         && let Some(canonical) = selection.set_primary_value(&value)?
     {

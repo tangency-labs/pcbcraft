@@ -12,18 +12,19 @@
 //! deletion makes it current again.
 //!
 //! A field override replaces `value` or a component field (a standard one or one of the part's
-//! custom fields) in this build's BOM and placement files; `value` goes through the same typed
-//! check as a Base edit. References and footprint assignments stay those of Base. A substitution
+//! custom fields) in a cell of this build's BOM, and a `value` override also replaces the value
+//! in its placement file; `value` goes through the same typed check as a Base edit. References and footprint assignments stay those of Base. A substitution
 //! lists another orderable part: a manufacturer alternative of the same library part or another
 //! pinned library part, accepted only when its package, its terminal functions (each terminal's
 //! name and electrical type, and any alternate function selected on the Base part) and its
 //! terminal-to-pad map equal those of the Base part and its accepted package. That is a mapping
 //! check only: whether the substitute is electrically suitable is not verified, and inspection and
-//! the BOM say so separately. Explicit overrides take precedence over a substitute's own fields.
+//! the BOM say so separately. A substituted part lists the substitute's manufacturer and MPN.
+//! Explicit overrides take precedence over a substitute's own fields.
 use crate::{
     CommandError, Project, Session,
     board::assignment::Assignment,
-    part_instances::{Selection, fields::typed_value, library_fields},
+    part_instances::{Selection, fields::typed_override, library_fields},
     schematic::{
         ElectricalType, PartInstance, PinDefinition,
         fields::{Field, STANDARD},
@@ -194,17 +195,42 @@ impl Variant {
 
 /// Replace Base's library data with the substitute's: fields still holding what Base's
 /// selection supplied (or empty) take the substitute's values, typed text stays, and a primary
-/// quantity of the substitute becomes the value. New custom fields get fixed identities, so the
-/// same variant always lists the same cells.
+/// quantity of the substitute becomes the value. The manufacturer and MPN are always the
+/// substitute's (absent when it names no manufacturer record), even where Base's text was
+/// edited, so the row never orders the Base part. New custom fields get fixed identities that
+/// skip every identity the part already holds, so the same variant always lists the same cells
+/// and never replaces a Base field.
 fn substitute_into(part: &mut PartInstance, substitute: &Selection) {
     let previous = part.part.take();
+    let taken: BTreeSet<String> = part.metadata.fields.keys().cloned().collect();
     let mut next = 0u128;
     let mut new_id = || -> Result<String, String> {
-        next += 1;
-        Ok(Uuid::from_u128(0x5b5b_0000_0000_4000_8000_0000_0000_0000 | next).to_string())
+        loop {
+            next += 1;
+            let id = Uuid::from_u128(0x5b5b_0000_0000_4000_8000_0000_0000_0000 | next).to_string();
+            if !taken.contains(&id) {
+                return Ok(id);
+            }
+        }
     };
     // Only a field identity can fail, and the fixed ones above cannot.
     let _ = library_fields::fill_with(&mut part.metadata, previous.as_ref(), Some(substitute), &mut new_id);
+    let record = substitute.manufacturer.as_ref();
+    for (id, value) in [
+        ("manufacturer", record.map(|record| &record.manufacturer)),
+        ("manufacturer_part_number", record.map(|record| &record.mpn)),
+    ] {
+        match value.filter(|value| !value.is_empty()) {
+            Some(value) => {
+                let standard = STANDARD.iter().find(|(key, _)| *key == id).map_or(id, |(_, name)| *name);
+                let name = part.metadata.fields.get(id).map_or_else(|| standard.to_owned(), |field| field.name.clone());
+                part.metadata.fields.insert(id.to_owned(), Field { name, value: value.clone() });
+            }
+            None => {
+                part.metadata.fields.remove(id);
+            }
+        }
+    }
     if let Some(value) = substitute.primary_value() {
         part.value = value;
     }
@@ -218,7 +244,24 @@ fn value_fits(part: &PartInstance, substitute: Option<&Selection>, value: &str) 
     if let Some(substitute) = substitute {
         substitute_into(&mut listed, substitute);
     }
-    typed_value(&mut listed, value)
+    typed_override(&mut listed, value)
+}
+
+/// Check the part a variant lists (Base, its substitute, then its overrides) against the field
+/// rules of a Base edit, so its BOM row never holds more than 64 component fields or two fields
+/// with one name.
+fn effective_fits(variant: &Variant, part: &PartInstance) -> Result<(), String> {
+    variant.effective(part).metadata.validate()
+}
+
+/// The override keys of `part` that name neither `value`, a standard field nor a field the Base
+/// part still has: their field was removed from Base after the override was set.
+fn missing_fields<'v>(fields: &'v BTreeMap<String, String>, part: &PartInstance) -> Vec<&'v str> {
+    fields
+        .keys()
+        .filter(|key| key.as_str() != "value" && !part.metadata.fields.contains_key(key.as_str()) && !STANDARD.iter().any(|(id, _)| *id == key.as_str()))
+        .map(String::as_str)
+        .collect()
 }
 
 /// Apply one stored override. A value the selection cannot take as its primary quantity (only
@@ -229,7 +272,7 @@ fn value_fits(part: &PartInstance, substitute: Option<&Selection>, value: &str) 
 fn override_into(part: &mut PartInstance, base: &PartInstance, key: &str, value: &str) {
     if key == "value" {
         let mut typed = part.clone();
-        if typed_value(&mut typed, value).is_ok() {
+        if typed_override(&mut typed, value).is_ok() {
             part.value = typed.value;
             part.part = typed.part;
         } else {
@@ -338,6 +381,13 @@ pub(crate) fn mismatch(
     None
 }
 
+/// Whether `substitute` orders the same thing as the Base selection: the same library part
+/// revision and the same manufacturer record, or none on both.
+fn same_orderable(base: &Selection, substitute: &Selection) -> bool {
+    base.resolved.definition.reference() == substitute.resolved.definition.reference()
+        && base.manufacturer.as_ref().map(|record| record.reference()) == substitute.manufacturer.as_ref().map(|record| record.reference())
+}
+
 /// A pad list as a set, so order and repeats do not count.
 fn pads(pads: &[String]) -> BTreeSet<&str> {
     pads.iter().map(String::as_str).collect()
@@ -425,6 +475,31 @@ impl Project {
                     variant.name,
                     part.reference(),
                     component_id(*ordinal)
+                )));
+            }
+        }
+        for (ordinal, fields) in &variant.overrides {
+            let Some(part) = self.components.get(ordinal) else { continue };
+            let missing = missing_fields(fields, part);
+            if !missing.is_empty() {
+                return Err(CommandError::Unavailable(format!(
+                    "Variant {} overrides fields of {} ({}) that the part no longer has: {}. Clear them with {SET_VARIANT_OVERRIDES} (null), then export again.",
+                    variant.name,
+                    part.reference(),
+                    component_id(*ordinal),
+                    missing.join(", ")
+                )));
+            }
+        }
+        let listed: BTreeSet<u64> = variant.overrides.keys().chain(variant.substitutions.keys()).copied().collect();
+        for ordinal in listed {
+            let part = &self.components[&ordinal];
+            if let Err(message) = effective_fits(variant, part) {
+                return Err(CommandError::Unavailable(format!(
+                    "Variant {} lists {} ({}) with fields a Base edit refuses: {message}. Change or clear its overrides with {SET_VARIANT_OVERRIDES} or its substitution with {SET_VARIANT_SUBSTITUTION}, then export again.",
+                    variant.name,
+                    part.reference(),
+                    component_id(ordinal)
                 )));
             }
         }
@@ -563,6 +638,12 @@ impl Session {
         })?;
         let substitute = crate::part_instances::commands::substitute(self, request, part.part.as_ref())
             .map_err(|error| crate::part_instances::fields::row_error(component, error))?;
+        if part.part.as_ref().is_some_and(|base| same_orderable(base, &substitute)) {
+            return Err(CommandError::InvalidParams(format!(
+                "{component} ({}): the substitute is the Base part itself (the same library part and manufacturer record); choose another manufacturer record or library part, or clear the substitution with null. The project is unchanged.",
+                part.reference()
+            )));
+        }
         let assignments = project.effective_package_assignments();
         if let Some(reason) = mismatch(part, project.pin_functions.owner(ordinal), assignments.get(&ordinal), &substitute) {
             return Err(CommandError::InvalidParams(format!(
@@ -575,6 +656,17 @@ impl Session {
                 CommandError::InvalidParams(format!("{component}: the variant's value override {value:?} does not fit the substitute: {message}"))
             })?;
         }
+        let mut trial = Variant::default();
+        if let Some(fields) = variant.overrides.get(&ordinal) {
+            trial.overrides.insert(ordinal, fields.clone());
+        }
+        trial.substitutions.insert(ordinal, substitute.clone());
+        effective_fits(&trial, part).map_err(|message| {
+            CommandError::InvalidParams(format!(
+                "{component} ({}): with the variant's overrides the substituted part breaks the component field rules: {message}. Clear some overrides with {SET_VARIANT_OVERRIDES} first. The project is unchanged.",
+                part.reference()
+            ))
+        })?;
         Ok(variant.substitutions.insert(ordinal, substitute.clone()).is_none_or(|before| before != substitute))
     }
 
@@ -592,7 +684,8 @@ impl Session {
     }
 }
 
-/// One variant as inspection lists it. A substitution reports its mapping check (`mapping`, with
+/// One variant as inspection lists it. An override lists in `missing_fields` the fields its part
+/// no longer has, which refuse the variant's export until cleared. A substitution reports its mapping check (`mapping`, with
 /// the first `mismatch` when it no longer matches) and, separately, its electrical suitability,
 /// which is never verified here.
 fn entry(project: &Project, variant: &Variant, assignments: &BTreeMap<u64, Assignment>) -> Value {
@@ -605,7 +698,10 @@ fn entry(project: &Project, variant: &Variant, assignments: &BTreeMap<u64, Assig
     let overrides: Vec<_> = variant
         .overrides
         .iter()
-        .map(|(ordinal, fields)| json!({"component": component_id(*ordinal), "reference": reference(ordinal), "fields": fields}))
+        .map(|(ordinal, fields)| {
+            let missing = project.components.get(ordinal).map(|part| missing_fields(fields, part)).unwrap_or_default();
+            json!({"component": component_id(*ordinal), "reference": reference(ordinal), "fields": fields, "missing_fields": missing})
+        })
         .collect();
     let substitutions: Vec<_> = variant
         .substitutions
@@ -696,7 +792,7 @@ fn set_part_overrides(variant: &mut Variant, part: &PartInstance, fields: &Map<S
         };
         if key == "value" {
             let mut typed = PartInstance::clone(&listed);
-            typed_value(&mut typed, value)?;
+            typed_override(&mut typed, value)?;
             stored.insert(key.clone(), typed.value);
             continue;
         }
@@ -718,6 +814,12 @@ fn set_part_overrides(variant: &mut Variant, part: &PartInstance, fields: &Map<S
     if stored.len() > MAX_OVERRIDES {
         return Err(format!("a variant overrides at most {MAX_OVERRIDES} fields of one part"));
     }
+    let mut trial = Variant::default();
+    trial.overrides.insert(ordinal, stored.clone());
+    if let Some(substitute) = variant.substitutions.get(&ordinal) {
+        trial.substitutions.insert(ordinal, substitute.clone());
+    }
+    effective_fits(&trial, part)?;
     variant.overrides.insert(ordinal, stored);
     retain_nonempty(variant, ordinal);
     Ok(())

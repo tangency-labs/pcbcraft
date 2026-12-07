@@ -1,5 +1,5 @@
 use super::{faults::Fault, *};
-use pcbcraft_engine::{DRAW_WIRE, MOVE_SYMBOL, PLACE_SYMBOL, ROTATE_SYMBOL, Session, schematic::GRID_NM};
+use pcbcraft_engine::{DRAW_WIRE, MOVE_SYMBOL, PLACE_SYMBOL, ROTATE_SYMBOL, Session, persistence::encode_documents, schematic::GRID_NM};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -128,6 +128,53 @@ fn ten_edits_survive_a_kill() {
     assert_eq!(decode_documents(&saved).unwrap().name, "Kill");
     assert_eq!(tree(&project), saved_files);
     assert!(saved_files.keys().all(|path| !path.to_string_lossy().contains("kill-test")));
+}
+
+/// While a variant holds a field override, which has no native storage yet, Save still refuses
+/// the project but recovery keeps recording: Base renames made after the override, as committed
+/// edits and in a timed snapshot, are recovered, and the recorder names the variant whose
+/// override it leaves out.
+#[test]
+fn base_edits_are_recovered_while_a_variant_holds_an_override() {
+    use pcbcraft_engine::{CREATE_VARIANT, SET_SYMBOL_FIELDS, SET_VARIANT_OVERRIDES, persistence::encode_work_documents};
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbol = last_symbol(&session);
+    let component = session.project().unwrap().components().next().unwrap().id();
+    let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
+    session.observe_edits(Some(recorder.clone()));
+    let variant = "11111111-0000-4000-8000-000000000001";
+    session.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":session.revision()})).unwrap();
+    recorder.sync().unwrap();
+    assert_eq!(recorder.unrecorded(), None);
+    let overrides = json!({"variant":variant,"overrides":{component.clone():{"description":"Lite build"}},"expected_revision":session.revision()});
+    session.apply(SET_VARIANT_OVERRIDES, &overrides).unwrap();
+    assert!(encode_documents(session.snapshot().unwrap()).unwrap_err().contains("cannot save yet"), "Save still refuses the override");
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R7","expected_revision":session.revision()})).unwrap();
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+    let unrecorded = recorder.unrecorded().unwrap();
+    assert!(unrecorded.contains("variant Lite") && unrecorded.contains("field overrides"), "{unrecorded}");
+    recorder.snapshot(session.snapshot().unwrap());
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R8","expected_revision":session.revision()})).unwrap();
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+    session.observe_edits(None);
+    Arc::try_unwrap(recorder).unwrap().finish().unwrap();
+
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.stop, None);
+    assert_eq!(recovered.documents, encode_work_documents(session.snapshot().unwrap()).unwrap());
+    assert_eq!(recovered.project.components().next().unwrap().reference(), "R8");
+    let variants = recovered.project.assembly_variants();
+    assert_eq!((variants.len(), variants[0].name.as_str()), (1, "Lite"));
+    assert!(variants[0].overrides.is_empty(), "the override itself is not recovered");
+    // The session still holds it.
+    assert_eq!(session.project().unwrap().assembly_variants()[0].overrides.len(), 1);
 }
 
 /// Tokenized board setup Apply recovers its document changes without recording spent authority.

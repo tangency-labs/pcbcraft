@@ -156,6 +156,9 @@ pub(crate) fn substitute(session: &Session, params: &Value, base: Option<&Select
         id: params["definition"].as_str().unwrap_or_default().into(),
         revision: params["definition_revision"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
     };
+    if params.get("manufacturer").is_some_and(|record| !record.is_null()) && params.get("manufacturer_digest").is_none_or(Value::is_null) {
+        return Err(CommandError::InvalidParams("A manufacturer record needs its manufacturer_digest; inspect the native catalog for it.".into()));
+    }
     let resolved = session.libraries.resolve_part(&reference).map_err(CommandError::InvalidParams)?.clone();
     if params["definition_digest"].as_str() != Some(part_digest(&resolved).as_str()) {
         return Err(CommandError::InvalidParams("Part or one of its dependencies changed; inspect the catalog again.".into()));

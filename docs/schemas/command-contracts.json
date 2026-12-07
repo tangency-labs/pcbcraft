@@ -16423,6 +16423,16 @@
               },
               {
                 "additionalProperties": false,
+                "if": {
+                  "properties": {
+                    "manufacturer": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "manufacturer"
+                  ]
+                },
                 "properties": {
                   "definition": {
                     "maxLength": 64,
@@ -16492,6 +16502,11 @@
                   "definition_revision",
                   "definition_digest"
                 ],
+                "then": {
+                  "required": [
+                    "manufacturer_digest"
+                  ]
+                },
                 "type": "object"
               }
             ]
