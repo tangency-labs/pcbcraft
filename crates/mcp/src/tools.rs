@@ -1,6 +1,11 @@
 //! MCP tool definitions and dispatch. Every tool wraps an engine or window command, or an inspection.
 
-use pcbcraft_engine::{SessionScope, command_api::catalog_revision, error_codes::ErrorCode};
+use pcbcraft_engine::{
+    SessionScope,
+    command_api::catalog_revision,
+    command_search::{TOP_SEARCH_DETAIL_LIMIT, search_descriptors},
+    error_codes::ErrorCode,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -35,7 +40,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command. `filter` keeps those whose id or summary contains it. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
+            "Every available command, with its summary and parameters. Set `detail` to false when browsing without a filter for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns full summaries and parameter schemas for the top 5 hits (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
             json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}}),
             &[],
             Effect::ReadOnly,
@@ -240,6 +245,41 @@ fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
     }
 }
 
+/// Build the listed commands for `list_commands`. Unfiltered calls preserve catalog order and
+/// honor `detail`; non-empty `filter` queries use the shared ranked keyword/synonym search core
+/// and expand at most [`TOP_SEARCH_DETAIL_LIMIT`] top hits (after `allowed_only` filtering) with
+/// full summaries and parameter schemas so callers can invoke a discovered command in one round
+/// trip.
+fn list_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> Vec<Value> {
+    let query = args["filter"].as_str().map(str::trim).filter(|q| !q.is_empty());
+    let detail = args["detail"].as_bool().unwrap_or(true);
+    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
+    let admitted = |command: &Value| !allowed_only || !scope.zip(command["id"].as_str()).is_some_and(|(s, id)| !s.admits(id));
+
+    if let Some(query) = query {
+        search_descriptors(all, query)
+            .into_iter()
+            .filter_map(|hit| all.get(hit.index))
+            .filter(|command| admitted(command))
+            .enumerate()
+            .map(|(rank, command)| {
+                let mut command = if rank < TOP_SEARCH_DETAIL_LIMIT { command.clone() } else { brief(command) };
+                mark_refused(&mut command, scope);
+                command
+            })
+            .collect()
+    } else {
+        all.iter()
+            .filter(|command| admitted(command))
+            .map(|command| {
+                let mut command = if detail { command.clone() } else { brief(command) };
+                mark_refused(&mut command, scope);
+                command
+            })
+            .collect()
+    }
+}
+
 /// Run a tool whose arguments have been checked. `list_commands` and `describe_command` mark
 /// commands the session's scope refuses, and `allowed_only` drops them from the list.
 pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
@@ -248,24 +288,8 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
             return match backend.command_catalog() {
                 Ok((all, metadata)) => {
                     let all = all.as_array().cloned().unwrap_or_default();
-                    let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
-                    let keeps = |c: &&Value| {
-                        let field = |key: &str| c[key].as_str().unwrap_or_default().to_lowercase();
-                        field("id").contains(&filter) || field("summary").contains(&filter)
-                    };
-                    let detail = args["detail"].as_bool().unwrap_or(true);
-                    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
                     let scope = backend.scope();
-                    let listed = all
-                        .iter()
-                        .filter(keeps)
-                        .map(|command| {
-                            let mut command = if detail { command.clone() } else { brief(command) };
-                            mark_refused(&mut command, scope);
-                            command
-                        })
-                        .filter(|command| !allowed_only || command["allowed"] != false)
-                        .collect();
+                    let listed = list_commands(&all, args, scope);
                     listing(Value::Array(listed), &all, metadata, scope)
                 }
                 Err(message) => failure(&message),

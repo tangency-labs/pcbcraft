@@ -3,10 +3,16 @@
 ## Command API version
 
 `list_commands` returns full command descriptors, including titles, summaries
-and parameter schemas, as its first text part. Use `detail: false` for a
-compact list of command IDs, opening summary sentences and window scopes.
+and parameter schemas, as its first text part. When browsing without `filter`,
+use `detail: false` for a compact list of command IDs, opening summary sentences
+and window scopes. Passing a non-empty `filter` runs the shared ranked keyword
+and EDA-synonym search across command IDs, titles and summaries and returns full
+summaries and parameter schemas for at most the top 5 matches (and compact
+descriptors for any further matches) even when `detail: false`, so callers can
+invoke a discovered command in one round trip.
 In a headless session, a command its scope refuses also carries
-`"allowed": false`, and `allowed_only: true` leaves those commands out; see
+`"allowed": false`, and `allowed_only: true` leaves those commands out (before
+applying the top-5 detail cap on filtered searches); see
 [read-only sessions](headless-mcp.md).
 The built-in Assistant requests the compact list to stay within its tool
 output limit and uses `describe_command` to get an individual command's full

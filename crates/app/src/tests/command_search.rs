@@ -414,3 +414,57 @@ fn fit_and_search_stay_visible_at_narrow_widths() {
         }
     }
 }
+
+/// The desktop command palette shares the engine's ranked keyword and EDA-synonym search core
+/// with MCP `list_commands`, returning identical match order across Altium/KiCad terminology
+/// while preserving the `id {json}` typed-argument fast path.
+#[test]
+fn command_search_matches_engine_ranking_and_eda_synonyms() {
+    use pcbcraft_engine::command_search::search_descriptors;
+
+    let live_descriptors: Vec<serde_json::Value> = pcbcraft_engine::catalog()
+        .iter()
+        .filter(|command| !pcbcraft_engine::headless_only(command.id))
+        .map(pcbcraft_engine::Command::to_json)
+        .chain(window_commands::window_catalog())
+        .chain(crate::ui_automation::catalog())
+        .collect();
+
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+
+    for query in ["trace", "copper pour", "polygon", "ratnest", "airwire", "drc", "gerber", "overlay", "designator", "schematic", "edit.", "undo"] {
+        search(&mut h, query);
+        let Dialog::CommandSearch(box_state) = &h.state().dialog else {
+            panic!("Ctrl+K opens command search for `{query}`");
+        };
+        let expected: Vec<&str> =
+            search_descriptors(&live_descriptors, query).into_iter().map(|hit| live_descriptors[hit.index]["id"].as_str().unwrap()).collect();
+        let actual = box_state.matched_ids();
+        assert_eq!(actual, expected, "GUI palette ranking diverged from engine search core for `{query}`");
+        assert!(!actual.is_empty(), "expected matches for `{query}`");
+        h.key_press(Key::Escape);
+        h.run();
+    }
+
+    // Spot-check key Altium/KiCad synonym results in the live palette (including window commands).
+    search(&mut h, "trace");
+    let Dialog::CommandSearch(box_state) = &h.state().dialog else { panic!("trace search open") };
+    assert_eq!(box_state.matched_ids().first().copied(), Some("pcb.add_tracks"));
+    h.key_press(Key::Escape);
+    h.run();
+
+    search(&mut h, "airwire");
+    let Dialog::CommandSearch(box_state) = &h.state().dialog else { panic!("airwire search open") };
+    let airwire = box_state.matched_ids();
+    assert!(airwire.iter().take(3).any(|&id| id == "view.set_ratsnest_visibility"), "expected ratsnest toggle in top 3: {airwire:?}");
+    assert!(airwire.iter().take(3).any(|&id| id == "pcb.placement_report"), "expected placement report in top 3: {airwire:?}");
+    h.key_press(Key::Escape);
+    h.run();
+
+    // Typed `id {json}` fast path bypasses fuzzy/synonym ranking and matches only the exact ID.
+    search(&mut h, "pcb.add_tracks {}");
+    let Dialog::CommandSearch(box_state) = &h.state().dialog else { panic!("typed line search open") };
+    assert_eq!(box_state.matched_ids(), vec!["pcb.add_tracks"]);
+}
+

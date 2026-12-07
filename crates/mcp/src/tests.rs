@@ -1244,6 +1244,111 @@ fn list_commands_filters() {
     assert_eq!(all[0]["id"], "edit.undo");
 }
 
+/// `list_commands` search shares the engine's ranked keyword and EDA-synonym core, returns full
+/// summaries and parameter schemas for at most `TOP_SEARCH_DETAIL_LIMIT` top hits even when
+/// `detail` is false, keeps further hits compact, and lets a caller execute in one round trip.
+#[test]
+fn list_commands_search_ranks_synonyms_and_expands_top_k_schemas() {
+    use pcbcraft_engine::command_search::{TOP_SEARCH_DETAIL_LIMIT, search_descriptors};
+
+    let mut s = server();
+    let full_catalog = body(&call(&mut s, "list_commands", json!({})));
+    let catalog_slice = full_catalog.as_array().unwrap();
+
+    // Altium/KiCad synonym queries rank expected commands identically to the engine core.
+    for (query, expected_top) in [
+        ("trace", "pcb.add_tracks"),
+        ("copper pour", "pcb.refill_zones"),
+        ("ratnest", "pcb.placement_report"),
+        ("airwire", "pcb.placement_report"),
+        ("drc", "pcb.check_design"),
+        ("gerber", "pcb.export_fabrication"),
+        ("ripup", "pcb.unroute_connection"),
+    ] {
+        let reply = call(&mut s, "list_commands", json!({"filter": query, "detail": false}));
+        let hits = body(&reply);
+        let hits = hits.as_array().unwrap();
+        let expected_ids: Vec<&str> =
+            search_descriptors(catalog_slice, query).into_iter().map(|h| catalog_slice[h.index]["id"].as_str().unwrap()).collect();
+        let got_ids: Vec<&str> = hits.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(got_ids, expected_ids, "MCP ranking diverged from engine core for `{query}`");
+        assert_eq!(got_ids.first().copied(), Some(expected_top), "unexpected top hit for `{query}`: {got_ids:?}");
+        assert_eq!(reply["structuredContent"]["commands"], body(&reply));
+    }
+
+    // Broad search bounds parameter-schema expansion to TOP_SEARCH_DETAIL_LIMIT for both detail settings.
+    for detail in [true, false] {
+        let reply = call(&mut s, "list_commands", json!({"filter": "trace", "detail": detail}));
+        let hits = body(&reply);
+        let hits = hits.as_array().unwrap();
+        assert!(hits.len() > TOP_SEARCH_DETAIL_LIMIT, "expected >{TOP_SEARCH_DETAIL_LIMIT} trace hits, got {}", hits.len());
+        for (rank, hit) in hits.iter().enumerate() {
+            let full = body(&call(&mut s, "describe_command", json!({"command": hit["id"]})));
+            if rank < TOP_SEARCH_DETAIL_LIMIT {
+                assert_eq!(hit, &full, "top hit {rank} (detail={detail}) must match full descriptor");
+                assert!(hit["params"].is_object(), "top hit {rank} must include parameter schema");
+            } else {
+                assert!(hit.get("params").is_none(), "rank {rank} (detail={detail}) must omit params beyond top-K cap");
+                assert!(hit.get("title").is_none(), "rank {rank} (detail={detail}) must omit title beyond top-K cap");
+                let summary = hit["summary"].as_str().unwrap();
+                assert!(full["summary"].as_str().unwrap().starts_with(summary), "compact summary must prefix full summary");
+            }
+        }
+    }
+
+    // One-round-trip discovery-to-execute: discover with detail=false, read required param schema, execute.
+    body(&call(&mut s, "execute", json!({"command": "project.new"})));
+    let discovered = body(&call(&mut s, "list_commands", json!({"filter": "rename project", "detail": false})));
+    let top = &discovered[0];
+    assert_eq!(top["id"], "project.rename");
+    let required: Vec<&str> = top["params"]["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(required, vec!["name"]);
+    let renamed = body(&call(&mut s, "execute", json!({"command": top["id"], "params": {"name": "One Round Trip"}})));
+    assert_eq!(renamed["project"]["name"], "One Round Trip");
+}
+
+/// Ranked search preserves read-only `"allowed": false` annotations and `allowed_only` filtering,
+/// applying the top-K schema expansion cap after `allowed_only` removes refused commands.
+#[test]
+fn list_commands_search_preserves_scope_annotations_and_allowed_only() {
+    use pcbcraft_engine::{REFILL_ZONES, SessionScope, command_search::TOP_SEARCH_DETAIL_LIMIT};
+
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name": "Scoped search"})).unwrap();
+    let mut s = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, editor.snapshot())));
+    let baseline_revision = call(&mut s, "list_commands", json!({}))["structuredContent"]["catalog_revision"].clone();
+
+    // Without allowed_only, refused edit hits stay ranked and carry `"allowed": false`.
+    let pour = call(&mut s, "list_commands", json!({"filter": "copper pour", "detail": false}));
+    assert_eq!(pour["structuredContent"]["catalog_revision"], baseline_revision);
+    let pour_hits = body(&pour);
+    let pour_hits = pour_hits.as_array().unwrap();
+    assert_eq!(pour_hits[0]["id"], REFILL_ZONES);
+    assert_eq!(pour_hits[0]["allowed"], json!(false));
+    assert!(pour_hits[0]["params"].is_object());
+    let inspect_fill = pour_hits.iter().find(|c| c["id"] == "pcb.inspect_zone_fill").expect("inspect_zone_fill in pour results");
+    assert!(inspect_fill.get("allowed").is_none());
+
+    // With allowed_only, refused hits are dropped before the top-K schema cap so allowed hits get full schemas.
+    let pour_allowed = call(&mut s, "list_commands", json!({"filter": "copper pour", "detail": false, "allowed_only": true}));
+    assert_eq!(pour_allowed["structuredContent"]["catalog_revision"], baseline_revision);
+    let pour_allowed_hits = body(&pour_allowed);
+    let pour_allowed_hits = pour_allowed_hits.as_array().unwrap();
+    assert!(!pour_allowed_hits.iter().any(|c| c["id"] == REFILL_ZONES));
+    assert!(pour_allowed_hits.iter().all(|c| c.get("allowed").is_none() && SessionScope::ReadOnly.admits(c["id"].as_str().unwrap())));
+    let inspect_rank = pour_allowed_hits.iter().position(|c| c["id"] == "pcb.inspect_zone_fill").expect("inspect_zone_fill allowed");
+    assert!(inspect_rank < TOP_SEARCH_DETAIL_LIMIT);
+    assert!(pour_allowed_hits[inspect_rank]["params"].is_object());
+
+    // Broad allowed_only search still caps expanded parameter schemas at TOP_SEARCH_DETAIL_LIMIT.
+    let pcb_allowed = body(&call(&mut s, "list_commands", json!({"filter": "pcb", "allowed_only": true})));
+    let pcb_allowed = pcb_allowed.as_array().unwrap();
+    assert!(pcb_allowed.len() > TOP_SEARCH_DETAIL_LIMIT, "expected >{TOP_SEARCH_DETAIL_LIMIT} allowed pcb commands");
+    let with_params = pcb_allowed.iter().filter(|c| c.get("params").is_some()).count();
+    assert_eq!(with_params, TOP_SEARCH_DETAIL_LIMIT);
+    assert!(pcb_allowed.iter().all(|c| c.get("allowed").is_none() && SessionScope::ReadOnly.admits(c["id"].as_str().unwrap())));
+}
+
 /// `list_commands` reports the command API version, the revision of the whole catalog (the same
 /// with or without a filter, and equal to `catalog_revision` of the unfiltered detailed list) and the
 /// capabilities. `describe_command` and the catalog resource agree with the detailed list, the

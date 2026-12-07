@@ -13,6 +13,7 @@ pub mod board;
 pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
+pub mod command_search;
 pub mod edits;
 pub mod erc;
 pub mod error_codes;
