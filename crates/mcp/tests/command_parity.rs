@@ -539,6 +539,20 @@ fn hierarchy_cases(coverage: &mut Coverage) {
         ("schematic.resize_sheet", Edit, json!({"sheet":parent,"id":block,"x_nm":-1_270_000,"y_nm":-2_540_000,"width_nm":30_480_000,"height_nm":20_320_000,"expected_revision":null})),
         ("sheet.delete", CaptureEdit, json!({"sheet":child,"expected_revision":null})),
     ]);
+    let mut merge = Session::default();
+    merge.execute("project.new", &json!({})).unwrap();
+    let a = seed(&mut merge, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}))["project"]["schematic"]["symbols"][0]["id"].clone();
+    let b = seed(&mut merge, "schematic.place_resistor", json!({"x_nm":50_800_000,"y_nm":0}))["project"]["schematic"]["symbols"][1]["id"].clone();
+    seed(&mut merge, "schematic.connect_pins", json!({"from":{"symbol":a,"terminal":"2"},"to":{"symbol":b,"terminal":"1"}}));
+    let split = seed(&mut merge, "schematic.split_sheet", json!({"items":{"symbols":[a],"wires":[]},"name":"Split"}));
+    let split_sheet = split["project"]["sheets"].as_array().unwrap().iter().find(|s| s["name"] == "Split").unwrap()["id"].clone();
+    coverage.run(
+        &merge,
+        &[
+            ("schematic.merge_sheet", Edit, json!({"sheet":split_sheet,"expected_revision":null})),
+            ("schematic.preview_merge_sheet", Payload("merge_preview"), json!({"sheet":split_sheet,"expected_revision":null})),
+        ],
+    );
 }
 
 /// Use the same small board and the same populated stack for both dispatchers.
