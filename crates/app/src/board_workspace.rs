@@ -538,11 +538,8 @@ impl PcbApp {
             && let Some(drawing) = corner_target
             && let Some(source) = self.views.active.input(&self.session)
         {
-            let style = if index == 0 {
-                pcbcraft_engine::board::drawing::CornerStyle::Chamfer
-            } else {
-                pcbcraft_engine::board::drawing::CornerStyle::Fillet
-            };
+            let style =
+                if index == 0 { pcbcraft_engine::board::drawing::CornerStyle::Chamfer } else { pcbcraft_engine::board::drawing::CornerStyle::Fillet };
             self.views.active.board.tracks.cancel();
             self.views.active.board.measure.cancel();
             self.views.active.board.drawing.cancel();

@@ -592,13 +592,8 @@ fn fillet_non_orthogonal_corners_satisfies_exact_arc_contract() {
     let mut s = configured_session();
     let layer = outline_layer(&s);
     // Pentagon with a 45-degree diagonal edge: corner 1 is 135 deg, corner 2 is 135 deg.
-    let poly = add_drawing(
-        &mut s,
-        layer,
-        &[(0, 0), (20_000_000, 0), (30_000_000, 10_000_000), (30_000_000, 25_000_000), (0, 25_000_000)],
-        true,
-        None,
-    );
+    let poly =
+        add_drawing(&mut s, layer, &[(0, 0), (20_000_000, 0), (30_000_000, 10_000_000), (30_000_000, 25_000_000), (0, 25_000_000)], true, None);
 
     s.execute(
         EDIT_OUTLINE_CORNERS,
@@ -776,9 +771,8 @@ fn fillet_refusals_are_atomic_and_name_offending_corners() {
     assert_eq!(s.revision(), rev2);
 
     // Omitting corners fillets the remaining 3 straight corners [2, 3, 4] and keeps arc at edge 0.
-    let rest = s
-        .execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev2, "drawing": rect, "style": "fillet", "size_nm": 1_000_000}))
-        .unwrap();
+    let rest =
+        s.execute(EDIT_OUTLINE_CORNERS, &json!({"expected_revision": rev2, "drawing": rect, "style": "fillet", "size_nm": 1_000_000})).unwrap();
     assert_eq!(rest["outline_corners"]["corners"], json!([2, 3, 4]));
     assert_eq!(drawing_arcs(&s, rect).len(), 4);
 }

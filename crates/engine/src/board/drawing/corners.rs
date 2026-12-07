@@ -159,9 +159,7 @@ pub fn eligible_corners(drawing: &Drawing) -> Vec<usize> {
         return Vec::new();
     }
     let arc_edges: BTreeSet<usize> = drawing.arcs.iter().map(|arc| arc.edge).collect();
-    (0..drawing.points.len())
-        .filter(|&index| classify_corner(&drawing.points, &arc_edges, index) == CornerKind::StraightCorner)
-        .collect()
+    (0..drawing.points.len()).filter(|&index| classify_corner(&drawing.points, &arc_edges, index) == CornerKind::StraightCorner).collect()
 }
 
 /// Format a non-empty sorted slice of corner indices for refusal messages.
@@ -386,9 +384,7 @@ fn compute_fillet_cuts(points: &[Point], selected: &[usize], radius_nm: i64) -> 
         let len1 = (dx1 as f64).hypot(dy1 as f64);
         let len2 = (dx2 as f64).hypot(dy2 as f64);
         if !len1.is_finite() || !len2.is_finite() || len1 <= 0.0 || len2 <= 0.0 {
-            return Err(CommandError::InvalidParams(format!(
-                "Corner {index} is not between two straight edges (degenerate adjoining edge)."
-            )));
+            return Err(CommandError::InvalidParams(format!("Corner {index} is not between two straight edges (degenerate adjoining edge).")));
         }
 
         // Exact integer cross product determines turn direction in board coordinates (X right, Y down).
@@ -425,10 +421,7 @@ fn compute_fillet_cuts(points: &[Point], selected: &[usize], radius_nm: i64) -> 
             if !tangent_nm.is_finite() || !center_dist_nm.is_finite() || tangent_nm <= 0.0 {
                 return Err(CommandError::InvalidParams(format!("Fillet radius does not fit at corner {index}.")));
             }
-            rays.insert(
-                index,
-                CornerRay { is_right_angle: false, tangent_nm, center_dist_nm, bisector: (bx / b_len, by / b_len), direction },
-            );
+            rays.insert(index, CornerRay { is_right_angle: false, tangent_nm, center_dist_nm, bisector: (bx / b_len, by / b_len), direction });
         }
     }
 
@@ -724,9 +717,7 @@ fn validate_outline_set(drawings: &[&Drawing]) -> Result<(), String> {
     }
     for i in 0..contours.len() {
         for j in (i + 1)..contours.len() {
-            if bounds_meet(contours[i].1, contours[j].1)
-                && contours[i].0.iter().any(|&u| contours[j].0.iter().any(|&v| contour_edges_meet(u, v)))
-            {
+            if bounds_meet(contours[i].1, contours[j].1) && contours[i].0.iter().any(|&u| contours[j].0.iter().any(|&v| contour_edges_meet(u, v))) {
                 return Err("contours cross or touch each other".into());
             }
         }

@@ -740,10 +740,9 @@ pub(super) fn paint(
             if drawing.arcs.is_empty() {
                 pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
             } else {
-                let curved =
-                    crate::board_outline_corners::sample_outline_screen(&drawing.points, &drawing.arcs, drawing.closed, |point| {
-                        camera.screen(point, rect)
-                    });
+                let curved = crate::board_outline_corners::sample_outline_screen(&drawing.points, &drawing.arcs, drawing.closed, |point| {
+                    camera.screen(point, rect)
+                });
                 let accent = pcbcraft_chrome::Tokens::get().accent;
                 let draw_color = if selected { accent } else { color };
                 if let Some(width) = stroke {

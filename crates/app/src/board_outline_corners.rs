@@ -536,9 +536,8 @@ impl PcbApp {
                 };
                 let unit = edit.unit;
                 ui.label(field_label);
-                let response = ui.add(
-                    egui::TextEdit::singleline(edit.size_text_mut()).desired_width(140.0).hint_text(units::edit_label(default_nm, unit)),
-                );
+                let response =
+                    ui.add(egui::TextEdit::singleline(edit.size_text_mut()).desired_width(140.0).hint_text(units::edit_label(default_nm, unit)));
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, a11y_label));
                 automation::publish(ui, &response, format!("{scope}:distance"));
                 if !edit.focused {
