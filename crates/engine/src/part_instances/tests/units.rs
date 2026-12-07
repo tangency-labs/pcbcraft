@@ -51,7 +51,8 @@ fn all_units_place_in_one_undo_step_and_report_their_symbols() {
     let (mut session, params) = amplifier();
     let before = session.revision();
     let reply = place(&mut session, &params, json!({"units":"all","x_nm":2_540_000,"y_nm":5_080_000})).unwrap();
-    assert_eq!(session.revision(), before + 1);
+    // The revision moves past the new objects' IDs, so it can rise by more than one; Undo below checks the single step.
+    assert!(session.revision() > before);
     let placed = &reply["placed_part"];
     let project = session.project().unwrap();
     assert_eq!(project.components().count(), 1);
