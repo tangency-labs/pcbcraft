@@ -1674,21 +1674,19 @@ fn deferred_reply(answer: Value, deadline: Instant, command: Option<&str>, wait:
 }
 
 /// Reserve expanded request capacity after authentication and before accepting its body.
+/// Returns the permit, the body's declared byte count and whether the body asked for inline
+/// timing: a timed MCP client puts that flag in the body, because the header must keep exactly
+/// the two members older editors accept.
 fn receive_setup_upload(
     peer: &mut craft_control::loopback::Connection,
     body: &mut Value,
-    timed: bool,
-) -> Result<(Option<SetupUploadPermit>, usize, u64), Failure> {
-    let Some(upload) = Upload::from_header(body)? else { return Ok((None, 0, 0)) };
+) -> Result<(Option<SetupUploadPermit>, usize, bool), Failure> {
+    let Some(upload) = Upload::from_header(body)? else { return Ok((None, 0, false)) };
     let permit = SetupUploadPermit::acquire()?;
-    if timed {
-        let (received, bytes, upload_ns) = upload.receive_timed(peer)?;
-        *body = received;
-        Ok((Some(permit), bytes, upload_ns))
-    } else {
-        *body = upload.receive(peer)?;
-        Ok((Some(permit), 0, 0))
-    }
+    let bytes = upload.bytes();
+    *body = upload.receive(peer)?;
+    let requested_timing = body.as_object_mut().and_then(|fields| fields.remove(WIRE_TIMING_KEY)) == Some(Value::Bool(true));
+    Ok((Some(permit), bytes, requested_timing))
 }
 
 /// Send a live reply back to the peer, attaching inline editor phase timings when requested or
@@ -1725,7 +1723,24 @@ fn send_live_reply(
         Err(_) => (0, 0, 0),
     };
     let total_ns = elapsed_ns(peer_started);
-    let details = PhaseDetails {
+    let details = editor_details(editor_timing, send_ns, serialize_extra_ns);
+    sink.record(&CallRecord::new(
+        method.to_owned(),
+        None,
+        command.map(str::to_owned),
+        SessionKind::LiveEditor,
+        ok,
+        total_ns,
+        details,
+        request_bytes,
+        reply_bytes,
+    ));
+}
+
+/// The editor's own phases for a direct [`CallRecord`], with the reply's socket write and any
+/// extra serialization measured by the socket worker.
+fn editor_details(editor_timing: EditorTiming, send_ns: u64, serialize_extra_ns: u64) -> PhaseDetails {
+    PhaseDetails {
         authenticate_ns: editor_timing.authenticate_ns,
         send_ns,
         editor_dispatch_ns: editor_timing.editor_dispatch_ns,
@@ -1737,17 +1752,36 @@ fn send_live_reply(
         reply_size_check_ns: editor_timing.reply_size_check_ns,
         serialize_ns: editor_timing.serialize_ns.saturating_add(serialize_extra_ns),
         ..PhaseDetails::default()
-    };
+    }
+}
+
+/// Record an authenticated direct request that ends without a reply (it outlived its wait, the
+/// peer closed, the editor dropped it, the endpoint stopped or was replaced) as one failed
+/// [`CallRecord`] with `reply_bytes` 0. A request that asked for inline timing is recorded by
+/// its MCP client instead, which reports the lost reply itself.
+fn record_unanswered(
+    client_requested_timing: bool,
+    timing_sink: Option<&TimingSink>,
+    editor_timing: EditorTiming,
+    peer_started: Instant,
+    method: &str,
+    command: Option<&str>,
+    request_bytes: usize,
+) {
+    if client_requested_timing {
+        return;
+    }
+    let Some(sink) = timing_sink else { return };
     sink.record(&CallRecord::new(
         method.to_owned(),
         None,
         command.map(str::to_owned),
         SessionKind::LiveEditor,
-        ok,
-        total_ns,
-        details,
+        false,
+        elapsed_ns(peer_started),
+        editor_details(editor_timing, 0, 0),
         request_bytes,
-        reply_bytes,
+        0,
     ));
 }
 
@@ -1774,19 +1808,33 @@ fn serve_peer(
     let Ok((mut body, auth_timing)) = peer.authenticate_timed(token) else {
         return;
     };
-    let client_requested_timing = body.as_object_mut().and_then(|fields| fields.remove(WIRE_TIMING_KEY)) == Some(Value::Bool(true));
-    let timed = client_requested_timing || timing_sink.is_some();
+    let mut client_requested_timing = body.as_object_mut().and_then(|fields| fields.remove(WIRE_TIMING_KEY)) == Some(Value::Bool(true));
+    let mut timed = client_requested_timing || timing_sink.is_some();
     let mut authenticate_ns = if timed { elapsed_ns(peer_started) } else { 0 };
     let mut request_bytes = auth_timing.bytes;
     // Authentication anchors this exchange even while a separate body is in flight.
     let authenticated_generation = generation.load(Ordering::Acquire);
     if stop.load(Ordering::Acquire) {
+        record_unanswered(
+            client_requested_timing,
+            timing_sink,
+            EditorTiming { authenticate_ns, ..EditorTiming::default() },
+            peer_started,
+            body["method"].as_str().unwrap_or("<unknown>"),
+            body["params"]["command"].as_str(),
+            request_bytes,
+        );
         return;
     }
-    let setup = match receive_setup_upload(&mut peer, &mut body, timed) {
-        Ok((setup, extra_bytes, upload_ns)) => {
-            request_bytes = request_bytes.saturating_add(extra_bytes);
-            authenticate_ns = authenticate_ns.saturating_add(upload_ns);
+    let setup = match receive_setup_upload(&mut peer, &mut body) {
+        Ok((setup, extra_bytes, body_requested_timing)) => {
+            if setup.is_some() {
+                client_requested_timing |= body_requested_timing;
+                timed = client_requested_timing || timing_sink.is_some();
+                request_bytes = request_bytes.saturating_add(extra_bytes);
+                // Authentication and the body transfer, which only an upload has.
+                authenticate_ns = if timed { elapsed_ns(peer_started) } else { 0 };
+            }
             setup
         }
         Err(failure) => {
@@ -1811,6 +1859,15 @@ fn serve_peer(
             || authenticated_generation != generation.load(Ordering::Acquire)
             || peer.peer_closed_or_pending_input().unwrap_or(true))
     {
+        record_unanswered(
+            client_requested_timing,
+            timing_sink,
+            EditorTiming { authenticate_ns, ..EditorTiming::default() },
+            peer_started,
+            body["method"].as_str().unwrap_or("<unknown>"),
+            body["params"]["command"].as_str(),
+            request_bytes,
+        );
         return;
     }
     let dispatch_start = timed.then(Instant::now);
@@ -1868,6 +1925,7 @@ fn serve_peer(
         return;
     }
     ctx.request_repaint();
+    let mut answered = false;
     while !stop.load(Ordering::Acquire) {
         if (staged && authenticated_generation != generation.load(Ordering::Acquire)) || peer.peer_closed_or_pending_input().unwrap_or(true) {
             break;
@@ -1893,6 +1951,7 @@ fn serve_peer(
                     command.as_deref(),
                     request_bytes,
                 );
+                answered = true;
             }
             break;
         };
@@ -1913,11 +1972,17 @@ fn serve_peer(
                     command.as_deref(),
                     request_bytes,
                 );
+                answered = true;
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    if !answered && let Some(timing) = &request_timing {
+        // Closed without a reply: still one record, so abandoned and expired requests count.
+        let editor_timing = timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+        record_unanswered(client_requested_timing, timing_sink, editor_timing, peer_started, &method, command.as_deref(), request_bytes);
     }
     authority.cancel();
     authority.retire_queued_setup();
@@ -3762,6 +3827,7 @@ mod timing_tests {
             assert!(record.request_bytes > 0, "{record:?}");
             assert!(record.reply_bytes > 0, "{record:?}");
             assert!(record.phases.sum() <= record.total_ns, "phases {} > total {} in {record:?}", record.phases.sum(), record.total_ns);
+            assert_eq!(record.clamped_ns, 0, "measured phases overlapped or were counted twice: {record:?}");
             let serialized = serde_json::to_value(record).unwrap();
             let phases = serialized["phases"].as_object().unwrap();
             for key in ["transport_ns", "dispatch_ns", "command_execution_ns", "response_preparation_ns"] {
@@ -3847,6 +3913,55 @@ mod timing_tests {
             assert!(record.request_bytes > 0);
             assert!(record.reply_bytes > 0);
             assert!(record.phases.sum() <= record.total_ns);
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
         }
+    }
+
+    /// Wait until `captured` holds `count` records, then return them.
+    fn wait_for_records(captured: &Arc<Mutex<Vec<CallRecord>>>, count: usize) -> Vec<CallRecord> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let records = captured.lock().unwrap().clone();
+            if records.len() >= count {
+                return records;
+            }
+            assert!(Instant::now() < deadline, "expected {count} timing records, got {records:?}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A direct request that ends without a reply still writes one failed `LiveEditor` record
+    /// with no reply bytes: when it outlives its wait, and when the editor drops it unanswered.
+    #[test]
+    fn direct_live_editor_requests_closed_without_a_reply_are_recorded() {
+        let waits = Waits { command: Duration::from_millis(200), deferred: Duration::from_secs(1) };
+        let (sink, captured) = TimingSink::memory();
+        let endpoint = LiveControl::start_with_waits_and_timing(&egui::Context::default(), waits, Some(sink)).unwrap();
+        let inspect = json!({"method": "project.inspect", "params": {}});
+
+        // Outlives its wait: the editor holds it, the socket closes without a reply.
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, inspect.clone(), Duration::from_secs(10)).unwrap();
+        let held = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(client.receive(4096).map_or(true, |reply| reply.is_none()), "an expired ordinary request closes without a reply");
+        let records = wait_for_records(&captured, 1);
+        drop(held);
+
+        // Dropped by the editor without an answer.
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, inspect, Duration::from_secs(10)).unwrap();
+        drop(endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(client.receive(4096).map_or(true, |reply| reply.is_none()), "a dropped request closes without a reply");
+        let records = [records, wait_for_records(&captured, 2)[1..].to_vec()].concat();
+
+        assert_eq!(records.len(), 2, "{records:?}");
+        for record in &records {
+            assert_eq!(record.session, SessionKind::LiveEditor);
+            assert_eq!(record.method, "project.inspect");
+            assert!(!record.ok, "{record:?}");
+            assert!(record.request_bytes > 0, "{record:?}");
+            assert_eq!(record.reply_bytes, 0, "{record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
+        }
+        assert!(records[0].total_ns >= duration_ns(waits.command), "the expired request was held for its wait: {:?}", records[0]);
     }
 }

@@ -202,8 +202,9 @@ impl Remote {
         let mut details = PhaseDetails::default();
         let method = if method == "engine.execute" && !params["version"].is_null() { VERSIONED_EXECUTE } else { method };
         let request = json!({"method": method, "params": params});
-        let timing_overhead = b",\"_timing\":true".len();
-        let (mut first, upload) = match setup_upload::payload(&request, self.token.secret().len().saturating_add(timing_overhead)) {
+        // Choose between the single frame and the Board Setup upload exactly as the untimed
+        // path does: the timing flag never moves the upload threshold or its refusals.
+        let (mut first, upload) = match setup_upload::payload(&request, self.token.secret().len()) {
             Ok(Some((header, bytes))) => (header, Some(bytes)),
             Ok(None) => (request, None),
             Err(error) => {
@@ -211,15 +212,25 @@ impl Remote {
                 return Err(error);
             }
         };
-        // Attach the timing opt-in flag when it fits the authenticated first-frame budget.
-        let estimated_len = serde_json::to_vec(&first).map_or(AUTH_LIMIT, |encoded| encoded.len());
-        let auth_budget =
-            estimated_len.saturating_add(b",\"token\":\"\"".len()).saturating_add(self.token.secret().len()).saturating_add(timing_overhead);
-        if auth_budget <= AUTH_LIMIT
-            && let Some(fields) = first.as_object_mut()
-        {
-            fields.insert(WIRE_TIMING_KEY.to_owned(), Value::Bool(true));
-        }
+        let upload = match upload {
+            // The upload header stays the exact two-member header older editors require; the
+            // opt-in flag rides in the body when it still fits the body limit.
+            Some(bytes) => Some(setup_upload::with_timing_flag(&mut first, bytes)),
+            None => {
+                // Attach the timing opt-in flag only when it fits the authenticated first-frame budget.
+                let estimated_len = serde_json::to_vec(&first).map_or(AUTH_LIMIT, |encoded| encoded.len());
+                let auth_budget = estimated_len
+                    .saturating_add(b",\"token\":\"\"".len())
+                    .saturating_add(self.token.secret().len())
+                    .saturating_add(TIMING_FLAG_BYTES);
+                if auth_budget <= AUTH_LIMIT
+                    && let Some(fields) = first.as_object_mut()
+                {
+                    fields.insert(WIRE_TIMING_KEY.to_owned(), Value::Bool(true));
+                }
+                None
+            }
+        };
         let mut peer = match Connection::connect_timed(self.port, &self.token, first, self.wait) {
             Ok((peer, connect)) => {
                 details.connect_ns = details.connect_ns.saturating_add(connect.connect_ns);
@@ -260,10 +271,20 @@ impl Remote {
             }
         };
         let mut reply = reply;
-        let editor_timing = reply
-            .as_object_mut()
-            .and_then(|fields| fields.remove(WIRE_TIMING_KEY))
-            .and_then(|value| serde_json::from_value::<EditorTiming>(value).ok());
+        let check_start = Instant::now();
+        let wire_timing = reply.as_object_mut().and_then(|fields| fields.remove(WIRE_TIMING_KEY));
+        // The untimed client refuses any frame over MAX_REPLY_BYTES. Apply the same limit to
+        // the frame the editor would have sent without the timing member it added.
+        let has_other_members = reply.as_object().is_some_and(|fields| !fields.is_empty());
+        let timing_member = wire_timing.as_ref().map_or(0, |value| timing_member_bytes(value, has_other_members));
+        let oversized = recv_timing.bytes.saturating_sub(timing_member) > MAX_REPLY_BYTES;
+        details.reply_size_check_ns = details.reply_size_check_ns.saturating_add(elapsed_ns(check_start));
+        if oversized {
+            details.receive_ns = details.receive_ns.saturating_add(recv_timing.read_ns).saturating_add(recv_timing.parse_ns);
+            self.last_timing = Some(details);
+            return Err(Failure::new(ErrorCode::NoReply, format!("{LOST_REPLY} (control frame is too large)")));
+        }
+        let editor_timing = wire_timing.and_then(|value| serde_json::from_value::<EditorTiming>(value).ok());
         match editor_timing {
             Some(editor_timing) => editor_timing.merge_into_live(&mut details, recv_timing.read_ns, recv_timing.parse_ns),
             None => {
@@ -277,6 +298,18 @@ impl Remote {
             _ => Err(Failure::new(ErrorCode::NoReply, "Invalid reply from the PCBCraft editor")),
         }
     }
+}
+
+/// Bytes the `,"_timing":true` opt-in member adds to a serialized request object.
+const TIMING_FLAG_BYTES: usize = b",\"_timing\":true".len();
+
+/// Bytes the editor's `"_timing":{...}` member added to a compact reply frame: its key, its
+/// value as re-encoded here and the separating comma when the reply has other members.
+/// Re-encoding a value decoded from compact serde_json output gives the same length, and never a
+/// longer one, so the stripped size is never underestimated.
+fn timing_member_bytes(value: &Value, has_other_members: bool) -> usize {
+    let value_bytes = serde_json::to_vec(value).map_or(0, |encoded| encoded.len());
+    b"\"_timing\":".len().saturating_add(value_bytes).saturating_add(usize::from(has_other_members))
 }
 
 fn read_credential_file(path: &Path, kind: &str) -> Result<String, String> {

@@ -57,12 +57,9 @@ impl Upload {
         Ok(body)
     }
 
-    /// Like [`Self::receive`], returning `(body, bytes, elapsed_ns)` for live timing records.
-    pub fn receive_timed(self, peer: &mut Connection) -> Result<(Value, usize, u64), Failure> {
-        let started = Instant::now();
-        let bytes = self.bytes;
-        let body = self.receive(peer)?;
-        Ok((body, bytes, elapsed_ns(started)))
+    /// The declared body size in bytes, excluding its LF, for live timing records.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -85,6 +82,23 @@ pub(super) fn payload(body: &Value, secret_len: usize) -> Result<Option<(Value, 
     }
     let header = json!({"method":METHOD,"params":{"command":command,"bytes":bytes.len()}});
     Ok(Some((header, bytes)))
+}
+
+/// Ask for inline editor timing inside the upload body, never in the header: older editors
+/// refuse a header with any member beyond `method` and `params`, but ignore an unknown body
+/// member. The flag is added only while the body stays within [`MAX_BODY_BYTES`], and the
+/// header's declared byte count follows the body. `payload` already chose the upload path and
+/// its refusals from the unflagged request, so this never changes which requests succeed.
+pub(super) fn with_timing_flag(header: &mut Value, mut bytes: Vec<u8>) -> Vec<u8> {
+    let flag = format!(",\"{}\":true}}", crate::timing::WIRE_TIMING_KEY);
+    let fits = bytes.len().saturating_sub(1).saturating_add(flag.len()) <= MAX_BODY_BYTES;
+    // `payload` serialized a non-empty object, so the body ends with its closing brace.
+    if fits && bytes.len() > 2 && bytes.last() == Some(&b'}') {
+        bytes.pop();
+        bytes.extend_from_slice(flag.as_bytes());
+        header["params"]["bytes"] = bytes.len().into();
+    }
+    bytes
 }
 
 /// Wait for the explicit reservation before sending a body. Never retry with another method:

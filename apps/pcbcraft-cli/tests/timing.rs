@@ -65,4 +65,6 @@ fn cli_mcp_timing_env_and_timing_summary_subcommand() {
     assert!(summary_text.contains("response_preparation"), "{summary_text}");
     assert!(summary_text.contains("inspect_project"), "{summary_text}");
     assert!(summary_text.contains("list_commands"), "{summary_text}");
+    // No call's measured phases exceeded its total, so nothing was scaled to fit.
+    assert!(!summary_text.contains("Clamped"), "{summary_text}");
 }

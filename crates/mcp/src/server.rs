@@ -266,11 +266,17 @@ impl Server {
         if self.timing.is_some() {
             return self.serve_timed(input, output);
         }
+        self.serve_untimed(input, output)
+    }
+
+    /// The serving loop with timing off: no clock reads and no timing checks per call. It is
+    /// also the baseline the off-cost test compares [`Self::serve`] against.
+    pub(crate) fn serve_untimed(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
         while let Some(frame) = read_frame(&mut input, MAX_LINE)? {
             let reply = match frame {
                 Frame::Oversized => Some(error(Value::Null, INVALID_REQUEST, "request too large").to_string()),
                 Frame::Message(line) => match String::from_utf8(line) {
-                    Ok(line) => self.handle_line(&line),
+                    Ok(line) => self.handle_line_untimed(&line),
                     Err(_) => Some(error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string()),
                 },
             };
@@ -288,6 +294,11 @@ impl Server {
             let started = Instant::now();
             return self.handle_line_timed(line, started, 0, None).ok().flatten();
         }
+        self.handle_line_untimed(line)
+    }
+
+    /// [`Self::handle_line`] with timing off.
+    fn handle_line_untimed(&mut self, line: &str) -> Option<String> {
         // Check the raw input before trimming: a huge whitespace prefix is still a huge line.
         if line.len() > MAX_LINE {
             return Some(error(Value::Null, INVALID_REQUEST, "request too large").to_string());

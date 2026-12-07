@@ -521,6 +521,13 @@ Each completed call appends one JSON object with:
   `deferred_queue_wait_ns` and `deferred_run_ns` values for deferred background
   jobs (`pcb.check_design`, prepared copper edits, footprint revisions, pair
   edits, `schematic.complete_packages` and `ui.screenshot`).
+- `clamped_ns`: nanoseconds by which the measured sub-phases exceeded
+  `total_ns` and were scaled down to fit. Phases are disjoint, so this is 0
+  unless two of them overlapped; `timing-summary` reports any such calls.
+
+A direct request to the editor that ends without a reply (it outlived its wait,
+the client closed, or the editor stopped) is still recorded once, with `ok`
+false and `reply_bytes` 0.
 
 Summarize a recorded run into per-method/command and per-phase call counts and
 totals with:

@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use pcbcraft_engine::{Project, Session, SessionScope};
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Backend, Headless, Server, TIMING_ENV, TimingSink,
-    timing::{CallRecord, PhaseDetails, SessionKind, format_summary, summarize_file, summarize_jsonl},
+    timing::{CallRecord, EditorTiming, PhaseDetails, SessionKind, WIRE_TIMING_KEY, format_summary, summarize_file, summarize_jsonl},
 };
 
 /// Guard that deletes a temporary test file when dropped.
@@ -95,6 +95,8 @@ fn headless_timing_records_every_phase_and_preserves_exact_outputs() {
         assert!(record.request_bytes > 0, "{record:?}");
         assert!(record.reply_bytes > 0, "{record:?}");
         assert!(record.phases.sum() <= record.total_ns, "phases {} exceeded total {} in {record:?}", record.phases.sum(), record.total_ns);
+        // The raw measured phases fit the total too: nothing was scaled down to pass.
+        assert_eq!(record.clamped_ns, 0, "measured phases overlapped or were counted twice: {record:?}");
         let serialized = serde_json::to_value(record).unwrap();
         let phases = serialized["phases"].as_object().unwrap();
         for key in ["transport_ns", "dispatch_ns", "command_execution_ns", "response_preparation_ns"] {
@@ -122,30 +124,68 @@ fn headless_timing_records_every_phase_and_preserves_exact_outputs() {
     assert!(!failed_call.ok);
 }
 
-/// Timing is off by default: when unset/off nothing is written, the backend records no phase
-/// timing, and the untimed path has negligible overhead.
+/// Timing is off by default: nothing is recorded, the backend keeps no phase timing, and the
+/// off path costs no more than the untimed code it wraps. The baselines are the untimed loop
+/// (`serve_untimed`) and the untimed backend call (`call_untimed`), which contain no timing
+/// code; `serve` and `Backend::call` with timing off add only one branch around them. Each side
+/// takes the fastest of several interleaved rounds, so scheduler noise cannot fail the test,
+/// while a clock read, an allocation or a record per call would.
 #[test]
 fn timing_is_off_by_default_records_nothing_and_has_negligible_overhead() {
+    assert_eq!(TIMING_ENV, "PCBCRAFT_MCP_TIMING");
     let mut headless = Headless::default();
     let _ = headless.call("project.inspect", json!({}));
     assert!(headless.take_timing().is_none(), "untimed headless backend must not allocate or record timing");
 
+    const CALLS: usize = 2000;
+    const ROUNDS: usize = 7;
     let mut input = String::new();
-    let count = 200;
-    for id in 1..=count {
-        input.push_str(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n"));
+    for id in 1..=CALLS {
+        if id % 2 == 0 {
+            input.push_str(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n"));
+        } else {
+            input.push_str(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"inspect_project\",\"arguments\":{{}}}}}}\n"
+            ));
+        }
     }
-    let started = Instant::now();
-    let mut output = Vec::new();
-    Server::new(Box::new(Headless::default())).serve(Cursor::new(input), &mut output).unwrap();
-    let elapsed = started.elapsed();
+    let fastest = |best: &mut Duration, run: &mut dyn FnMut()| {
+        let started = Instant::now();
+        run();
+        *best = (*best).min(started.elapsed());
+    };
 
-    let lines: Vec<&str> = std::str::from_utf8(&output).unwrap().lines().collect();
-    assert_eq!(lines.len(), count);
-    // 200 untimed JSON-RPC ping calls should complete in a few milliseconds (generous 2 s cap
-    // avoids flakiness on heavily loaded CI runners while catching accidental I/O or lock waits).
-    assert!(elapsed.as_secs_f64() < 2.0, "untimed MCP path took unexpectedly long: {elapsed:?}");
-    assert_eq!(TIMING_ENV, "PCBCRAFT_MCP_TIMING");
+    let (mut off, mut baseline) = (Duration::MAX, Duration::MAX);
+    for _ in 0..ROUNDS {
+        let (mut off_output, mut baseline_output) = (Vec::new(), Vec::new());
+        fastest(&mut off, &mut || Server::new(Box::new(Headless::default())).serve(Cursor::new(&input), &mut off_output).unwrap());
+        fastest(&mut baseline, &mut || {
+            Server::new(Box::new(Headless::default())).serve_untimed(Cursor::new(&input), &mut baseline_output).unwrap();
+        });
+        assert_eq!(off_output, baseline_output);
+        assert_eq!(std::str::from_utf8(&off_output).unwrap().lines().count(), CALLS);
+    }
+    assert!(off <= baseline + baseline / 4 + Duration::from_millis(2), "timing off took {off:?} for {CALLS} calls; untimed baseline {baseline:?}");
+
+    let (mut off, mut baseline) = (Duration::MAX, Duration::MAX);
+    let mut backend = Headless::default();
+    for _ in 0..ROUNDS {
+        fastest(&mut off, &mut || {
+            for _ in 0..CALLS {
+                let _ = backend.call("project.inspect", json!({}));
+            }
+        });
+        fastest(&mut baseline, &mut || {
+            for _ in 0..CALLS {
+                let _ = backend.call_untimed("project.inspect", json!({}));
+            }
+        });
+    }
+    assert!(backend.take_timing().is_none());
+    assert!(
+        off <= baseline + baseline / 4 + Duration::from_millis(2),
+        "backend calls with timing off took {off:?} for {CALLS} calls; untimed baseline {baseline:?}"
+    );
 }
 
 /// JSONL file persistence and per-run summary aggregation count calls, errors, bytes, and per-phase
@@ -163,6 +203,7 @@ fn jsonl_file_and_summary_aggregate_methods_commands_and_phases() {
     assert!(summary.request_bytes > 0);
     assert!(summary.reply_bytes > 0);
     assert!(summary.phases.sum() <= summary.total_ns);
+    assert_eq!((summary.clamped_calls, summary.clamped_ns), (0, 0));
     assert_eq!(summary.by_method.get("initialize").unwrap().calls, 1);
     assert_eq!(summary.by_method.get("list_commands").unwrap().calls, 1);
     assert_eq!(summary.by_method.get("schematic.place_resistor").unwrap().calls, 2);
@@ -182,14 +223,205 @@ fn jsonl_file_and_summary_aggregate_methods_commands_and_phases() {
     assert_eq!(empty.total_calls, 0);
 }
 
-/// Even if sub-phase timers slightly exceed wall-clock total (for example due to concurrent
-/// measurement or rounding), [`CallRecord::new`] bounds the four phase totals to `total_ns`.
+/// Overlapping or double-counted sub-phases are never hidden: [`CallRecord::new`] keeps the
+/// phases within `total_ns` but reports how much it trimmed, and the summary counts those calls.
 #[test]
-fn call_record_bounds_phase_sum_to_total_ns() {
+fn call_record_reports_phases_that_exceed_the_total() {
     let details =
         PhaseDetails { stdio_read_ns: 400, stdio_write_ns: 400, parse_ns: 400, execute_ns: 400, serialize_ns: 400, ..PhaseDetails::default() };
     let record =
         CallRecord::new("tools/call".into(), Some("execute".into()), Some("project.new".into()), SessionKind::Headless, true, 1000, details, 10, 20);
     assert!(record.phases.sum() <= record.total_ns, "phases {} > total {}", record.phases.sum(), record.total_ns);
     assert!(record.phases.sum() > 0);
+    assert_eq!(record.clamped_ns, 1000, "2000 ns of measured phases in a 1000 ns call");
+
+    let fitting = CallRecord::new("ping".into(), None, None, SessionKind::Headless, true, 2000, details, 10, 20);
+    assert_eq!(fitting.clamped_ns, 0);
+    assert_eq!(fitting.details, details, "phases that fit are recorded unchanged");
+
+    let mut summary = crate::timing::Summary::default();
+    summary.add(&record);
+    summary.add(&fitting);
+    assert_eq!((summary.clamped_calls, summary.clamped_ns), (1, 1000));
+    assert!(format_summary(&summary).contains("Clamped: 1 calls"));
+    // Records written before the field existed still read.
+    let mut old = serde_json::to_value(&fitting).unwrap();
+    old.as_object_mut().unwrap().remove("clamped_ns");
+    assert_eq!(serde_json::from_value::<CallRecord>(old).unwrap().clamped_ns, 0);
+}
+
+/// A live call keeps the editor's phases as measured; only the editor's authentication window,
+/// which overlaps the client's own connect and send, is trimmed. Editor phases longer than the
+/// client's wait are not scaled away but surface as `clamped_ns` on the record.
+#[test]
+fn live_merge_keeps_editor_phases_and_exposes_overlap() {
+    let editor = EditorTiming { authenticate_ns: 300, editor_dispatch_ns: 100, ui_wait_ns: 100, execute_ns: 400, serialize_ns: 100, ..EditorTiming::default() };
+    let mut details = PhaseDetails { connect_ns: 50, send_ns: 50, ..PhaseDetails::default() };
+    editor.merge_into_live(&mut details, 1000, 20);
+    assert_eq!((details.editor_dispatch_ns, details.ui_wait_ns, details.execute_ns, details.serialize_ns), (100, 100, 400, 100));
+    assert_eq!(details.authenticate_ns, 300);
+    assert_eq!(details.receive_ns, 1000 - 1000 + 20);
+    let record = CallRecord::new("tools/call".into(), None, None, SessionKind::Live, true, 1200, details, 1, 1);
+    assert_eq!(record.clamped_ns, 0);
+
+    // The editor's authentication overlaps the client's send: trimmed to the room left.
+    let mut details = PhaseDetails::default();
+    EditorTiming { authenticate_ns: 900, execute_ns: 600, ..EditorTiming::default() }.merge_into_live(&mut details, 1000, 0);
+    assert_eq!((details.authenticate_ns, details.execute_ns, details.receive_ns), (400, 600, 0));
+
+    // Editor work longer than the client waited is a measurement error, kept visible.
+    let mut details = PhaseDetails::default();
+    EditorTiming { execute_ns: 1500, ..EditorTiming::default() }.merge_into_live(&mut details, 1000, 0);
+    assert_eq!(details.execute_ns, 1500, "editor phases are not scaled");
+    let record = CallRecord::new("tools/call".into(), None, None, SessionKind::Live, true, 1000, details, 1, 1);
+    assert_eq!(record.clamped_ns, 500);
+}
+
+/// Accept one loopback connection from a live client, hand it to `editor`, and run `client`
+/// against the port. The synthetic editor reads frames with the real framing code.
+fn with_synthetic_editor<T: Send, R>(
+    editor: impl FnOnce(std::io::BufReader<std::net::TcpStream>) -> T + Send,
+    client: impl FnOnce(u16) -> R,
+) -> (T, R) {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no request reached the synthetic editor");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("could not accept the synthetic request: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            editor(std::io::BufReader::new(socket))
+        });
+        let result = client(port);
+        (peer.join().unwrap(), result)
+    })
+}
+
+/// Read one frame of at most `limit` bytes as JSON, with its byte count.
+fn read_json(reader: &mut std::io::BufReader<std::net::TcpStream>, limit: usize) -> (Value, usize) {
+    let craft_control::Frame::Message(bytes) = craft_control::read_frame(reader, limit).unwrap().unwrap() else {
+        panic!("frame over {limit} bytes")
+    };
+    (serde_json::from_slice(&bytes).unwrap(), bytes.len())
+}
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn remote(port: u16, timed: bool) -> crate::live::Remote {
+    let mut remote = crate::live::Remote::new(port, TOKEN).unwrap();
+    remote.set_timing_enabled(timed);
+    remote
+}
+
+/// A Board Setup request that fits the single authenticated frame untimed stays on that path
+/// timed, even when the timing flag no longer fits: the flag is dropped, never the request moved
+/// to the upload path (which would refuse it for lacking `inspect: false`).
+#[test]
+fn timed_live_requests_keep_the_untimed_board_setup_threshold() {
+    use craft_control::loopback::AUTH_LIMIT;
+    let request = |padding: usize| json!({"command":pcbcraft_engine::SET_BOARD_SETUP,"params":{"padding":"x".repeat(padding)}});
+    let frame = |padding: usize| {
+        serde_json::to_vec(&json!({"method":"engine.execute","params":request(padding)})).unwrap().len() + b",\"token\":\"\"".len() + TOKEN.len()
+    };
+    // Five bytes below the limit: room for the request, not for `,"_timing":true`.
+    let padding = AUTH_LIMIT - 5 - frame(0);
+    assert_eq!(frame(padding), AUTH_LIMIT - 5);
+    let mut seen = Vec::new();
+    for timed in [false, true] {
+        let (first, result) = with_synthetic_editor(
+            |mut reader| {
+                let (first, _) = read_json(&mut reader, AUTH_LIMIT);
+                std::io::Write::write_all(reader.get_mut(), b"{\"result\":{\"revision\":4}}\n").unwrap();
+                first
+            },
+            |port| remote(port, timed).execute(request(padding)),
+        );
+        assert_eq!(result.unwrap().0, json!({"revision":4}), "timed={timed}");
+        assert_eq!(first["method"], "engine.execute", "timed={timed}");
+        assert!(first.get(WIRE_TIMING_KEY).is_none(), "the flag must not push the request over the limit");
+        seen.push(first);
+    }
+    assert_eq!(seen[0], seen[1], "timing must not change the request the editor receives");
+}
+
+/// A large Board Setup upload keeps the exact two-member header older editors require; a timed
+/// client asks for editor timing in the body instead, with the declared size matching it.
+#[test]
+fn timed_board_setup_uploads_keep_the_two_member_header() {
+    use craft_control::loopback::AUTH_LIMIT;
+    let request = json!({"command":pcbcraft_engine::SET_BOARD_SETUP,"params":{"padding":"x".repeat(AUTH_LIMIT)},"inspect":false});
+    let mut bodies = Vec::new();
+    for timed in [false, true] {
+        let (body, result) = with_synthetic_editor(
+            |mut reader| {
+                let (header, _) = read_json(&mut reader, AUTH_LIMIT);
+                let members: Vec<&String> = header.as_object().unwrap().keys().filter(|key| *key != "token").collect();
+                assert_eq!(members.len(), 2, "header {header}");
+                assert_eq!(header["method"], "transport.board_setup_v1");
+                let declared = header["params"]["bytes"].as_u64().unwrap() as usize;
+                std::io::Write::write_all(reader.get_mut(), b"{\"upload\":\"board_setup_v1\"}\n").unwrap();
+                let (body, bytes) = read_json(&mut reader, 16 << 20);
+                assert_eq!(bytes, declared, "the declared size must match the body");
+                std::io::Write::write_all(reader.get_mut(), b"{\"result\":{\"revision\":9}}\n").unwrap();
+                body
+            },
+            |port| remote(port, timed).execute(request.clone()),
+        );
+        assert_eq!(result.unwrap().0, json!({"revision":9}), "timed={timed}");
+        assert_eq!(body.get(WIRE_TIMING_KEY), timed.then_some(&Value::Bool(true)), "timed={timed}");
+        bodies.push(body);
+    }
+    bodies[1].as_object_mut().unwrap().remove(WIRE_TIMING_KEY);
+    assert_eq!(bodies[0], bodies[1], "apart from the flag the body is the untimed body");
+}
+
+/// The timed client applies the untimed reply limit to the frame without the editor's timing
+/// member: a reply the untimed client refuses is refused the same way, one at the limit passes.
+#[test]
+fn timed_live_replies_keep_the_untimed_size_limit() {
+    use crate::live::MAX_REPLY_BYTES;
+    let envelope = b"{\"result\":\"\"}".len();
+    let timing = serde_json::to_value(EditorTiming { execute_ns: 12_345, ..EditorTiming::default() }).unwrap();
+    for excess in [0, 1] {
+        let mut outcomes = Vec::new();
+        for timed in [false, true] {
+            let mut reply = json!({"result":"x".repeat(MAX_REPLY_BYTES - envelope + excess)});
+            assert_eq!(serde_json::to_vec(&reply).unwrap().len(), MAX_REPLY_BYTES + excess);
+            if timed {
+                reply.as_object_mut().unwrap().insert(WIRE_TIMING_KEY.to_owned(), timing.clone());
+            }
+            let mut frame = serde_json::to_vec(&reply).unwrap();
+            frame.push(b'\n');
+            let ((), result) = with_synthetic_editor(
+                |mut reader| {
+                    let _ = read_json(&mut reader, 1 << 16);
+                    // The client may stop reading an oversized frame and close.
+                    let _ = std::io::Write::write_all(reader.get_mut(), &frame);
+                },
+                |port| remote(port, timed).call("project.inspect", json!({})).map(|value| value.as_str().map(str::len)),
+            );
+            outcomes.push(result.map_err(|failure| failure.to_json()));
+        }
+        assert_eq!(outcomes[0], outcomes[1], "excess={excess}");
+        if excess == 0 {
+            assert_eq!(outcomes[0], Ok(Some(MAX_REPLY_BYTES - envelope)));
+        } else {
+            let failure = outcomes[0].clone().unwrap_err();
+            assert_eq!(failure["code"], "no_reply");
+            assert!(failure["message"].as_str().unwrap().ends_with("(control frame is too large)"), "{failure}");
+        }
+    }
 }

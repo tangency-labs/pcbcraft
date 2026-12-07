@@ -461,8 +461,9 @@ impl Backend for Headless {
 }
 
 impl Headless {
-    /// Execute a backend call with zero timing overhead when timing is off.
-    fn call_untimed(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+    /// Execute a backend call with zero timing overhead when timing is off. It is also the
+    /// baseline the off-cost test compares [`Backend::call`] against.
+    pub(crate) fn call_untimed(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         if method == "engine.commands" {
             let mut commands = describe_engine_commands(self.deprecations);
             if self.save.is_some() {

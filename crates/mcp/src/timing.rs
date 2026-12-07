@@ -158,12 +158,14 @@ impl PhaseDetails {
         self.serialize_ns = self.serialize_ns.saturating_add(other.serialize_ns);
     }
 
-    /// Scale all fields down proportionally if their sum ever exceeds `budget_ns` due to
-    /// cross-thread clock overlap, preserving the `phases.sum() <= total_ns` invariant.
-    pub fn clamp_to_budget(&mut self, budget_ns: u64) {
+    /// Scale all fields down proportionally if their sum ever exceeds `budget_ns`, and return
+    /// the nanoseconds trimmed (0 when the sum already fits). Measured phases are disjoint, so a
+    /// nonzero result means overlapping or double-counted phases; [`CallRecord::new`] reports it
+    /// as [`CallRecord::clamped_ns`] rather than hiding it.
+    pub fn clamp_to_budget(&mut self, budget_ns: u64) -> u64 {
         let sum = self.totals().sum();
         if sum <= budget_ns || sum == 0 {
-            return;
+            return 0;
         }
         let scale = |value: &mut u64| {
             let scaled = (u128::from(*value) * u128::from(budget_ns)) / u128::from(sum);
@@ -186,6 +188,7 @@ impl PhaseDetails {
         scale(&mut self.reply_size_check_ns);
         scale(&mut self.catalog_hash_ns);
         scale(&mut self.serialize_ns);
+        sum - budget_ns
     }
 }
 
@@ -228,32 +231,19 @@ impl EditorTiming {
 
     /// Merge editor timings and client roundtrip wait into `details` without double-counting
     /// editor execution as client receive wait.
+    ///
+    /// The editor's authentication window starts when it accepts the connection, so it overlaps
+    /// the client's own connect and send; only that known overlap is trimmed. The editor's later
+    /// phases are kept as measured: should they exceed the client's wait, the excess shows up as
+    /// [`CallRecord::clamped_ns`] instead of being scaled away here.
     pub fn merge_into_live(self, details: &mut PhaseDetails, wait_read_ns: u64, parse_ns: u64) {
         let mut editor = self;
         let post_auth = editor.sum_ns().saturating_sub(editor.authenticate_ns);
-        // Any microsecond overlap between server configure/auth and client connect/send is trimmed
-        // from authenticate_ns first so non-overlapping editor execution stays intact.
         let max_auth = wait_read_ns.saturating_sub(post_auth);
         if editor.authenticate_ns > max_auth {
             editor.authenticate_ns = max_auth;
         }
-        let mut editor_sum = editor.sum_ns();
-        if editor_sum > wait_read_ns && editor_sum > 0 {
-            let scale = |value: &mut u64| {
-                let scaled = (u128::from(*value) * u128::from(wait_read_ns)) / u128::from(editor_sum);
-                *value = u64::try_from(scaled).unwrap_or(wait_read_ns);
-            };
-            scale(&mut editor.authenticate_ns);
-            scale(&mut editor.editor_dispatch_ns);
-            scale(&mut editor.ui_wait_ns);
-            scale(&mut editor.execute_ns);
-            scale(&mut editor.deferred_queue_wait_ns);
-            scale(&mut editor.deferred_run_ns);
-            scale(&mut editor.post_edit_inspect_ns);
-            scale(&mut editor.reply_size_check_ns);
-            scale(&mut editor.serialize_ns);
-            editor_sum = editor.sum_ns();
-        }
+        let editor_sum = editor.sum_ns();
         let net_receive_ns = wait_read_ns.saturating_sub(editor_sum).saturating_add(parse_ns);
         details.authenticate_ns = details.authenticate_ns.saturating_add(editor.authenticate_ns);
         details.receive_ns = details.receive_ns.saturating_add(net_receive_ns);
@@ -293,6 +283,11 @@ pub struct CallRecord {
     pub request_bytes: usize,
     /// Serialized reply size in bytes (excluding framing newline; 0 when no reply is sent).
     pub reply_bytes: usize,
+    /// Nanoseconds by which the raw measured sub-phases exceeded `total_ns` and were scaled
+    /// down to fit. Phases are measured as disjoint intervals, so this is 0 unless two phases
+    /// overlap or one is counted twice; the tests require 0.
+    #[serde(default)]
+    pub clamped_ns: u64,
 }
 
 impl CallRecord {
@@ -309,9 +304,9 @@ impl CallRecord {
         request_bytes: usize,
         reply_bytes: usize,
     ) -> Self {
-        details.clamp_to_budget(total_ns);
+        let clamped_ns = details.clamp_to_budget(total_ns);
         let phases = details.totals();
-        Self { method, tool, command, session, ok, total_ns, phases, details, request_bytes, reply_bytes }
+        Self { method, tool, command, session, ok, total_ns, phases, details, request_bytes, reply_bytes, clamped_ns }
     }
 
     /// Grouping label used in per-run summaries: command ID for `execute` calls, tool name for
@@ -465,6 +460,13 @@ pub struct Summary {
     pub request_bytes: u64,
     /// Total wire reply bytes across all calls.
     pub reply_bytes: u64,
+    /// Calls whose measured sub-phases exceeded their total and were scaled down (see
+    /// [`CallRecord::clamped_ns`]).
+    #[serde(default)]
+    pub clamped_calls: u64,
+    /// Nanoseconds trimmed from those calls.
+    #[serde(default)]
+    pub clamped_ns: u64,
     /// Totals grouped by method or command label.
     pub by_method: BTreeMap<String, BucketSummary>,
 }
@@ -481,6 +483,10 @@ impl Summary {
         self.details.add_assign(record.details);
         self.request_bytes = self.request_bytes.saturating_add(record.request_bytes as u64);
         self.reply_bytes = self.reply_bytes.saturating_add(record.reply_bytes as u64);
+        if record.clamped_ns > 0 {
+            self.clamped_calls = self.clamped_calls.saturating_add(1);
+            self.clamped_ns = self.clamped_ns.saturating_add(record.clamped_ns);
+        }
         self.by_method.entry(record.summary_key().to_owned()).or_default().add(record);
     }
 }
@@ -537,6 +543,14 @@ pub fn format_summary(summary: &Summary) -> String {
         summary.request_bytes,
         summary.reply_bytes,
     );
+    if summary.clamped_calls > 0 {
+        let _ = writeln!(
+            &mut out,
+            "Clamped: {} calls whose phases overlapped; {} ms scaled away",
+            summary.clamped_calls,
+            format_ms(summary.clamped_ns),
+        );
+    }
     let _ = writeln!(&mut out);
     let _ = writeln!(&mut out, "### By phase");
     let _ = writeln!(&mut out);
