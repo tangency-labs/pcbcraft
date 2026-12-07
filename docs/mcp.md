@@ -39,7 +39,7 @@ A client that already holds the catalog passes its `catalog_revision` to
 is only `{"unchanged": true, "catalog_revision": "..."}` (with `scope` in a
 headless session) instead of every command again. With a live editor the MCP
 bridge also caches the catalog by revision, so repeated discovery calls reuse
-it until the editor's revision or the connection changes; see
+it until the editor's revision, the session scope or the connection changes; see
 [the command API](automation/command-api.md).
 `describe_commands` reads the catalog once, preserves the requested order, keeps
 the same `"allowed": false` annotations and API/scope metadata, and reports

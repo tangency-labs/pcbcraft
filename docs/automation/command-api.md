@@ -58,8 +58,8 @@ These are three separate things:
   same with `{"method":"engine.commands","params":{"if_none_match":"..."}}`,
   answered by `{"result":{"unchanged":true,"catalog_revision":"..."}}`)
   and reuse the cached descriptors while it is. A new revision replaces the
-  cache, and a failed or lost request drops it, so the next call discovers
-  the whole catalog again. An older editor ignores `if_none_match` and always
+  cache; a change of session scope, or a failed or lost request, drops it,
+  so the next call discovers the whole catalog again. An older editor ignores `if_none_match` and always
   sends the whole catalog.
 - `capabilities` names the optional protocol features this build offers; a
   feature added later is appended and none is removed. Command schemas from
