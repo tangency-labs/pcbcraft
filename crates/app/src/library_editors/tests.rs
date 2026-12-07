@@ -2746,16 +2746,15 @@ fn library_canvas_modifier_tolerant_keys_preserve_m_e_r_p_l_t_and_command_chords
             h.run();
             let id = h.state().library_editors.active.unwrap();
             let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
-            h.state_mut().library_editors.documents.get_mut(&id).unwrap().selection = [first].into_iter().collect();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
             let area = h.get_by_label("Library canvas").rect();
             h.hover_at(area.center());
             h.run();
             h.key_press_modifiers(mods, egui::Key::M);
             h.run();
-            assert!(
-                matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Move { .. }),
-                "{kind:?}: M with {mods:?} must start Move"
-            );
+            assert!(matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Move { .. }), "{kind:?}: M with {mods:?} must start Move");
         }
 
         // E with Shift/Alt/Ctrl opens Properties when one object is selected.
@@ -2766,7 +2765,9 @@ fn library_canvas_modifier_tolerant_keys_preserve_m_e_r_p_l_t_and_command_chords
             h.run();
             let id = h.state().library_editors.active.unwrap();
             let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
-            h.state_mut().library_editors.documents.get_mut(&id).unwrap().selection = [first].into_iter().collect();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
             let area = h.get_by_label("Library canvas").rect();
             h.hover_at(area.center());
             h.run();
