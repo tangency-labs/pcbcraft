@@ -10,6 +10,7 @@ use std::sync::Arc;
 mod annotation_review;
 mod app_workspace;
 mod arrangements;
+mod assembly_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1625,6 +1626,9 @@ impl PcbApp {
             _ => {}
         }
         workspace::ribbon_separator(ui);
+        // The same Preferences dialog as File → Preferences…, opened at the view options. The
+        // description stays platform-neutral because it names the button's live MCP target. No
+        // shortcut is shown: Command+Comma opens Preferences at its first page, not this one.
         let mut editors = vec![
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -1637,8 +1641,8 @@ impl PcbApp {
             },
             RibbonTool {
                 icon: ToolIcon::Settings,
-                label: "Settings",
-                description: "View settings",
+                label: "Preferences",
+                description: "Open Preferences at the view options",
                 shortcut: "",
                 enabled: true,
                 active: false,
@@ -1965,9 +1969,13 @@ impl PcbApp {
                     ui.label(match tool {
                         Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
                         Tool::Field { .. } => dim("Move symbol field · Esc to cancel"),
-                        Tool::SheetGesture { drag, .. } => {
-                            dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
-                        }
+                        Tool::SheetGesture { drag, .. } => dim(if drag.pin.is_some() {
+                            "Move sheet pin · Esc to cancel"
+                        } else if drag.corner.is_some() {
+                            "Resize sheet · Esc to cancel"
+                        } else {
+                            "Move sheet · Esc to cancel"
+                        }),
                         Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
                         Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
@@ -2343,24 +2351,35 @@ impl PcbApp {
             }
             (None, Click::GrabSheetGesture(drag)) => {
                 self.select(Selection::default());
-                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Sheet, drag.block.id));
+                self.views.active.schematic.selected_hierarchy =
+                    Some(drag.pin.map_or((hierarchy::Kind::Sheet, drag.block.id), |pin| (hierarchy::Kind::SheetPin, pin)));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }
             (Some(Tool::SheetGesture { drag, revision }), Click::FinishSheetGesture(geometry)) => {
                 self.views.active.schematic.tool = None;
                 if let Some(geometry) = geometry {
                     let mut params = json!({"id":format!("sheet-symbol-{}",drag.block.id),"x_nm":geometry.at.x_nm,"y_nm":geometry.at.y_nm,"expected_revision":revision});
-                    if drag.corner.is_some() {
+                    let command = if let Some(pin) = drag.pin {
+                        params["pin"] = json!(format!("label-{pin}"));
+                        pcbcraft_engine::hierarchy::MOVE_SHEET_PIN
+                    } else if drag.corner.is_some() {
                         params["width_nm"] = json!(geometry.size.x_nm);
                         params["height_nm"] = json!(geometry.size.y_nm);
-                    }
-                    self.run(
-                        if drag.corner.is_some() { pcbcraft_engine::hierarchy::RESIZE_SHEET } else { pcbcraft_engine::hierarchy::MOVE_SHEET },
-                        &params,
-                    );
+                        pcbcraft_engine::hierarchy::RESIZE_SHEET
+                    } else {
+                        pcbcraft_engine::hierarchy::MOVE_SHEET
+                    };
+                    self.run(command, &params);
                 }
             }
             (Some(Tool::Hierarchy { kind, id, .. }), Click::HierarchyPlace(at)) => self.hierarchy_place(source, kind, id, at),
+            (Some(Tool::Hierarchy { .. }), Click::HierarchyCancel) => self.views.active.schematic.tool = None,
+            (None, Click::HierarchyLabelDrag(id, offset)) => {
+                self.select(Selection::default());
+                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Label, id));
+                self.views.active.schematic.tool =
+                    Some(Tool::Hierarchy { kind: hierarchy::Kind::Label, id: Some(id), offset, revision: source.revision, held: true });
+            }
             (None, Click::HierarchyAction(kind, id, action)) => self.hierarchy_action(source, kind, id, action),
             (None, Click::HierarchyClipboard(kind, id, action, ctx)) => self.hierarchy_clipboard_action(&ctx, kind, id, action),
             (Some(Tool::PlaceSymbol { definition, unit, component, part, value, revision, turns }), Click::Place(point)) => {
@@ -3365,13 +3384,13 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some(Ok(board_outputs::Outcome::Saved(_))) => self.file_notice = Some("Saved fabrication ZIP".into()),
+            Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some(Ok(board_outputs::Outcome::DownloadRequested)) => {
-                self.file_notice = Some("Requested fabrication ZIP download; check your browser".into());
+            Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
+                self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
-            Some(Ok(board_outputs::Outcome::Cancelled)) | None => {}
-            Some(Err(error)) => self.message = Some(error),
+            Some((_, Ok(board_outputs::Outcome::Cancelled))) | None => {}
+            Some((_, Err(error))) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]

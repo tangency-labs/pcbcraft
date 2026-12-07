@@ -1034,6 +1034,65 @@ fn voltage_drop_shares_live_and_headless_reports() {
     let drop: f64 = analysis["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
     assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
     assert_eq!(analysis["edges"].as_array().unwrap().len(), 3);
+
+    // The route-quality report is the same read on both hosts, leaves the live
+    // revision alone and finds nothing wrong with this square detour.
+    use pcbcraft_engine::board::route_quality::ROUTE_QUALITY;
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == ROUTE_QUALITY).expect("the report is discoverable");
+        assert_eq!(command["params"]["properties"]["limit"]["maximum"], 500);
+    }
+    let quality = json!({"command":ROUTE_QUALITY,"inspect":false,"params":{"target":query["params"]["target"]}});
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":quality})).unwrap();
+    assert_eq!(headless.call("engine.execute", quality).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    assert_eq!(report["revision"], revision);
+    let quality = &report["route_quality"];
+    assert_eq!(quality["net_total"], 1);
+    assert_eq!(quality["nets"][0]["status"], "complete");
+    assert_eq!(quality["nets"][0]["routed_length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
+    assert_eq!(quality["finding_total"], 0, "{}", quality["findings"]);
+}
+
+#[test]
+fn placement_report_shares_live_and_headless_reports() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, board::placement_report::PLACEMENT_REPORT};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
+    let components: Vec<_> = setup.project().unwrap().components().map(|component| component.id().to_owned()).collect();
+    let package = setup.project().unwrap().footprint_catalog().into_iter().find(|package| package.id == "resistor-0402").unwrap();
+    for (index, component) in components.iter().enumerate() {
+        apply(
+            &mut setup,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":package.library,"definition":package.id,
+                "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(&mut setup, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":index as i64 * 4_000_000}));
+    }
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut setup, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let project = setup.snapshot().unwrap();
+    let query = json!({"command":PLACEMENT_REPORT,"inspect":false,"params":{"limit":3}});
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let revision = session.revision();
+    let mut live = OpenEditor { session, blocked: false };
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    let placement = &report["placement_report"];
+    assert_eq!(
+        (placement["airwires"].as_u64(), placement["length_nm"].as_i64(), placement["crossings"].as_u64()),
+        (Some(1), Some(4_000_000), Some(0))
+    );
+    assert_eq!(placement["limit"], 3);
 }
 
 /// Route length is one engine command on both hosts: live and headless MCP list it
@@ -1063,4 +1122,34 @@ fn route_length_shares_live_and_headless_reports() {
     assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
     assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
     assert_eq!(report["route_length"]["totals"]["tracks"], 3);
+}
+
+/// Creating a pair through MCP answers with the stored record in both the live and headless
+/// hosts, in the inspection shape, even when the caller disabled project inspection.
+#[test]
+fn create_pair_replies_with_the_record_in_live_and_headless() {
+    let mut setup = circuit(4);
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-4","terminal":"1"},"to":{"symbol":"symbol-5","terminal":"1"}}));
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}}));
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-4","terminal":"1"}}));
+    let snapshot = setup.snapshot().unwrap();
+    let records = snapshot.inspect_net_registry().unwrap()["records"].as_array().unwrap().clone();
+    assert_eq!(records.len(), 2, "two promoted nets");
+    let (positive, negative) = (records[0]["id"].clone(), records[1]["id"].clone());
+    let pair = nets::new_pair_id().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot);
+    let revision = session.revision();
+    let mut editor = OpenEditor { session, blocked: false };
+    let request = json!({"command":nets::CREATE_PAIR,"inspect":false,"params":{"pair":pair,"name":"Data","positive":positive,"negative":negative,"expected_revision":revision}});
+    let headless_reply = headless.call("engine.execute", request.clone()).unwrap();
+    let live_reply = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    assert_eq!(live_reply, headless_reply);
+    for reply in [&headless_reply, &live_reply] {
+        assert_eq!(reply["pair"]["id"], json!(pair));
+        assert_eq!(reply["pair"]["name"], json!("Data"));
+        assert_eq!((reply["pair"]["positive"].clone(), reply["pair"]["negative"].clone()), (positive.clone(), negative.clone()));
+        assert!(reply["pair"].get("state").is_none());
+    }
 }
