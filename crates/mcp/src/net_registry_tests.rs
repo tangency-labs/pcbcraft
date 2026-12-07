@@ -1123,3 +1123,33 @@ fn route_length_shares_live_and_headless_reports() {
     assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
     assert_eq!(report["route_length"]["totals"]["tracks"], 3);
 }
+
+/// Creating a pair through MCP answers with the stored record in both the live and headless
+/// hosts, in the inspection shape, even when the caller disabled project inspection.
+#[test]
+fn create_pair_replies_with_the_record_in_live_and_headless() {
+    let mut setup = circuit(4);
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-4","terminal":"1"},"to":{"symbol":"symbol-5","terminal":"1"}}));
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}}));
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-4","terminal":"1"}}));
+    let snapshot = setup.snapshot().unwrap();
+    let records = snapshot.inspect_net_registry().unwrap()["records"].as_array().unwrap().clone();
+    assert_eq!(records.len(), 2, "two promoted nets");
+    let (positive, negative) = (records[0]["id"].clone(), records[1]["id"].clone());
+    let pair = nets::new_pair_id().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot);
+    let revision = session.revision();
+    let mut editor = OpenEditor { session, blocked: false };
+    let request = json!({"command":nets::CREATE_PAIR,"inspect":false,"params":{"pair":pair,"name":"Data","positive":positive,"negative":negative,"expected_revision":revision}});
+    let headless_reply = headless.call("engine.execute", request.clone()).unwrap();
+    let live_reply = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    assert_eq!(live_reply, headless_reply);
+    for reply in [&headless_reply, &live_reply] {
+        assert_eq!(reply["pair"]["id"], json!(pair));
+        assert_eq!(reply["pair"]["name"], json!("Data"));
+        assert_eq!((reply["pair"]["positive"].clone(), reply["pair"]["negative"].clone()), (positive.clone(), negative.clone()));
+        assert!(reply["pair"].get("state").is_none());
+    }
+}

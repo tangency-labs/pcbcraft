@@ -247,6 +247,10 @@ These commands honor the caller's command API version pin, including dry runs.
 For live MCP and Assistant requests, cancellation before the commit grant
 leaves the document and history unchanged. Previews and identical updates do
 not consume the grant.
+When an applied create is answered with `inspect: false`, the reply carries
+`revision` and `pair`: the stored record in the same shape as
+`project.net_registry.pairs` (`id`, `name`, `positive`, `negative`, and `state`
+when review is needed).
 A stale revision returns `stale_revision`; a missing pair on update or removal
 returns `not_found`; exceeding the pair count, registry byte limit, or native
 per-file or project byte budget returns `cap_exceeded`. Each applied change has
