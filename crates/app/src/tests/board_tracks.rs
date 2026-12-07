@@ -1620,6 +1620,24 @@ fn dragging_a_via_keeps_its_track_end_attached() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "one undo restores the via and track");
 }
 
+/// A contact-preserving preview also moves unselected ends joined to moved tracks, as
+/// `pcb.move_items` stretches them; a move with nothing held on a via previews rigidly.
+#[test]
+fn preserving_preview_follows_neighbours_of_moved_tracks() {
+    let (h, track, via, far, joint) = via_track_board();
+    let all = tracks(&h);
+    let base = all.iter().find(|t| t.id == track).unwrap().clone();
+    let elsewhere = Point { x_nm: far.x_nm - 2_540_000, y_nm: far.y_nm };
+    let neighbour = Track { id: Uuid::from_u128(0xb1), start: far, end: elsewhere, ..base.clone() };
+    let holder = Track { id: Uuid::from_u128(0xb2), start: joint, end: Point { x_nm: joint.x_nm, y_nm: joint.y_nm + 2_540_000 }, ..base };
+    let board = [all, vec![neighbour, holder]].concat();
+    let anchor = |p: Point| (p.x_nm, p.y_nm);
+    let anchors = crate::board_tracks::preview_anchors(true, &BTreeSet::from([via, track]), &board, &vias(&h));
+    assert!(anchors.contains(&anchor(joint)) && anchors.contains(&anchor(far)), "the via and the moved track's far end carry their neighbours");
+    assert!(crate::board_tracks::preview_anchors(true, &BTreeSet::from([via, track]), &tracks(&h), &vias(&h)).is_empty(), "nothing held: rigid");
+    assert!(crate::board_tracks::preview_anchors(false, &BTreeSet::from([via]), &board, &vias(&h)).is_empty(), "no move, no anchors");
+}
+
 /// M on a selected via behaves like the drag: the track end on the via follows, in one undo step.
 #[test]
 fn m_moving_a_via_keeps_its_track_end_attached() {

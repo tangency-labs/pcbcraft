@@ -1217,9 +1217,11 @@ selection. With copper selected and no footprint selected, **M** (or **Layout â†
 moves the selection
 with the pointer until the next click, and dragging a track or via moves it directly;
 both snap to the grid, Esc or right-click cancels, and each completed move is one undo
-step. Track ends on a moved via follow it, as they do with the arrow keys, so the via keeps
-its connections; a move that would detach copper or join two nets is refused, leaving the
-board unchanged. Properties shows the selected tracks and vias, with editable **Width**, **Via
+step. When an unselected track ends exactly at a moved via's centre, the move keeps it
+attached, as the arrow keys do: that end, and the ends of unselected tracks joined to moved
+tracks, follow, and a move that would detach copper or join two nets is refused, leaving the
+board unchanged. Otherwise the move is rigid, and a track touching a via off-centre stays
+where it is. Properties shows the selected tracks and vias, with editable **Width**, **Via
 pad** and **Via drill** fields in the display units; a value applies to every selected
 item when you release a drag or press Enter. Copper Properties stays read-only while
 an accepted edit prepares, then becomes editable against its published values. A move or resize whose copper would reach

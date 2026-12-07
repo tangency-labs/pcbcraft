@@ -1717,6 +1717,23 @@ pub(super) fn via_anchors(selected: &BTreeSet<Uuid>, vias: &[Via]) -> BTreeSet<(
     vias.iter().filter(|via| selected.contains(&via.id)).map(|via| (via.at.x_nm, via.at.y_nm)).collect()
 }
 
+/// Points where unselected track ends follow a copper move preview, matching [`copper_move`].
+///
+/// Empty unless the move is contact-preserving (an unselected track ends on a selected via's
+/// centre). Then the moved vias' centres and the selected tracks' ends are anchors, because
+/// `pcb.move_items` with `preserve_contacts` also stretches neighbours joined to moved tracks.
+/// Contacts in the middle of a track are left to the committed result.
+pub(super) fn preview_anchors(moving: bool, selected: &BTreeSet<Uuid>, tracks: &[Track], vias: &[Via]) -> BTreeSet<(i64, i64)> {
+    let mut anchors = if moving { via_anchors(selected, vias) } else { BTreeSet::new() };
+    if !holds_track_end(&anchors, tracks, selected) {
+        return BTreeSet::new();
+    }
+    for track in tracks.iter().filter(|track| selected.contains(&track.id)) {
+        anchors.extend([(track.start.x_nm, track.start.y_nm), (track.end.x_nm, track.end.y_nm)]);
+    }
+    anchors
+}
+
 /// Whether a track outside `moving` has an end exactly on one of the `anchors` (the centres of
 /// moving vias). Only then does a move need the contact-preserving path to keep that end attached.
 pub(super) fn holds_track_end(anchors: &BTreeSet<(i64, i64)>, tracks: &[Track], moving: &BTreeSet<Uuid>) -> bool {
@@ -1879,8 +1896,7 @@ pub(super) fn paint(
         );
     };
     let shift = state.shift();
-    // Unselected track ends on a moving via follow it, as the committed move keeps them attached.
-    let anchors = if shift.is_some() { via_anchors(&state.selected, view.vias()) } else { BTreeSet::new() };
+    let anchors = preview_anchors(shift.is_some(), &state.selected, view.tracks(), view.vias());
     let moved = |point: Point, selected: bool| match shift.filter(|_| selected) {
         Some((dx, dy)) => Point { x_nm: point.x_nm.saturating_add(dx), y_nm: point.y_nm.saturating_add(dy) },
         None => point,
