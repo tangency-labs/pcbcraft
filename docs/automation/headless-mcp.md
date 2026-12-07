@@ -227,11 +227,18 @@ removed. A ring that already had two old paths before the route keeps both and
 is not listed as kept. Old paths wider than the new route are kept and listed in
 `kept_narrower`. Locked copper and vias with an explicit net assignment
 (including board-local net assignments) or a test-point mark protect the old
-path and are listed in `kept_locked`. When `remove_vias` is false, old loop
-chains that would require deleting an internal old via are kept and those
-internal via IDs are listed in `kept_vias`. Overly dense contact clusters that
-exceed the loop-removal contact or expansion bound are refused with
-`cap_exceeded` without mutating the board.
+path and are listed in `kept_locked`. So is an old segment whose board-local
+net assignment no pad, via or new copper on the same island also carries, so
+the island never loses its only board-local net. The lock takes precedence: a
+wider old path that also holds locked or protected copper is kept, with only
+those IDs listed in `kept_locked` and nothing listed in `kept_narrower`. When
+`remove_vias` is false, old loop chains that would require deleting an internal
+old via are kept and those internal via IDs are listed in `kept_vias`. If
+removing the planned paths would disconnect any surviving pad, via or
+segment (for example an old spur that touched only a removed end cap), the
+island keeps all its old copper and still lists the reasons above. Overly dense
+contact clusters that exceed the loop-removal contact or expansion bound are
+refused with `cap_exceeded` without mutating the board.
 When `remove_loops` is true without `dry_run`, the response is `revision`,
 `loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
 `removed_vias`, `removed_teardrops`, `split_tracks`, `kept_narrower`,
