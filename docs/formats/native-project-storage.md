@@ -101,8 +101,9 @@ does not confirm a durable write and does not clear the editor's dirty state.
 ### Native write policy
 
 Opening or inspecting a supported older project leaves its files untouched.
-Folder saves and packed exports write `pcbcraft-project/68` for `project.json`,
-and `pcbcraft-sheet/10` for each schematic sheet (sheet/11 for the
+Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
+(`pcbcraft-project/69` while the project has
+[assembly variants](#assembly-variants)), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -520,6 +521,31 @@ placement commands that respect this flag. There is no footprint lock command or
 GUI toggle yet. Diagnostic single-file encoding and the board clipboard explicitly
 refuse active footprint locks rather than silently losing them.
 
+### Assembly variants
+
+Assembly variants are an optional record of `pcbcraft-project/69`, which is
+project/68 plus `assembly_variants`: a nonempty array of variant UUIDs, written
+after `output_recipes`. Project/69 requires the array and earlier project formats
+refuse it, so a project without variants keeps writing project/68 with unchanged
+bytes, and deleting the last variant returns it to project/68. Variants belong to
+the project, not to a board, so a schematic-only project can have them. Each listed
+variant is stored as `variants/<variant-uuid>.json` beside `project.json`. For
+project/69, a missing listed variant or an unlisted variant document is refused.
+Earlier formats leave that folder alone unless their board layout uses it.
+Saving the first variant requires an available variants folder and preserves
+existing files that would conflict with the new documents. The first variant
+edit adopts the folder layout and sheet occurrences, as other current-format
+records do.
+
+A variant document has `format` (`pcbcraft-variant/1`), `id`, `name` and
+`population`, one `{"component": "component-N", "fitted": true|false}` record per
+line in component order, so changing one choice changes one line. The ID must
+match the file name; names are 1 to 80 trimmed non-control characters, not `Base`,
+and unique without regard to case among the project's at most 128 variants. A component absent from `population` follows its
+Base do-not-populate attribute. A choice for a component that no longer exists is
+kept as written. The diagnostic single-file writer refuses variants rather than
+losing them.
+
 ### Authored output recipes
 
 Output recipes are an optional record starting with `pcbcraft-project/62`. When present,
@@ -694,7 +720,8 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
@@ -825,6 +852,14 @@ sheet parameters. The reader applies the same record, ownership and geometry
 checks as in the earlier formats. Present generated-leg and wire-end lists must
 be nonempty. Parameters require a page. Paper may be absent from snapshots
 saved without the opening migration.
+
+A global label record may carry an optional non-null `shape` after `style`:
+`input`, `output`, `bidirectional`, `tri_state` or `passive`. It is written only
+when set, so labels without a shape keep their exact bytes, and it does not
+change which sheet format the writer selects. It is valid in sheet formats
+/3–/11. The reader refuses null, other spellings and a shape on a local or bus
+label. Builds without shape support refuse the record as an unknown field. See
+[global label shapes](../schematic/net-labels.md#global-label-shapes).
 
 A [bus label](../schematic/net-labels.md#buses) is an optional `"style": "bus"`
 record in the existing `net_labels` array. This record is valid in sheet formats
@@ -1194,7 +1229,7 @@ Sheet/11 can record an explicit `parent_pin` on a hierarchical label. Its
 `edge` is `left`, `right`, `top` or `bottom`, and `offset_nm` measures
 from the top on vertical edges or from the left on horizontal edges. This
 preserves pin locations imported from KiCad, including locations outside the
-native pin slots. The pin moves with its parent symbol and follows its edge
+native pin slots, and records pins moved with `schematic.move_sheet_pin`. The pin moves with its parent symbol and follows its edge
 when the symbol is resized. An optional label `orientation` (`left`, `right`,
 `up` or `down`) controls where the child-side glyph extends from its wire anchor
 independently of electrical direction. The optional `imported_aliases` list
