@@ -311,7 +311,7 @@ fn storage_round_trip_keeps_sheets_without_text_unchanged() {
     apply(&mut s, "schematic.set_text", json!({"sheet":main.id(),"id":id,"text":"Saved note\nsecond line","x_nm":G,"y_nm":G}));
     let multi = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let multi_sheet = String::from_utf8(multi[&main_path].clone()).unwrap();
-    assert!(multi_sheet.contains(r#""text": "Saved note\nsecond line""#), "{multi_sheet}");
+    assert!(multi_sheet.contains(r#""text":"Saved note\nsecond line""#), "{multi_sheet}");
     assert_eq!(multi_sheet.lines().count(), lines);
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&multi).unwrap()).unwrap(), multi);
     s.apply("edit.undo", &Value::Null).unwrap();
