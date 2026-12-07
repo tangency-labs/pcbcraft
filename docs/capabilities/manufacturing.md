@@ -22,11 +22,19 @@
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata.
-- **Base BOM and placement files** from **Analyze → Reports → BOM** in both design workspaces
+- **BOM table** from **Analyze → Reports → BOM** in both design workspaces, with or without a
+  board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
+  HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
+  See [BOM and placement files](../manufacturing/bom-and-placement.md).
+- **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
   pick-and-place and board exclusions. The export is refused until Update PCB has applied
   pending removals and package or pad-map changes.
+- **Assembly variants** from **Analyze → Reports → Variants** and the `project.*_variant`
+  commands: up to 128 named builds per project, no board needed, each choosing fitted or not
+  fitted per part over Base, picked as the build in the BOM table. See
+  [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
@@ -40,9 +48,13 @@
 
 ## Remaining scope
 
-- The manifest does not identify a board revision. Third-party archives, slot plotting and release
-  comparison are outside this slice. Assembly variants, assembly profiles in the placement file,
-  assembly drawings and a profile management UI remain open.
+- The manifest does not identify a board revision. Straight slots are routed in the drill files. A
+  non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
+  mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
+  file carries only the board outline, not slot contours. Third-party archives and release
+  comparison are outside this slice. Assembly profiles in the placement file, assembly drawings,
+  a profile management UI, and variant choices other than fitted or not fitted (such as a
+  substituted value or part) remain open.
 
 ## Implementation notes
 
