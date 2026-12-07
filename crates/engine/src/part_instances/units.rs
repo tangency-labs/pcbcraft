@@ -58,12 +58,24 @@ pub(crate) fn requested(definition: &SymbolDefinition, params: &Value) -> Result
     Ok(chosen)
 }
 
-/// A unit's extent around its own origin after `turns`: its body strokes and every pin end.
+/// A unit's extent around its own origin after `turns`: its body strokes, every pin end and
+/// the strokes of integrated pin leads.
 /// A unit with neither is a single grid step around its origin.
 fn footprint(definition: &SymbolDefinition, unit: &str, turns: u8) -> Option<(Point, Point)> {
     let unit = definition.units.iter().find(|drawing| drawing.unit_id() == unit)?;
     let mut points = unit.pin_positions(Point { x_nm: 0, y_nm: 0 }, turns, false);
     points.extend(drawing_extent(unit, turns, false).into_iter().flat_map(|body| [body.min, body.max]));
+    // Integrated pin leads are not in the body extent; their stroke ends are.
+    for shape in unit.graphics() {
+        if let crate::schematic::Shape::Graphic(graphic) = shape
+            && !matches!(graphic.geometry, crate::library_graphics::Geometry::Text { .. })
+        {
+            points.extend(graphic.paths().into_iter().flatten().map(|point| {
+                let (x_nm, y_nm) = crate::schematic::place(point.x_nm, point.y_nm, turns, false);
+                Point { x_nm, y_nm }
+            }));
+        }
+    }
     let Some(first) = points.first().copied() else {
         return Some((Point { x_nm: -GRID_NM, y_nm: -GRID_NM }, Point { x_nm: GRID_NM, y_nm: GRID_NM }));
     };
