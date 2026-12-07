@@ -91,6 +91,8 @@ enum Mode {
     Edit,
     /// Request a full result for an authored edit that attaches a named report field to inspection.
     EditWith(&'static str),
+    /// An authored edit that returns a named report field alongside the revision without inspection.
+    EditReport(&'static str),
     /// A project parameter edit whose stored values are only visible through `parameter.list`.
     ParameterEdit,
     /// Compare a topology deletion, matching only fresh capture UUIDs in inspection.
@@ -110,7 +112,9 @@ enum Mode {
     /// first allocated identity under the named field.
     AllocateWith(&'static str, &'static [&'static [&'static str]]),
 }
-use Mode::{Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision};
+use Mode::{
+    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditReport, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision,
+};
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
 fn match_allocations(state: &mut Value, before: &Value, groups: &[&[&str]]) {
@@ -342,7 +346,16 @@ impl Coverage {
                 Read | Payload(_) | PreparedClipboard { .. } => {
                     assert_eq!(before, after, "read-only command {id} changed the project or history");
                 }
-                Edit | EditWith(_) | ParameterEdit | CaptureEdit | CaptureRevision | Revision | Cut | Allocate(_) | AllocateWith(_, _) => {
+                Edit
+                | EditReport(_)
+                | EditWith(_)
+                | ParameterEdit
+                | CaptureEdit
+                | CaptureRevision
+                | Revision
+                | Cut
+                | Allocate(_)
+                | AllocateWith(_, _) => {
                     assert!(after["revision"].as_u64().unwrap() > revision, "{id} did not advance the revision");
                     assert_eq!(after["can_undo"], true, "{id} did not enter history");
                     if let Some(before) = &parameters_before {
@@ -367,6 +380,11 @@ impl Coverage {
                     let extra = reply.as_object_mut().and_then(|object| object.remove(field));
                     assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
                     assert_eq!(reply, after, "{id} did not return project inspection");
+                }
+                EditReport(field) => {
+                    let extra = reply.as_object_mut().and_then(|object| object.remove(field));
+                    assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
+                    assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
                 }
                 Revision | CaptureRevision | Allocate(_) => {
                     assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
@@ -590,6 +608,11 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.delete_drawing", Edit, json!({"drawing":drawing,"expected_revision":null})),
             ("pcb.delete_footprints", Edit, json!({"footprints":[footprint],"expected_revision":null})),
             ("pcb.delete_items", Edit, json!({"items":items,"expected_revision":null})),
+            (
+                "pcb.edit_outline_corners",
+                EditReport("outline_corners"),
+                json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
+            ),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
