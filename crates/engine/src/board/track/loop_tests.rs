@@ -2477,23 +2477,10 @@ fn loop_removal_keeps_old_chain_when_deletion_would_disconnect_pads() {
     // Subcase A: new route touches old track tips at both ends without touching pad A or pad B.
     let mut s = tests::routed_fixture();
     let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
     let lands_vec = super::lands(tests::view(&s));
-    let mut accepted_lands: Vec<&super::Land> = {
-        let view = tests::view(&s);
-        let pad_keys: BTreeSet<(String, String)> = view
-            .footprints()
-            .flat_map(|fp| {
-                let reference = fp.reference.into_owned();
-                fp.pads.into_iter().map(move |pad| (reference.clone(), pad.number, pad.net))
-            })
-            .filter(|(_, _, net)| net.as_deref() == Some("ACCEPTED"))
-            .map(|(r, p, _)| (r, p))
-            .collect();
-        lands_vec.iter().filter(|l| pad_keys.contains(&l.key)).collect()
-    };
-    accepted_lands.sort_by_key(|l| (l.center.x_nm, l.center.y_nm));
-    let land_a = accepted_lands[0];
-    let land_b = accepted_lands[1];
+    let land_a = lands_vec.iter().find(|l| l.center == pads[0]).unwrap();
+    let land_b = lands_vec.iter().find(|l| l.center == pads[1]).unwrap();
     let bounds_a = land_a.contour().bounds();
     let bounds_b = land_b.contour().bounds();
     let edge_a = bounds_a[2].round() as i64;
@@ -2570,7 +2557,10 @@ fn board_local_net_assignment_protects_via_during_loop_removal() {
         let layers = tests::copper_layers(&s);
         let (front, back) = (layers[0], layers[1]);
         let pads = accepted_pads(&s);
-        let (a, b) = (pads[0], pads[1]);
+        // Free copper away from schematic pads so board.local_nets is the sole net authority
+        // (matching a board-only KiCad import where Via.net_assignment is None).
+        let a = at(pads[0].x_nm, pads[0].y_nm + 14 * MM);
+        let b = at(pads[1].x_nm, pads[1].y_nm + 14 * MM);
         let v1_at = at(a.x_nm, a.y_nm + 6 * MM);
         let v2_at = at(b.x_nm, b.y_nm + 6 * MM);
         s.apply(
@@ -2605,7 +2595,7 @@ fn board_local_net_assignment_protects_via_during_loop_removal() {
 
     // Protected when assigned in board.local_nets (even though Via.net_assignment is None).
     let (mut s_local, front, a, b, old_vias) = build_with_local_net(true);
-    let kept = reroute(&mut s_local, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
+    let kept = reroute(&mut s_local, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
     assert_eq!(kept["changed"], false, "via with board.local_nets assignment must protect its old chain");
     assert_eq!(kept["removed_tracks"], json!([]));
     assert_eq!(kept["removed_vias"], json!([]));
@@ -2615,7 +2605,7 @@ fn board_local_net_assignment_protects_via_during_loop_removal() {
 
     // Control: without either assignment, both vias and the old chain are removed.
     let (mut s_plain, front, a, b, old_vias) = build_with_local_net(false);
-    let removed = reroute(&mut s_plain, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
+    let removed = reroute(&mut s_plain, front, DEFAULT_WIDTH_NM, &detour(a, b, a.y_nm - 4 * MM), false);
     assert_eq!(removed["changed"], true);
     assert_eq!(removed["removed_vias"], json!(old_vias));
     assert_eq!(removed["kept_locked"], json!([]));
@@ -2727,25 +2717,30 @@ fn loop_removal_reports_removed_teardrops_identically_for_dry_run_and_apply() {
     let layers = tests::copper_layers(&s);
     let (front, back) = (layers[0], layers[1]);
     let target_board = board(&s);
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    let min_x = a.x_nm.min(b.x_nm) - 25 * MM;
+    let max_x = a.x_nm.max(b.x_nm) + 25 * MM;
+    let min_y = a.y_nm.min(b.y_nm) - 25 * MM;
+    let max_y = a.y_nm.max(b.y_nm) + 25 * MM;
     let outline = tests::view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
-    let corners = [at(-20 * MM, -20 * MM), at(40 * MM, -20 * MM), at(40 * MM, 40 * MM), at(-20 * MM, 40 * MM)];
+    let corners = [at(min_x, min_y), at(max_x, min_y), at(max_x, max_y), at(min_x, max_y)];
     s.apply(crate::ADD_DRAWING, &json!({"board":target_board,"layer":outline,"points":corners,"closed":true,"expected_revision":s.revision()}))
         .unwrap();
 
-    let pads = accepted_pads(&s);
-    let (a, b) = (pads[0], pads[1]);
-    let v1_at = at(a.x_nm, a.y_nm + 6 * MM);
-    let v2_at = at(b.x_nm, b.y_nm + 6 * MM);
+    let w = 100_000i64;
+    let v1_at = at(a.x_nm, a.y_nm + 8 * MM);
+    let v2_at = at(b.x_nm, b.y_nm + 8 * MM);
     s.apply(
         ADD_TRACKS,
         &json!({
             "board": target_board,
             "layer": front,
-            "width_nm": DEFAULT_WIDTH_NM,
+            "width_nm": w,
             "points": [a, v1_at, v2_at, b],
             "layer_changes": [{"at": 1, "layer": back}, {"at": 2, "layer": front}],
-            "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
-            "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+            "via_diameter_nm": 500_000,
+            "via_drill_nm": 300_000,
             "expected_revision": s.revision(),
         }),
     )
@@ -2762,11 +2757,13 @@ fn loop_removal_reports_removed_teardrops_identically_for_dry_run_and_apply() {
         track: track_at_v1,
         parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
     };
-    s.execute(EDIT_TEARDROPS, &json!({"board":target_board,"edits":{"add":[record],"remove":[]},"expected_revision":s.revision()})).unwrap();
-    assert_eq!(tests::view(&s).teardrops(), &[record]);
+    let td_reply = s
+        .execute(EDIT_TEARDROPS, &json!({"board":target_board,"edits":{"add":[record],"remove":[]},"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(tests::view(&s).teardrops(), &[record], "teardrop edit reply: {td_reply}");
 
     let rev_before = s.revision();
-    let preview = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), true);
+    let preview = reroute(&mut s, front, w, &detour(a, b, a.y_nm - 4 * MM), true);
     assert_eq!(s.revision(), rev_before);
     assert_eq!(preview["dry_run"], true);
     assert_eq!(preview["changed"], true);
@@ -2775,7 +2772,7 @@ fn loop_removal_reports_removed_teardrops_identically_for_dry_run_and_apply() {
     assert_eq!(preview["removed_teardrops"], json!([td_id]));
     assert_eq!(tests::view(&s).teardrops(), &[record], "dry run must not remove teardrops");
 
-    let applied = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
+    let applied = reroute(&mut s, front, w, &detour(a, b, a.y_nm - 4 * MM), false);
     assert_eq!(s.revision(), rev_before + 1);
     assert_eq!(applied["dry_run"], false);
     assert_eq!(applied["changed"], true);
