@@ -290,23 +290,26 @@ fn annotation_explicit_start_collision_and_invalid_overrides_are_reported() {
     let alias = if uppercase == sheet_key { second.simple().to_string() } else { uppercase };
     assert_ne!(sheet_key, alias);
     assert_eq!(Uuid::parse_str(&alias).ok(), Some(second));
-    for invalid in [
-        json!(null),
-        json!([]),
-        json!({"sheets":[]}),
-        json!({"sheets":{(second.to_string()):[300,"_B"]}}),
-        json!({"sheets":{(second.to_string()):[null,"_B"]}}),
-        json!({"sheets":{(second.to_string()):{"start":null}}}),
-        json!({"sheets":{(sheet_key.clone()):{"start":300},(alias.clone()):{"start":400}}}),
-        json!({"sheets":{(sheet_key.clone()):{"start":0},(alias.clone()):{"start":400}}}),
-        json!({"sheets":{"not-a-uuid":{"start":300}}}),
-        json!({"order":"first"}),
-        json!({"sheets":{(second.to_string()):{"start":0}}}),
-        json!({"sheets":{(second.to_string()):{"suffix":"A B"}}}),
+    let range_error = format!("annotation start must be between 1 and {MAX_REFERENCE_NUMBER}");
+    for (invalid, expected) in [
+        (json!(null), "annotation options must be an object"),
+        (json!([]), "annotation options must be an object"),
+        (json!({"sheets":[]}), "annotation sheet overrides must be an object"),
+        (json!({"sheets":{(second.to_string()):[300,"_B"]}}), "invalid sheet numbering override"),
+        (json!({"sheets":{(second.to_string()):[null,"_B"]}}), "invalid sheet numbering override"),
+        (json!({"sheets":{(second.to_string()):{"start":null}}}), "invalid sheet numbering override"),
+        (json!({"sheets":{(sheet_key.clone()):{"start":300},(alias.clone()):{"start":400}}}), "duplicate annotation sheet UUID"),
+        (json!({"sheets":{(sheet_key.clone()):{"start":0},(alias.clone()):{"start":400}}}), "duplicate annotation sheet UUID"),
+        (json!({"sheets":{"not-a-uuid":{"start":300}}}), "invalid annotation sheet UUID `not-a-uuid`"),
+        (json!({"order":"first"}), "invalid annotation options:"),
+        (json!({"sheets":{(second.to_string()):{"start":0}}}), range_error.as_str()),
+        (json!({"sheets":{(second.to_string()):{"start":MAX_REFERENCE_NUMBER + 1}}}), range_error.as_str()),
+        (json!({"sheets":{(second.to_string()):{"suffix":"A B"}}}), "a reference can't contain spaces"),
     ] {
-        assert!(
-            matches!(session.execute(PREVIEW, &json!({"options":invalid})), Err(CommandError::InvalidParams(message)) if message.contains("annotation options"))
-        );
+        let Err(CommandError::InvalidParams(message)) = session.execute(PREVIEW, &json!({"options":invalid})) else {
+            panic!("options {invalid} should fail with InvalidParams");
+        };
+        assert!(message.contains(expected), "options {invalid}: expected `{expected}`, got `{message}`");
     }
     for key in [sheet_key, alias] {
         let valid = session
