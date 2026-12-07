@@ -271,7 +271,6 @@ pub(crate) fn mismatch(part: &PartInstance, accepted: Option<&Assignment>, subst
     if let Some(extra) = symbol.pins.iter().find(|pin| !part.definition.pins.iter().any(|base| base.number == pin.number)) {
         return Some(format!("terminal function: the substitute adds terminal {} ({})", extra.number, extra.electrical_type.as_str()));
     }
-    let pads = |pads: &[String]| pads.iter().map(String::as_str).collect::<BTreeSet<_>>();
     let terminals: BTreeSet<&str> = accepted.mapping.keys().chain(package.mapping.keys()).map(String::as_str).collect();
     for terminal in terminals {
         let base = accepted.mapping.get(terminal).map(|ids| pads(ids.pads())).unwrap_or_default();
@@ -285,6 +284,11 @@ pub(crate) fn mismatch(part: &PartInstance, accepted: Option<&Assignment>, subst
         return Some("pad: the substitute leaves other pads unconnected than Base".into());
     }
     None
+}
+
+/// A pad list as a set, so order and repeats do not count.
+fn pads(pads: &[String]) -> BTreeSet<&str> {
+    pads.iter().map(String::as_str).collect()
 }
 
 /// The public ID of a component ordinal.
