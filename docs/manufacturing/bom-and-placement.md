@@ -1,13 +1,32 @@
 # BOM and placement files
 
-**Analyze → Reports → BOM**, in the schematic and in PCB Layout, saves one ZIP with
-the bill of materials and placement files of the board, for Base or for one
-[assembly variant](#assembly-variants). The desktop asks where to save it and
-suggests `<project>-assembly.zip` (`<project>-<variant>-assembly.zip` for a
-variant); the browser requests one download. Agents call `pcb.export_assembly`, which returns the same files. The ZIP
-also holds `manifest.json`, with the size and SHA-256 of each file, as the
-fabrication ZIP does. Exporting changes nothing in the project, its revision or
-its undo history.
+**Analyze → Reports → BOM**, in the schematic and in PCB Layout, opens the
+**Bill of materials** table. It is built from the schematic, so it works before
+the project has a board.
+
+| Control | Does |
+| --- | --- |
+| **Build** | Base, or one [assembly variant](#assembly-variants) |
+| **Rows** | **Per part** (one row per physical part) or **Grouped** (equal fitted parts share a row with their quantity) |
+| Column headers | Sort the rows, as in the component fields table; sorting never changes the files |
+| **Format** and **Export file** | Save the table as CSV, TSV, Excel (XLSX) or HTML |
+| **Export assembly ZIP** | Save the BOM and placement ZIP of the chosen build; needs a board |
+
+**Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
+when grouped, with `-<variant>` after the project name for a variant). The CSV is
+byte for byte the BOM file of the assembly ZIP. The TSV uses the same cells and
+formula guard, separated by tabs. The XLSX has one sheet named `BOM` with a bold,
+frozen header row, text cells and the quantities as numbers; its creation time is
+fixed, so the same table always gives the same bytes. The HTML file is one page
+with the table.
+
+**Export assembly ZIP** saves the bill of materials and placement files of the
+board in one ZIP. The desktop asks where to save it and suggests
+`<project>-assembly.zip` (`<project>-<variant>-assembly.zip` for a variant); the
+browser requests one download. Agents call `pcb.export_assembly`, which returns the
+same files. The ZIP also holds `manifest.json`, with the size and SHA-256 of each
+file, as the fabrication ZIP does. Viewing or exporting changes nothing in the
+project, its revision or its undo history.
 
 | File | Rows |
 | --- | --- |
@@ -20,7 +39,8 @@ A variant export names its files `<project>-<variant>-BOM.csv` and so on.
 ## Which parts are listed
 
 A multi-unit part is one part. A part assigned a package but not yet placed on the
-board is in the BOM. The component attributes decide the rest:
+board is in the BOM, and with no board every part of the schematic is. The component
+attributes decide the rest:
 
 | Attribute | Per-part BOM | Grouped BOM | Placement file |
 | --- | --- | --- | --- |
@@ -38,7 +58,8 @@ The per-part BOM has `Reference`, `Value`, `Footprint`, `Manufacturer`, `MPN`,
 `Component ID` and `Quantity` (always 1). `Manufacturer` and `MPN` are the
 component's **Manufacturer** and **Manufacturer part number** fields. `Footprint`
 is the assigned package's name; a placed part with no package assignment, as in an
-older project, shows its placed footprint's name instead. Custom field columns are matched and sorted
+older project, shows its placed footprint's name instead, and a part with no package has
+it empty. Custom field columns are matched and sorted
 without regard to case and use the first spelling met in reference order; a
 custom field named like a fixed column, such as `Manufacturer`, is headed
 `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
@@ -73,8 +94,8 @@ coordinate `-5.0000` or `-.5`, keeps its sign and is not prefixed.
 ## Assembly variants
 
 A variant is a named build of the project, such as a Lite build without the radio.
-Variants belong to the project, not to a board, so they can be made on a schematic
-with no board yet, and every board export reads the same ones.
+Variants belong to the project, not to a board, so they work on a schematic with no
+board yet, and the BOM table and the board's assembly ZIP read the same ones.
 It records, part by part, whether that build fits the part. A part the variant
 does not name follows Base, its **Do not populate** attribute. A variant never
 changes the Base attributes: Base stays the default, and exporting Base gives the
@@ -88,8 +109,8 @@ variant** or **Rename variant**, or **Delete variant**. Select rows (Shift and
 Ctrl/Command select several) and choose **Mark fitted**, **Mark not fitted** or
 **Follow Base**. Each of these that changes the project is one undo step.
 
-When the project has variants, **BOM** first asks which build to export, with Base
-chosen. In a variant export, a part the variant does not fit is handled as a
+In the BOM table, choose the variant as the **Build**; Base is chosen when the table
+opens. In a variant's table and files, a part the variant does not fit is handled as a
 do-not-populate part in the table above: marked in the per-part BOM, left out of
 the grouped BOM and the placement file. A part it fits is exported as fitted, even
 when Base marks it do not populate.
@@ -102,7 +123,8 @@ parts** clears them.
 
 ## When the export is refused
 
-The export checks these pending Update PCB changes and is refused, naming the
+The BOM table and its file exports never need the board. For the assembly ZIP, the
+export checks these pending Update PCB changes and is refused, naming the
 references, while any is left: a part to remove because it was removed from the
 schematic or excluded from the board, placed or not; a placed part whose package or
 pad map was changed in the schematic; or an unplaced part whose package or pad map
@@ -111,6 +133,15 @@ is saved. Other pending changes, such as net changes, are not checked. Apply
 **Update PCB**, then export again.
 
 ## MCP
+
+`project.bom` returns the BOM table: `columns` (the headers) and `rows` (each a list
+of cell text, as described above), with `grouped` and `variant` (`{id, name}` or
+`null` for Base). It takes an optional `grouped` (`true` for the grouped BOM) and an
+optional `variant`. `project.export_bom` takes a required `format` (`csv`, `tsv`,
+`xlsx` or `html`) and the same `grouped` and `variant`, and returns `file`: the
+suggested `name`, its `encoding` (`utf-8`, or `base64` for `xlsx`) and its
+`contents`. The caller writes the file. Neither needs a board; both are read
+commands, so read-only sessions may run them and `inspect: false` keeps the result.
 
 `pcb.export_assembly` takes an optional `board` and an optional `variant`, the
 variant ID; absent or `null` exports Base. An unknown variant is refused as

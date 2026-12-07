@@ -652,12 +652,11 @@ A footprint takes the catalog's default pin mapping, or matching terminal and pa
 The table reads `part.inspect_fields` and edits through `part.set_fields`, the
 [part commands](automation/part-commands.md) agents use.
 
-**Analyze → Reports → BOM** saves the [BOM and placement files](manufacturing/bom-and-placement.md)
-of the board as one ZIP. A board without assembly variants saves Base at once; a board with
-variants first asks which build to save, with Base chosen, and a variant build names its
-files after the variant. **Analyze → Reports → Variants** opens the
-[assembly variants](manufacturing/bom-and-placement.md#assembly-variants) table. Both buttons
-are also in the PCB Layout Analyze tab.
+**Analyze → Reports → BOM** opens the [bill of materials](manufacturing/bom-and-placement.md)
+table from the schematic, with no board needed: per part or grouped, for Base or an
+assembly variant, saved as CSV, TSV, XLSX or HTML, plus the BOM and placement ZIP when the
+project has a board. **Variants** next to it edits the assembly variants. The same buttons are
+in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
