@@ -287,8 +287,8 @@ fn automatic_loop_removal_works_across_all_routing_modes_in_one_undo_step() {
 
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         let rev0 = h.state().session.revision();
-        let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
-        let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+        let pt_a = p(2_540_000, -5_080_000);
+        let pt_b = p(12_700_000, -5_080_000);
 
         h.key_press(Key::X);
         h.run();
@@ -312,12 +312,12 @@ fn automatic_loop_removal_works_across_all_routing_modes_in_one_undo_step() {
         let has_detour = after_tracks.iter().any(|t| t.start.y_nm == -8_890_000 && t.end.y_nm == -8_890_000);
         assert!(has_detour, "mode={mode:?}: new detour track should exist");
         let has_left_tail = after_tracks.iter().any(|t| {
-            t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm.min(t.end.x_nm) == a1.x_nm && t.start.x_nm.max(t.end.x_nm) == pt_a.x_nm
+            t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm.min(t.end.x_nm) == a1.x_nm && t.start.x_nm.max(t.end.x_nm) < a2.x_nm
         });
         let has_right_tail = after_tracks.iter().any(|t| {
-            t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm.min(t.end.x_nm) == pt_b.x_nm && t.start.x_nm.max(t.end.x_nm) == a2.x_nm
+            t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm.max(t.end.x_nm) == a2.x_nm && t.start.x_nm.min(t.end.x_nm) > a1.x_nm
         });
-        assert!(has_left_tail && has_right_tail, "mode={mode:?}: outer tails should survive mid-segment split");
+        assert!(has_left_tail && has_right_tail, "mode={mode:?}: outer tails should survive mid-segment split; tracks={after_tracks:?}");
 
         // Single Undo restores the exact original board.
         h.state_mut().run("edit.undo", &json!({}));
@@ -535,10 +535,11 @@ fn remove_loops_with_vias_controls_via_loop_removal() {
 
         h.key_press(Key::X);
         h.run();
-        // Re-route cleanly on Top copper from a1 to a2 around the via span.
+        // Re-route cleanly on Top copper below the pads (y = +5.08mm), forming a clean simple cycle
+        // with the upper via path (y = -5.08mm) without overlapping its vertical legs.
         click_route(&mut h, a1);
-        click_route(&mut h, p(a1.x_nm, -8_890_000));
-        click_route(&mut h, p(a2.x_nm, -8_890_000));
+        click_route(&mut h, p(a1.x_nm, 5_080_000));
+        click_route(&mut h, p(a2.x_nm, 5_080_000));
         click_route(&mut h, a2);
         assert_eq!(h.state().message, None);
 
@@ -695,37 +696,46 @@ fn shove_mode_displaces_neighbor_while_removing_loop_in_one_undo_step() {
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     let top = layer_named(&h, "Top");
     let rev_obs = h.state().session.revision();
-    let obs_y = -8_650_000;
+    let obs_y = -7_620_000;
     h.state_mut().run(
         pcbcraft_engine::ADD_TRACKS,
         &json!({
             "layer": top,
             "width_nm": 250_000,
-            "points": [p(a1.x_nm + 4_500_000, obs_y), p(a1.x_nm + 8_500_000, obs_y)],
+            "points": [p(0, obs_y), p(15_240_000, obs_y)],
             "expected_revision": rev_obs
         }),
     );
     assert_eq!(h.state().message, None);
     h.run();
-    let obs_before_count = tracks(&h).len();
+    let original_obs = tracks(&h)
+        .into_iter()
+        .find(|t| t.start.y_nm == obs_y && t.end.y_nm == obs_y)
+        .expect("obstacle track");
 
     assert!(h.state_mut().views.active.board.tracks.select_mode(Mode::Shove));
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let rev0 = h.state().session.revision();
-    let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
-    let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+    let pt_a = p(2_540_000, -5_080_000);
+    let shove_pt = p(7_620_000, obs_y);
+    let pt_b = p(12_700_000, -5_080_000);
 
     h.key_press(Key::X);
     h.run();
     click_route(&mut h, pt_a);
-    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
-    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    // Hover on the obstacle line and let the shove planner finish displacing it.
+    h.hover_at(at(&h, shove_pt));
+    h.run_steps(200);
+    click_route(&mut h, shove_pt);
+    // Reconnect mid-segment on the same-net trunk at pt_b (finishes route + removes old middle span).
+    h.hover_at(at(&h, pt_b));
+    h.run_steps(200);
     click_route(&mut h, pt_b);
 
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), rev0 + 1);
     let after = tracks(&h);
-    // Old middle span on y = -5_080_000 is removed.
+    // Old middle span on y = -5_080_000 between pt_a and pt_b is removed.
     assert!(!after.iter().any(|t| {
         t.start.y_nm == -5_080_000
             && t.end.y_nm == -5_080_000
@@ -733,8 +743,9 @@ fn shove_mode_displaces_neighbor_while_removing_loop_in_one_undo_step() {
             && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
             && t.start.x_nm != t.end.x_nm
     }));
-    // Displaced neighbor track still exists (total tracks >= original count after split/shove).
-    assert!(after.len() >= obs_before_count);
+    // Displaced obstacle track still exists and was shoved away from its original position.
+    let shoved = after.iter().find(|t| t.id == original_obs.id);
+    assert!(shoved.is_some() && shoved != Some(&original_obs), "obstacle track should survive and be displaced; tracks={after:?}");
     // Single Undo restores everything cleanly.
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);

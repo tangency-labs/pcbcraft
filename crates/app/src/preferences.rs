@@ -809,8 +809,11 @@ impl PreferencesWindow {
         #[cfg(target_arch = "wasm32")]
         let native_page_defaults = false;
         // Search results span pages, so there is no single page whose defaults to restore.
+        let shortcuts_customized = self.state.page == SHORTCUTS && preferences.routing.post_placement_shortcut != CustomShortcut::default();
         let defaults_enabled =
-            (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | PCB_EDITOR | LIBRARIES | SHORTCUTS) || native_page_defaults)
+            (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | PCB_EDITOR | LIBRARIES)
+                || shortcuts_customized
+                || native_page_defaults)
                 && !settings::searching(&self.state.query);
         #[cfg(not(target_arch = "wasm32"))]
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
@@ -1852,11 +1855,17 @@ mod tests {
         assert!(!h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").accesskit_node().is_disabled());
 
         // Disabling modifier and enabling ONLY post-placement also enables Remove loops with vias.
-        h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops when holding modifier during placement").click();
+        let modifier_box = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops when holding modifier during placement");
+        modifier_box.scroll_to_me();
+        modifier_box.click();
         h.run();
-        h.get_by_role_and_label(egui::Role::CheckBox, "Post-placement \"Remove loops from last route\" shortcut").click();
+        let post_box = h.get_by_role_and_label(egui::Role::CheckBox, "Post-placement \"Remove loops from last route\" shortcut");
+        post_box.scroll_to_me();
+        post_box.click();
         h.run();
         assert!(h.state().preferences.routing.post_placement_loop_removal);
-        assert!(!h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").accesskit_node().is_disabled());
+        let vias_box = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+        vias_box.scroll_to_me();
+        assert!(!vias_box.accesskit_node().is_disabled());
     }
 }

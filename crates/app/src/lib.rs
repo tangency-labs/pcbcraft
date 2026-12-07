@@ -2742,17 +2742,17 @@ impl PcbApp {
                 self.start_measure();
             }
             self.views.active.board.tracks.connected_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::U));
+            if self.views.active.board.tracks.tool && ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::D)) {
+                self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
+                self.views.active.board.tracks.invalidate_preview_preparation();
+                self.loop_notice = Some(if self.preferences.routing.auto_remove_loops {
+                    "Automatic loop removal enabled.".to_owned()
+                } else {
+                    "Automatic loop removal disabled.".to_owned()
+                });
+            }
             self.views.active.board.tracks.drag_segment_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D));
             if self.views.active.board.tracks.tool {
-                if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::D)) {
-                    self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
-                    self.views.active.board.tracks.invalidate_preview_preparation();
-                    self.loop_notice = Some(if self.preferences.routing.auto_remove_loops {
-                        "Automatic loop removal enabled.".to_owned()
-                    } else {
-                        "Automatic loop removal disabled.".to_owned()
-                    });
-                }
                 let remove_mod = self.preferences.routing.remove_loops_modifier;
                 let remove_mod_held = self.preferences.routing.modifier_loop_removal && ctx.input(|i| remove_mod.matches(i.modifiers));
                 let enter_keys = if remove_mod_held { ctx.input(|i| i.modifiers) } else { route_keys };
