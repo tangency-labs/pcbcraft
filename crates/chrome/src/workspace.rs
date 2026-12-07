@@ -1079,6 +1079,13 @@ pub fn ribbon_group_with_menu(ui: &mut Ui, title: &str, tools: &[RibbonTool<'_>]
     ribbon_group_with_popups(ui, title, tools, menu_tools, |_, _, _| {})
 }
 
+/// Draw a ribbon group with additional menu-only options whose automation identities are supplied
+/// separately from their display labels, keeping user-named items distinct from built-in actions
+/// and from other menu items sharing the same label.
+pub fn ribbon_group_with_named_menu(ui: &mut Ui, title: &str, tools: &[RibbonTool<'_>], menu_tools: &[(&str, RibbonTool<'_>)]) -> Option<usize> {
+    ribbon_group_inner(ui, title, tools, menu_tools, |_, _, _| {})
+}
+
 /// Attach host-owned choice menus to actual shared ribbon button responses. The host
 /// renders menu rows through chrome and handles choices after the ribbon pass.
 pub fn ribbon_group_with_popups(
@@ -1086,6 +1093,17 @@ pub fn ribbon_group_with_popups(
     title: &str,
     tools: &[RibbonTool<'_>],
     menu_tools: &[RibbonTool<'_>],
+    popup: impl FnMut(&mut Ui, usize, &Response),
+) -> Option<usize> {
+    let menu_tools: Vec<_> = menu_tools.iter().map(|&tool| (tool.label, tool)).collect();
+    ribbon_group_inner(ui, title, tools, &menu_tools, popup)
+}
+
+fn ribbon_group_inner(
+    ui: &mut Ui,
+    title: &str,
+    tools: &[RibbonTool<'_>],
+    menu_tools: &[(&str, RibbonTool<'_>)],
     mut popup: impl FnMut(&mut Ui, usize, &Response),
 ) -> Option<usize> {
     use solidcraft_ui_kit::ribbon as shared;
@@ -1127,7 +1145,7 @@ pub fn ribbon_group_with_popups(
             })
             .collect(),
         cells: Vec::new(),
-        commands: tools.iter().chain(menu_tools).map(|tool| tool.description).collect(),
+        commands: tools.iter().map(|tool| tool.description).chain(menu_tools.iter().map(|(_, tool)| tool.description)).collect(),
         icon: None,
         enabled: true,
         open: false,
@@ -1186,16 +1204,17 @@ pub fn ribbon_group_with_popups(
         egui::Popup::menu(response).frame(crate::menu::frame()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(t.control_height * 7.0);
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (index, tool) in tools.iter().chain(menu_tools).enumerate() {
+            let entries = tools.iter().map(|tool| (tool.label, tool)).chain(menu_tools.iter().map(|(key, tool)| (*key, tool)));
+            for (index, (key, tool)) in entries.enumerate() {
                 if index == tools.len() && index > 0 {
                     ui.separator();
                 }
-                let handle = format!("toolbar:{title}:menu:{}", tool.label);
+                let handle = format!("toolbar:{title}:menu:{key}");
                 let mut item = crate::MenuItem::new(tool.label).named(&handle).tool_icon(tool.icon).shortcut(tool.shortcut).enabled(tool.enabled);
                 if let Some(kind) = tool.menu_check {
                     item = item.with_check(kind, tool.active);
                 }
-                if item.show(ui) {
+                if ui.push_id(key, |ui| item.show(ui)).inner {
                     picked = Some(index);
                 }
             }
@@ -2108,5 +2127,66 @@ mod ribbon_tests {
         }
         assert!((panel_min_height(true) - 34.0).abs() < f32::EPSILON);
         assert!((panel_min_height(false) - (card_header_height() + 2.0 * FLOATING_GAP)).abs() < f32::EPSILON);
+    }
+
+    /// Named menu items keep their visible labels independent of their automation identities,
+    /// so entries sharing a label with a built-in action or with each other publish distinct handles.
+    #[test]
+    fn named_menu_items_publish_distinct_handles_for_duplicate_labels() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let setup = RibbonTool {
+            icon: ToolIcon::Outputs,
+            label: "Output Setup",
+            description: "Configure fabrication outputs",
+            shortcut: "",
+            enabled: true,
+            active: false,
+            menu_check: None,
+        };
+        let recipe = RibbonTool {
+            icon: ToolIcon::Outputs,
+            label: "Output Setup",
+            description: "Generate output recipe Output Setup",
+            shortcut: "",
+            enabled: true,
+            active: false,
+            menu_check: None,
+        };
+        let draw = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::automation::begin(ui.ctx(), true);
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ribbon_group_with_named_menu(ui, "Fabrication", &[setup], &[("recipe:first", recipe), ("recipe:second", recipe)]);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+        };
+        draw(Vec::new());
+        let trigger =
+            crate::automation::targets(&ctx).into_iter().find(|target| target.name == "toolbar:Fabrication:menu").expect("menu trigger handle");
+        let pos = trigger.rect.center();
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        draw(Vec::new());
+        let targets = crate::automation::targets(&ctx);
+        for expected in ["toolbar:Fabrication:menu:Output Setup", "toolbar:Fabrication:menu:recipe:first", "toolbar:Fabrication:menu:recipe:second"] {
+            let count = targets.iter().filter(|target| target.name == expected).count();
+            assert_eq!(count, 1, "{expected} should publish exactly once: {targets:?}");
+        }
     }
 }

@@ -616,7 +616,7 @@ impl PcbApp {
         let setup_tool = self.output_setup_tool();
         let busy = self.fabrication_exports.busy();
         let recipe_enabled = setup_tool.enabled;
-        let recipes: Vec<(uuid::Uuid, String, String)> = self
+        let recipes: Vec<(uuid::Uuid, String, String, String)> = self
             .session
             .project()
             .zip(board)
@@ -625,7 +625,14 @@ impl PcbApp {
                     .output_recipes()
                     .iter()
                     .filter(|recipe| recipe.content.board == board)
-                    .map(|recipe| (recipe.id, recipe.content.name.clone(), format!("Generate output recipe {}", recipe.content.name)))
+                    .map(|recipe| {
+                        (
+                            recipe.id,
+                            format!("recipe:{}", recipe.id),
+                            recipe.content.name.clone(),
+                            format!("Generate output recipe {}", recipe.content.name),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -638,23 +645,28 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let recipe_tools: Vec<RibbonTool<'_>> = recipes
+        let recipe_tools: Vec<(&str, RibbonTool<'_>)> = recipes
             .iter()
-            .map(|(_, name, description)| RibbonTool {
-                icon: ToolIcon::Outputs,
-                label: name.as_str(),
-                description: description.as_str(),
-                shortcut: "",
-                enabled: recipe_enabled,
-                active: busy,
-                menu_check: None,
+            .map(|(_, key, name, description)| {
+                (
+                    key.as_str(),
+                    RibbonTool {
+                        icon: ToolIcon::Outputs,
+                        label: name.as_str(),
+                        description: description.as_str(),
+                        shortcut: "",
+                        enabled: recipe_enabled,
+                        active: busy,
+                        menu_check: None,
+                    },
+                )
             })
             .collect();
-        match workspace::ribbon_group_with_menu(ui, "Fabrication", &[setup_tool, review], &recipe_tools) {
+        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, review], &recipe_tools) {
             Some(0) => self.begin_output_setup(),
             Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
             Some(index) => {
-                if let Some((recipe, _, _)) = recipes.get(index - 2) {
+                if let Some((recipe, _, _, _)) = recipes.get(index - 2) {
                     self.export_fabrication_recipe(ui.ctx(), *recipe);
                 }
             }

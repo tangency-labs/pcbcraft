@@ -152,7 +152,9 @@ as manual input.
 
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `toolbar:Board:menu:Pour copper`.
-Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows.
+Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows. Saved output
+recipes in the Fabrication menu use `toolbar:Fabrication:menu:recipe:RECIPE_ID`
+so recipe display names stay independent of menu identity.
 Open `toolbar:workspace` to discover workspace rows by workspace ID,
 including beside and window actions where offered. Use `toolbar:commands`
 as the scroll target when a narrow ribbon clips the commands.
