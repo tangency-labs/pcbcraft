@@ -8,7 +8,7 @@ use crate::{
 };
 use pcbcraft_geometry::substrate::{BoardPoint, polygon_triangles};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 use uuid::Uuid;
 
 mod dimension;
@@ -223,16 +223,19 @@ impl Artwork {
 }
 
 impl Text {
+    /// Borrow authored literal text. Bound substituted text to what the board lettering accepts.
+    fn resolved_content<'a>(&'a self, component: Option<(&'a str, &'a str)>, fields: &'a [Field]) -> Cow<'a, str> {
+        let value = match &self.content {
+            Content::Literal { value } => return Cow::Borrowed(value),
+            Content::Reference => component.map_or("REF", |(reference, _)| reference),
+            Content::Value => component.map_or("Value", |(_, value)| value),
+            Content::Field { id } => fields.iter().find(|field| field.id == *id).map_or("", |field| field.content(component)),
+        };
+        Cow::Owned(value.chars().filter(|ch| !ch.is_control()).take(128).collect())
+    }
+
     /// Adapt the footprint's local text to the same solid lettering used by board drawings.
     fn drawing(&self, component: Option<(&str, &str)>, fields: &[Field]) -> drawing::Drawing {
-        // Live component values can be longer than supported board lettering.
-        let preview = |value: &str| value.chars().filter(|ch| !ch.is_control()).take(128).collect();
-        let content = match &self.content {
-            Content::Literal { value } => value.clone(),
-            Content::Reference => preview(component.map_or("REF", |(reference, _)| reference)),
-            Content::Value => preview(component.map_or("Value", |(_, value)| value)),
-            Content::Field { id } => fields.iter().find(|field| field.id == *id).map_or_else(String::new, |field| preview(field.content(component))),
-        };
         drawing::Drawing {
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(1),
@@ -241,7 +244,7 @@ impl Text {
             filled: false,
             stroke_nm: Some(self.style.stroke_nm),
             text: Some(drawing::Text {
-                content,
+                content: self.resolved_content(component, fields).into_owned(),
                 height_nm: self.style.height_nm,
                 width_nm: self.style.width_nm,
                 rotation_mdeg: self.style.rotation_mdeg,
@@ -358,6 +361,22 @@ fn fill_triangles(points: &[Point]) -> Result<Vec<[u32; 3]>, pcbcraft_geometry::
     polygon_triangles(&points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect::<Vec<_>>())
 }
 
+/// Enumerate the visible fields that have a positioned text presentation.
+fn positioned_text(fields: &[Field]) -> impl Iterator<Item = (&LayerRef, Text)> {
+    fields.iter().filter(|field| field.visible).filter_map(Field::text)
+}
+
+/// Measure the resolved UTF-8 text on included layers before creating stroke paths.
+pub(super) fn text_bytes(artwork: &[Artwork], fields: &[Field], component: (&str, &str), includes_layer: impl Fn(&LayerRef) -> bool) -> usize {
+    let authored = artwork.iter().filter_map(|item| match item {
+        Artwork::Text { layer, text } if includes_layer(layer) => Some(text.resolved_content(Some(component), fields).len()),
+        _ => None,
+    });
+    let positioned =
+        positioned_text(fields).filter(|(layer, _)| includes_layer(layer)).map(|(_, text)| text.resolved_content(Some(component), fields).len());
+    authored.chain(positioned).fold(0, usize::saturating_add)
+}
+
 /// Project artwork and visible field presentations on the requested local layers.
 pub fn paths<'a>(
     artwork: &'a [Artwork],
@@ -369,10 +388,7 @@ pub fn paths<'a>(
         .iter()
         .filter(move |item| includes_layer(item.layer()))
         .flat_map(move |item| item.paths_with(component, fields).map(move |path| (item.layer(), path)));
-    let positioned = fields
-        .iter()
-        .filter(|field| field.visible)
-        .filter_map(Field::text)
+    let positioned = positioned_text(fields)
         .filter(move |(layer, _)| includes_layer(layer))
         .flat_map(move |(layer, text)| text.paths(component, fields).map(move |path| (layer, path)));
     authored.chain(positioned)
@@ -456,6 +472,52 @@ pub(super) fn bound_layer(project: &Project, layer: &Layer) -> Option<Uuid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The budget follows lettering substitutions, visibility and the same UTF-8 limit as drawing.
+    #[test]
+    fn artwork_text_bytes_follow_resolved_lettering() {
+        let layer = LayerRef::User { id: "guide".into() };
+        let at = Point { x_nm: 0, y_nm: 0 };
+        let style = TextStyle {
+            height_nm: 1_000_000,
+            width_nm: 1_000_000,
+            stroke_nm: 150_000,
+            rotation_mdeg: 0,
+            horizontal: None,
+            vertical: None,
+            mirrored: false,
+        };
+        let field = |id: &str, role, visible| Field {
+            id: id.into(),
+            name: id.into(),
+            value: format!("authored {id}"),
+            visible,
+            role,
+            layer: Some(layer.clone()),
+            at: Some(at),
+            style: Some(style),
+        };
+        let mut metadata = field("metadata", FieldRole::Custom, true);
+        metadata.layer = None;
+        metadata.at = None;
+        metadata.style = None;
+        let fields = [field("reference", FieldRole::Reference, true), field("value", FieldRole::Value, false), metadata];
+        let artwork = [
+            (Content::Literal { value: "literal é".into() }, "literal é".len()),
+            (Content::Reference, 2),
+            (Content::Value, 256),
+            (Content::Field { id: "reference".into() }, 2),
+            (Content::Field { id: "value".into() }, 256),
+            (Content::Field { id: "metadata".into() }, "authored metadata".len()),
+        ];
+        let value = format!("\n{}", "µ".repeat(130));
+        for (content, bytes) in artwork {
+            let artwork = Artwork::Text { layer: layer.clone(), text: Text { at, style, content } };
+            let component = ("R\t7", value.as_str());
+            assert_eq!(text_bytes(std::slice::from_ref(&artwork), &fields, component, |_| true), bytes + 2);
+            assert_eq!(text_bytes(std::slice::from_ref(&artwork), &fields, component, |_| false), 0);
+        }
+    }
 
     #[test]
     fn footprint_user_artwork_rejects_non_simple_fill() {

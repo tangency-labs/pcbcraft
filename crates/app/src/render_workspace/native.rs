@@ -660,7 +660,7 @@ impl PcbApp {
             .arrangement_dialog_host()
             .or_else(|| self.rule_dialog_host())
             .or_else(|| self.render_browse_host())
-            .or_else(|| self.report_dialog_host())
+            .or_else(|| self.window_dialog_host())
             .unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
@@ -695,6 +695,9 @@ impl PcbApp {
             workspace::ribbon(ui, "3D render", &["View"], &mut 0, workspace::Workspaces { entries: &entries, ..crate::WORKSPACES }, &[], |ui, _| {
                 action = workspace::ribbon_group(ui, "Board", &tools)
             });
+        if response.search {
+            self.open_command_search(ui.ctx());
+        }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
         }
@@ -1109,9 +1112,12 @@ pub(crate) fn wait_for_preview(h: &mut egui_kittest::Harness<'_, PcbApp>) {
 }
 
 /// Wait for the requested presentation when an older result is already on screen.
+///
+/// Panics after 30 s. The deadline only guards against a hung worker; fill previews take
+/// several seconds while the full app suite runs in parallel.
 #[cfg(test)]
 fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches: impl Fn(Request) -> bool) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         h.step();
         let app = h.state();
@@ -1635,7 +1641,7 @@ mod tests {
         let on_arc = 3. * std::f64::consts::FRAC_1_SQRT_2;
         for (layer_mask, tracks, visible) in [(1, true, true), (2, true, false), (1, false, false)] {
             let mut triangles = Vec::new();
-            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, layer_mask, selection(tracks), |layer, t| {
+            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, layer_mask, selection(tracks), |layer, t| {
                 assert_eq!(layer, Some(front));
                 triangles.push(t);
             })
@@ -1648,12 +1654,19 @@ mod tests {
         let silk_mask = layer_bit(layers(board).iter().position(|l| l.id == silk).unwrap());
         let mut triangles = Vec::new();
         let selected = Selection { layers: silk_mask, visibility: Visibility::ALL, fill: None, artwork_only: false };
-        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, selected, |material, layer, t| {
-            assert!(material == Material::Silkscreen);
-            assert_eq!(layer, silk);
-            assert!(t[0].z < -1.6);
-            triangles.push(t);
-        })
+        super::super::surfaces::visit(
+            board,
+            1_600_000,
+            copper::RASTER_OFFSET_MM,
+            super::super::scene::Detail::STANDARD,
+            selected,
+            |material, layer, t| {
+                assert!(material == Material::Silkscreen);
+                assert_eq!(layer, silk);
+                assert!(t[0].z < -1.6);
+                triangles.push(t);
+            },
+        )
         .unwrap();
         assert!(!triangles.is_empty());
         let drawing = board.drawings().into_iter().find(|drawing| drawing.text.is_some()).unwrap();
@@ -1704,9 +1717,16 @@ mod tests {
         let pad = board.footprints().next().unwrap().pads[0].center;
         let mut result = Vec::new();
         let selection = super::super::scene::Selection { layers: u128::MAX, visibility: Visibility::ALL, fill: None, artwork_only: false };
-        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, selection, |material, _, triangle| {
-            result.push((material, triangle));
-        })
+        super::super::surfaces::visit(
+            board,
+            1_600_000,
+            copper::RASTER_OFFSET_MM,
+            super::super::scene::Detail::STANDARD,
+            selection,
+            |material, _, triangle| {
+                result.push((material, triangle));
+            },
+        )
         .unwrap();
         let covers = |material, x, y, front| {
             result.iter().any(|&(kind, [a, b, c])| {
@@ -1811,7 +1831,7 @@ mod tests {
         assert_eq!(h.state().session.inspect(), before);
         let board = h.state().session.project().unwrap().boards().next().unwrap();
         let mut depths = Vec::new();
-        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, 3, Visibility { vias: false, ..Visibility::ALL }, |_, points| {
+        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, 3, Visibility { vias: false, ..Visibility::ALL }, |_, points| {
             depths.push(points[0].z)
         })
         .unwrap();

@@ -200,7 +200,7 @@ the same `VCC` net name, which can be changed before placement.
    and press **Q**, or use **Capture → No connect** and click several targets.
    The X snaps to each attachment. Press **Esc**, select a placed X, then press
    **Delete** to remove only the marker. Dragging a wire-end X stretches its wire;
-   **Esc** cancels the drag. Right-click **Delete** also removes the marker. **Analyze → Electrical menu → No-connect check** inspects
+   **Esc** cancels the drag. Right-click **Delete** also removes the marker. **Analyze → ERC** inspects
    this intent and any saved wiring conflicts. Remove the X before adding a wire;
    marked endpoints block new connections, including with **W**.
 
@@ -280,8 +280,8 @@ visible across PCB tabs, with alignment actions in **Layout → Modify**.
 Through MCP you can [set exact spacing between footprint origins](pcb-layout-workflow.md#set-pitch-distribution)
 or [align to a fixed reference footprint](pcb-layout-workflow.md#align-to-a-reference-footprint).
 The router defaults to Walkaround and keeps its starting net through vertices
-and vias. Open **Layout → Route → Router Settings** to choose Walkaround, Shove,
-or Highlight collisions for new routes, **D**, and held drags on a single track.
+and vias. On the **Layout** ribbon, **Router Settings** beside **Track** and
+**Via** lets you choose separate policies for routing and dragging.
 The settings card can float or dock through its **⋯** menu while you work. In
 Highlight collisions, existing blockers turn green and placement waits for a
 clear path. Release a held drag on the validated preview to commit one undoable
@@ -295,7 +295,7 @@ remember their snap spacing separately, so changing one editor's grid does not
 replace the other's startup choice.
 
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
-the other pane highlights it while keeping its own selection. **View → Settings**
+the other pane highlights it while keeping its own selection. **View → Preferences**
 can also pan other views to reveal a selection. On desktop, **View → New window**
 opens another editor window laid out like this one, with the same panes and cameras as
 independent views; repeat it for another
@@ -358,7 +358,7 @@ The name appears above the outline. Drag the body/name to move the sheet, or
 select it and drag a corner handle to resize; **Esc** cancels an active gesture.
 Place a hierarchical label with **H** or **Sheets → Hierarchical label**, enter its name and direction, then
 connect its pointed anchor with **W**. A matching sheet pin appears automatically
-on the parent symbol. Names and directions stay synchronized when you edit the
+on the parent symbol; click it to select it, drag it to move it along the sheet outline. Names and directions stay synchronized when you edit the
 label with **E** or its context menu. The Browser shows the same nesting in
 schematic and PCB workspaces. See [hierarchical sheets](schematic/hierarchical-sheets.md).
 See [arrangements](design/board-workspace-plan.md#named-arrangements-and-reopening-a-project)
@@ -486,7 +486,7 @@ window icon opens the board directly in another native window; repeat it to open
 another. Each split pane has an **×** beside its document title that closes only
 that view and leaves the other views in place. Select a symbol or a footprint marker and
 check the counterpart's amber highlight. Each view keeps its own edit selection,
-zoom and position, with optional panning under **View → Settings**.
+zoom and position, with optional panning under **View → Preferences**.
 
 Both workspaces use the same **Browser**, with **Sheets** and **Boards** under the
 project. Ordinary clicks stay in the current workspace: document rows from the
@@ -499,7 +499,7 @@ workspace. The workspace picker remains available.
 In the board workspace, Properties shows its stored reference, value, definition
 and unit-aware coordinate readouts.
 
-Use **Layout → Board → Board setup**, or **Board setup…** in Layers, to edit the board.
+Use **Layout → Board → Setup**, or **Board setup…** in Layers, to edit the board.
 Choose any even copper count from 2 through 64; 10- and 12-layer boards are included.
 **Board editor layers** edits names and unused optional layer membership.
 **Physical stackup** edits copper/dielectric thicknesses, tolerance and core/prepreg
@@ -674,6 +674,8 @@ Use **Analyze → Rules** in either editor to create or edit net classes. **New 
 opens a sparse definition: check a dimension to give the class an opinion, or leave
 it unchecked to inherit defaults. Save class commits one undoable edit. Classes
 can be authored in a schematic-only project; they do not create a board.
+Choose **Differential pairs…** in Rules to record positive and negative nets.
+See the [pair editor guide](pcb/net-class-editor.md#differential-pairs).
 
 To declare a net's or class's working voltage, use the **Working voltage** page in
 **Analyze → Rules** or the [electrical intent commands](formats/electrical-intent.md).
@@ -706,9 +708,12 @@ Run **Analyze → DRC** to check the board. The check shows its current stage wh
 pan and zoom remain available. **Cancel check**, **Esc** or leaving the view stops
 unfinished work; **Run again** replaces it with a check of the current revision.
 Edits and project reopening invalidate unfinished reports. Click a current finding
-to center its marker; if it names pads or footprints, their parts are also
-highlighted in open PCB and schematic views. Run the check again before navigating
-from an out-of-date result.
+to select its footprints, tracks, vias, zones or board graphics and frame them in
+that view; a finding without such objects centers its marker instead. Other views
+of the board keep their cameras, and open schematic views highlight and reveal the
+reported parts.
+Selecting a finding never edits the project. An out-of-date result does not
+navigate; run the check again first.
 
 Pad clearance is measured against the
 resolved circular, oval, rounded-rectangle or rectangular copper contour, including
@@ -760,9 +765,17 @@ launch `target/debug/pcbcraft-cli` with arguments
 repository as its working directory. Use `.exe` on Windows. Running that command
 in a terminal waits for MCP input; it is not an interactive command prompt.
 Headless edits change only that process's in-memory session. They do not edit an
-open GUI window or save back to the file. For a review that must not edit even
-that snapshot, add `--read-only` to the headless arguments. See
-[headless MCP](automation/headless-mcp.md#headless-mcp) for scope discovery and refusal details.
+open GUI window, and nothing is written until you save. `{"command":"file.save","params":{}}`
+writes the edits back to the opened project, leaving unchanged files byte for byte
+as they were; it is refused, and writes nothing, if the project changed on disk since
+the session opened it. Point `--project` at your own copy rather than the checked-in
+example before saving in place. To keep the result as a new project instead, call
+`execute` with
+`{"command":"file.save_as","params":{"path":"/absolute/path/copy","format":"folder"}}`
+(or `"format":"archive"` for a `.pc` file). It writes a new project there and
+refuses existing destinations; the opened project stays unchanged. For a review
+that must not edit even that snapshot, add `--read-only` to the headless arguments. See
+[headless MCP](automation/headless-mcp.md#save-a-headless-session) for saving, and for scope discovery and refusal details.
 
 To read back a connectivity export, call `execute` with
 `{"command":"project.export_netlist","params":{}}`. Take the text from
@@ -936,7 +949,8 @@ changes, in one Undo step. Cancel leaves both documents alone. To associate nets
 edit the same published identity/revision used by the project; **Edit copy** does
 not infer that association. See [pin renumbering](libraries/properties-and-library-editors.md#review-pin-renumbering).
 
-On desktop, **Parts Library → New → Library** creates a writable native folder.
+On desktop, **Parts Library → New → Library** creates a writable native library
+in an empty folder you pick, or in a new folder made in the picker.
 Create a symbol or footprint and publish it to that collection first, or choose an
 existing populated writable collection. Select a published item and choose **Edit**, then change its
 geometry in the matching editor. **Library → Publish…** (Ctrl/Cmd+S) adds an
@@ -1018,7 +1032,8 @@ file contents and save behavior.
 Choose **Parts Library** in the workspace picker, or **Libraries → Sources**. Select a
 library and Type in Browser, search its items, and select a row for Preview.
 **Add library** opens a folder or bundle; desktop bundles install into a new
-folder. Remove leaves files intact, while Delete moves an eligible folder to
+folder. On desktop, an empty folder offers **Create a library here**, which asks
+for the library name, ID and license before writing anything. Remove leaves files intact, while Delete moves an eligible folder to
 system trash after confirmation. In the browser, added libraries need reopening
 after a reload. Projects keep their pinned copies. See the
 [native source guide](libraries/native-library-sources.md) for limits and source diagnostics.

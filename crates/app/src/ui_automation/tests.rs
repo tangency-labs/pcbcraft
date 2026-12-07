@@ -79,6 +79,25 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// #1030: the View ribbon's Preferences button is a stable live target that opens the
+/// Preferences dialog at the view options, without changing the project.
+#[test]
+fn named_view_preferences_opens_preferences_at_the_view_options() {
+    let mut h = ready();
+    let before = h.state().session.inspect();
+    crate::tests::click(&mut h, "View");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Editors:"})).unwrap();
+    let names = handles["handles"].as_array().unwrap();
+    assert!(names.iter().any(|t| t["name"] == "toolbar:Editors:Preferences" && t["enabled"] == true), "{handles}");
+    assert!(!names.iter().any(|t| t["name"] == "toolbar:Editors:Settings"), "{handles}");
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Editors:Preferences"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(matches!(h.state().dialog, crate::Dialog::Preferences(_)));
+    h.run();
+    h.get_by_label("Follow selection mode");
+    assert_eq!(h.state().session.inspect(), before);
+}
+
 /// The named Home action starts the open job directly.
 #[test]
 fn named_home_open_starts_the_project_picker() {
@@ -269,7 +288,9 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
-    ("no_connect_check", |h| h.state_mut().inspect_no_connects()),
+    ("variants", |h| h.state_mut().open_variants()),
+    ("bom", |h| h.state_mut().open_bom()),
+    ("no_connect_check", |h| h.state_mut().run_erc()),
     ("sheet", |h| {
         let app = h.state_mut();
         app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
@@ -279,6 +300,11 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("kicad_import", |h| h.state_mut().dialog = crate::Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into()))),
     ("rules", |h| h.state_mut().begin_rules()),
     ("board_rules", |h| h.state_mut().begin_board_rules()),
+    ("differential_pairs", |h| {
+        let app = h.state_mut();
+        let source = app.views.active.input(&app.session).unwrap();
+        app.begin_pairs_from(source).unwrap();
+    }),
     ("annotate", |h| {
         let app = h.state_mut();
         app.begin_annotation(app.views.active.id()).unwrap();
@@ -358,6 +384,54 @@ fn a_command_refused_by_the_rules_dialog_runs_after_its_dismiss_target() {
     assert!(inspected_dialog(&h).is_null());
     command(&mut h, "project.rename", json!({"name": "Renamed"})).unwrap();
     assert_eq!(h.state().session.revision(), revision + 1);
+}
+
+/// A dialog that closes during the pass that accepts a click's move frame (as a pair save
+/// closes its form) leaves that pass's targets painted under the dialog. The press must not be
+/// issued against them: it waits for the settling paint, where the vanished target cancels the
+/// rest of the click through the release path. A click that itself closes the dialog still
+/// completes, because it has no button frame left.
+#[test]
+fn queued_press_waits_for_the_settling_paint_after_a_dialog_closes_mid_pass() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog = crate::Dialog::About;
+    h.run();
+    let dismiss = inspected_dialog(&h)["dismiss"].as_str().unwrap().to_owned();
+    let before = document_state(&h);
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":dismiss}})).unwrap();
+
+    // The move frame enters a pass that painted About, and About closes after painting:
+    // the same accepted-paint step `editor_host_frame` runs with its painted discriminant.
+    let mut pass = h.input_mut().clone();
+    h.state_mut().automation_input(&ctx, &mut pass);
+    assert!(pass.events.iter().any(|event| matches!(event, Event::PointerMoved(_))));
+    assert!(!pass.events.iter().any(|event| matches!(event, Event::PointerButton { .. })));
+    h.state_mut().dialog = crate::Dialog::None;
+    h.state_mut().automation_painted(&ctx, std::mem::discriminant(&crate::Dialog::About));
+    let job = h.state().automation.job.as_ref().unwrap();
+    assert!(job.frames.front().is_some_and(|events| presses(events)));
+    assert_eq!(h.state().automation.snapshots[&HostId::ROOT].authority.dialog, std::mem::discriminant(&crate::Dialog::About));
+
+    // The next pass gets no button frame on that geometry; the job stays pending.
+    let mut next = h.input_mut().clone();
+    h.state_mut().automation_input(&ctx, &mut next);
+    assert!(!next.events.iter().any(|event| matches!(event, Event::PointerButton { .. })), "{:?}", next.events);
+    assert_eq!(h.state().automation.status()["state"], "pending");
+
+    // The settling paint drops About's targets, so the held press is cancelled, not issued.
+    let status = finish(&mut h);
+    assert_eq!(status["state"], "cancelled", "{status}");
+    assert!(status["reason"].as_str().unwrap().contains("moved"), "{status}");
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(document_state(&h), before);
+
+    // A click that closes the dialog itself completes once its last button frame is accepted.
+    h.state_mut().dialog = crate::Dialog::About;
+    h.run();
+    click_handle(&mut h, &dismiss);
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(document_state(&h), before);
 }
 
 #[test]
@@ -992,6 +1066,55 @@ fn an_overlay_cancels_a_coordinate_press_only_if_it_covers_the_target() {
     }
 }
 
+/// Routing and dragging can select different policies through the shared menus in either theme.
+#[test]
+fn named_router_settings_keep_routing_and_dragging_independent() {
+    use crate::board_tracks::DragPolicy;
+    use pcbcraft_chrome::workspace::panels::Position;
+    use pcbcraft_engine::board::route::Mode;
+    let combo_box = egui::accesskit::Role::ComboBox;
+
+    for theme in ["dark", "light"] {
+        for (width, position) in [(1600., Position::Floating), (820., Position::Right)] {
+            let mut h = ready_board();
+            h.set_size(egui::vec2(width, 950.));
+            let ctx = h.ctx.clone();
+            h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme":theme})).unwrap();
+            let view = &mut h.state_mut().views.active;
+            view.panels[crate::workspace_panels::ROUTER].set_position(position, None);
+            view.board.tracks.select_mode(Mode::Walkaround);
+            assert_eq!(view.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+            h.run();
+            click_handle(&mut h, "tab:Layout");
+            click_handle(&mut h, "toolbar:Route:Router Settings");
+            let revision = h.state().session.revision();
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Walkaround"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Highlight collisions"));
+
+            click_handle(&mut h, "router:new_track_policy");
+            click_handle(&mut h, "router:new_track_policy:shove");
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:free");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Free);
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:stop_at_clearance");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Stop);
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Shove"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            click_handle(&mut h, "toolbar:Route:Router Settings");
+            assert!(!h.state().views.active.board.router_settings_open);
+            click_handle(&mut h, "toolbar:Route:menu");
+            click_handle(&mut h, "toolbar:Route:menu:Router Settings");
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            assert_eq!(h.state().session.revision(), revision);
+        }
+    }
+}
+
 /// Exercise view-scoped filter and physical-layer targets through ordinary editor input.
 #[test]
 fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
@@ -1080,6 +1203,166 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
     assert_eq!(finish(h)["state"], "completed");
     h.run();
+}
+
+/// A DRC finding row is a live target scoped to its view. A named click selects and frames the
+/// reported track as a pointer click does, without editing the project; once an edit makes the
+/// result out of date the row stays listed but its target is disabled.
+#[test]
+fn named_drc_finding_selects_and_frames_its_track() {
+    use pcbcraft_engine::schematic::Point;
+    let mut h = ready();
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+    h.state_mut().browser.open = false;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let top = {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id.to_string()
+    };
+    let ends = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    let revision = h.state().session.revision();
+    // Narrower than the default minimum track width, so the check reports this one track.
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":ends,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let track = h.state().session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.state_mut().run_drc();
+    for _ in 0..1000 {
+        h.step();
+        if !h.state().views.active.board.drc.pending() {
+            break;
+        }
+    }
+    h.run();
+    assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
+    let board = h.state().views.active.board.target.unwrap().board;
+    let report = h.state().session.check_design(&json!({"board":board})).unwrap();
+    let index = report["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|finding| finding["kind"] == "track_width" && finding["items"] == json!([track.to_string()]))
+        .expect("a track width finding for the narrow track");
+    let shown = |h: &Harness<'_, PcbApp>, at: Point| {
+        let camera = &h.state().views.active.camera;
+        camera.shows(egui::Rect::from_pos(camera.screen(at, egui::Rect::ZERO)))
+    };
+    assert!(!ends.iter().any(|&end| shown(&h, end)), "the track starts outside the view");
+
+    let handle = format!("board_drc:{view}:finding:{index}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == true), "{handles}");
+    let before = h.state().session.inspect();
+    click_handle(&mut h, &handle);
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([track]));
+    assert!(ends.iter().all(|&end| shown(&h, end)), "the track is framed");
+    assert_eq!(h.state().session.inspect(), before, "selecting a finding edits nothing");
+
+    let revision = h.state().session.revision();
+    let moved = [Point { x_nm: 40_000_000, y_nm: 35_000_000 }, Point { x_nm: 45_000_000, y_nm: 35_000_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":moved,"expected_revision":revision}));
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == false), "{handles}");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap_err().contains("disabled"));
+}
+
+/// A finding over two overlapping Board Outline drawings frames both and focuses its marker
+/// whatever the selection filters say, but only an enabled Graphics filter puts the outlines in
+/// the editable selection. With Graphics off, Delete removes nothing and the status bar names
+/// the excluded filter, as a click on a filtered object does.
+#[test]
+fn named_drc_finding_honours_selection_filters_for_editing() {
+    use pcbcraft_engine::schematic::Point;
+    for graphics in [false, true] {
+        let mut h = ready();
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+        let ctx = h.ctx.clone();
+        let view = h.state().views.active.id().0;
+        h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+        h.state_mut().browser.open = false;
+        h.run();
+        let view = h.state().views.active.id().0;
+        let outline = {
+            let project = h.state().session.project().unwrap();
+            let layers = project.boards().next().unwrap().layers();
+            layers.into_iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id.to_string()
+        };
+        let square = |x: i64, y: i64| {
+            let mm = 1_000_000;
+            [(x, y), (x + 20, y), (x + 20, y + 20), (x, y + 20)].map(|(x, y)| Point { x_nm: x * mm, y_nm: y * mm })
+        };
+        let squares = [square(40, 30), square(50, 40)];
+        for points in &squares {
+            let revision = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::ADD_DRAWING, &json!({"layer":outline,"closed":true,"points":points,"expected_revision":revision}));
+            assert_eq!(h.state().message, None);
+        }
+        let drawings: std::collections::BTreeSet<_> =
+            h.state().session.project().unwrap().boards().next().unwrap().drawings().iter().map(|drawing| drawing.id).collect();
+        assert_eq!(drawings.len(), 2);
+        h.state_mut().views.active.filters.graphics = graphics;
+        h.state_mut().views.active.camera.center_on(Point { x_nm: -500_000_000, y_nm: -500_000_000 });
+        h.state_mut().run_drc();
+        for _ in 0..1000 {
+            h.step();
+            if !h.state().views.active.board.drc.pending() {
+                break;
+            }
+        }
+        h.run();
+        assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
+        let board = h.state().views.active.board.target.unwrap();
+        let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+        let mut ids: Vec<String> = drawings.iter().map(ToString::to_string).collect();
+        ids.sort();
+        let index = report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|finding| {
+                let mut items: Vec<String> = serde_json::from_value(finding["items"].clone()).unwrap_or_default();
+                items.sort();
+                finding["kind"] == "ambiguous_outline" && items == ids
+            })
+            .expect("an ambiguous outline finding naming both drawings");
+        let corners = || squares.iter().flatten().copied();
+        let shown = |h: &Harness<'_, PcbApp>, at: Point| {
+            let camera = &h.state().views.active.camera;
+            camera.shows(egui::Rect::from_pos(camera.screen(at, egui::Rect::ZERO)))
+        };
+        assert!(!corners().any(|at| shown(&h, at)), "the outlines start outside the view");
+
+        let before = h.state().session.inspect();
+        click_handle(&mut h, &format!("board_drc:{view}:finding:{index}"));
+        assert!(corners().all(|at| shown(&h, at)), "both outlines are framed");
+        let markers = h.state().views.active.board.drc.markers(Some(board));
+        assert_eq!(markers.iter().filter(|(_, focused)| *focused).count(), 1, "the finding stays highlighted");
+        assert!(markers[index].1);
+        let selected = h.state().views.active.board.drawing.selection();
+        let hint = h.state().views.active.board.filter_hint.clone();
+        if graphics {
+            assert_eq!(selected, drawings);
+            assert_eq!(hint, None);
+        } else {
+            assert!(selected.is_empty(), "{selected:?}");
+            assert_eq!(hint.as_deref(), Some("Selection filters exclude graphics"));
+        }
+        assert_eq!(h.state().session.inspect(), before, "selecting a finding edits nothing");
+
+        h.state_mut().delete_board_items();
+        h.run();
+        let left = h.state().session.project().unwrap().boards().next().unwrap().drawings().len();
+        assert_eq!(left, if graphics { 0 } else { 2 }, "Delete removes only the editable selection");
+    }
 }
 
 /// A symbol row's named Zoom to Selection action selects and frames the symbol for live
@@ -1476,6 +1759,62 @@ fn named_board_defaults_use_their_existing_validation() {
     assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().values.clearance_nm, 350_000);
     click_handle(&mut h, "button:Cancel");
     h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The optional drill-spacing fields publish named handles, apply through the shared command,
+/// and an emptied field leaves its rule unchecked again.
+#[test]
+fn named_board_defaults_edit_optional_hole_rules() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    // Enable board values, then scroll the drill-spacing rows into view with named input.
+    let scroll = |h: &mut Harness<'_, PcbApp>, over: &str, delta_y: i64| {
+        command(h, "ui.scroll", json!({"window":0,"target":{"handle":over},"delta_x":0,"delta_y":delta_y})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+    };
+    click_handle(&mut h, &builtin);
+    scroll(&mut h, &builtin, -2000);
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:hole_")})).unwrap();
+    let names: Vec<_> = targets["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    assert!(
+        names.contains(&format!("{scope}:hole_to_hole_nm").as_str()) && names.contains(&format!("{scope}:hole_to_copper_nm").as_str()),
+        "{names:?}"
+    );
+    let (hole, copper) = (format!("{scope}:hole_to_hole_nm"), format!("{scope}:hole_to_copper_nm"));
+    replace_named_text(&mut h, &hole, "0.25 mm");
+    replace_named_text(&mut h, &copper, "0.2 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().hole_spacing;
+    assert_eq!((rules.hole_to_hole_nm, rules.hole_to_copper_nm), (Some(250_000), Some(200_000)));
+
+    click_handle(&mut h, &copper);
+    for (key, modifiers) in [("A", json!({"command":true})), ("Backspace", json!({}))] {
+        command(&mut h, "ui.key", json!({"window":0,"key":key,"modifiers":modifiers})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().hole_spacing;
+    assert_eq!((rules.hole_to_hole_nm, rules.hole_to_copper_nm), (Some(250_000), None));
+    click_handle(&mut h, "button:Cancel");
+    for _ in 0..2 {
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    }
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
@@ -2104,6 +2443,58 @@ fn named_copper_properties_follow_the_current_selection() {
     }
 }
 
+/// Via protection is chosen through named Properties targets in both themes, reaches the
+/// engine as one undo step through `pcb.set_via_protection`, and stays editable on locked vias.
+#[test]
+fn named_via_protection_choice_sets_and_restores_the_board_default() {
+    use pcbcraft_engine::{ADD_VIA, INITIALIZE_BOARD_SETUP, board::via_protection::ViaProtection};
+
+    /// The authored protection of the single test board's first via.
+    fn protection(h: &Harness<'_, PcbApp>) -> Option<ViaProtection> {
+        h.state().session.project().unwrap().boards().next().unwrap().vias()[0].protection
+    }
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let session = &mut h.state_mut().session;
+        session
+            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+            .unwrap();
+        session.apply(ADD_VIA, &json!({"at":{"x_nm":2_540_000,"y_nm":20_000_000},"expected_revision":session.revision()})).unwrap();
+        let via = session.project().unwrap().boards().next().unwrap().vias()[0].id;
+        let view = h.state().views.active.id().0;
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.tracks.selected = [via].into();
+        h.run();
+        let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("copper_properties:{view}:")})).unwrap();
+        let choice = targets["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|target| target["name"].as_str())
+            .find(|name| name.ends_with(":via_protection"))
+            .unwrap()
+            .to_owned();
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &choice);
+        click_handle(&mut h, &format!("{choice}:filled_capped"));
+        assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+        assert_eq!(h.state().session.revision(), revision + 1);
+
+        let scope = choice.strip_suffix(":via_protection").unwrap();
+        click_handle(&mut h, &format!("{scope}:lock"));
+        click_handle(&mut h, &format!("{scope}:lock:locked"));
+        click_handle(&mut h, &choice);
+        click_handle(&mut h, &format!("{choice}:board_default"));
+        assert_eq!(protection(&h), None);
+        assert_eq!(h.state().session.revision(), revision + 3);
+        h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+    }
+}
+
 /// Pad fields follow the selected aperture and keep changes in the draft until Apply.
 #[test]
 fn named_pad_properties_keep_layer_fields_scoped_until_apply() {
@@ -2346,6 +2737,102 @@ fn named_navigation_bar_steps_the_addressed_view() {
     assert!((h.state().views.active.camera.zoom() - zoom * 1.25).abs() < 1e-4 * zoom);
     let selection = format!("{base}:zoom_selection");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":selection})).unwrap_err().contains("disabled"));
+}
+
+/// Differential pairs exposes stable named targets for its Rules entry point, choosers, and actions.
+#[test]
+fn named_differential_pairs_create_and_remove_through_live_targets() {
+    let mut h = ready();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let mut pins = Vec::new();
+    for index in 0..4 {
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":(index + 1) * 25_400_000,"y_nm":25_400_000,"expected_revision":rev}));
+        assert!(h.state().message.is_none());
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        pins.push(json!({"symbol":symbol,"terminal":"1"}));
+    }
+    for pair in pins.as_chunks::<2>().0 {
+        let rev = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::CONNECT_PINS, &json!({"sheet":sheet,"from":pair[0],"to":pair[1],"expected_revision":rev}));
+        assert!(h.state().message.is_none());
+        let rev = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::nets::PROMOTE, &json!({"sheet":sheet,"anchor":pair[0],"expected_revision":rev}));
+        assert!(h.state().message.is_none());
+    }
+    h.run();
+    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let net_ids: Vec<_> = crate::board_net_choice::net_choices(&registry).into_iter().filter_map(|choice| choice.id).collect();
+    assert_eq!(net_ids.len(), 2);
+    let view = h.state().views.active.id().0;
+    let scope = format!("differential_pairs:{view}");
+    let wait_ready = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..64 {
+            if h.query_by_label("Preparing pair choices…").is_none() {
+                break;
+            }
+            h.step();
+        }
+        assert!(h.query_by_label("Preparing pair choices…").is_none());
+    };
+    let wait_revision = |h: &mut Harness<'_, PcbApp>, expected: u64| {
+        for _ in 0..128 {
+            if h.state().session.revision() == expected && matches!(h.state().dialog, crate::Dialog::None) {
+                // Closing the modal mid-frame must leave its pre-close targets stale until the
+                // settling pass repaints the re-enabled workspace controls.
+                assert!(command(h, "ui.at", json!({"window":0,"handle":"toolbar:Electrical:Rules"})).unwrap_err().contains("stale"));
+                assert!(command(h, "ui.handles", json!({"window":0,"prefix":"differential_pairs:"})).unwrap_err().contains("stale"));
+                h.run();
+                assert!(command(h, "ui.at", json!({"window":0,"handle":"toolbar:Electrical:Rules"})).is_ok());
+                return;
+            }
+            h.step();
+        }
+        panic!("expected revision {expected}, got {}", h.state().session.revision());
+    };
+
+    let revision = h.state().session.revision();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:Rules");
+    click_handle(&mut h, &format!("net_classes:{view}:pairs"));
+    wait_ready(&mut h);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Save pair"})).unwrap_err().contains("disabled"));
+
+    replace_named_text(&mut h, &format!("{scope}:name"), "USB data");
+    click_handle(&mut h, &format!("{scope}:positive"));
+    let positive_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:positive:")})).unwrap();
+    let pos_handle = format!("{scope}:positive:{}", net_ids[0]);
+    assert!(positive_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == pos_handle && row["enabled"] == true));
+    click_handle(&mut h, &pos_handle);
+
+    click_handle(&mut h, &format!("{scope}:negative"));
+    let neg_handle = format!("{scope}:negative:{}", net_ids[1]);
+    click_handle(&mut h, &neg_handle);
+    click_handle(&mut h, "button:Save pair");
+    wait_revision(&mut h, revision + 1);
+
+    let pairs = h.state().session.project().unwrap().differential_pairs();
+    assert_eq!(pairs.len(), 1);
+    let pair_id = pairs[0].id;
+    assert_eq!(pairs[0].name, "USB data");
+    assert_eq!((pairs[0].positive, pairs[0].negative), (net_ids[0], net_ids[1]));
+
+    click_handle(&mut h, "toolbar:Electrical:Rules");
+    click_handle(&mut h, &format!("net_classes:{view}:pairs"));
+    wait_ready(&mut h);
+    replace_named_text(&mut h, &format!("{scope}:filter"), "USB");
+    wait_ready(&mut h);
+    click_handle(&mut h, &format!("{scope}:pair"));
+    let pair_handle = format!("{scope}:pair:{pair_id}");
+    let pair_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:pair:")})).unwrap();
+    assert!(pair_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == pair_handle && row["enabled"] == true));
+    click_handle(&mut h, &pair_handle);
+    wait_ready(&mut h);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:new")})).is_ok());
+    click_handle(&mut h, &format!("{scope}:remove"));
+    wait_revision(&mut h, revision + 2);
+    assert!(h.state().session.project().unwrap().differential_pairs().is_empty());
 }
 
 /// The Item tab's Edit action is a named target; pressing it twice for the same published

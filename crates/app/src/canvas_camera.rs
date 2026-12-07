@@ -1,4 +1,4 @@
-use egui::{Event, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
+use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
 use pcbcraft_chrome::{grid, theme};
 use pcbcraft_engine::{
     Project,
@@ -28,16 +28,21 @@ const MIDDLE_DRAG_ZOOM_PER_POINT: f32 = 0.01;
 /// Get the active button's first release position in canvas coordinates. Later motion
 /// in the same frame must not change where an already-held gesture ends.
 pub(super) fn pointer_release(response: &Response, button: PointerButton) -> Option<Pos2> {
-    let position = response.ctx.input(|input| {
+    pointer_release_with_modifiers(response, button).map(|(position, _)| position)
+}
+
+/// Capture the active button's first release and the modifiers carried by that event.
+pub(super) fn pointer_release_with_modifiers(response: &Response, button: PointerButton) -> Option<(Pos2, Modifiers)> {
+    let (position, modifiers) = response.ctx.input(|input| {
         if !input.pointer.button_released(button) {
             return None;
         }
         input.events.iter().find_map(|event| match event {
-            Event::PointerButton { pos, button: released, pressed: false, .. } if *released == button => Some(*pos),
+            Event::PointerButton { pos, button: released, pressed: false, modifiers } if *released == button => Some((*pos, *modifiers)),
             _ => None,
         })
     })?;
-    Some(response.ctx.layer_transform_from_global(response.layer_id).map_or(position, |transform| transform * position))
+    Some((response.ctx.layer_transform_from_global(response.layer_id).map_or(position, |transform| transform * position), modifiers))
 }
 
 /// Transient wheel motion belongs to one camera and is never saved in an arrangement.

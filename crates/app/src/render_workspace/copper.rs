@@ -73,6 +73,7 @@ pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
     offset_mm: f64,
+    chord_nm: i64,
     visible_layers: u128,
     visibility: Visibility,
     mut emit: impl FnMut(Option<uuid::Uuid>, [Vec3; 3]),
@@ -113,14 +114,14 @@ pub(super) fn visit(
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = Regions::rounded_core(&[board1_xy(track.start), board1_xy(track.end)], track.width_nm as f64 * 0.5)?;
         subtract_face_openings(&mut copper, face)?;
-        visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+        visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
     }
 
     for track in board.arc_tracks().iter().filter(|_| visibility.tracks) {
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = arc_region(track)?;
         subtract_face_openings(&mut copper, face)?;
-        visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+        visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
     }
 
     let shows_pad = |pad: &pcbcraft_engine::board::view::PadView| if pad.through_hole { visibility.through_hole } else { visibility.smd };
@@ -135,7 +136,7 @@ pub(super) fn visit(
                 let Some(face) = faces.get(&graphic.layer).copied() else { continue };
                 let mut copper = Regions::polygon(&graphic.points.iter().copied().map(board1_xy).collect::<Vec<_>>())?;
                 subtract_face_openings(&mut copper, face)?;
-                visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+                visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
             }
         }
         for pad in footprint.pads.into_iter().filter(shows_pad) {
@@ -159,7 +160,7 @@ pub(super) fn visit(
                 subtract_drills(&mut copper, &drills, max_drill)?;
                 subtract_slots(&mut copper, &slots)?;
                 if recesses.is_empty() {
-                    let mesh = copper.display_mesh(CHORD_NM)?;
+                    let mesh = copper.display_mesh(chord_nm)?;
                     for &face in faces {
                         visit_face(&mesh, face, &mut emit);
                     }
@@ -168,7 +169,7 @@ pub(super) fn visit(
                         let mut copper = copper.clone();
                         let (holes, extent) = recess_drills(face);
                         subtract_drills(&mut copper, holes, extent)?;
-                        visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+                        visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
                     }
                 }
                 Ok(())
@@ -196,7 +197,7 @@ pub(super) fn visit(
             for &face in &via_faces {
                 let mut copper = Regions::circle(at, via.diameter_nm)?;
                 subtract_face_openings(&mut copper, face)?;
-                visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+                visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
             }
             continue;
         }
@@ -208,12 +209,12 @@ pub(super) fn visit(
         let mesh = if overlaps || slots.iter().any(|(bounds, _)| overlap_bounds(envelope, *bounds)) {
             let mut copper = Regions::circle(at, via.diameter_nm)?;
             subtract_face_openings(&mut copper, front)?;
-            copper.display_mesh(CHORD_NM)?
+            copper.display_mesh(chord_nm)?
         } else {
             let mesh = match meshes.entry(dims) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                    Regions::circle([0, 0], dims.0)?.boolean(&Regions::circle([0, 0], dims.1)?, Operation::Difference)?.display_mesh(CHORD_NM)?,
+                    Regions::circle([0, 0], dims.0)?.boolean(&Regions::circle([0, 0], dims.1)?, Operation::Difference)?.display_mesh(chord_nm)?,
                 ),
             };
             let mut mesh = mesh.clone();
@@ -379,7 +380,7 @@ mod tests {
         let project = kicad_import::board::import(kicad_import::import(schematic, "Slot render").unwrap(), source).unwrap().project;
         let board = project.boards().next().unwrap();
         let mut triangles = Vec::new();
-        visit(board, 1_600_000, RASTER_OFFSET_MM, u128::MAX, Visibility::ALL, |layer, triangle| triangles.push((layer, triangle))).unwrap();
+        visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, triangle| triangles.push((layer, triangle))).unwrap();
         let stack = layers(board);
         let front = stack.iter().find(|layer| layer.side == Some(Side::Front)).unwrap().id;
         let back = stack.iter().find(|layer| layer.side == Some(Side::Back)).unwrap().id;
@@ -415,7 +416,7 @@ mod tests {
         let stack = layers(board);
         let back = stack.iter().find(|layer| layer.side == Some(Side::Back)).unwrap().id;
         let mut found = false;
-        visit(board, 1_600_000, RASTER_OFFSET_MM, u128::MAX, Visibility::ALL, |layer, points| {
+        visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, points| {
             if points.iter().any(|p| p.x < 9.3) && points.iter().any(|p| p.x > 10.7) {
                 assert_eq!(layer, Some(back));
                 assert!(points.iter().all(|p| (p.z + 1.6 + RASTER_OFFSET_MM).abs() < 1e-9));
