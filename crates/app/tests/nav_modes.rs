@@ -277,6 +277,43 @@ fn nav_mode_starts_only_over_canvas_or_nav_bar_not_over_chrome_popups_dialogs_or
 }
 
 #[test]
+fn nav_mode_does_not_start_while_a_text_field_has_keyboard_focus() -> TestResult {
+    let mut h = new_harness(app_with_nav_keys()?);
+    enter_new_schematic(&mut h);
+
+    // Open the Parts Catalog and dock it: the compact catalog is not modal and opens no dialog,
+    // so only its focused search field can keep a mode from starting.
+    press_key(&mut h, Key::A);
+    h.run();
+    click_target(&mut h, "catalog:dock")?;
+    require_target(&h, "catalog:collapse")?;
+    assert!(find_target(&h, "catalog:dock").is_none(), "the catalog should be docked (compact), not the modal chooser");
+    click_target(&mut h, "catalog:search")?;
+    assert!(h.ctx.text_edit_focused(), "the catalog search field should own the keyboard");
+
+    let rect = h.get_by_label("Schematic canvas").rect();
+    let over_canvas = rect.center() + Vec2::new(rect.width() * 0.1, 0.0);
+    move_pointer(&mut h, over_canvas);
+    for key in [Key::F6, Key::F7, Key::F8] {
+        press_key(&mut h, key);
+        assert_eq!(h.state().active_nav_mode(), None, "{key:?} must not start a mode while a text field is focused");
+    }
+    assert!(h.ctx.text_edit_focused(), "the mode keys must leave the search field focused");
+
+    // Same pointer position once the field lets go of the keyboard: the mode starts.
+    let focused = h.ctx.memory(|memory| memory.focused()).ok_or("a widget should be focused")?;
+    h.ctx.memory_mut(|memory| memory.surrender_focus(focused));
+    h.run();
+    assert!(!h.ctx.text_edit_focused());
+    move_pointer(&mut h, over_canvas);
+    press_key(&mut h, Key::F6);
+    assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
+    press_key(&mut h, Key::F6);
+    assert_eq!(h.state().active_nav_mode(), None);
+    Ok(())
+}
+
+#[test]
 fn nav_mode_continues_across_chrome_yields_to_clicks_and_stops_after_exit() -> TestResult {
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_schematic(&mut h);
