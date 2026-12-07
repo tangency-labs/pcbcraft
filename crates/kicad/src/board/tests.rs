@@ -88,6 +88,25 @@ fn bad_pads_with_the_same_number_are_named_apart() {
     assert!(lines[1].starts_with("footprint J1, pad \"1\" (record 2) has"), "{refused}");
 }
 
+/// Pad refusals name a long footprint reference and pad number by their first 64 characters,
+/// so many bad pads under a huge reference can't multiply it in memory (#1029).
+#[test]
+fn pad_refusals_cap_long_references_and_numbers() {
+    let (reference, number) = ("R".repeat(100_000), "9".repeat(1_000));
+    let pad = format!(r#"(pad "{number}" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu"))"#);
+    let refused = refusal(&format!(
+        r#"(kicad_pcb (version 20260206) (footprint "Own:Pins" (property "Reference" "{reference}") (layer "F.Cu") (at 0 0) {}))"#,
+        pad.repeat(200)
+    ));
+    let lines: Vec<&str> = refused.lines().collect();
+    assert_eq!(lines.len(), 200);
+    let (short_reference, short_number) = ("R".repeat(64), "9".repeat(64));
+    for line in lines {
+        assert!(line.starts_with(&format!("footprint {short_reference}, pad \"{short_number}\" (record ")), "{line}");
+        assert!(line.len() < 256, "{} bytes", line.len());
+    }
+}
+
 /// The footprint, pad and Edge.Cuts limits count refused records too, so a file of refused
 /// records still stops at them (#1029).
 #[test]
