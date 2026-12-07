@@ -401,10 +401,27 @@ fn schematic_cases(coverage: &mut Coverage) {
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
     let symbols = json!({"symbols":[isolated],"wires":[]});
+    let land_pattern_check = json!({
+        "library": "basic-components",
+        "definition": "resistor-0603",
+        "definition_revision": 4,
+        "input": {
+            "family": "chip",
+            "density": "b",
+            "nominal_length_nm": 1_600_000,
+            "lead_span": {"min_nm": 1_500_000, "max_nm": 1_700_000},
+            "terminal_length": {"min_nm": 200_000, "max_nm": 500_000},
+            "terminal_width": {"min_nm": 700_000, "max_nm": 900_000},
+            "fabrication_tolerance_nm": 100_000,
+            "placement_tolerance_nm": 50_000
+        },
+        "tolerance_nm": 200_000
+    });
     coverage.run(
         &s,
         &[
             ("library.available_revisions", Read, json!({})),
+            ("library.check_land_pattern_deviation", Payload("report"), land_pattern_check),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
             ("library.search", Read, json!({"kind":"symbol","query":"resistor"})),
