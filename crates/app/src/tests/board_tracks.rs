@@ -1962,11 +1962,19 @@ fn split_group_drag_honors_peer_click_and_primary_release_order() {
 }
 
 /// A Secondary tap on a peer header neither ends a held move nor discards the drop it follows,
-/// whether right-drag pans (a click) or not (the press itself would focus).
+/// whether right-drag pans (a click) or not (the press itself would focus). While the move is
+/// held, a tap on the peer's tab label opens no tab menu, whose popup would end the move.
 #[test]
 fn split_group_drag_peer_header_tap_waits_for_the_drop() {
     for mixed in [false, true] {
-        for case in ["peer header tap while held", "drop peer header tap", "peer header press while held", "drop peer header press"] {
+        for case in [
+            "peer header tap while held",
+            "drop peer header tap",
+            "peer header press while held",
+            "drop peer header press",
+            "peer tab tap while held",
+            "peer tab press while held",
+        ] {
             split_group_secondary_case_in(case, mixed);
         }
     }
@@ -2088,7 +2096,8 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
     let (mut h, track, _, _) = group_drag_board();
     h.set_size(egui::vec2(1600., 1000.));
     // The "press" header cases keep the default preference, where a right press focuses at once.
-    h.state_mut().preferences.navigation.right_drag_pan = !matches!(case, "peer header press while held" | "drop peer header press");
+    h.state_mut().preferences.navigation.right_drag_pan =
+        !matches!(case, "peer header press while held" | "drop peer header press" | "peer tab press while held");
     #[cfg(not(target_arch = "wasm32"))]
     {
         h.state_mut().automation.observing = true;
@@ -2175,9 +2184,25 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
         return;
     }
 
-    if matches!(case, "peer header tap while held" | "drop peer header tap" | "peer header press while held" | "drop peer header press") {
+    if matches!(
+        case,
+        "peer header tap while held"
+            | "drop peer header tap"
+            | "peer header press while held"
+            | "drop peer header press"
+            | "peer tab tap while held"
+            | "peer tab press while held"
+    ) {
         let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(id, _)| *id == other).unwrap().1;
-        let header = egui::pos2(pane.right() - pane.width() / 4., pane.top() + pcbcraft_chrome::editor::header_height() / 2.);
+        let strip = egui::Rect::from_min_max(pane.min, egui::pos2(pane.right(), pane.top() + pcbcraft_chrome::editor::header_height()));
+        let header = if matches!(case, "peer tab tap while held" | "peer tab press while held") {
+            // The tab label has its own context menu, unlike the blank part of the header.
+            let title = h.state().view_title(other);
+            let tab = h.get_all_by_label(&title).map(|node| node.rect()).find(|rect| strip.contains(rect.center())).expect("the peer tab");
+            tab.center()
+        } else {
+            egui::pos2(pane.right() - pane.width() / 4., strip.center().y)
+        };
         assert!(pane.contains(header) && !other_rect.contains(header), "tap lands in the peer header ({case})");
         assert_eq!(h.state().split_pan_peer(&h.ctx, owner, header), None, "the header is not a peer canvas ({case})");
         let tap = [Event::PointerMoved(header), button(header, PointerButton::Secondary, true), button(header, PointerButton::Secondary, false)];
