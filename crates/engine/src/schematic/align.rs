@@ -162,7 +162,7 @@ fn align_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Vec<(u6
         (None, Some(at)) => at,
         (anchor, None) => match anchor.unwrap_or("first") {
             "first" => coordinates().next().unwrap_or_default(),
-            "last" => coordinates().last().unwrap_or_default(),
+            "last" => coordinates().next_back().unwrap_or_default(),
             "min" => min,
             "max" => max,
             "center" => snap((min + max).div_euclid(2)),
