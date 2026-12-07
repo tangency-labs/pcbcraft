@@ -1956,7 +1956,7 @@ fn secondary_pan_in_the_other_pane_keeps_a_held_board_group_drag() {
 /// With both gestures in one frame, the peer click only cancels a drag that has not dropped yet.
 #[test]
 fn split_group_drag_honors_peer_click_and_primary_release_order() {
-    for case in ["drop before peer click", "peer click before drop"] {
+    for case in ["drop before peer click", "peer click before drop", "peer click drop peer click", "chooser click drop peer click"] {
         split_group_secondary_case(case);
     }
 }
@@ -1974,6 +1974,8 @@ fn board_group_pointer_batch_matrix() {
             "chooser hold",
             "drop before peer click",
             "peer click before drop",
+            "peer click drop peer click",
+            "chooser click drop peer click",
             "pan drop tap",
             "primary releases over peer",
             "open popup blocks batch",
@@ -2083,8 +2085,10 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
     let other_before = screen(&h, other, a_at, other_rect);
     let chooser = case == "chooser hold";
     let pan_drop_tap = case == "pan drop tap";
-    let batched_click = matches!(case, "drop before peer click" | "peer click before drop") || pan_drop_tap;
-    let drop_first = case == "drop before peer click" || pan_drop_tap;
+    let click_drop_click = case == "peer click drop peer click";
+    let chooser_drop_click = case == "chooser click drop peer click";
+    let drop_first = matches!(case, "drop before peer click" | "pan drop tap" | "chooser click drop peer click");
+    let batched_click = drop_first || matches!(case, "peer click before drop" | "peer click drop peer click");
     let clicked = matches!(case, "peer click" | "coalesced peer click") || batched_click;
     let coalesced = case == "coalesced peer pan";
     let symbol = Point { x_nm: 0, y_nm: 0 };
@@ -2114,7 +2118,22 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
         }
         let click = [Event::PointerMoved(tap), button(tap, PointerButton::Secondary, true), button(tap, PointerButton::Secondary, false)];
         let drop = [Event::PointerMoved(end), button(end, PointerButton::Primary, false)];
-        if drop_first {
+        if click_drop_click || chooser_drop_click {
+            let first_tap = if chooser_drop_click {
+                h.get_by_label("Choose workspace").rect().center()
+            } else {
+                let peer_tap = tap + egui::vec2(80., 80.);
+                assert!(other_rect.contains(peer_tap));
+                assert!(!h.state().views.view(other).unwrap().canvas_cards.iter().any(|card| card.contains(peer_tap)));
+                peer_tap
+            };
+            let first_click = [
+                Event::PointerMoved(first_tap),
+                button(first_tap, PointerButton::Secondary, true),
+                button(first_tap, PointerButton::Secondary, false),
+            ];
+            h.input_mut().events.extend(first_click.into_iter().chain(drop).chain(click));
+        } else if drop_first {
             h.input_mut().events.extend(drop.into_iter().chain(click));
         } else {
             h.input_mut().events.extend(click.into_iter().chain(drop));

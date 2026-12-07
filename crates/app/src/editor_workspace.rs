@@ -1535,6 +1535,19 @@ impl PcbApp {
         ctx.request_repaint();
     }
 
+    /// Resolve which pane in the current host a pointer event at `pointer` may focus.
+    fn pointer_focus_target(&self, ctx: &egui::Context, pointer: egui::Pos2, navigating: bool) -> Option<ViewId> {
+        let host = self.views.hosts.get(&self.views.host)?;
+        let (id, _) = host.rects.iter().find(|(_, rect)| rect.contains(pointer))?;
+        let target = *id;
+        let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
+        let workspace_card = foreground && host.workspace_cards.iter().chain(&host.navigation_bars).any(|rect| rect.contains(pointer));
+        if workspace_card || (foreground || navigating) && !self.views.view(target).is_some_and(|view| view.auxiliary()) {
+            return None;
+        }
+        Some(target)
+    }
+
     /// Resolve a new pointer press before consuming keyboard input. A held drag crossing the
     /// divider keeps its original owner; popups and modals do not transfer editor focus.
     /// A middle press alone only navigates, so it pans or zooms a project pane without focusing it.
@@ -1553,7 +1566,7 @@ impl PcbApp {
         let max_click_dist = ctx.options(|options| options.input_options.max_click_dist);
         // Each button event carries its own position; the frame's last pointer position may
         // already lie in another pane.
-        let focus = ctx.input(|input| {
+        let (actionable_press, clicks, fallback_press) = ctx.input(|input| {
             let right_click = right_pans && input.pointer.button_clicked(egui::PointerButton::Secondary);
             // A primary press decides focus whenever there is one, then another press that can
             // focus (right when right-drag does not pan), even when a navigation-only press
@@ -1570,7 +1583,7 @@ impl PcbApp {
             let mut press: Option<egui::Pos2> = None;
             let mut moved = false;
             let mut follows_drop = false;
-            let mut click = None;
+            let mut clicks = Vec::new();
             if right_click {
                 for (index, event) in input.events.iter().enumerate() {
                     match *event {
@@ -1581,7 +1594,7 @@ impl PcbApp {
                         egui::Event::PointerMoved(pos) => moved |= press.is_some_and(|at| at.distance(pos) > max_click_dist),
                         egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, .. } => {
                             if !peer_pan_releases.contains(&index) && !moved && press.is_none_or(|at| at.distance(pos) <= max_click_dist) {
-                                click = Some((pos, false, Some(follows_drop)));
+                                clicks.push((pos, follows_drop));
                             }
                             press = None;
                             moved = false;
@@ -1593,24 +1606,46 @@ impl PcbApp {
             }
             // A completed click wins over a navigation-only press, even its own press in
             // the same frame. Only the fallback is navigation-only, not the whole frame.
-            actionable_press.map(|pos| (pos, false, None)).or(click).or_else(|| press_of(&|_| true).map(|pos| (pos, true, None)))
+            (actionable_press, clicks, press_of(&|_| true))
         });
-        if let Some((pointer, navigating, click)) = focus
-            && let Some(host) = self.views.hosts.get(&self.views.host)
-            && let Some((id, _)) = host.rects.iter().find(|(_, rect)| rect.contains(pointer))
-        {
-            let target = *id;
-            let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
-            let workspace_card = foreground && host.workspace_cards.iter().chain(&host.navigation_bars).any(|rect| rect.contains(pointer));
-            if workspace_card || (foreground || navigating) && !self.views.view(target).is_some_and(|view| view.auxiliary()) {
-                return None;
+        if let Some(pointer) = actionable_press {
+            if let Some(target) = self.pointer_focus_target(ctx, pointer, false) {
+                self.activate_editor(ctx, target);
             }
-            if let Some(after_drop) = click.filter(|_| held_group && self.split_pan_peer(ctx, owner, pointer) == Some(target)) {
-                if !after_drop {
-                    self.activate_editor(ctx, target);
+            return None;
+        }
+        if !clicks.is_empty() {
+            // Preserve any qualifying pre-drop focus transition separately from later menu
+            // delivery so a post-drop click cannot defer an earlier cancel of the held move.
+            let mut pre_drop_focus = None;
+            let mut delivery = None;
+            for (pointer, after_drop) in clicks {
+                let Some(target) = self.pointer_focus_target(ctx, pointer, false) else {
+                    continue;
+                };
+                if held_group && !after_drop && target != owner && pre_drop_focus.is_none() {
+                    pre_drop_focus = Some(target);
                 }
-                return Some(RoutedClick { owner, target, at: pointer, after_drop });
+                delivery = Some((pointer, target, after_drop));
             }
+            if let Some(target) = pre_drop_focus {
+                self.activate_editor(ctx, target);
+            }
+            if let Some((pointer, target, after_drop)) = delivery {
+                let defer = after_drop && pre_drop_focus.is_none();
+                if held_group && self.split_pan_peer(ctx, owner, pointer) == Some(target) {
+                    if !defer {
+                        self.activate_editor(ctx, target);
+                    }
+                    return Some(RoutedClick { owner, target, at: pointer, after_drop: defer });
+                }
+                self.activate_editor(ctx, target);
+            }
+            return None;
+        }
+        if let Some(pointer) = fallback_press
+            && let Some(target) = self.pointer_focus_target(ctx, pointer, true)
+        {
             self.activate_editor(ctx, target);
         }
         None
