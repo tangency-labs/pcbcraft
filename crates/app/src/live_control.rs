@@ -15,6 +15,7 @@ use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
     APPLY_FOOTPRINT_REVISION, CommandError, Session,
     board::{
+        matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -293,10 +294,14 @@ fn is_design_check(body: &Value) -> bool {
     body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
 }
 
+/// Copper edits, footprint revisions and matching-group edits (dry runs included) share the
+/// bounded edit worker, so none of them runs the native board size check on the editor thread.
 fn is_copper_job(body: &Value) -> bool {
     let call = &body["params"];
     body["method"] == "engine.execute"
-        && call["command"].as_str().is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
+        && call["command"].as_str().is_some_and(|command| {
+            command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(command) || can_prepare_copper_edit(command, &call["params"])
+        })
 }
 
 fn is_package_completion(body: &Value) -> bool {
@@ -490,11 +495,13 @@ pub(super) struct RemotePair {
 enum RemoteEditJob {
     Copper(Box<CopperEditJob>),
     Footprint(Box<FootprintRevisionJob>),
+    MatchingGroup(Box<MatchingGroupEditJob>),
 }
 
 enum PreparedRemoteEdit {
     Copper(Box<PreparedCopperEdit>),
     Footprint(Box<PreparedFootprintRevision>),
+    MatchingGroup(Box<PreparedMatchingGroupEdit>),
 }
 
 impl crate::board_drc::jobs::Work for RemoteEditJob {
@@ -505,6 +512,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         match self {
             Self::Copper(job) => job.source(),
             Self::Footprint(job) => job.source(),
+            Self::MatchingGroup(job) => job.source(),
         }
     }
 
@@ -512,6 +520,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         match self {
             Self::Copper(job) => job.progress(),
             Self::Footprint(job) => job.progress(),
+            Self::MatchingGroup(job) => job.progress(),
         }
     }
 
@@ -519,6 +528,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         match self {
             Self::Copper(job) => job.step(budget),
             Self::Footprint(job) => job.step(budget),
+            Self::MatchingGroup(job) => job.step(budget),
         }
     }
 
@@ -526,17 +536,20 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         Ok(match self {
             Self::Copper(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Copper(Box::new(edit)))),
             Self::Footprint(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Footprint(Box::new(edit)))),
+            Self::MatchingGroup(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::MatchingGroup(Box::new(edit)))),
         }
         .transpose())
     }
 }
 
 impl PreparedRemoteEdit {
-    /// Prepared footprint revisions always require a commit grant; copper preparation can return a report without publishing.
+    /// Prepared footprint revisions always require a commit grant; copper preparation can return a
+    /// report without publishing, and matching-group dry runs and equal updates publish nothing.
     fn is_effectful(&self) -> bool {
         match self {
             Self::Copper(edit) => edit.is_effectful(),
             Self::Footprint(_) => true,
+            Self::MatchingGroup(edit) => edit.is_effectful(),
         }
     }
 
@@ -545,13 +558,31 @@ impl PreparedRemoteEdit {
         match self {
             Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
             Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
+            Self::MatchingGroup(edit) => session.commit_matching_group_edit(*edit),
         }
     }
 }
 
-/// Preserve the existing copper diagnostics and distinguish footprint preparation.
+/// Preserve the existing copper diagnostics and distinguish footprint and matching-group preparation.
 fn edit_subject(command: &str) -> &'static str {
-    if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper preparation" }
+    if command == APPLY_FOOTPRINT_REVISION {
+        "Footprint revision"
+    } else if matching_groups::is_edit(command) {
+        "Matching group edit"
+    } else {
+        "Copper preparation"
+    }
+}
+
+/// The edit named in request-level refusals: expiry, a busy worker and lost publication.
+fn edit_request_subject(command: &str) -> &'static str {
+    if matching_groups::is_edit(command) {
+        "Matching group edit"
+    } else if command == APPLY_FOOTPRINT_REVISION {
+        "Footprint revision"
+    } else {
+        "Copper edit"
+    }
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -769,12 +800,12 @@ impl PcbApp {
     pub(super) fn start_remote_copper(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
         let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
         if request.expired() {
-            let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
+            let subject = edit_request_subject(&command);
             request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected"))));
             return;
         }
         if self.remote_copper.queue.busy() {
-            let subject = if command == APPLY_FOOTPRINT_REVISION { "An edit" } else { "A copper edit" };
+            let subject = if command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(&command) { "An edit" } else { "A copper edit" };
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
@@ -788,6 +819,10 @@ impl PcbApp {
         }
         let job = if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
+        } else if matching_groups::is_edit(&command) {
+            self.session
+                .prepare_matching_group_edit(&command, &request.body()["params"]["params"])
+                .map(|job| RemoteEditJob::MatchingGroup(Box::new(job)))
         } else {
             let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
                 let params = request.take_command_params();
@@ -846,7 +881,7 @@ impl PcbApp {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
                     let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))??;
                     if edit.is_effectful() && !request.authority.grant_commit(request.deadline) {
-                        let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
+                        let subject = edit_request_subject(command);
                         return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
                     }
                     let (revision, report) = edit.commit(&mut self.session)?;
@@ -1939,6 +1974,72 @@ mod copper_tests {
         assert!(batches > TRACKS / 256);
         assert_eq!(result["result"], json!({"revision":revision+1}));
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), TRACKS);
+    }
+
+    /// Matching-group edits, dry runs included, run their board size check on the edit worker
+    /// rather than in the editor frame. A dry run publishes nothing, an edit whose project changes
+    /// while it is pending is refused as stale without publishing, and a current edit publishes
+    /// once with the engine's own reply.
+    #[test]
+    fn matching_group_edits_prepare_on_the_edit_worker() {
+        use pcbcraft_engine::board::matching_groups::{CREATE, INSPECT};
+        let (mut app, ctx, _) = fixture();
+        for (index, name) in ["RXD0", "RX_CLK"].into_iter().enumerate() {
+            let revision = app.session.revision();
+            let label = json!({"name":name,"style":"local","x_nm":index as i64 * 2_540_000,"y_nm":0,"expected_revision":revision});
+            app.session.apply(pcbcraft_engine::net_labels::ADD, &label).unwrap();
+        }
+        let members: Vec<Value> = app.session.inspect()["project"]["net_registry"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| json!({"kind":"net","net":record["id"]}))
+            .collect();
+        assert_eq!(members.len(), 2);
+        let body = |dry_run: bool, revision: u64| {
+            json!({"method":"engine.execute","params":{"command":CREATE,"inspect":false,"params":{
+                "expected_revision":revision,"name":"RGMII RX","members":members,
+                "tolerance":{"kind":"absolute","length_nm":1_000_000},"dry_run":dry_run}}})
+        };
+        let finish = |app: &mut PcbApp, reply: &Receiver<Value>| {
+            (0..64)
+                .find_map(|_| {
+                    app.poll_remote_copper(&ctx);
+                    reply.try_recv().ok()
+                })
+                .expect("a matching group edit finishes within 64 worker batches")
+        };
+
+        let revision = app.session.revision();
+        let before = app.session.snapshot().unwrap();
+        assert!(app.defer_copper(&body(true, revision)));
+        assert!(app.defer_copper(&body(false, revision)));
+        let (r, reply, _) = request(&app, body(true, revision));
+        app.start_remote_copper(&ctx, r, false);
+        assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty), "the size check does not run in the receiving frame");
+        let preview = finish(&mut app, &reply);
+        assert_eq!(preview["result"]["dry_run"], json!(true), "{preview}");
+        assert_eq!(preview["result"]["revision"], json!(revision));
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        let (r, reply, _) = request(&app, body(false, revision));
+        app.start_remote_copper(&ctx, r, false);
+        let label = json!({"name":"LATE","style":"local","x_nm":20_000_000,"y_nm":0,"expected_revision":revision});
+        app.session.apply(pcbcraft_engine::net_labels::ADD, &label).unwrap();
+        let changed = app.session.snapshot().unwrap();
+        let stale = finish(&mut app, &reply);
+        assert_eq!(stale["code"], "stale_revision", "{stale}");
+        assert_eq!(stale["details"], json!({"current_revision": revision + 1}));
+        assert!(Arc::ptr_eq(&changed, &app.session.snapshot().unwrap()));
+
+        let revision = app.session.revision();
+        let (r, reply, _) = request(&app, body(false, revision));
+        app.start_remote_copper(&ctx, r, false);
+        let created = finish(&mut app, &reply);
+        assert_eq!(created["result"]["revision"], json!(revision + 1), "{created}");
+        assert_eq!(created["result"]["dry_run"], json!(false));
+        let listed = app.session.execute(INSPECT, &json!({})).unwrap();
+        assert_eq!(listed["matching_groups"][0]["id"], created["result"]["matching_group"]["id"]);
     }
 
     /// Both deferred command paths refuse a mismatched pin without queuing work or editing.

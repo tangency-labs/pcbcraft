@@ -102,7 +102,21 @@ A refused edit changes nothing. Validation refusals use the code
 
 A malformed parameter shape is `invalid_params` without a reason. An unknown
 `group` or `board` is `not_found`, a 257th group on a board is `cap_exceeded`,
-and a stale `expected_revision` is `stale_revision`.
+and a stale `expected_revision` is `stale_revision`. An edit whose saved board
+document would exceed the 16 MiB native limit is `invalid_params`; a dry run
+runs the same exact size check and reports the same refusal.
+
+### Live editor
+
+In the live editor, create, update and remove (dry runs included) are prepared
+on the same background worker as copper edits, so the exact board size check,
+which walks the whole board through the Save writer's steps, never runs in the
+editor frame. The job works on the snapshot captured when the request was
+admitted. If the project changes before it finishes, the request is refused as
+`stale_revision` with `details.current_revision` and nothing is published; a
+request that expires or disconnects first is `cancelled`. The worker prepares one
+edit at a time, copper edits included; a request arriving meanwhile is `busy`. Inspection runs inline: it resolves each
+member by binary search in the registry's UUID order.
 
 ## Storage
 

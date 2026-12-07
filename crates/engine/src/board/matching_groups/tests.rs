@@ -323,3 +323,197 @@ fn the_board_size_check_writes_one_group_per_unit() {
     assert_eq!(check.progress(&project), (steps, steps));
     assert!(steps >= total, "the lower-bound total never overshoots the finished count");
 }
+
+/// Inspection classifies members by canonical UUID lookup, so the reviewer's worst case (256
+/// groups sharing the last 128 members of a 4,096-record registry) needs about
+/// 256 x 128 x 13 comparisons rather than a registry scan per member. The classification must
+/// match the linear lookup exactly: retired and unknown members are historical, active ones are not.
+#[test]
+fn historical_members_use_canonical_lookup_on_a_large_registry() {
+    use super::{MAX_GROUPS, MAX_MEMBERS, MatchingGroup, Member, Tolerance, inspect};
+    use crate::nets::{Registry, State};
+    let (mut session, nets, labels) = board_with_nets(2);
+    apply(&mut session, net_labels::DELETE, json!({"id":labels[1]}));
+    let registry = &session.project().unwrap().net_registry;
+    let active = registry.record(nets[0]).unwrap().clone();
+    let retired = registry.record(nets[1]).unwrap().clone();
+    assert!(matches!(active.state, State::Active {}));
+    assert!(!matches!(retired.state, State::Active {}));
+
+    const RECORDS: u128 = 4096;
+    let records = (1..=RECORDS)
+        .map(|index| {
+            let mut record = if index % 3 == 0 { retired.clone() } else { active.clone() };
+            record.id = Uuid::from_u128(index);
+            record
+        })
+        .collect();
+    let registry = Registry { records: Arc::new(records), ..Registry::default() };
+    for index in 0..=RECORDS + 1 {
+        let id = Uuid::from_u128(index);
+        assert_eq!(registry.canonical_record(id), registry.record(id), "{index}");
+    }
+
+    let unknown = Member::Net { net: Uuid::from_u128(RECORDS + 1) };
+    let mut members: Vec<Member> =
+        (RECORDS - MAX_MEMBERS as u128 + 2..=RECORDS).map(|index| Member::Net { net: Uuid::from_u128(index) }).chain([unknown]).collect();
+    members.sort();
+    assert_eq!(members.len(), MAX_MEMBERS);
+    let linear: Vec<Member> = members
+        .iter()
+        .copied()
+        .filter(|member| !registry.record(member.net()).is_some_and(|record| matches!(record.state, State::Active {})))
+        .collect();
+    assert!(linear.contains(&unknown) && linear.len() > 1 && linear.len() < members.len(), "the fixture mixes all three states");
+    for index in 0..MAX_GROUPS {
+        let group = MatchingGroup {
+            id: Uuid::from_u128(0x1000_0000 + index as u128),
+            name: format!("Group {index}"),
+            members: members.clone(),
+            reference: None,
+            tolerance: Tolerance::Absolute { length_nm: 1_000 },
+        };
+        assert_eq!(inspect(&group, &registry)["historical_members"], json!(linear), "group {index}");
+    }
+}
+
+/// Grow the board document to exactly `MAX_DOCUMENT_BYTES - slack` bytes with accepted-history
+/// display names, without patching any production limit. The session needs an accepted baseline.
+fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
+    use crate::{board::update, persistence::MAX_DOCUMENT_BYTES};
+    let mut project = session.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let mut baseline = board.baseline.as_deref().cloned().expect("an accepted baseline");
+    baseline.format = update::DISPLAY_FORMAT.into();
+    for net in &mut baseline.nets {
+        if net.names.is_empty() && net.terminals.len() == 1 {
+            net.names.push("saved".into());
+        }
+        net.display_name.get_or_insert_with(|| "saved".into());
+    }
+    let start = 1000;
+    let entries = ((MAX_DOCUMENT_BYTES - slack) / 62_000) as u64;
+    for index in start..start + entries {
+        baseline.components.insert(
+            index,
+            update::PartInstanceState {
+                library: "history".into(),
+                definition: "retired".into(),
+                revision: 1,
+                reference: format!("R{index}"),
+                value: "retired".into(),
+                primary_quantity: None,
+                terminals: vec!["1".into(), "2".into()],
+                package: None,
+            },
+        );
+        baseline.nets.push(update::NetState {
+            terminals: vec![update::TerminalKey { component: index, terminal: "1".into() }],
+            names: vec![format!("saved-{index}")],
+            display_name: Some("x".repeat(60_000)),
+            origin: None,
+        });
+    }
+    baseline.nets.sort_by(|a, b| a.terminals.cmp(&b.terminals));
+    baseline.validate().unwrap();
+    board.baseline = Some(Arc::new(baseline));
+    let path = project.board_document_path().unwrap();
+    let current = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
+    let mut remaining = MAX_DOCUMENT_BYTES - slack - current;
+    for net in &mut Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap()).nets {
+        let text = net.display_name.as_mut().unwrap();
+        if text.len() != 60_000 {
+            continue;
+        }
+        let added = remaining.min(65_536 - text.len());
+        text.push_str(&"x".repeat(added));
+        remaining -= added;
+        if remaining == 0 {
+            break;
+        }
+    }
+    assert_eq!(remaining, 0);
+    let project = Arc::new(project);
+    assert_eq!(encode_documents(project.clone()).unwrap()[&path].len(), MAX_DOCUMENT_BYTES - slack);
+    project
+}
+
+/// The job keeps the native board limit exact: a create that brings the board document to one
+/// byte under or exactly to 16 MiB is accepted, one byte over is refused. A dry run reports the
+/// same refusal as the real call, and refusals change nothing.
+#[test]
+fn the_board_size_limit_stays_exact_for_group_edits() {
+    use crate::{board::update::INITIALIZE_BASELINE, persistence::MAX_DOCUMENT_BYTES};
+    let (mut session, nets, _) = board_with_nets(2);
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+    let without = save(&session);
+    let path = test_board_path(&without);
+    session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let growth = save(&session)[&path].len() - without[&path].len();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(save(&session), without);
+
+    for (slack, fits) in [(growth + 1, true), (growth, true), (growth - 1, false)] {
+        let padded = fill_board(&session, slack);
+        let mut board = Session::default();
+        board.open_snapshot(padded.clone());
+        let revision = board.revision();
+        let mut dry = group(&board, &nets);
+        dry["dry_run"] = json!(true);
+        let preview = board.execute(CREATE, &dry);
+        let real = board.execute(CREATE, &group(&board, &nets));
+        if fits {
+            assert_eq!(preview.unwrap()["dry_run"], json!(true));
+            assert_eq!(real.unwrap()["revision"], json!(revision + 1));
+            assert_eq!(save(&board)[&path].len(), MAX_DOCUMENT_BYTES - slack + growth, "slack {slack}");
+        } else {
+            let error = real.unwrap_err();
+            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("16 MiB limit")), "{error:?}");
+            assert_eq!(preview.unwrap_err(), error, "a dry run reports the same refusal");
+            assert!(Arc::ptr_eq(&padded, &board.snapshot().unwrap()));
+            assert_eq!(board.revision(), revision);
+            assert!(board.undo.is_empty());
+        }
+    }
+}
+
+/// A prepared job is bounded and owns no session state: dropping it mid-check changes nothing,
+/// and an edit or dry run whose project changed after capture is refused as stale at commit
+/// without publishing. A current prepared edit commits once with the synchronous reply shape.
+#[test]
+fn prepared_group_edits_are_bounded_and_refused_when_stale() {
+    let (mut session, nets, _) = board_with_nets(3);
+    let before = session.snapshot().unwrap();
+    let mut job = session.prepare_matching_group_edit(CREATE, &group(&session, &nets)).unwrap();
+    assert!(!job.step(1), "the first step only validates and builds the candidate");
+    assert!(!job.step(1), "the size check runs in later bounded steps");
+    drop(job);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+    for dry_run in [false, true] {
+        let mut args = group(&session, &nets);
+        args["dry_run"] = json!(dry_run);
+        let mut job = session.prepare_matching_group_edit(CREATE, &args).unwrap();
+        while !job.step(1) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        assert_eq!(prepared.is_effectful(), !dry_run);
+        let x_nm: i64 = if dry_run { 60_000_000 } else { 50_000_000 };
+        apply(&mut session, net_labels::ADD, json!({"name":format!("LATE_{dry_run}"),"style":"local","x_nm":x_nm,"y_nm":0}));
+        let changed = session.snapshot().unwrap();
+        let revision = session.revision();
+        let undo = session.undo.len();
+        assert_eq!(session.commit_matching_group_edit(prepared).unwrap_err(), CommandError::StaleRevision { current: revision });
+        assert!(Arc::ptr_eq(&changed, &session.snapshot().unwrap()));
+        assert_eq!(session.undo.len(), undo);
+    }
+
+    let args = group(&session, &nets);
+    let mut job = session.prepare_matching_group_edit(CREATE, &args).unwrap();
+    while !job.step(1) {}
+    let (revision, reply) = session.commit_matching_group_edit(job.take_result().unwrap().unwrap()).unwrap();
+    assert_eq!(revision, session.revision());
+    let reply = reply.unwrap();
+    assert_eq!((reply["revision"].clone(), reply["dry_run"].clone()), (json!(revision), json!(false)));
+    assert_eq!(session.execute(INSPECT, &json!({})).unwrap()["matching_groups"][0]["id"], reply["matching_group"]["id"]);
+    assert_eq!(session.prepare_matching_group_edit(CREATE, &args).err(), Some(CommandError::StaleRevision { current: revision }));
+}
