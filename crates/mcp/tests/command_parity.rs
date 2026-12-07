@@ -626,6 +626,12 @@ fn board_cases(coverage: &mut Coverage) {
             ),
         ],
     );
+    let state = seed(&mut s, "pcb.add_via", json!({"board":board,"at":{"x_nm":15_000_000,"y_nm":15_000_000}}));
+    let via = &state["project"]["boards"][0]["vias"][0]["id"];
+    let stitch_group = "11111111-1111-4111-8111-111111111111";
+    coverage.run(&s, &[("pcb.set_via_stitch_group", Edit, json!({"board":board,"vias":[via],"group":stitch_group,"expected_revision":null}))]);
+    seed(&mut s, "pcb.set_via_stitch_group", json!({"board":board,"vias":[via],"group":stitch_group}));
+    coverage.run(&s, &[("pcb.remove_stitch_group", Edit, json!({"board":board,"group":stitch_group,"expected_revision":null}))]);
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.
