@@ -924,6 +924,12 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_verify_model_import",
+            title: "Verify 3D Model Import",
+            summary: "Verify the unconfirmed 3D model import in library_editors.publication: write or confirm that same captured revision, never another. Other imports are refused until it is verified.",
+            params: &[],
+        },
+        WindowCommand {
             id: "app.library_copy",
             title: "Copy Library Draft",
             summary: "Create a derivative draft under a fresh item identity using the same editor Edit copy action.",

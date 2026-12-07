@@ -803,12 +803,14 @@ at most 64 MiB + 1 byte, runs the same preparation, writes the asset and then
 the record, and refreshes the catalog, so `library.search` with `kind: "model"`
 lists the model. The outcome is reported in `library_editors.notice`, and an
 uncertain write in `library_editors.publication.unconfirmed` (document `0`).
-While it is unconfirmed, any import verifies that captured model, whatever file
-and metadata the new request names; once it is confirmed, send the intended
-import again. **Review edits** in the close prompt verifies it too, but only when
-no part or library document is unsaved; otherwise it opens that document first
-and the model stays unconfirmed. Headless
-MCP answers `needs_live_editor`.
+While it is unconfirmed, `app.library_verify_model_import` (no parameters)
+verifies it: it writes or confirms that same captured revision, never another.
+In the desktop app, **New › 3D model** becomes **Verify unconfirmed 3D model
+import** for this, and **Review edits** in the close prompt runs it too when no
+part or library document is unsaved. Importing the captured request again (same
+`source`, `metadata` and file contents) is a retry and also verifies it. Any
+other import is refused with nothing written, and runs as asked once the
+capture is verified. Headless MCP answers `needs_live_editor`.
 
 ## Part definitions and categories
 
@@ -862,7 +864,8 @@ accepts `definition_revision` with `item` to select an older revision explicitly
 `source`, and optional `allow_older` or `copy`. A different destination library
 creates a new item identity; `copy: true` does the same within one library. These live commands share the GUI handlers.
 `app.library_copy` creates an independent copy of an open draft.
-`app.library_import_model` imports a STEP file by path into a writable source
+`app.library_import_model` imports a STEP file by path into a writable source, and
+`app.library_verify_model_import` verifies an unconfirmed import
 (see [importing a 3D model](#importing-a-3d-model)).
 
 Headless or live MCP can call `library.prepare_publication` with the captured

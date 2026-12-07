@@ -140,10 +140,10 @@ impl PcbApp {
         }
         let id = requested.or_else(|| self.library_editors.documents.keys().find(|id| self.library_editors.document_unsaved(**id)).copied());
         let Some(id) = id else {
-            // An uncertain 3D model import has no document to show; verify it as importing again would.
+            // An uncertain 3D model import has no document to show; verify it instead.
             #[cfg(not(target_arch = "wasm32"))]
             if self.library_editors.publisher.unconfirmed() == Some(0) {
-                self.message = self.import_library_model(ctx, &serde_json::Value::Null).err();
+                self.message = self.verify_model_import(ctx).err();
             }
             return;
         };

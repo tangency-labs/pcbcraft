@@ -21348,6 +21348,15 @@
       },
       "scope": "window"
     },
+    "app.library_verify_model_import": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.library_view": {
       "params": {
         "additionalProperties": false,

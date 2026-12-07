@@ -82,6 +82,18 @@ impl Prepared {
         &self.record
     }
 
+    /// Whether `metadata` describes this record, so an import naming it retries this capture.
+    /// The revision and the file are not compared; the host checks the file's digest.
+    pub fn matches(&self, metadata: &Metadata) -> bool {
+        let record = &self.record;
+        record.id == metadata.item_id()
+            && record.name == metadata.name
+            && record.license == metadata.license
+            && record.redistribution == metadata.redistribution
+            && record.source == metadata.source
+            && record.source_frame == metadata.source_frame()
+    }
+
     /// Portable result for MCP: the address, the record document and the asset's identity.
     /// The bytes are never echoed.
     pub fn inspect(&self) -> Value {

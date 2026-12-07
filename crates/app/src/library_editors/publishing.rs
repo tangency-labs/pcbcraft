@@ -646,25 +646,36 @@ impl PcbApp {
     /// Import a STEP file from `params["path"]` into the registered writable source
     /// `params["source"]` (`app.library_import_model`). Cheap checks run here; the bounded read,
     /// the shared engine preparation (which parses the STEP) and the asset-then-record write run
-    /// on the publication worker. A pending uncertain model import is verified instead of
-    /// preparing another; any other uncertain publication refuses.
+    /// on the publication worker. While a model import is unconfirmed, only a retry of that
+    /// capture (same destination, metadata and file digest) runs, and it verifies the capture;
+    /// any other import or uncertain publication refuses until it is verified.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn import_library_model(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
         use pcbcraft_engine::library::model_import;
-        use std::io::Read;
         if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
             return Err("Finish the current library operation first.".into());
         }
         if let Some(recovery) = self.library_editors.publisher.recovery.clone() {
-            if !matches!(recovery.prepared, Capture::Model(_)) {
+            let Capture::Model(captured) = &recovery.prepared else {
                 return Err("Verify the previous uncertain publication before importing a model.".into());
-            }
-            let result = self.library_editors.publisher.start(ctx, move |_| verify_publication(recovery));
-            if result.is_ok() {
-                self.message = None;
-                self.library_editors.notice = Some("Verifying imported model…".into());
-            }
-            return result;
+            };
+            let refusal = format!(
+                "The import of {} r{} to {} is unconfirmed. Verify it first with app.library_verify_model_import (Parts Library › New › 3D model), or retry it with the same file and metadata, then import this model.",
+                captured.record().name,
+                captured.record().revision,
+                recovery.source
+            );
+            let retry = params["source"] == recovery.source.as_str()
+                && model_import::Metadata::parse(&params["metadata"]).is_ok_and(|metadata| captured.matches(&metadata));
+            let file = params["path"].as_str().filter(|_| retry).ok_or(refusal.clone())?;
+            let (file, digest) = (std::path::PathBuf::from(file), captured.record().geometry.sha256.clone());
+            return self.start_model_verify(ctx, move || {
+                use sha2::{Digest, Sha256};
+                if format!("{:x}", Sha256::digest(read_model(&file)?)) != digest {
+                    return Err(refusal);
+                }
+                verify_publication(recovery)
+            });
         }
         let source = params["source"].as_str().ok_or("A destination source is required.")?.to_owned();
         if !self.writable_libraries().iter().any(|(id, _)| *id == source) {
@@ -685,13 +696,7 @@ impl PcbApp {
         let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
         let generation = self.session.libraries().generation();
         let result = self.library_editors.publisher.start(ctx, move |send| {
-            // Read one byte past the limit so an oversized file is refused without reading it all.
-            let mut bytes = Vec::new();
-            open_model_file(&file)
-                .and_then(|opened| {
-                    opened.take(pcbcraft_engine::library::parts::MAX_MODEL_BYTES + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())
-                })
-                .map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+            let bytes = read_model(&file)?;
             let root = std::path::Path::new(&path);
             let manifest = pcbcraft_storage::library::publishing::read_manifest(root)?;
             if engine::destination(&manifest)? != library {
@@ -713,6 +718,28 @@ impl PcbApp {
         if result.is_ok() {
             self.message = None;
             self.library_editors.notice = Some("Importing 3D model…".into());
+        }
+        result
+    }
+
+    /// Verify the unconfirmed model import without preparing another
+    /// (`app.library_verify_model_import`, Parts Library › New › 3D model, Review edits).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn verify_model_import(&mut self, ctx: &Context) -> Result<(), String> {
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        let recovery = self.library_editors.publisher.recovery.clone();
+        let recovery = recovery.filter(|recovery| matches!(recovery.prepared, Capture::Model(_))).ok_or("No 3D model import is unconfirmed.")?;
+        self.start_model_verify(ctx, move || verify_publication(recovery))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_model_verify(&mut self, ctx: &Context, verify: impl FnOnce() -> Result<Completion, String> + Send + 'static) -> Result<(), String> {
+        let result = self.library_editors.publisher.start(ctx, move |_| verify());
+        if result.is_ok() {
+            self.message = None;
+            self.library_editors.notice = Some("Verifying imported model…".into());
         }
         result
     }
@@ -914,7 +941,11 @@ impl PcbApp {
                 }
                 Err(error) => error,
                 Ok(Completion::Unconfirmed(request, error)) => {
-                    let again = if matches!(request.prepared, Capture::Model(_)) { "Import the model again" } else { "Publish again" };
+                    let again = if matches!(request.prepared, Capture::Model(_)) {
+                        "Use New › 3D model (app.library_verify_model_import) or import the same model again"
+                    } else {
+                        "Publish again"
+                    };
                     self.library_editors.publisher.recovery = Some(request);
                     format!("{error}. {again} to verify this same revision without writing another.")
                 }
@@ -1183,6 +1214,19 @@ pub(crate) fn verify_publication(request: Request) -> Result<Completion, String>
         Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
         Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::Unconfirmed(request, error)),
     }
+}
+
+/// Read one byte past the limit so an oversized file is refused without reading it all.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_model(file: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    open_model_file(file)
+        .and_then(|opened| {
+            opened.take(pcbcraft_engine::library::parts::MAX_MODEL_BYTES + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())
+        })
+        .map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+    Ok(bytes)
 }
 
 /// Check the opened descriptor before reading. On Unix, a picked path that is (or was replaced

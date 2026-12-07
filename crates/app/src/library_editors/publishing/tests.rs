@@ -819,52 +819,13 @@ fn model_import_refuses_bad_sources_paths_and_oversized_files() {
     assert!(!temp.path().join("workshop/models").exists());
 }
 
-/// An uncertain model import (the worker stopped after capturing it) is verified by importing
-/// again: the captured record is written once, never a second revision. Another document's
-/// uncertain publication refuses a model import until it is verified.
-#[test]
-fn an_uncertain_model_import_is_verified_by_importing_again() {
-    use pcbcraft_engine::library::model_import;
-    let (mut app, temp) = fixture();
-    let ctx = Context::default();
-    let root = temp.path().join("workshop");
-    let path = root.to_str().unwrap().to_owned();
-    let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
-    let destination = pcbcraft_storage::library::load(&root).unwrap();
-    let metadata = model_import::Metadata::parse(&box_metadata()).unwrap();
-    let prepared = model_import::prepare(BOX, &metadata, &destination, &manifest, 0, None, false).unwrap();
-    let generation = app.session.libraries().generation();
-    let captured =
-        Request { document: 0, source: "workshop-source".into(), path: path.clone(), generation, prepared: Capture::Model(Arc::new(prepared)) };
-    app.library_editors.publisher.recovery = Some(captured.clone());
-    assert_eq!(app.library_editors.publisher.inspect()["unconfirmed"]["address"]["id"], "box-body");
-    let step = temp.path().join("other.step");
-    std::fs::write(&step, BOX).unwrap();
-    let changed = json!({"source":"workshop-source","path":step,"metadata":{"id":"box-body","name":"Box body","license":"MIT","redistribution":"unknown",
-        "source":{"kind":"original","reference":"pcbcraft","locator":"geometry fixtures"}},"allow_older":true});
-    live_command(&mut app, &ctx, "app.library_import_model", changed).unwrap();
-    finish(&mut app, &ctx);
-    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
-    assert!(app.library_editors.publisher.recovery.is_none());
-    let records: Vec<_> = std::fs::read_dir(root.join("models")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-    assert_eq!(records.len(), 2, "{records:?}");
-    assert!(std::fs::read_to_string(root.join("models/box-body-r1.json")).unwrap().contains("CC0-1.0"));
-    assert_eq!(app.session.libraries().highest_revision("workshop", sources::Kind::Model, "box-body"), 1);
+const CYLINDER: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/cylinder.step");
 
-    let drawing = engine::prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
-    app.library_editors.publisher.recovery = Some(Request { document: 7, prepared: Capture::Drawing(drawing), ..captured });
-    let error = live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":box_metadata()}));
-    assert!(error.unwrap_err().to_string().contains("Verify the previous uncertain publication"));
-    assert!(!app.library_editors.publisher.busy());
-}
-
-/// "Review edits" in the close prompt verifies an uncertain 3D model import, which has no
-/// document to show, instead of closing the prompt with the recovery left unresolved.
-#[test]
-fn reviewing_edits_verifies_an_uncertain_model_import() {
+/// Capture an import of `box.step` with `box_metadata()` into the workshop as if the worker
+/// stopped after the asset or record could have become visible.
+#[allow(clippy::unwrap_used)]
+fn capture_box_import(app: &mut PcbApp, temp: &tempfile::TempDir) {
     use pcbcraft_engine::library::model_import;
-    let (mut app, temp) = fixture();
-    let ctx = Context::default();
     let root = temp.path().join("workshop");
     let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
     let destination = pcbcraft_storage::library::load(&root).unwrap();
@@ -878,10 +839,159 @@ fn reviewing_edits_verifies_an_uncertain_model_import() {
         generation,
         prepared: Capture::Model(Arc::new(prepared)),
     });
+}
+
+/// A second writable library, `bench`, registered as `bench-source`.
+#[allow(clippy::unwrap_used)]
+fn add_bench_library(app: &mut PcbApp, temp: &tempfile::TempDir) {
+    let root = temp.path().join("bench");
+    pcbcraft_storage::library::publishing::create(&root, &engine::new_library("bench", "Bench", "MIT").unwrap()).unwrap();
+    app.session.install_library_source("bench-source", Arc::new(pcbcraft_storage::library::load(&root).unwrap())).unwrap();
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "bench-source".into(),
+        path: root.to_str().unwrap().into(),
+        name: "Bench".into(),
+        writable: true,
+    });
+}
+
+fn cylinder_metadata() -> Value {
+    json!({"name":"Pin cylinder","license":"MIT","redistribution":"unknown",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"geometry fixtures"}})
+}
+
+/// Model files written under a library's `models` folder, assets included.
+fn model_files(temp: &tempfile::TempDir, library: &str) -> usize {
+    walk(&temp.path().join(library).join("models"))
+}
+fn walk(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| entries.flatten().map(|entry| if entry.path().is_dir() { walk(&entry.path()) } else { 1 }).sum())
+}
+
+/// While an uncertain model import is pending, an import of an entirely different model, the
+/// same model to another library, or the same metadata with another file is refused with the
+/// verify instruction. The captured model is not published by it and nothing is written.
+#[test]
+fn an_uncertain_model_import_refuses_a_different_import() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    add_bench_library(&mut app, &temp);
+    capture_box_import(&mut app, &temp);
+    let (boxed, cylinder) = (temp.path().join("box.step"), temp.path().join("cylinder.step"));
+    std::fs::write(&boxed, BOX).unwrap();
+    std::fs::write(&cylinder, CYLINDER).unwrap();
+    for request in [
+        json!({"source":"workshop-source","path":cylinder,"metadata":cylinder_metadata()}),
+        json!({"source":"bench-source","path":boxed,"metadata":box_metadata()}),
+    ] {
+        let error = live_command(&mut app, &ctx, "app.library_import_model", request).unwrap_err().to_string();
+        assert!(error.contains("app.library_verify_model_import") && error.contains("Box body"), "{error}");
+        assert!(!app.library_editors.publisher.busy());
+    }
+    // The same metadata and destination with another file is refused once the worker reads it.
+    live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":cylinder,"metadata":box_metadata()})).unwrap();
+    finish(&mut app, &ctx);
+    let notice = app.library_editors.notice.clone().unwrap_or_default();
+    assert!(notice.contains("app.library_verify_model_import"), "{notice}");
+    assert!(app.library_editors.publisher.recovery.is_some());
+    assert_eq!((model_files(&temp, "workshop"), model_files(&temp, "bench")), (0, 0));
+}
+
+/// Importing exactly the captured request again (same destination, file and metadata) retries
+/// it: the captured r1 is verified and written once, never a second revision.
+#[test]
+fn retrying_the_captured_model_import_verifies_it() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    capture_box_import(&mut app, &temp);
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":box_metadata()})).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+    assert_eq!(model_files(&temp, "workshop"), 2);
+    assert!(std::fs::read_to_string(temp.path().join("workshop/models/box-body-r1.json")).unwrap().contains("CC0-1.0"));
+}
+
+/// `app.library_verify_model_import` verifies the captured model deliberately; the import it
+/// refused before then runs as asked. Without a model capture the command refuses.
+#[test]
+fn verifying_a_model_import_explicitly_keeps_the_new_import_available() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let error = live_command(&mut app, &ctx, "app.library_verify_model_import", json!({})).unwrap_err().to_string();
+    assert!(error.contains("No 3D model import is unconfirmed"), "{error}");
+    capture_box_import(&mut app, &temp);
+    let cylinder = temp.path().join("cylinder.step");
+    std::fs::write(&cylinder, CYLINDER).unwrap();
+    let request = json!({"source":"workshop-source","path":cylinder,"metadata":cylinder_metadata()});
+    assert!(live_command(&mut app, &ctx, "app.library_import_model", request.clone()).is_err());
+    live_command(&mut app, &ctx, "app.library_verify_model_import", json!({})).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+    live_command(&mut app, &ctx, "app.library_import_model", request).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Pin cylinder to the library."));
+    assert!(std::fs::read_to_string(temp.path().join("workshop/models/pin-cylinder-r1.json")).unwrap().contains("MIT"));
+    assert_eq!(model_files(&temp, "workshop"), 4);
+}
+
+/// Another document's uncertain publication refuses both a model import and the model verify.
+#[test]
+fn an_uncertain_drawing_publication_refuses_model_import_and_verify() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&temp.path().join("workshop")).unwrap();
+    let drawing = engine::prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    capture_box_import(&mut app, &temp);
+    let captured = app.library_editors.publisher.recovery.take().unwrap();
+    app.library_editors.publisher.recovery = Some(Request { document: 7, prepared: Capture::Drawing(drawing), ..captured });
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let error = live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":box_metadata()}));
+    assert!(error.unwrap_err().to_string().contains("Verify the previous uncertain publication"));
+    let error = live_command(&mut app, &ctx, "app.library_verify_model_import", json!({}));
+    assert!(error.unwrap_err().to_string().contains("No 3D model import is unconfirmed"));
+    assert!(!app.library_editors.publisher.busy());
+}
+
+/// "Review edits" in the close prompt verifies an uncertain 3D model import, which has no
+/// document to show, instead of closing the prompt with the recovery left unresolved.
+#[test]
+fn reviewing_edits_verifies_an_uncertain_model_import() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    capture_box_import(&mut app, &temp);
     app.review_library_edits(&ctx, None);
     finish(&mut app, &ctx);
     assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
     assert!(app.library_editors.publisher.recovery.is_none());
+}
+
+/// While a model import is unconfirmed, the ribbon's 3D model tool becomes the explicit verify
+/// action instead of a file picker; once verified it imports again.
+#[test]
+fn gui_ribbon_verifies_an_unconfirmed_model_import() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":0})).unwrap();
+    capture_box_import(&mut app, &temp);
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_label("Verify unconfirmed 3D model import").click();
+    h.run();
+    let ctx = h.ctx.clone();
+    finish(h.state_mut(), &ctx);
+    h.run();
+    assert_eq!(h.state().library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(!h.get_by_label("Import 3D model…").accesskit_node().is_disabled());
 }
 
 /// Deliver a finished publisher result as the worker would, then handle it.
