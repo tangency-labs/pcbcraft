@@ -72,8 +72,9 @@ when a board contains them.
 [Plated footprint slots](../libraries/footprint-library.md#definition-and-placement-contract)
 are authored and inspected independently from the copper land. The board shows
 the finished opening on rotated and back-side placements and checks its full
-annular ring. Fabrication export refuses slot-bearing boards until plated-slot
-machining is supported; non-plated slots are not supported.
+annular ring. Fabrication export routes straight plated and
+[non-plated slots](../libraries/footprint-schema-v14.md#pads-and-finished-openings) in
+their respective Excellon drill files at the finished slot width.
 
 Typed quantities accept and display engineering prefixes from atto (`a`) through
 exa (`E`), including femto (`f`) and peta (`P`), with exact canonical values and
