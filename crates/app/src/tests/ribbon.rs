@@ -10,6 +10,8 @@ fn view_ribbon_buttons_have_consistent_sizes() {
             let mut app = PcbApp::default();
             app.start_new_project_in(workspace);
             let mut h = Harness::builder().with_size(egui::vec2(width, 850.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+            // Folded commands are collected only while UI automation observes the window.
+            h.state_mut().automation.observing = true;
             h.run();
             click(&mut h, "View");
             let panels = [("Toggle Browser", "Browser"), ("Open Parts Catalog", "Parts Catalog"), ("Toggle Net Inspector", "Nets"), ("Toggle Properties", "Properties"), ("Toggle Selection filters", "Selection filters")];
@@ -274,6 +276,7 @@ fn all_pcb_tabs_fit_compact_headers() {
     let mut app = PcbApp::default();
     app.start_new_project_in(Workspace::Board);
     let mut h = Harness::builder().with_size(egui::vec2(1400., 850.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.state_mut().automation.observing = true;
     h.run();
     let before = h.state().session.snapshot().unwrap();
     for width in [320., 400., 520., 700., 1400.] {
@@ -565,7 +568,8 @@ fn workspace_and_ribbon_cards_share_vertical_bounds() {
 }
 
 /// Whether the ribbon command `description` is a visible button, or is folded into a group
-/// drop-down or the » menu as `toolbar:GROUP:label` (still reachable by a named click).
+/// drop-down or the » menu as `toolbar:GROUP:label` (still reachable by a named click). Needs
+/// `automation.observing`, since folded commands are only collected while observed.
 fn shown_or_folded(h: &Harness<'_, PcbApp>, description: &str, label: &str) -> bool {
     let targets = pcbcraft_chrome::automation::targets(&h.ctx);
     let suffix = format!(":{label}");
