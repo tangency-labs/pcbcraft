@@ -1,7 +1,7 @@
 //! Load KiCad sheet sources and resolve occurrences before constructing a native project.
 
 use super::{Imported, MAX_TEXT_BYTES, Placed, Report, SheetNets, symbols, wiring};
-use crate::hierarchy::{Direction, Label, ParentPin, PinEdge, SheetSymbol};
+use crate::hierarchy::{Direction, Label, ParentPin, SheetSymbol};
 use crate::{CommandError, Point, Project, Session, WireEndpoint, schematic::PinOrientation};
 use pcbcraft_kicad::schematic::{Justify, LabelKind, PlacedSymbol, ReferenceSource, Schematic};
 use serde_json::json;
@@ -100,7 +100,7 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
             };
             crate::hierarchy::check_label_name(&primary.name)
                 .map_err(|reason| refused(format!("Port {:?}: {reason}", super::symbols::clip(&primary.name, 64).unwrap_or_default())))?;
-            let parent_pin = parent_pin(at, size, native_point(pin.at))
+            let parent_pin = ParentPin::from_border(at, size, native_point(pin.at))
                 .ok_or_else(|| refused(format!("Pin {:?} is outside the sheet symbol border.", pin.name)))?;
             if !occupied.insert((pin.at.x_nm, pin.at.y_nm)) {
                 return Err(refused(format!("Parent pin {:?} shares a position with another pin.", pin.name)));
@@ -134,6 +134,7 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
                     id,
                     name: alias.name.clone(),
                     style: crate::net_labels::Style::Local,
+                    shape: None,
                     at: native_point(alias.at),
                     rotation,
                     text: Some(super::label_layout(alias, rotation)),
@@ -165,26 +166,6 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
 
 fn native_point(point: pcbcraft_kicad::Point) -> Point {
     Point { x_nm: point.x_nm, y_nm: point.y_nm }
-}
-
-fn parent_pin(at: Point, size: Point, pin: Point) -> Option<ParentPin> {
-    let x = pin.x_nm.checked_sub(at.x_nm)?;
-    let y = pin.y_nm.checked_sub(at.y_nm)?;
-    if !(0..=size.x_nm).contains(&x) || !(0..=size.y_nm).contains(&y) {
-        return None;
-    }
-    let (edge, offset_nm) = if x == 0 {
-        (PinEdge::Left, y)
-    } else if x == size.x_nm {
-        (PinEdge::Right, y)
-    } else if y == 0 {
-        (PinEdge::Top, x)
-    } else if y == size.y_nm {
-        (PinEdge::Bottom, x)
-    } else {
-        return None;
-    };
-    Some(ParentPin { edge, offset_nm })
 }
 
 fn direction(shape: Option<&str>) -> Option<Direction> {

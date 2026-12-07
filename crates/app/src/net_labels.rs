@@ -107,11 +107,19 @@ impl Placement {
     }
 }
 
-/// Map electrical styles into presentation without making chrome depend on the engine.
-pub(super) fn visual(style: Style) -> chrome::Style {
-    match style {
+/// Map a label's style and global shape into presentation without making chrome depend on
+/// the engine. A shape on anything but a global label is not drawn; validation refuses it.
+pub(super) fn visual(label: &Label) -> chrome::Style {
+    use pcbcraft_engine::net_labels::Shape;
+    match label.style {
         Style::Local => chrome::Style::Local,
-        Style::Global => chrome::Style::Global,
+        Style::Global => chrome::Style::Global(label.shape.map(|shape| match shape {
+            Shape::Input => chrome::Shape::Input,
+            Shape::Output => chrome::Shape::Output,
+            Shape::Bidirectional => chrome::Shape::Bidirectional,
+            Shape::TriState => chrome::Shape::TriState,
+            Shape::Passive => chrome::Shape::Passive,
+        })),
         Style::Bus => chrome::Style::Bus,
     }
 }
@@ -122,7 +130,7 @@ pub(super) fn bounds(painter: &egui::Painter, camera: &Camera, rect: Rect, label
         painter,
         camera.screen(label.at, rect),
         &label.name,
-        visual(label.style),
+        visual(label),
         label.rotation,
         camera.unit_step(),
         visual_text(label, camera.unit_step()).as_ref(),
@@ -185,7 +193,7 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, a
             &ctx.debug_painter(),
             camera.screen(label.at, rect),
             &label.name,
-            visual(label.style),
+            visual(label),
             label.rotation,
             camera.unit_step(),
             visual_text(label, camera.unit_step()).as_ref(),
@@ -225,7 +233,7 @@ pub(super) fn paint(
             &painter,
             camera.screen(label.at, rect),
             &label.name,
-            visual(label.style),
+            visual(label),
             label.rotation,
             camera.unit_step(),
             if selected.net_labels.contains(&label.object_id()) {
@@ -246,7 +254,7 @@ pub(super) fn paint(
             &painter,
             camera.screen(at, rect),
             &label.name,
-            visual(label.style),
+            visual(label),
             rotation,
             camera.unit_step(),
             Tokens::get().accent,
@@ -419,7 +427,7 @@ impl PcbApp {
         let Some(source) = self.views.active.input(&self.session) else {
             return;
         };
-        let label = Label { id: 0, name: "SIGNAL".into(), style, at: Point { x_nm: 0, y_nm: 0 }, rotation: 0, text: None };
+        let label = Label { id: 0, name: "SIGNAL".into(), style, shape: None, at: Point { x_nm: 0, y_nm: 0 }, rotation: 0, text: None };
         self.net_label_action(source, label, Action::Properties);
     }
     /// Apply only view-authorized actions; property edits and previews retain the source revision.

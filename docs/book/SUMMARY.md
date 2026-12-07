@@ -21,6 +21,7 @@
   - [Properties and library editors](../libraries/properties-and-library-editors.md)
 - [Export fabrication files through MCP](../manufacturing/fabrication-mcp.md)
   - [Fabrication drill files](../manufacturing/drill-files.md)
+  - [BOM and placement files](../manufacturing/bom-and-placement.md)
 - [AI assistants and MCP](../mcp.md)
   - [Headless MCP](../automation/headless-mcp.md)
   - [UI automation](../automation/ui-automation.md)

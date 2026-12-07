@@ -237,7 +237,8 @@ impl PcbApp {
     /// the preceding frame's cached model point grants no targeting authority.
     fn schematic_clipboard_objects(&self, ctx: Option<&Context>) -> std::collections::BTreeSet<String> {
         if let Some((kind, id)) = self.views.active.schematic.selected_hierarchy {
-            return [kind.object_id(id)].into();
+            // A sheet pin is its child sheet's label: copying or cutting one would take that label.
+            return if kind == crate::hierarchy::Kind::SheetPin { Default::default() } else { [kind.object_id(id)].into() };
         }
         if !self.views.active.schematic.selection.is_empty() {
             return Default::default();

@@ -45,8 +45,10 @@ fn reject_short(defer: bool, deferred: &mut Option<CommandError>, error: Command
 }
 
 /// Pitch changes pad locations as well as copper. Keep other alignment modes on their existing path.
+/// A pitch `dry_run` publishes nothing, so it takes the direct footprint-move path, which plans
+/// the same distribution and reports it.
 fn is_pitch_edit(command: &str, params: &Value) -> bool {
-    command == ALIGN_FOOTPRINTS && params.get("pitch_nm").is_some()
+    command == ALIGN_FOOTPRINTS && params.get("pitch_nm").is_some() && !crate::board::transform::is_dry_run(params)
 }
 
 /// Verified placed net-tie pads of the candidate, so every direct pad pass omits the same
@@ -123,8 +125,23 @@ pub struct PreparedCopperEdit {
     added_tracks: Vec<Uuid>,
     added_vias: Vec<Uuid>,
     dry_run: bool,
+    /// Identities of tracks and vias a creating command adds when this edit is published.
+    created: Option<CreatedCopper>,
 }
 impl PreparedCopperEdit {
+    /// Reply fields naming the tracks and vias `pcb.add_tracks` or `pcb.add_via` adds once this
+    /// edit is published: `track_ids` in path order, `via_ids` and `replacement_track_ids` for a
+    /// route, or `via_id`.
+    /// `None` for other commands and for edits that publish nothing.
+    pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
+        (!self.dry_run).then_some(()).and(self.candidate.as_ref()).and(self.created.as_ref()).map(CreatedCopper::report)
+    }
+
+    /// Move the created identities out before publication consumes the edit.
+    pub(crate) fn take_created(&mut self) -> Option<CreatedCopper> {
+        (!self.dry_run).then_some(()).and(self.candidate.as_ref()).and(self.created.take())
+    }
+
     /// Position and dragged legs of a shove that stopped short of the requested cursor.
     pub fn shove_landing(&self) -> Option<&ShoveLanding> {
         self.shove_landing.as_ref()
@@ -251,6 +268,7 @@ pub struct CopperEditJob {
     merge: Option<merge::Planner>,
     merge_report_budget: usize,
     report: Option<Value>,
+    created: Option<CreatedCopper>,
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
@@ -475,6 +493,7 @@ impl Session {
             merge: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
+            created: None,
             work: 0,
             result: None,
             class_islands: None,
@@ -885,6 +904,7 @@ impl CopperEditJob {
             added_tracks,
             added_vias,
             dry_run,
+            created: self.created.take(),
         }));
         self.phase = PHASE_DONE;
         self.work = 0;
@@ -1085,8 +1105,9 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, displaced, replacements } =
+                let CandidateEdit { candidate, added, displaced, replacements, created } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
+                self.created = created;
                 self.added = added;
                 self.displaced = displaced;
                 self.replacement_origins = replacements;
@@ -1567,6 +1588,7 @@ impl CopperEditJob {
                     added_tracks,
                     added_vias,
                     dry_run,
+                    created: self.created.take(),
                 }));
                 self.phase = PHASE_DONE;
                 self.work = 0;

@@ -1,0 +1,49 @@
+{
+  "debug_assertions": true,
+  "drc_counts": {},
+  "drc_ms": 0.742997,
+  "fixture": "grid-33.pc",
+  "footprints": 3,
+  "pads": 6,
+  "samples": [
+    {
+      "airwires": 0,
+      "capture_ms": 0.014387,
+      "compute_ms": 54083.659699,
+      "contacts": 3,
+      "first_ratsnest_ms": 0.051838,
+      "islands": 1025,
+      "repeat_ratsnest_ms": 0.006913,
+      "transport": null,
+      "triangles": 7892,
+      "zones": 1
+    },
+    {
+      "airwires": 0,
+      "capture_ms": 8.699052,
+      "compute_ms": 51130.84517,
+      "contacts": 3,
+      "first_ratsnest_ms": 0.041158,
+      "islands": 1025,
+      "repeat_ratsnest_ms": 0.006382,
+      "transport": null,
+      "triangles": 7892,
+      "zones": 1
+    },
+    {
+      "airwires": 0,
+      "capture_ms": 7.304142,
+      "compute_ms": 49090.85503,
+      "contacts": 3,
+      "first_ratsnest_ms": 0.041398,
+      "islands": 1025,
+      "repeat_ratsnest_ms": 0.008095,
+      "transport": null,
+      "triangles": 7892,
+      "zones": 1
+    }
+  ],
+  "tracks": 66,
+  "unchanged_native_and_revision": true,
+  "vias": 0
+}
