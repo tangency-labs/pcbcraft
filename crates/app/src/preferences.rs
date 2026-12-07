@@ -928,7 +928,6 @@ fn ai_page(ui: &mut Ui, data: &mut PageData<'_>) {
 }
 
 /// Mouse-wheel and pointer gesture hints derived from the current navigation preferences.
-#[cfg(test)]
 pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let wheel_pans = navigation.scroll == ScrollAction::Pan;
@@ -956,7 +955,49 @@ pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigati
     rows
 }
 
-/// Interactive keyboard shortcuts editor driven by [`crate::keymap::Keymap::page`].
+/// Read-only modal, gesture, and navigation rows shown alongside the keymap-driven entries in
+/// Preferences → Shortcuts so discoverability matches the pre-keymap Shortcuts page.
+fn supplementary_shortcut_rows(
+    ctx: &egui::Context,
+    navigation: Navigation,
+    keymap: &crate::keymap::Keymap,
+    section: &str,
+) -> Vec<(&'static str, String)> {
+    match section {
+        "View" => {
+            let mut rows = navigation_shortcut_rows(ctx, navigation);
+            rows.push(("Back from Home", "Esc".to_owned()));
+            rows
+        }
+        "Schematic" => vec![("Cancel the current tool", "Esc".to_owned()), ("Zoom in", "+".to_owned()), ("Zoom out", "-".to_owned())],
+        "Board" => {
+            let via_layers = match (keymap.display_for(crate::keymap::BOARD_FRONT_LAYER), keymap.display_for(crate::keymap::BOARD_BACK_LAYER)) {
+                (Some(front), Some(back)) => format!("{front} / {back}"),
+                (Some(front), None) => front,
+                (None, Some(back)) => back,
+                (None, None) => "Unassigned".to_owned(),
+            };
+            vec![
+                ("Delete selected items", "Del or Backspace".to_owned()),
+                ("Cancel placement", "Esc or right click".to_owned()),
+                ("Bypass the routing grid", "Hold Ctrl".to_owned()),
+                ("Cycle overlapping items under the pointer", "Shift+Space".to_owned()),
+                ("Nudge selection one grid step", "Arrows or Ctrl+Arrows".to_owned()),
+                ("Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()),
+                ("Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()),
+                ("Flip track posture", "/".to_owned()),
+                ("Place via and switch layer while routing", "V".to_owned()),
+                ("Via to front or back copper while routing", via_layers),
+                ("Finish track", "Click a pad, double-click or Enter".to_owned()),
+                ("Remove last track vertex", "Backspace".to_owned()),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Interactive keyboard shortcuts editor driven by [`crate::keymap::Keymap::page`], followed by
+/// the read-only modal, gesture, and navigation keys that are not part of the keymap.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     let searching = settings::is_searching(ui);
     if !settings::is_probing(ui) {
@@ -967,6 +1008,24 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::heading(ui, "Shortcuts", "Click a shortcut to rebind it. Esc cancels recording.");
     }
     data.keymap.page(ui, searching, &query);
+    // Fixed keys follow the local filter too; global search filters them through the rows.
+    let filter = if searching { String::new() } else { data.keymap.local_filter() };
+    for &section in crate::keymap::SECTIONS {
+        let mut extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.keymap, section);
+        if !filter.is_empty() && !section.to_lowercase().contains(&filter) {
+            extra.retain(|(action, keys)| action.to_lowercase().contains(&filter) || keys.to_lowercase().contains(&filter));
+        }
+        if extra.is_empty() {
+            continue;
+        }
+        settings::section(ui, &format!("{section} (fixed keys)"), |ui| {
+            for (action, keys) in &extra {
+                settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
+                    settings::key_chip(ui, keys);
+                });
+            }
+        });
+    }
 }
 
 /// Personal discovery controls apply only after the shared Preferences footer confirms them.

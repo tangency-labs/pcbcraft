@@ -146,6 +146,21 @@ pub enum Scope {
     LibraryEditor,
 }
 
+/// Modifier matching policy when comparing a pressed key event against an action's bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchMode {
+    /// Require the exact canonical chord (plus the US-keyboard `Shift+Plus`/`Shift+Equals` alias
+    /// when bound to `"Plus"`).
+    Exact,
+    /// Match exact chords first, then fall back to egui's `Modifiers::matches_logically`
+    /// semantics (ignoring extra `Shift` and/or `Alt` while keeping `Ctrl`/`Cmd` exact) whenever
+    /// the pressed chord is neither reserved nor bound to a clashing action.
+    Logical,
+    /// Match exact chords first, then tolerate any extra held modifiers (`Ctrl`/`Cmd`, `Alt`,
+    /// `Shift`) whenever the pressed chord is neither reserved nor bound to a clashing action.
+    AnyModifier,
+}
+
 /// Static catalog descriptor for one shortcut action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShortcutSpec {
@@ -471,6 +486,11 @@ impl Keymap {
         self.capturing.is_some()
     }
 
+    /// The Shortcuts page's local `Filter commands or keys` text, trimmed and lower-cased.
+    pub(crate) fn local_filter(&self) -> String {
+        self.filter.trim().to_lowercase()
+    }
+
     /// Cancel any active recording, conflict banner, or status message.
     pub(crate) fn stop_capture(&mut self) {
         self.capturing = None;
@@ -598,23 +618,118 @@ impl Keymap {
         }
     }
 
-    /// Whether a single pressed `(key, modifiers)` event matches `id`.
-    /// Also honors `Shift+Plus` and `Shift+Equals` for actions bound to `"Plus"` (standard US
-    /// keyboard `+`) whenever no action is explicitly bound to those shifted chords.
-    pub fn matches_key_event(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    fn has_clashing_exact_binding(&self, id: &str, chord: &str, ignore: &[&str]) -> bool {
+        self.commands_for(chord).into_iter().any(|other| other != id && !ignore.contains(&other) && clash(other, id))
+    }
+
+    fn matches_key_event_with(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, mode: MatchMode, ignore: &[&str]) -> bool {
         let name = key_name(key, modifiers);
         if self.matches_chord(id, &name) {
             return true;
         }
-        if matches!(name.as_str(), "Shift+Plus" | "Shift+Equals") && self.matches_chord(id, "Plus") && self.commands_for(&name).is_empty() {
+        if matches!(name.as_str(), "Shift+Plus" | "Shift+Equals")
+            && self.matches_chord(id, "Plus")
+            && !self.has_clashing_exact_binding(id, &name, ignore)
+        {
             return true;
         }
-        false
+        if mode == MatchMode::Exact || is_reserved(&name) || self.has_clashing_exact_binding(id, &name, ignore) {
+            return false;
+        }
+        match mode {
+            MatchMode::Exact => false,
+            MatchMode::Logical => {
+                (modifiers.alt && self.matches_chord(id, &key_name(key, egui::Modifiers { alt: false, ..modifiers })))
+                    || (modifiers.shift && self.matches_chord(id, &key_name(key, egui::Modifiers { shift: false, ..modifiers })))
+                    || (modifiers.alt
+                        && modifiers.shift
+                        && self.matches_chord(id, &key_name(key, egui::Modifiers { alt: false, shift: false, ..modifiers })))
+            }
+            MatchMode::AnyModifier => {
+                let mut cmd_states = [(modifiers.ctrl, modifiers.mac_cmd, modifiers.command); 3];
+                let mut cmd_len = 1;
+                if modifiers.ctrl && modifiers.mac_cmd {
+                    cmd_states[cmd_len] = (true, false, true);
+                    cmd_len += 1;
+                }
+                if modifiers.ctrl || modifiers.mac_cmd || modifiers.command {
+                    cmd_states[cmd_len] = (false, false, false);
+                    cmd_len += 1;
+                }
+                let alt_states = if modifiers.alt { &[true, false][..] } else { &[false][..] };
+                let shift_states = if modifiers.shift { &[true, false][..] } else { &[false][..] };
+                for &(ctrl, mac_cmd, command) in &cmd_states[..cmd_len] {
+                    for &alt in alt_states {
+                        for &shift in shift_states {
+                            if (ctrl, mac_cmd, command, alt, shift)
+                                == (modifiers.ctrl, modifiers.mac_cmd, modifiers.command, modifiers.alt, modifiers.shift)
+                            {
+                                continue;
+                            }
+                            let candidate = egui::Modifiers { ctrl, mac_cmd, command, alt, shift };
+                            if self.matches_chord(id, &key_name(key, candidate)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether a single pressed `(key, modifiers)` event matches `id` using logical modifier
+    /// matching (exact first, then ignoring extra `Shift`/`Alt` when neither reserved nor owned by
+    /// a clashing action, plus `Shift+Plus`/`Shift+Equals` for `"Plus"`).
+    pub fn matches_key_event(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers) -> bool {
+        self.matches_key_event_with(id, key, modifiers, MatchMode::Logical, &[])
+    }
+
+    /// Like [`Self::matches_key_event`], using an explicit [`MatchMode`].
+    pub fn matches_key_event_with_mode(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, mode: MatchMode) -> bool {
+        self.matches_key_event_with(id, key, modifiers, mode, &[])
+    }
+
+    /// Like [`Self::matches_key_event`], ignoring exact bindings on actions in `ignore` that are
+    /// inactive or have already had their chance to run in the current dispatch context.
+    pub fn matches_key_event_ignoring(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, ignore: &[&str]) -> bool {
+        self.matches_key_event_with(id, key, modifiers, MatchMode::Logical, ignore)
+    }
+
+    /// Like [`Self::matches_key_event`], accepting a normalized [`ChordKey`] so Windows AltGr
+    /// events (whose `Ctrl+Alt` modifiers came from [`with_altgr`]) require an exact match and
+    /// never fall back to stripping `Alt` or `Ctrl`.
+    pub fn matches_chord_key(&self, id: &str, event: ChordKey) -> bool {
+        self.matches_chord_key_with_mode(id, event, MatchMode::Logical)
+    }
+
+    /// Like [`Self::matches_key_event_with_mode`], restricting Windows AltGr-normalized events to
+    /// [`MatchMode::Exact`].
+    pub fn matches_chord_key_with_mode(&self, id: &str, event: ChordKey, mode: MatchMode) -> bool {
+        let effective_mode = if event.from_altgr() { MatchMode::Exact } else { mode };
+        self.matches_key_event_with(id, event.key, event.modifiers, effective_mode, &[])
+    }
+
+    /// Like [`Self::matches_key_event_ignoring`], restricting Windows AltGr-normalized events to
+    /// [`MatchMode::Exact`].
+    pub fn matches_chord_key_ignoring(&self, id: &str, event: ChordKey, ignore: &[&str]) -> bool {
+        let effective_mode = if event.from_altgr() { MatchMode::Exact } else { MatchMode::Logical };
+        self.matches_key_event_with(id, event.key, event.modifiers, effective_mode, ignore)
     }
 
     /// Whether `input` contains a pressed key event matching `id` (without consuming it).
     pub fn matches(&self, id: &str, input: &egui::InputState) -> bool {
-        chord_keys(input).into_iter().any(|event| event.pressed && self.matches_key_event(id, event.key, event.modifiers))
+        self.matches_with_mode(id, input, MatchMode::Logical)
+    }
+
+    /// Like [`Self::matches`], using an explicit [`MatchMode`].
+    pub fn matches_with_mode(&self, id: &str, input: &egui::InputState, mode: MatchMode) -> bool {
+        self.matches_with_mode_on(id, input, mode, cfg!(target_os = "windows"))
+    }
+
+    /// Platform-parameterized variant of [`Self::matches_with_mode`] for deterministic testing.
+    pub fn matches_with_mode_on(&self, id: &str, input: &egui::InputState, mode: MatchMode, windows: bool) -> bool {
+        chord_keys_on(input, windows).into_iter().any(|event| event.pressed && self.matches_chord_key_with_mode(id, event, mode))
     }
 
     /// Consume the first pressed key event matching `id` in `ctx`.
@@ -622,22 +737,28 @@ impl Keymap {
         ctx.input_mut(|input| self.consume_in_input(input, id))
     }
 
+    /// Consume the first pressed key event matching `id` in `ctx`, ignoring exact bindings on
+    /// inactive actions listed in `ignore`.
+    pub fn consume_ignoring(&self, ctx: &egui::Context, id: &str, ignore: &[&str]) -> bool {
+        ctx.input_mut(|input| self.consume_in_input_on(input, id, cfg!(target_os = "windows"), false, ignore))
+    }
+
     /// Consume the first pressed key event matching `id` in `input`.
     pub fn consume_in_input(&self, input: &mut egui::InputState, id: &str) -> bool {
-        self.consume_in_input_on(input, id, cfg!(target_os = "windows"), false)
+        self.consume_in_input_on(input, id, cfg!(target_os = "windows"), false, &[])
     }
 
     /// Like [`Self::consume_in_input`], optionally permitting physical `Ctrl` to be held to bypass
     /// the routing grid when the action's chord does not itself use `Ctrl`.
     pub fn consume_in_input_allowing_ctrl_bypass(&self, input: &mut egui::InputState, id: &str, allow_ctrl_bypass: bool) -> bool {
-        self.consume_in_input_on(input, id, cfg!(target_os = "windows"), allow_ctrl_bypass)
+        self.consume_in_input_on(input, id, cfg!(target_os = "windows"), allow_ctrl_bypass, &[])
     }
 
-    fn consume_in_input_on(&self, input: &mut egui::InputState, id: &str, windows: bool, allow_ctrl_bypass: bool) -> bool {
+    fn consume_in_input_on(&self, input: &mut egui::InputState, id: &str, windows: bool, allow_ctrl_bypass: bool, ignore: &[&str]) -> bool {
         let mut altgr = altgr_at_start(input);
         let mut matched_index = None;
         for (index, event) in input.events.iter().enumerate() {
-            let egui::Event::Key { key, pressed, modifiers, .. } = event else {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event else {
                 continue;
             };
             if *key == egui::Key::AltRight {
@@ -646,16 +767,18 @@ impl Keymap {
             if !*pressed {
                 continue;
             }
-            let normalized = if Modifier::of(*key).is_some() { *modifiers } else { with_altgr(*modifiers, altgr, windows) };
-            if self.matches_key_event(id, *key, normalized) {
+            let raw = *modifiers;
+            let normalized = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
+            let chord_key = ChordKey { key: *key, pressed: true, repeat: *repeat, raw, modifiers: normalized };
+            if self.matches_chord_key_ignoring(id, chord_key, ignore) {
                 matched_index = Some(index);
                 break;
             }
-            if allow_ctrl_bypass && normalized.ctrl && !normalized.mac_cmd {
+            if allow_ctrl_bypass && !chord_key.from_altgr() && normalized.ctrl && !normalized.mac_cmd {
                 let full_chord = key_name(*key, normalized);
-                if !is_reserved(&full_chord) && self.commands_for(&full_chord).is_empty() {
+                if !is_reserved(&full_chord) && !self.has_clashing_exact_binding(id, &full_chord, ignore) {
                     let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
-                    if self.matches_key_event(id, *key, stripped) {
+                    if self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore) {
                         matched_index = Some(index);
                         break;
                     }
@@ -1264,10 +1387,24 @@ pub struct ChordKey {
     pub modifiers: egui::Modifiers,
 }
 
-/// Normalize Windows AltGr (`AltRight` held without explicit `alt`/`ctrl`/`mac_cmd` flags) to
-/// `Ctrl+Alt` for shortcut matching while leaving text input and non-Windows platforms unchanged.
+impl ChordKey {
+    /// Whether `modifiers` was synthesized by Windows AltGr normalization ([`with_altgr`]),
+    /// where the raw event lacked `Ctrl`/`Alt`. Such events only match explicit `Ctrl+Alt`
+    /// bindings and never fall back to modifier stripping or `Ctrl` bypass.
+    pub fn from_altgr(self) -> bool {
+        self.modifiers != self.raw
+    }
+}
+
+/// Normalize Windows AltGr (`AltRight` held without explicit `alt`/`ctrl`/`mac_cmd`/`command`
+/// flags) to `Ctrl+Alt` for shortcut matching while leaving text input and non-Windows platforms
+/// unchanged.
 pub fn with_altgr(mods: egui::Modifiers, altgr: bool, windows: bool) -> egui::Modifiers {
-    if windows && altgr && !mods.alt && !mods.ctrl && !mods.mac_cmd { egui::Modifiers { alt: true, ctrl: true, command: true, ..mods } } else { mods }
+    if windows && altgr && !mods.alt && !mods.ctrl && !mods.mac_cmd && !mods.command {
+        egui::Modifiers { alt: true, ctrl: true, command: true, ..mods }
+    } else {
+        mods
+    }
 }
 
 /// Whether `AltRight` was already down before the frame's first event.
@@ -1403,6 +1540,95 @@ mod tests {
 
         let linux_keys = chord_keys_on(&input, false);
         assert_eq!(key_name(linux_keys[1].key, linux_keys[1].modifiers), "Q");
+    }
+
+    #[test]
+    fn windows_altgr_requires_exact_ctrl_alt_and_never_triggers_ctrl_or_plain_commands() {
+        let altgr_input = |key: egui::Key, shift: bool, from_keys_down: bool| {
+            let mut input = egui::InputState::default();
+            if from_keys_down {
+                input.keys_down.insert(egui::Key::AltRight);
+            } else {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::AltRight,
+                    physical_key: Some(egui::Key::AltRight),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+            });
+            input
+        };
+        let km = Keymap::default();
+
+        for from_keys_down in [false, true] {
+            // German AltGr+Q ("@") must not fire FILE_QUIT (Ctrl+Q); Polish AltGr characters
+            // must not fire Undo, Save, Select All, New, Open, Global Label, or Duplicate.
+            for (action, key) in [
+                (FILE_QUIT, egui::Key::Q),
+                (EDIT_UNDO, egui::Key::Z),
+                (FILE_SAVE, egui::Key::S),
+                (EDIT_SELECT_ALL, egui::Key::A),
+                (FILE_NEW, egui::Key::N),
+                (FILE_OPEN, egui::Key::O),
+                (SCHEMATIC_ADD_GLOBAL_LABEL, egui::Key::L),
+                (EDIT_DUPLICATE, egui::Key::D),
+            ] {
+                let mut input = altgr_input(key, false, from_keys_down);
+                let len = input.events.len();
+                assert!(!km.consume_in_input_on(&mut input, action, true, false, &[]), "AltGr+{key:?} must not trigger {action}");
+                assert_eq!(input.events.len(), len);
+            }
+
+            // Shift+AltGr must not trigger Ctrl+Shift or Ctrl chords (including ignored Publish alias).
+            let mut input = altgr_input(egui::Key::S, true, from_keys_down);
+            assert!(!km.consume_in_input_on(&mut input, FILE_SAVE, true, false, &[FILE_SAVE_AS]));
+            assert!(!km.consume_in_input_on(&mut input, FILE_SAVE_AS, true, false, &[]));
+            let mut input = altgr_input(egui::Key::Z, true, from_keys_down);
+            assert!(!km.consume_in_input_on(&mut input, EDIT_REDO, true, false, &[]));
+            let mut input = altgr_input(egui::Key::A, true, from_keys_down);
+            assert!(!km.consume_in_input_on(&mut input, ASSISTANT_TOGGLE, true, false, &[]));
+
+            // AnyModifier must not strip AltGr-synthesized Ctrl+Alt down to plain M/E/R.
+            for (action, key) in [(LIBRARY_MOVE, egui::Key::M), (LIBRARY_PROPERTIES, egui::Key::E), (LIBRARY_ROTATE_CCW, egui::Key::R)] {
+                let input = altgr_input(key, false, from_keys_down);
+                assert!(!km.matches_with_mode_on(action, &input, MatchMode::AnyModifier, true), "AltGr+{key:?} must not trigger {action}");
+            }
+
+            // Ctrl grid-bypass must not strip AltGr-synthesized Ctrl+Alt.
+            let mut input = altgr_input(egui::Key::PageUp, false, from_keys_down);
+            assert!(!km.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, true, true, &[]));
+            let mut remapped_layer = Keymap::default();
+            assert_eq!(remapped_layer.bind(BOARD_FRONT_LAYER, "Q", false), Ok(()));
+            let mut input = altgr_input(egui::Key::Q, false, from_keys_down);
+            assert!(!remapped_layer.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, true, true, &[]));
+
+            // Explicit Ctrl+Alt+Q binding still matches Windows AltGr+Q (exact), while Shift+AltGr+Q does not.
+            let mut explicit = Keymap::default();
+            assert_eq!(explicit.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+Alt+Q", false), Ok(()));
+            let mut input = altgr_input(egui::Key::Q, false, from_keys_down);
+            assert!(explicit.consume_in_input_on(&mut input, SCHEMATIC_DRAW_WIRE, true, false, &[]));
+            let mut shifted = altgr_input(egui::Key::Q, true, from_keys_down);
+            assert!(!explicit.consume_in_input_on(&mut shifted, SCHEMATIC_DRAW_WIRE, true, false, &[]));
+        }
+
+        // Real Ctrl+Alt+D (raw event already had Ctrl and Alt) still matches EDIT_DUPLICATE logically.
+        let mut real_ctrl_alt = egui::InputState::default();
+        real_ctrl_alt.events.push(egui::Event::Key {
+            key: egui::Key::D,
+            physical_key: Some(egui::Key::D),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { ctrl: true, alt: true, command: true, ..egui::Modifiers::NONE },
+        });
+        assert!(km.consume_in_input_on(&mut real_ctrl_alt, EDIT_DUPLICATE, true, false, &[]));
     }
 
     #[test]
@@ -1563,30 +1789,97 @@ mod tests {
         // Default PageUp with unbound Ctrl+PageUp still allows Ctrl grid-bypass.
         let km = Keymap::default();
         let mut input = press(egui::Key::PageUp, ctrl);
-        assert!(km.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true));
+        assert!(km.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true, &[]));
         assert!(input.events.is_empty());
 
         // Remapping BOARD_FRONT_LAYER to S must not let Ctrl+S steal FILE_SAVE.
         let mut remapped = Keymap::default();
         assert_eq!(remapped.bind(BOARD_FRONT_LAYER, "S", false), Ok(()));
         let mut input = press(egui::Key::S, ctrl);
-        assert!(!remapped.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true));
+        assert!(!remapped.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true, &[]));
         assert_eq!(input.events.len(), 1);
-        assert!(remapped.consume_in_input_on(&mut input, FILE_SAVE, false, false));
+        assert!(remapped.consume_in_input_on(&mut input, FILE_SAVE, false, false, &[]));
 
         // Binding another action to Ctrl+PageUp prevents default BOARD_FRONT_LAYER from stealing it.
         let mut bound_ctrl_pgup = Keymap::default();
         assert_eq!(bound_ctrl_pgup.bind(BOARD_VIA, "Ctrl+PageUp", false), Ok(()));
         let mut input = press(egui::Key::PageUp, ctrl);
-        assert!(!bound_ctrl_pgup.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true));
-        assert!(bound_ctrl_pgup.consume_in_input_on(&mut input, BOARD_VIA, false, false));
+        assert!(!bound_ctrl_pgup.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true, &[]));
+        assert!(bound_ctrl_pgup.consume_in_input_on(&mut input, BOARD_VIA, false, false, &[]));
 
         // Remapping BOARD_FRONT_LAYER to C must not let Ctrl+C steal reserved native Copy.
         let mut remapped_c = Keymap::default();
         assert_eq!(remapped_c.bind(BOARD_FRONT_LAYER, "C", false), Ok(()));
         let mut input = press(egui::Key::C, ctrl);
-        assert!(!remapped_c.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true));
+        assert!(!remapped_c.consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true, &[]));
         assert_eq!(input.events.len(), 1);
+    }
+
+    #[test]
+    fn match_modes_preserve_modifier_tolerance_without_stealing_exact_or_reserved_chords() {
+        let km = Keymap::default();
+        let shift = egui::Modifiers::SHIFT;
+        let alt = egui::Modifiers::ALT;
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+        let ctrl_shift = egui::Modifiers { ctrl: true, command: true, shift: true, ..egui::Modifiers::NONE };
+        let ctrl_alt = egui::Modifiers { ctrl: true, command: true, alt: true, ..egui::Modifiers::NONE };
+        let ctrl_cmd_shift = egui::Modifiers { ctrl: true, mac_cmd: true, command: true, shift: true, ..egui::Modifiers::NONE };
+
+        // Logical mode ignores extra Shift/Alt when nothing clashing owns the exact chord.
+        assert!(km.matches_key_event(SCHEMATIC_MOVE, egui::Key::M, shift));
+        assert!(km.matches_key_event(SCHEMATIC_EDIT, egui::Key::E, shift));
+        assert!(km.matches_key_event(SCHEMATIC_EDIT, egui::Key::E, alt));
+        assert!(km.matches_key_event(EDIT_DUPLICATE, egui::Key::D, ctrl_shift));
+        assert!(km.matches_key_event(EDIT_DUPLICATE, egui::Key::D, ctrl_alt));
+        assert!(km.matches_key_event(LIBRARY_PLACE_PIN_PAD, egui::Key::P, shift));
+        assert!(km.matches_key_event(LIBRARY_PLACE_LINE, egui::Key::L, alt));
+        // Logical mode never strips Ctrl/Cmd.
+        assert!(!km.matches_key_event(LIBRARY_PLACE_PIN_PAD, egui::Key::P, ctrl));
+        assert!(!km.matches_key_event(SCHEMATIC_MOVE, egui::Key::M, ctrl));
+
+        // Clashing exact bindings block logical fallback.
+        assert!(!km.matches_key_event(BOARD_ROTATE_CCW, egui::Key::R, shift));
+        assert!(!km.matches_key_event(EDIT_UNDO, egui::Key::Z, ctrl_shift));
+        assert!(!km.matches_key_event(VIEW_GRID_FINER, egui::Key::N, shift));
+        assert!(!km.matches_key_event(FILE_SAVE, egui::Key::S, ctrl_shift));
+        assert!(!km.matches_key_event(EDIT_SELECT_ALL, egui::Key::A, ctrl_shift));
+        // Non-clashing workspace bindings (Board Shift+R) do not block Schematic R.
+        assert!(km.matches_key_event(SCHEMATIC_ROTATE, egui::Key::R, shift));
+
+        // Ignoring inactive FILE_SAVE_AS preserves the Symbol/Footprint Ctrl+Shift+S Publish alias,
+        // while still blocking if another active clashing action is bound to Ctrl+Shift+S.
+        assert!(km.matches_key_event_ignoring(FILE_SAVE, egui::Key::S, ctrl_shift, &[FILE_SAVE_AS]));
+        assert!(km.matches_key_event_ignoring(EDIT_SELECT_ALL, egui::Key::A, ctrl_shift, &[ASSISTANT_TOGGLE]));
+        let mut rebound = Keymap::default();
+        assert_eq!(rebound.bind(LIBRARY_MOVE, "Ctrl+Shift+S", true), Ok(()));
+        assert!(!rebound.matches_key_event_ignoring(FILE_SAVE, egui::Key::S, ctrl_shift, &[FILE_SAVE_AS]));
+        // Remapping a Schematic action onto Shift+M stops SCHEMATIC_MOVE from matching Shift+M.
+        assert_eq!(rebound.bind(SCHEMATIC_DRAW_WIRE, "Shift+M", false), Ok(()));
+        assert!(!rebound.matches_key_event(SCHEMATIC_MOVE, egui::Key::M, shift));
+        assert!(rebound.matches_key_event(SCHEMATIC_DRAW_WIRE, egui::Key::M, shift));
+
+        // Exact mode rejects extra modifiers (e.g. Courtyard Shift+C).
+        assert!(km.matches_key_event_with_mode(LIBRARY_PLACE_COURTYARD, egui::Key::C, egui::Modifiers::NONE, MatchMode::Exact));
+        assert!(!km.matches_key_event_with_mode(LIBRARY_PLACE_COURTYARD, egui::Key::C, shift, MatchMode::Exact));
+        assert!(!km.matches_key_event_with_mode(LIBRARY_PLACE_COURTYARD, egui::Key::C, alt, MatchMode::Exact));
+
+        // AnyModifier mode preserves library M/E/R firing regardless of modifiers while still
+        // respecting clashing exact bindings and reserved chords.
+        for mods in [egui::Modifiers::NONE, shift, alt, ctrl, ctrl_shift, ctrl_alt, ctrl_cmd_shift] {
+            assert!(km.matches_key_event_with_mode(LIBRARY_MOVE, egui::Key::M, mods, MatchMode::AnyModifier));
+            assert!(km.matches_key_event_with_mode(LIBRARY_PROPERTIES, egui::Key::E, mods, MatchMode::AnyModifier));
+        }
+        assert!(km.matches_key_event_with_mode(LIBRARY_ROTATE_CW, egui::Key::R, ctrl_shift, MatchMode::AnyModifier));
+        assert!(!km.matches_key_event_with_mode(LIBRARY_ROTATE_CW, egui::Key::R, ctrl, MatchMode::AnyModifier));
+        assert!(km.matches_key_event_with_mode(LIBRARY_ROTATE_CCW, egui::Key::R, ctrl, MatchMode::AnyModifier));
+        assert!(!km.matches_key_event_with_mode(LIBRARY_ROTATE_CCW, egui::Key::R, shift, MatchMode::AnyModifier));
+
+        let mut move_on_c = Keymap::default();
+        assert_eq!(move_on_c.bind(LIBRARY_MOVE, "C", true), Ok(()));
+        assert!(!move_on_c.matches_key_event_with_mode(LIBRARY_MOVE, egui::Key::C, ctrl, MatchMode::AnyModifier));
+        let mut move_on_a = Keymap::default();
+        assert_eq!(move_on_a.bind(LIBRARY_MOVE, "A", false), Ok(()));
+        assert!(!move_on_a.matches_key_event_with_mode(LIBRARY_MOVE, egui::Key::A, ctrl, MatchMode::AnyModifier));
     }
 
     #[test]
