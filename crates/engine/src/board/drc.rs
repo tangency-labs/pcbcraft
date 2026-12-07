@@ -812,6 +812,117 @@ impl BoardView<'_> {
             }
         }
     }
+
+    /// The `courtyard_overlap` findings of [`Self::check_courtyards`] for pairs that include at
+    /// least one `moved` placement, without footprint rule areas. Each pair keeps the earlier
+    /// placement first, so items, message and point equal the design check's finding for that
+    /// pair. Only moved courtyards are resolved up front;
+    /// a neighbour is resolved when the square from [`courtyard::reach_nm`] around its center
+    /// overlaps a moved courtyard on its side, so pair work scales with the moved set rather than
+    /// the board, and pairs of two stationary neighbours are never enumerated. Every pair with a
+    /// moved placement is checked so the total stays exact, but only the
+    /// [`MAX_REPORTED_COURTYARD_OVERLAPS`] findings first in the design check's report order
+    /// (see [`CourtyardOverlaps::push`]) are retained. Unknown IDs and footprints
+    /// without courtyards are ignored; nothing is filled or edited.
+    pub(crate) fn courtyard_overlaps_involving(self, moved: &std::collections::BTreeSet<String>) -> CourtyardOverlaps {
+        let mut found = CourtyardOverlaps { board: Some(self.target.board), ..CourtyardOverlaps::default() };
+        let ordinal = |id: &str| crate::schematic::wiring::parse_id(id, "footprint-").unwrap_or_default();
+        let moved: Vec<(u64, courtyard::Courtyard)> = self
+            .footprints_for_ids(moved)
+            .filter_map(|footprint| Some((ordinal(&footprint.id), courtyard::Courtyard::capture(&footprint)?)))
+            .collect();
+        if moved.is_empty() {
+            return found;
+        }
+        let board = &self.project().board;
+        let mut reaches = std::collections::HashMap::new();
+        let near = |placement: &super::Footprint| {
+            if moved.iter().any(|(id, _)| *id == placement.id) {
+                return false;
+            }
+            let Some(definition) = board.definition_for(placement) else { return false };
+            let Some(reach) = *reaches.entry(std::ptr::from_ref(definition)).or_insert_with(|| courtyard::reach_nm(definition)) else {
+                return false;
+            };
+            let square = [
+                placement.x_nm.saturating_sub(reach),
+                placement.y_nm.saturating_sub(reach),
+                placement.x_nm.saturating_add(reach),
+                placement.y_nm.saturating_add(reach),
+            ];
+            moved.iter().any(|(_, courtyard)| courtyard.bottom() == placement.bottom && courtyard::bounds_overlap(courtyard.bounds(), square))
+        };
+        let neighbours: Vec<(u64, courtyard::Courtyard)> =
+            self.footprints_where(near).filter_map(|footprint| Some((ordinal(&footprint.id), courtyard::Courtyard::capture(&footprint)?))).collect();
+        let mut all: Vec<(u64, bool, courtyard::Courtyard)> = moved
+            .into_iter()
+            .map(|(id, courtyard)| (id, true, courtyard))
+            .chain(neighbours.into_iter().map(|(id, courtyard)| (id, false, courtyard)))
+            .collect();
+        all.sort_by_key(|(id, _, _)| *id);
+        // Positions of moved entries in `all`, ascending, so a stationary entry is paired only
+        // with later moved entries and stationary pairs are never enumerated.
+        let moved_at: Vec<usize> = all.iter().enumerate().filter(|(_, (_, moved, _))| *moved).map(|(index, _)| index).collect();
+        for (i, (_, a_moved, a)) in all.iter().enumerate() {
+            let later: Box<dyn Iterator<Item = usize>> = if *a_moved {
+                Box::new(i + 1..all.len())
+            } else {
+                Box::new(moved_at[moved_at.partition_point(|&index| index <= i)..].iter().copied())
+            };
+            for j in later {
+                if let Some(violation) = a.overlap(&all[j].2) {
+                    found.push(violation);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Courtyard overlaps listed in one footprint-move result; `count` still covers every overlap.
+pub const MAX_REPORTED_COURTYARD_OVERLAPS: usize = 256;
+
+/// The `courtyard_overlap` findings that involve a moved footprint, as a footprint move reports
+/// them beside its dragged tracks. They are warnings: the move is not refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CourtyardOverlaps {
+    /// The board that was checked, or `None` when the project has no board.
+    pub board: Option<Uuid>,
+    /// At most [`MAX_REPORTED_COURTYARD_OVERLAPS`] overlaps, the first in the design check's
+    /// report order: kind, then marker position, then items, with ties in pair discovery order.
+    pub overlaps: Vec<Violation>,
+    /// Every overlap found, including those not retained.
+    pub count: usize,
+}
+
+impl CourtyardOverlaps {
+    /// Count one more overlap and retain it in the design check's report order (kind, marker
+    /// `x_nm`, `y_nm`, items; an equal key goes after those already held, as discovery order
+    /// breaks ties there). Once [`MAX_REPORTED_COURTYARD_OVERLAPS`] are held, an overlap that
+    /// sorts after all of them is only counted, and an earlier one displaces the last held.
+    pub fn push(&mut self, overlap: Violation) {
+        fn key(v: &Violation) -> (Kind, i64, i64, &[String]) {
+            (v.kind, v.at.x_nm, v.at.y_nm, &v.items)
+        }
+        self.count += 1;
+        let at = self.overlaps.partition_point(|held| key(held) <= key(&overlap));
+        if at < MAX_REPORTED_COURTYARD_OVERLAPS {
+            self.overlaps.insert(at, overlap);
+            self.overlaps.truncate(MAX_REPORTED_COURTYARD_OVERLAPS);
+        }
+    }
+
+    /// The command-result form: `board`, the total `count`, whether the list was `truncated`,
+    /// and at most [`MAX_REPORTED_COURTYARD_OVERLAPS`] `overlaps` in the design check's
+    /// violation shape (`kind`, `message`, `at`, `items`).
+    pub fn report(&self) -> Value {
+        json!({
+            "board": self.board,
+            "count": self.count,
+            "truncated": self.count > self.overlaps.len(),
+            "overlaps": self.overlaps.iter().take(MAX_REPORTED_COURTYARD_OVERLAPS).collect::<Vec<_>>(),
+        })
+    }
 }
 
 /// The board's Board Outline drawings: closed polygons that bound the board, and every
@@ -1250,6 +1361,7 @@ mod hole_tests;
 
 mod courtyard;
 mod holes;
+pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {

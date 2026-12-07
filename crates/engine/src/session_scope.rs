@@ -106,6 +106,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
+            | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
             | board::reference_check::CHECK
             | board::plane_zone::PREVIEW_PLANE_ZONE
@@ -113,6 +114,9 @@ pub fn is_read_command(id: &str) -> bool {
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
+            | crate::INSPECT_VARIANTS
+            | crate::BOM
+            | crate::EXPORT_BOM
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES

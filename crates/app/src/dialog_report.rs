@@ -148,6 +148,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
             }
         }
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
+        Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
+        Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
@@ -346,6 +348,8 @@ mod tests {
             Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
+            | Dialog::Variants(_)
+            | Dialog::Bom(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)

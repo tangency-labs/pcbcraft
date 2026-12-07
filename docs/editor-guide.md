@@ -535,6 +535,10 @@ or the single selected component when the pointer is elsewhere. Opening a link
 changes neither the project nor undo history; text entry, dialogs and active tools
 retain their keyboard input. Local document paths remain plain field values.
 
+Placing a native part, or choosing or clearing its orderable part, fills these
+fields from the pinned library records in the same undo step. See
+[library data in instance fields](libraries/part-schema.md#library-data-in-instance-fields).
+
 Double-click visible reference, value or custom-field text, or hover it and press **E**,
 to edit it in place on the canvas. **Enter** applies the string as one undoable edit;
 **Escape**, an outside click, focus loss or a changed view/project cancels it. Invalid
@@ -648,8 +652,11 @@ A footprint takes the catalog's default pin mapping, or matching terminal and pa
 The table reads `part.inspect_fields` and edits through `part.set_fields`, the
 [part commands](automation/part-commands.md) agents use.
 
-**Analyze → Reports → BOM** saves the Base [BOM and placement files](manufacturing/bom-and-placement.md)
-of the board as one ZIP. The same button is in the PCB Layout Analyze tab.
+**Analyze → Reports → BOM** opens the [bill of materials](manufacturing/bom-and-placement.md)
+table from the schematic, with no board needed: per part or grouped, for Base or an
+assembly variant, saved as CSV, TSV, XLSX or HTML, plus the BOM and placement ZIP when the
+project has a board. **Variants** next to it edits the assembly variants. The same buttons are
+in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
@@ -779,7 +786,7 @@ focused view. Layout and focus changes cancel unfinished gestures.
 
 Selecting symbols or wires highlights their counterparts in every other visible
 view in amber; blue remains each view's own edit selection. Highlights follow the
-latest selection without taking focus. **View → Settings → Follow selection**
+latest selection without taking focus. **View → Preferences → Follow selection**
 offers highlight only (the default), all views, other views following primary,
 or primary following other views. Following reveals out-of-view items once while
 preserving zoom. When you select a PCB footprint, a following schematic pane

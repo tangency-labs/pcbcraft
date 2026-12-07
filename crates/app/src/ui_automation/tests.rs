@@ -81,6 +81,25 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// #1030: the View ribbon's Preferences button is a stable live target that opens the
+/// Preferences dialog at the view options, without changing the project.
+#[test]
+fn named_view_preferences_opens_preferences_at_the_view_options() {
+    let mut h = ready();
+    let before = h.state().session.inspect();
+    crate::tests::click(&mut h, "View");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Editors:"})).unwrap();
+    let names = handles["handles"].as_array().unwrap();
+    assert!(names.iter().any(|t| t["name"] == "toolbar:Editors:Preferences" && t["enabled"] == true), "{handles}");
+    assert!(!names.iter().any(|t| t["name"] == "toolbar:Editors:Settings"), "{handles}");
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Editors:Preferences"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(matches!(h.state().dialog, crate::Dialog::Preferences(_)));
+    h.run();
+    h.get_by_label("Follow selection mode");
+    assert_eq!(h.state().session.inspect(), before);
+}
+
 /// The named Home action starts the open job directly.
 #[test]
 fn named_home_open_starts_the_project_picker() {
@@ -271,6 +290,8 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
+    ("variants", |h| h.state_mut().open_variants()),
+    ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
     ("sheet", |h| {
         let app = h.state_mut();

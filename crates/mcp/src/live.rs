@@ -449,7 +449,7 @@ fn call_editor_with_commit_limit(
                     check_execute_reply_size(request, reply, reply_limit).map_err(|_| {
                         Failure::new(
                             ErrorCode::CapExceeded,
-                            "The footprint move's reply, the project inspection with `dragged_tracks`, exceeds the 16 MiB live reply limit; no edit was applied. Retry with `inspect: false`.",
+                            "The footprint move's reply, the project inspection with `dragged_tracks` and `courtyard_overlaps`, exceeds the 16 MiB live reply limit; no edit was applied. Retry with `inspect: false`.",
                         )
                     })
                 });
@@ -700,9 +700,10 @@ mod reply_size_tests {
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
     }
 
-    /// A footprint move whose complete reply, inspection plus `dragged_tracks`, would not fit the
-    /// live frame is refused before publication: project, revision and Undo/Redo stay as they
-    /// were. The same move fits at exactly its size, and `inspect: false` still answers.
+    /// A footprint move whose complete reply, inspection plus `dragged_tracks` and
+    /// `courtyard_overlaps`, would not fit the live frame is refused before publication: project,
+    /// revision and Undo/Redo stay as they were. The same move fits at exactly its size,
+    /// `inspect: false` still answers, and a dry run answers its reports alone without an edit.
     #[test]
     fn footprint_move_reply_limit_refuses_before_commit() {
         use pcbcraft_engine::{PLACE_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM};
@@ -725,7 +726,7 @@ mod reply_size_tests {
         };
         let first = request(1_000_000, editor.0.revision(), true);
         let moved = call_editor(&mut editor, &first).unwrap();
-        assert!(moved["project"].is_object() && moved["dragged_tracks"].is_object(), "{moved}");
+        assert!(moved["project"].is_object() && moved["dragged_tracks"].is_object() && moved["courtyard_overlaps"].is_object(), "{moved}");
         let size = serde_json::to_vec(&success_reply(&first, moved)).unwrap().len();
         // Undo leaves a Redo step, so a refusal must also keep Redo available.
         editor.0.apply("edit.undo", &Value::Null).unwrap();
@@ -748,7 +749,19 @@ mod reply_size_tests {
         let bare = request(2_000_000, editor.0.revision(), false);
         let answered = call_editor_with_commit_limit(&mut editor, &bare, size - 1, || Ok(())).unwrap();
         assert_eq!(answered["revision"], applied["revision"].as_u64().unwrap() + 1);
-        assert!(answered["dragged_tracks"].is_object() && answered.get("project").is_none(), "{answered}");
+        assert!(
+            answered["dragged_tracks"].is_object() && answered["courtyard_overlaps"].is_object() && answered.get("project").is_none(),
+            "{answered}"
+        );
+
+        let mut dry = request(3_000_000, editor.0.revision(), true);
+        dry["params"]["params"]["dry_run"] = json!(true);
+        let before = editor.0.snapshot().unwrap();
+        let planned = call_editor_with_commit_limit(&mut editor, &dry, size - 1, || Ok(())).unwrap();
+        assert_eq!(planned["revision"], answered["revision"]);
+        assert_eq!(planned["dry_run"], true);
+        assert!(planned["courtyard_overlaps"].is_object() && planned.get("project").is_none(), "{planned}");
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
     }
 
     /// A zone fill inspection is checked as the complete live frame, its status diagnostics and

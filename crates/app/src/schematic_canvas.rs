@@ -68,6 +68,8 @@ pub(crate) enum Tool {
         id: Option<u64>,
         offset: Vec2,
         revision: u64,
+        /// Moved by a held drag: the release places it. Otherwise a click places it.
+        held: bool,
     },
     PlaceSymbol {
         definition: Arc<SymbolDefinition>,
@@ -160,6 +162,9 @@ pub(crate) enum Click {
     FinishSheetGesture(Option<crate::hierarchy::Geometry>),
     SelectHierarchy(crate::hierarchy::Kind, u64),
     HierarchyPlace(Point),
+    /// A drag on a hierarchical label picks it up, keeping this pointer-to-anchor offset.
+    HierarchyLabelDrag(u64, Vec2),
+    HierarchyCancel,
     HierarchyClipboard(crate::hierarchy::Kind, u64, tool_menu::Action, egui::Context),
     HierarchyAction(crate::hierarchy::Kind, u64, crate::hierarchy::Action),
     Place(Point),
