@@ -1586,7 +1586,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::movement::MOVE_ITEMS,
         title: "Move PCB items",
-        summary: "Translate an explicit mixed board selection atomically. On boards with circular copper, footprint selections and contact-preserving moves are refused.",
+        summary: "Move selected board items atomically. Translates an explicit mixed selection; on boards with circular copper, footprint selections and contact-preserving moves are refused.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -1605,7 +1605,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::clipboard::PASTE,
         title: "Paste PCB items",
-        summary: "Paste physical geometry with explicit component reuse or new counterparts on chosen schematic sheets; one atomic undo step.",
+        summary: "Paste board items atomically. Places physical geometry with explicit component reuse or new counterparts on chosen schematic sheets in one undo step.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -2776,7 +2776,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
-        summary: "Replace exact circular copper records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, arc transforms, item moves and board clipboard account for arcs. Copper preparation, route planning and other geometry-dependent PCB edits still refuse arc boards. Fabrication refuses arc boards for default exports and recipes that select copper layers. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, arc transforms, item moves and board clipboard account for arcs. Copper preparation, route planning and other geometry-dependent PCB edits still refuse arc boards. Fabrication refuses arc boards for default exports and recipes that select copper layers. One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
@@ -2797,7 +2797,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::arc::TRANSFORM_ARCS,
         title: "Transform Circular Tracks",
-        summary: "Translate, quarter-turn rotate, or mirror addressed circular copper arcs in exact integer nanometres. Applies optional mirror across anchor, then counterclockwise quarter-turn rotation about anchor, then translation. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Transform addressed circular copper arcs. Translates, quarter-turn rotates, or mirrors in exact integer nanometres (optional mirror across anchor, then counterclockwise quarter-turn rotation about anchor, then translation). One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
