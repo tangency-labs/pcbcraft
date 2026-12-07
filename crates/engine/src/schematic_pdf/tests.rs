@@ -862,7 +862,7 @@ fn every_line_of_a_multi_line_note_is_drawn() {
     let pdf = export(&project, target).unwrap();
     let objects = objects(&pdf);
     let runs = text_runs(&objects, 3);
-    let run = |name: &str| runs.iter().find(|(text, _)| text == name).unwrap_or_else(|| panic!("{name} is drawn: {runs:?}")).1.clone();
+    let run = |name: &str| runs.iter().find(|(text, _)| text == name).unwrap_or_else(|| panic!("{name} is drawn: {runs:?}")).1;
     let mm = |pt: f64| pt * 25.4 / 72.;
     let pitch = crate::sheet_text::line_pitch_nm(crate::sheet_text::DEFAULT_HEIGHT_NM) as f64 / 1e6;
     let (one, three) = (run("Upright one"), run("Upright three"));
