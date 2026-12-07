@@ -56,7 +56,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "describe_commands",
             "Describe commands",
-            "Full summaries and parameters for up to 64 commands in one call, returned in the requested order. A command this session refuses with `out_of_scope` carries `\"allowed\": false`. Unknown or unavailable IDs return per-entry errors without failing unrelated valid IDs. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
+            "Full summaries and parameters for up to 64 commands in one call (use smaller batches when the client caps tool output size), returned in the requested order. A command this session refuses with `out_of_scope` carries `\"allowed\": false`. Unknown or unavailable IDs return per-entry errors without failing unrelated valid IDs. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
             json!({"commands": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_DESCRIBE_COMMANDS}}),
             &["commands"],
             Effect::ReadOnly,

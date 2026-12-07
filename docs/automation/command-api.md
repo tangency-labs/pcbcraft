@@ -9,9 +9,10 @@ In a headless session, a command its scope refuses also carries
 `"allowed": false`, and `allowed_only: true` leaves those commands out; see
 [read-only sessions](headless-mcp.md).
 The built-in Assistant requests the compact list to stay within its tool
-output limit and uses `describe_commands` (up to 64 IDs in one round trip) when
-inspecting multiple commands, or `describe_command` for an individual command's
-full descriptor. Builds from before the `detail` option was added reject that
+output limit and uses `describe_commands` in small batches (around 8–10
+commands, or fewer for large schemas; the tool itself accepts up to 64 IDs in
+one round trip) when inspecting multiple commands, or `describe_command` for an
+individual command's full descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
 `{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
