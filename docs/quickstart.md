@@ -295,7 +295,7 @@ remember their snap spacing separately, so changing one editor's grid does not
 replace the other's startup choice.
 
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
-the other pane highlights it while keeping its own selection. **View → Settings**
+the other pane highlights it while keeping its own selection. **View → Preferences**
 can also pan other views to reveal a selection. On desktop, **View → New window**
 opens another editor window laid out like this one, with the same panes and cameras as
 independent views; repeat it for another
@@ -358,7 +358,7 @@ The name appears above the outline. Drag the body/name to move the sheet, or
 select it and drag a corner handle to resize; **Esc** cancels an active gesture.
 Place a hierarchical label with **H** or **Sheets → Hierarchical label**, enter its name and direction, then
 connect its pointed anchor with **W**. A matching sheet pin appears automatically
-on the parent symbol. Names and directions stay synchronized when you edit the
+on the parent symbol; click it to select it, drag it to move it along the sheet outline. Names and directions stay synchronized when you edit the
 label with **E** or its context menu. The Browser shows the same nesting in
 schematic and PCB workspaces. See [hierarchical sheets](schematic/hierarchical-sheets.md).
 See [arrangements](design/board-workspace-plan.md#named-arrangements-and-reopening-a-project)
@@ -486,7 +486,7 @@ window icon opens the board directly in another native window; repeat it to open
 another. Each split pane has an **×** beside its document title that closes only
 that view and leaves the other views in place. Select a symbol or a footprint marker and
 check the counterpart's amber highlight. Each view keeps its own edit selection,
-zoom and position, with optional panning under **View → Settings**.
+zoom and position, with optional panning under **View → Preferences**.
 
 Both workspaces use the same **Browser**, with **Sheets** and **Boards** under the
 project. Ordinary clicks stay in the current workspace: document rows from the

@@ -1752,8 +1752,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs, the additive `segment_widths_nm` guard on
-/// `pcb.add_tracks`, optional drill-spacing inputs, and the ignored inspection-only arc record
+/// contracts to be optional ECO, dry-run and drill-spacing inputs, the additive
+/// `segment_widths_nm` guard on `pcb.add_tracks`, and the ignored inspection-only arc record
 /// fields. The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
@@ -1795,6 +1795,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
+            crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
+                assert!(props.remove("dry_run").is_some());
+            }
             // Optional drill-spacing inputs (#906); every other rule field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
                 for field in ["hole_to_hole_nm", "hole_to_copper_nm"] {
@@ -1812,6 +1815,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            // Optional global label shape (#876): one of five strings, or null to clear it.
+            crate::net_labels::ADD | crate::net_labels::SET => {
+                let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
+                assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
             _ => {}
         }
