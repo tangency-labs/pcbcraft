@@ -1117,9 +1117,12 @@ pub(crate) fn wait_for_preview(h: &mut egui_kittest::Harness<'_, PcbApp>) {
 }
 
 /// Wait for the requested presentation when an older result is already on screen.
+///
+/// Panics after 30 s. The deadline only guards against a hung worker; fill previews take
+/// several seconds while the full app suite runs in parallel.
 #[cfg(test)]
 fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches: impl Fn(Request) -> bool) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         h.step();
         let app = h.state();

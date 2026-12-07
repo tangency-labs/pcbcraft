@@ -129,7 +129,9 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
-pub use editor_windows::{APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
+#[cfg(not(target_arch = "wasm32"))]
+pub use editor_windows::app_icon;
+pub use editor_windows::{APP_ID, APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};
 use project_files::SaveFormat;
@@ -444,6 +446,9 @@ enum Dialog {
     Updates,
 }
 
+/// The frame-start snapshot [`PcbApp::frame_changed`] compares against.
+type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(u64, u64, bool)>);
+
 /// The host owns the project session and independent library authoring documents, each with
 /// its own file/history lifecycle. Its schematic view holds
 /// navigation and unfinished input separately; split panes share the project authority.
@@ -644,6 +649,23 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
 };
 
 impl PcbApp {
+    /// The state captured at the start of a frame whose change by its end repaints the editors:
+    /// the session revision, preferences, open dialog kind, home view and library editor stamp.
+    fn frame_state(&self) -> FrameState {
+        (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp())
+    }
+
+    /// Whether the current state differs from `before`. The current state is compared by
+    /// reference, so an unchanged frame copies no preferences or custom themes.
+    fn frame_changed(&self, before: &FrameState) -> bool {
+        let (revision, preferences, dialog, home, stamp) = before;
+        *revision != self.session.revision()
+            || *preferences != self.preferences
+            || *dialog != std::mem::discriminant(&self.dialog)
+            || *home != self.home
+            || *stamp != self.library_editors.stamp()
+    }
+
     /// Start on Home with no project loaded, restoring settings and desktop recent paths.
     /// Restoring history does not read project files.
     /// Successful New/Open actions enter the workspace; cancelling them leaves Home visible.
@@ -1970,9 +1992,13 @@ impl PcbApp {
                     ui.label(match tool {
                         Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
                         Tool::Field { .. } => dim("Move symbol field · Esc to cancel"),
-                        Tool::SheetGesture { drag, .. } => {
-                            dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
-                        }
+                        Tool::SheetGesture { drag, .. } => dim(if drag.pin.is_some() {
+                            "Move sheet pin · Esc to cancel"
+                        } else if drag.corner.is_some() {
+                            "Resize sheet · Esc to cancel"
+                        } else {
+                            "Move sheet · Esc to cancel"
+                        }),
                         Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
                         Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
@@ -2348,21 +2374,25 @@ impl PcbApp {
             }
             (None, Click::GrabSheetGesture(drag)) => {
                 self.select(Selection::default());
-                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Sheet, drag.block.id));
+                self.views.active.schematic.selected_hierarchy =
+                    Some(drag.pin.map_or((hierarchy::Kind::Sheet, drag.block.id), |pin| (hierarchy::Kind::SheetPin, pin)));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }
             (Some(Tool::SheetGesture { drag, revision }), Click::FinishSheetGesture(geometry)) => {
                 self.views.active.schematic.tool = None;
                 if let Some(geometry) = geometry {
                     let mut params = json!({"id":format!("sheet-symbol-{}",drag.block.id),"x_nm":geometry.at.x_nm,"y_nm":geometry.at.y_nm,"expected_revision":revision});
-                    if drag.corner.is_some() {
+                    let command = if let Some(pin) = drag.pin {
+                        params["pin"] = json!(format!("label-{pin}"));
+                        pcbcraft_engine::hierarchy::MOVE_SHEET_PIN
+                    } else if drag.corner.is_some() {
                         params["width_nm"] = json!(geometry.size.x_nm);
                         params["height_nm"] = json!(geometry.size.y_nm);
-                    }
-                    self.run(
-                        if drag.corner.is_some() { pcbcraft_engine::hierarchy::RESIZE_SHEET } else { pcbcraft_engine::hierarchy::MOVE_SHEET },
-                        &params,
-                    );
+                        pcbcraft_engine::hierarchy::RESIZE_SHEET
+                    } else {
+                        pcbcraft_engine::hierarchy::MOVE_SHEET
+                    };
+                    self.run(command, &params);
                 }
             }
             (Some(Tool::Hierarchy { kind, id, .. }), Click::HierarchyPlace(at)) => self.hierarchy_place(source, kind, id, at),
@@ -3437,8 +3467,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.update_tick(&ctx);
         self.poll_library_sources(&ctx);
-        let before =
-            (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
+        let before = self.frame_state();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.
         #[cfg(not(target_arch = "wasm32"))]
@@ -3504,9 +3533,7 @@ impl PcbApp {
                 if _native_framework { self.autosave.now() } else { std::time::Duration::from_secs_f64(ctx.input(|input| input.time).max(0.0)) };
             self.autosave_tick(&ctx, now);
         }
-        if before
-            != (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp())
-        {
+        if self.frame_changed(&before) {
             self.repaint_editors(&ctx);
         }
     }
@@ -3577,8 +3604,7 @@ impl PcbApp {
             self.library_frame(ui, integrated_titlebar);
             return;
         }
-        let before =
-            (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
+        let before = self.frame_state();
         let had_dialog = !matches!(self.dialog, Dialog::None);
         let was_home = self.home;
         self.pointer = self.pointer_next.take();
@@ -3648,9 +3674,7 @@ impl PcbApp {
             ctx.request_repaint();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
-        if before
-            != (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp())
-        {
+        if self.frame_changed(&before) {
             self.repaint_editors(&ctx);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
