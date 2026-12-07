@@ -275,7 +275,10 @@ last colour repeat the list. **Export…** writes the chosen scheme to a
 most 64 KiB). Items missing from a file take the colours of its light or dark
 base. A file with unknown items or invalid colours is refused with the reason. A
 file whose picker finishes after you close that Preferences window is kept but
-not used. Saved and imported schemes are kept with your preferences; one whose
+not used, even if you have opened Preferences again; one that would replace the
+scheme in use, or the one **Cancel** in the open window would put back, is
+refused instead, and one kept while Preferences is open stays when you cancel.
+Saved and imported schemes are kept with your preferences; one whose
 name differs from a kept scheme never replaces it, even if the names look alike.
 Right-click a saved card and choose **Remove** to drop it. **Cancel** undoes
 colour edits and the choice of scheme, but keeps new saves and imports; removing

@@ -567,10 +567,16 @@ impl Preferences {
     /// or one that would replace the scheme in use, is refused and nothing changes, since replacing
     /// it would recolour the canvas without the person choosing it.
     pub fn keep_canvas_scheme_file(&mut self, text: &str) -> Result<String, String> {
+        self.keep_canvas_scheme_file_besides(text, None)
+    }
+
+    /// [`Self::keep_canvas_scheme_file`] while another Preferences window is open: a file that
+    /// would replace `confirmed`, the scheme that window's Cancel puts back, is refused too.
+    pub(crate) fn keep_canvas_scheme_file_besides(&mut self, text: &str, confirmed: Option<&str>) -> Result<String, String> {
         let scheme = canvas_scheme::parse(text)?;
         let mut schemes = self.custom_canvas_schemes.clone();
         let id = canvas_scheme::add(&mut schemes, scheme)?;
-        if self.canvas_scheme.as_deref() == Some(id.as_str()) {
+        if self.canvas_scheme.as_deref() == Some(id.as_str()) || confirmed == Some(id.as_str()) {
             return Err(format!("`{id}` is in use; import it from Preferences to replace it."));
         }
         self.custom_canvas_schemes = schemes;
@@ -754,6 +760,12 @@ impl PreferencesWindow {
     /// replace it.
     pub(crate) fn kept_theme(&self) -> Option<&str> {
         self.kept.theme_file.as_deref()
+    }
+
+    /// The canvas scheme Cancel puts back, if one is chosen: a late file from another window must
+    /// not replace it.
+    pub(crate) fn kept_canvas_scheme(&self) -> Option<&str> {
+        self.kept.canvas_scheme.as_deref()
     }
 
     /// Make the saved scheme `id`, as `preferences` holds it now, what Cancel restores its
@@ -2037,7 +2049,8 @@ mod tests {
         preferences.keep_canvas_scheme_file(MINE).unwrap();
         let mut window = PreferencesWindow::new(preferences.clone());
         let replaced = MINE.replace("#fafaf0", "#000000");
-        let id = preferences.keep_canvas_scheme_file(&replaced).unwrap();
+        assert!(preferences.keep_canvas_scheme_file_besides(&replaced, Some("mine")).is_err(), "the confirmed scheme is protected");
+        let id = preferences.keep_canvas_scheme_file_besides(&replaced, window.kept_canvas_scheme()).unwrap();
         window.keep_scheme_for_cancel(&preferences, &id);
         cancel(&window.kept, &mut preferences);
         preferences.select_canvas_scheme("mine").unwrap();
