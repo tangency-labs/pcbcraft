@@ -69,7 +69,10 @@
   board grid, support fine/coarse steps and undo a held key as one action. They carry track
   neighbors where possible and refuse to break direct pad, track or via contacts or move locked
   objects. Connections made only through zone fills are left to refill and DRC.
-- M and group drags move the selected copper rigidly. The
+- M and group drags move the selected copper rigidly. When a moved via holds the end of an
+  unselected track, the move keeps that end on the via, as an arrow nudge does
+  (`pcb.move_items` with `preserve_contacts`), and refuses a move that would detach copper or
+  join nets. The
   [dockable Router Settings](../pcb/route-planning.md#track-shove) apply Walkaround, Shove and
   Highlight collisions to new routes, D and held drags on a single track with its neighbors
   attached (`pcb.reshape_tracks`). Properties edits track width and via size. Footprint moves,

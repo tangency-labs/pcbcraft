@@ -898,7 +898,13 @@ impl PcbApp {
                 && let Some(target) = self.views.active.board.target
             {
                 edit.params["board"] = serde_json::json!(target.board);
-                self.prepare_canvas_copper(edit);
+                // A contact-preserving copper move shares the arrow nudge's synchronous mixed-move
+                // command; every other copper edit is validated off the input path first.
+                if edit.id == pcbcraft_engine::board::movement::MOVE_ITEMS {
+                    self.run(edit.id, &edit.params);
+                } else {
+                    self.prepare_canvas_copper(edit);
+                }
             }
             if let Some(placement) = pick.placement
                 && self.views.active.accepts(placement.source, &self.session)

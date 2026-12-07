@@ -160,6 +160,18 @@ fn routable_with<'a>(definition: &str) -> Harness<'a, PcbApp> {
 
 /// Resolve the same command-created board at a chosen footprint pitch for routing channels.
 fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
+    routable_connected(definition, pitch_nm, &["1"])
+}
+
+/// Two 0402 resistors on the routable board with two accepted nets: terminal 1 to terminal 1
+/// and terminal 2 to terminal 2, so copper can be refused for joining them.
+fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
+    routable_connected("resistor-0402", 10_160_000, &["1", "2"])
+}
+
+/// The routable board, connecting each listed terminal of the first resistor to the same
+/// terminal of the second before board setup and the accepted baseline.
+fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -175,11 +187,14 @@ fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
             &json!({"symbol":symbol,"definition":definition,"mapping":{"1":"2","2":"1"},"x_nm":index*pitch_nm,"y_nm":0,"expected_revision":revision}),
         );
     }
-    let revision = h.state().session.revision();
-    h.state_mut().run(
-        CONNECT_PINS,
-        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":revision}),
-    );
+    for terminal in terminals {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal},"expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None, "connect terminal {terminal}");
+    }
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
     let revision = h.state().session.revision();
@@ -1549,6 +1564,112 @@ fn m_and_drag_move_selected_copper() {
     h.run_steps(100);
     assert_eq!(h.state().session.revision(), revision + 2, "a drag is one more edit");
     assert_ne!(tracks(&h).into_iter().find(|t| t.id == track).unwrap().start, after_m, "the drag moved the track");
+}
+
+/// Add a through via at `at` on the 50 mil grid and return its ID.
+fn add_via_at(h: &mut Harness<'_, PcbApp>, at: Point) -> Uuid {
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    vias(h).into_iter().find(|via| via.at == at).unwrap().id
+}
+
+/// Whether the canvas drew a straight copper stroke between two board points, in any color.
+fn stroke_between(h: &Harness<'_, PcbApp>, a: Point, b: Point) -> bool {
+    let [a, b] = [at(h, a), at(h, b)];
+    h.output().shapes.iter().any(
+        |shape| matches!(&shape.shape, egui::Shape::LineSegment { points, .. } if points[0].distance(a) < 0.001 && points[1].distance(b) < 0.001),
+    )
+}
+
+/// A track ending on a via, on a 50 mil grid away from the fixture's pads. Returns the
+/// harness, the track, the via, the track's far end and the via centre.
+fn via_track_board<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid, Point, Point) {
+    let mut h = routable();
+    let id = h.state().views.active.id();
+    h.state_mut().set_view_grid(id, 50 * pcbcraft_chrome::grid::NM_PER_MIL);
+    let far = Point { x_nm: 2_540_000, y_nm: -2_540_000 };
+    let joint = Point { x_nm: 6_350_000, y_nm: -2_540_000 };
+    let track = add_track(&mut h, far, joint);
+    let via = add_via_at(&mut h, joint);
+    (h, track, via, far, joint)
+}
+
+/// Dragging a via moves the track end that sits on it, as an arrow nudge does, in one undo step.
+/// The ghost already shows the attached end following the via before release (#1121).
+#[test]
+fn dragging_a_via_keeps_its_track_end_attached() {
+    let (mut h, track, via, far, joint) = via_track_board();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let target = Point { x_nm: 6_350_000, y_nm: -5_080_000 };
+    let drop = hold_drag(&mut h, joint, target);
+    h.run_steps(5);
+    assert!(stroke_between(&h, far, target), "the preview stretches the attached track to the via");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "a preview is not an edit");
+    h.drop_at(drop);
+    h.run_steps(5);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit per drag");
+    assert_eq!(vias(&h).into_iter().find(|v| v.id == via).unwrap().at, target);
+    let moved = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+    assert_eq!((moved.start, moved.end), (far, target), "the end on the via follows it; the far end stays put");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "one undo restores the via and track");
+}
+
+/// M on a selected via behaves like the drag: the track end on the via follows, in one undo step.
+#[test]
+fn m_moving_a_via_keeps_its_track_end_attached() {
+    let (mut h, track, via, far, joint) = via_track_board();
+    let grab = at(&h, joint);
+    click_canvas_at(&mut h, grab);
+    assert_eq!(h.state().views.active.board.tracks.selected, BTreeSet::from([via]));
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    h.hover_at(grab);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    let target = Point { x_nm: 8_890_000, y_nm: -3_810_000 };
+    click_canvas_at(&mut h, at(&h, target));
+    h.run_steps(5);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit per move");
+    assert_eq!(vias(&h).into_iter().find(|v| v.id == via).unwrap().at, target);
+    let moved = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+    assert_eq!((moved.start, moved.end), (far, target));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A via drag whose attached track would join two nets is refused, leaving the board unchanged.
+#[test]
+fn a_via_drag_that_would_join_nets_is_refused() {
+    let mut h = routable_two_nets();
+    let id = h.state().views.active.id();
+    h.state_mut().set_view_grid(id, 50 * pcbcraft_chrome::grid::NM_PER_MIL);
+    let footprint = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+    let mut pads: Vec<_> = footprint.pads.iter().filter(|pad| pad.net.is_some()).map(|pad| (pad.center, pad.net.clone())).collect();
+    pads.sort_by_key(|(center, _)| center.x_nm);
+    assert_eq!(pads.len(), 2, "both pads of the first resistor carry a net");
+    assert_ne!(pads[0].1, pads[1].1, "the two pads are on different nets");
+    let (left, right) = (Point { x_nm: -2_540_000, y_nm: -5_080_000 }, Point { x_nm: 2_540_000, y_nm: -5_080_000 });
+    add_track(&mut h, pads[0].0, left);
+    add_track(&mut h, pads[1].0, right);
+    add_via_at(&mut h, left);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let drop = hold_drag(&mut h, left, right);
+    h.drop_at(drop);
+    h.run_steps(5);
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains("connect nets"), "{message}");
+    assert_eq!(h.state().session.revision(), revision, "a refused move makes no edit");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "nothing detached or moved");
 }
 
 /// Two footprints, a loose track, a second unselected track and a via on a 50 mil grid.

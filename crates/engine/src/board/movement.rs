@@ -122,6 +122,19 @@ impl MovePlan {
         }
         Ok(Arc::new(next))
     }
+    /// Disposable preview of the contact-preserving move (`preserve_contacts`): [`Self::at`]
+    /// plus the attached track legs reshaped as the committed command would reshape them. A
+    /// selection without tracks or vias, or a zero delta, previews exactly like [`Self::at`].
+    /// The preview does not check detachment, locks or shorts; the command still does.
+    pub fn connected_at(&self, delta: Point) -> Result<Arc<Project>, CommandError> {
+        let candidate = self.at(delta)?;
+        if Arc::ptr_eq(&candidate, &self.source) || self.items.tracks.is_empty() && self.items.vias.is_empty() {
+            return Ok(candidate);
+        }
+        let mut next = Arc::unwrap_or_clone(candidate);
+        self.reshape_tracks(&mut next, delta)?;
+        Ok(Arc::new(next))
+    }
 }
 /// The original undo entry of successive canvas nudge steps. Kept by the input owner;
 /// the session still checks revision and undo-tip identity on every attempted repeat.
