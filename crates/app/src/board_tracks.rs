@@ -1028,13 +1028,11 @@ fn route_target(
     let body_match = if starting {
         tracks.rev().find(|track| hit(pointer, camera, rect, track))
     } else if let Some(active_net) = active_net {
-        tracks
-            .filter(|track| active_net.matches_track(track.id, connectivity) && hit(pointer, camera, rect, track))
-            .min_by(|a, b| {
-                let (_, da) = pcbcraft_engine::board::movement::track_projection(free, a);
-                let (_, db) = pcbcraft_engine::board::movement::track_projection(free, b);
-                da.total_cmp(&db)
-            })
+        tracks.filter(|track| active_net.matches_track(track.id, connectivity) && hit(pointer, camera, rect, track)).min_by(|a, b| {
+            let (_, da) = pcbcraft_engine::board::movement::track_projection(free, a);
+            let (_, db) = pcbcraft_engine::board::movement::track_projection(free, b);
+            da.total_cmp(&db)
+        })
     } else {
         None
     };
@@ -1164,14 +1162,7 @@ enum RouteAction {
 }
 
 /// Present the route's existing commands. Escape cancels the same step as the canvas shortcut.
-fn route_menu(
-    ui: &mut Ui,
-    draft: Option<&Draft>,
-    via: bool,
-    mode: Mode,
-    merge_same_net: bool,
-    routing: RoutingPreferences,
-) -> Option<RouteAction> {
+fn route_menu(ui: &mut Ui, draft: Option<&Draft>, via: bool, mode: Mode, merge_same_net: bool, routing: RoutingPreferences) -> Option<RouteAction> {
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
     if ui.input_mut(|input| input.consume_key(keys, egui::Key::Escape)) {
         ui.close();
@@ -1210,11 +1201,7 @@ fn route_menu(
     if MenuItem::new("Remove loops").toggle(routing.auto_remove_loops).shortcut("Shift+D").show(ui) {
         return Some(RouteAction::ToggleRemoveLoops);
     }
-    if MenuItem::new("Remove loops with vias")
-        .toggle(routing.remove_loops_with_vias)
-        .enabled(routing.any_loop_removal_enabled())
-        .show(ui)
-    {
+    if MenuItem::new("Remove loops with vias").toggle(routing.remove_loops_with_vias).enabled(routing.any_loop_removal_enabled()).show(ui) {
         return Some(RouteAction::ToggleRemoveLoopsWithVias);
     }
     menu::separator(ui);
@@ -1289,18 +1276,8 @@ pub(super) fn interact(
     }
     // Key requests apply to this frame only. Taking them before the disabled-input return keeps
     // a Delete pressed while another gesture owned input from deleting on a later frame.
-    let KeyRequests {
-        delete,
-        posture,
-        backspace,
-        finish,
-        finish_remove_loops_modifier,
-        via,
-        via_side,
-        move_copper,
-        select_connected,
-        drag_segment,
-    } = state.take_key_requests();
+    let KeyRequests { delete, posture, backspace, finish, finish_remove_loops_modifier, via, via_side, move_copper, select_connected, drag_segment } =
+        state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
         if finish || response.double_clicked() {
             let held = finish_remove_loops_modifier || ui.input(|input| routing.remove_loops_modifier.matches(input.modifiers));
@@ -1557,10 +1534,7 @@ pub(super) fn interact(
                     );
                     state.draft = Some(draft);
                 } else {
-                    let net_override = draft
-                        .route_net
-                        .net_id
-                        .map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+                    let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
                     let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, remove_loops_modifier);
                     out.command = add(state, draft, remove_loops, remove_vias);
                 }
@@ -2320,10 +2294,7 @@ pub(super) fn prepare_preview(
                 params["via_diameter_nm"] = json!(state.via_diameter_nm);
                 params["via_drill_nm"] = json!(state.via_drill_nm);
             }
-            let net_override = draft
-                .route_net
-                .net_id
-                .map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+            let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
             let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, false);
             apply_loop_params(&mut params, remove_loops, remove_vias);
             if state
@@ -2508,7 +2479,10 @@ mod tests {
         assert!(!land.contains_point(camera.unsnapped(edge, rect)));
         assert!(route_target(edge, &camera, rect, view, &layer.to_string(), false, false, None, None).contact.is_none());
         let center = camera.screen(land.center, rect);
-        assert!(matches!(route_target(center, &camera, rect, view, &layer.to_string(), false, false, None, None).contact, Some(RouteContact::Pad(_))));
+        assert!(matches!(
+            route_target(center, &camera, rect, view, &layer.to_string(), false, false, None, None).contact,
+            Some(RouteContact::Pad(_))
+        ));
     }
 
     /// The target stays latched in the release band and changes only beyond it or on a new layer.

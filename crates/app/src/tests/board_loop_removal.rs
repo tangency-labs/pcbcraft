@@ -27,19 +27,7 @@ fn vias(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::track::Via> {
 }
 
 fn layer_named(h: &Harness<'_, PcbApp>, name: &str) -> String {
-    h.state()
-        .session
-        .project()
-        .unwrap()
-        .boards()
-        .next()
-        .unwrap()
-        .layers()
-        .into_iter()
-        .find(|layer| layer.name == name)
-        .unwrap()
-        .id
-        .to_string()
+    h.state().session.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.name == name).unwrap().id.to_string()
 }
 
 fn click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
@@ -149,11 +137,7 @@ fn add_horizontal_trunk(h: &mut Harness<'_, PcbApp>, p1: Point, p2: Point, y_nm:
     );
     assert_eq!(h.state().message, None);
     h.run();
-    tracks(h)
-        .into_iter()
-        .find(|t| t.start.y_nm == y_nm && t.end.y_nm == y_nm && t.start.x_nm != t.end.x_nm)
-        .expect("horizontal trunk track")
-        .id
+    tracks(h).into_iter().find(|t| t.start.y_nm == y_nm && t.end.y_nm == y_nm && t.start.x_nm != t.end.x_nm).expect("horizontal trunk track").id
 }
 
 /// While actively routing on net A, hovering near a same-net track snaps onto its mid-segment body,
@@ -189,10 +173,7 @@ fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
     h.hover_at(at(&h, near_other_net));
     h.run_steps(10);
     let preview_other = h.state().views.active.board.tracks.preview_target_for_test();
-    assert!(
-        preview_other.is_some_and(|(_, contacted)| !contacted),
-        "other-net track body must NOT snap mid-route, got {preview_other:?}"
-    );
+    assert!(preview_other.is_some_and(|(_, contacted)| !contacted), "other-net track body must NOT snap mid-route, got {preview_other:?}");
 }
 
 /// Automatically finish on contact ON finishes immediately on same-net contact; OFF drops the
@@ -248,7 +229,8 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
     let via_id = vias(&h)[0].id;
     let target = h.state().views.active.board.target.unwrap().board;
     let rev_lock = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via_id],"locked":true,"expected_revision":rev_lock}));
+    h.state_mut()
+        .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via_id],"locked":true,"expected_revision":rev_lock}));
     h.run();
 
     let rev2 = h.state().session.revision();
@@ -312,10 +294,16 @@ fn automatic_loop_removal_works_across_all_routing_modes_in_one_undo_step() {
         let has_detour = after_tracks.iter().any(|t| t.start.y_nm == -8_890_000 && t.end.y_nm == -8_890_000);
         assert!(has_detour, "mode={mode:?}: new detour track should exist");
         let has_left_tail = after_tracks.iter().any(|t| {
-            t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm.min(t.end.x_nm) == a1.x_nm && t.start.x_nm.max(t.end.x_nm) < a2.x_nm
+            t.start.y_nm == -5_080_000
+                && t.end.y_nm == -5_080_000
+                && t.start.x_nm.min(t.end.x_nm) == a1.x_nm
+                && t.start.x_nm.max(t.end.x_nm) < a2.x_nm
         });
         let has_right_tail = after_tracks.iter().any(|t| {
-            t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm.max(t.end.x_nm) == a2.x_nm && t.start.x_nm.min(t.end.x_nm) > a1.x_nm
+            t.start.y_nm == -5_080_000
+                && t.end.y_nm == -5_080_000
+                && t.start.x_nm.max(t.end.x_nm) == a2.x_nm
+                && t.start.x_nm.min(t.end.x_nm) > a1.x_nm
         });
         assert!(has_left_tail && has_right_tail, "mode={mode:?}: outer tails should survive mid-segment split; tracks={after_tracks:?}");
 
@@ -439,8 +427,7 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
     add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
     h.state_mut().preferences.routing.auto_remove_loops = false;
     h.state_mut().preferences.routing.post_placement_loop_removal = true;
-    h.state_mut().preferences.routing.post_placement_shortcut =
-        CustomShortcut { ctrl_or_cmd: false, shift: false, alt: true, key: ShortcutKey::L };
+    h.state_mut().preferences.routing.post_placement_shortcut = CustomShortcut { ctrl_or_cmd: false, shift: false, alt: true, key: ShortcutKey::L };
 
     let before_route = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
@@ -708,10 +695,7 @@ fn shove_mode_displaces_neighbor_while_removing_loop_in_one_undo_step() {
     );
     assert_eq!(h.state().message, None);
     h.run();
-    let original_obs = tracks(&h)
-        .into_iter()
-        .find(|t| t.start.y_nm == obs_y && t.end.y_nm == obs_y)
-        .expect("obstacle track");
+    let original_obs = tracks(&h).into_iter().find(|t| t.start.y_nm == obs_y && t.end.y_nm == obs_y).expect("obstacle track");
 
     assert!(h.state_mut().views.active.board.tracks.select_mode(Mode::Shove));
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();

@@ -251,14 +251,9 @@ impl PcbApp {
                         .max_height(pcbcraft_chrome::properties::form_body_height(area))
                         .show(ui, |ui| {
                             ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
-                                if let Some(zone) = target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()))
-                                {
+                                if let Some(zone) = target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string())) {
                                     let active_net = target.zone_net_state(zone.net) == "active";
-                                    if ui
-                                        .add_enabled_ui(active_net, |ui| pcbcraft_chrome::controls::button(ui, "Net color…"))
-                                        .inner
-                                        .clicked()
-                                    {
+                                    if ui.add_enabled_ui(active_net, |ui| pcbcraft_chrome::controls::button(ui, "Net color…")).inner.clicked() {
                                         net_color_pick = Some((zone.net, Some(zone.layer)));
                                     }
                                     if active_net {

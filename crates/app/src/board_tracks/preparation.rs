@@ -331,10 +331,7 @@ fn loop_preservation_notice(report: &pcbcraft_engine::board::track::LoopRemovalR
             if narrower == 1 { "" } else { "s" },
             if locked == 1 { "" } else { "s" },
         )),
-        (true, false) => Some(format!(
-            "Loop kept: new route is narrower than {narrower} existing track{}",
-            if narrower == 1 { "" } else { "s" },
-        )),
+        (true, false) => Some(format!("Loop kept: new route is narrower than {narrower} existing track{}", if narrower == 1 { "" } else { "s" },)),
         (false, true) => Some(format!("Loop kept: {locked} locked existing track{} preserved", if locked == 1 { "" } else { "s" })),
         (false, false) => None,
     }
@@ -462,12 +459,8 @@ impl PcbApp {
                         self.message = None;
                         if command == pcbcraft_engine::ADD_TRACKS {
                             if report.is_none() && self.preferences.routing.post_placement_loop_removal && !added_tracks.is_empty() {
-                                tracks.last_route = Some(LastRoute {
-                                    board: edit_board,
-                                    revision: new_revision,
-                                    tracks: added_tracks,
-                                    vias: added_vias,
-                                });
+                                tracks.last_route =
+                                    Some(LastRoute { board: edit_board, revision: new_revision, tracks: added_tracks, vias: added_vias });
                             } else {
                                 tracks.last_route = None;
                             }
@@ -475,10 +468,7 @@ impl PcbApp {
                         } else if command == pcbcraft_engine::REMOVE_LOOPS {
                             tracks.last_route = None;
                             self.loop_notice = report.as_ref().and_then(loop_preservation_notice).or_else(|| {
-                                report
-                                    .as_ref()
-                                    .is_some_and(|r| !r.changed())
-                                    .then(|| "No redundant loop found on the last route.".to_owned())
+                                report.as_ref().is_some_and(|r| !r.changed()).then(|| "No redundant loop found on the last route.".to_owned())
                             });
                         } else {
                             tracks.last_route = None;

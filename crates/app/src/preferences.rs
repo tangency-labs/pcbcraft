@@ -343,12 +343,18 @@ impl CustomShortcut {
     pub fn conflict_warning(self) -> Option<&'static str> {
         match (self.ctrl_or_cmd, self.shift, self.alt, self.key) {
             (false, true, false, ShortcutKey::D) => Some("Conflicts with Shift+D (toggle automatic loop removal)."),
-            (true, false, false, ShortcutKey::Z | ShortcutKey::Y | ShortcutKey::S | ShortcutKey::O | ShortcutKey::N | ShortcutKey::A | ShortcutKey::Q) => {
-                Some("Conflicts with a built-in Command/Ctrl shortcut.")
-            }
-            (false, false, false, ShortcutKey::X | ShortcutKey::D | ShortcutKey::M | ShortcutKey::R | ShortcutKey::F | ShortcutKey::U | ShortcutKey::V) => {
-                Some("Conflicts with a built-in PCB Layout key.")
-            }
+            (
+                true,
+                false,
+                false,
+                ShortcutKey::Z | ShortcutKey::Y | ShortcutKey::S | ShortcutKey::O | ShortcutKey::N | ShortcutKey::A | ShortcutKey::Q,
+            ) => Some("Conflicts with a built-in Command/Ctrl shortcut."),
+            (
+                false,
+                false,
+                false,
+                ShortcutKey::X | ShortcutKey::D | ShortcutKey::M | ShortcutKey::R | ShortcutKey::F | ShortcutKey::U | ShortcutKey::V,
+            ) => Some("Conflicts with a built-in PCB Layout key."),
             _ => None,
         }
     }
@@ -810,11 +816,10 @@ impl PreferencesWindow {
         let native_page_defaults = false;
         // Search results span pages, so there is no single page whose defaults to restore.
         let shortcuts_customized = self.state.page == SHORTCUTS && preferences.routing.post_placement_shortcut != CustomShortcut::default();
-        let defaults_enabled =
-            (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | PCB_EDITOR | LIBRARIES)
-                || shortcuts_customized
-                || native_page_defaults)
-                && !settings::searching(&self.state.query);
+        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | PCB_EDITOR | LIBRARIES)
+            || shortcuts_customized
+            || native_page_defaults)
+            && !settings::searching(&self.state.query);
         #[cfg(not(target_arch = "wasm32"))]
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
         #[cfg(target_arch = "wasm32")]
@@ -1019,16 +1024,11 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
                 let current = routing.continue_past_contact_modifier;
                 let mut chosen = current;
                 let forbidden = routing.remove_loops_modifier;
-                let combo = egui::ComboBox::from_id_salt("preferences_routing_continue_modifier")
-                    .selected_text(chosen.click_label(mac))
-                    .show_ui(ui, |ui| {
+                let combo =
+                    egui::ComboBox::from_id_salt("preferences_routing_continue_modifier").selected_text(chosen.click_label(mac)).show_ui(ui, |ui| {
                         for option in RouteClickModifier::ALL {
                             let collides = option == forbidden;
-                            let text = if collides {
-                                format!("{} (used by loop removal)", option.click_label(mac))
-                            } else {
-                                option.click_label(mac)
-                            };
+                            let text = if collides { format!("{} (used by loop removal)", option.click_label(mac)) } else { option.click_label(mac) };
                             ui.add_enabled_ui(!collides, |ui| {
                                 ui.selectable_value(&mut chosen, option, text);
                             });
@@ -1046,15 +1046,10 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
         );
     });
     settings::section(ui, "Loop removal", |ui| {
-        settings::row_with_keywords(
-            ui,
-            "Automatic loop removal",
-            &["routing", "loop", "loops", "remove", "shift+d", "altium"],
-            |ui| {
-                let response = settings::checkbox(ui, "Enabled", "Automatic loop removal", &mut routing.auto_remove_loops);
-                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:auto_remove_loops");
-            },
-        );
+        settings::row_with_keywords(ui, "Automatic loop removal", &["routing", "loop", "loops", "remove", "shift+d", "altium"], |ui| {
+            let response = settings::checkbox(ui, "Enabled", "Automatic loop removal", &mut routing.auto_remove_loops);
+            pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:auto_remove_loops");
+        });
         settings::hint(
             ui,
             "Removes the redundant old span when a route reconnects to the same net. Press Shift+D while routing to toggle on the fly; loops closed while off remain intact.",
@@ -1064,12 +1059,8 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
             "Remove loops when holding modifier during placement",
             &["routing", "loop", "loops", "modifier", "placement", "click"],
             |ui| {
-                let response = settings::checkbox(
-                    ui,
-                    "Enabled",
-                    "Remove loops when holding modifier during placement",
-                    &mut routing.modifier_loop_removal,
-                );
+                let response =
+                    settings::checkbox(ui, "Enabled", "Remove loops when holding modifier during placement", &mut routing.modifier_loop_removal);
                 pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:modifier_loop_removal");
             },
         );
@@ -1081,9 +1072,8 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
                 let current = routing.remove_loops_modifier;
                 let mut chosen = current;
                 let forbidden = routing.continue_past_contact_modifier;
-                let combo = egui::ComboBox::from_id_salt("preferences_routing_loop_modifier")
-                    .selected_text(chosen.click_label(mac))
-                    .show_ui(ui, |ui| {
+                let combo =
+                    egui::ComboBox::from_id_salt("preferences_routing_loop_modifier").selected_text(chosen.click_label(mac)).show_ui(ui, |ui| {
                         for option in RouteClickModifier::ALL {
                             let collides = option == forbidden;
                             let text = if collides {
@@ -1131,17 +1121,12 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
             "Remembers the last route placed without loop removal until the next board edit or undo, so the shortcut removes its redundant loop as one separate undo step. Customize the key in Preferences → Shortcuts.",
         );
         let vias_enabled = routing.any_loop_removal_enabled();
-        settings::row_with_keywords(
-            ui,
-            "Remove loops with vias",
-            &["routing", "loop", "loops", "vias", "remove_vias"],
-            |ui| {
-                ui.add_enabled_ui(vias_enabled, |ui| {
-                    let response = settings::checkbox(ui, "Enabled", "Remove loops with vias", &mut routing.remove_loops_with_vias);
-                    pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:remove_loops_with_vias");
-                });
-            },
-        );
+        settings::row_with_keywords(ui, "Remove loops with vias", &["routing", "loop", "loops", "vias", "remove_vias"], |ui| {
+            ui.add_enabled_ui(vias_enabled, |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Remove loops with vias", &mut routing.remove_loops_with_vias);
+                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:remove_loops_with_vias");
+            });
+        });
         settings::hint(
             ui,
             "Also removes redundant internal vias along a replaced loop span. Active whenever any loop-removal option above is enabled.",
@@ -1373,47 +1358,38 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
                 if *action == crate::POST_PLACEMENT_SHORTCUT_ACTION {
                     let shortcut = &mut data.preferences.routing.post_placement_shortcut;
                     let formatted = shortcut.format(ui.ctx());
-                    settings::row_with_keywords(
-                        ui,
-                        action,
-                        &[formatted.as_str(), "loop", "loops", "remove", "post-placement", "last route"],
-                        |ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    settings::key_chip(ui, &formatted);
-                                    let cmd_label = if mac { "⌘" } else { "Ctrl" };
-                                    let cmd = settings::checkbox(ui, cmd_label, "Post-placement shortcut Command or Ctrl", &mut shortcut.ctrl_or_cmd);
-                                    pcbcraft_chrome::automation::publish(ui, &cmd, "preferences:shortcuts:remove_loops_cmd");
-                                    let shift = settings::checkbox(ui, "Shift", "Post-placement shortcut Shift", &mut shortcut.shift);
-                                    pcbcraft_chrome::automation::publish(ui, &shift, "preferences:shortcuts:remove_loops_shift");
-                                    let alt_label = if mac { "Option" } else { "Alt" };
-                                    let alt = settings::checkbox(ui, alt_label, "Post-placement shortcut Alt or Option", &mut shortcut.alt);
-                                    pcbcraft_chrome::automation::publish(ui, &alt, "preferences:shortcuts:remove_loops_alt");
-                                    let key_combo = egui::ComboBox::from_id_salt("preferences_shortcuts_remove_loops_key")
-                                        .width(56.0)
-                                        .selected_text(shortcut.key.name())
-                                        .show_ui(ui, |ui| {
-                                            for key in ShortcutKey::ALL {
-                                                ui.selectable_value(&mut shortcut.key, key, key.name());
-                                            }
-                                        });
-                                    key_combo.response.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::Role::ComboBox,
-                                            ui.is_enabled(),
-                                            "Post-placement shortcut key",
-                                        )
+                    settings::row_with_keywords(ui, action, &[formatted.as_str(), "loop", "loops", "remove", "post-placement", "last route"], |ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                settings::key_chip(ui, &formatted);
+                                let cmd_label = if mac { "⌘" } else { "Ctrl" };
+                                let cmd = settings::checkbox(ui, cmd_label, "Post-placement shortcut Command or Ctrl", &mut shortcut.ctrl_or_cmd);
+                                pcbcraft_chrome::automation::publish(ui, &cmd, "preferences:shortcuts:remove_loops_cmd");
+                                let shift = settings::checkbox(ui, "Shift", "Post-placement shortcut Shift", &mut shortcut.shift);
+                                pcbcraft_chrome::automation::publish(ui, &shift, "preferences:shortcuts:remove_loops_shift");
+                                let alt_label = if mac { "Option" } else { "Alt" };
+                                let alt = settings::checkbox(ui, alt_label, "Post-placement shortcut Alt or Option", &mut shortcut.alt);
+                                pcbcraft_chrome::automation::publish(ui, &alt, "preferences:shortcuts:remove_loops_alt");
+                                let key_combo = egui::ComboBox::from_id_salt("preferences_shortcuts_remove_loops_key")
+                                    .width(56.0)
+                                    .selected_text(shortcut.key.name())
+                                    .show_ui(ui, |ui| {
+                                        for key in ShortcutKey::ALL {
+                                            ui.selectable_value(&mut shortcut.key, key, key.name());
+                                        }
                                     });
-                                    if pcbcraft_chrome::controls::small_button(ui, "Reset").clicked() {
-                                        *shortcut = CustomShortcut::default();
-                                    }
-                                });
-                                if let Some(warning) = shortcut.conflict_warning() {
-                                    ui.label(pcbcraft_chrome::shell::error(warning));
+                                key_combo
+                                    .response
+                                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Post-placement shortcut key"));
+                                if pcbcraft_chrome::controls::small_button(ui, "Reset").clicked() {
+                                    *shortcut = CustomShortcut::default();
                                 }
                             });
-                        },
-                    );
+                            if let Some(warning) = shortcut.conflict_warning() {
+                                ui.label(pcbcraft_chrome::shell::error(warning));
+                            }
+                        });
+                    });
                 } else {
                     settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
                         settings::key_chip(ui, keys);
@@ -1815,21 +1791,18 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             assistant: Default::default(),
         };
-        let mut h = Harness::builder()
-            .with_context_setup(pcbcraft_chrome::install)
-            .with_size(egui::vec2(1000., 760.))
-            .build_ui_state(
-                |ui, host: &mut Host| {
-                    let ctx = ui.ctx();
-                    let catalog = pcbcraft_engine::library::sources::Catalog::default();
-                    let shortcuts = crate::shortcut_list(ctx, host.preferences.navigation, host.preferences.routing);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &catalog, &mut host.assistant);
-                    #[cfg(target_arch = "wasm32")]
-                    let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &catalog);
-                },
-                host,
-            );
+        let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(egui::vec2(1000., 760.)).build_ui_state(
+            |ui, host: &mut Host| {
+                let ctx = ui.ctx();
+                let catalog = pcbcraft_engine::library::sources::Catalog::default();
+                let shortcuts = crate::shortcut_list(ctx, host.preferences.navigation, host.preferences.routing);
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &catalog, &mut host.assistant);
+                #[cfg(target_arch = "wasm32")]
+                let _ = host.window.show(ctx, &mut host.preferences, &shortcuts, &mut host.library, &catalog);
+            },
+            host,
+        );
         h.run();
 
         // All three loop-removal checkboxes must remain enabled/editable even when Automatic is ON.
