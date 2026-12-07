@@ -15,6 +15,8 @@ const MAX_RECORDS: usize = 100_000;
 const MAX_VERTICES: usize = 200_000;
 const MAX_WIRE_VERTICES: usize = 4_096;
 const MAX_IDENTIFIER_BYTES: usize = 128;
+const PASSIVE_PIN_TYPE: i64 = 4;
+const HIDDEN_PIN_FLAG: u8 = 0x04;
 
 type Point = (i64, i64);
 
@@ -70,10 +72,11 @@ fn sheet_error(line: u64, reason: &'static str) -> NetReadError {
 
 /// Read a schematic's point-to-point net membership without creating or saving a project.
 ///
-/// Supports numbered pins attached to wire ends, shared wire ends or junction-marked vertices,
-/// and power names attached at a vertex. Refuses unsupported record kinds, ambiguous geometry,
-/// duplicate pin identities, disconnected groups whose net names are equal or differ only by ASCII case,
-/// and nets with fewer than two pins.
+/// Supports integer-grid, passive, visible numbered pins on single-unit unmirrored components
+/// attached to wire ends, shared wire ends or junction-marked vertices, and power names attached
+/// at a vertex. Refuses unsupported record kinds, fractional coordinates or pin lengths, unverified
+/// component or pin attributes, ambiguous geometry, duplicate pin identities, disconnected groups
+/// whose net names are equal or differ only by ASCII case, and nets with fewer than two pins.
 /// The sheet is limited to 100,000 data records and 200,000 wire vertices, in addition to the
 /// underlying framing limits. No physical-unit conversion is performed.
 pub fn read_schematic_nets(input: impl BufRead) -> Result<NetMembership, NetReadError> {
@@ -117,9 +120,7 @@ impl Sheet {
         let line = record.line();
         match record.kind() {
             Some(b"1") => {
-                if integer(record, "PARTCOUNT")? != 2 || integer(record, "CURRENTPARTID")? != 1 || integer(record, "DISPLAYMODECOUNT")? != 1 {
-                    return Err(sheet_error(line, "only single-unit, single-display parts are supported"));
-                }
+                part(record)?;
                 self.parts.insert(index);
             }
             Some(b"2") => self.pins.push(pin(record)?),
@@ -211,9 +212,32 @@ fn required<'a>(record: &'a Record, name: &str) -> Result<&'a [u8], NetReadError
     }
 }
 
+/// Read an optional property from a record, refusing duplicates.
+fn optional<'a>(record: &'a Record, name: &str) -> Result<Option<&'a [u8]>, NetReadError> {
+    let mut values = record.properties().iter().filter(|p| p.name().eq_ignore_ascii_case(name.as_bytes()));
+    match (values.next(), values.next()) {
+        (None, _) => Ok(None),
+        (Some(value), None) => Ok(Some(value.value())),
+        (Some(_), Some(_)) => Err(sheet_error(record.line(), "repeated property")),
+    }
+}
+
 /// Read the shared number grammar without accepting fractional coordinates in this slice.
 fn integer(record: &Record, name: &str) -> Result<i64, NetReadError> {
     decode_integer(required(record, name)?).map_err(|_| sheet_error(record.line(), "expected a whole number in range"))
+}
+
+/// Read an optional whole number from a record, refusing duplicates and non-integers.
+fn optional_integer(record: &Record, name: &str) -> Result<Option<i64>, NetReadError> {
+    optional(record, name)?.map(|v| decode_integer(v).map_err(|_| sheet_error(record.line(), "expected a whole number in range"))).transpose()
+}
+
+/// Refuse fractional coordinate properties on integer-grid records.
+fn reject_fractional_location(record: &Record) -> Result<(), NetReadError> {
+    if record.property("LOCATION.X_FRAC").is_some() || record.property("LOCATION.Y_FRAC").is_some() {
+        return Err(sheet_error(record.line(), "fractional coordinates are unsupported"));
+    }
+    Ok(())
 }
 
 /// Keep only bounded ASCII identifiers; richer encodings are not interpreted by this reader.
@@ -230,19 +254,52 @@ fn owner(record: &Record) -> Result<usize, NetReadError> {
     usize::try_from(integer(record, "OWNERINDEX")?).map_err(|_| sheet_error(record.line(), "invalid component index"))
 }
 
-/// Read a point without applying a scale or a part-body transform.
+/// Read an integer-grid point without applying a scale or a part-body transform.
 fn location(record: &Record) -> Result<Point, NetReadError> {
+    reject_fractional_location(record)?;
     Ok((integer(record, "LOCATION.X")?, integer(record, "LOCATION.Y")?))
+}
+
+/// Validate that a component stays within the verified single-unit, unmirrored subset.
+fn part(record: &Record) -> Result<(), NetReadError> {
+    let line = record.line();
+    reject_fractional_location(record)?;
+    if integer(record, "PARTCOUNT")? != 2
+        || integer(record, "CURRENTPARTID")? != 1
+        || integer(record, "DISPLAYMODECOUNT")? != 1
+        || optional_integer(record, "DISPLAYMODE")?.unwrap_or(0) != 0
+    {
+        return Err(sheet_error(line, "only single-unit, single-display parts are supported"));
+    }
+    if optional(record, "ISMIRRORED")?.is_some_and(|value| !value.eq_ignore_ascii_case(b"F") && !value.eq_ignore_ascii_case(b"FALSE")) {
+        return Err(sheet_error(line, "mirrored components are unsupported"));
+    }
+    if !(0..=2).contains(&optional_integer(record, "ORIENTATION")?.unwrap_or(0)) {
+        return Err(sheet_error(line, "component orientation is outside the verified subset"));
+    }
+    Ok(())
 }
 
 /// Work from the already-rotated sheet position and direction, not the symbol's body position.
 fn pin(record: &Record) -> Result<Pin, NetReadError> {
     let line = record.line();
     let (x, y) = location(record)?;
+    if record.property("PINLENGTH_FRAC").is_some() {
+        return Err(sheet_error(line, "fractional pin length is unsupported"));
+    }
     let length = integer(record, "PINLENGTH")?;
     let flags = u8::try_from(integer(record, "PINCONGLOMERATE")?).map_err(|_| sheet_error(line, "pin flags are out of range"))?;
-    if integer(record, "OWNERPARTID")? != 1 || length <= 0 {
+    if flags & HIDDEN_PIN_FLAG != 0 {
+        return Err(sheet_error(line, "hidden pins are unsupported"));
+    }
+    if record.property("CONNECTTO").is_some() {
+        return Err(sheet_error(line, "hidden-pin net connections are unsupported"));
+    }
+    if integer(record, "OWNERPARTID")? != 1 || optional_integer(record, "OWNERPARTDISPLAYMODE")?.unwrap_or(0) != 0 || length <= 0 {
         return Err(sheet_error(line, "expected a pin of the active unit with positive length"));
+    }
+    if optional_integer(record, "ELECTRICAL")?.unwrap_or(0) != PASSIVE_PIN_TYPE {
+        return Err(sheet_error(line, "only passive pins are supported"));
     }
     let end = match flags & 3 {
         0 => x.checked_add(length).map(|end| (end, y)),

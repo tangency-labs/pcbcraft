@@ -8,18 +8,18 @@ use super::*;
 const SHEET: &str = "\
 |HEADER=Synthetic reader fixture\n\
 |RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1\n\
-|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1\n\
+|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1|DISPLAYMODE=0|ISMIRRORED=F|ORIENTATION=1\n\
 |RECORD=41|TEXT=fixture annotation\n\
-|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1\n\
+|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1|ISMIRRORED=FALSE|ORIENTATION=2\n\
 |RECORD=34|OWNERINDEX=0|TEXT=R8\n\
 |RECORD=34|OWNERINDEX=3|TEXT=R2\n\
 |RECORD=34|OWNERINDEX=1|TEXT=C7\n\
-|RECORD=2|OWNERINDEX=0|OWNERPARTID=1|DESIGNATOR=2|LOCATION.X=-3|LOCATION.Y=8|PINLENGTH=5|PINCONGLOMERATE=0\n\
-|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|DESIGNATOR=2|LOCATION.X=19|LOCATION.Y=12|PINLENGTH=5|PINCONGLOMERATE=2\n\
-|RECORD=2|OWNERINDEX=3|OWNERPARTID=1|DESIGNATOR=2|LOCATION.X=20|LOCATION.Y=3|PINLENGTH=7|PINCONGLOMERATE=1\n\
-|RECORD=2|OWNERINDEX=0|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X=-3|LOCATION.Y=40|PINLENGTH=5|PINCONGLOMERATE=0\n\
-|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X=22|LOCATION.Y=40|PINLENGTH=6|PINCONGLOMERATE=2\n\
-|RECORD=2|OWNERINDEX=3|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X=16|LOCATION.Y=35|PINLENGTH=5|PINCONGLOMERATE=1\n\
+|RECORD=2|OWNERINDEX=0|OWNERPARTID=1|DESIGNATOR=2|LOCATION.X=-3|LOCATION.Y=8|PINLENGTH=5|PINCONGLOMERATE=0|ELECTRICAL=4\n\
+|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|DESIGNATOR=2|LOCATION.X=19|LOCATION.Y=12|PINLENGTH=5|PINCONGLOMERATE=2|ELECTRICAL=4\n\
+|RECORD=2|OWNERINDEX=3|OWNERPARTID=1|DESIGNATOR=2|LOCATION.X=20|LOCATION.Y=3|PINLENGTH=7|PINCONGLOMERATE=1|ELECTRICAL=4\n\
+|RECORD=2|OWNERINDEX=0|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X=-3|LOCATION.Y=40|PINLENGTH=5|PINCONGLOMERATE=0|ELECTRICAL=4\n\
+|RECORD=2|OWNERINDEX=1|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X=22|LOCATION.Y=40|PINLENGTH=6|PINCONGLOMERATE=2|ELECTRICAL=4\n\
+|RECORD=2|OWNERINDEX=3|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X=16|LOCATION.Y=35|PINLENGTH=5|PINCONGLOMERATE=1|ELECTRICAL=4\n\
 |RECORD=27|LOCATIONCOUNT=3|X1=2|Y1=8|X2=14|Y2=8|X3=14|Y3=12\n\
 |RECORD=27|LOCATIONCOUNT=3|X1=14|Y1=8|X2=20|Y2=8|X3=20|Y3=10\n\
 |RECORD=29|LOCATION.X=14|LOCATION.Y=8\n\
@@ -180,11 +180,17 @@ fn staircase_sheet(wires: &[usize], inert: usize) -> String {
         writeln!(sheet, "|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1").unwrap();
         writeln!(sheet, "|RECORD=34|OWNERINDEX={part}|TEXT=A{wire}").unwrap();
         writeln!(sheet, "|RECORD=34|OWNERINDEX={next}|TEXT=B{wire}").unwrap();
-        writeln!(sheet, "|RECORD=2|OWNERINDEX={part}|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X=-1|LOCATION.Y={base}|PINLENGTH=1|PINCONGLOMERATE=0")
-            .unwrap();
+        writeln!(
+            sheet,
+            "|RECORD=2|OWNERINDEX={part}|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X=-1|LOCATION.Y={base}|PINLENGTH=1|PINCONGLOMERATE=0|ELECTRICAL=4"
+        )
+        .unwrap();
         let end = x + 1;
-        writeln!(sheet, "|RECORD=2|OWNERINDEX={next}|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X={end}|LOCATION.Y={y}|PINLENGTH=1|PINCONGLOMERATE=2")
-            .unwrap();
+        writeln!(
+            sheet,
+            "|RECORD=2|OWNERINDEX={next}|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X={end}|LOCATION.Y={y}|PINLENGTH=1|PINCONGLOMERATE=2|ELECTRICAL=4"
+        )
+        .unwrap();
         writeln!(sheet, "{points}").unwrap();
         base = y + 2;
     }
@@ -251,6 +257,69 @@ fn checks_wire_count_before_allocating_vertices() {
         read_schematic_nets(huge.as_bytes()),
         Err(NetReadError::Sheet { reason: "wire vertex count is outside the reader limits", .. })
     ));
+}
+
+/// Fractional coordinates and pin lengths fail closed instead of snapping onto an integer grid.
+#[test]
+fn rejects_fractional_coordinates_and_pin_lengths() {
+    const FRAC: &str = "fractional coordinates are unsupported";
+    for (needle, replacement) in [
+        ("LOCATION.X=-3|LOCATION.Y=8", "LOCATION.X=-3|LOCATION.X_FRAC=50000|LOCATION.Y=8"),
+        ("LOCATION.X=-3|LOCATION.Y=8", "LOCATION.X=-3|LOCATION.Y=8|LOCATION.Y_FRAC=0"),
+        ("|RECORD=17|LOCATION.X=20|LOCATION.Y=8|TEXT=GND", "|RECORD=17|LOCATION.X=20|LOCATION.X_FRAC=50000|LOCATION.Y=8|TEXT=GND"),
+        ("|RECORD=17|LOCATION.X=20|LOCATION.Y=8|TEXT=GND", "|RECORD=17|LOCATION.X=20|LOCATION.Y=8|LOCATION.Y_FRAC=25000|TEXT=GND"),
+        ("|RECORD=29|LOCATION.X=14|LOCATION.Y=8", "|RECORD=29|LOCATION.X=14|LOCATION.X_FRAC=50000|LOCATION.Y=8"),
+        ("|RECORD=29|LOCATION.X=14|LOCATION.Y=8", "|RECORD=29|LOCATION.X=14|LOCATION.Y=8|LOCATION.Y_FRAC=50000"),
+        (
+            "|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1\n",
+            "|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1|LOCATION.X_FRAC=50000\n",
+        ),
+    ] {
+        let shifted = SHEET.replacen(needle, replacement, 1);
+        assert!(matches!(read_schematic_nets(shifted.as_bytes()), Err(NetReadError::Sheet { reason: FRAC, .. })));
+    }
+    let frac_length = SHEET.replacen("PINLENGTH=5", "PINLENGTH=5|PINLENGTH_FRAC=25000", 1);
+    assert!(matches!(read_schematic_nets(frac_length.as_bytes()), Err(NetReadError::Sheet { reason: "fractional pin length is unsupported", .. })));
+    let frac_wire = SHEET.replacen("X1=2|Y1=8", "X1=2|X1_FRAC=50000|Y1=8", 1);
+    assert!(matches!(read_schematic_nets(frac_wire.as_bytes()), Err(NetReadError::Sheet { reason: "wire coordinate index is out of range", .. })));
+}
+
+/// Mirrored parts, 270-degree part orientation, and alternate display modes fail closed.
+#[test]
+fn rejects_unverified_component_attributes() {
+    const PART_LINE: &str = "|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1\n";
+    for (extra, expected_reason) in [
+        ("|ISMIRRORED=T", "mirrored components are unsupported"),
+        ("|ISMIRRORED=TRUE", "mirrored components are unsupported"),
+        ("|ISMIRRORED=1", "mirrored components are unsupported"),
+        ("|ISMIRRORED=F|ISMIRRORED=T", "repeated property"),
+        ("|ORIENTATION=3", "component orientation is outside the verified subset"),
+        ("|ORIENTATION=-1", "component orientation is outside the verified subset"),
+        ("|DISPLAYMODE=1", "only single-unit, single-display parts are supported"),
+    ] {
+        let modified = SHEET.replacen(PART_LINE, &format!("|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1{extra}\n"), 1);
+        assert!(matches!(read_schematic_nets(modified.as_bytes()), Err(NetReadError::Sheet { reason, .. }) if reason == expected_reason));
+    }
+}
+
+/// Non-passive pins, hidden pins, hidden-pin net links, and alternate-display pins fail closed.
+#[test]
+fn rejects_unverified_pin_attributes() {
+    const PIN: &str = "|RECORD=2|OWNERINDEX=0|OWNERPARTID=1|DESIGNATOR=2|LOCATION.X=-3|LOCATION.Y=8|PINLENGTH=5|PINCONGLOMERATE=0|ELECTRICAL=4\n";
+    for (replacement, expected_reason) in [
+        (PIN.replace("ELECTRICAL=4", "ELECTRICAL=0"), "only passive pins are supported"),
+        (PIN.replace("ELECTRICAL=4", "ELECTRICAL=7"), "only passive pins are supported"),
+        (PIN.replace("|ELECTRICAL=4", ""), "only passive pins are supported"),
+        (PIN.replace("ELECTRICAL=4", "ELECTRICAL=4|ELECTRICAL=0"), "repeated property"),
+        (PIN.replace("PINCONGLOMERATE=0", "PINCONGLOMERATE=4"), "hidden pins are unsupported"),
+        (PIN.replace("PINCONGLOMERATE=0", "PINCONGLOMERATE=36"), "hidden pins are unsupported"),
+        (PIN.replace("PINCONGLOMERATE=0", "PINCONGLOMERATE=3"), "pin direction is outside the verified subset"),
+        (PIN.replace("|ELECTRICAL=4", "|ELECTRICAL=4|CONNECTTO=VCC"), "hidden-pin net connections are unsupported"),
+        (PIN.replace("|ELECTRICAL=4", "|ELECTRICAL=4|OWNERPARTDISPLAYMODE=1"), "expected a pin of the active unit with positive length"),
+    ] {
+        let modified = SHEET.replacen(PIN, &replacement, 1);
+        assert!(matches!(read_schematic_nets(modified.as_bytes()), Err(NetReadError::Sheet { reason, .. }) if reason == expected_reason));
+    }
 }
 
 /// The public API returns frame errors unchanged rather than salvaging a partial netlist.
