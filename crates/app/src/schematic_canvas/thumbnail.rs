@@ -241,7 +241,7 @@ impl Thumbnail {
                     &painter,
                     screen(grid_pos(label.at)),
                     &label.name,
-                    crate::net_labels::visual(label.style),
+                    crate::net_labels::visual(label),
                     label.rotation,
                     step,
                     t.text,

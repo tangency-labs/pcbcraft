@@ -180,7 +180,7 @@ fn invalid_cleanups_change_nothing() {
 /// rotation, while local and bus names read horizontally one grid from their anchor.
 #[test]
 fn label_boxes_follow_style_and_rotation() {
-    let label = |style, rotation| Label { id: 1, name: "ABCDE".into(), style, at: p(10, 10), rotation, text: None };
+    let label = |style, rotation| Label { id: 1, name: "ABCDE".into(), style, shape: None, at: p(10, 10), rotation, text: None };
     let flag = label_box(&label(Style::Global, 0)).unwrap();
     assert_eq!((flag.low.x_nm, flag.high.x_nm), (p(10, 0).x_nm, p(10, 0).x_nm + GRID_NM * 44 / 10));
     assert!(flag.blocks(p(12, 8), p(12, 12)) && !flag.blocks(p(9, 8), p(9, 12)) && !flag.blocks(p(10, 8), p(10, 12)));
@@ -208,6 +208,7 @@ fn an_authored_name_widens_its_label_box_around_the_text_anchor() {
         id: 1,
         name: "ABCDE".into(),
         style,
+        shape: None,
         at: p(10, 10),
         rotation: 0,
         text: height_nm.map(|height_nm| crate::schematic::fields::Layout { height_nm, ..Default::default() }),
@@ -253,6 +254,7 @@ fn a_hidden_name_is_no_obstacle() {
         id: 1,
         name: "ABCDE".into(),
         style,
+        shape: None,
         at: p(10, 10),
         rotation: 0,
         text: Some(crate::schematic::fields::Layout { visible: false, height_nm: GRID_NM * 3, ..Default::default() }),

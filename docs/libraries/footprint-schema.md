@@ -323,9 +323,8 @@ annotation retains its earlier offset-only behavior.
 
 ## Placement output conventions
 
-PCBCraft does not write a placement file yet. The engine can already compute a
-placement row for each footprint (`Frame::place`), and a placement file will use
-these rows when it is added. A row measures the footprint origin from the board's
+The Base [placement file](../manufacturing/bom-and-placement.md) writes one row
+per placed, populated part not excluded from pick-and-place files, with the generic `viewed_from_top` convention below. A row measures the footprint origin from the board's
 [placement origin](../automation/board-commands.md#placement-origin), with X right and Y up as seen from
 the top. Rotation is in whole degrees from the library's zero orientation. Top-side
 rows keep that X and the board rotation. Bottom-side rows follow one of two

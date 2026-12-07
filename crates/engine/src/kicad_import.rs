@@ -1176,13 +1176,17 @@ impl Builder {
                     0
                 }
             };
-            if label.shape.is_some() {
-                report.note("global label shapes left out");
-            }
-            let style = if label.kind == LabelKind::Global { "global" } else { "local" };
+            let global = label.kind == LabelKind::Global;
+            let style = if global { "global" } else { "local" };
             let text = label_layout(label, rotation);
-            let params =
+            let mut params =
                 json!({"name": label.name, "style": style, "x_nm": label.at.x_nm, "y_nm": label.at.y_nm, "rotation": rotation, "text": text});
+            if global && let Some(shape) = label.shape.as_deref() {
+                match crate::net_labels::parse_shape(shape) {
+                    Some(known) => params["shape"] = json!(known),
+                    None => report.note("global labels with an unknown shape placed with the plain outline"),
+                }
+            }
             self.apply(crate::net_labels::ADD, params, &format!("placing label {}", label.name))?;
         }
 

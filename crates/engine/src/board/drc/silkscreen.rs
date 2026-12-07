@@ -240,8 +240,52 @@ impl Check {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ADD_DRAWING, Session, kicad_import};
+    use crate::{
+        ADD_DRAWING, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
+        board::{
+            assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+            definition::read_saved,
+        },
+        kicad_import,
+    };
     use serde_json::json;
+
+    /// The footprint catalog offers each Basic components footprint at the newest revision the
+    /// bundled library holds, and that revision, placed alone, has no silkscreen findings
+    /// under the default rules (#904).
+    #[test]
+    fn bundled_footprints_clear_their_own_mask_openings() {
+        let (_, documents) = crate::library::bundled_documents().find(|(id, _)| *id == "basic-components").unwrap();
+        let mut newest = std::collections::BTreeMap::new();
+        for (_, text) in documents.iter().filter(|(path, _)| path.starts_with("footprints/")) {
+            let item = read_saved(text.as_bytes()).unwrap();
+            let revision = newest.entry(item.id.clone()).or_insert(item.revision);
+            *revision = (*revision).max(item.revision);
+        }
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let catalog = s.project().unwrap().footprint_catalog();
+        assert_eq!(catalog.iter().map(|item| (item.id.clone(), item.revision)).collect::<std::collections::BTreeMap<_, _>>(), newest);
+        let mut found = Vec::new();
+        for footprint in catalog {
+            let mut s = Session::default();
+            s.apply("project.new", &json!({"create_board":true})).unwrap();
+            s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+            s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            let component = format!("component-{}", s.project().unwrap().symbols[0].component);
+            let unconnected: Vec<_> = footprint.pads.iter().map(|pad| &pad.number).filter(|number| !["1", "2"].contains(&number.as_str())).collect();
+            let label = format!("{} r{}", footprint.id, footprint.revision);
+            let assignment = json!({"component":component,"library":footprint.library,"definition":footprint.id,"definition_revision":footprint.revision,
+                "mapping":{"1":"1","2":"2"},"unconnected_pads":unconnected,"expected_revision":s.revision()});
+            s.apply(ASSIGN_FOOTPRINT, &assignment).unwrap_or_else(|error| panic!("{label}: {error}"));
+            s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            let report = s.check_design(&json!({})).unwrap();
+            for violation in report["violations"].as_array().unwrap().iter().filter(|v| v["kind"].as_str().unwrap().starts_with("silkscreen")) {
+                found.push(format!("{label}: {} {}", violation["message"], violation["items"]));
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+    }
 
     /// Compare the expanded circular opening by actual distance, respect omitted and opposite
     /// mask faces, and compare default plots and DRC with and without an authored mask layer.

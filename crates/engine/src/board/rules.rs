@@ -19,6 +19,8 @@ pub const LIMIT_FIELDS: &[&str] = &[
     "min_via_drill_nm",
     "max_via_drill_nm",
 ];
+/// Optional drill-spacing minimums, authored through `hole_spacing` beside the complete values.
+pub const HOLE_FIELDS: &[&str] = &["hole_to_hole_nm", "hole_to_copper_nm"];
 /// Preferred upcoming dimensions are independent of hard bounds and existing authored copper.
 pub const PREFERENCE_FIELDS: &[&str] = &["preferred_track_width_nm", "preferred_via_diameter_nm", "preferred_via_drill_nm"];
 
@@ -133,6 +135,67 @@ impl Values {
     }
 }
 
+/// Optional drill-spacing minimums in integer nanometres. An unset rule is not checked, and an
+/// unset field is omitted when saved, so boards that never author one keep their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoleSpacing {
+    /// Minimum drill-edge to drill-edge distance between any two drilled holes, whatever
+    /// their nets. Overlapping or touching holes always violate it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_length")]
+    pub hole_to_hole_nm: Option<i64>,
+    /// Minimum drill-edge distance to copper of another net, or of no net, on every copper
+    /// layer the hole passes through.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_length")]
+    pub hole_to_copper_nm: Option<i64>,
+}
+
+/// An optional length is either omitted or an integer; explicit null is refused, so a stored
+/// record has one spelling for "unset".
+fn present_length<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
+
+/// A saved `hole_spacing` is either omitted or an object; explicit null is refused.
+fn present_spacing<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<HoleSpacing>, D::Error> {
+    HoleSpacing::deserialize(deserializer).map(Some)
+}
+
+impl HoleSpacing {
+    /// Whether neither rule is set, so nothing is checked, saved or reported.
+    pub fn is_empty(&self) -> bool {
+        self.hole_to_hole_nm.is_none() && self.hole_to_copper_nm.is_none()
+    }
+
+    /// Read one field by its schema name; unknown names read as unset.
+    pub fn get(&self, field: &str) -> Option<i64> {
+        match field {
+            "hole_to_hole_nm" => self.hole_to_hole_nm,
+            "hole_to_copper_nm" => self.hole_to_copper_nm,
+            _ => None,
+        }
+    }
+
+    /// Set one field by its schema name; unknown names change nothing.
+    pub fn set(&mut self, field: &str, value: Option<i64>) {
+        match field {
+            "hole_to_hole_nm" => self.hole_to_hole_nm = value,
+            "hole_to_copper_nm" => self.hole_to_copper_nm = value,
+            _ => {}
+        }
+    }
+
+    /// Each set minimum must be a board-range length; unset rules are always valid.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in [("Hole to hole", self.hole_to_hole_nm), ("Hole to copper", self.hole_to_copper_nm)] {
+            if let Some(value) = value {
+                length_in_range(name, value, 0, crate::schematic::MAX_CENTER_NM)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A stable board-default rule identity and explicitly versioned value vocabulary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,12 +206,22 @@ pub struct Settings {
     pub id: Uuid,
     /// Resolved or authored dimensions; preferences never substitute for hard bounds.
     pub values: Values,
+    /// Optional drill-spacing minimums, absent unless at least one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_spacing")]
+    pub hole_spacing: Option<HoleSpacing>,
 }
 impl Settings {
-    /// Unsupported versions, nil identities and contradictory dimensions are refused on load.
+    /// Unsupported versions, nil identities, contradictory dimensions and an empty or invalid
+    /// `hole_spacing` object are refused on load.
     pub fn validate(&self) -> Result<(), String> {
         if self.format != "pcbcraft-rules/1" || self.id.is_nil() {
             return Err("Unsupported board rule format or invalid rule identity.".into());
+        }
+        if let Some(spacing) = &self.hole_spacing {
+            if spacing.is_empty() {
+                return Err("Saved hole spacing must set at least one rule; omit it otherwise.".into());
+            }
+            spacing.validate()?;
         }
         self.values.validate()
     }
@@ -171,7 +244,11 @@ pub enum Source {
 pub struct Effective {
     /// Resolved or authored dimensions; preferences never substitute for hard bounds.
     pub values: Values,
-    /// One explicit source for each typed property, keyed by its stable schema field name.
+    /// Optional drill-spacing minimums; omitted when neither is set.
+    #[serde(skip_serializing_if = "HoleSpacing::is_empty")]
+    pub hole_spacing: HoleSpacing,
+    /// One explicit source for each typed property, keyed by its stable schema field name. An
+    /// unset hole-spacing rule has no source.
     pub sources: BTreeMap<String, Source>,
 }
 
@@ -184,17 +261,21 @@ impl<'a> BoardView<'a> {
     /// Resolve supported board defaults without allocation of identities or state changes.
     pub fn effective_rules(self) -> Effective {
         let (values, source) = self.authored_rules().map_or((Values::default(), Source::Builtin), |s| (s.values, Source::Board { rule: s.id }));
-        Effective { values, sources: LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).map(|name| ((*name).into(), source.clone())).collect() }
+        let hole_spacing = self.authored_rules().and_then(|s| s.hole_spacing).unwrap_or_default();
+        let set_holes = HOLE_FIELDS.iter().filter(|name| hole_spacing.get(name).is_some());
+        let sources = LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).map(|name| ((*name).into(), source.clone())).collect();
+        Effective { values, hole_spacing, sources }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only
     /// tighten. Legacy diagnostic thresholds retain coordinate-range validation without
     /// requiring a feasible routing configuration. Only an object of recognized limit fields
-    /// is accepted; saved intent and upcoming preferred dimensions never change.
+    /// is accepted; saved intent and upcoming preferred dimensions never change. The hole
+    /// minimums may enable a rule the board leaves unset; a saved one may only increase.
     pub fn resolve_rules(self, params: &Value) -> Result<Effective, CommandError> {
         let overrides =
             params.as_object().ok_or_else(|| CommandError::InvalidParams("Rule overrides must be an object of hard-limit fields.".into()))?;
-        if let Some(name) = overrides.keys().find(|name| !LIMIT_FIELDS.contains(&name.as_str())) {
+        if let Some(name) = overrides.keys().find(|name| !LIMIT_FIELDS.contains(&name.as_str()) && !HOLE_FIELDS.contains(&name.as_str())) {
             return Err(CommandError::InvalidParams(format!("Unknown rule override field: {name}")));
         }
         let mut effective = self.effective_rules();
@@ -210,6 +291,19 @@ impl<'a> BoardView<'a> {
                     return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
                 }
                 value[*name] = json!(n);
+                effective.sources.insert((*name).into(), Source::Request);
+            }
+        }
+        for name in HOLE_FIELDS {
+            if let Some(given) = params.get(*name) {
+                let n = given
+                    .as_i64()
+                    .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
+                    .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres from 0 to the board coordinate range")))?;
+                if effective.hole_spacing.get(name).is_some_and(|saved| n < saved) {
+                    return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
+                }
+                effective.hole_spacing.set(name, Some(n));
                 effective.sources.insert((*name).into(), Source::Request);
             }
         }
@@ -242,20 +336,40 @@ pub(crate) fn schema() -> Value {
     json!({"oneOf":[{"type":"null"},{"type":"object","properties":properties,"required":LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).collect::<Vec<_>>(),"additionalProperties":false}]})
 }
 
+/// Optional drill-spacing minimums beside `rules`; every field is optional and an omitted one
+/// is unchecked.
+pub(crate) fn hole_spacing_schema() -> Value {
+    let length = json!({"type":"integer","minimum":0,"maximum":crate::schematic::MAX_CENTER_NM});
+    let properties: BTreeMap<_, _> = HOLE_FIELDS.iter().map(|name| (*name, length.clone())).collect();
+    json!({"type":"object","properties":properties,"additionalProperties":false})
+}
+
 impl Session {
     /// Replace all board defaults in one revision-checked undo step, retaining an existing rule
-    /// UUID. Null removes intent; identical values and repeated resets do not advance history.
+    /// UUID. Null removes intent, including hole spacing; identical values and repeated resets
+    /// do not advance history. An omitted `hole_spacing` keeps the saved drill-spacing rules,
+    /// and a given one replaces both, an omitted field leaving that rule unchecked.
     pub(crate) fn set_rules(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
+        let spacing = match params.get("hole_spacing") {
+            None => None,
+            Some(value) => {
+                let spacing: HoleSpacing = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                spacing.validate().map_err(CommandError::InvalidParams)?;
+                Some(spacing)
+            }
+        };
         let next = if params["rules"].is_null() {
+            if spacing.is_some_and(|spacing| !spacing.is_empty()) {
+                return Err(CommandError::InvalidParams("Hole spacing needs board defaults; rules cannot be null.".into()));
+            }
             None
         } else {
             let values: Values = serde_json::from_value(params["rules"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
             values.validate().map_err(CommandError::InvalidParams)?;
-            if project.board.rules.as_ref().is_some_and(|settings| settings.values == values) {
-                return Ok(());
-            }
+            let saved = project.board.rules.as_ref().and_then(|settings| settings.hole_spacing);
+            let hole_spacing = spacing.map_or(saved, |spacing| (!spacing.is_empty()).then_some(spacing));
             Some(Settings {
                 format: "pcbcraft-rules/1".into(),
                 id: match &project.board.rules {
@@ -263,6 +377,7 @@ impl Session {
                     None => crate::fresh_id()?,
                 },
                 values,
+                hole_spacing,
             })
         };
         if project.board.rules == next {

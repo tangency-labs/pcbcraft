@@ -22,6 +22,11 @@
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata.
+- **Base BOM and placement files** from **Analyze → Reports → BOM** in both design workspaces
+  and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
+  BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
+  pick-and-place and board exclusions. The export is refused until Update PCB has applied
+  pending removals and package or pad-map changes.
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
@@ -36,8 +41,8 @@
 ## Remaining scope
 
 - The manifest does not identify a board revision. Third-party archives, slot plotting and release
-  comparison are outside this slice. Placement file and BOM export, assembly variants, assembly
-  drawings and a profile management UI remain open.
+  comparison are outside this slice. Assembly variants, assembly profiles in the placement file,
+  assembly drawings and a profile management UI remain open.
 
 ## Implementation notes
 

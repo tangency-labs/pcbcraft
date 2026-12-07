@@ -44,15 +44,27 @@ fn surface_config(macos: bool) -> eframe::egui_wgpu::SurfaceConfig {
     if macos { eframe::egui_wgpu::SurfaceConfig::HIGH_THROUGHPUT } else { eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY }
 }
 
-/// Configure the desktop window size, app-owned title bar and renderer surface.
+/// The name eframe has always stored settings under. Settings stay in this folder now that the
+/// window carries the desktop [`pcbcraft_app::APP_ID`], which eframe would otherwise use.
+const STORAGE_NAME: &str = "PCBCraft";
+
+/// Configure the desktop window size, app ID, icon, app-owned title bar and renderer surface.
+///
+/// The app ID matches the Linux desktop entry so task managers show its icon. Settings keep
+/// loading from the existing `STORAGE_NAME` folder; with no known data folder, eframe falls back
+/// to its own choice.
 fn native_options() -> eframe::NativeOptions {
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title(pcbcraft_app::APP_TITLE)
+        .with_app_id(pcbcraft_app::APP_ID)
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size(pcbcraft_app::MAIN_WINDOW_MIN_SIZE);
+    if let Some(icon) = pcbcraft_app::app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     eframe::NativeOptions {
-        viewport: desktop_window_chrome(
-            eframe::egui::ViewportBuilder::default()
-                .with_title(pcbcraft_app::APP_TITLE)
-                .with_inner_size([1280.0, 800.0])
-                .with_min_inner_size(pcbcraft_app::MAIN_WINDOW_MIN_SIZE),
-        ),
+        viewport: desktop_window_chrome(viewport),
+        persistence_path: eframe::storage_dir(STORAGE_NAME).map(|dir| dir.join("app.ron")),
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration::default().with_surface_config(surface_config(cfg!(target_os = "macos"))),
         ..Default::default()
     }
@@ -68,7 +80,7 @@ fn main() -> eframe::Result {
         }
     };
     eframe::run_native(
-        "PCBCraft",
+        STORAGE_NAME,
         native_options(),
         Box::new(move |cc| {
             // Configure the heap-owned app in place: by-value builder chains retain
@@ -185,5 +197,18 @@ mod surface_tests {
     fn native_options_use_the_platform_surface_config() {
         let expected = super::surface_config(cfg!(target_os = "macos"));
         assert_eq!(super::native_options().wgpu_options.surface, expected);
+    }
+}
+
+#[cfg(test)]
+mod window_identity_tests {
+    /// The main window carries the desktop entry's app ID and the PCBcraft icon, while settings
+    /// stay in the folder eframe used before the app ID was set.
+    #[test]
+    fn native_options_set_the_desktop_app_id_icon_and_settings_path() {
+        let options = super::native_options();
+        assert_eq!(options.viewport.app_id.as_deref(), Some("io.tangencylabs.pcbcraft"));
+        assert!(options.viewport.icon.is_some_and(|icon| icon.width == 256 && icon.height == 256));
+        assert_eq!(options.persistence_path, eframe::storage_dir(super::STORAGE_NAME).map(|dir| dir.join("app.ron")));
     }
 }

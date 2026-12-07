@@ -602,6 +602,10 @@ impl PcbApp {
         if workspace::ribbon_group(ui, "Cross-probe", &reveal).is_some() {
             self.views.reveal_highlight(self.views.active.id(), &self.session, self.preferences.selection_follow);
         }
+        workspace::ribbon_separator(ui);
+        if workspace::ribbon_group(ui, "Reports", &[self.bom_tool()]).is_some() {
+            self.export_bom(ui.ctx());
+        }
     }
 
     /// Expose setup and package review from the PCB Layout workspace.

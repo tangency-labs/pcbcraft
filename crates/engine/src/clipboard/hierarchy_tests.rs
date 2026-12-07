@@ -395,3 +395,127 @@ fn explicit_root_identity_is_independent_of_native_sheet_order() {
     data["root_sheet"] = json!(uuid::Uuid::nil());
     assert!(Fragment::from_text(&data.to_string()).is_err());
 }
+
+/// Hierarchical subtree paste checks the net-label limit per destination sheet rather than
+/// summing labels across unrelated sheets, and refuses an over-limit root sheet atomically
+/// without leaking duplicated child sheets or mutating revision and undo history.
+#[test]
+fn subtree_paste_enforces_net_label_limit_per_sheet() {
+    const MAX_LABELS: usize = crate::net_labels::MAX_LABELS;
+    const COLUMN: usize = 64;
+    let mut source = fixture();
+    let root = source.project().unwrap().sheet_target();
+    let child = source.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    apply(
+        &mut source,
+        crate::net_labels::ADD,
+        json!({"sheet":root.id(),"name":"ROOT_SIG","style":"local","x_nm":0,"y_nm":20*crate::schematic::GRID_NM}),
+    );
+    apply(
+        &mut source,
+        crate::net_labels::ADD,
+        json!({"sheet":child.id(),"name":"CHILD_SIG","style":"local","x_nm":0,"y_nm":20*crate::schematic::GRID_NM}),
+    );
+    let p = source.project().unwrap();
+    let copy_params = json!({
+        "items": {
+            "symbols": p.symbols().iter().map(|sym| sym.id()).collect::<Vec<_>>(),
+            "wires": p.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>(),
+            "net_labels": p.net_labels().iter().map(|label| label.object_id()).collect::<Vec<_>>(),
+        },
+        "objects": [format!("sheet-symbol-{}", p.subsheets[0].id)],
+        "sheet": root.id(),
+        "expected_revision": source.revision(),
+    });
+    let subtree = source.execute(COPY, &copy_params).unwrap()["clipboard"].as_str().unwrap().to_owned();
+
+    let mut target = Session::default();
+    target.apply("project.new", &json!({"name":"Hierarchy label cap"})).unwrap();
+    let dest_main = target.project().unwrap().sheet_target();
+    apply(&mut target, crate::sheets::CREATE_SHEET, json!({"name":"Filler"}));
+    let filler = target.project().unwrap().sheets().find(|sheet| sheet.name == "Filler").unwrap().target;
+    for index in 0..COLUMN {
+        apply(
+            &mut target,
+            crate::net_labels::ADD,
+            json!({
+                "sheet": filler.id(),
+                "name": format!("F{index}"),
+                "style": "local",
+                "x_nm": 0,
+                "y_nm": index as i64 * 2 * crate::schematic::GRID_NM,
+            }),
+        );
+    }
+    let filler_labels: Vec<_> = target.project().unwrap().for_sheet(filler).unwrap().net_labels().iter().map(|label| label.object_id()).collect();
+    let sel_64 = Selection { net_labels: filler_labels.iter().cloned().collect(), ..Selection::default() };
+    let sel_63 = Selection { net_labels: filler_labels[..COLUMN - 1].iter().cloned().collect(), ..Selection::default() };
+    let col_64 = target.execute(COPY, &json!({"sheet":filler.id(),"items":sel_64,"expected_revision":target.revision()})).unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let col_63 = target.execute(COPY, &json!({"sheet":filler.id(),"items":sel_63,"expected_revision":target.revision()})).unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for column in 1..MAX_LABELS / COLUMN {
+        apply(
+            &mut target,
+            PASTE,
+            json!({
+                "sheet": filler.id(),
+                "text": col_64,
+                "x_nm": column as i64 * 5 * crate::schematic::GRID_NM,
+                "y_nm": 0,
+                "net_name_suffix": format!("_{column}"),
+            }),
+        );
+    }
+    for column in 0..(MAX_LABELS / COLUMN - 1) {
+        apply(
+            &mut target,
+            PASTE,
+            json!({
+                "sheet": dest_main.id(),
+                "text": col_64,
+                "x_nm": column as i64 * 5 * crate::schematic::GRID_NM,
+                "y_nm": 0,
+                "net_name_suffix": format!("_m{column}"),
+            }),
+        );
+    }
+    apply(
+        &mut target,
+        PASTE,
+        json!({
+            "sheet": dest_main.id(),
+            "text": col_63,
+            "x_nm": 15 * crate::schematic::GRID_NM,
+            "y_nm": 0,
+            "net_name_suffix": "_m3",
+        }),
+    );
+    assert_eq!(target.project().unwrap().for_sheet(filler).unwrap().net_labels().len(), MAX_LABELS);
+    assert_eq!(target.project().unwrap().for_sheet(dest_main).unwrap().net_labels().len(), MAX_LABELS - 1);
+
+    // Subtree adds 1 root label (reaching 256 on Main) and 1 child label on duplicated Power.
+    let subtree_params = paste(&target, &subtree, dest_main);
+    apply(&mut target, PASTE, subtree_params);
+    let after = target.snapshot().unwrap();
+    assert_eq!(after.for_sheet(dest_main).unwrap().net_labels().len(), MAX_LABELS);
+    assert_eq!(after.for_sheet(filler).unwrap().net_labels().len(), MAX_LABELS);
+    assert_eq!(after.sheets.len(), 4);
+    let duplicated_power = after.sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    assert_eq!(after.for_sheet(duplicated_power).unwrap().net_labels().len(), 1);
+    let docs = encode_documents(after.clone()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+
+    // A second subtree paste onto the now-full root sheet fails atomically without adding sheets.
+    let revision_before = target.revision();
+    let history_before = (target.undo.len(), target.redo.len());
+    let err = target.apply(PASTE, &paste(&target, &subtree, dest_main)).unwrap_err();
+    assert!(matches!(err, crate::CommandError::CapExceeded(ref reason) if reason == "pasted objects exceed project limits"));
+    assert!(Arc::ptr_eq(&after, &target.snapshot().unwrap()));
+    assert_eq!(target.revision(), revision_before);
+    assert_eq!((target.undo.len(), target.redo.len()), history_before);
+}

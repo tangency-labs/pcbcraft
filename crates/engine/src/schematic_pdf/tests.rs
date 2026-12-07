@@ -851,6 +851,76 @@ fn objects_text(bytes: &[u8]) -> String {
     extract(&objects(bytes), 3)
 }
 
+/// Follow page font references to self-contained Type 3 subsets. Each code has an embedded
+/// drawing program and a Unicode mapping, with no need for a reader's installed fonts.
+fn embedded_fonts(objects: &[&str], page: usize) -> Vec<usize> {
+    let resources = objects[page - 1].split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
+    let words: Vec<_> = resources.split_whitespace().collect();
+    assert_eq!(words.len() % 4, 0);
+    words
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|r| {
+            assert_eq!(r[2..], ["0", "R"]);
+            let id: usize = r[1].parse().unwrap();
+            let font = objects[id - 1];
+            assert!(font.starts_with("<< /Type /Font /Subtype /Type3 "));
+            let last: usize = font.split_once("/LastChar ").unwrap().1.split_whitespace().next().unwrap().parse().unwrap();
+            let programs = font.split_once("/CharProcs << ").unwrap().1.split_once(">>").unwrap().0;
+            let map = reference(font, "/ToUnicode ").unwrap();
+            let cmap = objects[map - 1];
+            assert!(cmap.contains("begincmap"));
+            for code in 1..=last {
+                let program = reference(programs, &format!("/g{code} ")).unwrap();
+                assert!(objects[program - 1].contains(" d1\n"));
+                assert!(cmap.contains(&format!("\n<{code:02X}> <")));
+            }
+            id
+        })
+        .collect()
+}
+
+/// Ordinary project output keeps all page text self-contained, including non-ASCII text
+/// resolved from the command-built fixture's frame parameters.
+#[test]
+fn ordinary_pdf_embeds_searchable_regular_text() {
+    let (session, target) = fixture();
+    let project = session.project().unwrap();
+    let bytes = export_project(project).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(pages.len(), 2);
+    for &page in &pages {
+        assert!(!embedded_fonts(&objects, page).is_empty());
+    }
+    let labels = extract(&objects, pages[1]);
+    assert!(labels.lines().any(|line| line == "Révision (B)"));
+    let bytes = export(project, target).unwrap();
+    assert!(!embedded_fonts(&self::objects(&bytes), 3).is_empty());
+}
+
+/// Identical glyph-code orders share an indirect font object; reversed code orders are
+/// not aliased, even though both subsets draw the same glyphs.
+#[test]
+fn identical_codebooks_share_embedded_objects() {
+    let mut document = pdf::Document::new();
+    for text in ["Aµ", "Aµ", "µA"] {
+        let mut page = pdf::Page::new([80., 60.]);
+        page.text([15., 15.], 4., 0., TextAlign::Start, text).unwrap();
+        document.add_page(page);
+    }
+    let bytes = document.finish(&[]).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let fonts: Vec<_> = pages.iter().map(|&page| embedded_fonts(&objects, page)).collect();
+    assert_eq!(fonts[0], fonts[1]);
+    assert_ne!(fonts[1], fonts[2]);
+    for (page, text) in pages.into_iter().zip(["Aµ", "Aµ", "µA"]) {
+        assert_eq!(extract(&objects, page).trim_end(), text);
+    }
+}
+
 /// Lettering over a Solid rectangle is printed black, then again in white clipped to the
 /// rectangle, so exactly the glyphs on the fill turn white; both fill and stroke colour are
 /// set because viewers paint Type 3 glyphs with either (#732).
@@ -888,4 +958,59 @@ fn lettering_on_a_solid_fill_prints_white() {
     assert!(!base.contains("1 g 1 G"), "{ink}");
     assert!(clips[2].starts_with("1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
     assert!(clips[3].starts_with("BT\n"), "black lettering across the covering Background: {ink}");
+}
+
+/// Each sheet pin draws its stub into the box from the edge it sits on, and its name past the
+/// stub inside the box, whichever edge the pin was moved to and whatever its label direction.
+#[test]
+fn sheet_pins_draw_into_the_box_from_their_own_edge() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::hierarchy::CREATE_CHILD, json!({"sheet":main.id(),"name":"Child","x_nm":40*GRID_NM,"y_nm":30*GRID_NM}));
+    let child = session.project().unwrap().sheets().last().unwrap().target;
+    let names = ["LEFT_IN", "RIGHT_IN", "TOP_IN", "BOTTOM_OUT"];
+    for (index, name) in names.into_iter().enumerate() {
+        let direction = if index == 3 { "output" } else { "input" };
+        let y = (10 + 4 * index as i64) * GRID_NM;
+        apply(&mut session, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"direction":direction,"x_nm":10*GRID_NM,"y_nm":y}));
+    }
+    let project = session.project().unwrap().for_sheet(main).unwrap();
+    let block = project.sheet_symbols()[0].clone();
+    let size = project.sheet_symbol_size(&block);
+    let (x, y, w, h) = (block.at.x_nm, block.at.y_nm, size.x_nm, size.y_nm);
+    let ids: Vec<_> = project.sheet_pins(&block).map(|pin| (pin.label.name.clone(), pin.label.id)).collect();
+    // Edge point and the inward stub direction for each pin; the bottom pin sits near the right corner.
+    let targets = [(x, y + 2 * GRID_NM, 1, 0), (x + w, y + 2 * GRID_NM, -1, 0), (x + 2 * GRID_NM, y, 0, 1), (x + w - 2 * GRID_NM, y + h, 0, -1)];
+    for (name, (px, py, _, _)) in names.into_iter().zip(targets) {
+        let pin = ids.iter().find(|(n, _)| n == name).unwrap().1;
+        apply(
+            &mut session,
+            crate::hierarchy::MOVE_SHEET_PIN,
+            json!({"sheet":main.id(),"id":format!("sheet-symbol-{}",block.id),"pin":format!("label-{pin}"),"x_nm":px,"y_nm":py}),
+        );
+    }
+    let project = session.project().unwrap().for_sheet(main).unwrap();
+    let [top_left, bottom_right] = project.page().unwrap().corners();
+    let page = |px: i64, py: i64| ((px - top_left.x_nm) as f64 * PT_PER_NM, (bottom_right.y_nm - py) as f64 * PT_PER_NM);
+    let bytes = export(&project, main).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let ink = objects[reference(objects[pages[0] - 1], "/Contents ").unwrap() - 1];
+    let runs = runs(&objects, pages[0]);
+    let (left, top) = page(x, y);
+    let (right, bottom) = page(x + w, y + h);
+    for (name, (px, py, ix, iy)) in names.into_iter().zip(targets) {
+        let (a, b) = (page(px, py), page(px + ix * GRID_NM, py + iy * GRID_NM));
+        let stub = format!("{:.5} {:.5} m\n{:.5} {:.5} l\nS\n", a.0, a.1, b.0, b.1);
+        assert!(ink.contains(&stub), "{name} stub does not run into the box from its edge");
+        let (_, [tx, ty]) = runs.iter().find(|(text, _)| text == name).unwrap();
+        assert!(*tx > left && *tx < right && *ty > bottom && *ty < top, "{name} text is outside the box");
+        match (ix, iy) {
+            (1, 0) => assert!(*tx >= b.0, "{name} text overlaps its stub"),
+            (-1, 0) => assert!(*tx < b.0, "{name} text overlaps its stub"),
+            (0, 1) => assert!(*ty < b.1 && *tx >= b.0, "{name} text is not below its stub, toward the far side"),
+            _ => assert!(*ty > b.1 && *tx < b.0, "{name} text is not above its stub, toward the far side"),
+        }
+    }
 }

@@ -313,7 +313,7 @@ fn hierarchical_label_anchor_starts_wiring_and_ribbon_moves_the_selected_label()
 }
 
 /// Build original geometry through commands and clear floating panels for coordinate gestures.
-fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
+pub(super) fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
     let mut h = hierarchy_harness(width);
     let revision = h.state().session.revision();
     h.state_mut().run(engine::CREATE_CHILD, &json!({"name":"Power","x_nm":0,"y_nm":0,"expected_revision":revision}));
@@ -324,7 +324,7 @@ fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
 }
 
 /// Project model points using this pane's current camera and actual canvas rectangle.
-fn screen(h: &Harness<'_, PcbApp>, point: Point) -> egui::Pos2 {
+pub(super) fn screen(h: &Harness<'_, PcbApp>, point: Point) -> egui::Pos2 {
     h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect())
 }
 
@@ -504,4 +504,369 @@ fn a_reopened_label_form_takes_its_direction_pick() {
     let project = h.state().views.active.snapshot(&h.state().session).unwrap();
     let label = &project.hierarchical_labels()[0];
     assert_eq!((label.name.as_str(), format!("{:?}", label.direction).as_str()), ("ENABLE", "Bidirectional"));
+}
+
+/// A sheet with output pin `OUT` (right edge, 4 grid down) wired to a free point at (28, 4) grid.
+/// Returns the pin's label ID.
+pub(super) fn wired_sheet_pin(h: &mut Harness<'_, PcbApp>) -> u64 {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let child = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(engine::ADD_LABEL, &json!({"sheet":child.id(),"name":"OUT","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let p = h.state().session.project().unwrap();
+    let pin = p.sheet_pins(&p.sheet_symbols()[0]).next().unwrap().label.id;
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::DRAW_WIRE,
+        &json!({"from":end.inspect(),"to":{"x_nm":28*grid,"y_nm":4*grid},"bends":[],"auto_heal":false,"expected_revision":revision}),
+    );
+    h.run();
+    pin
+}
+
+/// Dragging a sheet pin slides it onto another edge with a live wire preview; the release
+/// commits one undo step. The live MCP test compares it with `schematic.move_sheet_pin`.
+#[test]
+fn dragging_a_sheet_pin_moves_it_and_its_wire() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let before = h.state().session.snapshot().unwrap();
+    let from = screen(&h, Point { x_nm: 16 * grid, y_nm: 4 * grid });
+    // Below the box: the pin follows to the nearest point of the bottom edge.
+    let to = screen(&h, Point { x_nm: 10 * grid, y_nm: 13 * grid });
+    h.drag_at(from);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::SheetGesture { .. })));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    let preview_pin = screen(&h, Point { x_nm: 10 * grid, y_nm: 10 * grid });
+    assert!(
+        h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.points[0].distance(preview_pin) < 0.1)),
+        "wire preview must start at the moved pin"
+    );
+    h.drop_at(to);
+    h.run();
+    let moved = h.state().session.snapshot().unwrap();
+    assert_eq!(moved.endpoint_position(end), Some(Point { x_nm: 10 * grid, y_nm: 10 * grid }));
+    assert_eq!(moved.wires()[0].endpoints()[0], end);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// The pin that grew an automatic box can be dragged onto the bottom edge: the release places
+/// it on the box the preview keeps, not on the smaller box its old slot no longer grows.
+#[test]
+fn the_pin_that_grew_the_box_drops_on_its_bottom_edge() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let child = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    for (index, name) in ["A", "B", "C", "D", "E"].into_iter().enumerate() {
+        let revision = h.state().session.revision();
+        let y = index as i64 * grid;
+        h.state_mut()
+            .run(engine::ADD_LABEL, &json!({"sheet":child.id(),"name":name,"direction":"input","x_nm":0,"y_nm":y,"expected_revision":revision}));
+    }
+    h.run();
+    let p = h.state().session.project().unwrap();
+    let block = p.sheet_symbols()[0].clone();
+    let size = p.sheet_symbol_size(&block);
+    let (pin, from) = p.sheet_pins(&block).max_by_key(|pin| pin.at.y_nm).map(|pin| (pin.label.id, pin.at)).unwrap();
+    assert!(block.size.is_none() && from.y_nm + 2 * grid >= size.y_nm, "the lowest pin grows the box: {from:?} in {size:?}");
+    let target = Point { x_nm: 4 * grid, y_nm: size.y_nm };
+    let to = screen(&h, target);
+    h.drag_at(screen(&h, from));
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.drop_at(to);
+    h.run();
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(target));
+}
+
+/// Zoomed out, neighbouring pins' hit areas overlap: a click on a pin's stub selects that pin,
+/// not the one beside it.
+#[test]
+fn zoomed_out_a_click_selects_the_nearest_sheet_pin() {
+    let mut h = movable_sheet(1400.);
+    let child = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    for (index, name) in ["O1", "O2"].into_iter().enumerate() {
+        let revision = h.state().session.revision();
+        let y = index as i64 * grid;
+        h.state_mut()
+            .run(engine::ADD_LABEL, &json!({"sheet":child.id(),"name":name,"direction":"output","x_nm":0,"y_nm":y,"expected_revision":revision}));
+    }
+    h.state_mut().views.active.camera.set_zoom(6.0 / pcbcraft_chrome::theme::SCHEMATIC_GRID_SPACING);
+    h.run();
+    let p = h.state().session.project().unwrap();
+    let mut pins: Vec<_> = p.sheet_pins(&p.sheet_symbols()[0]).map(|pin| (pin.at, pin.label.id)).collect();
+    pins.sort_by_key(|(at, _)| at.y_nm);
+    let (second_at, second) = pins[1];
+    let gap = screen(&h, second_at).y - screen(&h, pins[0].0).y;
+    assert!(gap < pcbcraft_chrome::theme::SCHEMATIC_PIN_HIT_RADIUS, "hit areas overlap: {gap}");
+    let stub = screen(&h, second_at) - egui::vec2(3.5, 0.);
+    point_click(&mut h, stub);
+    h.run();
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, second)));
+}
+
+/// Esc during a pin drag leaves the document untouched; hovering a pin and pressing M picks it
+/// up, and a click places it.
+#[test]
+fn a_sheet_pin_drag_cancels_with_escape_and_m_picks_it_up() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let before = h.state().session.snapshot().unwrap();
+    let from = screen(&h, Point { x_nm: 16 * grid, y_nm: 4 * grid });
+    let to = screen(&h, Point { x_nm: 16 * grid, y_nm: 7 * grid });
+    h.drag_at(from);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    h.drop_at(to);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    // Just outside the outline, still on the pin.
+    h.hover_at(from + egui::vec2(3., 0.));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::SheetGesture { .. })));
+    let top = screen(&h, Point { x_nm: 6 * grid, y_nm: -2 * grid });
+    point_click(&mut h, top);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 6 * grid, y_nm: 0 }));
+}
+
+/// A point on the visible name of the `OUT` pin from [`wired_sheet_pin`], inside the box.
+fn sheet_pin_name(h: &Harness<'_, PcbApp>) -> egui::Pos2 {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    screen(h, Point { x_nm: 16 * grid - 3 * grid / 2, y_nm: 4 * grid })
+}
+
+/// A click on a sheet pin's name selects that pin, as a click on a part selects the part: no
+/// wire starts, the document is unchanged, and the editor inspection reports the pin.
+#[test]
+fn clicking_a_sheet_pin_name_selects_the_pin() {
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let before = h.state().session.snapshot().unwrap();
+    let name = sheet_pin_name(&h);
+    point_click(&mut h, name);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none(), "{:?}", h.state().views.active.schematic.tool.as_ref().map(std::mem::discriminant));
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, pin)));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    let view = &crate::window_commands::inspect_editor(h.state())["views"][0];
+    assert_eq!(view["selected_hierarchy"], json!({"kind":"sheet_pin","id":format!("label-{pin}")}));
+}
+
+/// A drag that starts on a sheet pin's name moves the pin along the outline; the sheet stays.
+#[test]
+fn dragging_a_sheet_pin_by_its_name_moves_the_pin_not_the_sheet() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let at = h.state().session.project().unwrap().sheet_symbols()[0].at;
+    let to = screen(&h, Point { x_nm: 6 * grid, y_nm: -2 * grid });
+    let name = sheet_pin_name(&h);
+    h.drag_at(name);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.drop_at(to);
+    h.run();
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.sheet_symbols()[0].at, at);
+    assert_eq!(project.endpoint_position(end), Some(Point { x_nm: 6 * grid, y_nm: 0 }));
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, pin)));
+}
+
+/// Wiring from an unwired sheet pin works as from a symbol pin end: a click on the pin's end, or
+/// just outside the box beside it, starts a wire there.
+#[test]
+fn a_click_on_a_sheet_pin_end_still_starts_a_wire() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    wired_sheet_pin(&mut h);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(h.state().session.project().unwrap().wires().is_empty());
+    let end = screen(&h, Point { x_nm: 16 * grid, y_nm: 4 * grid });
+    for at in [end, end + egui::vec2(6., 0.)] {
+        point_click(&mut h, at);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(_), .. })), "click at {at:?}");
+        assert!(h.state().views.active.schematic.selected_hierarchy.is_none());
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press(Key::Escape);
+        h.run();
+    }
+}
+
+/// A selected sheet pin moves with M, G or the ribbon's Move from anywhere; Delete and Cut leave
+/// it, and its child sheet's label, in place.
+#[test]
+fn a_selected_sheet_pin_moves_with_m_or_g_and_ignores_delete_and_cut() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let name = sheet_pin_name(&h);
+    point_click(&mut h, name);
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let away = screen(&h, Point { x_nm: 30 * grid, y_nm: 20 * grid });
+    h.hover_at(away);
+    h.run();
+    h.key_press(Key::Delete);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "Delete");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::X);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "Cut");
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, pin)));
+    assert!(h.get_by_label("Copy selected items").accesskit_node().is_disabled(), "a pin alone has nothing to copy");
+    h.key_press(Key::G);
+    h.run();
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(Tool::SheetGesture { drag, .. }) if drag.pin == Some(pin)), "G away from the pin");
+    h.key_press(Key::Escape);
+    h.run();
+    click(&mut h, "Move selected object (M)");
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(Tool::SheetGesture { drag, .. }) if drag.pin == Some(pin)));
+    let to = screen(&h, Point { x_nm: 16 * grid, y_nm: 8 * grid });
+    point_click(&mut h, to);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 16 * grid, y_nm: 8 * grid }));
+}
+
+/// The wire cursor shows only where a click starts a wire: on an unwired sheet pin's end, not
+/// on its stub inside the box, where a click selects the pin.
+#[test]
+fn the_wire_cursor_shows_only_at_a_sheet_pin_end() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    wired_sheet_pin(&mut h);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    let end = screen(&h, Point { x_nm: 16 * grid, y_nm: 4 * grid });
+    let step = screen(&h, Point { x_nm: 17 * grid, y_nm: 4 * grid }).x - end.x;
+    let stub = end - egui::vec2(0.4 * step, 0.);
+    assert!(
+        0.4 * step > pcbcraft_chrome::theme::SCHEMATIC_PIN_RADIUS && 0.4 * step < pcbcraft_chrome::theme::SCHEMATIC_PIN_HIT_RADIUS,
+        "step {step}"
+    );
+    let mut cursor = |at| {
+        h.hover_at(at);
+        h.run();
+        h.output().platform_output.cursor_icon
+    };
+    assert_eq!(cursor(end), egui::CursorIcon::None, "wire cursor at the pin end");
+    assert_ne!(cursor(stub), egui::CursorIcon::None, "no wire cursor on the stub");
+}
+
+/// A sheet pin's context menu offers Move, which picks the pin up for a click, and no
+/// clipboard rows: copying a pin would copy its child sheet's label.
+#[test]
+fn a_sheet_pin_context_menu_moves_the_pin() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let name = sheet_pin_name(&h);
+    crate::tests::tool_modes::right_click(&mut h, name);
+    assert!(h.query_by_label("Copy").is_none_or(|copy| !copy.rect().intersects(egui::Rect::from_center_size(name, egui::vec2(400., 400.)))));
+    h.get_by_label("Move").click();
+    h.run();
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(Tool::SheetGesture { drag, .. }) if drag.pin == Some(pin)));
+    let to = screen(&h, Point { x_nm: 16 * grid, y_nm: 8 * grid });
+    point_click(&mut h, to);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 16 * grid, y_nm: 8 * grid }));
+}
+
+/// A drag that starts on a hierarchical label moves it, as a net label: no M key, and the
+/// release places it where the pointer is, keeping the grab offset.
+#[test]
+fn dragging_a_hierarchical_label_moves_it_without_m() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_LABEL, &json!({"name":"Fan Power","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let label = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+    let text = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
+    let to = screen(&h, Point { x_nm: 7 * grid, y_nm: 4 * grid });
+    h.drag_at(text);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.drop_at(to);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    let moved = &h.state().session.project().unwrap().hierarchical_labels()[0];
+    assert_eq!((moved.id, moved.at), (label, Point { x_nm: 4 * grid, y_nm: 4 * grid }));
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, label)));
+    // A drag from the label's anchor belongs to its wire end: the label stays.
+    let (anchor, away) = (screen(&h, Point { x_nm: 4 * grid, y_nm: 4 * grid }), screen(&h, Point { x_nm: 9 * grid, y_nm: 8 * grid }));
+    h.drag_at(anchor);
+    h.run();
+    h.hover_at(away);
+    h.run();
+    h.drop_at(away);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 4 * grid, y_nm: 4 * grid });
+}
+
+/// Focus loss or disabled input during a hierarchical label drag cancels it, so the release
+/// after focus or input returns cannot drop the label.
+#[test]
+fn a_hierarchical_label_drag_cancels_on_focus_loss_or_disabled_input() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    for mode in ["focus", "dialog", "popup"] {
+        let mut h = hierarchy_harness(1400.);
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_LABEL, &json!({"name":"Fan Power","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}));
+        h.run();
+        let before = h.state().session.snapshot().unwrap();
+        let text = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
+        let to = screen(&h, Point { x_nm: 7 * grid, y_nm: 4 * grid });
+        h.drag_at(text);
+        h.run();
+        h.hover_at(to);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Hierarchy { held: true, .. })), "{mode}");
+        let popup = egui::Id::unique("label drag host popup");
+        match mode {
+            "focus" => h.event(egui::Event::WindowFocused(false)),
+            "dialog" => h.state_mut().dialog = Dialog::About,
+            _ => egui::Popup::open_id(&h.ctx, popup),
+        }
+        h.run();
+        match mode {
+            "focus" => h.event(egui::Event::WindowFocused(true)),
+            "dialog" => h.state_mut().dialog = Dialog::None,
+            _ => egui::Popup::close_id(&h.ctx, popup),
+        }
+        h.run();
+        h.drop_at(to);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none(), "{mode}");
+        assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "{mode}");
+        assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 0, y_nm: 0 }, "{mode}");
+    }
 }

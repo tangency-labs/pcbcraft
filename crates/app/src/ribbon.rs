@@ -177,7 +177,7 @@ const ANALYZE: &[Group] = &[
         title: "Reports",
         tools: &[
             tool(Action::Components, "Fields", Icon::Bom, "Review and edit component fields in a table", ""),
-            tool(Action::Bom, "BOM", Icon::Bom, "Bill of materials generation is not available yet.", ""),
+            tool(Action::Bom, "BOM", Icon::Bom, crate::assembly_export::BOM_DESCRIPTION, ""),
         ],
         extras: &[tool(Action::Variants, "Variants", Icon::Bom, "Assembly variants are not available yet.", "")],
     },
@@ -217,6 +217,7 @@ impl Action {
             Self::NoConnect
                 | Self::Erc
                 | Self::Components
+                | Self::Bom
                 | Self::Rules
                 | Self::Ground
                 | Self::Label
@@ -260,10 +261,13 @@ impl Action {
         let schematic = app.views.active.workspace == Workspace::Schematic && !app.views.active.unavailable();
         match self {
             Self::Copy | Self::Cut | Self::Duplicate => {
-                project && schematic && (!app.views.active.schematic.selection.is_empty() || app.views.active.schematic.selected_hierarchy.is_some())
+                // A sheet pin alone gives the clipboard nothing (see `schematic_clipboard_objects`).
+                let hierarchy = app.views.active.schematic.selected_hierarchy.is_some_and(|(kind, _)| kind != crate::hierarchy::Kind::SheetPin);
+                project && schematic && (!app.views.active.schematic.selection.is_empty() || hierarchy)
             }
             Self::Paste | Self::PasteOptions => project && schematic,
             Self::Sources => true,
+            Self::Bom => app.bom_export_enabled(),
             Self::Updates => project,
             Self::Rules => project && app.views.active.input(&app.session).is_some(),
             Self::Sync => project && app.views.active.input(&app.session).is_some(),
@@ -416,6 +420,7 @@ impl PcbApp {
             Action::NoConnect => self.begin_no_connect(),
             Action::Erc => self.run_erc(),
             Action::Components => self.open_component_table(),
+            Action::Bom => self.export_bom(ctx),
             Action::Move | Action::Rotate => {
                 if action == Action::Move
                     && let Some((kind, id)) = self.views.active.schematic.selected_hierarchy

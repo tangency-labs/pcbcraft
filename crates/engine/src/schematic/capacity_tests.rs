@@ -229,6 +229,149 @@ fn sheet_at_the_net_label_limit_saves_and_reloads() {
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
 }
 
+/// Pasting net labels onto another sheet checks the per-sheet label cap on the addressed sheet,
+/// not the sum across sheets. Pasting zero-label items onto a full sheet also succeeds, preview
+/// matches apply on both sides of the boundary, and an over-limit paste leaves state unchanged.
+#[test]
+fn multi_sheet_paste_enforces_net_label_limit_per_sheet() {
+    assert_eq!(MAX_LABELS, 256);
+    const COLUMN: usize = 64;
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Multi-sheet label paste"})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    for index in 0..COLUMN {
+        let params = json!({
+            "sheet": main.id(),
+            "name": format!("N{index}"),
+            "style": "local",
+            "x_nm": 0,
+            "y_nm": index as i64 * 2 * GRID_NM,
+            "expected_revision": session.revision(),
+        });
+        session.apply(net_labels::ADD, &params).unwrap();
+    }
+    let project = session.project().unwrap();
+    let all_column = Selection { net_labels: project.net_labels().iter().map(|label| label.object_id()).collect(), ..Selection::default() };
+    let one_label = Selection { net_labels: [project.net_labels()[0].object_id()].into(), ..Selection::default() };
+    let text_column =
+        session.execute(clipboard::COPY, &json!({"sheet":main.id(),"items":all_column,"expected_revision":session.revision()})).unwrap()["clipboard"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let text_one =
+        session.execute(clipboard::COPY, &json!({"sheet":main.id(),"items":one_label,"expected_revision":session.revision()})).unwrap()["clipboard"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    for column in 1..MAX_LABELS / COLUMN {
+        let params = json!({
+            "sheet": main.id(),
+            "text": text_column,
+            "x_nm": column as i64 * 5 * GRID_NM,
+            "y_nm": 0,
+            "net_name_suffix": format!("_{column}"),
+            "expected_revision": session.revision(),
+        });
+        session.apply(clipboard::PASTE, &params).unwrap();
+    }
+    assert_eq!(session.project().unwrap().for_sheet(main).unwrap().net_labels().len(), MAX_LABELS);
+
+    session.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
+    let second = session.project().unwrap().sheets().nth(1).unwrap().target;
+    for column in 0..(MAX_LABELS / COLUMN - 1) {
+        let params = json!({
+            "sheet": second.id(),
+            "text": text_column,
+            "x_nm": column as i64 * 5 * GRID_NM,
+            "y_nm": 0,
+            "net_name_suffix": format!("_s2_{column}"),
+            "expected_revision": session.revision(),
+        });
+        session.apply(clipboard::PASTE, &params).unwrap();
+    }
+    assert_eq!(session.project().unwrap().for_sheet(second).unwrap().net_labels().len(), MAX_LABELS - COLUMN);
+
+    // Preview and apply agree when the final column fills Second to MAX_LABELS (project total 512).
+    let before_fill = session.snapshot().unwrap();
+    let frag_column = clipboard::Fragment::from_text(&text_column).unwrap();
+    let options = clipboard::PasteOptions { net_name_suffix: "_s2_last".to_owned(), ..clipboard::PasteOptions::default() };
+    let preview = frag_column.preview(&before_fill.for_sheet(second).unwrap(), session.next_object_id().unwrap(), &options).unwrap();
+    let previewed = preview.at(Point { x_nm: 15 * GRID_NM, y_nm: 0 }, 0).unwrap();
+    assert_eq!(previewed.for_sheet(second).unwrap().net_labels().len(), MAX_LABELS);
+
+    let params = json!({
+        "sheet": second.id(),
+        "text": text_column,
+        "x_nm": 15 * GRID_NM,
+        "y_nm": 0,
+        "net_name_suffix": "_s2_last",
+        "expected_revision": session.revision(),
+    });
+    session.apply(clipboard::PASTE, &params).unwrap();
+    let full = session.snapshot().unwrap();
+    assert_eq!(full.for_sheet(main).unwrap().net_labels().len(), MAX_LABELS);
+    assert_eq!(full.for_sheet(second).unwrap().net_labels().len(), MAX_LABELS);
+    let documents = encode_documents(full.clone()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
+
+    // Undo and redo round-trip the multi-sheet paste cleanly.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().for_sheet(second).unwrap().net_labels().len(), MAX_LABELS - COLUMN);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().for_sheet(second).unwrap().net_labels().len(), MAX_LABELS);
+
+    // Pasting a zero-label symbol onto a full 256-label sheet still succeeds when total labels > 256.
+    let mut part_source = Session::default();
+    part_source.apply("project.new", &json!({"name":"Single resistor"})).unwrap();
+    part_source.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":part_source.revision()})).unwrap();
+    let resistor_sel = Selection::one_symbol(part_source.project().unwrap().symbols()[0].id());
+    let text_resistor =
+        part_source.execute(clipboard::COPY, &json!({"items":resistor_sel,"expected_revision":part_source.revision()})).unwrap()["clipboard"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let frag_resistor = clipboard::Fragment::from_text(&text_resistor).unwrap();
+    frag_resistor
+        .preview(&session.snapshot().unwrap().for_sheet(second).unwrap(), session.next_object_id().unwrap(), &clipboard::PasteOptions::default())
+        .unwrap();
+    session
+        .apply(
+            clipboard::PASTE,
+            &json!({"sheet":second.id(),"text":text_resistor,"x_nm":-20 * GRID_NM,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    assert_eq!(session.project().unwrap().for_sheet(second).unwrap().symbols().len(), 1);
+    assert_eq!(session.project().unwrap().for_sheet(second).unwrap().net_labels().len(), MAX_LABELS);
+
+    // Adding one more label onto either full sheet is refused by both preview and paste without mutating state.
+    let before = session.snapshot().unwrap();
+    let revision_before = session.revision();
+    let history_before = (session.undo.len(), session.redo.len());
+    let frag_one = clipboard::Fragment::from_text(&text_one).unwrap();
+    for target in [main, second] {
+        let preview_err = frag_one
+            .preview(&before.for_sheet(target).unwrap(), session.next_object_id().unwrap(), &clipboard::PasteOptions::default())
+            .expect_err("preview over per-sheet limit should fail");
+        assert!(matches!(preview_err, crate::CommandError::CapExceeded(ref reason) if reason == "pasted objects exceed project limits"));
+        let paste_err = session
+            .apply(
+                clipboard::PASTE,
+                &json!({"sheet":target.id(),"text":text_one,"x_nm":-20 * GRID_NM,"y_nm":20 * GRID_NM,"expected_revision":revision_before}),
+            )
+            .unwrap_err();
+        assert!(matches!(paste_err, crate::CommandError::CapExceeded(ref reason) if reason == "pasted objects exceed project limits"));
+    }
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision_before);
+    assert_eq!((session.undo.len(), session.redo.len()), history_before);
+
+    // A fresh third sheet can still receive pasted labels.
+    session.apply(CREATE_SHEET, &json!({"name":"Third","expected_revision":session.revision()})).unwrap();
+    let third = session.project().unwrap().sheets().nth(2).unwrap().target;
+    session.apply(clipboard::PASTE, &json!({"sheet":third.id(),"text":text_one,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(session.project().unwrap().for_sheet(third).unwrap().net_labels().len(), 1);
+}
+
 /// `count` well-formed identities with `prefix`, numbered from 1.
 fn ids(prefix: &str, count: usize) -> Value {
     json!((1..=count).map(|id| format!("{prefix}{id}")).collect::<Vec<_>>())

@@ -578,10 +578,14 @@ fn class_routing_queries_and_commits_have_live_headless_parity() {
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
     assert!(Arc::ptr_eq(&project, &live.session.snapshot().unwrap()));
     live.blocked = false;
-    assert_eq!(
-        call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap(),
-        headless.call("engine.execute", edit.clone()).unwrap()
-    );
+    // Each session draws its own track ID; the replies otherwise match.
+    let mut live_reply = call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap();
+    let mut headless_reply = headless.call("engine.execute", edit.clone()).unwrap();
+    for reply in [&mut live_reply, &mut headless_reply] {
+        assert_eq!(reply["track_ids"].as_array().map(Vec::len), Some(1), "{reply}");
+        reply["track_ids"] = Value::Null;
+    }
+    assert_eq!(live_reply, headless_reply);
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
     assert!(headless.call("engine.execute", edit).is_err());
     assert!(live.session.project().unwrap().board_view(board).unwrap().tracks().iter().all(|track| track.width_nm == 500000));
@@ -631,8 +635,14 @@ fn zone_commands_share_live_and_headless_authority() {
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).is_err());
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     editor.blocked = false;
-    let result = call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).unwrap();
-    assert_eq!(result, headless.call("engine.execute", add.clone()).unwrap());
+    // Each session draws its own zone ID; the replies otherwise match.
+    let mut result = call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).unwrap();
+    let mut headless_result = headless.call("engine.execute", add.clone()).unwrap();
+    for reply in [&mut result, &mut headless_result] {
+        assert!(reply["zone_id"].is_string(), "{reply}");
+        reply["zone_id"] = Value::Null;
+    }
+    assert_eq!(result, headless_result);
     assert!(headless.call("engine.execute", add.clone()).is_err());
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).is_err());
     let live_id = editor.session.project().unwrap().boards().next().unwrap().zones()[0].id;
@@ -1024,6 +1034,65 @@ fn voltage_drop_shares_live_and_headless_reports() {
     let drop: f64 = analysis["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
     assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
     assert_eq!(analysis["edges"].as_array().unwrap().len(), 3);
+
+    // The route-quality report is the same read on both hosts, leaves the live
+    // revision alone and finds nothing wrong with this square detour.
+    use pcbcraft_engine::board::route_quality::ROUTE_QUALITY;
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == ROUTE_QUALITY).expect("the report is discoverable");
+        assert_eq!(command["params"]["properties"]["limit"]["maximum"], 500);
+    }
+    let quality = json!({"command":ROUTE_QUALITY,"inspect":false,"params":{"target":query["params"]["target"]}});
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":quality})).unwrap();
+    assert_eq!(headless.call("engine.execute", quality).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    assert_eq!(report["revision"], revision);
+    let quality = &report["route_quality"];
+    assert_eq!(quality["net_total"], 1);
+    assert_eq!(quality["nets"][0]["status"], "complete");
+    assert_eq!(quality["nets"][0]["routed_length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
+    assert_eq!(quality["finding_total"], 0, "{}", quality["findings"]);
+}
+
+#[test]
+fn placement_report_shares_live_and_headless_reports() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, board::placement_report::PLACEMENT_REPORT};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
+    let components: Vec<_> = setup.project().unwrap().components().map(|component| component.id().to_owned()).collect();
+    let package = setup.project().unwrap().footprint_catalog().into_iter().find(|package| package.id == "resistor-0402").unwrap();
+    for (index, component) in components.iter().enumerate() {
+        apply(
+            &mut setup,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":package.library,"definition":package.id,
+                "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(&mut setup, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":index as i64 * 4_000_000}));
+    }
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut setup, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let project = setup.snapshot().unwrap();
+    let query = json!({"command":PLACEMENT_REPORT,"inspect":false,"params":{"limit":3}});
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let revision = session.revision();
+    let mut live = OpenEditor { session, blocked: false };
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    let placement = &report["placement_report"];
+    assert_eq!(
+        (placement["airwires"].as_u64(), placement["length_nm"].as_i64(), placement["crossings"].as_u64()),
+        (Some(1), Some(4_000_000), Some(0))
+    );
+    assert_eq!(placement["limit"], 3);
 }
 
 /// Route length is one engine command on both hosts: live and headless MCP list it

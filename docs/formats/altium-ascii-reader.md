@@ -106,3 +106,34 @@ the full MIT notice).
 This 5-line excerpt is the only Altium-written content in the repository;
 nothing was exported by us, and nothing else from that file was copied or
 imported.
+
+## Values
+
+Callers choose a decoder for a property's raw bytes; the reader does not infer
+units from the property name. The examples below illustrate the accepted value
+syntax, not additional supported file types. Lengths retain the exact source
+value in native units; angles round once after checking the exact input range.
+
+| Written as | Example | Decoded to |
+| --- | --- | --- |
+| Length in mil, exact to four decimal places | `5940.942mil` | whole internal units of 1/10,000 mil (2.54 nm) |
+| Raw internal units, exact to six decimal places | `37548426.765643` | millionths of an internal unit |
+| Angle in degrees, plain or with exponent | `2.70000000000000E+0002` | whole microdegrees, rounded once |
+| Flag | `TRUE`, `FALSE` | `bool`, ignoring ASCII case |
+| Word from a fixed list | `Manual` | the paired value, ignoring ASCII case |
+| Whole number, optional sign followed by digits | `72` | `i64` |
+| Text, or a list of character codes | `65,66` | UTF-8 text |
+
+For both length encodings, additional decimal places are accepted only when
+all excess digits are zero, and the entire number may contain at most 36 digits.
+Conversion to nanometres rounds once to the nearest nanometre, halves away from
+zero; a length that is a multiple of 0.005 mil converts exactly. The length
+limit is the largest representable native-unit value not beyond the engine's
+1 km limit on either side of zero. Angles must be within ±360° before rounding
+to the nearest microdegree, halves away from zero. Angle exponents may range
+from −64 to +64, including on zero. Whole numbers do not accept a decimal point
+or exponent. Decoding failures include malformed, overly precise and
+out-of-range numbers, unrecognized words, invalid UTF-8 and invalid character
+codes. Each error identifies the record's kind, byte offset and line, and the
+property name. It quotes up to 64 source bytes of the value, replacing invalid
+UTF-8 with the replacement character.

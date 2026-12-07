@@ -661,3 +661,48 @@ fn highlight_reports_foreign_via_causing_short() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert!(matches!(&error, CommandError::CopperCollision { blockers } if blockers.contains(&via.to_string())), "{error:?}");
 }
+
+/// A route that splits shoved tracks names their new legs in `replacement_track_ids`, in
+/// replacement then leg order, apart from the route's own `track_ids`. The leg that keeps a
+/// replaced track's ID and a single-leg replacement add nothing. Prepared (live) and direct
+/// (headless) publication report the same shape, and the listed legs can be deleted by ID.
+#[test]
+fn compound_route_returns_new_replacement_leg_ids() {
+    let mut s = board();
+    let split = add(&mut s, vec![p(10, 0), p(10, 20)], 250_000)[0];
+    let kept = add(&mut s, vec![p(30, 0), p(30, 20)], 250_000)[0];
+    let plan = json!([
+        {"track":kept,"points":[p(30,0),p(30,20)]},
+        {"track":split,"points":[p(10,0),p(12,0),p(12,20),p(10,20)]},
+    ]);
+
+    let prepared = finish(s.prepare_copper_edit(ADD_TRACKS, &params(&s, plan.clone())).unwrap()).unwrap();
+    let report = prepared.created_report().expect("a published route names what it created");
+    s.commit_copper_edit(prepared).unwrap();
+    let live: Vec<Uuid> = serde_json::from_value(report["replacement_track_ids"].clone()).unwrap();
+    assert_eq!(live.len(), 2, "{report:?}");
+    assert!(live.iter().all(|id| view(&s).tracks().iter().any(|t| t.id == *id)));
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let reply = s.execute(ADD_TRACKS, &params(&s, plan)).unwrap();
+    let route: Vec<Uuid> = serde_json::from_value(reply["track_ids"].clone()).unwrap();
+    let legs: Vec<Uuid> = serde_json::from_value(reply["replacement_track_ids"].clone()).unwrap();
+    let start = |id: &Uuid| view(&s).tracks().iter().find(|t| t.id == *id).map(|t| t.start);
+    assert_eq!(route.len(), 1);
+    assert_eq!(legs.iter().map(start).collect::<Vec<_>>(), [Some(p(12, 0)), Some(p(12, 20))]);
+    assert!(!legs.contains(&split) && !legs.contains(&kept) && !legs.contains(&route[0]));
+    assert_eq!(view(&s).tracks().len(), 5);
+
+    s.apply(DELETE_TRACKS, &json!({"board":view(&s).target.board,"tracks":legs,"expected_revision":s.revision()})).unwrap();
+    let left: BTreeSet<Uuid> = view(&s).tracks().iter().map(|t| t.id).collect();
+    assert_eq!(left, BTreeSet::from([split, kept, route[0]]));
+
+    let plain = s
+        .execute(
+            ADD_TRACKS,
+            &json!({"board":view(&s).target.board,"layer":copper_layers(&s)[0],"width_nm":250_000,
+        "points":[p(-10,10),p(-5,10)],"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(plain["replacement_track_ids"], json!([]));
+}

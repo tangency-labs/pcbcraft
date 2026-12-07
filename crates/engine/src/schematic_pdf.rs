@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     Project, SheetTarget,
+    hierarchy::PinEdge,
     library_graphics::{Fill, Geometry, Graphic},
     net_labels::Style,
     schematic::{GRID_NM, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
@@ -396,11 +397,15 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         let at = if global {
             let h = layout.height_nm.max(LABEL_NM);
             let width = (page.pdf.text_width(pt(h), &shown)? / PT_PER_NM).ceil() as i64 + 2 * h;
-            page.path([pose(0, 0), pose(h, -h), pose(width, -h), pose(width, h), pose(h, h)], STROKE_NM, true, Fill::None);
+            let tag = global_tag(label.shape, width, h);
+            page.path(tag.outline.iter().map(|&(x, y)| pose(x, y)), STROKE_NM, true, Fill::None);
+            if let Some([a, b]) = tag.bar {
+                page.path([pose(a.0, a.1), pose(b.0, b.1)], STROKE_NM, false, Fill::None);
+            }
             if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::NetLabel(label.id))) {
                 page.link(pose(0, -h), pose(width, h), destination);
             }
-            pose((h + width) / 2, 0)
+            pose(tag.middle, 0)
         } else {
             pose(LABEL_NM / 3, -layout.height_nm)
         };
@@ -436,12 +441,55 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         }
         page.text(add(block.at, 0, -LABEL_NM), LABEL_NM, 0, TextAlign::Start, sheet.child_name(block))?;
         for pin in sheet.sheet_pins(block) {
-            let (dx, align) = if pin.label.direction.right() { (-GRID_NM, TextAlign::End) } else { (GRID_NM, TextAlign::Start) };
-            page.path([pin.at, add(pin.at, dx, 0)], STROKE_NM, false, Fill::None);
-            page.text(add(pin.at, dx, 0), LABEL_NM, 0, align, &pin.label.name)?;
+            // Inward from the pin's own edge, as the canvas draws it; top and bottom names hang
+            // below or above the stub, reading toward the farther side of the box.
+            let far_left = pin.at.x_nm - block.at.x_nm > block.at.x_nm + size.x_nm - pin.at.x_nm;
+            let along = if far_left { TextAlign::End } else { TextAlign::Start };
+            let (dx, dy, align, gap) = match pin.edge {
+                PinEdge::Left => (GRID_NM, 0, TextAlign::Start, 0),
+                PinEdge::Right => (-GRID_NM, 0, TextAlign::End, 0),
+                PinEdge::Top => (0, GRID_NM, along, LABEL_NM),
+                PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
+            };
+            page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
+            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &pin.label.name)?;
         }
     }
     Ok(())
+}
+
+/// A global label's outline in label space: the anchor at the origin, the tag extending along
+/// +x to `width` and `h` either side of the axis. `middle` is where the name is centered.
+struct GlobalTag {
+    outline: Vec<(i64, i64)>,
+    bar: Option<[(i64, i64); 2]>,
+    middle: i64,
+}
+
+/// Outline for a global label's shape, all within the same `width` so link areas and spacing
+/// do not depend on the shape. A point at the anchor reads as a signal coming in, a point at
+/// the far end as one going out, both ends as bidirectional and a square tag as passive. An
+/// input tag also has a notched far end, like an arrow's tail, so it differs from the plain
+/// tag. A tri-state tag is the bidirectional outline with a bar behind a shallower anchor point. No shape
+/// keeps the plain tag, which points at the anchor.
+fn global_tag(shape: Option<crate::net_labels::Shape>, width: i64, h: i64) -> GlobalTag {
+    use crate::net_labels::Shape;
+    // Shapes shaped at both ends use half-length noses, so the name keeps the same margin.
+    let m = h / 2;
+    let both = vec![(0, 0), (m, -h), (width - m, -h), (width, 0), (width - m, h), (m, h)];
+    let (outline, bar, middle) = match shape {
+        None => (vec![(0, 0), (h, -h), (width, -h), (width, h), (h, h)], None, (h + width) / 2),
+        Some(Shape::Input) => (vec![(0, 0), (m, -h), (width, -h), (width - m, 0), (width, h), (m, h)], None, width / 2),
+        Some(Shape::Output) => (vec![(0, -h), (width - h, -h), (width, 0), (width - h, h), (0, h)], None, (width - h) / 2),
+        Some(Shape::Bidirectional) => (both, None, width / 2),
+        Some(Shape::TriState) => {
+            // A shallow anchor chevron keeps the bar clear of the name.
+            let c = h / 4;
+            (vec![(0, 0), (c, -h), (width - m, -h), (width, 0), (width - m, h), (c, h)], Some([(c, -h), (c, h)]), width / 2)
+        }
+        Some(Shape::Passive) => (vec![(0, -h), (width, -h), (width, h), (0, h)], None, width / 2),
+    };
+    GlobalTag { outline, bar, middle }
 }
 
 /// Keep text upright while preserving which side of its authored anchor it occupies.

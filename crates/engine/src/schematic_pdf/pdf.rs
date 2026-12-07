@@ -183,22 +183,23 @@ pub(super) struct Document {
     objects: Objects,
     pages: Vec<usize>,
     links: Vec<(usize, Vec<Link>)>,
+    regular_fonts: BTreeMap<Vec<char>, usize>,
 }
 
 impl Document {
     /// Reserve the catalog and page tree before assigning page and resource references.
     pub(super) fn new() -> Self {
-        Self { objects: Objects(vec![String::new(); 2]), pages: Vec::new(), links: Vec::new() }
+        Self { objects: Objects(vec![String::new(); 2]), pages: Vec::new(), links: Vec::new(), regular_fonts: BTreeMap::new() }
     }
 
-    /// Append a page and its local resources; each page gets a distinct indirect reference.
+    /// Append a distinct page, reusing embedded regular subsets whose PDF codes agree.
     pub(super) fn add_page(&mut self, mut page: Page) {
         page.ink.push_str("Q\n");
         let id = self.objects.push(String::new());
         let contents = self.objects.push(stream(&page.ink));
         let mut fonts = String::new();
         for (i, glyphs) in page.glyphs.chunks(CODES).enumerate() {
-            let font = self.objects.font(glyphs);
+            let font = self.regular_font(glyphs);
             let _ = write!(fonts, "/F{i} {font} 0 R ");
         }
         let [width, height] = page.size;
@@ -213,6 +214,18 @@ impl Document {
         if !page.links.is_empty() {
             self.links.push((id, page.links));
         }
+    }
+
+    /// The regular bundled face is fixed. Sharing requires identical scalar order so both
+    /// the drawing program and the ToUnicode map agree with every page's one-byte codes.
+    fn regular_font(&mut self, glyphs: &[Glyph]) -> usize {
+        let codes: Vec<_> = glyphs.iter().map(|glyph| glyph.unicode).collect();
+        if let Some(&font) = self.regular_fonts.get(&codes) {
+            return font;
+        }
+        let font = self.objects.font(glyphs);
+        self.regular_fonts.insert(codes, font);
+        font
     }
 
     /// Close the page dictionaries, tree and optional outline, then write the xref table.

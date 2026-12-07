@@ -4,7 +4,8 @@
 //! nets, conflicting intended nets within a copper island, minimum track width, via annular ring,
 //! unrouted connections, the board outline (missing, copper outside it or inside a cut-out,
 //! copper too close to its edge) and overlapping footprint courtyards, decided from their
-//! actual supported shapes. Rule values resolve saved board defaults and bounded request-local
+//! actual supported shapes. Optional drill-spacing rules check hole to hole and hole to
+//! copper when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
 //! Silkscreen clearance uses the plotted same-side solder-mask openings.
@@ -69,6 +70,10 @@ pub enum Kind {
     ViaDiameter,
     ViaDrill,
     AnnularRing,
+    /// Two drilled holes are closer than the optional hole-to-hole rule, or overlap.
+    HoleToHole,
+    /// A drilled hole is closer than the optional hole-to-copper rule to copper of another net.
+    HoleToCopper,
     Unconnected,
     NoOutline,
     /// Two or more closed Board Outline drawings cross, touch or share an edge, so their
@@ -121,6 +126,9 @@ pub struct Violation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub rules: Rules,
+    /// Drill-spacing minimums used by this check; omitted when neither is set.
+    #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
+    pub hole_spacing: super::rules::HoleSpacing,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -165,9 +173,11 @@ impl Findings {
     }
     /// Finish either checker with the advisory from its exact board snapshot. Both sections
     /// are bounded independently; the advisory cannot change native findings or authored state.
+    /// The effective drill-spacing rules are reported beside the board defaults.
     fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
         Report {
             rules: effective.values,
+            hole_spacing: effective.hole_spacing,
             sources: effective.sources,
             class_rules,
             violations: self.listed.into_values().collect(),
@@ -339,6 +349,7 @@ impl BoardView<'_> {
     }
 
     /// Check this board against `rules` and return every finding, sorted by kind and position.
+    /// The board's saved hole-spacing rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
@@ -384,6 +395,7 @@ impl BoardView<'_> {
             Err(message) => return self.unsupported_geometry(&effective, message),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
+        let holes = holes::board_holes(self, &effective.hole_spacing);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
         Self::add_zone_problems(problems, &mut found);
@@ -425,6 +437,8 @@ impl BoardView<'_> {
         }
         let mut silk = silk.finish(self, &mut found);
         while !silk.step(4096, &mut found) {}
+        let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
+        while !drills.step(&geometry, 4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
@@ -1165,7 +1179,12 @@ pub(crate) mod contour_tests;
 #[cfg(test)]
 pub(crate) mod short_tests;
 
+#[cfg(test)]
+mod hole_tests;
+
 mod courtyard;
+mod holes;
+pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {

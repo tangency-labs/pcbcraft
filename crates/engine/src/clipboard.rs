@@ -398,6 +398,8 @@ impl Fragment {
     }
 
     /// A hierarchy paste shares the remap across sheets so a multi-unit part is copied once.
+    /// Enforces project-wide symbol and wire caps alongside per-sheet net-label and text limits
+    /// on the addressed destination sheet, returning `CapExceeded` before mutating state.
     /// Report whether this placement inserted any locked owners, excluding reused owners.
     fn placed_with_parts(
         &self,
@@ -413,7 +415,7 @@ impl Fragment {
 
         if destination.all_symbols().count() + self.project.all_symbols().count() > crate::schematic::MAX_SYMBOLS
             || destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len() > crate::schematic::wiring::MAX_WIRES
-            || destination.sheets.iter().map(|s| s.net_labels.len()).sum::<usize>() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
+            || destination.net_labels().len() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
             || destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS
         {
             return Err(CommandError::CapExceeded("pasted objects exceed project limits".into()));

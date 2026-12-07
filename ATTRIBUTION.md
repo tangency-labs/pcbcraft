@@ -448,6 +448,9 @@ at that same revision, rendered with theme colors in `crates/chrome/src/workspac
 The application bar follows the brand, quick actions and document title in
 PCBcraft Next's `src/desktop/mod.rs` at the revision above. The mark in
 `crates/chrome/src/shell.rs` adapts its original `assets/original/pcbcraft.svg`.
+The desktop icon `crates/app/assets/icon/io.tangencylabs.pcbcraft.svg` and its
+256 px PNG render that same title-bar mark, using its coordinates and the light
+theme's colors.
 The right-side utilities follow SolidCraft's `toolbar.rs::app_bar`. The File
 popup follows PCBcraft Next's `src/desktop/controls.rs` and `src/desktop/mod.rs`.
 The glyphs in `crates/chrome/src/menu/icons.rs` are simplified,
@@ -1684,9 +1687,10 @@ was incorporated. Existing passive/LED/package notices remain with the pinned
 records. Project documents and archives are generated through shared native
 commands and production codecs; the tests independently state the intended nets.
 
-The revised SOT-23 body outline and sensor-node SOT-563 pin-one mark are original
-PCBcraft silkscreen drawings under MIT OR Apache-2.0. Both revisions retain the
-previous land geometry and its source notices.
+The revised SOT-23 body outline and the SOT-563 pin-one mark, in the sensor-node
+library and in Basic components revision 2, are original PCBcraft silkscreen
+drawings under MIT OR Apache-2.0. These revisions retain the previous land
+geometry and its source notices.
 
 The ferrite bead redraw follows @travle1's further visual feedback. Its tilted
 rectangular outline and leads ending at the body follow the schematic convention

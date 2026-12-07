@@ -247,7 +247,7 @@ impl Session {
 
 /// Drop layouts that refer to deleted fields on every placed unit, copying only sheets whose
 /// symbols actually need an edit. This runs on the candidate for both preview and apply.
-fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64, Vec<&str>>) {
+pub(super) fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64, Vec<&str>>) {
     if removed.is_empty() {
         return;
     }

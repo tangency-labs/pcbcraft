@@ -2,6 +2,7 @@ use super::*;
 use crate::schematic::GRID_NM as G;
 
 mod drag;
+mod shape;
 mod vector_bus;
 
 /// Exercise catalog validation and revision checks for every authored test operation.

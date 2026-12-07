@@ -31,6 +31,27 @@ pub(super) struct EditorWindows {
 /// The application name in native window titles, shown alone or after the window's document.
 pub const APP_TITLE: &str = "PCBCraft";
 
+/// The desktop application ID shared by every native PCBcraft window.
+///
+/// It names the Linux desktop entry (`io.tangencylabs.pcbcraft.desktop`) and its icon, so it is
+/// the Wayland `app_id` and the X11 `WM_CLASS` class that compositors and task managers use to
+/// match a window to the launcher, its icon and its pinned entry.
+pub const APP_ID: &str = "io.tangencylabs.pcbcraft";
+
+/// The PCBcraft mark as a 256 px PNG, the same artwork as the installed hicolor icon.
+#[cfg(not(target_arch = "wasm32"))]
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon/io.tangencylabs.pcbcraft-256.png");
+
+/// The window icon for the main viewport; child viewports inherit it in eframe.
+///
+/// Decodes the embedded PNG once. Returns `None` only if that bundled image is invalid, in which
+/// case the caller keeps eframe's default icon.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn app_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    static ICON: std::sync::OnceLock<Option<std::sync::Arc<egui::IconData>>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| eframe::icon_data::from_png_bytes(APP_ICON_PNG).ok().map(std::sync::Arc::new)).clone()
+}
+
 /// Give a native editor viewport the application's integrated title bar.
 pub fn desktop_window_chrome(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
     integrated_window_chrome(viewport, cfg!(target_os = "macos"))
@@ -64,6 +85,15 @@ fn desktop_chrome_hides_the_system_title_bar_and_retains_macos_resize() {
     let client = integrated_window_chrome(viewport.clone(), false);
     assert_eq!(client.decorations, Some(false));
     assert_eq!(client.title, viewport.title);
+}
+
+/// The bundled window icon decodes to the 256 px mark that the desktop packages install.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn app_icon_decodes_the_bundled_mark() {
+    let icon = app_icon().expect("the bundled icon is a valid PNG");
+    assert_eq!((icon.width, icon.height), (256, 256));
+    assert_eq!(icon.rgba.len(), 256 * 256 * 4);
 }
 
 /// The smallest client size of the main native window, in logical points.
@@ -618,7 +648,7 @@ impl PcbApp {
             let title = window_title(&self.view_title(id));
             let integrated_titlebar = self.integrated_titlebar;
             let panels = self.windows.panels.entry(host).or_default();
-            let builder = egui::ViewportBuilder::default().with_title(title).with_min_inner_size(DETACHED_WINDOW_MIN_SIZE);
+            let builder = egui::ViewportBuilder::default().with_title(title).with_app_id(APP_ID).with_min_inner_size(DETACHED_WINDOW_MIN_SIZE);
             let mut builder = if integrated_titlebar { desktop_window_chrome(builder) } else { builder.with_decorations(true) };
             if !panels.placed {
                 builder = builder.with_inner_size([1100.0, 760.0]);
