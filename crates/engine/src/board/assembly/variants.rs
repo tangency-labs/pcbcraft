@@ -614,19 +614,30 @@ impl Session {
     /// manufacturer record are resolved as for a placement and must match the Base part's
     /// accepted package, terminals and pad map. A refusal names the first mismatch. A stored
     /// value override must still pass the typed value check of the part listed afterwards: the
-    /// new substitute, or Base when the substitution is cleared. Returns whether anything changed.
+    /// new substitute, or Base when the substitution is cleared, and that part with the stored
+    /// overrides must keep the component field rules. Returns whether anything changed.
     fn substitute(&self, variant: &mut Variant, params: &Value, project: &Project) -> Result<bool, CommandError> {
         let component = params["component"].as_str().unwrap_or_default();
         let ordinal = ordinal(component).ok_or_else(|| CommandError::InvalidParams(format!("{component}: not a component ID")))?;
         let request = &params["substitute"];
         if request.is_null() {
-            let value = variant.overrides.get(&ordinal).and_then(|fields| fields.get("value"));
-            if let (Some(part), Some(value)) = (project.components.get(&ordinal), value)
+            if let Some(part) = project.components.get(&ordinal)
                 && variant.substitutions.contains_key(&ordinal)
+                && let Some(fields) = variant.overrides.get(&ordinal)
             {
-                value_fits(part, None, value).map_err(|message| {
+                if let Some(value) = fields.get("value") {
+                    value_fits(part, None, value).map_err(|message| {
+                        CommandError::InvalidParams(format!(
+                            "{component} ({}): the variant's value override {value:?} does not fit the Base part: {message}. Change or clear it with {SET_VARIANT_OVERRIDES} first. The project is unchanged.",
+                            part.reference()
+                        ))
+                    })?;
+                }
+                let mut trial = Variant::default();
+                trial.overrides.insert(ordinal, fields.clone());
+                effective_fits(&trial, part).map_err(|message| {
                     CommandError::InvalidParams(format!(
-                        "{component} ({}): the variant's value override {value:?} does not fit the Base part: {message}. Change or clear it with {SET_VARIANT_OVERRIDES} first. The project is unchanged.",
+                        "{component} ({}): with the variant's overrides the Base part breaks the component field rules: {message}. Clear some overrides with {SET_VARIANT_OVERRIDES} first. The project is unchanged.",
                         part.reference()
                     ))
                 })?;

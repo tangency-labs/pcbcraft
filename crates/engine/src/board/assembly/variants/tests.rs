@@ -1114,6 +1114,40 @@ mod substitution {
         assert_eq!(inspect(&mut s)[0]["overrides"], json!([]));
     }
 
+    /// Clearing a substitution is refused without any change when Base with the variant's
+    /// stored overrides would hold more than 64 component fields.
+    #[test]
+    fn clearing_a_substitution_keeps_the_component_field_limit() {
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let without = request(&s, "resistor", None);
+        substitute(&mut s, &component, without).unwrap();
+        let count = |s: &Session| {
+            let part = s.project().unwrap().components().next().unwrap();
+            (part.metadata.fields.len(), s.project().unwrap().assembly_variants[0].effective(part).metadata.fields.len())
+        };
+        let (base, listed) = count(&s);
+        assert!(listed < base, "the substitute without a record drops Base's manufacturer and MPN: {base} -> {listed}");
+        assert!(!s.project().unwrap().components().next().unwrap().metadata.fields.contains_key("description"));
+        // Fill Base to exactly 64 fields; the substituted part then holds fewer.
+        let extra: serde_json::Map<String, Value> = (0..64 - base)
+            .map(|n| (format!("aaaaaaaa-0000-4000-8000-{:012x}", n + 1), json!({"name":format!("Field {n}"),"value":"x"})))
+            .collect();
+        set_base_fields(&mut s, &component, Value::Object(extra));
+        assert_eq!(count(&s).0, 64);
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"description": "Lite build"}}}));
+        assert!(count(&s).1 <= 64);
+        let revision = s.revision();
+        let listed = inspect(&mut s);
+        let error = substitute(&mut s, &component, Value::Null).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+        assert!(error.to_string().contains("at most 64") && error.to_string().contains(SET_VARIANT_OVERRIDES), "{error}");
+        assert_eq!((s.revision(), inspect(&mut s)), (revision, listed));
+        // Without the override the substitution clears.
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): null}}));
+        substitute(&mut s, &component, Value::Null).unwrap();
+        assert_eq!(inspect(&mut s)[0]["substitutions"], json!([]));
+    }
+
     /// Selecting the Base part itself (the same library part and manufacturer record) is
     /// refused without any change; another record of the same part, or none where Base has
     /// one, is accepted.
