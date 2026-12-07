@@ -494,7 +494,7 @@ set `PCBCRAFT_MCP_TIMING` to a JSON Lines output file path before starting
 `pcbcraft-cli mcp` (headless or live) or the desktop `pcbcraft` editor:
 
 ```sh
-PCBCRAFT_MCP_TIMING=/tmp/mcp-timing.jsonl pcbcraft-cli mcp --project path/to/project.pc
+PCBCRAFT_MCP_TIMING=mcp-timing.jsonl pcbcraft-cli mcp --project path/to/project.pc
 ```
 
 For a live session, setting `PCBCRAFT_MCP_TIMING` on `pcbcraft-cli mcp --connect`
@@ -526,7 +526,7 @@ Summarize a recorded run into per-method/command and per-phase call counts and
 totals with:
 
 ```sh
-pcbcraft-cli timing-summary /tmp/mcp-timing.jsonl
+pcbcraft-cli timing-summary mcp-timing.jsonl
 ```
 
 ## MCP reference
