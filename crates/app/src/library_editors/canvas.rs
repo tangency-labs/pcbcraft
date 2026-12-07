@@ -1382,12 +1382,19 @@ impl Document {
         let inactive = crate::keymap::inactive_in_definition_editors();
         let mut select_all_ignore = inactive.clone();
         select_all_ignore.push(crate::keymap::ASSISTANT_TOGGLE);
-        if ui.input(|i| {
-            i.focused
-                && crate::keymap::chord_keys_on(i, windows)
-                    .into_iter()
-                    .any(|ev| ev.pressed && keymap.matches_chord_key_ignoring(crate::keymap::EDIT_SELECT_ALL, ev, &select_all_ignore))
-        }) {
+        // Select All runs before the clipboard so a copy in the same frame takes the new
+        // selection; the events it matched are dropped from the per-event chain below so one
+        // press never also starts Move, Duplicate or another modifier-tolerant action.
+        let select_all_hits: Vec<bool> = ui.input(|i| {
+            if !i.focused {
+                return Vec::new();
+            }
+            crate::keymap::chord_keys_on(i, windows)
+                .into_iter()
+                .map(|ev| ev.pressed && keymap.matches_chord_key_ignoring(crate::keymap::EDIT_SELECT_ALL, ev, &select_all_ignore))
+                .collect()
+        });
+        if select_all_hits.contains(&true) {
             let _ = self.select_many(item.objects.iter().filter(|(_, p)| visible(p)).map(|(id, _)| *id).collect());
         }
         // Command-only C/X/V arrive as normalized clipboard events on desktop; a raw
@@ -1416,12 +1423,13 @@ impl Document {
             }
             let mut out = Vec::new();
             let normalized = crate::keymap::chord_keys_on(i, windows);
-            let mut norm_iter = normalized.into_iter();
+            let mut norm_iter = normalized.into_iter().enumerate();
             for event in &i.events {
                 match event {
                     egui::Event::Key { .. } => {
-                        if let Some(ev) = norm_iter.next()
+                        if let Some((index, ev)) = norm_iter.next()
                             && ev.pressed
+                            && !select_all_hits.get(index).copied().unwrap_or(false)
                         {
                             out.push(CanvasKey::Key(ev));
                         }

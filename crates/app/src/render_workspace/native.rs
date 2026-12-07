@@ -646,7 +646,8 @@ impl PcbApp {
         self.integrated_titlebar = previous;
         let main = self.views.host == self.views.main;
         if main {
-            self.assistant_shortcuts(&ctx, &[]);
+            // Editor actions cannot run here, so their bindings never block the Assistant chords.
+            self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
         }
         ui.add_enabled_ui(enabled, |ui| {
             self.render_ribbon(ui);
