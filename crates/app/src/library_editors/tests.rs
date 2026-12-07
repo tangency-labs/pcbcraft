@@ -2772,7 +2772,7 @@ fn library_canvas_modifier_tolerant_keys_preserve_m_e_r_p_l_t_and_command_chords
             h.run();
             h.key_press_modifiers(mods, egui::Key::E);
             h.run();
-            assert!(matches!(h.state().dialog, Dialog::LibraryProperties(_)), "{kind:?}: E with {mods:?} must open Properties");
+            assert!(matches!(h.state().dialog, Dialog::LibraryProperties(..)), "{kind:?}: E with {mods:?} must open Properties");
         }
 
         // P/L/T tolerate Shift/Alt, reject Ctrl; Ctrl+Shift+D duplicates; Ctrl+Shift+A selects

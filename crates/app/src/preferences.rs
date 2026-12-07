@@ -900,16 +900,9 @@ fn supplementary_shortcut_rows(
             rows.push(("Back from Home", "Esc".to_owned()));
             rows
         }
-        "Schematic" => vec![
-            ("Cancel the current tool", "Esc".to_owned()),
-            ("Zoom in", "+".to_owned()),
-            ("Zoom out", "-".to_owned()),
-        ],
+        "Schematic" => vec![("Cancel the current tool", "Esc".to_owned()), ("Zoom in", "+".to_owned()), ("Zoom out", "-".to_owned())],
         "Board" => {
-            let via_layers = match (
-                keymap.display_for(crate::keymap::BOARD_FRONT_LAYER),
-                keymap.display_for(crate::keymap::BOARD_BACK_LAYER),
-            ) {
+            let via_layers = match (keymap.display_for(crate::keymap::BOARD_FRONT_LAYER), keymap.display_for(crate::keymap::BOARD_BACK_LAYER)) {
                 (Some(front), Some(back)) => format!("{front} / {back}"),
                 (Some(front), None) => front,
                 (None, Some(back)) => back,
