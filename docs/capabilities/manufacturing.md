@@ -40,7 +40,10 @@
 
 ## Remaining scope
 
-- The manifest does not identify a board revision. Third-party archives, slot plotting and release
+- The manifest does not identify a board revision. Straight slots are routed in the drill files. A
+  non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
+  mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
+  file carries only the board outline, not slot contours. Third-party archives and release
   comparison are outside this slice. Assembly variants, assembly profiles in the placement file,
   assembly drawings and a profile management UI remain open.
 

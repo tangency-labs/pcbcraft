@@ -134,6 +134,7 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
                     id,
                     name: alias.name.clone(),
                     style: crate::net_labels::Style::Local,
+                    shape: None,
                     at: native_point(alias.at),
                     rotation,
                     text: Some(super::label_layout(alias, rotation)),

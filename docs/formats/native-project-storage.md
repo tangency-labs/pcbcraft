@@ -823,6 +823,14 @@ checks as in the earlier formats. Present generated-leg and wire-end lists must
 be nonempty. Parameters require a page. Paper may be absent from snapshots
 saved without the opening migration.
 
+A global label record may carry an optional non-null `shape` after `style`:
+`input`, `output`, `bidirectional`, `tri_state` or `passive`. It is written only
+when set, so labels without a shape keep their exact bytes, and it does not
+change which sheet format the writer selects. It is valid in sheet formats
+/3–/11. The reader refuses null, other spellings and a shape on a local or bus
+label. Builds without shape support refuse the record as an unknown field. See
+[global label shapes](../schematic/net-labels.md#global-label-shapes).
+
 A [bus label](../schematic/net-labels.md#buses) is an optional `"style": "bus"`
 record in the existing `net_labels` array. This record is valid in sheet formats
 /3–/11, which have that array. Adding or removing it does not change which sheet
