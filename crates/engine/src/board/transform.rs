@@ -389,17 +389,19 @@ impl PlannedMove {
 }
 
 /// What a footprint move reports beside its revision: the dragged tracks and the courtyard
-/// overlaps that involve a moved footprint, both bounded in the reply.
+/// overlaps that involve a moved footprint, both bounded in the reply, and for
+/// `pcb.place_near_pad` the chosen placement.
 pub(crate) struct MoveFeedback {
     pub(crate) dragged: DraggedTracks,
     pub(crate) courtyards: super::drc::CourtyardOverlaps,
+    pub(crate) placement: Option<Value>,
 }
 
 impl MoveFeedback {
     /// Feedback for a request that moves nothing: no overlaps are reported.
     pub(crate) fn unchanged(dragged: DraggedTracks) -> Self {
         let courtyards = super::drc::CourtyardOverlaps { board: dragged.board, ..Default::default() };
-        Self { dragged, courtyards }
+        Self { dragged, courtyards, placement: None }
     }
 
     /// Check the prepared candidate `next` for courtyard overlaps between the `moved`
@@ -407,16 +409,25 @@ impl MoveFeedback {
     pub(crate) fn new(next: &Project, moved: &std::collections::BTreeSet<String>, dragged: DraggedTracks) -> Self {
         let view = next.board_target().and_then(|target| next.board_view(target));
         let courtyards = view.map(|view| view.courtyard_overlaps_involving(moved)).unwrap_or_default();
-        Self { courtyards: super::drc::CourtyardOverlaps { board: dragged.board, ..courtyards }, dragged }
+        Self { courtyards: super::drc::CourtyardOverlaps { board: dragged.board, ..courtyards }, dragged, placement: None }
     }
 
-    /// Add `dragged_tracks` and `courtyard_overlaps` to `reply`, and `dry_run: true` for a dry run.
+    /// Attach the `pcb.place_near_pad` placement report; `None` leaves the reply without one.
+    pub(crate) fn with_placement(self, placement: Option<Value>) -> Self {
+        Self { placement, ..self }
+    }
+
+    /// Add `dragged_tracks` and `courtyard_overlaps` to `reply`, `placement` when one was
+    /// attached, and `dry_run: true` for a dry run.
     pub(crate) fn add_to(&self, reply: &mut Value, dry_run: bool) {
         if dry_run {
             reply["dry_run"] = Value::Bool(true);
         }
         reply["dragged_tracks"] = self.dragged.report();
         reply["courtyard_overlaps"] = self.courtyards.report();
+        if let Some(placement) = &self.placement {
+            reply["placement"] = placement.clone();
+        }
     }
 }
 
