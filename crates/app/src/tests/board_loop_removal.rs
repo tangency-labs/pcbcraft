@@ -717,16 +717,21 @@ fn shove_mode_displaces_neighbor_while_removing_loop_in_one_undo_step() {
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let rev0 = h.state().session.revision();
     let pt_a = p(2_540_000, -5_080_000);
-    let shove_pt = p(7_620_000, obs_y);
+    let corner_left = p(2_540_000, obs_y);
+    let corner_right = p(12_700_000, obs_y);
     let pt_b = p(12_700_000, -5_080_000);
 
     h.key_press(Key::X);
     h.run();
     click_route(&mut h, pt_a);
-    // Hover on the obstacle line and let the shove planner finish displacing it.
-    h.hover_at(at(&h, shove_pt));
+    // Drop straight down onto the obstacle line so no segment of the new route overlaps y = -5.08mm,
+    // letting Shove displace the neighbor track cleanly.
+    h.hover_at(at(&h, corner_left));
     h.run_steps(200);
-    click_route(&mut h, shove_pt);
+    click_route(&mut h, corner_left);
+    h.hover_at(at(&h, corner_right));
+    h.run_steps(200);
+    click_route(&mut h, corner_right);
     // Reconnect mid-segment on the same-net trunk at pt_b (finishes route + removes old middle span).
     h.hover_at(at(&h, pt_b));
     h.run_steps(200);

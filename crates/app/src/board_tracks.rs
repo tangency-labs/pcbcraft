@@ -1039,14 +1039,22 @@ fn route_target(
         None
     };
     if let Some(track) = body_match {
-        let (along, _) = pcbcraft_engine::board::movement::track_projection(free, track);
-        let at = |a: i64, b: i64| a + ((b - a) as f64 * along).round() as i64;
-        return SnapResult {
-            point: Point { x_nm: at(track.start.x_nm, track.end.x_nm), y_nm: at(track.start.y_nm, track.end.y_nm) },
-            contact: Some(RouteContact::Copper(track.id)),
-            pad: None,
-            mid_segment: true,
+        let point = if snap_to_grid && track.start.y_nm == track.end.y_nm {
+            let grid_x = camera.snap(pointer, rect).x_nm;
+            let lo = track.start.x_nm.min(track.end.x_nm);
+            let hi = track.start.x_nm.max(track.end.x_nm);
+            Point { x_nm: grid_x.clamp(lo, hi), y_nm: track.start.y_nm }
+        } else if snap_to_grid && track.start.x_nm == track.end.x_nm {
+            let grid_y = camera.snap(pointer, rect).y_nm;
+            let lo = track.start.y_nm.min(track.end.y_nm);
+            let hi = track.start.y_nm.max(track.end.y_nm);
+            Point { x_nm: track.start.x_nm, y_nm: grid_y.clamp(lo, hi) }
+        } else {
+            let (along, _) = pcbcraft_engine::board::movement::track_projection(free, track);
+            let at = |a: i64, b: i64| a + ((b - a) as f64 * along).round() as i64;
+            Point { x_nm: at(track.start.x_nm, track.end.x_nm), y_nm: at(track.start.y_nm, track.end.y_nm) }
         };
+        return SnapResult { point, contact: Some(RouteContact::Copper(track.id)), pad: None, mid_segment: true };
     }
     SnapResult { point: grid_target(pointer, camera, rect, snap_to_grid), contact: None, pad: None, mid_segment: false }
 }
