@@ -1034,6 +1034,27 @@ fn voltage_drop_shares_live_and_headless_reports() {
     let drop: f64 = analysis["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
     assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
     assert_eq!(analysis["edges"].as_array().unwrap().len(), 3);
+
+    // The route-quality report is the same read on both hosts, leaves the live
+    // revision alone and finds nothing wrong with this square detour.
+    use pcbcraft_engine::board::route_quality::ROUTE_QUALITY;
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == ROUTE_QUALITY).expect("the report is discoverable");
+        assert_eq!(command["params"]["properties"]["limit"]["maximum"], 500);
+    }
+    let quality = json!({"command":ROUTE_QUALITY,"inspect":false,"params":{"target":query["params"]["target"]}});
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":quality})).unwrap();
+    assert_eq!(headless.call("engine.execute", quality).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    assert_eq!(report["revision"], revision);
+    let quality = &report["route_quality"];
+    assert_eq!(quality["net_total"], 1);
+    assert_eq!(quality["nets"][0]["status"], "complete");
+    assert_eq!(quality["nets"][0]["routed_length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
+    assert_eq!(quality["finding_total"], 0, "{}", quality["findings"]);
 }
 
 #[test]

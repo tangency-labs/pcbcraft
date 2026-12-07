@@ -1816,6 +1816,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(!required.contains(&json!("target")));
                 required.insert(1, json!("target"));
             }
+            // Optional global label shape (#876): one of five strings, or null to clear it.
+            crate::net_labels::ADD | crate::net_labels::SET => {
+                let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
+                assert_eq!(props.remove("shape"), Some(shape), "{name}");
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");

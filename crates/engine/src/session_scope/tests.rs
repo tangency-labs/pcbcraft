@@ -180,7 +180,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | sources::lifecycle::INSPECT
             | board::relations::commands::LIST
             | board::relations::commands::FEATURES
-            | EXPORT_FABRICATION => json!({}),
+            | EXPORT_FABRICATION
+            | EXPORT_ASSEMBLY => json!({}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
             clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
@@ -260,6 +261,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
+            board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
             board::placement_report::PLACEMENT_REPORT => {
                 // A read: both hosts give the same report or the same refusal, never a scope
                 // refusal. The reported figures are checked in board::placement_report::tests.
