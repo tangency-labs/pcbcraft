@@ -1328,8 +1328,7 @@ pub(super) fn interact(
                     }
                 }
             } else if let Some(draft) = &state.draft {
-                let finish_if_single = state.last_preview.is_some_and(|(_, contacted)| contacted);
-                if state.planning.request_next_section_on_current(draft, sizes, state.diagonal_first, finish_if_single) {
+                if state.planning.request_next_section_on_current(draft, sizes, state.diagonal_first, state.last_preview) {
                     if finish {
                         state.planning.finish_pending_vertex();
                     }

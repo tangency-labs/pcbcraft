@@ -159,10 +159,13 @@ impl Planning {
             // The previous hint may change after a completion, with no actual pointer change.
             let hint = std::mem::replace(&mut key.request.previous, wanted.key.request.previous.clone());
             if wanted.key == key {
-                if action.is_some() && self.retryable {
-                    self.error = None;
-                    self.retryable = false;
-                    self.submitted = false;
+                if action.is_some() {
+                    if self.retryable {
+                        self.error = None;
+                        self.retryable = false;
+                        self.submitted = false;
+                    }
+                    wanted.finish_requested = false;
                 }
                 wanted.action = action.or(wanted.action.take());
                 return;
@@ -204,10 +207,16 @@ impl Planning {
             }
         }
     }
-    /// Latch a next-section action onto the current hover preview when the pointer has moved off
+    /// Latch a next-section action onto the current displayed preview when the pointer has moved off
     /// the canvas (for example to click the status-bar button). Returns false when no current
-    /// preview matches `draft`.
-    pub(super) fn request_next_section_on_current(&mut self, draft: &Draft, sizes: (i64, i64, i64), flipped: bool, finish_if_single: bool) -> bool {
+    /// preview matches `draft` or the displayed preview is no longer current for the active target.
+    pub(super) fn request_next_section_on_current(
+        &mut self,
+        draft: &Draft,
+        sizes: (i64, i64, i64),
+        flipped: bool,
+        last_preview: Option<(Point, bool)>,
+    ) -> bool {
         if self.committing() {
             return false;
         }
@@ -228,11 +237,30 @@ impl Planning {
         {
             return false;
         }
+        let displayed_current = self.ready.as_ref().is_some_and(|ready| ready.key == wanted.key)
+            && self.visible.as_ref().is_some_and(|visible| visible.key == wanted.key);
+        let retry_displayed_first_leg = self.retryable
+            && self.visible.as_ref().is_some_and(|visible| {
+                visible.key.source == wanted.key.source
+                    && visible.key.prefix == wanted.key.prefix
+                    && visible.key.changes == wanted.key.changes
+                    && visible.key.sizes == wanted.key.sizes
+                    && visible.key.request.layer == wanted.key.request.layer
+                    && visible.key.request.flipped == wanted.key.request.flipped
+                    && visible.key.request.mode == wanted.key.request.mode
+                    && visible.key.request.merge_same_net == wanted.key.request.merge_same_net
+                    && visible.plan.points.get(1) == Some(&wanted.key.request.target)
+            });
+        if !displayed_current && !retry_displayed_first_leg {
+            return false;
+        }
         if self.retryable {
             self.error = None;
             self.retryable = false;
             self.submitted = false;
         }
+        let finish_if_single = last_preview.is_some_and(|(target, contacted)| contacted && target == wanted.key.request.target);
+        wanted.finish_requested = false;
         wanted.action = Some(Action::NextSection { finish_if_single });
         true
     }
@@ -388,6 +416,7 @@ impl Planning {
         let mut validation = validation.filter(|_| self.validation_current());
         let wanted = self.wanted.as_mut()?;
         if let Some(error) = &self.error {
+            wanted.finish_requested = false;
             return wanted.action.take().map(|_| Err(error.clone()));
         }
         if let Some(ready) = &self.ready
@@ -403,11 +432,13 @@ impl Planning {
                 next_section && ready.key.request.mode == Mode::Highlight && !ready.plan.start_blocked && ready.plan.points.len() >= 3;
             if ready.plan.outcome != Outcome::Reached && !adjusted && !highlight_first_leg {
                 wanted.action = None;
+                wanted.finish_requested = false;
                 return Some(Err(self.status().unwrap_or_default()));
             }
             if next_section {
                 if ready.plan.points.len() < 2 {
                     wanted.action = None;
+                    wanted.finish_requested = false;
                     return Some(Err("No previewed section to place.".into()));
                 }
                 if ready.plan.points.len() >= 3 {
@@ -444,11 +475,13 @@ impl Planning {
                     && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. } | Action::NextSection { .. }));
                 if ready.plan.outcome != Outcome::Reached && !adjusted {
                     wanted.action = None;
+                    wanted.finish_requested = false;
                     return Some(Err(self.status().unwrap_or_default()));
                 }
                 let points = ready.points();
                 if points.len() > MAX_PATH_POINTS {
                     wanted.action = None;
+                    wanted.finish_requested = false;
                     return Some(Err("Route has too many vertices".into()));
                 }
                 if points.len() >= 2 {
@@ -456,6 +489,7 @@ impl Planning {
                         None => return None,
                         Some(Err(error)) => {
                             wanted.action = None;
+                            wanted.finish_requested = false;
                             return Some(Err(error));
                         }
                         Some(Ok(())) => {}
@@ -809,7 +843,7 @@ mod tests {
         assert_eq!(full.len(), 3, "elbow should produce two sections: {full:?}");
         let first_end = full[1];
         p.mark_preparation_requested();
-        assert!(p.request_next_section_on_current(&draft, sizes, false, true));
+        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
         // Even with full-path validation Ok, retargeting must require fresh validation of the single leg.
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).is_none());
         assert!(!p.validation_current(), "full-path validation cannot authorize the single-section target");
@@ -824,5 +858,254 @@ mod tests {
         let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![draft.points[0], first_end]);
         assert!(matches!(adopted.action, Action::Vertex { finish: false }));
+    }
+
+    /// Retrying a first-section replan after a retryable failure must bind the retained contact
+    /// flag to the planning target, while preserving finishing for a matching contacted target
+    /// and for explicit Enter.
+    #[test]
+    fn next_section_retry_binds_contact_flag_to_planning_target() {
+        let (s, view, draft) = fixture();
+        let sizes = (250_000, 600_000, 300_000);
+        let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
+
+        // 1) Multi-section preview ending on copper B -> replan targets A -> retryable worker
+        // failure -> second button click off canvas must treat mismatched last_preview (B, true)
+        // as uncontacted and keep routing open at A.
+        let mut p = Planning::default();
+        p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        let full = p.current_path().unwrap();
+        assert_eq!(full.len(), 3);
+        let first_end = full[1];
+        assert_ne!(first_end, goal);
+        p.inline_source = None;
+        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
+        assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+        assert_eq!(p.wanted.as_ref().unwrap().key.request.target, first_end);
+
+        // Simulate a retryable worker-capacity failure on the queued first-section replan.
+        p.queue.cancel();
+        p.error = Some("Route planning worker saturated".into());
+        p.retryable = true;
+        let err = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().unwrap_err();
+        assert!(err.contains("saturated"));
+        assert!(!p.committing());
+        assert_eq!(p.wanted.as_ref().unwrap().key.request.target, first_end);
+
+        // Second button click while pointer stays off canvas (last_preview still holds (goal, true)).
+        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
+        for _ in 0..100 {
+            assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert_eq!(p.current_path(), Some(vec![draft.points[0], first_end]));
+        p.mark_preparation_requested();
+        let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
+        assert_eq!(adopted.points, vec![draft.points[0], first_end]);
+        assert!(matches!(adopted.action, Action::Vertex { finish: false }), "mismatched contact flag must not finish at first_end");
+
+        // 2) Matching contacted single-section target preserves finishing.
+        let mut single = Planning::default();
+        let straight = Point { x_nm: 3_000_000, y_nm: 0 };
+        single.request(&draft, view.board.target.unwrap(), straight, false, sizes, None);
+        for _ in 0..100 {
+            single.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if single.current_ready() {
+                break;
+            }
+        }
+        assert_eq!(single.current_path(), Some(vec![draft.points[0], straight]));
+        assert!(single.request_next_section_on_current(&draft, sizes, false, Some((straight, true))));
+        single.mark_preparation_requested();
+        let adopted = single.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
+        assert_eq!(adopted.points, vec![draft.points[0], straight]);
+        assert!(matches!(adopted.action, Action::Vertex { finish: true }), "matching contacted single section must still finish");
+
+        // 3) Explicit Enter during the retried first-section action still finishes.
+        let mut with_enter = Planning::default();
+        with_enter.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+        for _ in 0..100 {
+            with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if with_enter.current_ready() {
+                break;
+            }
+        }
+        with_enter.inline_source = None;
+        assert!(with_enter.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
+        assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+        with_enter.queue.cancel();
+        with_enter.error = Some("Route planning worker saturated".into());
+        with_enter.retryable = true;
+        assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
+        assert!(with_enter.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
+        with_enter.finish_pending_vertex();
+        for _ in 0..100 {
+            assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+            if with_enter.current_ready() {
+                break;
+            }
+        }
+        with_enter.mark_preparation_requested();
+        let adopted = with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
+        assert_eq!(adopted.points, vec![draft.points[0], first_end]);
+        assert!(matches!(adopted.action, Action::Vertex { finish: true }), "explicit Enter must still finish");
+    }
+
+    /// Off-canvas Place next section must refuse when the displayed preview is no longer current
+    /// for the active planning target, so it cannot latch an unshown target's first section.
+    #[test]
+    fn next_section_on_current_refuses_stale_displayed_preview() {
+        let (s, view, draft) = fixture();
+        let mut p = Planning::default();
+        let sizes = (250_000, 600_000, 300_000);
+        let a = Point { x_nm: 2_000_000, y_nm: 2_000_000 };
+        let b = Point { x_nm: 6_000_000, y_nm: 1_000_000 };
+
+        p.request(&draft, view.board.target.unwrap(), a, false, sizes, None);
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert!(p.current_ready());
+        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+
+        // Start planning target B while preview A remains displayed.
+        p.inline_source = None;
+        p.request(&draft, view.board.target.unwrap(), b, false, sizes, None);
+        assert!(!p.current_ready());
+        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+        assert!(
+            !p.request_next_section_on_current(&draft, sizes, false, Some((b, false))),
+            "must refuse while target B is still planning behind displayed preview A"
+        );
+        assert!(!p.committing());
+
+        // Exhausted search for B leaves preview A visible; button must still refuse.
+        let wanted = p.wanted.as_ref().unwrap();
+        let job = s.prepare_route_plan(p.context.as_ref().unwrap(), wanted.key.request.clone(), 1).unwrap();
+        p.queue.submit(Queued { id: wanted.generation, job });
+        p.submitted = true;
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.status().as_deref() == Some("Route search incomplete") {
+                break;
+            }
+        }
+        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+        assert!(
+            !p.request_next_section_on_current(&draft, sizes, false, Some((b, false))),
+            "must refuse when displayed preview A is not current for exhausted target B"
+        );
+        assert!(!p.committing());
+    }
+
+    /// A refused Finish track in Highlight mode must not leak finish intent into a subsequent
+    /// Place next section reusing the same preview, while explicit Enter during the new action
+    /// still finishes.
+    #[test]
+    fn refused_highlight_finish_does_not_leak_into_next_section() {
+        let (mut s, view, mut draft) = fixture();
+        let revision = s.revision();
+        s.apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({
+                "layer": draft.layer,
+                "width_nm": 500_000,
+                "points": [
+                    {"x_nm": 4_000_000, "y_nm": -1_000_000},
+                    {"x_nm": 4_000_000, "y_nm": 4_000_000}
+                ],
+                "expected_revision": revision
+            }),
+        )
+        .unwrap();
+        draft.source = view.input(&s).unwrap();
+        draft.mode = Mode::Highlight;
+
+        let sizes = (250_000, 600_000, 300_000);
+        let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
+
+        // Test both off-canvas button (`request_next_section_on_current`) and on-canvas (`request`).
+        for use_on_current in [true, false] {
+            let mut p = Planning::default();
+            p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+            for _ in 0..100 {
+                p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+                if p.ready.is_some() {
+                    break;
+                }
+            }
+            let ready = p.ready.as_ref().expect("blocked highlight plan should complete");
+            assert!(matches!(ready.plan.outcome, Outcome::Blocked { .. }));
+            assert!(!ready.plan.start_blocked);
+            assert_eq!(ready.plan.points.len(), 3, "later leg blocked in Highlight mode: {:?}", ready.plan.points);
+            let first_end = ready.plan.points[1];
+
+            // Finish track on this blocked preview is refused.
+            p.request(&draft, view.board.target.unwrap(), goal, false, sizes, Some(Action::Vertex { finish: true }));
+            p.finish_pending_vertex();
+            assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
+            assert!(!p.committing());
+
+            // Reusing the same preview for Place next section must leave routing open.
+            if use_on_current {
+                assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, false))));
+            } else {
+                p.request(&draft, view.board.target.unwrap(), goal, false, sizes, Some(Action::NextSection { finish_if_single: false }));
+            }
+            assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+            for _ in 0..100 {
+                assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+                if p.current_ready() {
+                    break;
+                }
+            }
+            assert_eq!(p.current_path(), Some(vec![draft.points[0], first_end]));
+            p.mark_preparation_requested();
+            let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
+            assert_eq!(adopted.points, vec![draft.points[0], first_end]);
+            assert!(
+                matches!(adopted.action, Action::Vertex { finish: false }),
+                "stale refused finish must not leak into Place next section (use_on_current={use_on_current})"
+            );
+        }
+
+        // Explicit Enter during the new Place next section action still finishes.
+        let mut p = Planning::default();
+        p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.ready.is_some() {
+                break;
+            }
+        }
+        let first_end = p.ready.as_ref().unwrap().plan.points[1];
+        p.request(&draft, view.board.target.unwrap(), goal, false, sizes, Some(Action::Vertex { finish: true }));
+        p.finish_pending_vertex();
+        assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
+
+        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, false))));
+        p.finish_pending_vertex();
+        assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+        for _ in 0..100 {
+            assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+            if p.current_ready() {
+                break;
+            }
+        }
+        p.mark_preparation_requested();
+        let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
+        assert_eq!(adopted.points, vec![draft.points[0], first_end]);
+        assert!(matches!(adopted.action, Action::Vertex { finish: true }), "explicit Enter during Place next section must still finish");
     }
 }
