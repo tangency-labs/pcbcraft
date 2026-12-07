@@ -303,11 +303,12 @@ file, sheet occurrence, and contact coordinates.
   group of two or more pins, or with *duplicate pin numbers are jumpers* set
   (even if no number repeats), including through `extends`. The message names
   the part and the joined pins.
-- Bus forms with no exact native counterpart: diagonal buses, bus entries
-  other than 2.54 mm along each axis, labels on a bus that aren't vector names
-  such as `D[0..7]` (bus groups like `{SDA SCL}` included), global labels on a
-  bus, labels with a vector name that aren't on a bus, and buses carried by
-  hierarchical labels or sheet pins.
+- Bus forms with no exact native counterpart: diagonal buses, buses that
+  collapse to one point, bus entries other than 2.54 mm along each axis, labels
+  on a bus that aren't vector names such as `D[0..7]` (bus groups like
+  `{SDA SCL}` included), global labels on a bus, labels with a vector or group
+  bus name that aren't on a bus, and buses carried by hierarchical labels or
+  sheet pins: one with a vector or group bus name, or one that lies on a bus.
 - Missing sheet files, cycles, conflicting occurrence records, and parent pins
   without a matching child label. Sub-sheets or hierarchical labels supplied
   through the single-sheet headless command also fail.
@@ -363,7 +364,8 @@ pin) and refuses the result if the native project's connections differ. That
 check uses the same reading of the file as the import, including how a placed
 symbol's rotation and mirror move its pins (turned first, then mirrored, as the
 files observed show). The report counts wire ends that touch nothing, which is
-also what a misplaced pin would leave behind.
+also what a misplaced pin would leave behind; a wire end on a bus entry touches
+the entry.
 
 ## What is left out, and reported
 

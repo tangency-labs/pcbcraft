@@ -112,6 +112,23 @@ fn a_route_keeps_the_named_anchors_it_runs_through() {
     assert_eq!(s.project().unwrap().connectivity().nets, nets);
 }
 
+/// A bus entry reaches the net of any wire through its wire end, so a jog that carries one
+/// keeps running through it: the straight run would leave the entry unconnected.
+#[test]
+fn a_route_keeps_the_bus_entry_wire_ends_it_runs_through() {
+    let mut s = session();
+    let jogged = draw(&mut s, p(0, 30), &[p(4, 30), p(4, 32), p(6, 32), p(6, 30)], p(10, 30));
+    run(&mut s, crate::buses::DRAW, json!({"points":[p(0, 34), p(10, 34)]}));
+    run(&mut s, crate::buses::PLACE_ENTRY, json!({"x_nm":p(3, 34).x_nm,"y_nm":p(3, 34).y_nm,"direction":"up_right"}));
+    assert_eq!(s.project().unwrap().bus_entries()[0].wire_end(), p(5, 32));
+
+    run(&mut s, CLEAN_UP, json!({"items":wires(&[&jogged])}));
+    let after = route(&s, &jogged);
+    assert!(path_contains_point(&after, p(5, 32)), "{after:?}");
+    assert_ne!(after, [p(0, 30), p(10, 30)]);
+    assert_eq!(s.project().unwrap().bus_analysis().entries[0].status, crate::buses::EntryStatus::Unlabeled, "the entry still meets the wire");
+}
+
 /// A bus label makes no electrical contact, so a wire jog under one can straighten whenever
 /// the shorter route clears the drawn bus stub and name.
 #[test]

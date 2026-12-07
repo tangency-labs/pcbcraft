@@ -71,7 +71,9 @@ another wire. A label's hidden name is not an obstacle; a global label still kee
 its flag and a bus label still keeps its stub. A local or global label or power
 terminal connects every wire leg through its anchor, so a candidate must also run
 through exactly the anchors the wire already runs through; a bus label makes no
-electrical contact, so its anchor neither holds a wire nor joins a crossing. A box
+electrical contact, so its anchor neither holds a wire nor joins a crossing. A bus
+entry reaches the net of a wire through its wire end, so a candidate also runs
+through exactly the bus entry wire ends the wire already runs through. A box
 that already holds one of the wire's own ends is ignored for that wire.
 
 Among the remaining candidates the lowest cost wins, where one crossing counts as

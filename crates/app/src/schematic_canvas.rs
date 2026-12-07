@@ -710,9 +710,12 @@ pub(crate) fn show(
     {
         return click;
     }
-    // Wires, pins, labels, notes and symbols under the pointer keep their own clicks and drags.
+    // Wires, pins, labels, notes, symbols and symbol fields under the pointer keep their own
+    // clicks and drags.
     let occupied = |p: Pos2| {
-        !selection::at(ui, project, camera, rect, p, filters).is_empty() || wires::node_at(project, camera, rect, p, draft, revision).is_some()
+        !selection::at(ui, project, camera, rect, p, filters).is_empty()
+            || wires::node_at(project, camera, rect, p, draft, revision).is_some()
+            || (filters.symbols && fields::at(ui, project, camera, rect, p).is_some())
     };
     if let Some(click) = crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, occupied) {
         return click;

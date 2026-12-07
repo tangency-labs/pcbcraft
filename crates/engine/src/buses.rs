@@ -8,7 +8,7 @@
 //! a bus never merges nets: each member keeps the same-sheet net of its name, exactly as with a
 //! bus label alone. What a drawn bus adds is a checked assignment. An entry reaches the member
 //! whose net its wire is on, and an entry whose wire has no name, a name the bus does not carry,
-//! or several members, is reported by inspection and by the electrical rules check, as are a
+//! or several members, or whose wire end touches several nets, is reported by inspection and by the electrical rules check, as are a
 //! bus without a label and a bus whose labels name different members.
 
 use crate::net_labels::{Style, bus};
@@ -237,6 +237,8 @@ pub enum EntryStatus {
     NotMember,
     /// The net at its wire end is the net of several members.
     Ambiguous,
+    /// Its wire end touches several nets, such as two crossing wires with no junction.
+    SeveralNets,
 }
 
 impl EntryStatus {
@@ -251,6 +253,7 @@ impl EntryStatus {
             Self::Unlabeled => Some(("bus_entry_unlabeled", "error")),
             Self::NotMember => Some(("bus_entry_not_member", "error")),
             Self::Ambiguous => Some(("bus_entry_ambiguous", "error")),
+            Self::SeveralNets => Some(("bus_entry_several_nets", "error")),
         }
     }
 }
@@ -268,8 +271,9 @@ pub struct EntryState {
     /// The member it reaches, when connected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
-    /// The names on its wire's net when no member matches, or the matching members when
-    /// several do, in ascending order.
+    /// The names on its wire's net when no member matches, the matching members when several
+    /// do, or the names on every touched net when its wire end touches several, in ascending
+    /// order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
 }
@@ -292,7 +296,8 @@ pub struct Finding {
     /// The bus or bus entry identity.
     pub object: String,
     pub at: Point,
-    /// The names involved, as in [`EntryState::names`]; bus labels for a label conflict.
+    /// The names involved, as in [`EntryState::names`]; bus label identities for a label
+    /// conflict. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
 }
@@ -498,6 +503,12 @@ impl Project {
                 }
                 let nets: BTreeSet<usize> = ends.into_iter().filter_map(net_of).collect();
                 let names: BTreeSet<String> = nets.iter().flat_map(|&net| graph.net_names(net).iter().cloned()).collect();
+                // Touching several nets, the entry reaches no single member, whatever they carry.
+                if nets.len() > 1 {
+                    state.status = EntryStatus::SeveralNets;
+                    state.names = names.into_iter().collect();
+                    return state;
+                }
                 if names.is_empty() {
                     state.status = EntryStatus::Unlabeled;
                     return state;
@@ -634,8 +645,9 @@ fn find<T>(items: &[T], params: &Value, prefix: &str, id: impl Fn(&T) -> u64, wh
 
 impl Session {
     /// Draw, reshape or delete a bus, or place, change or delete a bus entry, as one undo step.
-    /// Unknown or foreign IDs, invalid geometry, full sheets and stale revisions leave the
-    /// snapshot intact; an unchanged edit records nothing. No wire, junction or net changes.
+    /// Unknown or foreign IDs, invalid geometry, full sheets, an entry whose wire end would land
+    /// on a no-connect mark, and stale revisions leave the snapshot intact; an unchanged edit
+    /// records nothing. No wire, junction or net changes.
     pub(crate) fn edit_bus(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let mut project = self.open_project()?.clone();
@@ -668,6 +680,7 @@ impl Session {
                 let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
                 let entry = BusEntry { id: self.next_object_id()?, at, direction: direction(params, None)? };
                 entry.validate().map_err(CommandError::InvalidParams)?;
+                project.wire_attachment_policy().check(entry.wire_end())?;
                 Arc::make_mut(&mut project.sheet_mut().bus_entries).push(entry);
             }
             SET_ENTRY | DELETE_ENTRY => {
@@ -681,6 +694,9 @@ impl Session {
                     entry.validate().map_err(CommandError::InvalidParams)?;
                     if *current == entry {
                         return Ok(());
+                    }
+                    if entry.wire_end() != current.wire_end() {
+                        project.wire_attachment_policy().check(entry.wire_end())?;
                     }
                     Arc::make_mut(&mut project.sheet_mut().bus_entries)[index] = entry;
                 }

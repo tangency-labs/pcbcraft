@@ -175,12 +175,13 @@ impl PcbApp {
     }
 
     /// Inspection-only selections never turn hovered owner shortcuts into edit authority.
-    /// Explicit drawing tools and modified navigation shortcuts remain available.
+    /// Explicit drawing tools and modified navigation shortcuts remain available, and so do the
+    /// keys of a selected bus or bus entry kept beside an additive inspection.
     pub(super) fn consume_inspection_edit_keys(&self, ctx: &egui::Context) {
         let view = &self.views.active;
         let only = !view.inspection.is_empty()
             && match view.workspace {
-                Workspace::Schematic => view.schematic.tool.is_none() && view.schematic.selection.is_empty(),
+                Workspace::Schematic => view.schematic.tool.is_none() && view.schematic.selection.is_empty() && view.schematic.selected_bus.is_none(),
                 Workspace::Board => {
                     !crate::board_clipboard::busy(&view.board)
                         && view.board.selection.is_empty()

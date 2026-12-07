@@ -537,6 +537,8 @@ impl EditorView {
                             || !drawing.hierarchical_labels().is_empty()
                             || !drawing.sheet_symbols().is_empty()
                             || !drawing.texts().is_empty()
+                            || !drawing.buses().is_empty()
+                            || !drawing.bus_entries().is_empty()
                     })
                 {
                     self.camera.request_initial_fit();

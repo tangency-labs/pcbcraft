@@ -247,19 +247,12 @@ fn import_sheet(
 ) -> Result<(Imported, SheetNets), CommandError> {
     let mut interface_labels = Vec::new();
     let mut interface_pins = Vec::new();
-    let mut bus_pins = Vec::new();
+    let mut sheet_pins = Vec::new();
     let hierarchical = scope.is_some();
     if hierarchical {
         // The tree builder has already created the native ports and their repeated anchors.
         interface_pins.extend(schematic.sheets.iter().flat_map(|sheet| sheet.pins.iter().map(|pin| pin.at)));
-        bus_pins.extend(
-            schematic
-                .sheets
-                .iter()
-                .flat_map(|sheet| &sheet.pins)
-                .filter(|pin| crate::net_labels::bus::members(&pin.name).is_ok())
-                .map(|pin| pin.name.clone()),
-        );
+        sheet_pins.extend(schematic.sheets.iter().flat_map(|sheet| &sheet.pins).map(|pin| (pin.name.clone(), pin.at)));
         schematic.sheets.clear();
         schematic.labels.retain(|label| {
             if label.kind == LabelKind::Hierarchical {
@@ -304,7 +297,7 @@ fn import_sheet(
     }
     // Bus labels leave the file's labels here, before the label checks, the wiring and the net
     // check, none of which they take part in.
-    let bus_plan = buses::plan(&mut schematic, &interface_labels, &bus_pins, &mut refusals);
+    let bus_plan = buses::plan(&mut schematic, &interface_labels, &sheet_pins, &mut refusals);
     refuse_unsupported(&schematic, &mut refusals);
     report.add("sheet drawings left out", schematic.graphics.len());
 
@@ -416,7 +409,7 @@ fn import_sheet(
 
     let mut builder = Builder::new(name, &converted, scope)?;
     let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report)?;
-    builder.wire(&schematic, &segments, &placed, &converted, &pins, &mut report)?;
+    builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report)?;
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
     builder.buses(&bus_plan, &mut report)?;
@@ -1049,7 +1042,10 @@ impl Builder {
         self.apply(crate::SET_SYMBOL_FIELDS, params, &format!("setting the fields of {}", symbol.reference))
     }
 
-    /// Draw the wires, connect touching pins, place the labels and mark the no-connects.
+    /// Draw the wires, connect touching pins, place the labels and mark the no-connects. A wire
+    /// end on one of `entry_ends`, the wire ends of the planned bus entries, is not counted as
+    /// touching nothing.
+    #[allow(clippy::too_many_arguments)]
     fn wire(
         &mut self,
         schematic: &Schematic,
@@ -1057,6 +1053,7 @@ impl Builder {
         placed: &[Placed],
         converted: &BTreeMap<&str, symbols::Converted>,
         pins: &LibraryPins,
+        entry_ends: &BTreeSet<Point>,
         report: &mut Report,
     ) -> Result<(), CommandError> {
         // Where each pin connects, and the pins that share a point.
@@ -1120,7 +1117,14 @@ impl Builder {
         }
         let loose: BTreeSet<Point> = degree
             .iter()
-            .filter(|(p, n)| **n == 1 && !pins_at.contains_key(p) && !interfaces.contains_key(p) && !labels.contains(p) && !no_connects.contains(p))
+            .filter(|(p, n)| {
+                **n == 1
+                    && !pins_at.contains_key(p)
+                    && !interfaces.contains_key(p)
+                    && !labels.contains(p)
+                    && !no_connects.contains(p)
+                    && !entry_ends.contains(p)
+            })
             .map(|(p, _)| *p)
             .collect();
         report.add("wire ends that touch nothing", loose.len());

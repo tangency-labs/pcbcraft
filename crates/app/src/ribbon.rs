@@ -302,14 +302,16 @@ impl Action {
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
-                        || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some()))
+                        || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
+                        || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_)))))
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
                 schematic
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
-                        || app.views.active.schematic.selection.len() > 1)
+                        || app.views.active.schematic.selection.len() > 1
+                        || matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_))))
             }
             Self::Delete => {
                 schematic
@@ -435,7 +437,11 @@ impl PcbApp {
             Action::Bom => self.open_bom(),
             Action::Variants => self.open_variants(),
             Action::Move | Action::Rotate => {
-                if action == Action::Move
+                if action == Action::Rotate
+                    && let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus
+                {
+                    self.turn_bus_entry(id, pcbcraft_engine::buses::Direction::rotated);
+                } else if action == Action::Move
                     && let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
                 {
                     if let Some(source) = self.views.active.input(&self.session) {
@@ -471,8 +477,18 @@ impl PcbApp {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });
                 }
             }
-            Action::MirrorHorizontal => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Horizontal),
-            Action::MirrorVertical => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Vertical),
+            Action::MirrorHorizontal | Action::MirrorVertical => {
+                let axis = if action == Action::MirrorHorizontal {
+                    pcbcraft_engine::schematic::MirrorAxis::Horizontal
+                } else {
+                    pcbcraft_engine::schematic::MirrorAxis::Vertical
+                };
+                if let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus {
+                    self.turn_bus_entry(id, move |direction| direction.mirrored(axis));
+                } else {
+                    self.mirror_selected(axis);
+                }
+            }
             Action::Delete => {
                 if let Some(label) = self
                     .views

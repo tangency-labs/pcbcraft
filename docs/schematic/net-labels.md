@@ -104,7 +104,9 @@ a bus names every bus joined to it.
 steps away on each axis. R turns the next entry a quarter turn, and X and Y
 mirror it. An entry's wire end is an ordinary place to end a wire: a wire that
 ends there is not a dangling wire. Click a placed bus or entry to select it,
-drag it to move it, press Delete to remove it, and R, X or Y to turn an entry.
+drag it to move it, press Delete to remove it, and R, X or Y (or Rotate, Mirror X
+and Mirror Y in the Modify group) to turn an entry. An entry's wire end cannot be
+placed on a wire end marked no-connect; remove the mark first.
 
 A bus never merges nets and never connects to a pin, wire, junction or label.
 Each entry reaches the member whose net its wire is on, so name the wire with an
@@ -121,6 +123,7 @@ electrical rules check report what does not fit:
 | `bus_entry_unconnected` | warning | Nothing touches the entry's wire end. |
 | `bus_entry_off_bus` | error | The entry's bus end is not on a bus. |
 | `bus_entry_several_buses` | error | The entry's bus end touches buses that are not joined. |
+| `bus_entry_several_nets` | error | The entry's wire end touches several nets, such as two wires crossing without a junction. |
 
 Labels that list the same members in another order agree. Open bus ends and
 open entry ends show the dangling-end mark.

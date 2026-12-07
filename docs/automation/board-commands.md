@@ -206,7 +206,9 @@ The `erc_report` object contains `project`, the `revision` it ran on,
 The rules are `no_connect`, whose `result.no_connect_check` matches what
 `schematic.check_no_connects` returns under that key, then `bus`, whose
 `result.bus_check` lists bus and bus entry findings with `key`, `rule`,
-`severity`, `sheet`, `object`, `at` and the `names` involved (see
+`severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
+any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
+names involved (see
 [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)). Two runs on one
 revision return identical bytes.
 

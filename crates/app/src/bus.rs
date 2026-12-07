@@ -101,8 +101,8 @@ fn distance_sq(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (a + ab * t - p).length_sq()
 }
 
-/// The entry or bus nearest a screen point within the pick radius; entries win ties, since
-/// they sit on top of their bus.
+/// The entry or bus nearest a screen point within the pick radius. The nearer of the closest
+/// entry and the closest bus wins; an entry wins a tie, since it sits on top of its bus.
 pub(crate) fn at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<Item> {
     let radius = (theme::SCHEMATIC_WIRE_HIT_RADIUS / 2.0).powi(2);
     let screen = |point| camera.screen(point, rect);
@@ -112,18 +112,32 @@ pub(crate) fn at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) 
         .map(|entry| (distance_sq(pointer, screen(entry.at), screen(entry.wire_end())), Item::Entry(entry.id)))
         .filter(|(distance, _)| *distance <= radius)
         .min_by(|a, b| a.0.total_cmp(&b.0));
-    entry
-        .or_else(|| {
-            project
-                .buses()
-                .iter()
-                .filter_map(|bus| {
-                    let distance = bus.points.windows(2).map(|leg| distance_sq(pointer, screen(leg[0]), screen(leg[1]))).min_by(f32::total_cmp)?;
-                    (distance <= radius).then_some((distance, Item::Bus(bus.id)))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
+    let bus = project
+        .buses()
+        .iter()
+        .filter_map(|bus| {
+            let distance = bus.points.windows(2).map(|leg| distance_sq(pointer, screen(leg[0]), screen(leg[1]))).min_by(f32::total_cmp)?;
+            (distance <= radius).then_some((distance, Item::Bus(bus.id)))
         })
-        .map(|(_, item)| item)
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    nearest(entry, bus)
+}
+
+/// The nearer of two picks given as squared distances; the entry wins a tie.
+fn nearest(entry: Option<(f32, Item)>, bus: Option<(f32, Item)>) -> Option<Item> {
+    match (entry, bus) {
+        (Some(entry), Some(bus)) => Some(if bus.0 < entry.0 { bus.1 } else { entry.1 }),
+        (entry, bus) => entry.or(bus).map(|(_, item)| item),
+    }
+}
+
+/// Add a clicked point to a bus chain and keep it within [`engine::MAX_POINTS`]. A click off
+/// both axes adds a corner and the point; when only the corner fits, the chain keeps that
+/// valid prefix, which ends on the corner. Returns whether the chain is now full.
+fn extend_capped(points: &mut Vec<Point>, at: Point) -> bool {
+    extend(points, at);
+    points.truncate(engine::MAX_POINTS);
+    points.len() >= engine::MAX_POINTS
 }
 
 /// Paint buses heavy, entries as plain diagonal strokes, open bus and entry ends as small
@@ -266,19 +280,20 @@ impl PcbApp {
     }
 
     /// Apply one canvas event. Drawing adds corners until a click repeats the last point or
-    /// lands on another bus or a bus label, then draws the bus in one command and stays armed.
+    /// lands on another bus or a bus label, or the chain reaches the point limit (keeping a valid
+    /// prefix), then draws the bus in one command and stays armed.
     /// Entry placement repeats; selection and moves address one item by its stable identity.
     pub(super) fn bus_event(&mut self, source: ViewInput, event: Event) {
         match (self.views.active.schematic.tool.clone(), event) {
             (Some(Tool::Bus { revision, mut points }), Event::Point(at)) => {
                 let repeated = points.last() == Some(&at);
-                extend(&mut points, at);
+                let full = extend_capped(&mut points, at);
                 let lands = points.len() >= 2
                     && self.views.active.snapshot(&self.session).is_some_and(|project| {
                         project.buses().iter().any(|bus| bus.contains(at))
                             || project.net_labels().iter().any(|label| label.style == pcbcraft_engine::net_labels::Style::Bus && label.at == at)
                     });
-                if repeated || lands || points.len() >= engine::MAX_POINTS {
+                if repeated || lands || full {
                     self.finish_bus(points, revision);
                 } else {
                     self.views.active.schematic.tool = Some(Tool::Bus { revision, points });
@@ -338,7 +353,7 @@ impl PcbApp {
     }
 
     /// Turn or reflect the selected entry in one command.
-    fn turn_bus_entry(&mut self, id: u64, turn: impl Fn(Direction) -> Direction) {
+    pub(super) fn turn_bus_entry(&mut self, id: u64, turn: impl Fn(Direction) -> Direction) {
         let Some(source) = self.views.active.input(&self.session) else { return };
         let Some(entry) = self.views.active.snapshot(&self.session).and_then(|p| p.bus_entries().iter().find(|e| e.id == id).cloned()) else {
             return;
@@ -466,5 +481,39 @@ mod tests {
         assert_eq!(points.len(), 3, "a repeated point adds nothing");
         extend(&mut points, p(10, 0));
         assert_eq!(points, [p(0, 0), p(10, 0)], "doubling back removes the leg");
+    }
+
+    /// A chain one short of the command limit keeps only the corner of an off-axis click, so the
+    /// finished bus stays within the limit.
+    #[test]
+    fn chains_stay_within_the_point_limit() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut points = Vec::new();
+        // A staircase of alternating legs whose last leg is vertical, so an off-axis click
+        // would add both a corner and the point.
+        let n = engine::MAX_POINTS - 1;
+        for k in 0..n as i64 {
+            let (a, b) = ((k + 1) / 2, k / 2);
+            assert!(!extend_capped(&mut points, if n % 2 == 0 { p(b, a) } else { p(a, b) }));
+        }
+        assert_eq!(points.len(), engine::MAX_POINTS - 1);
+        let last = *points.last().unwrap();
+        let mut corner = points.clone();
+        assert!(extend_capped(&mut corner, p(last.x_nm + 100, last.y_nm + 100)));
+        assert_eq!(corner.len(), engine::MAX_POINTS);
+        assert_eq!(corner.last(), Some(&p(last.x_nm + 100, last.y_nm)), "the corner ends the prefix");
+        assert!(engine::Bus { id: 1, points: corner }.validate().is_ok());
+    }
+
+    /// The nearer pick wins, so a bus under the pointer beats an entry farther away, and an
+    /// entry wins an exact tie.
+    #[test]
+    fn the_nearer_of_entry_and_bus_wins() {
+        let (entry, bus) = (Item::Entry(1), Item::Bus(2));
+        assert_eq!(nearest(Some((4.0, entry)), Some((0.0, bus))), Some(bus));
+        assert_eq!(nearest(Some((1.0, entry)), Some((1.0, bus))), Some(entry));
+        assert_eq!(nearest(Some((0.0, entry)), Some((4.0, bus))), Some(entry));
+        assert_eq!(nearest(None, Some((4.0, bus))), Some(bus));
+        assert_eq!(nearest(None, None), None);
     }
 }

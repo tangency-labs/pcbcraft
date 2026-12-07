@@ -5,7 +5,8 @@
 //! None of them joins a net, so the wiring and the net check run without them; they are drawn
 //! after the wiring. What has no exact native form is refused: diagonal buses, entries other
 //! than 2.54 mm on each axis, labels on a bus that are not vector names such as `D[0..7]`,
-//! global labels on a bus, and bus names on hierarchical labels and sheet pins.
+//! global labels on a bus, buses that collapse to one point, and bus names (vector or brace
+//! group) on hierarchical labels and sheet pins, or either of them on a bus.
 
 use super::{Builder, Refusals, exact_mm};
 use crate::CommandError;
@@ -14,6 +15,7 @@ use crate::net_labels::bus;
 use pcbcraft_kicad::Point;
 use pcbcraft_kicad::schematic::{Label, LabelKind, Schematic};
 use serde_json::json;
+use std::collections::BTreeSet;
 
 /// What the importer draws after the wiring.
 #[derive(Default)]
@@ -23,6 +25,25 @@ pub(super) struct Plan {
     entries: Vec<(Point, Direction)>,
     /// Local labels on a bus, taken out of the file's labels.
     labels: Vec<Label>,
+}
+
+impl Plan {
+    /// Where ordinary wires meet the planned entries: a wire end there touches an entry.
+    pub(super) fn entry_wire_ends(&self) -> BTreeSet<Point> {
+        self.entries
+            .iter()
+            .map(|(at, direction)| {
+                let (x, y) = direction.signs();
+                Point { x_nm: at.x_nm + x * native::ENTRY_SIZE_NM, y_nm: at.y_nm + y * native::ENTRY_SIZE_NM }
+            })
+            .collect()
+    }
+}
+
+/// Whether a name is a bus name: a vector such as `D[0..7]` or a brace group such as
+/// `{SDA SCL}` or `I2C{SDA SCL}`, which KiCad also treats as a bus.
+fn bus_name(name: &str) -> bool {
+    bus::members(name).is_ok() || (name.ends_with('}') && name.contains('{'))
 }
 
 /// A position for refusal messages.
@@ -53,8 +74,9 @@ fn direction(x: i64, y: i64) -> Direction {
 /// Read the file's buses, entries and bus labels into a plan, taking the bus labels out of
 /// `schematic.labels` so the wiring and the net check never see them. Adds a refusal for
 /// whatever has no exact native form; `interface` holds the sheet's hierarchical labels and
-/// `bus_pins` the names of sheet pins, both already set aside by the caller.
-pub(super) fn plan(schematic: &mut Schematic, interface: &[(String, Point)], bus_pins: &[String], refusals: &mut Refusals) -> Plan {
+/// `sheet_pins` the names and positions of its sheet symbols' pins, both already set aside by
+/// the caller. A bus name or a position on a bus refuses either kind.
+pub(super) fn plan(schematic: &mut Schematic, interface: &[(String, Point)], sheet_pins: &[(String, Point)], refusals: &mut Refusals) -> Plan {
     let mut plan = Plan::default();
     for line in &schematic.buses {
         let mut points: Vec<Point> = Vec::with_capacity(line.points.len());
@@ -64,6 +86,9 @@ pub(super) fn plan(schematic: &mut Schematic, interface: &[(String, Point)], bus
             }
         }
         if points.len() < 2 {
+            if let Some(&at) = points.first() {
+                refusals.add(format!("a bus at {} has no length", mm(at)));
+            }
             continue;
         }
         if let Some(leg) = points.windows(2).find(|leg| leg[0].x_nm != leg[1].x_nm && leg[0].y_nm != leg[1].y_nm) {
@@ -106,7 +131,7 @@ pub(super) fn plan(schematic: &mut Schematic, interface: &[(String, Point)], bus
                 refusals.add(format!("label `{}` is on a bus but isn't a vector bus name such as D[0..7]", truncated(&label.name)));
             }
             (true, _) => refusals.add(format!("global label `{}` is on a bus; only local bus labels import", truncated(&label.name))),
-            (false, _) if vector => {
+            (false, _) if vector || bus_name(&label.name) => {
                 refusals.add(format!("label `{}` has a bus name but isn't on a bus", truncated(&label.name)));
             }
             (false, _) => labels.push(label),
@@ -114,12 +139,14 @@ pub(super) fn plan(schematic: &mut Schematic, interface: &[(String, Point)], bus
     }
     schematic.labels = labels;
     for (name, at) in interface {
-        if bus::members(name).is_ok() || on_bus(*at) {
+        if bus_name(name) || on_bus(*at) {
             refusals.add(format!("hierarchical label `{}` carries a bus, which hierarchical sheets don't pass yet", truncated(name)));
         }
     }
-    for name in bus_pins {
-        refusals.add(format!("sheet pin `{}` carries a bus, which hierarchical sheets don't pass yet", truncated(name)));
+    for (name, at) in sheet_pins {
+        if bus_name(name) || on_bus(*at) {
+            refusals.add(format!("sheet pin `{}` carries a bus, which hierarchical sheets don't pass yet", truncated(name)));
+        }
     }
     plan
 }

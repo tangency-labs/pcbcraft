@@ -298,20 +298,96 @@ fn dangling_points_and_wire_ends() {
 }
 
 /// Healing and cleaning up wires leave buses and entries untouched, and never join a bus to a
-/// wire.
+/// wire. Each command succeeds and repairs a wire that needs it: a self-crossing route heals
+/// and a jog straightens, so a refused or no-op command cannot pass.
 #[test]
 fn wire_repairs_leave_buses_alone() {
     let (mut s, _, _) = fixture();
     let buses = s.project().unwrap().buses().to_vec();
     let entries = s.project().unwrap().bus_entries().to_vec();
-    let wires: Vec<_> = s.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
-    let items = json!({"symbols":[],"wires":wires});
-    for command in [HEAL_WIRES, wire::cleanup::CLEAN_UP] {
-        let _ = s.apply(command, &json!({"items":items.clone(),"expected_revision":s.revision()}));
+    let at = |x: i64, y: i64| Point { x_nm: x * G, y_nm: y * G };
+    let route = |s: &Session, id: &str| {
+        let project = s.project().unwrap();
+        project.wire_path(project.wires().iter().find(|wire| wire.id() == id).unwrap())
+    };
+    let looped = [at(6, -60), at(6, -48), at(-4, -48), at(-4, -54), at(6, -54), at(6, -48)];
+    apply(&mut s, DRAW_WIRE, json!({"from":at(-10, -60),"to":at(20, -48),"bends":looped,"auto_heal":false}));
+    let crossing = s.project().unwrap().wires().last().unwrap().id();
+    let jog = [at(4, -80), at(4, -78), at(6, -78), at(6, -80)];
+    apply(&mut s, DRAW_WIRE, json!({"from":at(0, -80),"to":at(10, -80),"bends":jog,"auto_heal":false}));
+    let jogged = s.project().unwrap().wires().last().unwrap().id();
+    let repairs = [
+        (HEAL_WIRES, crossing, vec![at(-10, -60), at(6, -60), at(6, -48), at(20, -48)]),
+        (wire::cleanup::CLEAN_UP, jogged, vec![at(0, -80), at(10, -80)]),
+    ];
+    for (command, repaired, expected) in repairs {
+        let wires: Vec<_> = s.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+        let revision = s.revision();
+        s.apply(command, &json!({"items":{"symbols":[],"wires":wires},"expected_revision":revision}))
+            .unwrap_or_else(|error| panic!("{command}: {error}"));
+        assert!(s.revision() > revision, "{command} repaired a wire");
+        assert_eq!(route(&s, repaired.as_str()), expected, "{command}");
         assert_eq!(s.project().unwrap().buses(), buses.as_slice(), "{command}");
         assert_eq!(s.project().unwrap().bus_entries(), entries.as_slice(), "{command}");
         assert!(statuses(&mut s).iter().all(|status| status == "connected"), "{command}");
     }
+}
+
+/// An entry whose wire end sits where two wires of different nets cross without a junction
+/// reaches no single member, even when one of the nets is a member's.
+#[test]
+fn an_entry_on_two_nets_is_not_connected() {
+    let mut s = session();
+    apply(&mut s, DRAW, json!({"points":[point(0, 0), point(10 * G, 0)]}));
+    apply(&mut s, net_labels::ADD, json!({"name":"D[0..1]","style":"bus","x_nm":0,"y_nm":0}));
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":4 * G,"y_nm":0,"direction":"up_right"}));
+    apply(&mut s, DRAW_WIRE, json!({"from":point(2 * G, -2 * G),"to":point(10 * G, -2 * G),"bends":[],"auto_heal":false}));
+    apply(&mut s, net_labels::ADD, json!({"name":"D0","style":"local","x_nm":2 * G,"y_nm":-2 * G}));
+    apply(&mut s, DRAW_WIRE, json!({"from":point(6 * G, -8 * G),"to":point(6 * G, -G),"bends":[],"auto_heal":false}));
+    apply(&mut s, net_labels::ADD, json!({"name":"X","style":"local","x_nm":6 * G,"y_nm":-8 * G}));
+    let reply = inspect(&mut s);
+    assert_eq!(reply["entries"][0]["status"], "several_nets", "{reply}");
+    assert_eq!(reply["entries"][0]["names"], json!(["D0", "X"]));
+    assert!(reply["entries"][0].get("member").is_none(), "{reply}");
+    let rules: Vec<_> = s.project().unwrap().check_buses().findings.iter().map(|f| f.rule).collect();
+    assert_eq!(rules, ["bus_entry_several_nets"]);
+}
+
+/// An entry's wire end cannot be placed or moved onto a wire end marked no-connect, and the
+/// refused edit changes nothing.
+#[test]
+fn entries_respect_no_connect_marks() {
+    let mut s = session();
+    apply(&mut s, DRAW, json!({"points":[point(0, 0), point(20 * G, 0)]}));
+    apply(&mut s, DRAW_WIRE, json!({"from":point(6 * G, -2 * G),"to":point(6 * G, -8 * G),"bends":[]}));
+    let marked = Point { x_nm: 6 * G, y_nm: -2 * G };
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == marked).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":14 * G,"y_nm":0,"direction":"up_right"}));
+    let id = s.project().unwrap().bus_entries()[0].object_id();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    for (command, params) in [
+        (PLACE_ENTRY, json!({"x_nm":4 * G,"y_nm":0,"direction":"up_right","expected_revision":revision})),
+        (SET_ENTRY, json!({"id":id,"x_nm":4 * G,"y_nm":0,"expected_revision":revision})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err();
+        assert!(error.to_string().contains(no_connect::WIRE_BLOCKED), "{command}: {error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "{command}");
+        assert_eq!(s.revision(), revision);
+    }
+}
+
+/// Bus inspection is a read, so read-only sessions and revision-only MCP calls serve it, and
+/// the legacy single-file encoder refuses buses instead of dropping them.
+#[test]
+fn inspection_is_a_read_and_legacy_encoding_refuses_buses() {
+    assert!(crate::is_read_command(INSPECT));
+    assert!(!crate::is_read_command(DRAW));
+    let mut s = session();
+    apply(&mut s, DRAW, json!({"points":[point(0, 0), point(10 * G, 0)]}));
+    let error = persistence::encode(s.snapshot().unwrap()).unwrap_err();
+    assert!(error.contains("bus"), "{error}");
 }
 
 /// Buses and entries are optional records of the current sheet format: a no-change save keeps

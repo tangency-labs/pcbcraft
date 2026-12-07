@@ -1784,6 +1784,8 @@ fn buses_entries_and_bus_labels_import() {
     let analysis = project.bus_analysis();
     assert_eq!(analysis.entries.iter().map(|entry| entry.member.clone()).collect::<Vec<_>>(), [Some("D0".into()), Some("D1".into())]);
     assert_eq!(project.check_buses().total_findings, 0);
+    let notes: Vec<_> = imported.report.notes().collect();
+    assert!(!notes.iter().any(|(what, _)| *what == "wire ends that touch nothing"), "wires ending on entries touch them: {notes:?}");
     let saved = encode_documents(imported.project.clone()).unwrap();
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
 }
@@ -1800,4 +1802,24 @@ fn unsupported_bus_forms_are_refused() {
     assert!(refused(&format!(r#"{bus}(global_label "D[0..1]" (at 5 0 0))"#)).contains("only local bus labels import"));
     assert!(refused(r#"(label "D[0..1]" (at 5 5 0))"#).contains("isn't on a bus"));
     assert!(refused(&format!("{bus}(bus_entry (at 5 0) (size 1.27 1.27))")).contains("isn't 2.54 mm"));
+    assert!(refused("(bus (pts (xy 5 5) (xy 5 5)))").contains("has no length"));
+}
+
+/// Sheet pins and hierarchical labels carry a bus when they have a vector or brace group name,
+/// or when they sit on a bus; each is refused, and a scalar pin away from buses is not.
+#[test]
+fn bus_sheet_pins_and_interface_labels_are_refused() {
+    let at = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    let reasons = |pins: &[(&str, Point)], labels: &[(&str, Point)]| {
+        let mut schematic = pcbcraft_kicad::schematic::read_schematic(&file("(bus (pts (xy 0 0) (xy 20 0)))")).unwrap();
+        let own = |list: &[(&str, Point)]| list.iter().map(|(name, at)| (name.to_string(), *at)).collect::<Vec<_>>();
+        let mut refusals = Refusals::default();
+        let _ = buses::plan(&mut schematic, &own(labels), &own(pins), &mut refusals);
+        refusals.check().err().map(|error| error.to_string()).unwrap_or_default()
+    };
+    assert!(reasons(&[("{SDA SCL}", at(50, 50))], &[]).contains("sheet pin `{SDA SCL}` carries a bus"));
+    assert!(reasons(&[("I2C{SDA SCL}", at(50, 50))], &[]).contains("carries a bus"));
+    assert!(reasons(&[("DATA", at(5, 0))], &[]).contains("sheet pin `DATA` carries a bus"));
+    assert_eq!(reasons(&[("DATA", at(50, 50))], &[]), "");
+    assert!(reasons(&[], &[("{SDA SCL}", at(50, 50))]).contains("hierarchical label `{SDA SCL}` carries a bus"));
 }

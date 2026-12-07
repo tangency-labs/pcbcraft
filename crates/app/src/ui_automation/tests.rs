@@ -80,7 +80,8 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
 
 /// #43: the Bus and Bus entry tools are live targets. Named clicks draw a bus through the
 /// shared command, a named key turns the next entry and a click places it; Escape leaves the
-/// tool and one undo removes only the entry.
+/// tool, the Modify ribbon turns and reflects the selected entry, and undo removes those edits
+/// and the entry, leaving the bus.
 #[test]
 fn named_bus_tools_draw_buses_and_place_entries() {
     let mut h = ready();
@@ -124,7 +125,20 @@ fn named_bus_tools_draw_buses_and_place_entries() {
     command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
     assert_eq!(finish(&mut h)["state"], "completed");
     assert!(h.state().views.active.schematic.tool.is_none());
-    h.state_mut().run("edit.undo", &json!({}));
+
+    // The Modify ribbon turns and reflects a selected entry through the same command.
+    h.state_mut().views.active.schematic.selected_bus = Some(crate::bus::Item::Entry(entries[0].id));
+    for (handle, direction) in [
+        ("toolbar:Modify:Rotate", pcbcraft_engine::buses::Direction::DownLeft),
+        ("toolbar:Modify:Mirror X", pcbcraft_engine::buses::Direction::DownRight),
+    ] {
+        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        assert_eq!(h.state().session.project().unwrap().bus_entries()[0].direction, direction, "{handle}");
+    }
+    for _ in 0..3 {
+        h.state_mut().run("edit.undo", &json!({}));
+    }
     assert!(h.state().session.project().unwrap().bus_entries().is_empty());
     assert_eq!(h.state().session.project().unwrap().buses().len(), 1);
 }
