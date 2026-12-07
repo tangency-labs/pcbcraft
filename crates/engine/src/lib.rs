@@ -5225,11 +5225,16 @@ impl Session {
     }
 
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
-    /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
-    /// `{"revision","dragged_tracks"}`, plus `placement` for `pcb.place_near_pad`; every other command answers `{"revision"}` from
-    /// [`Self::apply`]. Creating board commands add the identities they created
-    /// (see [`Self::create_with_ids`]). Scope and stale-revision refusals come first, as in `execute`.
+    /// clients that asked for none. Creating a differential pair returns the stored record in
+    /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks`, and
+    /// `pcb.place_near_pad` also returns `placement`. Creating board commands include the
+    /// identities they created (see [`Self::create_with_ids`]). Every other command returns the
+    /// revision from [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == nets::CREATE_PAIR && params["dry_run"].as_bool() != Some(true) {
+            let revision = self.apply(id, params)?;
+            return Ok(json!({"revision":revision,"pair":self.created_pair_reply(params)?}));
+        }
         if returns_created_ids(id) {
             let mut result = self.create_with_ids(id, params)?;
             result.insert("revision".into(), json!(self.revision));
