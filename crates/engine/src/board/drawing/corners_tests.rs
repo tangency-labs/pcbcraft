@@ -706,8 +706,7 @@ fn chamfer_repairing_self_crossing_outline_refuses_enclosing_other_contour() {
 fn chamfer_on_self_touching_outline_refuses_leaving_cutout_outside() {
     let mut s = configured_session();
     let layer = outline_layer(&s);
-    let outline =
-        add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (40, 20), (40, 40), (20, 40), (20, 20), (0, 20)]), true, None);
+    let outline = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (40, 20), (40, 40), (20, 40), (20, 20), (0, 20)]), true, None);
     add_drawing(&mut s, layer, &mm(&[(2, 2), (6, 2), (6, 6), (2, 6)]), true, None);
     let rev = s.revision();
     for dry_run in [true, false] {

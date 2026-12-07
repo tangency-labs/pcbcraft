@@ -344,12 +344,7 @@ fn collect_other_outlines(items: &[Drawing], edited_index: usize, outline_layers
 /// Verify that replacing `before` with `after` introduces no new collision with any other contour
 /// and preserves contour nesting (preventing a chamfer from turning an enclosed cut-out into board
 /// material or swallowing another contour), even when unrelated contours elsewhere are invalid.
-fn validate_edited_contour_against_others(
-    before: &[Point],
-    after: &[Point],
-    others: &OtherOutlines,
-    selected: &[usize],
-) -> Result<(), CommandError> {
+fn validate_edited_contour_against_others(before: &[Point], after: &[Point], others: &OtherOutlines, selected: &[usize]) -> Result<(), CommandError> {
     // Every chamfer cut is new boundary: it must not touch or cross any other outline drawing,
     // whether or not that drawing already touched the edited contour elsewhere, and whether or
     // not that drawing forms a valid contour.
@@ -395,10 +390,7 @@ fn validate_edited_contour_against_others(
             )));
         }
         if !before_contains_other && after_contains_other {
-            return Err(CommandError::InvalidParams(format!(
-                "Chamfer at {} would enclose another board outline contour.",
-                format_corners(selected)
-            )));
+            return Err(CommandError::InvalidParams(format!("Chamfer at {} would enclose another board outline contour.", format_corners(selected))));
         }
         let other_contains_before = point_in_polygon(other_loop, before_pts[0]);
         let other_contains_after = point_in_polygon(other_loop, after_pts[0]);
