@@ -161,13 +161,14 @@ fn preferences_appearance_controls_cancel_and_defaults_for_frame_rate() {
 #[test]
 fn frame_rate_readout_ignores_clicks_while_parts_catalog_is_modal() {
     let mut h = harness();
+    new_project(&mut h);
     #[cfg(not(target_arch = "wasm32"))]
     {
         h.state_mut().automation.observing = true;
     }
     h.state_mut().preferences.show_frame_rate = true;
     h.run_steps(3);
-    let readout_center = target(&h, "viewport:frame_rate").expect("readout published before modal").rect.center();
+    let at = target(&h, "viewport:frame_rate").expect("readout published before modal").rect.center();
 
     // Open the expanded Parts Catalog (modal input owner while `dialog` stays `Dialog::None`).
     h.key_press(Key::A);
@@ -177,14 +178,9 @@ fn frame_rate_readout_ignores_clicks_while_parts_catalog_is_modal() {
     assert!(target(&h, "viewport:frame_rate").is_none(), "readout must not publish interactive target over modal catalog");
 
     // Clicking where the readout sits must not toggle `frame_rate_details`.
-    h.hover_at(readout_center);
+    h.hover_at(at);
     h.run_steps(1);
-    let button = |pressed| egui::Event::PointerButton {
-        pos: readout_center,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::NONE,
-    };
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     h.input_mut().events.extend([button(true), button(false)]);
     h.run_steps(3);
     assert!(!h.state().preferences.frame_rate_details, "modal catalog must block readout click");
