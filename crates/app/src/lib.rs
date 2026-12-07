@@ -2725,8 +2725,13 @@ impl PcbApp {
             let board = &self.views.active.board;
             let backspace_deletes =
                 !board.tracks.tool && board.zones.tool != Some(board_drawing::Tool::Lines) && board.drawing.tool != Some(board_drawing::Tool::Lines);
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || (backspace_deletes && i.consume_key(Modifiers::NONE, Key::Backspace)))
-            {
+            // A Delete/Backspace chord bound to an action that runs here (Shift+Delete, say) stays for
+            // that action's own dispatch below.
+            let board_actions = keymap::active_in(keymap::Scope::Board);
+            if ctx.input_mut(|i| {
+                self.keymap.consume_unbound_key(i, Key::Delete, &board_actions)
+                    || (backspace_deletes && self.keymap.consume_unbound_key(i, Key::Backspace, &board_actions))
+            }) {
                 if !board_clipboard::busy(&self.views.active.board) {
                     self.delete_board_items();
                 } else if !self.views.active.board.tracks.selected.is_empty() {
