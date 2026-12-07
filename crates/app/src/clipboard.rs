@@ -144,8 +144,14 @@ impl PcbApp {
         if handled {
             return true;
         }
+        // Exact configured Paste Options / Duplicate chords win over the fixed C/X/V fallbacks,
+        // which egui matches with extra Shift/Alt (e.g. Duplicate rebound to Ctrl+Shift+C).
         let action = ctx.input_mut(|i| {
-            if i.consume_key(Modifiers::COMMAND, Key::C) {
+            if self.keymap.consume_exact_in_input(i, crate::keymap::EDIT_PASTE_OPTIONS) {
+                Some(3)
+            } else if self.keymap.consume_exact_in_input(i, crate::keymap::EDIT_DUPLICATE) {
+                Some(4)
+            } else if i.consume_key(Modifiers::COMMAND, Key::C) {
                 Some(0)
             } else if i.consume_key(Modifiers::COMMAND, Key::X) {
                 Some(1)
