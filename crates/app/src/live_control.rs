@@ -1220,6 +1220,20 @@ impl PcbApp {
     }
 }
 
+/// The window and UI input commands every open editor offers, described like engine commands.
+fn described_window_commands() -> Vec<Value> {
+    let mut commands = window_commands::window_catalog();
+    commands.extend(crate::ui_automation::catalog());
+    commands
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often the editor thread described its window commands for live discovery, for tests
+    /// that check a cached catalog is reused rather than rebuilt.
+    pub(crate) static WINDOW_CATALOG_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The open editor as the live connection sees it, for one request on the editor thread.
 pub(super) struct LiveEditor<'a> {
     pub(super) app: &'a mut PcbApp,
@@ -1323,9 +1337,20 @@ impl Editor for LiveEditor<'_> {
     }
 
     fn window_commands(&self) -> Vec<Value> {
-        let mut commands = window_commands::window_catalog();
-        commands.extend(crate::ui_automation::catalog());
-        commands
+        #[cfg(test)]
+        WINDOW_CATALOG_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        described_window_commands()
+    }
+
+    /// The window and UI catalogs are fixed for the process, so the live catalog's revision is
+    /// computed once and a conditional discovery of an unchanged revision builds nothing.
+    fn catalog_revision(&self) -> Option<String> {
+        static REVISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        Some(
+            REVISION
+                .get_or_init(|| pcbcraft_engine::command_api::catalog_revision(&pcbcraft_mcp::live::live_catalog(described_window_commands())))
+                .clone(),
+        )
     }
 
     fn inspect(&self) -> Value {

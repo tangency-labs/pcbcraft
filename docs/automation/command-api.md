@@ -43,8 +43,24 @@ These are three separate things:
   of full descriptors regardless of `filter` or `detail`. A live editor
   (project, window and `ui.` commands) and a headless session (project commands)
   describe different catalogs, and
-  builds differ, so each reports its own revision; it is computed when asked,
-  not stored.
+  builds differ, so each reports its own revision.
+  Pass a revision you already hold as `if_none_match` to `list_commands`:
+  while it is still the current revision the reply is only
+  `{"unchanged": true, "catalog_revision": "..."}` (plus `scope` in a
+  headless session, so you can confirm your cached list, with its
+  `"allowed": false` marks, was read under the same scope), as its one text
+  part and `structuredContent`, whatever `filter`, `detail` or `allowed_only`
+  say. Any other value returns the same full or compact list as a call
+  without it.
+  The live MCP bridge keeps the editor's catalog for the connection, keyed by
+  this revision: `list_commands`, `describe_command` and `describe_commands`
+  ask the editor whether its revision is unchanged (raw live clients do the
+  same with `{"method":"engine.commands","params":{"if_none_match":"..."}}`,
+  answered by `{"result":{"unchanged":true,"catalog_revision":"..."}}`)
+  and reuse the cached descriptors while it is. A new revision replaces the
+  cache, and a failed or lost request drops it, so the next call discovers
+  the whole catalog again. An older editor ignores `if_none_match` and always
+  sends the whole catalog.
 - `capabilities` names the optional protocol features this build offers; a
   feature added later is appended and none is removed. Command schemas from
   `list_commands`, `describe_command` and `describe_commands` say which commands
