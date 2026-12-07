@@ -458,7 +458,7 @@ show both, or hide Value to show only the part number.
 
 Through MCP, set the field with `part.set_fields`, then show it with
 `schematic.set_symbol_fields`, passing the `revision` from the first reply as
-`expected_revision` (42 here; if the field already held the number, the first edit changes
+`expected_revision` (42 here; if the field already had this name and number, the first edit changes
 nothing and the revision stays the same):
 
 ```json
