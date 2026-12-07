@@ -2891,9 +2891,16 @@ impl PcbApp {
                 match self.views.active.schematic.tool.take() {
                     Some(Tool::Wire { start: Some(_), .. }) => self.begin_wire(),
                     // Esc ends the line being drawn, keeping it, or drops a rectangle's first
-                    // corner; a second Esc leaves the tool.
+                    // corner; a second Esc leaves the tool. A line the engine refuses is dropped
+                    // with its reason shown, so Esc always moves toward leaving the tool.
                     Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, points }, revision }) if !points.is_empty() => {
-                        self.finish_graphic(kind, points, revision)
+                        self.finish_graphic(kind, points, revision);
+                        if self.message.is_some() {
+                            self.views.active.schematic.tool = Some(Tool::Graphic {
+                                draft: sheet_graphics::Draft::Draw { kind, points: Vec::new() },
+                                revision: self.session.revision(),
+                            });
+                        }
                     }
                     Some(_) => self.message = None,
                     None => self.select(Selection::default()),

@@ -481,7 +481,7 @@ impl From<WireEndpoint> for Endpoint<'static> {
 
 /// Encode deterministic single-document JSON for migration fixtures and diagnostic tools.
 /// Legacy snapshots retain format 4; adopted allocation metadata requires format 8.
-/// Configured boards, adopted occurrence IDs and sheet paper are refused. Normal saves use
+/// Configured boards, adopted occurrence IDs, sheet paper and sheet drawings are refused. Normal saves use
 /// [`encode_documents`] or [`encode_packed`].
 pub fn encode(project: Arc<Project>) -> Result<Vec<u8>, String> {
     let mut encoder = Encoder::new(project)?;
@@ -516,7 +516,7 @@ impl Encoder {
     /// Begin incremental single-document encoding after rejecting unsupported document features.
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
-    /// occurrence IDs, sheet paper, net classes, and part groups require split documents or an archive; refuse loss.
+    /// occurrence IDs, sheet paper, sheet drawings, net classes, and part groups require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
         if !project.asset_payloads.is_empty() {
             return Err("Binary project assets require split documents or a packed archive.".into());
@@ -612,6 +612,9 @@ impl Encoder {
         }
         if project.sheets.iter().any(|sheet| sheet.page.is_some()) {
             return Err("legacy diagnostic encoding cannot represent sheet paper; use split documents or a packed archive".into());
+        }
+        if project.sheets.iter().any(|sheet| !sheet.graphics.is_empty()) {
+            return Err("legacy diagnostic encoding cannot represent sheet drawings; use split documents or a packed archive".into());
         }
         let mut bytes = Vec::new();
         let registrations = project.board.ownership.records();

@@ -277,3 +277,90 @@ fn drawings_drag_reshape_and_follow_the_graphics_filter() {
     h.run();
     assert!(h.state().session.project().unwrap().graphics().is_empty());
 }
+
+/// A handle of the selected drawing that lies over a symbol body yields to the symbol: the drag
+/// moves the symbol and leaves the drawing unchanged.
+#[test]
+fn a_symbol_under_a_drawing_handle_keeps_its_drag() {
+    let mut h = editor();
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let drawing = rectangle(&mut h, grid(0, 0), grid(10, 6));
+    h.state_mut().select(Selection::one_graphic(drawing.id));
+    h.run();
+    let symbol = h.state().session.project().unwrap().symbols()[0].clone();
+    let (from, to) = (at(&h, 0, 0), at(&h, -4, -4));
+    h.drag_at(from);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.drop_at(to);
+    h.run();
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.graphics()[0].shape, drawing.shape, "the drawing must not be reshaped");
+    assert_ne!(project.symbols()[0].position, symbol.position, "the symbol takes the drag");
+}
+
+/// An unapplied drawing edit is dropped when another inspector takes the card, so reselecting
+/// the drawing shows its stored properties rather than the old draft.
+#[test]
+fn a_drawing_draft_is_dropped_when_a_note_is_selected() {
+    let mut h = editor();
+    h.state_mut().properties_open = true;
+    let drawing = rectangle(&mut h, grid(0, 0), grid(10, 6));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheet_text::ADD, &json!({"text":"Note","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":revision}));
+    h.run();
+    let note = h.state().session.project().unwrap().texts()[0].id;
+    h.state_mut().select(Selection::one_graphic(drawing.id));
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Width").click();
+    h.run();
+    clear_name(&mut h);
+    h.get_by_role_and_label(egui::Role::TextInput, "Width").type_text("0.5 mm");
+    h.run();
+    assert!(h.query_by_label("Apply changes").is_some(), "the edit is pending");
+    h.state_mut().select(Selection::one_text(note));
+    h.run();
+    assert!(h.state().views.active.schematic.properties.graphic_draft.is_none());
+    h.state_mut().select(Selection::one_graphic(drawing.id));
+    h.run();
+    assert!(h.query_by_label("Apply changes").is_none(), "the old draft must not return");
+}
+
+/// A line refused at the sheet's drawing limit keeps every clicked point: Enter retries without
+/// losing a point, and Esc drops the refused line before a second Esc leaves the tool.
+#[test]
+fn a_refused_line_keeps_its_points() {
+    let mut h = editor();
+    for _ in 0..sheet_graphics::MAX_GRAPHICS {
+        let revision = h.state().session.revision();
+        h.state_mut().run(sheet_graphics::ADD, &json!({"shape":{"kind":"line","points":[grid(0, 20), grid(1, 20)]},"expected_revision":revision}));
+    }
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    h.state_mut().begin_graphic(crate::sheet_graphics::Kind::Line);
+    h.run();
+    for (x, y) in [(0, 0), (10, 0), (10, 5)] {
+        let point = at(&h, x, y);
+        click_canvas_at(&mut h, point);
+    }
+    let revision = h.state().session.revision();
+    let drawn = |h: &Harness<'_, PcbApp>| match &h.state().views.active.schematic.tool {
+        Some(Tool::Graphic { draft: crate::sheet_graphics::Draft::Draw { points, .. }, .. }) => points.clone(),
+        other => panic!("unexpected tool {other:?}"),
+    };
+    for _ in 0..2 {
+        h.key_press(Key::Enter);
+        h.run();
+        assert!(h.state().message.is_some(), "the limit refuses the line");
+        assert_eq!(drawn(&h), [grid(0, 0), grid(10, 0), grid(10, 5)]);
+        assert_eq!(h.state().session.revision(), revision);
+    }
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(drawn(&h).is_empty());
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+}

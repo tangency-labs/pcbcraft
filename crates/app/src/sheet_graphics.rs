@@ -187,8 +187,10 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
 
 /// Resolve drawing gestures. An active drawing tool owns the pointer until it is finished or
 /// cancelled; a handle drag ends on release. Without a tool, a drag on a handle of the one
-/// selected drawing reshapes it, and a right-click on the drawing `picked` under the pointer
-/// (resolved by the canvas with every object's precedence and the filters applied) opens its menu.
+/// selected drawing reshapes it unless the canvas reports the press origin `handle_obstructed`
+/// by an electrical object, which then keeps its own drag. A right-click on the drawing `picked`
+/// under the pointer (resolved by the canvas with every object's precedence and the filters
+/// applied) opens its menu.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn input(
     ui: &mut Ui,
@@ -202,6 +204,7 @@ pub(crate) fn input(
     selection: &Selection,
     pointer: Option<Point>,
     picked: Option<&SheetGraphic>,
+    handle_obstructed: bool,
     filters: crate::selection_filters::Filters,
 ) -> Option<Option<Click>> {
     let lost_focus = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
@@ -238,6 +241,7 @@ pub(crate) fn input(
     }
     if enabled
         && filters.graphics
+        && !handle_obstructed
         && response.drag_started_by(egui::PointerButton::Primary)
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
@@ -367,9 +371,10 @@ impl PcbApp {
 
     /// Add a clicked point. A rectangle is drawn by its second distinct corner; a line by a
     /// double click, or at once when it reaches the most points one line holds, continuing
-    /// from its last point. A repeated point is ignored.
+    /// from its last point. A repeated point is ignored, and so is a point past a full line
+    /// whose drawing was refused: the click retries it instead.
     pub(crate) fn graphic_point(&mut self, kind: Kind, mut points: Vec<Point>, revision: u64, at: Point, finish: bool) {
-        if points.last() != Some(&at) {
+        if points.last() != Some(&at) && !(kind == Kind::Line && points.len() >= engine::MAX_POINTS) {
             points.push(at);
         }
         let full = match kind {
@@ -385,7 +390,9 @@ impl PcbApp {
     }
 
     /// Commit the points drawn so far as one drawing and one undo step, then stay in the tool.
-    /// Too few points draw nothing. A refusal keeps the points so the gesture can continue.
+    /// Too few points draw nothing. A refused line keeps every clicked point, so the gesture can
+    /// be corrected with Backspace, retried or cancelled; a refused rectangle keeps its first
+    /// corner for a new second one.
     pub(crate) fn finish_graphic(&mut self, kind: Kind, points: Vec<Point>, revision: u64) {
         let shape = match (kind, points.as_slice()) {
             (Kind::Line, [_, _, ..]) => Shape::Line { points: points.clone() },
@@ -403,7 +410,7 @@ impl PcbApp {
             }
             None => (Vec::new(), self.session.revision()),
             Some(_) if kind == Kind::Rectangle => (points[..1].to_vec(), revision),
-            Some(_) => (points[..points.len() - 1].to_vec(), revision),
+            Some(_) => (points, revision),
         };
         self.views.active.schematic.tool = Some(Tool::Graphic { draft: Draft::Draw { kind, points }, revision });
     }

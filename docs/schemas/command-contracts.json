@@ -23297,6 +23297,14 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "type": "string"

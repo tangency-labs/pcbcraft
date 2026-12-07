@@ -254,7 +254,7 @@ mod live {
         Minutes,
         /// A schematic point in nanometres within the coordinate bounds.
         Point,
-        /// Symbol, wire and optional named-net anchor ID lists, as the project's group commands take.
+        /// Symbol, wire and optional named-net anchor and drawing ID lists, as the project's group commands take.
         Selection,
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
@@ -400,7 +400,9 @@ mod live {
                 Self::Selection => {
                     let mut labels = ids.clone();
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut graphics = ids.clone();
+                    graphics["maxItems"] = json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -484,7 +486,7 @@ mod live {
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
                 Self::NetHighlight => "must specify one net source or clear".into(),
-                Self::Selection => "must contain unique symbol, wire and optional named-net anchor ID lists".to_owned(),
+                Self::Selection => "must contain unique symbol, wire and optional named-net anchor or drawing ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
         }
@@ -3069,6 +3071,16 @@ mod live {
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"net_labels":labels}})).is_ok());
             labels.push(format!("net-label-{}", limit + 1));
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"net_labels":labels}})).is_err());
+        }
+
+        /// The published selection schema lists drawings with the limit `Selection::parse`
+        /// enforces, so a client following it can select a drawing.
+        #[test]
+        fn selection_schema_lists_drawings() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["graphics"]["maxItems"], json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"graphics":["graphic-1"]}})).is_ok());
         }
 
         /// Published library commands retain their nonnegative-integer inspection identifiers;

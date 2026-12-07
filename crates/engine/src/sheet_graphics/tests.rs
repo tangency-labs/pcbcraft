@@ -340,3 +340,15 @@ fn line_styles_split_the_outline_into_pieces() {
     assert_eq!(dots.len(), 60, "one dot every 0.508 mm");
     assert!(dots.iter().all(|dot| dot.len() == 2 && (dot[0].x_nm - dot[1].x_nm).abs() + (dot[0].y_nm - dot[1].y_nm).abs() <= 1));
 }
+
+/// The legacy single-document encoder cannot write drawings, so it refuses a sheet that holds
+/// one instead of silently dropping it; the same sheet without drawings still encodes.
+#[test]
+fn diagnostic_encoding_refuses_drawings() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    assert!(crate::persistence::encode(crate::persistence::diagnostic_snapshot(s.snapshot().unwrap())).is_ok());
+    draw(&mut s, sheet, json!({"kind":"line","points":[at(0, 0), at(4, 0)]}));
+    let error = crate::persistence::encode(crate::persistence::diagnostic_snapshot(s.snapshot().unwrap())).unwrap_err();
+    assert!(error.contains("sheet drawings"), "{error}");
+}

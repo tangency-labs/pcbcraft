@@ -15,7 +15,9 @@ segment to the pointer previews in the accent color. A double click, **Enter**
 or a right-click finishes the line, and **Backspace** removes its last point.
 **Esc** finishes the line drawn so far; a second **Esc** leaves the tool. A line
 holds 2 to 64 points. At 64 points it is drawn and a new line continues from its
-last point. A repeated click on the same point adds nothing.
+last point. A repeated click on the same point adds nothing. A refused line
+keeps every clicked point and shows the reason; **Backspace** removes a point
+to correct it and **Esc** drops it.
 
 **Capture → Rectangle** draws an unfilled rectangle from two opposite corners:
 click one corner, then the other. **Esc** drops the first corner, and a second
@@ -36,7 +38,9 @@ the whole outline, or, dragged right to left, when it crosses any segment.
 
 Dragging a drawing's line moves it. With one drawing selected, its points (a
 line's vertices, a rectangle's corners) show square handles; dragging a handle
-moves that point, and a rectangle keeps the opposite corner fixed. **M** picks
+moves that point, and a rectangle keeps the opposite corner fixed. A handle
+under a symbol, field, pin or wire yields to that object, so the drag moves it
+instead. **M** picks
 the selected drawing up, **X** and **Y** mirror it about its center and
 **Delete** removes it. The right-click menu offers Move and Delete. Drawings
 don't rotate on their own: edit their points instead. In a larger selection,

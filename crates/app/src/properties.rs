@@ -202,6 +202,7 @@ impl PcbApp {
 
     /// Keep the inspector's geometry stable across selection changes. A modal replaces its
     /// controls with a read-only summary, preserving clearance without competing field editors.
+    /// A drawing's unapplied draft survives only while that drawing stays the single selection.
     pub(super) fn selection_properties(&mut self, ui: &mut Ui, canvas: Rect, area: Rect) -> Rect {
         if !self.properties_open || (area.width() < 600.0 && self.parts.open) {
             self.views.active.schematic.properties.rect = Rect::NOTHING;
@@ -211,6 +212,11 @@ impl PcbApp {
             crate::net_appearance::has_net_selection(self.session.project(), self.views.active.target(), &self.views.active.schematic.selection);
         if !nets_selected {
             self.views.active.schematic.properties.wire_appearance = None;
+        }
+        // Drop a drawing's draft before another inspector can take the card, so reselecting
+        // that drawing never restores an edit made before the selection moved away.
+        if self.views.active.schematic.selection.single_graphic().is_none() {
+            self.views.active.schematic.properties.graphic_draft = None;
         }
         if self.views.active.schematic.selection.single_net_label().is_some() {
             self.views.active.schematic.properties.draft = None;
@@ -233,8 +239,6 @@ impl PcbApp {
             if let Some(rect) = self.graphic_inspector(ui, canvas, area) {
                 return rect;
             }
-        } else {
-            self.views.active.schematic.properties.graphic_draft = None;
         }
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
         let Some(current) = self.read_property_edit() else {

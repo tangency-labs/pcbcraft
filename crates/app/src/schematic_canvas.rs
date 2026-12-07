@@ -720,6 +720,15 @@ pub(crate) fn show(
         .flatten()
         .and_then(|p| selection::at(ui, project, camera, rect, p, filters).single_graphic())
         .and_then(|id| project.graphics().iter().find(|graphic| graphic.id == id));
+    // A drawing's handle yields to a symbol body, field, pin or wire at the press origin, so a
+    // handle lying over a symbol never turns that symbol's drag into a reshape.
+    let handle_obstructed = response.drag_started_by(egui::PointerButton::Primary)
+        && ui.input(|i| i.pointer.press_origin()).is_some_and(|origin| {
+            let over = selection::at(ui, project, camera, rect, origin, filters);
+            (!over.is_empty() && over.single_graphic().is_none())
+                || (filters.symbols && fields::at(ui, project, camera, rect, origin).is_some())
+                || (filters.pins && crate::no_connect::pin_at(project, camera, rect, origin, selected).is_some())
+        });
     if let Some(click) = crate::sheet_graphics::input(
         ui,
         &response,
@@ -732,6 +741,7 @@ pub(crate) fn show(
         selected,
         graphic_pointer,
         picked_graphic,
+        handle_obstructed,
         filters,
     ) {
         return click;
