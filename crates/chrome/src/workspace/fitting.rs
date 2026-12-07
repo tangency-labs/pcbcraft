@@ -291,7 +291,7 @@ impl Names {
 /// The popup id of a group's drop-down: stable across layouts, so a drop-down opened from the
 /// group's caption, its collapsed button or the » menu is the same menu.
 fn menu_id(title: &str) -> egui::Id {
-    egui::Id::new(("pcbcraft.ribbon.menu", title))
+    egui::Id::unique(("pcbcraft.ribbon.menu", title))
 }
 
 /// Fit and draw the collected groups in `rect` with the toolkit, draw the open drop-downs,
