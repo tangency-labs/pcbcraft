@@ -332,6 +332,8 @@ enum ParamKind {
     RouteFixed,
     /// A route planner's probe budget.
     RouteBudget,
+    /// Rows per ranked list in a placement report.
+    PlacementReportLimit,
     /// A bounded text whose references are resolved.
     ParameterText,
     /// Bounded CSV/TSV pin-table text for preview.
@@ -538,6 +540,7 @@ impl ParamKind {
             Self::RouteMode => json!({"type":"string","enum":["walkaround","shove","shove_vias","highlight"]}),
             Self::RouteFixed => board::route::fixed_schema(),
             Self::RouteBudget => board::route::budget_schema(),
+            Self::PlacementReportLimit => board::placement_report::limit_schema(),
             Self::SheetExtent => json!({"type":"integer","minimum":1,"maximum":2*MAX_CENTER_NM}),
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
@@ -956,6 +959,7 @@ impl ParamKind {
             Self::CurrentAmpere => board::power::validate_current(value),
             Self::DropLoads => board::power::validate_loads(value),
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
+            Self::PlacementReportLimit => board::placement_report::validate_limit(value),
             Self::TemperatureKelvin => board::power::validate_temperature(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
@@ -3216,6 +3220,21 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::placement_report::PLACEMENT_REPORT,
+        title: "Placement Report",
+        summary: "Summarise the airwires the ratsnest draws, without editing: total airwire length and count, crossings between airwires overall and per net pair, and per-net and per-footprint lengths with the longest airwires and their pads, so two placements can be compared before routing.",
+        params: &[
+            BOARD,
+            Param {
+                name: "footprints",
+                required: false,
+                summary: "Only airwires with an end on these placed footprints; omit for the whole board",
+                kind: ParamKind::FootprintIds,
+            },
+            Param { name: "limit", required: false, summary: "Rows per ranked list, 1 to 1000; default 20", kind: ParamKind::PlacementReportLimit },
+        ],
+    },
+    Command {
         id: board::route_length::MEASURE_ROUTES,
         title: "Measure Routes",
         summary: "Report one addressed net's routed length without editing: total and per copper layer, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected.",
@@ -4656,6 +4675,7 @@ impl Session {
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
@@ -4974,6 +4994,10 @@ impl Session {
         if id == board::power::VOLTAGE_DROP_CONTEXT {
             self.validate_project_command(id, params)?;
             return self.voltage_drop_context(params);
+        }
+        if id == board::placement_report::PLACEMENT_REPORT {
+            self.validate_project_command(id, params)?;
+            return self.placement_report_query(params);
         }
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
@@ -5336,6 +5360,7 @@ impl Session {
                     | board::fill::INSPECT_FILL
                     | board::power::TRACK_CAPACITY
                     | board::power::VOLTAGE_DROP
+                    | board::placement_report::PLACEMENT_REPORT
                     | board::region::INSPECT_REGION
                     | board::route_length::MEASURE_ROUTES
             )
@@ -5402,6 +5427,7 @@ impl Session {
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
+                | board::placement_report::PLACEMENT_REPORT
                 | board::route_length::MEASURE_ROUTES
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
@@ -5820,6 +5846,9 @@ impl Session {
             }
             board::power::VOLTAGE_DROP_CONTEXT => {
                 self.voltage_drop_context(params)?;
+            }
+            board::placement_report::PLACEMENT_REPORT => {
+                self.placement_report_query(params)?;
             }
             board::route_length::MEASURE_ROUTES => {
                 self.measure_routes_query(params)?;

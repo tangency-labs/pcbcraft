@@ -45,3 +45,55 @@ visibility changes preserve authored state. Disposable move/rotation previews
 transform the affected line endpoints with the same transform as the footprint.
 Thin chrome-owned strokes are painted behind pads, independently of physical
 copper and technical-layer visibility.
+
+## Placement report
+
+`pcb.placement_report` sums up the airwires the ratsnest draws, so an agent can
+compare two placements before routing. It reads the same lines as the overlay, so a
+routed connection, an unplaced terminal or a change to the display approximation
+changes the report in the same way. It is read-only: the revision, Undo and saved
+bytes stay as they are, and a `--read-only` session can run it, headless or live.
+
+The reply's `placement_report` holds:
+
+- `airwires` and `length_nm`: the number of airwires and their total straight
+  pad-to-pad length. Each length is rounded to the nearest nanometre before summing.
+- `crossings`: pairs of airwires that cross at one point inside both. Airwires that
+  share or touch an end, or overlap along one line, do not count.
+- `crossings_complete` and `crossings_incomplete_reason`: whether every crossing was
+  counted, and if not, why. See the work limit below.
+- `nets`: per net, its airwires, length and crossings, longest first.
+- `footprints`: per placed footprint, with its `reference`, the airwires that have an
+  end on it and their length, longest first.
+- `crossing_net_pairs`: crossings counted per pair of nets, most first. A pair names
+  one net twice when its own airwires cross.
+- `longest_airwires`: the longest airwires with their net and both pads (footprint,
+  reference, pad number and position).
+- `missing_endpoints`: terminals left out because they are unplaced or unmapped.
+- `version` (1), `board`, the `limit` applied and `footprint_filter`: the requested
+  `footprints` IDs as given, or `null` for the whole board.
+
+Each list has `rows` and `omitted`. `limit` (1 to 1000, default 20) sets the rows per
+list. `footprints` limits the report to airwires with an end on those placements, and
+lists only those placements; an unknown ID is `not_found`. Ties are broken by net name
+(net pairs by both names, the smaller first), footprint ID or ratsnest order, so the
+same placement always gives the same report.
+
+Crossings are found with a sweep over X that keeps the airwires still in reach ordered
+by their lowest Y, so airwires with disjoint Y ranges are not compared. The sweep
+examines at most 20,000,000 candidate pairs, counting every pair it looks at, including
+pairs whose boxes turn out not to overlap. If it reaches that limit, it stops and the
+report still returns: `crossings_complete` is `false`, `crossings_incomplete_reason`
+says why, and `crossings`, per-net crossings and `crossing_net_pairs` are lower bounds.
+Airwire counts, lengths and the other lists stay exact. Otherwise `crossings_complete`
+is `true` and `crossings_incomplete_reason` is `null`.
+
+A board without accepted connectivity is refused as `unavailable`. If airwires cross
+between more than 65,536 pairs of nets, the report is refused as `cap_exceeded` with
+no partial totals. Narrow either case with `footprints`.
+The report does not cover per net class totals, decoupling distances or a dry-run
+move; compare two placements by running it before and after a move.
+
+```json
+{"command": "pcb.placement_report", "params": {"limit": 5}}
+```
