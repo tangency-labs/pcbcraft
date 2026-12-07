@@ -632,7 +632,16 @@ impl PcbApp {
         let sheet = project.sheet_target();
         let sheet_name = project.sheet_name().to_owned();
         let items = self.views.active.schematic.selection.clone();
-        let objects: BTreeSet<String> = self.views.active.schematic.selected_hierarchy.map(|(kind, id)| kind.object_id(id)).into_iter().collect();
+        // A sheet pin is its child sheet's label, so like Copy it contributes no object here.
+        let objects: BTreeSet<String> = self
+            .views
+            .active
+            .schematic
+            .selected_hierarchy
+            .filter(|(kind, _)| *kind != crate::hierarchy::Kind::SheetPin)
+            .map(|(kind, id)| kind.object_id(id))
+            .into_iter()
+            .collect();
         let has_selection = !items.is_empty() || !objects.is_empty();
         let name = if has_selection { format!("{sheet_name} block") } else { sheet_name.clone() };
         self.dialog = Dialog::SaveBlock(Box::new(SaveDraft {
@@ -688,6 +697,8 @@ impl PcbApp {
                 .find(|label| label.id == id)
                 .map(|label| format!("{} block", label.name))
                 .unwrap_or_else(|| format!("{sheet_name} block")),
+            // A sheet pin is its child sheet's label; its menu offers no block capture.
+            crate::hierarchy::Kind::SheetPin => return,
         };
         self.dialog = Dialog::SaveBlock(Box::new(SaveDraft {
             source,
