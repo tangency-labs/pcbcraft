@@ -14,7 +14,13 @@ fn view_ribbon_buttons_have_consistent_sizes() {
             h.state_mut().automation.observing = true;
             h.run();
             click(&mut h, "View");
-            let panels = [("Toggle Browser", "Browser"), ("Open Parts Catalog", "Parts Catalog"), ("Toggle Net Inspector", "Nets"), ("Toggle Properties", "Properties"), ("Toggle Selection filters", "Selection filters")];
+            let panels = [
+                ("Toggle Browser", "Browser"),
+                ("Open Parts Catalog", "Parts Catalog"),
+                ("Toggle Net Inspector", "Nets"),
+                ("Toggle Properties", "Properties"),
+                ("Toggle Selection filters", "Selection filters"),
+            ];
             if width < 1000.0 {
                 // Too narrow for every group: buttons that don't fit fold into their group's drop-down.
                 for (name, label) in panels {
@@ -574,5 +580,7 @@ fn shown_or_folded(h: &Harness<'_, PcbApp>, description: &str, label: &str) -> b
     let targets = pcbcraft_chrome::automation::targets(&h.ctx);
     let suffix = format!(":{label}");
     h.query_by_label(description).is_some()
-        || pcbcraft_chrome::automation::folded(&h.ctx, &targets).iter().any(|folded| folded.name.starts_with("toolbar:") && folded.name.ends_with(&suffix))
+        || pcbcraft_chrome::automation::folded(&h.ctx, &targets)
+            .iter()
+            .any(|folded| folded.name.starts_with("toolbar:") && folded.name.ends_with(&suffix))
 }
