@@ -59,7 +59,7 @@ pub fn import_with_model_files(
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
 ) -> Result<Imported, CommandError> {
-    convert(imported, text, settings, resolve_model, false)
+    convert(imported, text, settings, resolve_model, Pairing::Schematic)
 }
 
 /// Import a routed board and its own electrical assignments without schematic components.
@@ -74,7 +74,48 @@ pub fn import_standalone(
     let name = super::symbols::clip(name, 200).unwrap_or_else(|| "Imported".into());
     session.apply("project.new", &serde_json::json!({"name":name}))?;
     let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-    convert(Imported { project, report: Default::default() }, text, None, resolve_model, true)
+    convert(Imported { project, report: Default::default() }, text, None, resolve_model, Pairing::Standalone)
+}
+
+/// Check a board whose schematic was refused, so the same attempt names the board's own
+/// problems too (#1029): pad geometry, drills and apertures, routing records, Edge.Cuts, the
+/// copper stack and footprints that repeat a reference. Checks that need the schematic's parts
+/// (which footprint belongs to which part, and whether board and schematic agree on
+/// connections, including copper zones) aren't run and are named as waiting.
+///
+/// Returns the text to add to the schematic's refusal: the board's refusal, worded as a paired
+/// import's, or [`CHECKED_ALONE`] when nothing on the board blocks on its own. A size limit or an
+/// unreadable board gives its own message. Nothing is kept either way, and model files aren't
+/// read, since they change no check.
+pub fn check_alone(text: &str) -> String {
+    let checked = (|| {
+        let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-board-checked-alone", text.as_bytes()]);
+        let mut session = crate::Session::default();
+        session.apply("project.new", &serde_json::json!({"name":"Imported"}))?;
+        let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
+        convert(Imported { project, report: Default::default() }, text, None, &mut |_| None, Pairing::PartsUnknown)
+    })();
+    match checked {
+        Ok(_) => CHECKED_ALONE.to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// What [`check_alone`] reports when nothing on the board blocks the import on its own.
+pub const CHECKED_ALONE: &str = "Nothing on this KiCad board blocks the import on its own. Checked once these are fixed: connections between the board and the schematic, and any copper zones.";
+
+/// What a board is imported against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pairing {
+    /// The converted schematic's parts: every footprint but board-only ones belongs to one.
+    Schematic,
+    /// Nothing: the board alone, keeping its own net assignments.
+    Standalone,
+    /// A schematic that was refused, so its parts aren't known. Only the board's own problems
+    /// are checked ([`check_alone`]), and nothing is returned but the refusal. A drawings-only
+    /// footprint is judged as if no part owns it, so one that can't be converted is listed as
+    /// left out; the paired import refuses it instead if a schematic part claims its reference.
+    PartsUnknown,
 }
 
 /// Resolve every distinct model path once, in source order, keyed by path. The sorted map is
@@ -92,7 +133,10 @@ fn resolve_models(
     models
 }
 
-/// Convert geometry once in either mode. Only paired imports consult schematic terminals.
+/// Convert geometry once in any [`Pairing`]. Only paired imports consult schematic terminals;
+/// with [`Pairing::PartsUnknown`] every footprint is checked as if board-only, except that a
+/// pad's net and a footprint's ownership aren't compared with any part, and the checks that need
+/// the parts (net comparison and copper zones) are named as not yet run.
 ///
 /// Every problem is collected in one pass: each footprint, pad, routing record and board stage
 /// is checked, and the refusal names them all, addressed by footprint, pad or record, followed
@@ -116,8 +160,10 @@ fn convert(
     text: &str,
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
-    standalone: bool,
+    pairing: Pairing,
 ) -> Result<Imported, CommandError> {
+    let standalone = pairing == Pairing::Standalone;
+    let parts_unknown = pairing == Pairing::PartsUnknown;
     let settings_text = settings.map(serde_json::Value::to_string).unwrap_or_default();
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let mut refusals = super::Refusals::default();
@@ -206,6 +252,13 @@ fn convert(
         let converted = (|| -> Result<(), CommandError> {
             let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
             let owner = if standalone || footprint.board_only {
+                crate::schematic::check_reference(&footprint.reference).map_err(error)?;
+                None
+            } else if parts_unknown {
+                // Which part owns it is checked once the schematic imports; a repeat isn't.
+                if !seen.insert(&footprint.reference) {
+                    return Err(error("duplicate reference designator".into()));
+                }
                 crate::schematic::check_reference(&footprint.reference).map_err(error)?;
                 None
             } else {
@@ -318,7 +371,8 @@ fn convert(
                     let angle = (pad.at.angle_mdeg.rem_euclid(360_000) - i32::from(rotation) * 1_000).rem_euclid(360_000);
                     let anchor = local(pad.at.position, bottom);
                     let net = source_net(pad.net.as_ref(), &source.net_names).map_err(pad_error)?;
-                    if !standalone && owner.is_none() && net.is_some() {
+                    // Paired, only a board-only footprint has no owner.
+                    if !standalone && footprint.board_only && net.is_some() {
                         return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
                     }
                     let has_copper = pad.layers.iter().any(|layer| layer == "*.Cu" || copper.contains(layer));
@@ -426,7 +480,7 @@ fn convert(
                         mapping.entry(pad.number.clone()).or_default().push(number);
                     } else {
                         if let Some(net) = net {
-                            if !standalone {
+                            if !standalone && !parts_unknown {
                                 return Err(pad_error("its connected pad has no matching schematic terminal"));
                             }
                             pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
@@ -596,7 +650,7 @@ fn convert(
                 crate::library::parts::mapping::validate(&mapping, &unconnected, &part.definition, &definition).map_err(error)?;
             }
             let mut placed = board::Footprint::new(next, owner.map_or(0, |(component, _)| component), 0, local(footprint.at.position, false));
-            placed.board_reference = (standalone || footprint.board_only).then(|| footprint.reference.clone());
+            placed.board_reference = (standalone || parts_unknown || footprint.board_only).then(|| footprint.reference.clone());
             placed.library = Some(library.clone());
             placed.definition.clone_from(&definition.id);
             placed.mapping = Some(mapping);
@@ -646,9 +700,10 @@ fn convert(
             imported.report.note(&format!("footprint record {} left out, as it holds only drawings and text: {}", left_out.record, left_out.reason));
         }
     }
-    // Parts whose footprints were refused can't be compared, so nets wait until they import.
+    // Parts whose footprints were refused, or that a refused schematic holds, can't be compared,
+    // so nets wait until they import.
     if !standalone {
-        if refusals.is_empty() {
+        if refusals.is_empty() && !parts_unknown {
             record(&mut refusals, verify_nets(&project, &terminals, &source_nets))?;
         } else {
             refusals.skip_check("connections between the board and the schematic");
@@ -679,7 +734,7 @@ fn convert(
         &source.routes,
         &source.net_names,
         &pad_nets,
-        (!standalone).then_some(&source_nets),
+        (!standalone && !parts_unknown).then_some(&source_nets),
         &mut imported.report,
         &mut refusals,
         source.refused_routes,
@@ -695,7 +750,7 @@ fn convert(
     };
     if standalone {
         imported.report.add("standalone copper zones left out; tracks, arcs, vias and pad assignments retained", source.zones.len());
-    } else if refusals.is_empty() {
+    } else if refusals.is_empty() && !parts_unknown {
         let zoned = zones::import(
             &mut project,
             &source.zones,
@@ -707,7 +762,8 @@ fn convert(
         );
         record(&mut refusals, zoned)?;
     } else if !source.zones.is_empty() {
-        // Zone contacts are compared with the pads and routing, which aren't all there.
+        // Zone contacts are compared with the pads, routing and schematic parts, which aren't all
+        // there.
         refusals.skip_check("copper zones");
     }
     for (note, count) in source.notes.iter() {

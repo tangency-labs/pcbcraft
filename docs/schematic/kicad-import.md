@@ -304,8 +304,14 @@ routing record and Edge.Cuts record of a board is checked as well. Problems in
 the sheet structure itself, such as a sheet pin without its hierarchical label,
 still stop at the first, since the sheets can't be checked without it; that
 refusal also names any content the reader couldn't read in each file. With
-`--board` or a `.kicad_pro`, the board is checked against the imported schematic,
-so its problems are listed once the schematic imports.
+`--board` or a `.kicad_pro`, a refused schematic doesn't hide the board's own
+problems: the board is checked without the schematic's parts, and its refusal
+follows the schematic's, led by the board file. It names pad, drill and aperture
+problems, routing and Edge.Cuts records, the copper stack and repeated
+references. What needs the schematic's parts, such as which part owns each
+footprint and the board's connections and copper zones, waits, and its
+`Checked once these are fixed:` line names the connections between the board
+and the schematic. When nothing on the board blocks on its own, it says so.
 
 What blocks and what is left out:
 
@@ -317,6 +323,7 @@ What blocks and what is left out:
 | Such a footprint whose reference a schematic part claims, or that repeats a claimed reference | Blocks |
 | Footprint drawings on a user layer the board can't add | Left out, counted per footprint |
 | Sheet drawings, board text boxes, unsupported text styles and other appearance listed below | Left out, reported |
+| A drawing past its corner limit or outside native limits: a board silkscreen polygon over 2048 corners, a footprint drawing over its limit (2048 for filled silkscreen, 64 for other polygons) | Left out, reported |
 
 ## What refuses a file
 
