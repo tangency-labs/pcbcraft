@@ -136,7 +136,9 @@ pub fn request_reveal(ctx: &Context, viewport: egui::ViewportId, name: &str) {
 /// Take this window's pending reveal request, if it is recent. Only one request is kept per
 /// window; a newer one replaces it.
 pub fn take_reveal(ctx: &Context) -> Option<String> {
-    let (name, pass) = ctx.data_mut(|data| data.remove_temp::<(String, u64)>(reveal_key(ctx.viewport_id())))?;
+    // Build the key before locking the context: reading the viewport inside `data_mut` deadlocks.
+    let key = reveal_key(ctx.viewport_id());
+    let (name, pass) = ctx.data_mut(|data| data.remove_temp::<(String, u64)>(key))?;
     (ctx.cumulative_pass_nr().saturating_sub(pass) <= REVEAL_PASSES).then_some(name)
 }
 
