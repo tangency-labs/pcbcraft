@@ -79,9 +79,12 @@ Copper dimensions describe land bounds, not a 3D model. SMD revision 2 uses
 original rounded corners with radius 25% of the shorter land dimension; saved
 revision 1 definitions retain their rectangular copper and graphics.
 
-SOT-23 revision 5 breaks the body outline around the solder-mask openings, so
-the complete printed outline clears the flasher board's mask-clearance rule.
-The flasher pins revision 5, and older projects retain their pinned revision.
+SOT-23 revision 5 breaks the body outline around the solder-mask openings, and
+SOT-563 revision 2 directs the pin-one mark away from pad 1's opening, so both
+legends clear the default mask-clearance rule. New placements use these
+revisions; projects keep the revision they pinned, and older revisions stay in
+the bundled library. The flasher demo pins SOT-23 revision 5. A test places
+each catalog footprint alone and requires no silkscreen findings.
 
 | Definition | Pad width × height | Pad centers | Dimensional reference |
 |---|---|---|---|
@@ -293,10 +296,11 @@ and pinned footprint paths.
 
 ## Silkscreen settings
 
-In PCB **Properties → Silkscreen**, choose **Edit silkscreen settings** to set
-text height, stroke width and pad clearance. Fields accept the current display
-unit or an explicit suffix such as `1 mm` or `6 mil`. Apply makes one shared,
-undoable board edit; Cancel discards the draft. The settings travel with the
+Open **Layout → Board → Setup** (or **Board setup…** in the Layers panel)
+and choose the **Silkscreen** page to set text height, stroke width and pad
+clearance. Fields accept the current display unit or an explicit suffix such as
+`1 mm` or `6 mil`. **Apply board setup** makes one shared, undoable board edit,
+together with any staged layer or stackup edits; Cancel discards the draft. The settings travel with the
 project and apply across its PCB views, independently of application theme and
 zoom. An edit prepared against an older revision is refused.
 
