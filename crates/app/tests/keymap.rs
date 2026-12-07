@@ -246,3 +246,59 @@ fn board_context_menu_displays_remapped_shortcuts() -> Result<(), Box<dyn std::e
     assert!(!has_text(&pcbcraft_chrome::chord_label("Ctrl+A")));
     Ok(())
 }
+
+#[test]
+fn modifier_tolerant_schematic_shortcuts_and_exact_binding_precedence() -> Result<(), Box<dyn std::error::Error>> {
+    let mut h = new_harness(PcbApp::default());
+    enter_new_schematic(&mut h);
+
+    // Extra Shift on W still arms Draw wire when nothing clashing owns Shift+W.
+    assert!(!is_toggled(&h, "Draw wire (W)"));
+    h.key_press_modifiers(Modifiers::SHIFT, Key::W);
+    h.run();
+    assert!(is_toggled(&h, "Draw wire (W)"));
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!is_toggled(&h, "Draw wire (W)"));
+
+    // Binding another schematic action onto Shift+W prevents Draw wire from stealing Shift+W.
+    assert!(h.query_by_label("Place").is_none());
+    h.state_mut().keymap_mut().bind(keymap::SCHEMATIC_ADD_TEXT, "Shift+W", false)?;
+    h.run();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::W);
+    h.run();
+    assert!(!is_toggled(&h, "Draw wire (W)"));
+    h.get_by_label("Place");
+    Ok(())
+}
+
+#[test]
+fn preferences_shortcuts_page_retains_non_keymap_rows() {
+    let mut h = new_harness(PcbApp::default());
+    enter_new_schematic(&mut h);
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    h.run();
+    click(&mut h, "Shortcuts");
+
+    for label in [
+        "Back from Home",
+        "Cancel the current tool",
+        "Zoom in",
+        "Zoom out",
+        "Delete selected items",
+        "Cancel placement",
+        "Bypass the routing grid",
+        "Cycle overlapping items under the pointer",
+        "Nudge selection one grid step",
+        "Nudge selection ten grid steps",
+        "Nudge selection one tenth of a grid step",
+        "Flip track posture",
+        "Place via and switch layer while routing",
+        "Via to front or back copper while routing",
+        "Finish track",
+        "Remove last track vertex",
+    ] {
+        h.get_by_label(label);
+    }
+}

@@ -1212,18 +1212,17 @@ impl Document {
             self.tool = Tool::Select;
         }
         if keyboard_active && over {
-            let matches_command_chord = |action: &str, key: egui::Key, modifiers: egui::Modifiers| {
-                let chord = crate::keymap::key_name(key, modifiers);
-                keymap.matches_chord(action, &chord)
-                    || (modifiers.alt
-                        && !keymap.commands_for(&chord).iter().any(|&other| other != action)
-                        && keymap.matches_chord(action, &crate::keymap::key_name(key, egui::Modifiers { alt: false, ..modifiers })))
-            };
             if ui.input(|i| {
                 i.focused
-                    && crate::keymap::chord_keys(i)
-                        .into_iter()
-                        .any(|ev| ev.pressed && matches_command_chord(crate::keymap::EDIT_SELECT_ALL, ev.key, ev.modifiers))
+                    && crate::keymap::chord_keys(i).into_iter().any(|ev| {
+                        ev.pressed
+                            && keymap.matches_key_event_ignoring(
+                                crate::keymap::EDIT_SELECT_ALL,
+                                ev.key,
+                                ev.modifiers,
+                                &[crate::keymap::ASSISTANT_TOGGLE],
+                            )
+                    })
             }) {
                 let _ = self.select_many(item.objects.iter().filter(|(_, p)| visible(p)).map(|(id, _)| *id).collect());
             }
@@ -1298,11 +1297,13 @@ impl Document {
                     self.error = None;
                 } else if key == egui::Key::Backspace && selecting && !backspace_blocked && modifiers.is_none() {
                     self.backspace_in_select();
-                } else if matches_command_chord(crate::keymap::EDIT_DUPLICATE, key, modifiers) {
+                } else if keymap.matches_key_event(crate::keymap::EDIT_DUPLICATE, key, modifiers) {
                     self.duplicate();
-                } else if keymap.matches_key_event(crate::keymap::LIBRARY_ROTATE_CW, key, modifiers) {
+                } else if keymap.matches_key_event_with_mode(crate::keymap::LIBRARY_ROTATE_CW, key, modifiers, crate::keymap::MatchMode::AnyModifier)
+                {
                     self.rotate_by(1);
-                } else if keymap.matches_key_event(crate::keymap::LIBRARY_ROTATE_CCW, key, modifiers) {
+                } else if keymap.matches_key_event_with_mode(crate::keymap::LIBRARY_ROTATE_CCW, key, modifiers, crate::keymap::MatchMode::AnyModifier)
+                {
                     self.rotate_by(-1);
                 } else if keymap.matches_key_event(crate::keymap::LIBRARY_PLACE_PIN_PAD, key, modifiers) {
                     self.start_tool(if item.kind == Kind::Symbol { Place::Pin } else { Place::Pad });
@@ -1310,19 +1311,23 @@ impl Document {
                     self.start_tool(Place::Line);
                 } else if keymap.matches_key_event(crate::keymap::LIBRARY_PLACE_TEXT, key, modifiers) {
                     self.start_tool(Place::Text);
-                } else if item.kind == Kind::Footprint && keymap.matches_key_event(crate::keymap::LIBRARY_PLACE_COURTYARD, key, modifiers) {
+                } else if item.kind == Kind::Footprint
+                    && keymap.matches_key_event_with_mode(crate::keymap::LIBRARY_PLACE_COURTYARD, key, modifiers, crate::keymap::MatchMode::Exact)
+                {
                     self.start_tool(Place::Courtyard);
                     if matches!(self.tool, Tool::Draw { kind: Place::Courtyard, .. }) {
                         self.set_show_courtyard(true);
                     }
-                } else if keymap.matches_key_event(crate::keymap::LIBRARY_MOVE, key, modifiers) {
+                } else if keymap.matches_key_event_with_mode(crate::keymap::LIBRARY_MOVE, key, modifiers, crate::keymap::MatchMode::AnyModifier) {
                     self.begin_move();
                 }
                 if !selecting && matches!(self.tool, Tool::Select) {
                     backspace_blocked = false;
                 }
             }
-            if self.selection.len() == 1 && ui.input(|i| i.focused && keymap.matches(crate::keymap::LIBRARY_PROPERTIES, i)) {
+            if self.selection.len() == 1
+                && ui.input(|i| i.focused && keymap.matches_with_mode(crate::keymap::LIBRARY_PROPERTIES, i, crate::keymap::MatchMode::AnyModifier))
+            {
                 self.details_requested = true;
             }
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {

@@ -886,14 +886,62 @@ pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigati
     rows
 }
 
+/// Read-only modal, gesture, and navigation rows shown alongside the keymap-driven entries in
+/// Preferences → Shortcuts so discoverability matches the pre-keymap Shortcuts page.
+fn supplementary_shortcut_rows(
+    ctx: &egui::Context,
+    navigation: Navigation,
+    keymap: &crate::keymap::Keymap,
+    section: &str,
+) -> Vec<(&'static str, String)> {
+    match section {
+        "View" => {
+            let mut rows = navigation_shortcut_rows(ctx, navigation);
+            rows.push(("Back from Home", "Esc".to_owned()));
+            rows
+        }
+        "Schematic" => vec![
+            ("Cancel the current tool", "Esc".to_owned()),
+            ("Zoom in", "+".to_owned()),
+            ("Zoom out", "-".to_owned()),
+        ],
+        "Board" => {
+            let via_layers = match (
+                keymap.display_for(crate::keymap::BOARD_FRONT_LAYER),
+                keymap.display_for(crate::keymap::BOARD_BACK_LAYER),
+            ) {
+                (Some(front), Some(back)) => format!("{front} / {back}"),
+                (Some(front), None) => front,
+                (None, Some(back)) => back,
+                (None, None) => "Unassigned".to_owned(),
+            };
+            vec![
+                ("Delete selected items", "Del or Backspace".to_owned()),
+                ("Cancel placement", "Esc or right click".to_owned()),
+                ("Bypass the routing grid", "Hold Ctrl".to_owned()),
+                ("Cycle overlapping items under the pointer", "Shift+Space".to_owned()),
+                ("Nudge selection one grid step", "Arrows or Ctrl+Arrows".to_owned()),
+                ("Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()),
+                ("Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()),
+                ("Flip track posture", "/".to_owned()),
+                ("Place via and switch layer while routing", "V".to_owned()),
+                ("Via to front or back copper while routing", via_layers),
+                ("Finish track", "Click a pad, double-click or Enter".to_owned()),
+                ("Remove last track vertex", "Backspace".to_owned()),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The keys PCBCraft answers to, driven directly from [`crate::keymap::Keymap`]. Read-only in
 /// Part 1; interactive rebinding lands in Part 2.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. They can't be changed yet.");
-    let nav_rows = navigation_shortcut_rows(ui.ctx(), data.preferences.navigation);
     for &section in crate::keymap::SECTIONS {
         let entries: Vec<_> = crate::keymap::entries_in_section(section).collect();
-        if entries.is_empty() && section != "View" {
+        let extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.keymap, section);
+        if entries.is_empty() && extra.is_empty() {
             continue;
         }
         settings::section(ui, section, |ui| {
@@ -914,12 +962,10 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
                     }
                 });
             }
-            if section == "View" {
-                for (action, keys) in &nav_rows {
-                    settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
-                        settings::key_chip(ui, keys);
-                    });
-                }
+            for (action, keys) in &extra {
+                settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
+                    settings::key_chip(ui, keys);
+                });
             }
         });
     }
