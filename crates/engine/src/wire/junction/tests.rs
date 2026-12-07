@@ -238,11 +238,8 @@ fn the_detached_end_survives_save_reopen_and_healing() {
     assert_eq!(healed.junction_degree(fresh), 1, "nothing joins the free end");
     assert_eq!(healed.connectivity().nets.len(), after.connectivity().nets.len());
     // The trunk is one wire from (0,0) to (10,0), or still two halves meeting at the junction.
-    let trunk: Vec<_> = healed
-        .wires()
-        .iter()
-        .filter(|w| healed.wire_path(w).iter().all(|at| at.y_nm == 0 && (0..=p(10, 0).x_nm).contains(&at.x_nm)))
-        .collect();
+    let trunk: Vec<_> =
+        healed.wires().iter().filter(|w| healed.wire_path(w).iter().all(|at| at.y_nm == 0 && (0..=p(10, 0).x_nm).contains(&at.x_nm))).collect();
     match trunk.as_slice() {
         [whole] => {
             let mut ends = whole.endpoints.map(|end| healed.endpoint_position(end));
