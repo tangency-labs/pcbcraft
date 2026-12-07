@@ -2915,7 +2915,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EDIT_OUTLINE_CORNERS,
         title: "Edit Outline Corners",
-        summary: "Apply a corner treatment (currently chamfer) to selected corners or every straight corner of one closed outline drawing. Produces ordinary straight segments in one undo step; dry_run previews before and after vertices without changing history.",
+        summary: "Edit corners of one closed outline drawing. Applies a corner treatment (currently chamfer) to selected or all straight corners, producing ordinary straight segments in one undo step; dry_run previews vertices without changing history.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
