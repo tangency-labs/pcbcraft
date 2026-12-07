@@ -214,6 +214,8 @@ async fn remove_redundant_loops_async(
         let mut has_old_track = false;
         // Board-local nets carried by island items that always survive loop removal: pads, added
         // copper, and vias (an old via with a board-local assignment is protected, so never removed).
+        // A via's board-local row counts only when the net resolver uses it: an explicit via net
+        // address shadows that row (`node_membership_with_arcs`), even when the address is inactive.
         let local_nets = &candidate.board.local_nets;
         let mut safe_local_nets = BTreeSet::new();
 
@@ -244,7 +246,9 @@ async fn remove_redundant_loops_async(
                     && let Some(via) = candidate.board.vias.get(vi)
                 {
                     island_vias.push(vi);
-                    safe_local_nets.extend(local_nets.copper(via.id));
+                    if via.net_assignment.is_none() {
+                        safe_local_nets.extend(local_nets.copper(via.id));
+                    }
                     if added_vias.contains(&via.id) {
                         has_added = true;
                     }
