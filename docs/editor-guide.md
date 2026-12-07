@@ -290,9 +290,9 @@ Agents use `app.set_preferences`: `canvas_scheme` takes an ID from
 use under a new name; `canvas_scheme_colors` changes items of the saved scheme
 in use, such as `{"background": "#101010", "copper.inner.1": "#c08040"}`, where
 `copper.inner.1` is the first inner layer and a number past the list adds inner
-colours; and `canvas_scheme_remove` removes one. A scheme a call imports or
-saves while Preferences is open stays with that call's colours when you cancel,
-as one saved in the window does.
+colours; and `canvas_scheme_remove` removes one. Like other live commands,
+`app.set_preferences` is refused while Preferences or another dialog is open;
+close it first.
 `preferences.canvas_scheme_file` holds the file contents of the scheme in use,
 ready to export. The live targets are `preferences:canvas_scheme:<id>`,
 `preferences:canvas_scheme_import`, `preferences:canvas_scheme:<id>:remove` (in
