@@ -35,7 +35,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="An MCP client edits the dual LED example in a schematic and PCB split: it highlights the COL_B net, changes the C2 value and moves J2 and J1 while their tracks follow." />
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/mcp-live-edits-still.webp" /><img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="An MCP client edits the dual LED example in a schematic and PCB split: it highlights the COL_B net, changes the C2 value and moves J2 and J1 while their tracks follow." /></picture>
   <br />
   <sub>An MCP client edits the bundled dual LED example in the open editor. Each command shows on the canvas at once.</sub>
 </p>
@@ -100,8 +100,8 @@ in the browser.
 
 - Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
   assembled 3D models and STEP export remain in development.
-- Arbitrary pad shapes, slot plotting on fabrication layers, placement and BOM export,
-  and assembly drawings are not yet supported.
+- Arbitrary pad shapes, placement and BOM export, and assembly drawings are not yet
+  supported.
 - The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from
@@ -116,7 +116,7 @@ the longer-term direction, including familiar KiCad controls and links with Soli
 A resistor is placed on the dual LED schematic, then the Wire tool joins it to the COL_B net and the ground rail.
 
 <p align="center">
-  <img src="docs/media/readme/schematic-place-and-wire.webp" width="100%" alt="Placing a resistor R5 on the dual LED schematic and drawing two wires with the Wire tool." />
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/schematic-place-and-wire-still.webp" /><img src="docs/media/readme/schematic-place-and-wire.webp" width="100%" alt="Placing a resistor R5 on the dual LED schematic and drawing two wires with the Wire tool." /></picture>
 </p>
 
 ### Route a track
@@ -124,7 +124,7 @@ A resistor is placed on the dual LED schematic, then the Wire tool joins it to t
 On the dual LED board, the Track tool routes the open COL_B connection from J2 to Q2 and the unrouted count drops to zero.
 
 <p align="center">
-  <img src="docs/media/readme/pcb-route-track.webp" width="100%" alt="Routing a track with the Track tool from connector J2 to transistor Q2 on the dual LED board." />
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/pcb-route-track-still.webp" /><img src="docs/media/readme/pcb-route-track.webp" width="100%" alt="Routing a track with the Track tool from connector J2 to transistor Q2 on the dual LED board." /></picture>
 </p>
 
 ### An agent edits through MCP
