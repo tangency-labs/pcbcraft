@@ -134,12 +134,12 @@ impl PreparedCopperEdit {
     /// route, or `via_id`.
     /// `None` for other commands and for edits that publish nothing.
     pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
-        (!self.dry_run).then_some(()).and(self.candidate.as_ref()).and(self.created.as_ref()).map(CreatedCopper::report)
+        self.is_effectful().then(|| self.created.as_ref().map(CreatedCopper::report)).flatten()
     }
 
     /// Move the created identities out before publication consumes the edit.
     pub(crate) fn take_created(&mut self) -> Option<CreatedCopper> {
-        (!self.dry_run).then_some(()).and(self.candidate.as_ref()).and(self.created.take())
+        self.is_effectful().then(|| self.created.take()).flatten()
     }
 
     /// Position and dragged legs of a shove that stopped short of the requested cursor.
@@ -839,17 +839,27 @@ impl CopperEditJob {
     }
 
     /// Take the loop-removal report (or synthesize the empty/added-only report when
-    /// `remove_loops` or `dry_run` was requested without running the planner).
+    /// `remove_loops` or `dry_run` was requested without running the planner), reconciling
+    /// `removed_teardrops` against the final regenerated board so dry runs match applied edits.
     fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, Vec<Uuid>, Vec<Uuid>, bool) {
         let (remove_loops, dry_run, _) = loop_flags(self.command, &self.params);
         let (added_tracks, added_vias) = self.collect_added_copper(candidate);
-        let loop_removal = self.loop_removal.take().or_else(|| {
+        let mut loop_removal = self.loop_removal.take().or_else(|| {
             if remove_loops || dry_run {
                 Some(LoopRemovalReport { added_tracks: added_tracks.clone(), added_vias: added_vias.clone(), ..LoopRemovalReport::default() })
             } else {
                 None
             }
         });
+        if let (Some(report), Some(project)) = (&mut loop_removal, candidate)
+            && !self.context.source.snapshot.board.teardrops.is_empty()
+        {
+            let surviving: BTreeSet<Uuid> = project.board.teardrops.iter().map(|td| td.id).collect();
+            let mut removed_teardrops: Vec<Uuid> =
+                self.context.source.snapshot.board.teardrops.iter().filter(|td| !surviving.contains(&td.id)).map(|td| td.id).collect();
+            removed_teardrops.sort_unstable();
+            report.removed_teardrops = removed_teardrops;
+        }
         (loop_removal, added_tracks, added_vias, dry_run)
     }
 

@@ -2970,6 +2970,12 @@ mod copper_tests {
         assert_eq!(preview["result"]["loop_removal"]["dry_run"], json!(true));
         assert_eq!(preview["result"]["loop_removal"]["changed"], json!(true));
         assert_eq!(preview["result"]["loop_removal"]["removed_tracks"], json!(old_tracks));
+        assert!(
+            preview["result"].get("track_ids").is_none()
+                && preview["result"].get("via_ids").is_none()
+                && preview["result"].get("replacement_track_ids").is_none(),
+            "{preview}"
+        );
         assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.revision(), revision);
@@ -3002,6 +3008,12 @@ mod copper_tests {
         assert_eq!(applied["result"]["loop_removal"]["dry_run"], json!(false));
         assert_eq!(applied["result"]["loop_removal"]["changed"], json!(true));
         assert_eq!(applied["result"]["loop_removal"]["removed_tracks"], json!(old_tracks));
+        let mut created_tracks: Vec<_> = applied["result"]["track_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+        assert_eq!(created_tracks.len(), 3);
+        created_tracks.sort_unstable();
+        assert_eq!(json!(created_tracks), applied["result"]["loop_removal"]["added_tracks"]);
+        assert_eq!(applied["result"]["via_ids"], json!([]));
+        assert_eq!(applied["result"]["replacement_track_ids"], json!([]));
         assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), revision + 1);
         app.session.apply("edit.undo", &Value::Null).unwrap();

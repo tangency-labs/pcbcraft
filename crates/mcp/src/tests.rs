@@ -3840,6 +3840,7 @@ fn rerouting_with_loop_removal_over_mcp_returns_the_diff() {
     assert_eq!(preview["loop_removal"]["dry_run"], true);
     assert_eq!(preview["loop_removal"]["changed"], true);
     assert_eq!(preview["loop_removal"]["removed_tracks"], json!(old_tracks));
+    assert!(preview.get("track_ids").is_none() && preview.get("via_ids").is_none() && preview.get("replacement_track_ids").is_none(), "{preview}");
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 
     params["dry_run"] = json!(false);
@@ -3849,6 +3850,12 @@ fn rerouting_with_loop_removal_over_mcp_returns_the_diff() {
     assert_eq!(applied["loop_removal"]["dry_run"], false);
     assert_eq!(applied["loop_removal"]["changed"], true);
     assert_eq!(applied["loop_removal"]["removed_tracks"], json!(old_tracks));
+    let mut created_tracks: Vec<_> = applied["track_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+    assert_eq!(created_tracks.len(), 3);
+    created_tracks.sort_unstable();
+    assert_eq!(json!(created_tracks), applied["loop_removal"]["added_tracks"]);
+    assert_eq!(applied["via_ids"], json!([]));
+    assert_eq!(applied["replacement_track_ids"], json!([]));
     let after = body(&call(&mut server, "inspect_project", json!({})));
     assert_eq!(after["revision"], applied["revision"]);
     assert_eq!(after["project"]["boards"][0]["tracks"].as_array().unwrap().len(), 3);
