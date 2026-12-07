@@ -1,5 +1,55 @@
 use super::*;
 
+/// The reader's refusal of `text`: its error, or else each record it refused, one per line.
+fn refusal(text: &str) -> String {
+    match read_board(text) {
+        Err(error) => error.to_string(),
+        Ok(board) => board.refused.join("\n"),
+    }
+}
+
+/// Records the reader refuses don't stop it: every one is named, each by its own record, and
+/// the records after them are still read (#1029).
+#[test]
+fn refused_records_are_all_named_and_reading_goes_on() {
+    let board = read_board(
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Pin" (property "Reference" "J1") (layer "F.Cu") (at 0 0)
+          (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu")))
+        (footprint "Own:Pin" (property "Reference" "J2") (layer "F.Cu") (at 5 0)
+          (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu")))
+        (via blind (at 3 4) (layers "F.Cu" "In1.Cu") (size 0.6) (drill 0.3))
+        (segment (start 1 2) (end 3 4) (width 0.2) (layer "F.Cu"))
+        (gr_text "Legend" (at 3 4) (layer "Edge.Cuts"))
+        (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts")))"#,
+    )
+    .unwrap();
+    assert_eq!(board.refused.len(), 3, "{:?}", board.refused);
+    assert!(board.refused[0].contains("footprint J1, pad \"1\"") && board.refused[0].contains("drill"), "{:?}", board.refused);
+    assert!(board.refused[1].contains("routing record 1") && board.refused[1].contains("blind"), "{:?}", board.refused);
+    assert!(board.refused[2].contains("Edge.Cuts record 1") && board.refused[2].contains("unsupported outline geometry"), "{:?}", board.refused);
+    assert_eq!(board.footprints.iter().map(|footprint| footprint.reference.as_str()).collect::<Vec<_>>(), ["J2"]);
+    assert!(matches!(board.routes[..], [Route { index: 2, .. }]), "{:?}", board.routes);
+    assert_eq!(board.edges.len(), 1);
+}
+
+/// A footprint record holding only drawings and text that can't be read is left out with a
+/// note instead of being refused; one with copper is refused (#1029).
+#[test]
+fn an_unreadable_drawings_only_footprint_is_left_out_with_a_note() {
+    let logo = r#"(footprint "Own:Logo" (layer "F.Cu") (at 1 2) (property "Reference" "")
+          (fp_poly (pts (xy 0 0) (xy 1 0) (xy 0 1)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS")))"#;
+    let board = read_board(&format!("(kicad_pcb (version 20260206) {logo})")).unwrap();
+    assert!(board.refused.is_empty() && board.footprints.is_empty(), "{:?}", board.refused);
+    assert!(
+        board.notes.iter().any(|(note, count)| note.starts_with("footprint record 1 left out, as it holds only drawings and text") && count == 1),
+        "{:?}",
+        board.notes.iter().collect::<Vec<_>>()
+    );
+    let copper = logo.replace("F.SilkS", "F.Cu");
+    assert!(refusal(&format!("(kicad_pcb (version 20260206) {copper})")).contains("footprint 1 has a missing or invalid reference"));
+}
+
 #[test]
 fn retains_rotated_back_placement_distinct_shield_slots_and_unnumbered_lands() {
     let text = r#"(kicad_pcb (version 20260206)
@@ -93,7 +143,7 @@ fn refuses_missing_malformed_or_repeated_geometry_with_source_address() {
         ("(pad \"1\" smd circle (at 0 0) (size 1 1) (layers (unknown)))", "layers"),
     ] {
         let text = format!(r#"(kicad_pcb (version 1) (footprint "Own:Pin" (property "Reference" "J1") (layer "F.Cu") (at 0 0) {pad}))"#);
-        let error = read_board(&text).unwrap_err().to_string();
+        let error = refusal(&text);
         assert!(error.contains("footprint J1, pad \"1\"") && error.contains(expected), "{error}");
     }
     assert_eq!(read_board("(kicad_sch (version 1))"), Err(Error::WrongFormat("a KiCad board")));
@@ -178,7 +228,7 @@ fn retains_opposite_face_padstack_and_rejects_an_unknown_override() {
         })
     );
     let unknown = source.replace("(shape rect)", "(shape rect) (offset 0.1 0)");
-    assert!(read_board(&unknown).unwrap_err().to_string().contains("footprint J1, pad \"1\""));
+    assert!(refusal(&unknown).contains("footprint J1, pad \"1\""));
 }
 
 #[test]
@@ -219,7 +269,7 @@ fn refuses_invalid_routing_at_its_record() {
             r#"(kicad_pcb (version 20260206)
             (via (at 3 4) (layers "F.Cu" "B.Cu") (size 0.6) (drill 0.3) ({field})))"#
         );
-        let error = read_board(&board).unwrap_err().to_string();
+        let error = refusal(&board);
         assert!(error.contains("routing record 1") && error.contains("post-machining"), "{error}");
     }
     for (record, cause) in [
@@ -228,7 +278,7 @@ fn refuses_invalid_routing_at_its_record() {
         (r#"(via blind (at 3 4) (layers "F.Cu" "In1.Cu") (size 0.6) (drill 0.3))"#, "blind"),
         (r#"(via (at 3 4) (layers "F.Cu" "B.Cu") (size 0.6) (drill 0.3) (remove_unused_layers))"#, "per-layer"),
     ] {
-        let error = read_board(&format!("(kicad_pcb (version 20260206) {record})")).unwrap_err().to_string();
+        let error = refusal(&format!("(kicad_pcb (version 20260206) {record})"));
         assert!(error.contains("routing record 1") && error.contains(cause), "{error}");
     }
 }
@@ -258,7 +308,7 @@ fn parses_edge_cuts_by_layer() {
     let parsed = read_board(board).unwrap();
     assert!(matches!(parsed.edges[..], [Edge::Line(..), Edge::Arc(..), Edge::Polygon(..), Edge::Circle(..), Edge::Rectangle(..)]));
     let wrong_shape = board.replace("F.SilkS", "Edge.Cuts");
-    assert!(read_board(&wrong_shape).unwrap_err().to_string().contains("unsupported outline geometry"));
+    assert!(refusal(&wrong_shape).contains("unsupported outline geometry"));
     let footprint = r#"(kicad_pcb (version 20260206) (footprint "Original:Fixture"
       (layer "F.Cu") (at 2 2) (property "Reference" "J1")
       (fp_circle (center 0 0) (end 1 0) (layer "Edge.Cuts"))))"#;

@@ -21,6 +21,12 @@ use std::{
 use uuid::Uuid;
 
 /// Resolve source layer order once, then populate and check a single candidate snapshot.
+///
+/// Every routing record is converted, and each one that can't be is added to `refusals` by its
+/// record, so one attempt names them all. While `refusals` holds anything, from these records
+/// or an earlier stage, the copper is neither checked as a whole nor compared with the pads'
+/// nets, which would only repeat those reasons, and the project is left for the caller to drop.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn import<'a>(
     project: &mut Project,
     copper: &[String],
@@ -29,6 +35,7 @@ pub(super) fn import<'a>(
     pad_nets: &BTreeMap<(String, String), SourceNet<'a>>,
     source_nets: Option<&BTreeMap<SourceNet<'a>, BTreeSet<TerminalRef>>>,
     report: &mut Report,
+    refusals: &mut crate::kicad_import::Refusals,
 ) -> Result<(), CommandError> {
     if routes.is_empty() && (source_nets.is_some() || pad_nets.is_empty()) {
         return Ok(());
@@ -42,67 +49,79 @@ pub(super) fn import<'a>(
     let mut arcs = Vec::new();
     let mut vias = Vec::new();
     for route in routes {
-        let bad = |why: &str| routing_error(route, why);
-        let id = match route.uuid.as_deref() {
-            Some(raw) if !written_ids.insert(raw) => return Err(bad("duplicate routing identifier")),
-            Some(raw) => match Uuid::parse_str(raw) {
-                Ok(id) => id,
-                Err(_) if raw.len() == 8 && raw.bytes().all(|digit| digit.is_ascii_hexdigit()) => crate::fresh_id()?,
-                Err(_) => return Err(bad("invalid routing identifier")),
-            },
-            None => crate::fresh_id()?,
-        };
-        if id.is_nil() || !ids.insert(id) {
-            return Err(bad("nil or duplicate routing identifier"));
-        }
-        let layer = |name: &str| layers.get(name).copied().ok_or_else(|| bad(&format!("unknown copper layer {name:?}")));
-        let to_point = |point| local(point, false);
-        match &route.geometry {
-            RouteGeometry::Track { layer: name, width_nm, start, end } => {
-                let track =
-                    Track { id, locked: route.locked, layer: layer(name)?, width_nm: *width_nm, start: to_point(*start), end: to_point(*end) };
-                track.validate().map_err(|why| bad(&why))?;
-                tracks.push(track);
+        let converted = (|| -> Result<(), CommandError> {
+            let bad = |why: &str| routing_error(route, why);
+            let id = match route.uuid.as_deref() {
+                Some(raw) if !written_ids.insert(raw) => return Err(bad("duplicate routing identifier")),
+                Some(raw) => match Uuid::parse_str(raw) {
+                    Ok(id) => id,
+                    Err(_) if raw.len() == 8 && raw.bytes().all(|digit| digit.is_ascii_hexdigit()) => crate::fresh_id()?,
+                    Err(_) => return Err(bad("invalid routing identifier")),
+                },
+                None => crate::fresh_id()?,
+            };
+            if id.is_nil() || !ids.insert(id) {
+                return Err(bad("nil or duplicate routing identifier"));
             }
-            RouteGeometry::Arc { layer: name, width_nm, start, mid, end } => {
-                let (start, mid, end) = (to_point(*start), to_point(*mid), to_point(*end));
-                let (offset, direction) = circumcenter(start, mid, end).map_err(bad)?;
-                let layer = layer(name)?;
-                let [xs, ys] = offset.map(|delta| {
-                    let nearest = delta.round();
-                    let other = if nearest == delta.floor() { delta.ceil() } else { delta.floor() };
-                    [nearest, other]
-                });
-                let arc = xs
-                    .into_iter()
-                    .flat_map(|x| ys.map(|y| offset_center(start, [x, y])))
-                    .map(|center| ArcTrack { id, layer, width_nm: *width_nm, center, start, end, direction })
-                    .find(|arc| arc.validate().is_ok() && (ArcTrack { end: mid, ..arc.clone() }).validate().is_ok())
-                    .ok_or_else(|| bad("no native circle fits the endpoints and midpoint within 1 nm at a supported width"))?;
-                if route.locked {
-                    report.note("circular track lock left out");
+            let layer = |name: &str| layers.get(name).copied().ok_or_else(|| bad(&format!("unknown copper layer {name:?}")));
+            let to_point = |point| local(point, false);
+            match &route.geometry {
+                RouteGeometry::Track { layer: name, width_nm, start, end } => {
+                    let track =
+                        Track { id, locked: route.locked, layer: layer(name)?, width_nm: *width_nm, start: to_point(*start), end: to_point(*end) };
+                    track.validate().map_err(|why| bad(&why))?;
+                    tracks.push(track);
                 }
-                arcs.push(arc);
-            }
-            RouteGeometry::Via { layers: span, at, diameter_nm, drill_nm } => {
-                if !((span[0] == "F.Cu" && span[1] == "B.Cu") || (span[0] == "B.Cu" && span[1] == "F.Cu")) {
-                    return Err(bad("via must span F.Cu to B.Cu"));
+                RouteGeometry::Arc { layer: name, width_nm, start, mid, end } => {
+                    let (start, mid, end) = (to_point(*start), to_point(*mid), to_point(*end));
+                    let (offset, direction) = circumcenter(start, mid, end).map_err(bad)?;
+                    let layer = layer(name)?;
+                    let [xs, ys] = offset.map(|delta| {
+                        let nearest = delta.round();
+                        let other = if nearest == delta.floor() { delta.ceil() } else { delta.floor() };
+                        [nearest, other]
+                    });
+                    let arc = xs
+                        .into_iter()
+                        .flat_map(|x| ys.map(|y| offset_center(start, [x, y])))
+                        .map(|center| ArcTrack { id, layer, width_nm: *width_nm, center, start, end, direction })
+                        .find(|arc| arc.validate().is_ok() && (ArcTrack { end: mid, ..arc.clone() }).validate().is_ok())
+                        .ok_or_else(|| bad("no native circle fits the endpoints and midpoint within 1 nm at a supported width"))?;
+                    if route.locked {
+                        report.note("circular track lock left out");
+                    }
+                    arcs.push(arc);
                 }
-                let via = Via {
-                    id,
-                    locked: route.locked,
-                    at: to_point(*at),
-                    diameter_nm: *diameter_nm,
-                    drill_nm: *drill_nm,
-                    net_assignment: None,
-                    protection: None,
-                    test_points: Default::default(),
-                };
-                via.validate().map_err(|why| bad(&why))?;
-                vias.push(via);
+                RouteGeometry::Via { layers: span, at, diameter_nm, drill_nm } => {
+                    if !((span[0] == "F.Cu" && span[1] == "B.Cu") || (span[0] == "B.Cu" && span[1] == "F.Cu")) {
+                        return Err(bad("via must span F.Cu to B.Cu"));
+                    }
+                    let via = Via {
+                        id,
+                        locked: route.locked,
+                        at: to_point(*at),
+                        diameter_nm: *diameter_nm,
+                        drill_nm: *drill_nm,
+                        net_assignment: None,
+                        protection: None,
+                        test_points: Default::default(),
+                    };
+                    via.validate().map_err(|why| bad(&why))?;
+                    vias.push(via);
+                }
             }
+            route_nets.push((route, id, source_net(route.net.as_ref(), names).map_err(bad)?));
+            Ok(())
+        })();
+        match converted {
+            Ok(()) => {}
+            Err(error @ CommandError::CapExceeded(_)) => return Err(error),
+            Err(error) => refusals.add(error.to_string()),
         }
-        route_nets.push((route, id, source_net(route.net.as_ref(), names).map_err(bad)?));
+    }
+    if !refusals.is_empty() {
+        refusals.skip_check("routed copper as a whole and its contacts with pads");
+        return Ok(());
     }
     track::validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
     arcs.sort_by_key(|arc| arc.id);

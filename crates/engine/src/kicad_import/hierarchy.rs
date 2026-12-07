@@ -26,16 +26,30 @@ pub struct Occurrence {
 /// Load one root and its referenced sheets in parent-first order. The caller supplies source
 /// text by normalized path relative to the project directory and must bound each read to the
 /// remaining byte allowance. The loader enforces that allowance again before parsing.
+///
+/// Records the reader couldn't read and that could carry a connection refuse the hierarchy,
+/// but only after every file was read, so the refusal names them for all files at once. A file
+/// that can't be read, a cycle or a size limit stops the load where it is found.
 pub fn load(root: &str, read: impl FnMut(&str, usize) -> Result<String, String>) -> Result<Vec<Occurrence>, CommandError> {
     let root = resolve("", root).ok_or_else(|| CommandError::InvalidParams("Invalid KiCad root schematic path.".into()))?;
-    let mut loader =
-        Loader { read, files: BTreeMap::new(), active: BTreeSet::new(), paths: BTreeSet::new(), occurrences: Vec::new(), remaining: MAX_TEXT_BYTES };
+    let mut loader = Loader {
+        read,
+        files: BTreeMap::new(),
+        active: BTreeSet::new(),
+        paths: BTreeSet::new(),
+        occurrences: Vec::new(),
+        remaining: MAX_TEXT_BYTES,
+        lost: super::Refusals::default(),
+    };
     let (source, _) = loader.source(&root)?;
     let root_path = source.uuid.as_ref().map_or_else(String::new, |id| format!("/{id}"));
     if root_path.is_empty() && !source.sheets.is_empty() {
         return Err(CommandError::InvalidParams(format!("{root}: the root with subsheets needs a sheet UUID.")));
     }
     loader.visit(root, root_path, None)?;
+    if !loader.lost.is_empty() {
+        return Err(loader.lost.into_error(super::SCHEMATIC_REFUSED, &Report::default()));
+    }
     Ok(loader.occurrences)
 }
 
@@ -182,6 +196,14 @@ fn direction(shape: Option<&str>) -> Option<Direction> {
 /// Convert the loaded occurrences and verify the complete terminal partition before returning
 /// the native project.
 ///
+/// Every sheet occurrence is converted even after one is refused, so the refusal names the
+/// reasons of every sheet, each led by its file and instance path; a file used by several sheet
+/// symbols is named once when its reasons are the same. It lists what the import would leave
+/// out or change as not blocking. A refused sheet leaves the project as it was, and nothing is
+/// returned while any sheet is refused. A size limit stops at once. Problems in the sheet
+/// structure itself, such as a sheet pin without its hierarchical label, still stop at the
+/// first, since the sheets can't be converted without it.
+///
 /// New IDs are seeded by `name` and every occurrence's file, path and source digest, so the same
 /// hierarchy gives the same project.
 pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, CommandError> {
@@ -193,7 +215,9 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
     if let [root] = occurrences
         && root.source.sheets.is_empty()
     {
-        return super::import_sheet((*root.source).clone(), name, None, &mut super::PlacementState::default()).map(|(imported, _)| imported);
+        return super::import_sheet((*root.source).clone(), name, None, &mut super::PlacementState::default())
+            .map(|(imported, _)| imported)
+            .map_err(super::Blocked::into_error);
     }
     let mut project = Arc::new(build_sheet_structure(occurrences, name)?);
     let sheets = project.sheets().map(|sheet| sheet.target).collect::<Vec<_>>();
@@ -208,6 +232,10 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
             .collect(),
         ..Default::default()
     };
+    // Every sheet is checked, so one attempt names every sheet's reasons. A refused sheet leaves
+    // the project as it was and is never returned: any refusal fails the whole import.
+    let mut refusals = super::Refusals::default();
+    let mut refused_files = BTreeMap::<&str, Vec<String>>::new();
     for (occurrence, sheet) in occurrences.iter().zip(sheets) {
         let mut schematic = (*occurrence.source).clone();
         for (symbol, (reference, unit)) in schematic.symbols.iter_mut().zip(&occurrence.placements) {
@@ -217,18 +245,36 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
                 symbol.reference_from = ReferenceSource::OwnRecord;
             }
         }
-        let (imported, groups) = super::import_sheet(schematic, name, Some((project, sheet)), &mut placement).map_err(|error| {
-            let message = format!("{} ({}): {error}", occurrence.file, occurrence.instance_path);
-            match error {
-                CommandError::CapExceeded(_) => CommandError::CapExceeded(message),
-                _ => CommandError::InvalidParams(message),
+        let address = format!("{} ({})", occurrence.file, occurrence.instance_path);
+        let (imported, groups) = match super::import_sheet(schematic, name, Some((Arc::clone(&project), sheet)), &mut placement) {
+            Ok(done) => done,
+            Err(super::Blocked::Refused(found, notes)) => {
+                // A file used by several sheet symbols is named once for the same reasons.
+                let reasons: Vec<String> = found.named.iter().chain(&found.more).cloned().collect();
+                if refused_files.get(occurrence.file.as_str()) != Some(&reasons) {
+                    refused_files.insert(occurrence.file.as_str(), reasons);
+                    refusals.absorb(found, &address);
+                }
+                for (note, count) in notes.notes() {
+                    report.add(note, count);
+                }
+                continue;
             }
-        })?;
+            Err(super::Blocked::Failed(CommandError::CapExceeded(error))) => return Err(CommandError::CapExceeded(format!("{address}: {error}"))),
+            Err(super::Blocked::Failed(error)) => {
+                refusals.add(format!("{address}: {error}"));
+                continue;
+            }
+        };
         for (note, count) in imported.report.notes() {
             report.add(note, count);
         }
         project = imported.project;
         source.extend(groups);
+    }
+    if !refusals.is_empty() {
+        refusals.skip_check("connections between sheets");
+        return Err(refusals.into_error(super::SCHEMATIC_REFUSED, &report));
     }
     verify_nets(source, &project)?;
     Ok(Imported { project, report })
@@ -390,6 +436,9 @@ struct Loader<F> {
     paths: BTreeSet<String>,
     occurrences: Vec<Occurrence>,
     remaining: usize,
+    /// What the reader couldn't read in any file and could carry a connection, by file. Every
+    /// file is still read, so one attempt names them all; [`load`] then refuses the hierarchy.
+    lost: super::Refusals,
 }
 
 impl<F: FnMut(&str, usize) -> Result<String, String>> Loader<F> {
@@ -405,8 +454,8 @@ impl<F: FnMut(&str, usize) -> Result<String, String>> Loader<F> {
             .checked_sub(text.len())
             .ok_or_else(|| CommandError::CapExceeded(format!("{file}: the KiCad hierarchy exceeds {} MiB of source text.", MAX_TEXT_BYTES >> 20)))?;
         let source = Arc::new(pcbcraft_kicad::read_schematic(&text).map_err(|error| CommandError::InvalidParams(format!("{file}: {error}")))?);
-        if let Some((reason, _)) = source.lost.iter().next() {
-            return Err(CommandError::InvalidParams(format!("{file}: {reason}.")));
+        for (reason, count) in source.lost.iter() {
+            self.lost.add(if count > 1 { format!("{file}: {reason} ({count}×)") } else { format!("{file}: {reason}") });
         }
         if source.symbols.len() > super::MAX_SYMBOLS {
             return Err(CommandError::CapExceeded(format!("{file}: more than {} placed symbols.", super::MAX_SYMBOLS)));

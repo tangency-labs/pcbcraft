@@ -51,6 +51,12 @@ pub struct Board {
     /// Includes zone records the reader could not represent.
     pub zone_record_count: usize,
     pub notes: Notes,
+    /// Footprint, routing and Edge.Cuts records with missing or invalid fields, each addressed
+    /// by its record, in file order. Reading goes on past them, so one attempt names them all;
+    /// an importer refuses a board that has any. A footprint record holding only drawings and
+    /// text ([`is_copper_or_opening_layer`] names none of its layers) is left out with a note
+    /// instead.
+    pub refused: Vec<String>,
 }
 
 /// One placed footprint, including its optional link back to the schematic.
@@ -229,6 +235,8 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut saw_general = false;
     let mut saw_setup = false;
     let mut pad_count = 0;
+    let mut refused = Vec::new();
+    let (mut footprint_records, mut edge_records) = (0, 0);
     while let Some(item) = reader.next_item()? {
         match item.head() {
             Some("version") => {
@@ -259,12 +267,21 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 if footprints.len() == MAX_FOOTPRINTS {
                     return Err(Error::TooLarge(format!("the board has more than {MAX_FOOTPRINTS} footprints")));
                 }
-                let footprint = read_footprint(&item, footprints.len() + 1, &mut notes)?;
-                pad_count += footprint.pads.len();
-                if pad_count > MAX_PADS {
-                    return Err(Error::TooLarge(format!("the board has more than {MAX_PADS} pads")));
+                footprint_records += 1;
+                match read_footprint(&item, footprint_records, &mut notes) {
+                    Ok(footprint) => {
+                        pad_count += footprint.pads.len();
+                        if pad_count > MAX_PADS {
+                            return Err(Error::TooLarge(format!("the board has more than {MAX_PADS} pads")));
+                        }
+                        footprints.push(footprint);
+                    }
+                    Err(Error::InvalidRecord(why)) if drawings_only(&item) => {
+                        notes.add(&format!("footprint record {footprint_records} left out, as it holds only drawings and text: {why}"));
+                    }
+                    Err(Error::InvalidRecord(why)) => refused.push(why),
+                    Err(error) => return Err(error),
                 }
-                footprints.push(footprint);
             }
             Some("general") => {
                 if std::mem::replace(&mut saw_general, true) {
@@ -280,7 +297,10 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 process_clearances = ProcessClearances::board_setup(&item)
                     .map_err(|field| Error::InvalidRecord(format!("board setup has an invalid or repeated {field}")))?;
             }
-            Some("segment" | "arc" | "via") => routes.push(&item, &mut notes)?,
+            Some("segment" | "arc" | "via") => match routes.push(&item, &mut notes) {
+                Err(Error::InvalidRecord(why)) => refused.push(why),
+                other => other?,
+            },
             Some("net") => {
                 let (code, name) = read_net_entry(&item).map_err(|field| Error::InvalidRecord(format!("board net table has invalid {field}")))?;
                 if net_names.insert(code, name).is_some() {
@@ -309,7 +329,12 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 if edges.len() == 512 {
                     return Err(Error::TooLarge("the board has more than 512 Edge.Cuts records".into()));
                 }
-                edges.push(outline::read(&item, edges.len() + 1)?);
+                edge_records += 1;
+                match outline::read(&item, edge_records) {
+                    Ok(edge) => edges.push(edge),
+                    Err(Error::InvalidRecord(why)) => refused.push(why),
+                    Err(error) => return Err(error),
+                }
             }
             Some("gr_text") => {
                 if let Some(bottom) = silkscreen::face(&item) {
@@ -356,6 +381,24 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
         pour_keepouts,
         zone_record_count: zone_index,
         notes,
+        refused,
+    })
+}
+
+/// Whether a footprint record holds only drawings and text: no pad, zone or Board Outline item,
+/// and nothing drawn on a layer [`is_copper_or_opening_layer`] names. Leaving such a footprint
+/// out changes no connection, copper, fabricated opening or board shape. Its own placement
+/// layer, the footprint's `(layer …)` item, doesn't count.
+fn drawings_only(node: &Node<'_>) -> bool {
+    node.args().iter().all(|item| {
+        !matches!(item.head(), Some("pad" | "zone"))
+            && !outline::is_edge(item)
+            && item
+                .all("layer")
+                .chain(item.all("layers"))
+                .flat_map(|layers| layers.args())
+                .filter_map(|layer| layer.word())
+                .all(|layer| !is_copper_or_opening_layer(layer))
     })
 }
 
@@ -621,6 +664,13 @@ fn read_field(item: &Node<'_>, legacy_reference: bool) -> Option<Field> {
 pub fn is_user_artwork_layer(layer: &str) -> bool {
     matches!(layer, "Dwgs.User" | "Cmts.User" | "Eco1.User" | "Eco2.User" | "User.Drawings" | "User.Comments" | "User.Eco1" | "User.Eco2")
         || layer.strip_prefix("User.").and_then(|index| index.parse::<u8>().ok()).is_some_and(|index| (1..=45).contains(&index))
+}
+
+/// Whether a drawing on `layer` can change copper, a fabricated opening or the board's shape:
+/// copper (`*.Cu` and the like), solder mask, paste, adhesive and Edge.Cuts. Drawings on
+/// silkscreen, fabrication, courtyard and user layers can't.
+pub fn is_copper_or_opening_layer(layer: &str) -> bool {
+    layer.ends_with(".Cu") || layer == "Edge.Cuts" || matches!(layer, "*.Mask" | "*.Paste") || is_process_artwork_layer(layer)
 }
 
 /// Whether independent footprint graphics can plot mask, paste or adhesive.
