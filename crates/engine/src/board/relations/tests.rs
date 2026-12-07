@@ -1806,6 +1806,16 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
             }
+            crate::no_connect::SET => {
+                // Bulk marking (#918): optional `targets` lists the frozen `target` objects, and
+                // `target` is optional because either form may be sent. Nothing else changes.
+                let targets = props.remove("targets").expect("targets");
+                let items = json!({"oneOf": prior["params"]["properties"]["target"]["oneOf"]});
+                assert_eq!(targets, json!({"type":"array","minItems":1,"maxItems":4096,"items":items}));
+                let required = now["params"]["required"].as_array_mut().unwrap();
+                assert!(!required.contains(&json!("target")));
+                required.insert(1, json!("target"));
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
