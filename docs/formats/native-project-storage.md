@@ -541,7 +541,9 @@ match the file name; names are 1 to 80 trimmed non-control characters, not `Base
 and unique without regard to case among the project's at most 128 variants. A component absent from `population` follows its
 Base do-not-populate attribute. A choice for a component that no longer exists is
 kept as written. The diagnostic single-file writer refuses variants rather than
-losing them.
+losing them. Schematic clipboard fragments and reusable `.pcblock` blocks never
+carry the source project's variants: capture omits them and decoding refuses a
+fragment or block that lists any.
 
 ### Authored output recipes
 

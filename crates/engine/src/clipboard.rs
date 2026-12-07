@@ -202,6 +202,7 @@ impl Fragment {
         fragment.assembly_profiles = Arc::default();
         fragment.lifecycle = Arc::default();
         fragment.output_recipes = Arc::default();
+        fragment.assembly_variants = Arc::default();
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.prefer_compact_part_groups = false;
