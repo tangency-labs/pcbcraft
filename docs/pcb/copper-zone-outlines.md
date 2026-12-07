@@ -296,6 +296,9 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 Current board files use [formats 59–68 and 76](../formats/native-project-storage.md#current-board-records)
 (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, or 76 with drawing arcs).
+When a board has several of these features, the highest applicable format
+applies: a board with via protection and drawing arcs uses 76, because 68
+rejects drawing arcs.
 Each zone is one JSON line in UUID order and contains only authored intent,
 including whether to remove unconnected islands. Older boards load with that
 option off.

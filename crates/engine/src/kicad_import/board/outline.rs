@@ -20,6 +20,8 @@ use std::{
 };
 
 /// Place one closed drawing per validated exterior or cutout on the native outline layer.
+/// When `allow_open` is true, also place each open path as an open drawing.
+/// Drawings are published only after validation succeeds.
 pub(super) fn import(project: &mut Project, edges: &[Edge], allow_open: bool, report: &mut Report) -> Result<(), CommandError> {
     if edges.is_empty() {
         return Ok(());

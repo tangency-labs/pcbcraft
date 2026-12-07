@@ -15,6 +15,8 @@ pub use corners::{CornerStyle, EDIT_OUTLINE_CORNERS, OutlineCornerPlan, eligible
 /// Add an open or closed graphic on a non-copper layer. Copper uses the conductive track commands.
 pub const ADD_DRAWING: &str = "pcb.add_drawing";
 /// Replace one graphic's vertices while retaining its identity and layer.
+/// The edit replaces the graphic's circular-arc edges too: omitting `arcs` clears
+/// any existing arcs and leaves every edge straight.
 pub const SET_DRAWING: &str = "pcb.set_drawing";
 /// Remove one graphic without changing its layer or other board objects.
 pub const DELETE_DRAWING: &str = "pcb.delete_drawing";
@@ -470,6 +472,8 @@ impl Session {
     /// Create, replace or delete one layer graphic atomically. No view state, footprint placement
     /// or connectivity changes; stale/unknown addresses and invalid paths preserve undo and bytes.
     /// Returns the new drawing's ID when `pcb.add_drawing` published one, otherwise `None`.
+    /// `pcb.set_drawing` replaces the arc list as a whole: omitting `arcs` clears existing
+    /// arcs, so callers that change only vertices must resend the arcs they want to keep.
     pub(crate) fn edit_board_drawing(&mut self, command: &str, params: &Value) -> Result<Option<Uuid>, CommandError> {
         let mut created = None;
         self.check_revision(params)?;
@@ -490,9 +494,9 @@ impl Session {
             {
                 data.layers.push(record);
             }
+            let arcs = parse_drawing_arcs(params)?;
             let id = crate::fresh_id()?;
             created = Some(id);
-            let arcs = parse_drawing_arcs(params)?;
             data.items.push(Drawing {
                 id,
                 layer,

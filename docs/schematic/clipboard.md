@@ -316,7 +316,8 @@ When copied board drawings carry circular-arc edges, the board envelope uses
 `pcbcraft-clipboard/14` and transforms arc centers with paste position and
 rotation. This override retains standalone silkscreen text (which otherwise uses
 `pcbcraft-clipboard/13`), filled silkscreen polygons (which otherwise use
-`pcbcraft-clipboard/12`) and any of the pinned definitions above. Without
+`pcbcraft-clipboard/12` when standalone text is also absent, or `/13` when
+it is present) and any of the pinned definitions above. Without
 curved drawings the existing board envelope choices still apply; schematic
 formats are unchanged. Older readers refuse `/14`.
 

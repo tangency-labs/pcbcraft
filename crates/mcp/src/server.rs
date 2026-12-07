@@ -220,25 +220,44 @@ fn raw_remap_duplicate(mut text: &str) -> Option<&'static str> {
     duplicate_remap_keys(text, RemapMap::Item)
 }
 
-/// Drawing commands use the native arc codec even across the MCP normalization boundary.
-fn has_raw_drawing_arcs(message: &Value) -> bool {
+/// The relation preview command, whose `intent` can wrap a drawing command.
+const PREVIEW_RELATION: &str = "pcb.preview_relation";
+/// Raw path to a direct drawing command's parameters.
+const DRAWING_PARAMS: &[&str] = &["params", "arguments", "params"];
+/// Raw path to the parameters of a drawing intent inside `pcb.preview_relation`.
+const PREVIEW_DRAWING_PARAMS: &[&str] = &["params", "arguments", "params", "intent", "params"];
+
+/// Select the raw path to drawing parameters that carry `arcs`: a direct `pcb.add_drawing` or
+/// `pcb.set_drawing`, or the same command as a `pcb.preview_relation` intent, whose normalized
+/// value would otherwise be prepared and published with repeated members silently dropped.
+fn drawing_arc_params(message: &Value) -> Option<&'static [&'static str]> {
     let params = &message["params"];
-    message.get("id").is_some()
-        && message["method"] == "tools/call"
-        && params["name"] == "execute"
-        && matches!(params["arguments"]["command"].as_str(), Some(ADD_DRAWING | SET_DRAWING))
-        && params["arguments"]["params"].get("arcs").is_some()
+    if message.get("id").is_none() || message["method"] != "tools/call" || params["name"] != "execute" {
+        return None;
+    }
+    let arguments = &params["arguments"];
+    let drawing = |command: &Value, params: &Value| matches!(command.as_str(), Some(ADD_DRAWING | SET_DRAWING)) && params.get("arcs").is_some();
+    if drawing(&arguments["command"], &arguments["params"]) {
+        return Some(DRAWING_PARAMS);
+    }
+    let intent = &arguments["params"]["intent"];
+    (arguments["command"] == PREVIEW_RELATION && drawing(&intent["command"], &intent["params"])).then_some(PREVIEW_DRAWING_PARAMS)
 }
 
-/// Inspect only the drawing `arcs` member. The wrapper catches a repeated argument,
+/// Drawing commands use the native arc codec even across the MCP normalization boundary.
+fn has_raw_drawing_arcs(message: &Value) -> bool {
+    drawing_arc_params(message).is_some()
+}
+
+/// Inspect only the drawing `arcs` member at `path`. The wrapper catches a repeated argument,
 /// and the same typed codec used by native storage catches repeated arc and center members.
-fn raw_drawing_arc_error(mut text: &str) -> Option<String> {
+fn raw_drawing_arc_error(mut text: &str, path: &[&str]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct DrawingArgs<'a> {
         #[serde(borrow)]
         arcs: Option<&'a RawValue>,
     }
-    for key in ["params", "arguments", "params"] {
+    for key in path {
         text = raw_member(text, key).ok()?;
     }
     let args = match serde_json::from_str::<DrawingArgs<'_>>(text) {
@@ -327,8 +346,8 @@ impl Server {
             raw_remap_duplicate(raw).map(str::to_owned)
         } else if has_raw_intent_edit(&msg) {
             raw_intent_duplicate(raw).map(str::to_owned)
-        } else if has_raw_drawing_arcs(&msg) {
-            raw_drawing_arc_error(raw)
+        } else if let Some(path) = drawing_arc_params(&msg) {
+            raw_drawing_arc_error(raw, path)
         } else {
             None
         };
