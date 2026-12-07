@@ -2689,3 +2689,152 @@ fn saved_symbol_document_blocks_symbol_deletion() {
     assert!(app.begin_library_item_delete(&ctx, "deletable-symbol", &key).unwrap_err().contains("Symbol Editor"));
     assert!(!app.library_sources.mutating());
 }
+
+/// Preserves #418's Shift+Save Publish alias in Symbol and Footprint editors while honoring
+/// user remaps of `FILE_SAVE` and explicit bindings of other active actions onto `Ctrl+Shift+S`.
+#[test]
+fn library_ctrl_shift_s_preserves_publish_alias_and_respects_remaps() {
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        let mut app = PcbApp::default();
+        app.new_library_item(kind);
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)), "{kind:?}: Ctrl+Shift+S must open Publish dialog");
+
+        // Close dialog, remap FILE_SAVE to Ctrl+J: Ctrl+Shift+S stops publishing, Ctrl+Shift+J publishes.
+        h.state_mut().dialog = Dialog::None;
+        h.state_mut().keymap_mut().bind(crate::keymap::FILE_SAVE, "Ctrl+J", false).unwrap();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None), "{kind:?}: old Ctrl+Shift+S must not publish after remapping FILE_SAVE");
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::J);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)), "{kind:?}: Shift+remapped FILE_SAVE still opens Publish dialog");
+
+        // Reset FILE_SAVE and bind FILE_PREFERENCES to Ctrl+Shift+S: Preferences wins over Publish.
+        h.state_mut().dialog = Dialog::None;
+        h.state_mut().keymap_mut().reset_all();
+        h.state_mut().keymap_mut().bind(crate::keymap::FILE_PREFERENCES, "Ctrl+Shift+S", true).unwrap();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::Preferences(_)), "{kind:?}: active action bound to Ctrl+Shift+S must win over FILE_SAVE");
+    }
+}
+
+/// Library canvas keys retain their pre-keymap modifier tolerance: M, E and R/Shift+R fire
+/// regardless of extra held modifiers, P/L/T tolerate Shift/Alt (but not Command), and
+/// Ctrl+Shift+D / Ctrl+Shift+A (when Assistant is not handling Ctrl+Shift+A) still fire.
+#[test]
+fn library_canvas_modifier_tolerant_keys_preserve_m_e_r_p_l_t_and_command_chords() {
+    let shift = egui::Modifiers::SHIFT;
+    let alt = egui::Modifiers::ALT;
+    let ctrl = egui::Modifiers::COMMAND;
+    let ctrl_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        // M with Shift/Alt/Ctrl starts Move.
+        for mods in [shift, alt, ctrl] {
+            let mut app = PcbApp::default();
+            app.new_library_item(kind);
+            let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+            h.run();
+            let id = h.state().library_editors.active.unwrap();
+            let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
+            let area = h.get_by_label("Library canvas").rect();
+            h.hover_at(area.center());
+            h.run();
+            h.key_press_modifiers(mods, egui::Key::M);
+            h.run();
+            assert!(matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Move { .. }), "{kind:?}: M with {mods:?} must start Move");
+        }
+
+        // E with Shift/Alt/Ctrl opens Properties when one object is selected.
+        for mods in [shift, alt, ctrl] {
+            let mut app = PcbApp::default();
+            app.new_library_item(kind);
+            let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+            h.run();
+            let id = h.state().library_editors.active.unwrap();
+            let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
+            let area = h.get_by_label("Library canvas").rect();
+            h.hover_at(area.center());
+            h.run();
+            h.key_press_modifiers(mods, egui::Key::E);
+            h.run();
+            assert!(matches!(h.state().dialog, Dialog::LibraryProperties(..)), "{kind:?}: E with {mods:?} must open Properties");
+        }
+
+        // P/L/T tolerate Shift/Alt, reject Ctrl; Ctrl+Shift+D duplicates; Ctrl+Shift+A selects
+        // all when Assistant does not intercept it.
+        let mut app = PcbApp::default();
+        app.new_library_item(kind);
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        let id = h.state().library_editors.active.unwrap();
+        let area = h.get_by_label("Library canvas").rect();
+        h.hover_at(area.center());
+        h.run();
+
+        for (key, mods, expected_place) in [
+            (egui::Key::P, shift, if kind == Kind::Symbol { canvas::Place::Pin } else { canvas::Place::Pad }),
+            (egui::Key::L, alt, canvas::Place::Line),
+            (egui::Key::T, shift, canvas::Place::Text),
+        ] {
+            h.key_press_modifiers(mods, key);
+            h.run();
+            assert!(
+                matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Draw { kind: place, .. } if place == expected_place),
+                "{kind:?}: {key:?} with {mods:?} must arm {expected_place:?}"
+            );
+            h.key_press(egui::Key::Escape);
+            h.run();
+        }
+
+        let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+        let count = h.state().library_editors.documents[&id].session.snapshot().objects.len();
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().selection = [first].into_iter().collect();
+        h.run();
+        h.key_press_modifiers(ctrl_shift, egui::Key::D);
+        h.run();
+        assert!(matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Paste { .. }), "{kind:?}: Ctrl+Shift+D must duplicate");
+        h.key_press(egui::Key::Escape);
+        h.run();
+
+        // With default keymap and Assistant disabled, Ctrl+Shift+A reaches EDIT_SELECT_ALL on
+        // the library canvas instead of being blocked by the inactive ASSISTANT_TOGGLE binding.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            h.state_mut().assistant = crate::assistant::Assistant::from_setting(None, Some(r#"{"show_features":false}"#));
+        }
+        h.key_press_modifiers(ctrl_shift, egui::Key::A);
+        h.run();
+        assert_eq!(
+            h.state().library_editors.documents[&id].selection.len(),
+            count,
+            "{kind:?}: Ctrl+Shift+A must select all when Assistant does not consume it"
+        );
+
+        // Ctrl+R and Ctrl+Shift+R rotate CCW and CW respectively (opposite turns cancel out).
+        let before_rotate = h.state().library_editors.documents[&id].session.snapshot();
+        h.key_press_modifiers(ctrl, egui::Key::R);
+        h.run();
+        let after_ccw = h.state().library_editors.documents[&id].session.snapshot();
+        assert_ne!(after_ccw.objects, before_rotate.objects, "{kind:?}: Ctrl+R must rotate CCW");
+        h.key_press_modifiers(ctrl_shift, egui::Key::R);
+        h.run();
+        let after_cw = h.state().library_editors.documents[&id].session.snapshot();
+        assert_eq!(after_cw.objects, before_rotate.objects, "{kind:?}: Ctrl+Shift+R must reverse Ctrl+R");
+    }
+}
