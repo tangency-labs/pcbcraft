@@ -82,11 +82,14 @@ enabled state and the visible control that reveals it:
 `ui.click` on a folded name reveals and clicks it in one operation: the editor
 opens the group's drop-down (for a group in **»**, the drop-down opens at the
 **»** button) and then clicks the command's row once a paint shows it. The
-operation completes like any other click, so poll `ui.inspect` once. A folded
+operation completes like any other click: poll `ui.inspect` until its ticket
+reports `completed` or `cancelled` before sending the next input. A folded
 command that is disabled is refused, as a disabled button is. `ui.at` and the
 other input commands do not reveal; their error names the control to open
-first. While a drop-down or the **»** flyout is open, its rows carry the
-command's own name as well as `toolbar:GROUP:menu:ACTION`.
+first. While a drop-down or the **»** flyout is open, each row is
+`toolbar:GROUP:menu:ACTION`; a folded command's row also carries the command's
+own name. A command whose button is still on the ribbon keeps that name on the
+button, so select its row by the menu name.
 
 `ui.at` takes `window` and `handle`, returning the enabled target's `x`, `y` and
 `layout`. Missing or duplicate names produce errors. Identical names in separate

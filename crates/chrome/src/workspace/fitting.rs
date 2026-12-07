@@ -490,6 +490,12 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
             }
         }
         let shown = drawn.get(index).map_or(&[][..], Vec::as_slice);
+        // The drop-down is its own popup, outside the host's enabled scope: a disabled ribbon
+        // closes it so its rows cannot run commands whose buttons are disabled.
+        if !row_ui.is_enabled() {
+            egui::Popup::close_id(&ctx, menu.id);
+            continue;
+        }
         if let Some(Some(picked)) = group_menu(&ctx, menu, |ui| menu_rows(ui, entry, shown)) {
             slot.picked = Some(picked);
         }
