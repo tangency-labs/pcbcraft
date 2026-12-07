@@ -236,11 +236,13 @@ impl PcbApp {
         }
         self.apply_utilities(&ctx, picked);
         if enabled && matches!(self.dialog, Dialog::None) && ctx.input(|input| input.focused) && !ctx.egui_wants_keyboard_input() {
+            // No editor runs in the catalog, so editor bindings never block these application chords.
+            let inactive = crate::keymap::inactive_outside_editors();
             #[cfg(not(target_arch = "wasm32"))]
-            if self.keymap.consume(&ctx, crate::keymap::FILE_COMMAND_SEARCH) {
+            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
                 self.open_command_search(&ctx);
             }
-            if self.keymap.consume(&ctx, crate::keymap::FILE_PREFERENCES) {
+            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
                 self.open_preferences();
             } else {
                 self.project_file_shortcuts(&ctx);
