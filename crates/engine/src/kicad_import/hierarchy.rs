@@ -315,8 +315,15 @@ pub(super) fn check_stubs(
         return Ok(());
     }
     let first_stub = schematic.wires.len().saturating_sub(moved.len());
-    let authored: Vec<(P, P)> =
-        schematic.wires[..first_stub].iter().flat_map(|wire| wire.points.windows(2).map(|piece| (piece[0], piece[1]))).collect();
+    // Each authored piece once, ends in a fixed order: the file may repeat a wire, and the source
+    // search below is quadratic in the pieces it visits.
+    let key = |p: P| (p.x_nm, p.y_nm);
+    let mut authored: Vec<(P, P)> = schematic.wires[..first_stub]
+        .iter()
+        .flat_map(|wire| wire.points.windows(2).map(|piece| if key(piece[1]) < key(piece[0]) { (piece[1], piece[0]) } else { (piece[0], piece[1]) }))
+        .collect();
+    authored.sort_by_key(|(a, b)| (key(*a), key(*b)));
+    authored.dedup();
     for (offset, pin) in moved.iter().enumerate() {
         let stub = (pin.from, pin.to);
         let source = source_pieces(&authored, pin.from, common);
