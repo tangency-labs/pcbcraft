@@ -42,6 +42,8 @@ struct Wanted {
     action: Option<Action>,
     /// Explicit finish arriving while the captured vertex is still validating.
     finish_requested: bool,
+    /// Retargeted to a preview's first leg; only a two-point single-leg plan may adopt.
+    first_section_replan: bool,
 }
 #[derive(Clone)]
 struct Ready {
@@ -166,6 +168,7 @@ impl Planning {
                         self.submitted = false;
                     }
                     wanted.finish_requested = false;
+                    wanted.first_section_replan = false;
                 }
                 wanted.action = action.or(wanted.action.take());
                 return;
@@ -174,7 +177,7 @@ impl Planning {
         }
         self.queue.cancel();
         self.generation = self.generation.wrapping_add(1);
-        self.wanted = Some(Wanted { key, generation: self.generation, action, finish_requested: false });
+        self.wanted = Some(Wanted { key, generation: self.generation, action, finish_requested: false, first_section_replan: false });
         self.prepared_generation = None;
         self.submitted = false;
         self.error = None;
@@ -240,6 +243,7 @@ impl Planning {
         let displayed_current = self.ready.as_ref().is_some_and(|ready| ready.key == wanted.key)
             && self.visible.as_ref().is_some_and(|visible| visible.key == wanted.key);
         let retry_displayed_first_leg = self.retryable
+            && wanted.first_section_replan
             && self.visible.as_ref().is_some_and(|visible| {
                 visible.key.source == wanted.key.source
                     && visible.key.prefix == wanted.key.prefix
@@ -259,9 +263,13 @@ impl Planning {
             self.retryable = false;
             self.submitted = false;
         }
-        let finish_if_single = last_preview.is_some_and(|(target, contacted)| contacted && target == wanted.key.request.target);
         wanted.finish_requested = false;
-        wanted.action = Some(Action::NextSection { finish_if_single });
+        wanted.action = Some(if wanted.first_section_replan {
+            Action::Vertex { finish: false }
+        } else {
+            let finish_if_single = last_preview.is_some_and(|(target, contacted)| contacted && target == wanted.key.request.target);
+            Action::NextSection { finish_if_single }
+        });
         true
     }
     /// A final click owns its target; Escape and view invalidation still cancel it.
@@ -281,7 +289,8 @@ impl Planning {
     /// Adjusted endpoints can fix ordinary vertices; they cannot authorize a via at the cursor.
     pub(super) fn current_ready(&self) -> bool {
         matches!((&self.wanted, &self.ready), (Some(w), Some(r)) if w.key == r.key
-            && (r.plan.outcome == Outcome::Reached || r.plan.adjusted_target.is_some() && !matches!(w.action.as_ref(), Some(Action::Via(_)))))
+            && (r.plan.outcome == Outcome::Reached || r.plan.adjusted_target.is_some() && !matches!(w.action.as_ref(), Some(Action::Via(_))))
+            && (!(w.first_section_replan && w.action.is_some()) || r.plan.points.len() == 2))
     }
     /// Bind validation to the current planning generation after its exact geometry is submitted.
     pub(super) fn mark_preparation_requested(&mut self) {
@@ -417,13 +426,16 @@ impl Planning {
         let wanted = self.wanted.as_mut()?;
         if let Some(error) = &self.error {
             wanted.finish_requested = false;
+            if !self.retryable {
+                wanted.first_section_replan = false;
+            }
             return wanted.action.take().map(|_| Err(error.clone()));
         }
         if let Some(ready) = &self.ready
             && ready.key == wanted.key
         {
             wanted.action.as_ref()?;
-            let next_section = matches!(wanted.action.as_ref(), Some(Action::NextSection { .. }));
+            let next_section = !wanted.first_section_replan && matches!(wanted.action.as_ref(), Some(Action::NextSection { .. }));
             let adjusted =
                 ready.plan.adjusted_target.is_some() && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. } | Action::NextSection { .. }));
             // In Highlight mode a multi-section preview can be blocked only on a later leg;
@@ -433,6 +445,7 @@ impl Planning {
             if ready.plan.outcome != Outcome::Reached && !adjusted && !highlight_first_leg {
                 wanted.action = None;
                 wanted.finish_requested = false;
+                wanted.first_section_replan = false;
                 return Some(Err(self.status().unwrap_or_default()));
             }
             if next_section {
@@ -457,6 +470,7 @@ impl Planning {
                         generation: self.generation,
                         action: Some(Action::Vertex { finish }),
                         finish_requested: finish,
+                        first_section_replan: true,
                     });
                     self.prepared_generation = None;
                     self.submitted = false;
@@ -476,12 +490,24 @@ impl Planning {
                 if ready.plan.outcome != Outcome::Reached && !adjusted {
                     wanted.action = None;
                     wanted.finish_requested = false;
+                    wanted.first_section_replan = false;
                     return Some(Err(self.status().unwrap_or_default()));
+                }
+                if wanted.first_section_replan && ready.plan.points.len() != 2 {
+                    wanted.action = None;
+                    wanted.finish_requested = false;
+                    wanted.first_section_replan = false;
+                    return Some(Err(if ready.plan.points.len() < 2 {
+                        "No previewed section to place.".into()
+                    } else {
+                        "First section cannot be placed as a single leg.".into()
+                    }));
                 }
                 let points = ready.points();
                 if points.len() > MAX_PATH_POINTS {
                     wanted.action = None;
                     wanted.finish_requested = false;
+                    wanted.first_section_replan = false;
                     return Some(Err("Route has too many vertices".into()));
                 }
                 if points.len() >= 2 {
@@ -490,6 +516,7 @@ impl Planning {
                         Some(Err(error)) => {
                             wanted.action = None;
                             wanted.finish_requested = false;
+                            wanted.first_section_replan = false;
                             return Some(Err(error));
                         }
                         Some(Ok(())) => {}
@@ -1107,5 +1134,84 @@ mod tests {
         let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![draft.points[0], first_end]);
         assert!(matches!(adopted.action, Action::Vertex { finish: true }), "explicit Enter during Place next section must still finish");
+    }
+
+    /// A first-section replan must adopt only a single-leg (two-point) plan: a bent replan such as
+    /// `[H, C, A]` or a degenerate one-point result must be refused, including across retries,
+    /// without leaking that restriction onto a subsequent normal click.
+    #[test]
+    fn first_section_replan_requires_exactly_one_leg() {
+        let (s, view, draft) = fixture();
+        let sizes = (250_000, 600_000, 300_000);
+        let head = draft.points[0];
+        let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
+
+        // Helper that reaches the multi-section preview `[H, A, B]` and retargets to `A`.
+        let retarget = || {
+            let mut p = Planning::default();
+            p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+            for _ in 0..100 {
+                p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+                if p.current_ready() {
+                    break;
+                }
+            }
+            let base_plan = p.ready.as_ref().unwrap().plan.clone();
+            assert_eq!(base_plan.points.len(), 3, "elbow preview should have two sections: {:?}", base_plan.points);
+            let first_end = base_plan.points[1];
+            p.inline_source = None;
+            assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, false))));
+            assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
+            p.queue.cancel();
+            let replan_key = p.wanted.as_ref().unwrap().key.clone();
+            assert_eq!(replan_key.request.target, first_end);
+            (p, replan_key, base_plan, first_end)
+        };
+
+        // 1) Reached bent replan `[H, C, A]` (3 points / 2 legs) is refused, never adopted.
+        let (mut p, replan_key, mut bent_plan, first_end) = retarget();
+        let bend = Point { x_nm: first_end.x_nm / 2, y_nm: 1_000_000 };
+        bent_plan.outcome = Outcome::Reached;
+        bent_plan.points = vec![head, bend, first_end];
+        p.accept(replan_key.clone(), Ok(Some(bent_plan.clone())));
+        assert!(!p.current_ready(), "bent first-section replan must not become validation-ready");
+        assert!(p.current_path().is_none());
+        let err = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap_err();
+        assert_eq!(err, "First section cannot be placed as a single leg.");
+        assert!(!p.committing());
+
+        // After refusal, a normal click at the same target may still adopt the bent route.
+        p.request(&draft, view.board.target.unwrap(), first_end, false, sizes, Some(Action::Vertex { finish: false }));
+        assert!(p.current_ready());
+        p.mark_preparation_requested();
+        let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
+        assert_eq!(adopted.points, vec![head, bend, first_end]);
+        assert!(matches!(adopted.action, Action::Vertex { finish: false }));
+
+        // 2) Degenerate one-point replan `[H]` (0 legs) is also refused.
+        let (mut p, replan_key, mut zero_leg_plan, _) = retarget();
+        zero_leg_plan.outcome = Outcome::Reached;
+        zero_leg_plan.points = vec![head];
+        p.accept(replan_key, Ok(Some(zero_leg_plan)));
+        assert!(!p.current_ready());
+        assert!(p.current_path().is_none());
+        let err = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap_err();
+        assert_eq!(err, "No previewed section to place.");
+        assert!(!p.committing());
+
+        // 3) Retry after a retryable worker failure keeps the single-leg requirement: a bent
+        // retried result is refused rather than adopted or retargeted onto the unpreviewed bend.
+        let (mut p, replan_key, _, first_end) = retarget();
+        p.error = Some("Route planning worker saturated".into());
+        p.retryable = true;
+        assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
+        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, false))));
+        assert!(p.committing());
+        p.accept(replan_key, Ok(Some(bent_plan)));
+        assert!(!p.current_ready());
+        let err = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap_err();
+        assert_eq!(err, "First section cannot be placed as a single leg.");
+        assert!(!p.committing());
+        assert_eq!(p.wanted.as_ref().unwrap().key.request.target, first_end, "retry refusal must not retarget onto an unpreviewed bend");
     }
 }
