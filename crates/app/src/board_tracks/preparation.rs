@@ -335,8 +335,8 @@ impl PcbApp {
                 tracks.planning.cancel();
             } else {
                 tracks.planning.poll_preview(&self.session, source, layer.as_deref(), (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm));
-                if tracks.release_blocked_pickup() {
-                    self.message = Some("Track start is blocked; choose another point.".into());
+                if let Some(blocker) = tracks.release_blocked_pickup() {
+                    self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 }
             }
         }
@@ -407,8 +407,8 @@ impl PcbApp {
                 }
                 ctx.request_repaint();
             }
-            if tracks.release_blocked_pickup() {
-                self.message = Some("Track start is blocked; choose another point.".into());
+            if let Some(blocker) = tracks.release_blocked_pickup() {
+                self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 ctx.request_repaint();
             }
             let awaiting_preview = (tracks.segment.is_some() || tracks.planning.validation_current())

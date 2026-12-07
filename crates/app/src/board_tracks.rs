@@ -9,6 +9,7 @@ use egui::{PointerButton, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{
     MenuItem,
     menu::{self, MenuIcon},
+    units,
     workspace::ToolIcon,
 };
 use pcbcraft_engine::{
@@ -596,9 +597,11 @@ impl State {
     /// Reject a rule-invalid first click without disarming routing. A valid fixed prefix stays
     /// owned by its gesture even when the current head/target becomes obstructed. Revoking the
     /// planning and preparation generations prevents a late completion from adopting the click.
-    fn release_blocked_pickup(&mut self) -> bool {
-        if !self.draft.as_ref().is_some_and(|draft| draft.points.len() == 1) || !self.planning.start_blocked() {
-            return false;
+    /// Returns the blocker address for the host's message, empty when nothing is named.
+    fn release_blocked_pickup(&mut self) -> Option<String> {
+        let blocker = self.planning.start_blocker()?;
+        if !self.draft.as_ref().is_some_and(|draft| draft.points.len() == 1) {
+            return None;
         }
         self.draft = None;
         self.snap = None;
@@ -607,7 +610,22 @@ impl State {
         self.preparation.cancel();
         self.retry_route = None;
         self.committed = None;
-        true
+        Some(blocker)
+    }
+    /// Explain a refused route start. A blocked head usually means the current width and clearance
+    /// do not fit the copper around the click, so naming the point is misleading: name the width
+    /// and the copper in the way instead, and let the user narrow the track or lower the clearance.
+    fn blocked_start_message(blocker: &str, width_nm: i64, unit: pcbcraft_chrome::units::Unit) -> String {
+        let width = units::label(width_nm, unit);
+        if blocker.is_empty() {
+            format!(
+                "Track start is blocked: a {width} track cannot leave this point. Narrow the track, lower the clearance, or start from another point."
+            )
+        } else {
+            format!(
+                "Track start is blocked: a {width} track would be too close to {blocker}. Narrow the track, lower the clearance, or start from another point."
+            )
+        }
     }
     /// Whether a route is in progress, so layer keys should place a via instead.
     pub(super) fn routing(&self) -> bool {
@@ -2290,6 +2308,20 @@ mod tests {
         assert_eq!(leg(p(0, 0), p(10, 4), true), vec![p(4, 4), p(10, 4)]);
         assert_eq!(leg(p(0, 0), p(-3, -10), false), vec![p(0, -7), p(-3, -10)]);
         assert_eq!(extended(&[p(0, 0)], p(0, 0), false), vec![p(0, 0)], "a repeated click adds nothing");
+    }
+
+    /// A refused route start names the width and the copper in the way, so the user does not
+    /// chase another start point that cannot work either.
+    #[test]
+    fn blocked_start_message_names_the_width_and_blocker() {
+        assert_eq!(
+            State::blocked_start_message("footprint-601:1", 250_000, pcbcraft_chrome::units::Unit::Mm),
+            "Track start is blocked: a 0.25 mm track would be too close to footprint-601:1. Narrow the track, lower the clearance, or start from another point."
+        );
+        assert_eq!(
+            State::blocked_start_message("", 150_000, pcbcraft_chrome::units::Unit::Mil),
+            "Track start is blocked: a 5.9055 mil track cannot leave this point. Narrow the track, lower the clearance, or start from another point."
+        );
     }
 
     /// Each segment takes the layer of the most recent via at or before its start vertex.

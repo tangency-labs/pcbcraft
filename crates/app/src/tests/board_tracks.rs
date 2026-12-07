@@ -88,11 +88,15 @@ fn walkaround_refuses_an_impossible_pad_escape_without_publishing() {
     classify_route(&mut h, "Tight escape", json!({"clearance_nm":700_000,"min_track_width_nm":400_000,"preferred_track_width_nm":500_000}));
     let line = airwires(&h)[0].clone();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
     h.key_press(Key::X);
     h.run();
     click_route(&mut h, line.from.position);
     click_route(&mut h, Point { x_nm: line.from.position.x_nm, y_nm: -2_540_000 });
-    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("blocked")));
+    // The refusal names the width that could not fit, not just "choose another point".
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains("blocked"), "{message}");
+    assert!(message.contains("0.5 mm"), "{message}");
     h.key_press(Key::Enter);
     h.run_steps(20);
     assert!(tracks(&h).is_empty());

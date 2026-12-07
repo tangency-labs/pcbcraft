@@ -226,8 +226,12 @@ impl Planning {
     }
     /// Distinguish an invalid pickup from a legal start whose current target is obstructed.
     /// Only a current terminal result can revoke the initial click, never a stale preview.
-    pub(super) fn start_blocked(&self) -> bool {
-        matches!((&self.wanted,&self.ready),(Some(w),Some(r)) if w.key==r.key && r.plan.start_blocked && matches!(r.plan.outcome,Outcome::Blocked {..}))
+    /// Returns the address of the copper that makes the captured head illegal, for the refusal
+    /// message, empty when the head is blocked without a named object such as the board edge.
+    pub(super) fn start_blocker(&self) -> Option<String> {
+        let (wanted, ready) = (self.wanted.as_ref()?, self.ready.as_ref()?);
+        (wanted.key == ready.key && ready.plan.start_blocked && matches!(ready.plan.outcome, Outcome::Blocked { .. }))
+            .then(|| ready.plan.blocker.clone().unwrap_or_default())
     }
     /// Exact points a current reached request will adopt, including a one-point plan at
     /// the fixed head. Retained display geometry never supplies validation authority.
