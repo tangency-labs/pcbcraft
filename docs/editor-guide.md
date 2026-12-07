@@ -1248,7 +1248,9 @@ press **Enter**, or choose **Finish track**. Even when **Automatically finish on
 is on, holding the **Continue past contact** modifier (default **Option/Alt + Left Click**,
 customizable in **Preferences → PCB Editor** and distinct from **Ctrl** grid-snap bypass
 and **Shift**) lands all previewed sections onto a same-net contact and continues routing
-without ending early.
+without ending early. Both routing modifier pickers offer **⌘ + Left Click** only on
+macOS; Linux and Windows report no separate Super modifier, so a ⌘ choice synced from a
+Mac shows as unavailable there with a prompt to pick another modifier.
 
 Interactive loop removal is configured in **Preferences → PCB Editor** through three
 independent checkboxes (all three remain editable regardless of whether Automatic is

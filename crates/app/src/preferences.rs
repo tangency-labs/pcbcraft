@@ -122,7 +122,10 @@ pub enum RouteClickModifier {
     Alt,
     /// Option+Shift (macOS) / Alt+Shift (Linux, Windows).
     AltShift,
-    /// Command (⌘ on macOS; distinct from Ctrl on all platforms).
+    /// Command (⌘), macOS only. On Linux and Windows egui reports no separate Command/Super
+    /// modifier (`command` mirrors Ctrl and `mac_cmd` stays false), so this choice can never
+    /// match there; the pickers offer it only on macOS. It still deserializes everywhere so a
+    /// preferences file synced from a Mac loads unchanged.
     #[serde(alias = "super", alias = "meta")]
     Command,
     /// Ctrl+Alt.
@@ -133,6 +136,17 @@ pub enum RouteClickModifier {
 
 impl RouteClickModifier {
     pub const ALL: [Self; 5] = [Self::Alt, Self::AltShift, Self::Command, Self::CtrlAlt, Self::CtrlShift];
+
+    /// Whether this modifier can be pressed on the platform (`mac` = macOS). Only `Command`
+    /// is platform-bound: off macOS egui never reports it apart from Ctrl.
+    pub fn available(self, mac: bool) -> bool {
+        mac || self != Self::Command
+    }
+
+    /// The modifiers a picker offers on the platform, in display order.
+    pub fn offered(mac: bool) -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(move |option| option.available(mac))
+    }
 
     /// Whether `modifiers` matches this click modifier unambiguously.
     pub fn matches(self, m: egui::Modifiers) -> bool {
@@ -163,7 +177,7 @@ impl RouteClickModifier {
             (Self::AltShift, true) => "Option+Shift",
             (Self::AltShift, false) => "Alt+Shift",
             (Self::Command, true) => "⌘ (Cmd)",
-            (Self::Command, false) => "Cmd / Super",
+            (Self::Command, false) => "⌘ (Cmd, macOS only)",
             (Self::CtrlAlt, true) => "Ctrl+Option",
             (Self::CtrlAlt, false) => "Ctrl+Alt",
             (Self::CtrlShift, _) => "Ctrl+Shift",
@@ -996,6 +1010,41 @@ fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
     });
 }
 
+/// Combo box for one routing click modifier. Offers only the modifiers the platform can press
+/// (`RouteClickModifier::offered`); the one the other picker uses is shown disabled. A current
+/// value the platform cannot press (a macOS-only choice loaded from a synced preferences file)
+/// stays listed, disabled, with a warning so it is never silently non-functional.
+#[allow(clippy::too_many_arguments)]
+fn route_modifier_picker(
+    ui: &mut Ui,
+    id_salt: &str,
+    name: &str,
+    current: RouteClickModifier,
+    forbidden: RouteClickModifier,
+    forbidden_note: &str,
+    mac: bool,
+) -> RouteClickModifier {
+    let mut chosen = current;
+    let combo = egui::ComboBox::from_id_salt(id_salt).selected_text(current.click_label(mac)).show_ui(ui, |ui| {
+        for option in RouteClickModifier::ALL {
+            let available = option.available(mac);
+            if !available && option != current {
+                continue;
+            }
+            let collides = option == forbidden;
+            let text = if collides { format!("{} ({forbidden_note})", option.click_label(mac)) } else { option.click_label(mac) };
+            ui.add_enabled_ui(available && !collides, |ui| {
+                ui.selectable_value(&mut chosen, option, text);
+            });
+        }
+    });
+    combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), name));
+    if !current.available(mac) {
+        ui.label(pcbcraft_chrome::shell::error("Only available on macOS; choose another modifier on this platform."));
+    }
+    chosen
+}
+
 /// Interactive PCB routing preferences: contact finishing, continue-past-contact modifier, and
 /// three independent loop-removal controls that remain editable regardless of each other's state.
 fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
@@ -1022,19 +1071,15 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
             &["routing", "continue", "contact", "modifier", "alt", "option", "click"],
             |ui| {
                 let current = routing.continue_past_contact_modifier;
-                let mut chosen = current;
-                let forbidden = routing.remove_loops_modifier;
-                let combo =
-                    egui::ComboBox::from_id_salt("preferences_routing_continue_modifier").selected_text(chosen.click_label(mac)).show_ui(ui, |ui| {
-                        for option in RouteClickModifier::ALL {
-                            let collides = option == forbidden;
-                            let text = if collides { format!("{} (used by loop removal)", option.click_label(mac)) } else { option.click_label(mac) };
-                            ui.add_enabled_ui(!collides, |ui| {
-                                ui.selectable_value(&mut chosen, option, text);
-                            });
-                        }
-                    });
-                combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Continue past contact modifier"));
+                let chosen = route_modifier_picker(
+                    ui,
+                    "preferences_routing_continue_modifier",
+                    "Continue past contact modifier",
+                    current,
+                    routing.remove_loops_modifier,
+                    "used by loop removal",
+                    mac,
+                );
                 if chosen != current {
                     routing.set_continue_past_contact_modifier(chosen);
                 }
@@ -1070,23 +1115,15 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
             &["routing", "loop", "modifier", "placement", "cmd", "alt", "shift"],
             |ui| {
                 let current = routing.remove_loops_modifier;
-                let mut chosen = current;
-                let forbidden = routing.continue_past_contact_modifier;
-                let combo =
-                    egui::ComboBox::from_id_salt("preferences_routing_loop_modifier").selected_text(chosen.click_label(mac)).show_ui(ui, |ui| {
-                        for option in RouteClickModifier::ALL {
-                            let collides = option == forbidden;
-                            let text = if collides {
-                                format!("{} (used by continue past contact)", option.click_label(mac))
-                            } else {
-                                option.click_label(mac)
-                            };
-                            ui.add_enabled_ui(!collides, |ui| {
-                                ui.selectable_value(&mut chosen, option, text);
-                            });
-                        }
-                    });
-                combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Loop-removal placement modifier"));
+                let chosen = route_modifier_picker(
+                    ui,
+                    "preferences_routing_loop_modifier",
+                    "Loop-removal placement modifier",
+                    current,
+                    routing.continue_past_contact_modifier,
+                    "used by continue past contact",
+                    mac,
+                );
                 if chosen != current {
                     routing.set_remove_loops_modifier(chosen);
                 }
@@ -1767,6 +1804,45 @@ mod tests {
         let sanitized = Preferences::parse(colliding);
         assert!(sanitized.routing.modifier_collision().is_none());
         assert_ne!(sanitized.routing.continue_past_contact_modifier, sanitized.routing.remove_loops_modifier);
+    }
+
+    /// Every modifier state egui-winit can report for a physical Alt/Ctrl/Shift/Super combination:
+    /// on macOS `command` and `mac_cmd` follow Super (⌘); elsewhere `command` mirrors Ctrl and
+    /// `mac_cmd` is always false.
+    fn platform_modifier_states(mac: bool) -> Vec<egui::Modifiers> {
+        let mut states = Vec::new();
+        for bits in 0..16u8 {
+            let (alt, ctrl, shift, super_) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            states.push(egui::Modifiers { alt, ctrl, shift, mac_cmd: mac && super_, command: if mac { super_ } else { ctrl } });
+        }
+        states
+    }
+
+    #[test]
+    fn route_click_modifier_pickers_offer_only_reachable_modifiers_per_platform() {
+        for mac in [false, true] {
+            let states = platform_modifier_states(mac);
+            let offered: Vec<_> = RouteClickModifier::offered(mac).collect();
+            for option in RouteClickModifier::ALL {
+                let reachable = states.iter().any(|&m| option.matches(m));
+                assert_eq!(reachable, option.available(mac), "{option:?} on mac={mac}");
+                assert_eq!(offered.contains(&option), reachable, "{option:?} on mac={mac}");
+                // Each reachable modifier is unambiguous: no state matches two options.
+                for &m in &states {
+                    let hits = RouteClickModifier::ALL.iter().filter(|o| o.matches(m)).count();
+                    assert!(hits <= 1, "{m:?} on mac={mac}");
+                }
+            }
+        }
+        assert_eq!(RouteClickModifier::offered(true).count(), RouteClickModifier::ALL.len());
+        assert!(!RouteClickModifier::offered(false).any(|o| o == RouteClickModifier::Command));
+        // Neither default needs macOS, and a Mac-synced Command choice still loads elsewhere.
+        let defaults = RoutingPreferences::default();
+        assert!(defaults.continue_past_contact_modifier.available(false));
+        assert!(defaults.remove_loops_modifier.available(false));
+        let synced = Preferences::parse(r#"{"routing":{"continue_past_contact_modifier":"command"}}"#);
+        assert_eq!(synced.routing.continue_past_contact_modifier, RouteClickModifier::Command);
+        assert_eq!(RouteClickModifier::Command.label(false), "⌘ (Cmd, macOS only)");
     }
 
     #[test]
