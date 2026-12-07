@@ -138,7 +138,26 @@ pub const RESERVED: &[&str] = &[
 /// Windows-only `egui-winit` clipboard aliases: `Shift+Delete` (Cut), `Ctrl+Insert` (Copy), and
 /// `Shift+Insert` (Paste) arrive as `Event::Cut`/`Copy`/`Paste` instead of key events on
 /// Windows, so a binding there could never fire. Other platforms keep them bindable.
+///
+/// The adapter tests only for the named modifier, so the same chords with extra modifiers
+/// (`Ctrl+Shift+Delete`, `Ctrl+Alt+Insert`, `Alt+Shift+Insert`, ...) are aliases too;
+/// [`is_windows_clipboard_alias`] reserves all of them.
 pub const WINDOWS_RESERVED: &[&str] = &["Shift+Delete", "Ctrl+Insert", "Shift+Insert"];
+
+/// Whether the canonical `key` is one the Windows `egui-winit` adapter turns into a clipboard
+/// event: `Delete` with `Shift` held (Cut), or `Insert` with `Ctrl` (Copy) or `Shift` (Paste)
+/// held, whatever other modifiers are also down.
+fn is_windows_clipboard_alias(key: &str) -> bool {
+    let Some((mods, name)) = key.rsplit_once('+') else {
+        return false;
+    };
+    let held = |m: &str| mods.split('+').any(|part| part == m);
+    match name {
+        "Delete" => held("Shift"),
+        "Insert" => held("Ctrl") || held("Shift"),
+        _ => false,
+    }
+}
 
 /// Chords the schematic sheet consumes for zoom before workspace or application shortcuts run
 /// (`+`/`=` zoom in and `-` zoom out, with any extra `Shift`/`Alt`). Actions that can run on a
@@ -884,7 +903,7 @@ pub fn is_reserved(key: &str) -> bool {
 
 /// Platform-parameterized variant of [`is_reserved`]: [`WINDOWS_RESERVED`] applies on Windows only.
 pub fn is_reserved_on(key: &str, windows: bool) -> bool {
-    RESERVED.contains(&key) || (windows && WINDOWS_RESERVED.contains(&key))
+    RESERVED.contains(&key) || (windows && (WINDOWS_RESERVED.contains(&key) || is_windows_clipboard_alias(key)))
 }
 
 /// Whether `spec` cannot be bound to `key`: a reserved chord, or a fixed schematic zoom chord
@@ -1575,7 +1594,34 @@ mod tests {
             assert!(is_reserved_on(key, true), "{key} must be reserved on Windows");
             assert!(!is_reserved_on(key, false), "{key} must stay bindable elsewhere");
         }
+        // Every modifier combination the adapter's predicates match (`shift && Delete`,
+        // `ctrl && Insert`, `shift && Insert`) is an alias, not just the three base chords.
+        let aliases = [
+            "Shift+Delete",
+            "Ctrl+Shift+Delete",
+            "Alt+Shift+Delete",
+            "Ctrl+Alt+Shift+Delete",
+            "Ctrl+Insert",
+            "Ctrl+Shift+Insert",
+            "Ctrl+Alt+Insert",
+            "Ctrl+Alt+Shift+Insert",
+            "Shift+Insert",
+            "Alt+Shift+Insert",
+        ];
+        for key in aliases {
+            assert_eq!(canonical_key(key).as_deref(), Some(key));
+            assert!(is_reserved_on(key, true), "{key} must be reserved on Windows");
+            assert!(!is_reserved_on(key, false), "{key} must stay bindable elsewhere");
+        }
+        // Chords the adapter leaves as key events stay bindable on Windows too.
+        for key in ["Insert", "Alt+Insert", "Ctrl+Delete", "Alt+Delete", "Ctrl+Alt+Delete"] {
+            assert_eq!(canonical_key(key).as_deref(), Some(key));
+            assert!(!is_reserved_on(key, true), "{key} must stay bindable on Windows");
+        }
         let saved = json!({ FILE_PREFERENCES: "Shift+Delete", SCHEMATIC_DRAW_WIRE: "Ctrl+Insert", BOARD_ROUTE: "Shift+Insert" });
+        let extended = json!({ FILE_PREFERENCES: "Ctrl+Shift+Delete", SCHEMATIC_DRAW_WIRE: "Ctrl+Alt+Insert", BOARD_ROUTE: "Alt+Shift+Insert" });
+        assert!(Keymap::load_on(&extended, true).custom.is_empty());
+        assert_eq!(Keymap::load_on(&extended, false).keys(FILE_PREFERENCES), vec!["Ctrl+Shift+Delete"]);
         assert!(Keymap::load_on(&saved, true).custom.is_empty());
         let elsewhere = Keymap::load_on(&saved, false);
         assert_eq!(elsewhere.keys(FILE_PREFERENCES), vec!["Shift+Delete"]);
