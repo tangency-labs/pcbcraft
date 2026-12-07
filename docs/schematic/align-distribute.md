@@ -1,0 +1,93 @@
+# Align and distribute symbols
+
+Line selected symbols up on one coordinate, or space them evenly along one axis,
+without hand-planning the moves their wiring needs. Each command is one undo
+step and works on symbol origins, on the schematic grid.
+
+## In the editor
+
+Select two or more symbols, open the **Modify** menu on the Capture tab and
+choose one of:
+
+| Choice | What it does |
+| --- | --- |
+| Align to Left / Right | Move the symbols horizontally onto the smallest or largest X |
+| Align to Top / Bottom | Move the symbols vertically onto the smallest or largest Y |
+| Align to Vertical Center | Move the symbols horizontally onto the grid line nearest the middle of their X range |
+| Align to Horizontal Center | Move the symbols vertically onto the grid line nearest the middle of their Y range |
+| Distribute Horizontally / Vertically | Keep the outer symbols and space the others evenly between them, rounded to the grid (three or more symbols) |
+
+Only the selected symbols are arranged; other selected items stay where they
+are. A choice that would change connectivity is refused and the reason appears
+in the status bar. The menu rows are live MCP targets named
+`toolbar:Modify:menu:<choice>`.
+
+## How the wiring follows
+
+A symbol moves only along the chosen axis. What its pins are wired to decides
+how each wire follows:
+
+- **Tails move with the symbol.** A wire that leads only to free ends, net
+  labels or power symbols, such as a capacitor's ground stub, moves rigidly with
+  its symbol, together with those labels and power symbols.
+- **T-junctions slide.** A straight pin wire that runs across the axis to a
+  junction on a rail along the axis moves rigidly, and its junction slides along
+  the rail. When the rail continues past the junction in the direction of the
+  move and ends without reaching another symbol, that end moves too, so a rail's
+  free end or end label keeps its distance from the last symbol.
+- **Other wires stretch.** A wire to anything else keeps its far end and its
+  bends; its end legs stretch orthogonally, as when a symbol is moved on its own.
+  A rail running pin to pin through a row of capacitors stretches between them.
+
+Net labels and power symbols sitting directly on a moving pin move with it,
+unless a wire that stays behind also passes through them. A wire whose two ends
+move by the same amount keeps its shape. All symbols move at once, so the order
+of the moves does not matter.
+
+## Through MCP
+
+`schematic.align_symbols` takes `symbols` (unique symbol IDs on one sheet, in
+request order), `axis` and either `anchor` or `at_nm`:
+
+- `axis` is the coordinate that changes: `x` moves symbols horizontally (an
+  aligned column), `y` vertically (an aligned row).
+- `anchor` is `first` (default) or `last`, the first or last listed symbol;
+  `min` or `max`, the smallest or largest coordinate; or `center`, the grid line
+  nearest the middle of the range.
+- `at_nm` is an explicit target coordinate on the 1.27 mm grid.
+
+`schematic.distribute_symbols` takes two or more `symbols` and `axis`, keeps the
+symbols in their order along the axis (ties keep request order) and spaces them
+by:
+
+- `pitch_nm`, a positive multiple of the 1.27 mm grid between neighbouring
+  origins; or
+- `span_nm`, the distance from the first to the last origin, with positions
+  rounded to the grid; or neither, to spread them over their current extent.
+
+Its `anchor` says which part stays in place: `min` (default), `max`, or
+`center`, the grid line nearest the middle.
+
+Both commands take `expected_revision`, optional `sheet` (required when the
+project has several sheets), `auto_heal` (default true) and:
+
+- `dry_run: true`, which changes nothing and answers
+  `{"revision", "dry_run": true, "arrangement": {...}}`. The arrangement lists
+  each symbol's `from` and `to` positions, the `following` symbols, net labels,
+  junctions and wires, the `landings` where a moved pin would come to rest on
+  another symbol's pin, a wire or a net label it did not touch before, and the
+  `connectivity_changes`: nets `joined`, `split` or `renamed`, found by comparing
+  which pins and named anchors share a net before and after. A plan that wire
+  healing would refuse carries the reason as `refusal`.
+- `allow_connectivity_change: true`, which commits a move that joins, splits or
+  renames a net. Without it such a move is refused and nothing changes. Landings
+  that leave every net as it was are not refused.
+
+Symbols on another sheet than the addressed one are refused by name. A request
+that moves nothing changes neither the revision nor the history.
+
+```json
+{"command": "schematic.distribute_symbols", "params": {
+  "symbols": ["symbol-3", "symbol-4", "symbol-5", "symbol-6"],
+  "axis": "x", "pitch_nm": 10160000, "dry_run": true, "expected_revision": 42}}
+```

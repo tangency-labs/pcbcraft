@@ -88,6 +88,56 @@ enum Action {
     Sources,
     Updates,
     Variants,
+    Arrange(Arrange),
+}
+
+/// Align and distribute choices for the selected symbols, named as the PCB Modify menu names
+/// its footprint alignments. Each runs `schematic.align_symbols` or
+/// `schematic.distribute_symbols` on the symbol origins; other selected items are left alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Arrange {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    CenterX,
+    CenterY,
+    DistributeX,
+    DistributeY,
+}
+
+impl Arrange {
+    /// Whether the choice spaces symbols rather than lining them up.
+    const fn distributes(self) -> bool {
+        matches!(self, Self::DistributeX | Self::DistributeY)
+    }
+
+    /// The fewest selected symbols the choice can change: three to distribute over the current
+    /// extent, two to align.
+    pub(super) const fn minimum(self) -> usize {
+        if self.distributes() { 3 } else { 2 }
+    }
+
+    /// The shared command and its parameters for `symbols`, without the expected revision.
+    /// Edges are the smallest or largest origin coordinate; centers snap to the grid; a
+    /// distribution keeps the outer symbols and spreads the rest evenly on the grid.
+    pub(super) fn request(self, symbols: &std::collections::BTreeSet<String>) -> (&'static str, serde_json::Value) {
+        let (axis, anchor) = match self {
+            Self::Left => ("x", "min"),
+            Self::Right => ("x", "max"),
+            Self::Top => ("y", "min"),
+            Self::Bottom => ("y", "max"),
+            Self::CenterX => ("x", "center"),
+            Self::CenterY => ("y", "center"),
+            Self::DistributeX => ("x", "min"),
+            Self::DistributeY => ("y", "min"),
+        };
+        if self.distributes() {
+            (pcbcraft_engine::schematic::align::DISTRIBUTE_SYMBOLS, json!({"symbols":symbols,"axis":axis}))
+        } else {
+            (pcbcraft_engine::schematic::align::ALIGN_SYMBOLS, json!({"symbols":symbols,"axis":axis,"anchor":anchor}))
+        }
+    }
 }
 
 /// A single metadata table drives both promoted controls and caption-menu actions.
@@ -158,6 +208,26 @@ const CAPTURE: &[Group] = &[
             tool(Action::Slice, "Slice", Icon::Slice, "Slice selected wire", ""),
             tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", ""),
             tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", ""),
+            tool(Action::Arrange(Arrange::Left), "Align to Left", Icon::Align, "Align selected symbols to the leftmost one", ""),
+            tool(Action::Arrange(Arrange::Right), "Align to Right", Icon::Align, "Align selected symbols to the rightmost one", ""),
+            tool(Action::Arrange(Arrange::Top), "Align to Top", Icon::Align, "Align selected symbols to the topmost one", ""),
+            tool(Action::Arrange(Arrange::Bottom), "Align to Bottom", Icon::Align, "Align selected symbols to the bottommost one", ""),
+            tool(Action::Arrange(Arrange::CenterX), "Align to Vertical Center", Icon::Align, "Align selected symbols on a vertical center line", ""),
+            tool(
+                Action::Arrange(Arrange::CenterY),
+                "Align to Horizontal Center",
+                Icon::Align,
+                "Align selected symbols on a horizontal center line",
+                "",
+            ),
+            tool(
+                Action::Arrange(Arrange::DistributeX),
+                "Distribute Horizontally",
+                Icon::Align,
+                "Space selected symbols evenly from left to right",
+                "",
+            ),
+            tool(Action::Arrange(Arrange::DistributeY), "Distribute Vertically", Icon::Align, "Space selected symbols evenly from top to bottom", ""),
             tool(Action::AutoHeal, "Auto-heal wires", Icon::Heal, "Auto-heal wires", ""),
         ],
     },
@@ -251,6 +321,7 @@ impl Action {
                 | Self::Paste
                 | Self::PasteOptions
                 | Self::Duplicate
+                | Self::Arrange(_)
         )
     }
 
@@ -312,6 +383,9 @@ impl Action {
                     && (!app.views.active.schematic.selection.is_empty()
                         || app.views.active.schematic.selected_hierarchy.is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some())
+            }
+            Self::Arrange(arrange) => {
+                schematic && app.views.active.schematic.tool.is_none() && app.views.active.schematic.selection.symbols.len() >= arrange.minimum()
             }
             Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
             Self::CleanUp => {
@@ -497,6 +571,11 @@ impl PcbApp {
                 }
             }
             Action::CleanUp => self.begin_wire_cleanup(),
+            Action::Arrange(arrange) => {
+                let (command, mut params) = arrange.request(&self.views.active.schematic.selection.symbols);
+                params["expected_revision"] = json!(self.session.revision());
+                self.run(command, &params);
+            }
             Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
             _ => {}
         }

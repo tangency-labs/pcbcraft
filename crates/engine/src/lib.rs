@@ -262,6 +262,18 @@ enum ParamKind {
     ViaMoves,
     AlignMode,
     FootprintPitch,
+    /// Unique symbol IDs on the addressed sheet, at least one.
+    SymbolIds,
+    /// The coordinate a symbol arrangement changes: x or y.
+    SymbolAxis,
+    /// Which coordinate `schematic.align_symbols` lines symbols up on.
+    SymbolAlignAnchor,
+    /// Which part of the row `schematic.distribute_symbols` keeps in place.
+    SymbolDistributeAnchor,
+    /// Positive spacing between symbol origins; the command requires a whole grid multiple.
+    SymbolPitch,
+    /// Distance from the first to the last symbol origin.
+    SymbolSpan,
     BoardSide,
     RuleLength,
     BoardRules,
@@ -513,6 +525,12 @@ impl ParamKind {
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
+            Self::SymbolIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::SymbolId.schema()}),
+            Self::SymbolAxis => json!({"type":"string","enum":schematic::align::AXES}),
+            Self::SymbolAlignAnchor => json!({"type":"string","enum":schematic::align::ALIGN_ANCHORS}),
+            Self::SymbolDistributeAnchor => json!({"type":"string","enum":schematic::align::DISTRIBUTE_ANCHORS}),
+            Self::SymbolPitch => json!({"type":"integer","minimum":1,"maximum":2 * MAX_CENTER_NM}),
+            Self::SymbolSpan => json!({"type":"integer","minimum":0,"maximum":2 * MAX_CENTER_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
@@ -1107,6 +1125,27 @@ impl ParamKind {
             Self::PlacementDirection => Err("must be auto, left, right, above or below"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
             Self::FootprintPitch => Err("requires pitch_nm to be a positive whole number of nanometers within the maximum placement span"),
+            Self::SymbolIds
+                if value.as_array().is_some_and(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= MAX_SYMBOLS
+                        && ids.iter().all(|id| Self::SymbolId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                }) =>
+            {
+                Ok(())
+            }
+            Self::SymbolIds => Err("must list unique placed symbol IDs"),
+            Self::SymbolAxis if value.as_str().and_then(schematic::align::Axis::parse).is_some() => Ok(()),
+            Self::SymbolAxis => Err("must be x or y"),
+            Self::SymbolAlignAnchor if value.as_str().is_some_and(|name| schematic::align::ALIGN_ANCHORS.contains(&name)) => Ok(()),
+            Self::SymbolAlignAnchor => Err("must be first, last, min, max or center"),
+            Self::SymbolDistributeAnchor if value.as_str().is_some_and(|name| schematic::align::DISTRIBUTE_ANCHORS.contains(&name)) => Ok(()),
+            Self::SymbolDistributeAnchor => Err("must be min, max or center"),
+            Self::SymbolPitch if value.as_i64().is_some_and(|n| (1..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::SymbolPitch => Err("must be a positive whole number of nanometers within twice the schematic coordinate bounds"),
+            Self::SymbolSpan if value.as_i64().is_some_and(|n| (0..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::SymbolSpan => Err("must be a whole number of nanometers from zero to twice the schematic coordinate bounds"),
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
             Self::ViaDiameter => Err("must be a via pad diameter from 50001 to 10000000 nanometers"),
             Self::ViaDrill => Err("must be a via drill from 50000 to 9999999 nanometers"),
@@ -1487,6 +1526,26 @@ pub const MIRROR_ITEMS: &str = "schematic.mirror_items";
 /// Delete a group and its incident connections as one revision and undo step.
 pub const DELETE_ITEMS: &str = "schematic.delete_items";
 const ITEMS: Param = Param { required: true, name: "items", summary: "Symbol and wire IDs from project inspection", kind: ParamKind::Selection };
+const ARRANGED_SYMBOLS: Param =
+    Param { required: true, name: "symbols", summary: "Unique symbol IDs on the addressed sheet, in request order", kind: ParamKind::SymbolIds };
+const ARRANGE_AXIS: Param = Param {
+    required: true,
+    name: "axis",
+    summary: "The coordinate that changes: x moves symbols horizontally, y vertically. Align on x makes a column; distribute on x makes a row.",
+    kind: ParamKind::SymbolAxis,
+};
+const ARRANGE_DRY_RUN: Param = Param {
+    required: false,
+    name: "dry_run",
+    summary: "Report the planned positions, following objects, pins landing on another pin, wire or label, and connectivity changes, without changing the project or history",
+    kind: ParamKind::Flag,
+};
+const ALLOW_CONNECTIVITY_CHANGE: Param = Param {
+    required: false,
+    name: "allow_connectivity_change",
+    summary: "Commit even when the move joins, splits or renames a net; default false refuses such a move",
+    kind: ParamKind::Flag,
+};
 const MIRROR_AXIS: Param =
     Param { required: true, name: "axis", summary: "horizontal flips left and right; vertical flips top and bottom", kind: ParamKind::MirrorAxis };
 
@@ -2646,6 +2705,67 @@ const CATALOG: &[Command] = &[
         title: "Mirror Selected Items",
         summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. One undoable edit.",
         params: &[ITEMS, MIRROR_AXIS, EXPECTED_REVISION],
+    },
+    Command {
+        id: schematic::align::ALIGN_SYMBOLS,
+        title: "Align Symbols",
+        summary: "Line symbol origins up on one grid coordinate, moving each symbol only along the given axis. Attached wiring stays orthogonal and connected: ground stubs and labels hanging off a pin move with it, a straight pin wire to a T-junction slides the junction along its rail, and other wires stretch. A move that joins, splits or renames a net is refused unless allow_connectivity_change is true. One undo step.",
+        params: &[
+            ARRANGED_SYMBOLS,
+            ARRANGE_AXIS,
+            Param {
+                required: false,
+                name: "anchor",
+                summary: "first or last listed symbol, min or max coordinate, or center (the grid line nearest the middle); default first. Omit when giving at_nm.",
+                kind: ParamKind::SymbolAlignAnchor,
+            },
+            Param {
+                required: false,
+                name: "at_nm",
+                summary: "Explicit target coordinate on the schematic grid, instead of an anchor",
+                kind: ParamKind::Coordinate,
+            },
+            EXPECTED_REVISION,
+            AUTO_HEAL,
+            ARRANGE_DRY_RUN,
+            ALLOW_CONNECTIVITY_CHANGE,
+        ],
+    },
+    Command {
+        id: schematic::align::DISTRIBUTE_SYMBOLS,
+        title: "Distribute Symbols",
+        summary: "Space symbol origins along one axis on the schematic grid, keeping their order. Give pitch_nm for a fixed spacing or span_nm for the first-to-last distance; omit both to spread them evenly over their current extent. Attached wiring follows as for schematic.align_symbols, and a move that changes connectivity is refused unless allow_connectivity_change is true. One undo step.",
+        params: &[
+            Param {
+                required: true,
+                name: "symbols",
+                summary: "Two or more unique symbol IDs on the addressed sheet; ties in position keep this order",
+                kind: ParamKind::SymbolIds,
+            },
+            ARRANGE_AXIS,
+            Param {
+                required: false,
+                name: "pitch_nm",
+                summary: "Spacing between neighbouring symbol origins, a positive multiple of the 1.27 mm grid",
+                kind: ParamKind::SymbolPitch,
+            },
+            Param {
+                required: false,
+                name: "span_nm",
+                summary: "Distance from the first to the last symbol origin; positions round to the grid. Omit both pitch_nm and span_nm to keep the current extent.",
+                kind: ParamKind::SymbolSpan,
+            },
+            Param {
+                required: false,
+                name: "anchor",
+                summary: "Which end stays in place: min (default) keeps the symbol with the smallest coordinate, max the largest, center the grid line nearest the middle",
+                kind: ParamKind::SymbolDistributeAnchor,
+            },
+            EXPECTED_REVISION,
+            AUTO_HEAL,
+            ARRANGE_DRY_RUN,
+            ALLOW_CONNECTIVITY_CHANGE,
+        ],
     },
     Command {
         id: DELETE_ITEMS,
@@ -4942,6 +5062,8 @@ impl Session {
             | HEAL_WIRES
             | MOVE_ITEMS
             | MIRROR_ITEMS
+            | schematic::align::ALIGN_SYMBOLS
+            | schematic::align::DISTRIBUTE_SYMBOLS
             | clipboard::COPY
             | clipboard::CUT
             | clipboard::PASTE
@@ -5094,6 +5216,10 @@ impl Session {
         }
         if is_document_preview(id, params) {
             return self.preview_edit(id, params);
+        }
+        if schematic::align::is_preview(id, params) {
+            self.validate_project_command(id, params)?;
+            return self.preview_symbol_arrangement(id, params);
         }
         if id == part_instances::SET_FIELDS {
             return self.set_part_fields(params);
@@ -5839,6 +5965,8 @@ impl Session {
                 | HEAL_WIRES
                 | MOVE_ITEMS
                 | MIRROR_ITEMS
+                | schematic::align::ALIGN_SYMBOLS
+                | schematic::align::DISTRIBUTE_SYMBOLS
                 | DELETE_ITEMS
                 | INITIALIZE_BOARD_SETUP
                 | SET_BOARD_SETUP
@@ -6042,6 +6170,7 @@ impl Session {
             clipboard::PASTE => self.paste_schematic(params)?,
             MOVE_ITEMS => self.move_items(params)?,
             MIRROR_ITEMS => self.mirror_items(params)?,
+            schematic::align::ALIGN_SYMBOLS | schematic::align::DISTRIBUTE_SYMBOLS => self.arrange_symbols(id, params)?,
             DELETE_ITEMS => self.delete_items(params)?,
             ROTATE_SYMBOL => self.rotate_symbol(params)?,
             MIRROR_SYMBOL => self.mirror_symbol(params)?,
