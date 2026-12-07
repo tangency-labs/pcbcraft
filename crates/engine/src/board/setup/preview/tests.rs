@@ -485,10 +485,12 @@ fn multi_layer_zone_review_lists_every_authored_layer() {
     }
     let symbols = s.inspect()["project"]["schematic"]["symbols"].clone();
     edit(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0]["id"],"terminal":"1"},"to":{"symbol":symbols[1]["id"],"terminal":"1"}}));
-    let p = s.project().unwrap();
-    let mut stack = p.board_setup().unwrap().copper_stack().map(|layer| layer.layer);
-    let (top, inner) = (stack.next().unwrap(), stack.next().unwrap());
-    let anchor = p.inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let (top, inner, anchor) = {
+        let p = s.project().unwrap();
+        let mut stack = p.board_setup().unwrap().copper_stack().map(|layer| layer.layer);
+        let (top, inner) = (stack.next().unwrap(), stack.next().unwrap());
+        (top, inner, p.inspect_net_registry().unwrap()["nets"][0]["anchor"].clone())
+    };
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":1000000,"y_nm":0},{"x_nm":1000000,"y_nm":1000000}]);
     edit(&mut s, crate::board::zones::ADD_ZONE, json!({"layers":[top, inner],"points":points,"target":{"kind":"derived","anchor":anchor}}));
     let authored = json!(s.project().unwrap().board.zones[0].layers);
