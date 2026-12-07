@@ -217,15 +217,16 @@ fn distribute_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Ve
         .enumerate()
         .map(|(rank, &index)| if fixed == Some(rank) { symbols[index].1 } else { snap(base.saturating_add(offsets[rank])) })
         .collect();
-    // Rounding next to an off-grid anchor must not swap two symbols, so each target is held
-    // at or past its neighbour on the anchor's side, walking away from the anchor.
+    // Rounding next to an off-grid anchor must not swap two symbols, so walking away from the
+    // anchor each target is held at or past the first grid line beyond its neighbour.
     if fixed == Some(order.len() - 1) && order.len() > 1 {
         for rank in (0..order.len() - 1).rev() {
-            targets[rank] = targets[rank].min(targets[rank + 1]);
+            targets[rank] = targets[rank].min(targets[rank + 1].div_euclid(GRID_NM) * GRID_NM);
         }
     } else {
         for rank in 1..order.len() {
-            targets[rank] = targets[rank].max(targets[rank - 1]);
+            let ceiling = (targets[rank - 1] + GRID_NM - 1).div_euclid(GRID_NM) * GRID_NM;
+            targets[rank] = targets[rank].max(ceiling);
         }
     }
     let mut deltas = vec![(0, 0); symbols.len()];

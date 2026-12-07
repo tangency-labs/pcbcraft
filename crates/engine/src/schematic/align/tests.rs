@@ -382,6 +382,8 @@ fn rounding_beside_an_off_grid_anchor_keeps_the_order() {
         run(&mut s, DISTRIBUTE_SYMBOLS, json!({"symbols":caps,"axis":"x","anchor":anchor}));
         let xs: Vec<_> = caps.iter().map(|cap| position(s.project().unwrap(), cap).x_nm).collect();
         assert!(xs[0] <= xs[1], "{anchor}: {xs:?}");
+        let moved = if anchor == "min" { xs[1] } else { xs[0] };
+        assert_eq!(moved.rem_euclid(G), 0, "{anchor}: the other symbol lands on the grid: {xs:?}");
     }
 }
 
