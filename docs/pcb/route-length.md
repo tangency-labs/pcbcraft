@@ -99,7 +99,8 @@ computed yet. Straight track records in project inspection also carry
 `pcb.measure_signal_path` measures one signal path whose two ends are on
 different nets, joined by two-terminal series parts such as a termination
 resistor, a series capacitor or a ferrite. Two ends on one net give a single
-segment and no series parts. Like `pcb.measure_routes` it is
+segment and no series parts, unless `through` names parts: those parts would go
+unused, so the path is `unsupported`. Like `pcb.measure_routes` it is
 read-only, works headless and live, and keeps its report with `inspect: false`.
 
 ```json

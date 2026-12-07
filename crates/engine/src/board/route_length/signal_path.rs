@@ -26,7 +26,8 @@ use uuid::Uuid;
 
 /// Measure the routed length of a path from one pad to another through
 /// two-terminal series parts on different nets. When both pads are on one net,
-/// the path is that net's single segment with no series parts.
+/// the path is that net's single segment with no series parts; naming series
+/// parts in `through` then makes it `unsupported`, since they would go unused.
 pub const MEASURE_SIGNAL_PATH: &str = "pcb.measure_signal_path";
 
 /// Version of the signal-path report contract, raised when the report shape changes.
@@ -261,7 +262,8 @@ impl Session {
     ///
     /// `from` and `to` are pads of the explicit or only board; each must be on a
     /// net, and they must differ. Pads on one net give one segment and no series
-    /// parts. With `through`, those footprints are the series parts, ordered by
+    /// parts, or `unsupported` when `through` names parts they would leave
+    /// unused. With `through`, those footprints are the series parts, ordered by
     /// walking from `from`; without it, the only shortest chain of two-pad parts
     /// is used, never passing through the footprints that carry the end pads.
     /// Footprints pending removal by a board update are never series parts: named
