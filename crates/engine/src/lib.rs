@@ -1692,7 +1692,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: clipboard::blocks::CAPTURE,
         title: "Capture Reusable Block",
-        summary: "Capture a sheet or selection as a standalone .pcblock document without changing the project.",
+        summary: "Capture a sheet or selection as a .pcblock document. The standalone document is returned without changing the project.",
         params: &[
             Param { name: "name", required: true, kind: ParamKind::Text, summary: "Reusable block display name" },
             Param { required: false, ..ITEMS },
@@ -1703,7 +1703,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: clipboard::blocks::INSERT,
         title: "Insert Reusable Block",
-        summary: "Preview or insert a saved .pcblock document with fresh references and isolated local nets, retaining its interfaces.",
+        summary: "Preview or insert a saved .pcblock document. Inserted parts get fresh references and isolated local nets, retaining the block's interfaces.",
         params: &[
             Param { name: "text", required: true, kind: ParamKind::ClipboardText, summary: "Reusable-block .pcblock (pcbcraft-block/1) UTF-8 text" },
             SYMBOL_X,
