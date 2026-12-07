@@ -482,7 +482,7 @@ its result with `inspect: false`. See
 length and count, crossings between airwires overall and per pair of nets, and
 per-net and per-footprint lengths with the longest airwires and their pads. An
 optional `footprints` list limits it to airwires touching those parts, and
-`limit` bounds every list. A dense board can leave crossings as a lower bound,
+`limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
 
