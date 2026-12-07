@@ -656,7 +656,8 @@ fn thin_sheet_symbol_stub_refuses_to_join_an_unrelated_terminal() {
         import(&load("root.kicad_sch", read).unwrap(), "Stubs")
     };
 
-    let error = import_root(root("")).err().expect("the stub would join X1 to the sheet pin").to_string();
+    let Err(error) = import_root(root("")) else { panic!("the stub would join X1 to the sheet pin") };
+    let error = error.to_string();
     assert!(error.contains("sheet symbol \"Strip\""), "{error}");
     assert!(error.contains("pin \"DOWN\""), "{error}");
     assert!(error.contains("would touch a symbol pin at (15.08 mm, 25.08 mm)"), "{error}");
