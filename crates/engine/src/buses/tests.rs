@@ -5,7 +5,7 @@ use crate::schematic::{GRID_NM as G, Terminal};
 /// Exercise catalog validation and revision checks for every authored test operation.
 fn apply(s: &mut Session, command: &str, mut params: Value) -> Value {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap()
+    s.execute(command, &params).unwrap()
 }
 
 /// Create an isolated in-memory project through the production command path.
