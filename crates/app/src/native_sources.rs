@@ -17,6 +17,14 @@ const MAX_STORAGE_BYTES: usize = 64 * 1024;
 /// Status of a library that loaded but would push the saved list past `MAX_STORAGE_BYTES`.
 pub(crate) const LIST_FULL_MESSAGE: &str = "Too many library folders to remember; remove one before adding another";
 
+/// Whether `registered` stays within `MAX_STORAGE_BYTES` with `registration` added, or replacing
+/// the registration of the same source. Free of `Sources`, so a worker can check a snapshot.
+pub(crate) fn fits(registered: &[Registration], registration: &Registration) -> bool {
+    let mut list: Vec<&Registration> = registered.iter().filter(|r| r.source != registration.source).collect();
+    list.push(registration);
+    serde_json::to_string(&list).is_ok_and(|text| text.len() <= MAX_STORAGE_BYTES)
+}
+
 /// Personal locators never enter project documents. Browser registrations retain names only.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -118,9 +126,7 @@ impl Sources {
     /// Whether the saved list stays within `MAX_STORAGE_BYTES` with `registration` added, or
     /// replacing the registration of the same source.
     pub(crate) fn fits(&self, registration: &Registration) -> bool {
-        let mut list: Vec<&Registration> = self.registered.iter().filter(|r| r.source != registration.source).collect();
-        list.push(registration);
-        serde_json::to_string(&list).is_ok_and(|text| text.len() <= MAX_STORAGE_BYTES)
+        fits(&self.registered, registration)
     }
 
     /// Allocate a session source ID that cannot collide with restored or MCP-loaded registrations.

@@ -630,6 +630,10 @@ impl PcbApp {
             }
             let source = self.library_sources.next_source(&self.session);
             let generation = self.session.libraries().generation();
+            // `destination` above validated the manifest, so its name is the one `create` will parse.
+            let name =
+                serde_json::from_str::<serde_json::Value>(&manifest).ok().and_then(|m| m["name"].as_str().map(str::to_owned)).unwrap_or_default();
+            let registered = self.library_sources.registered.clone();
             let result = self.library_editors.publisher.start(ctx, move |_| {
                 // A folder picker, so an empty folder the person picks becomes the library itself
                 // and a new one can be made in the picker (#728); `create` refuses occupied folders.
@@ -641,6 +645,12 @@ impl PcbApp {
                     },
                 };
                 let locator = path.to_str().filter(|s| s.len() <= 4096).ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();
+                // Preflight before writing, so a full list leaves the chosen folder empty; the
+                // adoption check still covers list changes while this worker runs.
+                let registration = crate::native_sources::Registration { source: source.clone(), path: locator.clone(), name, writable: true };
+                if !crate::native_sources::fits(&registered, &registration) {
+                    return Err(crate::native_sources::LIST_FULL_MESSAGE.into());
+                }
                 let parsed = pcbcraft_storage::library::publishing::create(&path, &manifest)?;
                 Ok(Completion::Created { source, path: locator, parsed: Arc::new(parsed), generation, return_to })
             });
