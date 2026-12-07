@@ -107,6 +107,22 @@ fn pad_refusals_cap_long_references_and_numbers() {
     }
 }
 
+/// Two footprints whose references share their first 64 characters keep separate pad
+/// refusals, told apart by their footprint record (#1029).
+#[test]
+fn pad_refusals_of_footprints_with_one_long_prefix_stay_apart() {
+    let prefix = "U".repeat(64);
+    let footprint = |suffix: &str| {
+        format!(
+            r#"(footprint "Own:Pin" (property "Reference" "{prefix}{suffix}") (layer "F.Cu") (at 0 0) (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu")))"#
+        )
+    };
+    let refused = refusal(&format!("(kicad_pcb (version 20260206) {} {})", footprint("A"), footprint("B")));
+    let lines: Vec<&str> = refused.lines().collect();
+    assert_eq!(lines.len(), 2, "{refused}");
+    assert!(lines[0].ends_with("(footprint record 1)") && lines[1].ends_with("(footprint record 2)"), "{refused}");
+}
+
 /// The footprint, pad and Edge.Cuts limits count refused records too, so a file of refused
 /// records still stops at them (#1029).
 #[test]

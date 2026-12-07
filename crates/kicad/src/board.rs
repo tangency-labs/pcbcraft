@@ -507,7 +507,8 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
     let mut pads = Vec::new();
     let mut pads_refused = false;
     // Refusal text names the footprint and pad by at most 64 characters each, so many bad pads
-    // under a very long reference can't multiply it in memory.
+    // under a very long reference can't multiply it in memory; the footprint's record number
+    // keeps two footprints whose references share those characters apart.
     let named: String = reference.chars().take(64).collect();
     for (record, pad) in node.all("pad").enumerate() {
         if record == MAX_PADS_PER_FOOTPRINT {
@@ -518,7 +519,10 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
             Err(field) => {
                 // The record number keeps two bad pads with the same number apart.
                 let number: String = pad.text(0).unwrap_or_default().chars().take(64).collect();
-                refused.push(format!("footprint {named}, pad {number:?} (record {}) has an invalid or missing {field}", record + 1));
+                refused.push(format!(
+                    "footprint {named}, pad {number:?} (record {}) has an invalid or missing {field} (footprint record {index})",
+                    record + 1
+                ));
                 pads_refused = true;
                 continue;
             }
