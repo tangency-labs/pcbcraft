@@ -1,7 +1,7 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
     PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
@@ -98,14 +98,19 @@ pub fn is_read_command(id: &str) -> bool {
             | INSPECT_LAYER_GROUPS
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_report::PLACEMENT_REPORT
+            | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
+            | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
+            | EXPORT_ASSEMBLY
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES

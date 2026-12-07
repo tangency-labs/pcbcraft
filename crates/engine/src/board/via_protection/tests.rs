@@ -224,13 +224,13 @@ fn fabrication_lists_filled_vias_and_review_checks_them() {
     let files = outputs(&session);
     assert_eq!(
         file(&files, "-Via-Protection.csv").unwrap(),
-        "x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type\n0.000,-20.000,0.300,0.600,filled,VI\n"
+        "x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type\n0.000000,-20.000000,0.300,0.600,filled,VI\n"
     );
     Package::read(&zip(&files).unwrap()).unwrap();
 
     let mut moved = files.clone();
     let schedule = moved.iter_mut().find(|output| output.name.ends_with("-Via-Protection.csv")).unwrap();
-    schedule.contents = schedule.contents.replace("0.000,-20.000", "1.000,-20.000");
+    schedule.contents = schedule.contents.replace("0.000000,-20.000000", "1.000000,-20.000000");
     assert!(Package::read(&zip(&moved).unwrap()).unwrap_err().contains("absent from"));
     let mut mislabelled = files.clone();
     let schedule = mislabelled.iter_mut().find(|output| output.name.ends_with("-Via-Protection.csv")).unwrap();
@@ -277,10 +277,11 @@ fn cut_refuses_vias_with_their_own_protection() {
     assert!(view(&session).vias().is_empty());
 }
 
-/// Two protected vias that round to the same schedule position refuse the fabrication output
-/// with both via IDs rather than writing a schedule the package review would reject.
+/// Two protected vias 400 nm apart, which a 0.001 mm schedule could not tell apart, are listed
+/// as distinct rows at the plated drill file's exact-nanometre positions, and the package
+/// review matches both rows to plated hits.
 #[test]
-fn fabrication_refuses_vias_sharing_a_schedule_position() {
+fn fabrication_lists_nearby_vias_at_distinct_schedule_positions() {
     let (mut session, first) = fixture();
     outline(&mut session);
     let revision = session.revision();
@@ -293,7 +294,13 @@ fn fabrication_refuses_vias_sharing_a_schedule_position() {
         .unwrap();
     let second = view(&session).vias().iter().find(|via| via.id != first).unwrap().id;
     set(&mut session, json!({"board_default":true,"protection":"filled"})).unwrap();
-    let error = view(&session).fabrication_outputs().unwrap_err();
-    assert!(error.contains(&first.to_string()) && error.contains(&second.to_string()), "{error}");
-    assert!(error.contains("0.000,-20.000"), "{error}");
+    assert_ne!(first, second);
+    let files = outputs(&session);
+    assert_eq!(
+        file(&files, "-Via-Protection.csv").unwrap(),
+        "x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type\n\
+         0.000000,-20.000000,0.300,0.600,filled,VI\n\
+         0.000400,-20.000000,0.300,0.600,filled,VI\n"
+    );
+    Package::read(&zip(&files).unwrap()).unwrap();
 }

@@ -203,7 +203,8 @@ pour regions; it flattens arcs to within 1 µm for display only.
 structured `target`. A target uses the same scoped persistent/derived address as
 net-class assignments: a derived target is `{"kind":"derived","anchor":...}`,
 using an exact anchor from net-registry inspection. Promotion and zone creation
-publish together. Names shown in the picker do not identify a net.
+publish together. Names shown in the picker do not identify a net. The result
+names the new zone as `zone_id`.
 
 `pcb.set_zone` takes `zone` and any changed `layer`, `points`, `net`/`target`, or
 `options`. `options` replaces the complete settings object; omitting it retains

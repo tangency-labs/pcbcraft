@@ -190,11 +190,15 @@ pub struct Node<'a> {
     pub problem: Option<&'a str>,
     pub icon: crate::workspace::ToolIcon,
     pub accessible: &'a str,
+    /// Named live target for the row, published through the shared automation registry.
+    pub target: Option<&'a str>,
 }
 
 /// Reuse the pinned tree's fold/count/status slots; electronics glyphs occupy its reserved icon slot.
+/// A row with a `target` publishes it as a named live target while the row is visible, and a
+/// foldable one also publishes `<target>:fold` over its fold arrow.
 pub fn tree(ui: &mut Ui, id: egui::Id, node: Node<'_>) -> (bool, bool) {
-    let Node { label, depth, fold, selected, count, readonly, problem, icon, accessible } = node;
+    let Node { label, depth, fold, selected, count, readonly, problem, icon, accessible, target: handle } = node;
     let response = kit::tree_row(
         ui,
         id,
@@ -226,6 +230,13 @@ pub fn tree(ui: &mut Ui, id: egui::Id, node: Node<'_>) -> (bool, bool) {
     }
     if let Some(target) = response.resp.as_ref() {
         target.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, accessible));
+        if let Some(handle) = handle {
+            crate::automation::publish(ui, target, handle);
+            if let (Some(_), Some(at), Some(rect)) = (fold, response.fold_at, response.rect) {
+                let arrow = egui::Rect::from_center_size(at, egui::vec2(Tokens::get().space_16, rect.height()));
+                crate::automation::region(ui, format!("{handle}:fold"), arrow, true);
+            }
+        }
     }
     let mut folded = response.fold;
     if let Some(target) = response.resp.as_ref()
@@ -653,6 +664,7 @@ mod tests {
                     problem: None,
                     icon: crate::workspace::ToolIcon::Shared("library"),
                     accessible: NAME,
+                    target: None,
                 },
             );
         });
