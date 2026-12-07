@@ -1151,6 +1151,9 @@ fn class_pattern_preview_keeps_live_and_headless_payload() {
         assert_eq!(properties["offset"]["type"], "integer");
         assert_eq!(properties["offset"]["minimum"], 0);
         assert_eq!(properties["offset"]["maximum"], u32::MAX);
+        assert_eq!(properties["name_offset"]["type"], "integer");
+        assert_eq!(properties["name_offset"]["minimum"], 0);
+        assert_eq!(properties["name_offset"]["maximum"], u32::MAX);
         assert_eq!(properties["limit"]["type"], "integer");
         assert_eq!(properties["limit"]["minimum"], 1);
         assert_eq!(properties["limit"]["maximum"], nets::candidates::MAX_LIMIT);
@@ -1258,6 +1261,53 @@ fn class_pattern_preview_pages_deterministically_in_live_and_headless() {
     let headless_unanchored = headless.call("engine.execute", unanchored).unwrap_err();
     assert_eq!(live_unanchored.code(), ErrorCode::InvalidParams.as_str());
     assert_eq!(headless_unanchored, live_unanchored);
+
+    let unanchored_name = json!({"command":nets::FIND_CLASS_CANDIDATES,"inspect":false,"params":{"pattern":"*","name_offset":1}});
+    let live_unanchored_name = call_editor(&mut editor, &json!({"method":"engine.execute","params":unanchored_name})).unwrap_err();
+    let headless_unanchored_name = headless.call("engine.execute", unanchored_name).unwrap_err();
+    assert_eq!(live_unanchored_name.code(), ErrorCode::InvalidParams.as_str());
+    assert_eq!(headless_unanchored_name, live_unanchored_name);
+
+    // A single net with 200 long aliases (>32 KB unsplit) splits strictly within DEFAULT_MAX_BYTES
+    // in both live and headless MCP hosts and reassembles deterministically.
+    let mut wide = Session::default();
+    apply(&mut wide, "project.new", json!({}));
+    let prefix = "WIDE_".to_owned() + &"X".repeat(191);
+    for alias in 0..200usize {
+        apply(&mut wide, pcbcraft_engine::net_labels::ADD, json!({"name":format!("{prefix}{alias:04}"),"style":"local","x_nm":0,"y_nm":0}));
+    }
+    let wide_snapshot = wide.snapshot().unwrap();
+    let mut wide_headless = Headless::with_project(wide_snapshot.clone());
+    let mut wide_session = Session::default();
+    wide_session.open_snapshot(wide_snapshot);
+    let mut wide_editor = OpenEditor { session: wide_session, blocked: false };
+    let mut wide_query = json!({"command":nets::FIND_CLASS_CANDIDATES,"inspect":false,"params":{"pattern":"*"}});
+    let mut wide_names = Vec::new();
+    let mut wide_pages = 0usize;
+    loop {
+        let live_page = call_editor(&mut wide_editor, &json!({"method":"engine.execute","params":wide_query})).unwrap();
+        let headless_page = wide_headless.call("engine.execute", wide_query.clone()).unwrap();
+        assert_eq!(headless_page, live_page);
+        let bytes = serde_json::to_vec(&live_page).unwrap().len() as u64;
+        assert_eq!(live_page["bytes"], json!(bytes));
+        assert!(bytes <= nets::candidates::DEFAULT_MAX_BYTES, "wide page {bytes} exceeded default budget");
+        let entry = &live_page["candidates"][0];
+        assert_eq!(entry["total_names"], 200);
+        assert_eq!(entry["name_offset"], wide_names.len());
+        wide_names.extend(entry["names"].as_array().unwrap().iter().cloned());
+        wide_pages += 1;
+        let Some(next) = live_page["next"].as_object() else { break };
+        wide_query["params"]["offset"] = next["offset"].clone();
+        wide_query["params"]["expected_revision"] = next["expected_revision"].clone();
+        if let Some(name_offset) = next.get("name_offset") {
+            wide_query["params"]["name_offset"] = name_offset.clone();
+        } else {
+            wide_query["params"].as_object_mut().unwrap().remove("name_offset");
+        }
+    }
+    assert!(wide_pages > 1, "200 200-char aliases must span multiple bounded MCP pages");
+    let expected_wide: Vec<Value> = (0..200).map(|alias| json!(format!("{prefix}{alias:04}"))).collect();
+    assert_eq!(wide_names, expected_wide);
 }
 
 /// Creating a pair through MCP answers with the stored record in both the live and headless

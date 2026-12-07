@@ -1281,6 +1281,11 @@
             "minimum": 16000,
             "type": "integer"
           },
+          "name_offset": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
           "offset": {
             "maximum": 4294967295,
             "minimum": 0,

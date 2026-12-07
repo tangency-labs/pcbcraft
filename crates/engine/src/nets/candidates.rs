@@ -29,13 +29,15 @@ pub const MIN_MAX_BYTES: u64 = crate::board::region::MIN_MAX_BYTES;
 struct Request<'a> {
     pattern: &'a str,
     offset: usize,
+    name_offset: usize,
     limit: usize,
     max_bytes: usize,
 }
 
 impl<'a> Request<'a> {
-    /// Validate the pattern and paging parameters. A continuation (`offset > 0`) must name the
-    /// revision of the page that produced it so pages never silently mix two snapshots.
+    /// Validate the pattern and paging parameters. A continuation (`offset > 0` or
+    /// `name_offset > 0`) must name the revision of the page that produced it so pages never
+    /// silently mix two snapshots.
     fn parse(params: &'a Value) -> Result<Self, CommandError> {
         let pattern = params["pattern"].as_str().ok_or_else(|| CommandError::InvalidParams("`pattern` must be a string.".into()))?;
         validate_pattern(pattern).map_err(CommandError::InvalidParams)?;
@@ -46,7 +48,14 @@ impl<'a> Request<'a> {
                 .filter(|n| *n <= u64::from(u32::MAX))
                 .ok_or_else(|| CommandError::InvalidParams("`offset` must be a record offset from 0 to 4294967295.".into()))?,
         };
-        if offset > 0 && params.get("expected_revision").is_none() {
+        let name_offset = match params.get("name_offset") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| *n <= u64::from(u32::MAX))
+                .ok_or_else(|| CommandError::InvalidParams("`name_offset` must be a name offset from 0 to 4294967295.".into()))?,
+        };
+        if (offset > 0 || name_offset > 0) && params.get("expected_revision").is_none() {
             return Err(CommandError::InvalidParams("a continuation needs expected_revision from the page that returned its offset".into()));
         }
         let limit = match params.get("limit") {
@@ -62,14 +71,25 @@ impl<'a> Request<'a> {
                 CommandError::InvalidParams(format!("`max_bytes` must be a page byte budget from {MIN_MAX_BYTES} to {MAX_MAX_BYTES}."))
             })?,
         };
-        Ok(Self { pattern, offset: usize::try_from(offset).unwrap_or(usize::MAX), limit: limit as usize, max_bytes: max_bytes as usize })
+        Ok(Self {
+            pattern,
+            offset: usize::try_from(offset).unwrap_or(usize::MAX),
+            name_offset: usize::try_from(name_offset).unwrap_or(usize::MAX),
+            limit: limit as usize,
+            max_bytes: max_bytes as usize,
+        })
     }
+}
+
+/// Compact JSON byte length of one serialized value.
+fn serialized_bytes<T: Serialize + ?Sized>(value: &T) -> Result<usize, CommandError> {
+    serde_json::to_vec(value).map(|bytes| bytes.len()).map_err(|error| CommandError::InvalidParams(error.to_string()))
 }
 
 /// Compute the exact compact JSON byte length of `reply_with_zero` once its `"bytes":0` field is
 /// replaced by that final byte length.
 fn exact_serialized_bytes(reply_with_zero: &Value) -> Result<usize, CommandError> {
-    let len_with_zero = serde_json::to_vec(reply_with_zero).map_err(|error| CommandError::InvalidParams(error.to_string()))?.len();
+    let len_with_zero = serialized_bytes(reply_with_zero)?;
     // `"bytes":0` occupies one digit; replacing `0` with `n` changes the length by `digits(n) - 1`.
     let base = len_with_zero - 1;
     let digits = |n: usize| n.checked_ilog10().map_or(1, |power| power as usize + 1);
@@ -80,7 +100,7 @@ fn exact_serialized_bytes(reply_with_zero: &Value) -> Result<usize, CommandError
 }
 
 /// One registered net with an authored name that matches the pattern.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct Candidate {
     /// Address accepted by `nets.set_properties`.
     target: ClassTarget,
@@ -92,10 +112,100 @@ struct Candidate {
 
 /// A matching meaningful net without a saved identity. An explicit membership edit can
 /// promote this target; a preview never does.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct Unregistered {
     target: ClassTarget,
     names: Vec<String>,
+}
+
+/// Serialized page entry for a registered matching net. `name_offset` and `total_names` are
+/// omitted when the entry holds every matching name of the net, and included when a many-alias
+/// net's matching names span multiple bounded pages.
+#[derive(Debug, Serialize)]
+struct CandidateEntry<'a> {
+    target: &'a ClassTarget,
+    names: &'a [String],
+    classes: &'a [Uuid],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_names: Option<usize>,
+}
+
+/// Serialized page entry for an unregistered matching net.
+#[derive(Debug, Serialize)]
+struct UnregisteredEntry<'a> {
+    target: &'a ClassTarget,
+    names: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_names: Option<usize>,
+}
+
+/// Outcome of fitting one net's matching names into the remaining page byte budget.
+enum Fit {
+    /// Complete net fit (`name_offset == 0` and every matching name included).
+    Complete { bytes: usize },
+    /// Partial slice of matching names fit (`names[name_offset .. name_offset + count]`).
+    Partial { count: usize, bytes: usize },
+    /// Net did not fit after earlier entries on this page; defer to the next page.
+    Deferred,
+}
+
+/// Budget and cursor state for fitting one net's matching names onto the current page.
+struct FitBudget {
+    name_offset: usize,
+    returned: usize,
+    comma: usize,
+    remaining: usize,
+}
+
+/// Fit as many matching names of one net as stay within `budget.remaining` (including any
+/// leading array comma). When `budget.returned > 0` and the full net does not fit, defer it so
+/// nets that fit whole on a fresh page are not split. When `budget.returned == 0` (or continuing
+/// from `budget.name_offset > 0`), emit the longest prefix of `names[budget.name_offset..]` that
+/// fits strictly within `budget.remaining`.
+fn fit_net_names(
+    names: &[String],
+    budget: FitBudget,
+    complete_shell_bytes: impl FnOnce() -> Result<usize, CommandError>,
+    partial_shell_bytes: impl FnOnce() -> Result<usize, CommandError>,
+) -> Result<Fit, CommandError> {
+    if budget.name_offset == 0 {
+        let mut total_bytes = complete_shell_bytes()? + budget.comma;
+        if total_bytes <= budget.remaining {
+            let mut fits_whole = true;
+            for (index, name) in names.iter().enumerate() {
+                let cost = serialized_bytes(name)? + usize::from(index > 0);
+                if total_bytes + cost > budget.remaining {
+                    fits_whole = false;
+                    break;
+                }
+                total_bytes += cost;
+            }
+            if fits_whole {
+                return Ok(Fit::Complete { bytes: total_bytes });
+            }
+        }
+        if budget.returned > 0 {
+            return Ok(Fit::Deferred);
+        }
+    }
+    let mut used = partial_shell_bytes()? + budget.comma;
+    let mut count = 0usize;
+    for name in &names[budget.name_offset..] {
+        let cost = serialized_bytes(name)? + usize::from(count > 0);
+        if used + cost > budget.remaining {
+            break;
+        }
+        used += cost;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(CommandError::CapExceeded("a single matching net entry exceeds the requested `max_bytes` budget".into()));
+    }
+    Ok(Fit::Partial { count, bytes: used })
 }
 
 /// Deterministic tie-break key so distinct nets sharing the same authored name across sheets
@@ -149,9 +259,11 @@ impl Project {
 impl Session {
     /// Return one bounded page of matching nets with the unchanged revision. Matches are ordered
     /// deterministically across `candidates` then `unregistered`; each page holds at most `limit`
-    /// matches and fits within `max_bytes` serialized reply bytes, while always returning at least
-    /// one match when any remain so pagination makes progress. The query changes no snapshot,
-    /// saved bytes, history or dirty state, and keeps no pattern.
+    /// entries and strictly fits within `max_bytes` compact JSON reply bytes. When a single net's
+    /// matching `names` array would exceed the page budget, its names are split across pages with
+    /// `name_offset`, `total_names`, and a revision-pinned `next.name_offset` continuation so
+    /// every valid page stays within `max_bytes` while retrieving every matching name. The query
+    /// changes no snapshot, saved bytes, history or dirty state, and keeps no pattern.
     pub(crate) fn find_net_class_candidates(&self, params: &Value) -> Result<Value, CommandError> {
         if let Some(value) = params.get("expected_revision") {
             let expected =
@@ -166,8 +278,26 @@ impl Session {
         let total_candidates = all_candidates.len();
         let total_unregistered = all_unregistered.len();
         let total = total_candidates + total_unregistered;
+        if request.name_offset > 0 {
+            let first_names_len = if request.offset < total_candidates {
+                Some(all_candidates[request.offset].names.len())
+            } else if request.offset < total {
+                Some(all_unregistered[request.offset - total_candidates].names.len())
+            } else {
+                None
+            };
+            if first_names_len.is_none_or(|len| request.name_offset >= len) {
+                return Err(CommandError::InvalidParams("`name_offset` is outside the matching names of the net at `offset`.".into()));
+            }
+        }
         let start = request.offset.min(total);
         let revision = self.revision();
+        let max_name_count = all_candidates
+            .iter()
+            .map(|item| item.names.len())
+            .chain(all_unregistered.iter().map(|item| item.names.len()))
+            .max()
+            .unwrap_or(0);
         let probe = json!({
             "revision": revision,
             "pattern": request.pattern,
@@ -177,55 +307,171 @@ impl Session {
             "offset": start,
             "returned": total,
             "bytes": request.max_bytes,
-            "next": {"offset": total, "expected_revision": revision},
+            "next": {"offset": total, "name_offset": max_name_count, "expected_revision": revision},
             "candidates": [],
             "unregistered": [],
         });
-        let envelope_bytes = serde_json::to_vec(&probe).map_err(|error| CommandError::InvalidParams(error.to_string()))?.len();
+        let envelope_bytes = serialized_bytes(&probe)?;
         let records_budget = request.max_bytes.saturating_sub(envelope_bytes);
 
         let mut page_candidates = Vec::new();
         let mut page_unregistered = Vec::new();
         let mut returned = 0usize;
         let mut used_record_bytes = 0usize;
+        let mut next_offset = start;
+        let mut next_name_offset = 0usize;
+        let mut cur_name_offset = request.name_offset;
         let mut stopped_early = false;
 
         let cand_start = start.min(total_candidates);
-        for candidate in &all_candidates[cand_start..] {
+        for (rel_index, candidate) in all_candidates[cand_start..].iter().enumerate() {
+            let net_index = cand_start + rel_index;
             if returned >= request.limit {
+                next_offset = net_index;
+                next_name_offset = 0;
                 stopped_early = true;
                 break;
             }
-            let item_bytes = serde_json::to_vec(candidate).map_err(|error| CommandError::InvalidParams(error.to_string()))?.len();
-            let cost = item_bytes + usize::from(!page_candidates.is_empty());
-            if returned > 0 && used_record_bytes + cost > records_budget {
-                stopped_early = true;
-                break;
+            let comma = usize::from(!page_candidates.is_empty());
+            let remaining = records_budget.saturating_sub(used_record_bytes);
+            let fit = fit_net_names(
+                &candidate.names,
+                FitBudget { name_offset: cur_name_offset, returned, comma, remaining },
+                || {
+                    serialized_bytes(&CandidateEntry {
+                        target: &candidate.target,
+                        names: &[],
+                        classes: &candidate.classes,
+                        name_offset: None,
+                        total_names: None,
+                    })
+                },
+                || {
+                    serialized_bytes(&CandidateEntry {
+                        target: &candidate.target,
+                        names: &[],
+                        classes: &candidate.classes,
+                        name_offset: Some(cur_name_offset),
+                        total_names: Some(candidate.names.len()),
+                    })
+                },
+            )?;
+            match fit {
+                Fit::Complete { bytes } => {
+                    used_record_bytes += bytes;
+                    page_candidates.push(CandidateEntry {
+                        target: &candidate.target,
+                        names: &candidate.names,
+                        classes: &candidate.classes,
+                        name_offset: None,
+                        total_names: None,
+                    });
+                    returned += 1;
+                    next_offset = net_index + 1;
+                    next_name_offset = 0;
+                    cur_name_offset = 0;
+                }
+                Fit::Partial { count, bytes } => {
+                    used_record_bytes += bytes;
+                    page_candidates.push(CandidateEntry {
+                        target: &candidate.target,
+                        names: &candidate.names[cur_name_offset..cur_name_offset + count],
+                        classes: &candidate.classes,
+                        name_offset: Some(cur_name_offset),
+                        total_names: Some(candidate.names.len()),
+                    });
+                    returned += 1;
+                    if cur_name_offset + count < candidate.names.len() {
+                        next_offset = net_index;
+                        next_name_offset = cur_name_offset + count;
+                        stopped_early = true;
+                        break;
+                    }
+                    next_offset = net_index + 1;
+                    next_name_offset = 0;
+                    cur_name_offset = 0;
+                }
+                Fit::Deferred => {
+                    next_offset = net_index;
+                    next_name_offset = 0;
+                    stopped_early = true;
+                    break;
+                }
             }
-            used_record_bytes += cost;
-            page_candidates.push(candidate);
-            returned += 1;
         }
 
         if !stopped_early {
             let unreg_start = start.saturating_sub(total_candidates);
-            for item in &all_unregistered[unreg_start..] {
+            for (rel_index, item) in all_unregistered[unreg_start..].iter().enumerate() {
+                let net_index = total_candidates + unreg_start + rel_index;
                 if returned >= request.limit {
+                    next_offset = net_index;
+                    next_name_offset = 0;
                     break;
                 }
-                let item_bytes = serde_json::to_vec(item).map_err(|error| CommandError::InvalidParams(error.to_string()))?.len();
-                let cost = item_bytes + usize::from(!page_unregistered.is_empty());
-                if returned > 0 && used_record_bytes + cost > records_budget {
-                    break;
+                let comma = usize::from(!page_unregistered.is_empty());
+                let remaining = records_budget.saturating_sub(used_record_bytes);
+                let fit = fit_net_names(
+                    &item.names,
+                    FitBudget { name_offset: cur_name_offset, returned, comma, remaining },
+                    || serialized_bytes(&UnregisteredEntry { target: &item.target, names: &[], name_offset: None, total_names: None }),
+                    || {
+                        serialized_bytes(&UnregisteredEntry {
+                            target: &item.target,
+                            names: &[],
+                            name_offset: Some(cur_name_offset),
+                            total_names: Some(item.names.len()),
+                        })
+                    },
+                )?;
+                match fit {
+                    Fit::Complete { bytes } => {
+                        used_record_bytes += bytes;
+                        page_unregistered.push(UnregisteredEntry {
+                            target: &item.target,
+                            names: &item.names,
+                            name_offset: None,
+                            total_names: None,
+                        });
+                        returned += 1;
+                        next_offset = net_index + 1;
+                        next_name_offset = 0;
+                        cur_name_offset = 0;
+                    }
+                    Fit::Partial { count, bytes } => {
+                        used_record_bytes += bytes;
+                        page_unregistered.push(UnregisteredEntry {
+                            target: &item.target,
+                            names: &item.names[cur_name_offset..cur_name_offset + count],
+                            name_offset: Some(cur_name_offset),
+                            total_names: Some(item.names.len()),
+                        });
+                        returned += 1;
+                        if cur_name_offset + count < item.names.len() {
+                            next_offset = net_index;
+                            next_name_offset = cur_name_offset + count;
+                            break;
+                        }
+                        next_offset = net_index + 1;
+                        next_name_offset = 0;
+                        cur_name_offset = 0;
+                    }
+                    Fit::Deferred => {
+                        next_offset = net_index;
+                        next_name_offset = 0;
+                        break;
+                    }
                 }
-                used_record_bytes += cost;
-                page_unregistered.push(item);
-                returned += 1;
             }
         }
 
-        let end = start + returned;
-        let next = (end < total).then(|| json!({"offset": end, "expected_revision": revision}));
+        let next = (next_offset < total).then(|| {
+            if next_name_offset > 0 {
+                json!({"offset": next_offset, "name_offset": next_name_offset, "expected_revision": revision})
+            } else {
+                json!({"offset": next_offset, "expected_revision": revision})
+            }
+        });
         let mut reply = json!({
             "revision": revision,
             "pattern": request.pattern,
@@ -240,6 +486,7 @@ impl Session {
             "unregistered": page_unregistered,
         });
         let exact_bytes = exact_serialized_bytes(&reply)?;
+        debug_assert!(exact_bytes <= request.max_bytes, "reply length {exact_bytes} exceeded max_bytes {}", request.max_bytes);
         reply["bytes"] = json!(exact_bytes);
         Ok(reply)
     }

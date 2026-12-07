@@ -5,14 +5,66 @@ use crate::nets::{
     candidates::{DEFAULT_LIMIT, DEFAULT_MAX_BYTES, MAX_LIMIT, MAX_MAX_BYTES, MIN_MAX_BYTES},
 };
 
+/// Append a page's entries to `out`, merging consecutive split-alias slices of the same net while
+/// checking `name_offset`/`total_names` continuity. Returns how many nets completed on this slice.
+fn merge_page_entries(out: &mut Vec<Value>, in_progress: &mut Option<(Value, usize, usize)>, entries: &[Value]) -> usize {
+    let mut completed = 0usize;
+    for entry in entries {
+        let slice_names = entry["names"].as_array().unwrap();
+        assert!(!slice_names.is_empty(), "every returned entry must carry at least one matching name");
+        if let Some(name_offset) = entry.get("name_offset") {
+            let name_offset = name_offset.as_u64().unwrap() as usize;
+            let total_names = entry["total_names"].as_u64().unwrap() as usize;
+            assert!(name_offset + slice_names.len() <= total_names);
+            if name_offset == 0 {
+                assert!(in_progress.is_none(), "previous split net did not finish before a new split started");
+                let mut merged = entry.clone();
+                merged.as_object_mut().unwrap().remove("name_offset");
+                merged.as_object_mut().unwrap().remove("total_names");
+                if slice_names.len() == total_names {
+                    out.push(merged);
+                    completed += 1;
+                } else {
+                    *in_progress = Some((merged, slice_names.len(), total_names));
+                }
+            } else {
+                let (mut merged, expected_offset, expected_total) =
+                    in_progress.take().expect("nonzero name_offset must continue an in-progress split net");
+                assert_eq!(name_offset, expected_offset);
+                assert_eq!(total_names, expected_total);
+                assert_eq!(entry["target"], merged["target"]);
+                assert_eq!(entry.get("classes"), merged.get("classes"));
+                merged["names"].as_array_mut().unwrap().extend(slice_names.iter().cloned());
+                let new_len = expected_offset + slice_names.len();
+                if new_len == expected_total {
+                    out.push(merged);
+                    completed += 1;
+                } else {
+                    *in_progress = Some((merged, new_len, expected_total));
+                }
+            }
+        } else {
+            assert!(in_progress.is_none(), "previous split net did not finish before a complete net appeared");
+            assert!(entry.get("total_names").is_none());
+            out.push(entry.clone());
+            completed += 1;
+        }
+    }
+    completed
+}
+
 /// Drain every bounded page of `nets.find_class_candidates` starting from `initial`, asserting
-/// revision pinning, exact byte accounting, page size bounds and forward progress on every page.
+/// revision pinning, exact byte accounting, strict page size bounds and forward progress on every
+/// page, and reassembling any split-alias nets into complete deterministic records.
 fn collect_all_pages(session: &mut Session, initial: Value, max_bytes: u64, limit: u64) -> (Vec<Value>, Vec<Value>, usize) {
     let mut params = initial;
     let expected_rev = session.revision();
     let mut candidates = Vec::new();
     let mut unregistered = Vec::new();
+    let mut in_progress_cand: Option<(Value, usize, usize)> = None;
+    let mut in_progress_unreg: Option<(Value, usize, usize)> = None;
     let mut expected_offset = 0u64;
+    let mut expected_name_offset = 0u64;
     let mut pages = 0usize;
     let mut expected_totals: Option<(u64, u64, u64)> = None;
     loop {
@@ -38,18 +90,36 @@ fn collect_all_pages(session: &mut Session, initial: Value, max_bytes: u64, limi
         if totals.0 > 0 {
             assert!(returned >= 1, "page {pages} made no progress");
         }
-        candidates.extend(page_candidates.iter().cloned());
-        unregistered.extend(page_unregistered.iter().cloned());
-        expected_offset += returned;
+        let completed_cand = merge_page_entries(&mut candidates, &mut in_progress_cand, page_candidates);
+        let completed_unreg = merge_page_entries(&mut unregistered, &mut in_progress_unreg, page_unregistered);
+        assert!(!(in_progress_cand.is_some() && in_progress_unreg.is_some()));
+        let next_expected_offset = expected_offset + (completed_cand + completed_unreg) as u64;
+        let next_expected_name_offset =
+            in_progress_cand.as_ref().or(in_progress_unreg.as_ref()).map_or(0, |(_, done, _)| *done as u64);
         let Some(next) = page["next"].as_object() else {
             assert_eq!(page["next"], Value::Null);
-            assert_eq!(expected_offset, totals.0);
+            assert!(in_progress_cand.is_none() && in_progress_unreg.is_none());
+            assert_eq!(next_expected_offset, totals.0);
             break;
         };
-        assert_eq!(next["offset"], json!(expected_offset));
+        assert_eq!(next["offset"], json!(next_expected_offset));
         assert_eq!(next["expected_revision"], json!(expected_rev));
+        assert!(
+            next_expected_offset > expected_offset
+                || (next_expected_offset == expected_offset && next_expected_name_offset > expected_name_offset),
+            "page {pages} continuation did not make forward progress"
+        );
+        expected_offset = next_expected_offset;
+        expected_name_offset = next_expected_name_offset;
         params["offset"] = next["offset"].clone();
         params["expected_revision"] = next["expected_revision"].clone();
+        if next_expected_name_offset > 0 {
+            assert_eq!(next.get("name_offset"), Some(&json!(next_expected_name_offset)));
+            params["name_offset"] = json!(next_expected_name_offset);
+        } else {
+            assert!(next.get("name_offset").is_none());
+            params.as_object_mut().unwrap().remove("name_offset");
+        }
     }
     let (total, total_candidates, total_unregistered) = expected_totals.unwrap();
     assert_eq!(candidates.len() as u64, total_candidates);
@@ -223,6 +293,9 @@ fn malformed_patterns_and_missing_projects_are_refused() {
     assert_eq!(properties["offset"]["type"], "integer");
     assert_eq!(properties["offset"]["minimum"], 0);
     assert_eq!(properties["offset"]["maximum"], u32::MAX);
+    assert_eq!(properties["name_offset"]["type"], "integer");
+    assert_eq!(properties["name_offset"]["minimum"], 0);
+    assert_eq!(properties["name_offset"]["maximum"], u32::MAX);
     assert_eq!(properties["limit"]["type"], "integer");
     assert_eq!(properties["limit"]["minimum"], 1);
     assert_eq!(properties["limit"]["maximum"], MAX_LIMIT);
@@ -247,6 +320,10 @@ fn malformed_patterns_and_missing_projects_are_refused() {
         json!({"pattern":"*","offset":1}),
         json!({"pattern":"*","offset":-1,"expected_revision":before_state.0}),
         json!({"pattern":"*","offset":u64::from(u32::MAX) + 1,"expected_revision":before_state.0}),
+        json!({"pattern":"*","name_offset":1}),
+        json!({"pattern":"*","name_offset":-1,"expected_revision":before_state.0}),
+        json!({"pattern":"*","name_offset":u64::from(u32::MAX) + 1,"expected_revision":before_state.0}),
+        json!({"pattern":"*","name_offset":1,"expected_revision":before_state.0}),
         json!({"pattern":"*","limit":0}),
         json!({"pattern":"*","limit":MAX_LIMIT + 1}),
         json!({"pattern":"*","max_bytes":MIN_MAX_BYTES - 1}),
@@ -495,35 +572,141 @@ fn pagination_spans_candidates_and_unregistered_and_refuses_stale_continuations(
     assert_eq!(actual_unreg, expected_unreg);
 }
 
-/// A single matching net whose serialized entry alone exceeds `max_bytes` is still returned on
-/// its own page so pagination always makes forward progress without truncating its names or
-/// squeezing a second net onto the oversized page.
+/// A single net carrying many long aliases (up to the full per-sheet label limit) stays strictly
+/// within `max_bytes` on every page by splitting its matching `names` with `name_offset` and
+/// `total_names`, both for registered and unregistered nets, and refuses stale or out-of-range
+/// alias continuations.
 #[test]
-fn oversized_single_record_still_makes_forward_progress() {
+fn many_alias_nets_split_strictly_within_max_bytes_and_reassemble_deterministically() {
     let (mut s, _) = circuit(0, false);
-    let prefix = "A".repeat(184);
-    for alias in 0..90usize {
+    let prefix = "A".repeat(196);
+    for alias in 0..crate::net_labels::MAX_LABELS {
         apply(&mut s, crate::net_labels::ADD, json!({"name":format!("{prefix}_{alias:03}"),"style":"local","x_nm":0,"y_nm":0}));
     }
-    apply(&mut s, crate::net_labels::ADD, json!({"name":"ZZ_NEXT","style":"local","x_nm":25_400_000,"y_nm":0}));
+    apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let second_sheet = s.project().unwrap().sheets().nth(1).unwrap().target.id();
+    apply(&mut s, crate::net_labels::ADD, json!({"sheet":second_sheet,"name":"ZZ_NEXT","style":"local","x_nm":0,"y_nm":0}));
+    let expected_aliases: Vec<Value> = (0..crate::net_labels::MAX_LABELS).map(|alias| json!(format!("{prefix}_{alias:03}"))).collect();
     let rev = s.revision();
 
+    // Even under the default 32 KB budget, a 256-alias net (~52 KB unsplit) splits strictly <= max_bytes.
+    let (cand_default, unreg_default, default_pages) = collect_all_pages(&mut s, json!({"pattern":"*"}), DEFAULT_MAX_BYTES, DEFAULT_LIMIT);
+    assert!(default_pages > 1, "256 long aliases (~52 KB) must split under DEFAULT_MAX_BYTES");
+    assert!(unreg_default.is_empty());
+    assert_eq!(cand_default.len(), 2);
+    assert_eq!(cand_default[0]["names"], Value::Array(expected_aliases.clone()));
+    assert_eq!(cand_default[1]["names"], json!(["ZZ_NEXT"]));
+
+    // Under MIN_MAX_BYTES (16 KB), every page stays <= 16,000 bytes and reassembles identically.
     let first = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","max_bytes":MIN_MAX_BYTES})).unwrap();
     let first_bytes = serde_json::to_vec(&first).unwrap().len() as u64;
     assert_eq!(first["bytes"], json!(first_bytes));
-    assert!(first_bytes > MIN_MAX_BYTES, "single net with 90 long aliases should exceed MIN_MAX_BYTES");
+    assert!(first_bytes <= MIN_MAX_BYTES, "first page {first_bytes} exceeded MIN_MAX_BYTES");
     assert_eq!(first["total"], 2);
     assert_eq!(first["returned"], 1);
-    assert_eq!(first["candidates"].as_array().unwrap().len(), 1);
-    assert_eq!(first["candidates"][0]["names"].as_array().unwrap().len(), 90);
-    assert_eq!(first["next"], json!({"offset":1,"expected_revision":rev}));
+    assert_eq!(first["candidates"][0]["name_offset"], 0);
+    assert_eq!(first["candidates"][0]["total_names"], crate::net_labels::MAX_LABELS);
+    let first_count = first["candidates"][0]["names"].as_array().unwrap().len();
+    assert!(first_count > 0 && first_count < crate::net_labels::MAX_LABELS);
+    assert_eq!(first["next"], json!({"offset":0,"name_offset":first_count,"expected_revision":rev}));
 
-    let second = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","max_bytes":MIN_MAX_BYTES,"offset":1,"expected_revision":rev})).unwrap();
-    let second_bytes = serde_json::to_vec(&second).unwrap().len() as u64;
-    assert_eq!(second["bytes"], json!(second_bytes));
-    assert!(second_bytes <= MIN_MAX_BYTES);
-    assert_eq!(second["returned"], 1);
-    assert_eq!(second["candidates"].as_array().unwrap().len(), 1);
-    assert_eq!(second["candidates"][0]["names"], json!(["ZZ_NEXT"]));
-    assert_eq!(second["next"], Value::Null);
+    let (cand_min, unreg_min, min_pages) =
+        collect_all_pages(&mut s, json!({"pattern":"*","max_bytes":MIN_MAX_BYTES}), MIN_MAX_BYTES, DEFAULT_LIMIT);
+    assert!(min_pages > default_pages);
+    assert!(unreg_min.is_empty());
+    assert_eq!(cand_min, cand_default);
+
+    // Out-of-range and unanchored `name_offset` continuations are refused.
+    assert!(matches!(
+        s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","offset":0,"name_offset":crate::net_labels::MAX_LABELS,"expected_revision":rev})),
+        Err(crate::CommandError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","offset":1,"name_offset":1,"expected_revision":rev})),
+        Err(crate::CommandError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","offset":0,"name_offset":first_count})),
+        Err(crate::CommandError::InvalidParams(_))
+    ));
+
+    // Unregistered many-alias nets follow the same deferral and strict byte-bounded splitting.
+    let mut legacy = s.project().unwrap().clone();
+    let keep_zz: BTreeSet<Uuid> = legacy
+        .net_registry
+        .records
+        .iter()
+        .filter(|record| record.primary.occurrence == second_sheet)
+        .map(|record| record.id)
+        .collect();
+    legacy.net_registry = Arc::new(crate::nets::Registry {
+        records: Arc::new(legacy.net_registry.records.iter().filter(|record| keep_zz.contains(&record.id)).cloned().collect()),
+        pairs: Arc::clone(&legacy.net_registry.pairs),
+    });
+    s.open_snapshot(Arc::new(legacy));
+    let unreg_rev = s.revision();
+    // Page 1 returns the small registered net and defers the oversized unregistered net cleanly.
+    let page1 = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","max_bytes":MIN_MAX_BYTES})).unwrap();
+    assert!(serde_json::to_vec(&page1).unwrap().len() as u64 <= MIN_MAX_BYTES);
+    assert_eq!(page1["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["unregistered"], json!([]));
+    assert_eq!(page1["next"], json!({"offset":1,"expected_revision":unreg_rev}));
+    let (mixed_cand, mixed_unreg, mixed_pages) =
+        collect_all_pages(&mut s, json!({"pattern":"*","max_bytes":MIN_MAX_BYTES}), MIN_MAX_BYTES, DEFAULT_LIMIT);
+    assert!(mixed_pages > 2);
+    assert_eq!(mixed_cand.len(), 1);
+    assert_eq!(mixed_cand[0]["names"], json!(["ZZ_NEXT"]));
+    assert_eq!(mixed_unreg.len(), 1);
+    assert_eq!(mixed_unreg[0]["names"], Value::Array(expected_aliases));
+
+    // Editing the project invalidates an in-flight `name_offset` continuation.
+    let page2 = s
+        .execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"*","max_bytes":MIN_MAX_BYTES,"offset":1,"expected_revision":unreg_rev}))
+        .unwrap();
+    let stale_next = page2["next"].clone();
+    assert!(stale_next["name_offset"].as_u64().unwrap() > 0);
+    apply(&mut s, crate::net_labels::ADD, json!({"sheet":second_sheet,"name":"EXTRA","style":"local","x_nm":25_400_000,"y_nm":0}));
+    let stale = s.execute(
+        FIND_CLASS_CANDIDATES,
+        &json!({
+            "pattern": "*",
+            "max_bytes": MIN_MAX_BYTES,
+            "offset": stale_next["offset"],
+            "name_offset": stale_next["name_offset"],
+            "expected_revision": stale_next["expected_revision"],
+        }),
+    );
+    assert!(matches!(stale, Err(crate::CommandError::StaleRevision { current }) if current == s.revision()), "{stale:?}");
+}
+
+/// Even the worst-case combination of all `MAX_CLASSES` (256) classes, a 200-char 4-byte UTF-8
+/// pattern, and multiple 200-char 4-byte UTF-8 aliases stays strictly within `MIN_MAX_BYTES`
+/// (16,000) on every page and reassembles every alias and class deterministically.
+#[test]
+fn maximal_class_set_and_utf8_aliases_fit_within_min_max_bytes() {
+    let (mut s, _) = circuit(0, false);
+    let prefix = "😀".repeat(196);
+    let alias_count = 16usize;
+    for alias in 0..alias_count {
+        apply(&mut s, crate::net_labels::ADD, json!({"name":format!("{prefix}{alias:04}"),"style":"local","x_nm":0,"y_nm":0}));
+    }
+    let mut all_classes = Vec::with_capacity(crate::net_classes::MAX_CLASSES);
+    for index in 0..crate::net_classes::MAX_CLASSES {
+        all_classes.push(class(&mut s, &format!("Class_{index:03}"), json!({})));
+    }
+    let net_id = s.project().unwrap().net_registry.records[0].id;
+    let target = address(&s, net_id);
+    apply(&mut s, SET_CLASSES, json!({"target":target,"classes":all_classes}));
+    all_classes.sort();
+
+    // 196 4-byte UTF-8 chars + "00?*" = 200 chars (~790 bytes in the serialized envelope).
+    let pattern = format!("{}00?*", "😀".repeat(196));
+    let (candidates, unregistered, pages) =
+        collect_all_pages(&mut s, json!({"pattern":pattern,"max_bytes":MIN_MAX_BYTES}), MIN_MAX_BYTES, DEFAULT_LIMIT);
+    assert!(pages > 1, "256 classes + 16 4-byte UTF-8 200-char aliases must span multiple 16 KB pages");
+    assert!(unregistered.is_empty());
+    assert_eq!(candidates.len(), 1);
+    let expected_names: Vec<Value> = (0..alias_count).map(|alias| json!(format!("{prefix}{alias:04}"))).collect();
+    assert_eq!(candidates[0]["names"], Value::Array(expected_names));
+    assert_eq!(candidates[0]["classes"], json!(all_classes));
 }

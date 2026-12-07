@@ -58,18 +58,25 @@ an explicit assignment can give it a saved identity; review these matches
 separately before including them.
 
 Replies are paged across the combined deterministic order (`candidates` followed
-by `unregistered`) so broad patterns such as `*` stay bounded. Optional `offset`
-(default `0`), `limit` (`1`–`1000`, default `200`) and `max_bytes`
-(`16000`–`1000000`, default `32000`) bound each page's match count and compact
-JSON reply byte length while always returning at least one match when any remain.
-Each reply includes `total`, `total_candidates`, `total_unregistered`, `offset`,
-`returned`, `bytes` (the exact compact JSON byte length of the reply) and `next`:
-when more matches remain, `next` is `{"offset": <n>, "expected_revision": <rev>}`;
-on the final page it is `null`. Request the next page by passing `next.offset`
-and `next.expected_revision` with the same `pattern`. A nonzero `offset` without
-`expected_revision` is refused as invalid parameters, and a mismatched
-`expected_revision` is refused with `stale_revision` so pages never silently mix
-different revisions.
+by `unregistered`) so broad patterns such as `*` stay strictly bounded. Optional
+`offset` (default `0`), `name_offset` (default `0`), `limit` (`1`–`1000`,
+default `200`) and `max_bytes` (`16000`–`1000000`, default `32000`) bound each
+page's entry count and exact compact JSON reply byte length (`bytes <= max_bytes`
+on every page). If a single net has more matching aliases than fit within the
+remaining page budget, it is deferred to the next page when earlier entries are
+already on the page, or split across pages when it starts the page: split
+entries include `name_offset` and `total_names`, and `next` includes
+`name_offset` so callers can retrieve every matching alias deterministically
+within `max_bytes`. Each reply includes `total`, `total_candidates`,
+`total_unregistered`, `offset`, `returned`, `bytes` (the exact compact JSON byte
+length of the reply) and `next`: when more matches remain, `next` is
+`{"offset": <n>, "expected_revision": <rev>}` (plus `"name_offset": <m>` when
+continuing a split alias list); on the final page it is `null`. Request the next
+page by passing the fields of `next` with the same `pattern` (omitting
+`name_offset` when `next` omits it). A nonzero `offset` or `name_offset` without
+`expected_revision`, or an out-of-range `name_offset`, is refused as invalid
+parameters, and a mismatched `expected_revision` is refused with
+`stale_revision` so pages never silently mix different revisions.
 
 The query returns the unchanged `revision` and saves no pattern or history step.
 To assign a class, pass the chosen `target` objects as `targets` to
