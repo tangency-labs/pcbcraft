@@ -289,7 +289,9 @@ impl ContactCheck {
     }
 
     /// Start testing an item on the run's side whose outline is in `subject`. An item whose box
-    /// misses the run, or meets no run segment's box, is settled at once. Costs one unit.
+    /// misses the run, or meets no run segment's box, is settled at once. Costs one unit, plus
+    /// one per run segment the box lookup returns, since collecting and ordering those matches
+    /// grows with their number; the caller's step then yields once that spends its budget.
     fn consider(&mut self, subject: Subject) -> usize {
         let (Subject::Track(_, shape) | Subject::Via(_, shape) | Subject::Land(_, shape)) = &subject else { return 1 };
         let bounds = shape.bounds();
@@ -297,10 +299,11 @@ impl ContactCheck {
             return 1;
         }
         let candidates = self.old.index.candidates(bounds, 0.);
+        let cost = 1 + candidates.len();
         if !candidates.is_empty() {
             self.probe = Some(Probe { subject, candidates, next: 0 });
         }
-        1
+        cost
     }
 
     /// Test the pending probe's candidates, one unit each, for at most `budget` units. On the
@@ -389,10 +392,11 @@ impl ContactCheck {
                 Stage::Keep => match self.contacts.get(index) {
                     Some(contact) if contact.layers.as_ref().is_none_or(|layers| layers.contains(&self.layer)) => {
                         let candidates = self.new.index.candidates(contact.bounds, 0.);
+                        let cost = 1 + candidates.len();
                         if !candidates.is_empty() {
                             self.probe = Some(Probe { subject: Subject::Kept(index), candidates, next: 0 });
                         }
-                        1
+                        cost
                     }
                     Some(_) => 1,
                     None => self.advance(Stage::Lost),
