@@ -179,9 +179,10 @@ fn zone_scalar_escape_discards_without_clearing_selection() {
 }
 
 /// Net, layer and connection choices each commit once, while Escape preserves exact bytes.
+/// Checking a second copper layer in the Layers multi-select fills the zone on both (#1062).
 #[test]
 fn zone_properties_choices_commit_and_restore_exact_history() {
-    for (field, option) in [("Connection", "Solid"), ("Layer", "Bottom"), ("Net", "Net 2")] {
+    for (field, option) in [("Connection", "Solid"), ("Layers", "Bottom"), ("Net", "Net 2")] {
         let mut h = fixture();
         if field == "Net" {
             let mut symbols = Vec::new();
@@ -214,12 +215,22 @@ fn zone_properties_choices_commit_and_restore_exact_history() {
         h.run();
         click(&mut h, option);
         assert_eq!(h.state().session.revision(), revision + 1, "{field}");
+        if field == "Layers" {
+            // The multi-select stays open for further choices; Escape closes it without an edit.
+            h.key_press(Key::Escape);
+            h.run();
+            assert_eq!(h.state().session.revision(), revision + 1);
+        }
         let project = h.state().session.project().unwrap();
         let zone = project.boards().next().unwrap().zones()[0].clone();
         let mut expected = original;
         match field {
             "Connection" => expected.options.connection = pcbcraft_engine::board::zones::Connection::Solid,
-            "Layer" => expected.layer = project.boards().next().unwrap().layers().into_iter().find(|l| l.name == "Bottom").unwrap().id,
+            "Layers" => {
+                expected.layers.push(project.boards().next().unwrap().layers().into_iter().find(|l| l.name == "Bottom").unwrap().id);
+                expected.layers.sort();
+                assert_eq!(expected.layers.len(), 2);
+            }
             _ => {
                 let rows = project.inspect_net_registry().unwrap();
                 let row = rows["nets"].as_array().unwrap().iter().find(|r| r["anchor"] == chosen_net).unwrap();
@@ -327,7 +338,7 @@ fn zone_reshape_cancel_and_stale_view_are_safe() {
     h.drop_at(corner);
     h.run();
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0], zone);
-    let layer = zone.layer.to_string();
+    let layer = zone.layers[0].to_string();
     let before = h.state().session.snapshot().unwrap();
     h.state_mut().views.active.board.set_layer(&layer, false, Some(false));
     h.run();
@@ -620,7 +631,7 @@ fn board_group_m_moves_all_selected_categories() {
         h.run();
         if mixed {
             let board = h.state().session.project().unwrap().boards().next().unwrap();
-            let layer = board.zones()[0].layer;
+            let layer = board.zones()[0].layers[0];
             let outline = board.layers().into_iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
             run(
                 &mut h,

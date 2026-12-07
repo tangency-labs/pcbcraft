@@ -1814,6 +1814,17 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
+            // Optional copper layer list of a zone on several layers (#1062). Creation takes
+            // `layer` or `layers`, so `layer` is no longer required there; nothing else changed.
+            board::zones::ADD_ZONE | board::zones::SET_ZONE => {
+                let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","format":"uuid"}});
+                assert_eq!(props.remove("layers"), Some(layers), "{name}");
+                if name == board::zones::ADD_ZONE {
+                    let required = now["params"]["required"].as_array_mut().unwrap();
+                    assert_eq!(*required, [json!("expected_revision"), json!("points")]);
+                    *required = vec![json!("expected_revision"), json!("layer"), json!("points")];
+                }
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");

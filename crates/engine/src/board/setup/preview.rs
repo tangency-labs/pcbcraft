@@ -273,8 +273,9 @@ fn changes(
         }
     }
     for zone in &project.board.zones {
-        if changed.contains(&zone.layer) {
-            append(&mut objects, &mut budget, "zone", zone.id.to_string(), &[zone.layer])?;
+        let affected: Vec<_> = zone.layers.iter().copied().filter(|layer| changed.contains(layer)).collect();
+        if !affected.is_empty() {
+            append(&mut objects, &mut budget, "zone", zone.id.to_string(), &affected)?;
         }
     }
     if let Some(drawings) = &project.board.drawings {

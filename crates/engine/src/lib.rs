@@ -230,6 +230,8 @@ enum ParamKind {
     ZonePoints,
     ZoneHoles,
     ZoneIds,
+    /// One to 64 unique copper layer UUIDs of one zone.
+    ZoneLayers,
     /// A board rectangle `{min, max}` of bounded points with min no greater than max.
     RegionBounds,
     /// Unique object kinds of a region inspection.
@@ -471,6 +473,9 @@ impl ParamKind {
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
+            }
+            Self::ZoneLayers => {
+                json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_LAYERS,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
             Self::FillRegion => {
                 let coordinate = Self::Coordinate.schema();
@@ -963,6 +968,16 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must contain 1–256 unique non-nil zone UUIDs"),
+            Self::ZoneLayers => value
+                .as_array()
+                .filter(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= board::zones::MAX_LAYERS
+                        && ids.iter().all(|id| Self::DrawingId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                })
+                .map(|_| ())
+                .ok_or("must contain 1–64 unique non-nil copper layer UUIDs"),
             Self::FillRegion => board::fill::inspect::parse_region(value).map(|_| ()),
             Self::FillPointLimit if value.as_u64().is_some_and(|n| (1..=board::fill::inspect::MAX_POINTS as u64).contains(&n)) => Ok(()),
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
@@ -2785,11 +2800,17 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
-        summary: "Add an authored copper-zone outline without fill; derived net promotion shares one undo step. Returns the new zone ID as `zone_id`.",
+        summary: "Add an authored copper-zone outline without fill on one copper layer (`layer`) or several (`layers`); derived net promotion shares one undo step. Returns the new zone ID as `zone_id`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
-            Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param { name: "layer", required: false, summary: "Copper layer UUID; give layer or layers", kind: ParamKind::DrawingId },
+            Param {
+                name: "layers",
+                required: false,
+                summary: "Copper layer UUIDs to fill the one outline on; give layer or layers",
+                kind: ParamKind::ZoneLayers,
+            },
             Param { name: "points", required: true, summary: "3–256 simple polygon vertices; closure is implicit", kind: ParamKind::ZonePoints },
             Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID; choose net or target", kind: ParamKind::DrawingId },
@@ -2800,12 +2821,23 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::zones::SET_ZONE,
         title: "Edit Zone",
-        summary: "Edit one zone's authored outline, layer, net or complete settings. No fill is created.",
+        summary: "Edit one zone's authored outline, copper layers, net or complete settings. No fill is created.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
-            Param { name: "layer", required: false, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Replace the zone's layers with this one copper layer UUID",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "layers",
+                required: false,
+                summary: "Replace the zone's layers with these copper layer UUIDs",
+                kind: ParamKind::ZoneLayers,
+            },
             Param { name: "points", required: false, summary: "Replacement simple polygon vertices", kind: ParamKind::ZonePoints },
             Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID", kind: ParamKind::DrawingId },

@@ -375,6 +375,17 @@ same historical records.
 
 ### Current board records
 
+Boards with a [copper zone on several layers](../pcb/copper-zone-outlines.md#several-copper-layers)
+use `pcbcraft-board/69`. Such a zone stores a `layers` array of two or more
+distinct copper layer UUIDs in ascending order instead of `layer`; a zone with
+one layer keeps the single `layer` field. A record with both fields, neither, a
+one-entry or unordered list, or an explicit null is refused. Format 69 requires
+at least one such zone and accepts every format 68 record. Earlier formats
+refuse `layers`. Boards whose zones each have one layer keep their earlier
+format and bytes, and returning the last multi-layer zone to one layer returns
+the board to it. A release that predates format 69 refuses the board as newer
+rather than dropping layers.
+
 Boards with [via protection](../pcb/via-protection.md#storage) use
 `pcbcraft-board/68`. A via record may carry `protection`, and the board may
 carry a top-level `via_protection` default; each is one of `open`,

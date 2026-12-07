@@ -107,6 +107,43 @@ pub fn named_choice(
     choice_control(ui, label, id, value, options, Some(handle))
 }
 
+/// Choose several stored keys in one labelled dropdown aligned with [`named_choice`]. Each
+/// option is a checkbox published as `{handle}:{key}`, and the popup stays open while options
+/// are toggled, so a caller can commit every change. `values` keeps the options' order; the
+/// trigger reads "None" when nothing is chosen. Callers validate empty or invalid sets.
+pub fn named_multi_choice(
+    ui: &mut Ui,
+    label: &str,
+    id: impl egui::AsIdSalt,
+    values: &mut Vec<String>,
+    options: &[(&str, String)],
+    handle: &str,
+) -> egui::Response {
+    let t = Tokens::get();
+    ui.horizontal(|ui| {
+        let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        let chosen: Vec<_> = options.iter().filter(|(key, _)| values.iter().any(|value| value == key)).map(|(_, text)| text.as_str()).collect();
+        let selected = if chosen.is_empty() { "None".to_owned() } else { chosen.join(", ") };
+        let response = solidcraft_ui_kit::dropdown_menu_with_close_behavior(ui, id, &selected, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            for (key, text) in options {
+                let mut checked = values.iter().any(|value| value == key);
+                if crate::controls::named_checkbox(ui, &mut checked, text, format!("{handle}:{key}")).changed() {
+                    if checked {
+                        values.push((*key).into());
+                    } else {
+                        values.retain(|value| value != key);
+                    }
+                }
+            }
+            values.sort_by_key(|value| options.iter().position(|(key, _)| key == value));
+        });
+        crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
+        response.labelled_by(label.id)
+    })
+    .inner
+}
+
 /// Keep ordinary and named choices on the same accessible control and popup path.
 fn choice_control(
     ui: &mut Ui,

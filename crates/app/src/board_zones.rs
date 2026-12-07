@@ -6,7 +6,10 @@ use crate::{
     editor_view::{ViewId, ViewInput, Workspace},
 };
 use pcbcraft_chrome::{automation, controls, properties, shell};
-use pcbcraft_engine::board::{view::BoardView, zones::Connection};
+use pcbcraft_engine::board::{
+    view::BoardView,
+    zones::{Connection, Zone},
+};
 use serde_json::{Value, json};
 
 /// A creation chooser retains its exact view/revision and typed net targets until armed or cancelled.
@@ -124,16 +127,8 @@ pub(super) fn properties(
         }));
     }
     let mut changed = net_changed;
-    let mut layer = zone.layer.to_string();
-    let layers: Vec<_> = view
-        .layers()
-        .into_iter()
-        .filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
-        .map(|l| (l.id.to_string(), l.name))
-        .collect();
-    let refs: Vec<_> = layers.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
-    properties::named_choice(ui, "Layer", egui::Id::unique(("zone_layer", zone.id)), &mut layer, &refs, &format!("{handle}:layer"));
-    changed |= layer != zone.layer.to_string();
+    let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
+    changed |= layers_changed;
     let mut options = zone.options.clone();
     let mut priority = i64::from(options.priority);
     ui.label("Priority");
@@ -205,12 +200,35 @@ pub(super) fn properties(
     automation::publish(ui, &remove_islands, format!("{handle}:remove_unconnected_islands"));
     changed |= remove_islands.changed();
     changed.then(|| {
-        let mut params = json!({"zone":zone.id,"layer":layer,"options":options});
+        let mut params = json!({"zone":zone.id,"layers":layers,"options":options});
         if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {
             params["target"] = json!(choice.target);
         }
         (pcbcraft_engine::board::zones::SET_ZONE, params)
     })
+}
+
+/// Offer every copper layer of the board in stack order as a multi-select, published as
+/// `{handle}:layers` with one `{handle}:layers:{layer UUID}` choice per layer. Returns the
+/// chosen layers and whether they differ from the zone's. Clearing the last layer is not a
+/// change: a zone keeps at least one layer, and the next commit sends the current set.
+fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &str) -> (Vec<String>, bool) {
+    let copper: Vec<_> = view
+        .layers()
+        .into_iter()
+        .filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .map(|l| (l.id.to_string(), l.name))
+        .collect();
+    let refs: Vec<_> = copper.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
+    let current: Vec<String> =
+        copper.iter().filter(|(id, _)| zone.layers.iter().any(|layer| layer.to_string() == *id)).map(|(id, _)| id.clone()).collect();
+    let mut chosen = current.clone();
+    properties::named_multi_choice(ui, "Layers", egui::Id::unique(("zone_layers", zone.id)), &mut chosen, &refs, &format!("{handle}:layers"));
+    if chosen.is_empty() {
+        return (current, false);
+    }
+    let changed = chosen != current;
+    (chosen, changed)
 }
 
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.

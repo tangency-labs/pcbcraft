@@ -345,7 +345,7 @@ fn pour_contours_equal_the_current_fill_at_the_file_resolution() {
                 }
             }
         }
-        let top_zone = v.zones().iter().find(|zone| zone.layer == copper_layers(&s)[0] && zone.options.priority == 0).unwrap().id;
+        let top_zone = v.zones().iter().find(|zone| zone.on_layer(copper_layers(&s)[0]) && zone.options.priority == 0).unwrap().id;
         let top_accepted = fill.zones.iter().find(|zone| zone.id == top_zone).unwrap();
         assert!(top_accepted.islands.len() >= 2, "the edge-to-edge track splits the top pour into islands");
         assert!(holes >= 5, "clearance holes around pads, the via and the priority zone: {holes}");
@@ -612,7 +612,7 @@ fn the_design_check_reports_a_pour_export_would_refuse() {
     let (s, front, edge) = strip_board(500);
     let findings = fabrication_findings(&s);
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    let zone = view(&s).zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id;
+    let zone = view(&s).zones().iter().find(|zone| zone.on_layer(front) && zone.options.priority == 0).unwrap().id;
     assert_eq!(findings[0].items, [zone.to_string()]);
     let at = findings[0].at;
     assert!((at.x_nm - edge).abs() < 10_000 && (-100_000..=10_100_000).contains(&at.y_nm), "{at:?} is not at the strip by x = {edge}");
@@ -649,7 +649,7 @@ fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
     let error = s.export_fabrication(&json!({})).unwrap_err().to_string();
     let v = view(&s);
     let layer = v.layers().into_iter().find(|layer| layer.id == front).unwrap().name;
-    let zone = v.zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id.to_string();
+    let zone = v.zones().iter().find(|zone| zone.on_layer(front) && zone.options.priority == 0).unwrap().id.to_string();
     let findings = fabrication_findings(&s);
     let finding = &findings[0];
     let location = finding.message.split(" at ").nth(1).and_then(|rest| rest.split(": ").next()).unwrap();
@@ -897,4 +897,36 @@ fn manufacturing_review_draws_pour_copper() {
             .sum();
         assert!(drawn > 0. && (drawn - exact).abs() <= exact * 1e-4, "layer {index}: drawn {drawn} against {exact}");
     }
+}
+
+/// One ACCEPTED zone on both copper layers writes the same copper files as the two identical
+/// one-layer zones it replaces: each layer's pour comes from that layer's own fill (#1062).
+#[test]
+fn a_zone_on_both_layers_writes_the_copper_of_one_zone_per_layer() {
+    let separate = pour_board(Connection::Thermal);
+    let mut shared = notched_board();
+    let layers = copper_layers(&shared);
+    let (accepted, other) = (pad_target(&shared, true), pad_target(&shared, false));
+    let around = [(-10, -10), (30, -10), (30, 40), (-10, 40)].map(|(x, y)| at(x * MM, y * MM));
+    let small = [(10, 8), (22, 8), (22, 16), (10, 16)].map(|(x, y)| at(x * MM, y * MM));
+    let options = |priority| Options { connection: Connection::Thermal, priority, ..Options::default() };
+    shared
+        .apply(ADD_ZONE, &json!({"target":accepted,"layers":layers,"points":around,"options":options(0),"expected_revision":shared.revision()}))
+        .unwrap();
+    shared
+        .apply(ADD_ZONE, &json!({"target":other,"layer":layers[0],"points":small,"options":options(1),"expected_revision":shared.revision()}))
+        .unwrap();
+    assert_eq!(shared.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(view(&shared).zones().len(), 2);
+    let (expected, written) = (view(&separate).fabrication().unwrap(), view(&shared).fabrication().unwrap());
+    for suffix in [TOP_COPPER.0, BOTTOM[0].0] {
+        assert_eq!(file(&written.files, suffix), file(&expected.files, suffix), "{suffix}");
+    }
+    let fill = view(&shared).filled_zones().unwrap().unwrap();
+    let both = view(&shared).zones().iter().find(|zone| zone.layers.len() == 2).unwrap().id;
+    let mut poured: Vec<_> = fill.zones.iter().filter(|zone| zone.id == both && !zone.islands.is_empty()).map(|zone| zone.layer).collect();
+    poured.sort();
+    let mut sorted = layers;
+    sorted.sort();
+    assert_eq!(poured, sorted);
 }

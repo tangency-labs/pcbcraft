@@ -477,7 +477,7 @@ fn zone_outlines_contain_interior_and_edge_points_only() {
     let p = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
     let zone = Zone {
         id: Uuid::nil(),
-        layer: Uuid::nil(),
+        layers: vec![Uuid::nil()],
         net: Uuid::nil(),
         points: vec![p(0, 0), p(10, 0), p(10, 10), p(5, 5), p(0, 10)],
         holes: vec![vec![p(3, 1), p(6, 1), p(6, 4), p(3, 4)]],
@@ -489,4 +489,179 @@ fn zone_outlines_contain_interior_and_edge_points_only() {
     }
     assert!(!zone.contains(p(4, 2)), "cutout interior");
     assert!(!zone.contains(p(3, 2)), "cutout edge");
+}
+
+/// The board's copper layer IDs, in setup order.
+fn copper(s: &Session) -> Vec<Uuid> {
+    let p = s.project().unwrap();
+    let board = p.board_view(p.board_target().unwrap()).unwrap();
+    board.setup().unwrap().layers().iter().filter(|l| l.purpose == super::super::setup::LayerPurpose::Copper).map(|l| l.id).collect()
+}
+
+/// Read the saved board document of the current snapshot.
+fn saved_board(s: &Session) -> (crate::persistence::Documents, String, Value) {
+    let p = s.snapshot().unwrap();
+    let docs = encode_documents(p.clone()).unwrap();
+    let path = p.board_document_path().unwrap();
+    let board = serde_json::from_slice(&docs[path.as_str()]).unwrap();
+    (docs, path, board)
+}
+
+/// A zone takes several copper layers through `layers` (#1062): they are stored once, in
+/// ascending UUID order, under board format 69, and returning to one layer restores the exact
+/// single-layer bytes. Each edit is one undo step and inspection always lists `layers`.
+#[test]
+fn multi_layer_zones_store_a_layer_list_and_one_layer_keeps_its_bytes() {
+    let mut s = fixture();
+    let layers = copper(&s);
+    assert_eq!(layers.len(), 2);
+    let mut sorted = layers.clone();
+    sorted.sort();
+    let mut params = add_params(&s);
+    let single = params["layer"].clone();
+    edit(&mut s, ADD_ZONE, params.clone()).unwrap();
+    let (one_layer, path, board) = saved_board(&s);
+    assert_eq!(board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+    assert_eq!(board["zones"][0]["layer"], single);
+    assert!(board["zones"][0].get("layers").is_none());
+    let inspected = s.project().unwrap().inspect_zones();
+    assert_eq!((&inspected[0]["layer"], &inspected[0]["layers"]), (&single, &json!([single])));
+
+    // Listing the layers in either order stores the same ascending list.
+    let id = s.project().unwrap().board.zones[0].id;
+    let revision = s.revision();
+    let reversed: Vec<_> = sorted.iter().rev().copied().collect();
+    edit(&mut s, SET_ZONE, json!({"zone":id,"layers":reversed})).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(s.project().unwrap().board.zones[0].layers, sorted);
+    let (both, _, board) = saved_board(&s);
+    assert_eq!(board["format"], "pcbcraft-board/69");
+    assert_eq!(board["zones"][0]["layers"], json!(sorted));
+    assert!(board["zones"][0].get("layer").is_none());
+    assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
+    let inspected = s.project().unwrap().inspect_zones();
+    assert_eq!(inspected[0]["layers"], json!(sorted));
+    assert!(inspected[0].get("layer").is_none());
+    let snapshot = s.snapshot().unwrap();
+    edit(&mut s, SET_ZONE, json!({"zone":id,"layers":sorted})).unwrap();
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "the same set is a no-op");
+
+    // Back to one layer: zero diff against the zone that never had several.
+    edit(&mut s, SET_ZONE, json!({"zone":id,"layers":[single]})).unwrap();
+    assert_eq!(saved_board(&s).0[&path], one_layer[&path], "the board document returns to its one-layer bytes");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(saved_board(&s).0, both);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(saved_board(&s).0, one_layer);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(saved_board(&s).0, both);
+
+    // Creation takes the list directly.
+    params.as_object_mut().unwrap().remove("layer");
+    params["layers"] = json!(layers);
+    edit(&mut s, ADD_ZONE, params).unwrap();
+    assert_eq!(s.project().unwrap().board.zones.iter().filter(|zone| zone.layers == sorted).count(), 2);
+}
+
+/// Both layer fields, an empty or repeated list, a non-copper or foreign layer and a missing
+/// layer are refused without publishing anything, including a promoted net.
+#[test]
+fn rejected_zone_layer_lists_preserve_everything() {
+    let mut s = fixture();
+    let layers = copper(&s);
+    let silkscreen = {
+        let p = s.project().unwrap();
+        let board = p.board_view(p.board_target().unwrap()).unwrap();
+        board.layers().into_iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Silkscreen).unwrap().id
+    };
+    let valid = add_params(&s);
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut params = valid.clone();
+        change(&mut params);
+        params
+    };
+    let cases = [
+        with(&|p: &mut Value| p["layers"] = json!(layers)),
+        with(&|p: &mut Value| {
+            p.as_object_mut().unwrap().remove("layer");
+        }),
+        with(&|p: &mut Value| {
+            p.as_object_mut().unwrap().remove("layer");
+            p["layers"] = json!([]);
+        }),
+        with(&|p: &mut Value| {
+            p.as_object_mut().unwrap().remove("layer");
+            p["layers"] = json!([layers[0], layers[0]]);
+        }),
+        with(&|p: &mut Value| {
+            p.as_object_mut().unwrap().remove("layer");
+            p["layers"] = json!([layers[0], silkscreen]);
+        }),
+        with(&|p: &mut Value| {
+            p.as_object_mut().unwrap().remove("layer");
+            p["layers"] = json!([layers[1], crate::fresh_id().unwrap()]);
+        }),
+        with(&|p: &mut Value| {
+            p.as_object_mut().unwrap().remove("layer");
+            p["layers"] = Value::Null;
+        }),
+    ];
+    let original = s.snapshot().unwrap();
+    for bad in cases {
+        let revision = s.revision();
+        assert!(edit(&mut s, ADD_ZONE, bad.clone()).is_err(), "{bad}");
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
+    }
+    edit(&mut s, ADD_ZONE, valid).unwrap();
+    let zone = s.project().unwrap().board.zones[0].clone();
+    let original = s.snapshot().unwrap();
+    for bad in [
+        json!({"zone":zone.id,"layer":layers[0],"layers":layers}),
+        json!({"zone":zone.id,"layers":[]}),
+        json!({"zone":zone.id,"layers":[layers[0], silkscreen]}),
+    ] {
+        assert!(edit(&mut s, SET_ZONE, bad.clone()).is_err(), "{bad}");
+        assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
+    }
+}
+
+/// Stored layer lists are canonical: format 69 needs one, earlier formats refuse one, and a
+/// list must hold two or more distinct ascending copper layers, never alongside `layer`.
+#[test]
+fn stored_zone_layer_lists_are_canonical() {
+    let mut s = fixture();
+    let mut sorted = copper(&s);
+    sorted.sort();
+    let params = add_params(&s);
+    let single = params["layer"].clone();
+    edit(&mut s, ADD_ZONE, params).unwrap();
+    let id = s.project().unwrap().board.zones[0].id;
+    let (plain, path, plain_board) = saved_board(&s);
+    edit(&mut s, SET_ZONE, json!({"zone":id,"layers":sorted})).unwrap();
+    let (multi, _, multi_board) = saved_board(&s);
+    let decode = |docs: &crate::persistence::Documents, board: &Value, change: &dyn Fn(&mut Value)| {
+        let mut board = board.clone();
+        change(&mut board);
+        let mut docs = docs.clone();
+        docs.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        decode_documents(&docs)
+    };
+    assert!(decode(&multi, &multi_board, &|_: &mut Value| {}).is_ok());
+    let format = plain_board["format"].clone();
+    let refused: [(&Value, &crate::persistence::Documents, Box<dyn Fn(&mut Value)>); 7] = [
+        (&plain_board, &plain, Box::new(|b: &mut Value| b["format"] = json!("pcbcraft-board/69"))),
+        (&multi_board, &multi, Box::new(move |b: &mut Value| b["format"] = format.clone())),
+        (&multi_board, &multi, Box::new(|b: &mut Value| b["zones"][0]["layers"] = json!([b["zones"][0]["layers"][0]]))),
+        (&multi_board, &multi, {
+            let single = single.clone();
+            Box::new(move |b: &mut Value| b["zones"][0]["layer"] = single.clone())
+        }),
+        (&multi_board, &multi, Box::new(|b: &mut Value| b["zones"][0]["layers"] = json!([b["zones"][0]["layers"][1], b["zones"][0]["layers"][0]]))),
+        (&multi_board, &multi, Box::new(|b: &mut Value| b["zones"][0]["layers"] = json!([b["zones"][0]["layers"][0], b["zones"][0]["layers"][0]]))),
+        (&multi_board, &multi, Box::new(|b: &mut Value| b["zones"][0]["layers"] = Value::Null)),
+    ];
+    for (index, (board, docs, change)) in refused.into_iter().enumerate() {
+        assert!(decode(docs, board, change.as_ref()).is_err(), "case {index}");
+    }
 }

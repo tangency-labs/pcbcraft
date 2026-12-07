@@ -146,8 +146,10 @@ A net key is its saved UUID or its JSON derived target. Choose
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
 `new_zone:rectangle`, and `button:Draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
-`ui.handles`. Examples include `priority`, `layer`, `connection`, and
-`clearance_override`. Text edits follow the same commit and cancel rules
+`ui.handles`. Examples include `priority`, `layers`, `connection`, and
+`clearance_override`. The `layers` multi-select lists one checkbox per copper
+layer as `zone_properties:VIEW_ID:ZONE_ID:layers:LAYER_ID`; each toggle commits
+one edit while the list stays open. Text edits follow the same commit and cancel rules
 as manual input.
 
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout

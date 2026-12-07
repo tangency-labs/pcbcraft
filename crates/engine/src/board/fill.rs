@@ -98,7 +98,9 @@ pub struct RemovedIsland {
     pub bounds_nm: [f64; 4],
 }
 
-/// Completed fill of one authored zone; every island retains that zone's UUID/net/layer.
+/// Completed fill of one authored zone on one of its copper layers; every island retains that
+/// zone's UUID/net and this layer. A zone on several layers has one entry per layer, in the
+/// zone's layer order, so `(id, layer)` identifies an entry.
 #[derive(Clone, Debug)]
 pub struct ZoneFill {
     pub id: Uuid,
@@ -270,16 +272,28 @@ pub(super) fn zone_material(zone: &Zone) -> Result<Regions, String> {
     super::zones::material(&zone.points, &zone.holes)
 }
 
+/// Prefix a finding about one layer of a zone on several layers with that layer's name, so
+/// findings on different layers of one zone stay distinguishable. A one-layer zone keeps
+/// `message` unchanged; an unknown layer is named by its UUID.
+fn layer_message(view: BoardView<'_>, zone: &Zone, layer: Uuid, message: String) -> String {
+    if zone.layers.len() < 2 {
+        return message;
+    }
+    let name = view.layers().into_iter().find(|l| l.id == layer).map_or_else(|| layer.to_string(), |l| l.name);
+    format!("{name}: {message}")
+}
+
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
     footprint_keepouts: &'a [PourKeepout],
 }
 
-/// Generate one zone against an immutable board and already completed higher-priority fills.
-/// Equal-priority foreign outlines receive mutual clearance, avoiding a UUID-order winner.
+/// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
+/// and already completed higher-priority fills. Only copper, keepouts and zones on `layer` take
+/// part. Equal-priority foreign outlines receive mutual clearance, avoiding a UUID-order winner.
 fn zone_fill(
     view: BoardView<'_>,
-    zone: &Zone,
+    (zone, layer): (&Zone, Uuid),
     inset: &Regions,
     sources: &ZoneSources<'_>,
     fill: &mut Fill,
@@ -293,14 +307,14 @@ fn zone_fill(
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
-    for keepout in view.pour_keepouts().iter().chain(footprint_keepouts).filter(|area| area.layers.contains(&zone.layer)) {
+    for keepout in view.pour_keepouts().iter().chain(footprint_keepouts).filter(|area| area.layers.contains(&layer)) {
         check_cancel(canceled)?;
         let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
         if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
             cuts.push(Keepout::plane(region));
         }
     }
-    for other in objects.iter().filter(|o| o.object.layers.contains(&zone.layer) && o.net != Some(zone.net)) {
+    for other in objects.iter().filter(|o| o.object.layers.contains(&layer) && o.net != Some(zone.net)) {
         check_cancel(canceled)?;
         let margin = clearance.max(other.clearance_nm + CLEARANCE_RESERVE_NM);
         if bounds.is_some_and(|b| near(b, other.object.contour.bounds(), margin as f64 + cuts::BOUND_RESERVE_NM)) {
@@ -312,7 +326,7 @@ fn zone_fill(
         .iter()
         .filter(|other| {
             other.id != zone.id
-                && other.layer == zone.layer
+                && other.on_layer(layer)
                 && other.net != zone.net
                 && other.options.priority == zone.options.priority
                 && view.project().zone_net_state(other.net) == "active"
@@ -320,7 +334,7 @@ fn zone_fill(
         .collect();
     // Equal-priority foreign outlines already reserve their full clearance below.
     let peer_ids: std::collections::BTreeSet<_> = peers.iter().map(|z| z.id).collect();
-    for other in fill.zones.iter().filter(|other| other.layer == zone.layer && other.net != zone.net && !peer_ids.contains(&other.id)) {
+    for other in fill.zones.iter().filter(|other| other.layer == layer && other.net != zone.net && !peer_ids.contains(&other.id)) {
         for island in &other.islands {
             check_cancel(canceled)?;
             let margin = clearance.max(other.clearance_nm);
@@ -341,7 +355,7 @@ fn zone_fill(
     }
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
-    let scope = objects.iter().filter(|obstacle| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&zone.layer) && obstacle.pad);
+    let scope = objects.iter().filter(|obstacle| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer) && obstacle.pad);
     for pad in scope {
         let (connection, thermal_gap, spoke_width) = pad.process.resolve(&zone.options, pad.through_hole);
         if connection == Connection::Solid {
@@ -369,8 +383,7 @@ fn zone_fill(
         templates::thermal_cuts(&base, cuts, thermals, memo, canceled)?
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
-    let mut result =
-        ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
+    let mut result = ZoneFill { id: zone.id, net: zone.net, layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
     for island in material.islands() {
         check_cancel(canceled)?;
         let mut contacts = Vec::new();
@@ -378,7 +391,7 @@ fn zone_fill(
         // Foreign and unknown copper were removed with positive clearance before the
         // thermal step. Every accepted spoke is clipped to that same safe material.
         for (index, object) in objects.iter().enumerate().filter(|(_, o)| {
-            o.net == Some(zone.net) && o.object.layers.contains(&zone.layer) && near(bounds, o.object.contour.bounds(), cuts::BOUND_RESERVE_NM)
+            o.net == Some(zone.net) && o.object.layers.contains(&layer) && near(bounds, o.object.contour.bounds(), cuts::BOUND_RESERVE_NM)
         }) {
             check_cancel(canceled)?;
             if island_contacts_copper(&island, &object.object)? {
@@ -394,7 +407,7 @@ fn zone_fill(
                 fill.problems.push(Problem {
                     kind: ProblemKind::RemovedIslandPads,
                     zone: zone.id,
-                    message: "Minimum-area island removal disconnected pads.".into(),
+                    message: layer_message(view, zone, layer, "Minimum-area island removal disconnected pads.".into()),
                     at: zone.points[0],
                     items,
                 });
@@ -459,8 +472,14 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
-            let result = zone_fill(view, zone, inset, &sources, &mut fill, &memo, canceled).map_err(|err| format!("Zone {}: {err}", zone.id))?;
-            fill.zones.push(result);
+            // Each layer is an independent fill of the shared outline; a later layer sees the
+            // earlier layers only through `fill.zones`, which `zone_fill` filters by layer.
+            for &layer in &zone.layers {
+                let result = zone_fill(view, (zone, layer), inset, &sources, &mut fill, &memo, canceled).map_err(|err| {
+                    if zone.layers.len() > 1 { format!("Zone {} on layer {layer}: {err}", zone.id) } else { format!("Zone {}: {err}", zone.id) }
+                })?;
+                fill.zones.push(result);
+            }
         }
         report(index + 1);
     }
@@ -608,7 +627,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         // half-nanometre ties.
         let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
         for (index, zone) in fill.zones.iter().enumerate() {
-            let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
+            let authored = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)).ok_or("Missing authored fill zone")?;
             for island in &zone.islands {
                 if let Some(inset) = &inset
                     && !clip(&island.region, inset, Operation::Difference)?.is_empty()
@@ -616,7 +635,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                     problems.push(Problem {
                         kind: ProblemKind::BoardEdge,
                         zone: zone.id,
-                        message: "Filled copper violates the board-edge clearance.".into(),
+                        message: layer_message(view, authored, zone.layer, "Filled copper violates the board-edge clearance.".into()),
                         at: authored.points[0],
                         items: Vec::new(),
                     });
@@ -634,7 +653,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             problems.push(Problem {
                                 kind: ProblemKind::Clearance,
                                 zone: zone.id,
-                                message: "Filled copper violates another zone's clearance.".into(),
+                                message: layer_message(view, authored, zone.layer, "Filled copper violates another zone's clearance.".into()),
                                 at: authored.points[0],
                                 items: vec![other.id.to_string()],
                             });
@@ -646,10 +665,15 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                     problems.push(Problem {
                         kind: ProblemKind::Fabrication,
                         zone: zone.id,
-                        message: format!(
-                            "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
-                            refusal.location(),
-                            refusal.reason
+                        message: layer_message(
+                            view,
+                            authored,
+                            zone.layer,
+                            format!(
+                                "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
+                                refusal.location(),
+                                refusal.reason
+                            ),
                         ),
                         at: refusal.at,
                         items: Vec::new(),
@@ -666,7 +690,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         problems.push(Problem {
                             kind: ProblemKind::Clearance,
                             zone: zone.id,
-                            message: "Filled copper violates another net's clearance.".into(),
+                            message: layer_message(view, authored, zone.layer, "Filled copper violates another net's clearance.".into()),
                             at: other.object.at,
                             items: vec![other.object.name.clone()],
                         });

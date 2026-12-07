@@ -4100,6 +4100,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "layers": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
           "net": {
             "format": "uuid",
             "type": "string"
@@ -4300,7 +4310,6 @@
         },
         "required": [
           "expected_revision",
-          "layer",
           "points"
         ],
         "type": "object"
@@ -15661,6 +15670,16 @@
           "layer": {
             "format": "uuid",
             "type": "string"
+          },
+          "layers": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
           },
           "net": {
             "format": "uuid",
