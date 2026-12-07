@@ -525,7 +525,7 @@ fn edits_and_fills_keep_working_while_a_variant_holds_overrides() {
     create(&mut s, LITE, "Lite");
     set_overrides(&mut s, LITE, json!({first.clone(): {"description": "Lite build"}}));
     assert!(encode_documents(s.snapshot().unwrap()).unwrap_err().contains("cannot save yet"));
-    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":0}));
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":40_000_000}));
     let component = format!("component-{}", s.project().unwrap().symbols.last().unwrap().component);
     let footprint = definition::basic_components("resistor-0402").unwrap();
     apply(
