@@ -2658,13 +2658,18 @@ fn drc_browser_zoom_pick_survives_closing_drc_card() {
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
     let revision = h.state().session.revision();
-    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
-    let revision = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
     let fp_pos = Point { x_nm: -60_000_000, y_nm: -40_000_000 };
-    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    let (x_nm, y_nm) = (fp_pos.x_nm, fp_pos.y_nm);
+    let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
     let revision = h.state().session.revision();
-    h.state_mut().run(PLACE_FOOTPRINT, &json!({"component":component,"x_nm":fp_pos.x_nm,"y_nm":fp_pos.y_nm,"expected_revision":revision}));
+    h.state_mut().run(
+        PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     let top = layer_named(&h, "Top");
     let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
