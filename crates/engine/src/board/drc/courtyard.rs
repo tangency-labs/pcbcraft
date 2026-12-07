@@ -12,7 +12,10 @@
 //! courtyard graphics are not checked.
 use super::{BoardView, CopperKeepouts, Findings, Kind, Restriction, Violation};
 use crate::{
-    board::{definition::GraphicPurpose, view::FootprintView},
+    board::{
+        definition::{FootprintDefinition, GraphicPurpose},
+        view::FootprintView,
+    },
     schematic::Point,
 };
 use std::cmp::Ordering;
@@ -54,9 +57,36 @@ impl Courtyard {
         Some(Self { id: footprint.id.clone(), bottom: footprint.bottom, bounds: all, polygons, unsupported })
     }
 
+    /// Bounds of every courtyard graphic, `[min_x, min_y, max_x, max_y]` in board nanometers.
+    pub(super) fn bounds(&self) -> Bounds {
+        self.bounds
+    }
+
+    /// Whether the courtyard is on the bottom side; only same-side courtyards can overlap.
+    pub(super) fn bottom(&self) -> bool {
+        self.bottom
+    }
+
+    /// The courtyard as contours for containment tests: each supported polygon exactly, plus
+    /// the combined bounds of unsupported graphics as one conservative rectangle.
+    pub(super) fn contours(&self) -> Vec<crate::board::geometry::Contour> {
+        use crate::board::geometry::Contour;
+        let exact = self.polygons.iter().map(|polygon| Contour::polygon(polygon.points.clone().into(), 0));
+        let conservative = self
+            .unsupported
+            .map(|[x, y, x2, y2]| Contour::quadrilateral([(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm })));
+        exact.chain(conservative).collect()
+    }
+
     /// A placement restriction uses the courtyard on the component's mounting face.
     /// Its owner may occupy the area itself.
     pub(super) fn check_rule_areas(&self, view: BoardView<'_>, keepouts: &CopperKeepouts, found: &mut Findings) {
+        self.check_rule_areas_of(view, keepouts, None, found);
+    }
+
+    /// [`Self::check_rule_areas`], limited to areas owned by `only_owner` when given, so that
+    /// hits from other owners never take a place in the bounded findings.
+    pub(super) fn check_rule_areas_of(&self, view: BoardView<'_>, keepouts: &CopperKeepouts, only_owner: Option<&str>, found: &mut Findings) {
         if !keepouts.has(Restriction::Footprints) {
             return;
         }
@@ -76,6 +106,7 @@ impl Courtyard {
         for (contour, conservative) in exact.chain(conservative) {
             for hit in keepouts.matches(&contour, &layers, Restriction::Footprints, Some(&self.id)) {
                 match hit {
+                    Ok((owner, _)) if only_owner.is_some_and(|only| only != owner) => {}
                     Ok((owner, name)) if seen.insert((owner, name)) => found.push(Violation {
                         kind: Kind::RuleArea,
                         message: if conservative {
@@ -123,6 +154,27 @@ impl Courtyard {
             nets: Vec::new(),
         })
     }
+}
+
+/// The largest distance from the footprint origin to any courtyard point of `definition`, in
+/// nanometers, rounded up with a margin for nearest-nanometer placement rounding; `None` when the
+/// definition has no courtyard graphics. Mirroring and rotation about the origin keep these
+/// distances, so every placement's courtyard lies inside the square of this half-width around
+/// its center. That square is a neighbour filter that needs no resolved placement geometry.
+pub(super) fn reach_nm(definition: &FootprintDefinition) -> Option<i64> {
+    let length = |x: i64, y: i64| (x as f64).hypot(y as f64);
+    let rectangles =
+        definition.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard).map(|graphic| {
+            length(graphic.center.x_nm, graphic.center.y_nm) + length(graphic.width_nm.abs() / 2 + 1, graphic.height_nm.abs() / 2 + 1)
+        });
+    let artwork = definition
+        .artwork
+        .iter()
+        .filter(|artwork| artwork.purpose == GraphicPurpose::Courtyard)
+        .flat_map(|artwork| artwork.graphic.paths())
+        .flatten()
+        .map(|point| length(point.x_nm, point.y_nm));
+    rectangles.chain(artwork).reduce(f64::max).map(|reach| (reach.ceil() as i64).saturating_add(2))
 }
 
 /// A simple polygon whose interior lies on the positive side of each edge (`cross > 0`).
@@ -384,7 +436,7 @@ fn join(a: Option<Bounds>, b: Option<Bounds>) -> Option<Bounds> {
 }
 
 /// Bounds whose interiors overlap; shared edges or corners do not count.
-fn bounds_overlap(a: Bounds, b: Bounds) -> bool {
+pub(super) fn bounds_overlap(a: Bounds, b: Bounds) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 

@@ -192,8 +192,9 @@ impl Session {
             self.libraries.pin_reference_images(&mut candidate, footprint).map_err(CommandError::InvalidParams)?;
         }
         Arc::make_mut(&mut selection.resolved).symbol = Some(symbol);
-        Arc::make_mut(&mut candidate.components).get_mut(&id).ok_or_else(|| CommandError::InvalidParams("Unknown new part.".into()))?.part =
-            Some(selection);
+        let part = Arc::make_mut(&mut candidate.components).get_mut(&id).ok_or_else(|| CommandError::InvalidParams("Unknown new part.".into()))?;
+        super::library_fields::fill(&mut part.metadata, None, Some(&selection)).map_err(CommandError::Unavailable)?;
+        part.part = Some(selection);
         // Native selections require the persisted allocation watermark even when no physical package is chosen.
         candidate.numeric_id_high_water = Some(candidate.allocation_high_water());
         transaction.project = Some(Arc::new(candidate));
@@ -264,7 +265,15 @@ impl Session {
         if let Some(value) = selection.primary_value() {
             part.value = value;
         }
+        // Only a manufacturer change moves library data into fields, so a package or requirement
+        // edit never brings back a field the user removed.
+        let removed = if previous.manufacturer == selection.manufacturer {
+            Vec::new()
+        } else {
+            super::library_fields::fill(&mut part.metadata, Some(&previous), Some(&selection)).map_err(CommandError::Unavailable)?
+        };
         part.part = Some(selection);
+        super::fields::remove_field_layouts(&mut candidate, &[(id, removed.iter().map(String::as_str).collect())].into());
         let mut transaction = Self {
             project: Some(Arc::new(candidate)),
             libraries: self.libraries.clone(),

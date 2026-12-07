@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="860" viewBox="0 0 1200 860" role="img" aria-label="PCBCraft crate architecture">
+<defs><pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#2F343E"/></pattern>
+<marker id="a-n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#7D8594"/></marker>
+<marker id="a-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#7D8594"/></marker>
+<marker id="a-cmd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#6FD2A0"/></marker>
+<marker id="a-live" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#3A88EE"/></marker>
+</defs>
+<rect width="1200" height="860" rx="16" fill="#1C1F26"/>
+<rect x="8" y="8" width="1184" height="844" rx="12" fill="url(#dots)"/>
+<rect x="145" y="40" width="950" height="112" rx="12" fill="#949BA8" fill-opacity="0.05" stroke="#949BA8" stroke-opacity="0.55" stroke-dasharray="6 5"/>
+<text x="160" y="60" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="12" fill="#949BA8">apps/ launchers</text>
+<rect x="505" y="512" width="330" height="113" rx="12" fill="none" stroke="#6FD2A0" stroke-opacity="0.6" stroke-dasharray="6 5"/>
+<text x="835" y="642" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="12" fill="#6FD2A0">one project model</text>
+<path d="M270,132 L270,220" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M520,101 L400,101 L400,220" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M705,132 L705,530" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M970,132 L970,220" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M870,112 L760,112 L760,411 L712,411 a7,7 0 0 0 -14,0 L690,411" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M1070,92 L1160,92 L1160,595 L820,595" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M480,245 L698,245 a7,7 0 0 1 14,0 L753,245 a7,7 0 0 1 14,0 L800,245" fill="none" stroke="#3A88EE" stroke-width="2" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#a-live)"/>
+<text x="590" y="236" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="12" font-weight="600" fill="#3A88EE">live MCP (desktop)</text>
+<path d="M480,270 L610,270 L610,380" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="2 4" stroke-linecap="round" marker-end="url(#a-d)"/>
+<path d="M610,442 L610,530" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M470,288 L470,565 L520,565" fill="none" stroke="#6FD2A0" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#a-cmd)"/>
+<text x="462" y="505" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="12" font-weight="600" fill="#6FD2A0">commands</text>
+<path d="M860,288 L860,550 L820,550" fill="none" stroke="#6FD2A0" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#a-cmd)"/>
+<text x="868" y="505" text-anchor="start" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="12" font-weight="600" fill="#6FD2A0">commands</text>
+<path d="M980,288 L980,380" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M140,288 L140,380" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M237,288 L237,380" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="2 4" stroke-linecap="round" marker-end="url(#a-d)"/>
+<path d="M387,288 L387,380" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="2 4" stroke-linecap="round" marker-end="url(#a-d)"/>
+<path d="M387,442 L387,700" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M520,585 L425,585 L425,700" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M570,610 L570,700" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M760,610 L760,700" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<path d="M87,442 L87,780 L605,780 L605,758" fill="none" stroke="#7D8594" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a-n)"/>
+<g><rect x="170" y="70" width="200" height="62" rx="9" fill="#272B34"/><rect x="170" y="70" width="200" height="62" rx="9" fill="#949BA8" fill-opacity="0.09" stroke="#949BA8" stroke-width="1.6"/><circle cx="183" cy="83" r="3.5" fill="#949BA8"/>
+<text x="270.0" y="98.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">pcbcraft</text>
+<text x="270.0" y="116.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">desktop app</text>
+</g>
+<g><rect x="520" y="70" width="200" height="62" rx="9" fill="#272B34"/><rect x="520" y="70" width="200" height="62" rx="9" fill="#949BA8" fill-opacity="0.09" stroke="#949BA8" stroke-width="1.6"/><circle cx="533" cy="83" r="3.5" fill="#949BA8"/>
+<text x="620.0" y="98.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">pcbcraft-web</text>
+<text x="620.0" y="116.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">browser app</text>
+</g>
+<g><rect x="870" y="70" width="200" height="62" rx="9" fill="#272B34"/><rect x="870" y="70" width="200" height="62" rx="9" fill="#949BA8" fill-opacity="0.09" stroke="#949BA8" stroke-width="1.6"/><circle cx="883" cy="83" r="3.5" fill="#949BA8"/>
+<text x="970.0" y="98.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">pcbcraft-cli</text>
+<text x="970.0" y="116.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">headless MCP</text>
+</g>
+<g><rect x="120" y="220" width="360" height="68" rx="9" fill="#272B34"/><rect x="120" y="220" width="360" height="68" rx="9" fill="#3A88EE" fill-opacity="0.09" stroke="#3A88EE" stroke-width="1.6"/><circle cx="133" cy="233" r="3.5" fill="#3A88EE"/>
+<text x="300.0" y="251.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">app</text>
+<text x="300.0" y="269.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">UI composition, canvas tools</text>
+</g>
+<g><rect x="800" y="220" width="300" height="68" rx="9" fill="#272B34"/><rect x="800" y="220" width="300" height="68" rx="9" fill="#E39A4C" fill-opacity="0.09" stroke="#E39A4C" stroke-width="1.6"/><circle cx="813" cy="233" r="3.5" fill="#E39A4C"/>
+<text x="950.0" y="251.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">mcp</text>
+<text x="950.0" y="269.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">tool discovery, dispatch</text>
+</g>
+<g><rect x="20" y="380" width="135" height="62" rx="9" fill="#272B34"/><rect x="20" y="380" width="135" height="62" rx="9" fill="#3A88EE" fill-opacity="0.09" stroke="#3A88EE" stroke-width="1.6"/><circle cx="33" cy="393" r="3.5" fill="#3A88EE"/>
+<text x="87.5" y="408.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">chrome</text>
+<text x="87.5" y="426.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">presentation primitives</text>
+</g>
+<g><rect x="170" y="380" width="135" height="62" rx="9" fill="#272B34"/><rect x="170" y="380" width="135" height="62" rx="9" fill="#B48EF0" fill-opacity="0.09" stroke="#B48EF0" stroke-width="1.6"/><circle cx="183" cy="393" r="3.5" fill="#B48EF0"/>
+<text x="237.5" y="408.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">craft-agents</text>
+<text x="237.5" y="426.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">Assistant agents</text>
+</g>
+<g><rect x="320" y="380" width="135" height="62" rx="9" fill="#272B34"/><rect x="320" y="380" width="135" height="62" rx="9" fill="#6EAFFF" fill-opacity="0.09" stroke="#6EAFFF" stroke-width="1.6"/><circle cx="333" cy="393" r="3.5" fill="#6EAFFF"/>
+<text x="387.5" y="408.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">board-solid</text>
+<text x="387.5" y="426.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">board geometry, STEP</text>
+</g>
+<g><rect x="530" y="380" width="160" height="62" rx="9" fill="#272B34"/><rect x="530" y="380" width="160" height="62" rx="9" fill="#F0C06A" fill-opacity="0.09" stroke="#F0C06A" stroke-width="1.6"/><circle cx="543" cy="393" r="3.5" fill="#F0C06A"/>
+<text x="610.0" y="408.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">storage</text>
+<text x="610.0" y="426.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">folder and archive I/O</text>
+</g>
+<g><rect x="900" y="380" width="160" height="62" rx="9" fill="#272B34"/><rect x="900" y="380" width="160" height="62" rx="9" fill="#F06E6E" fill-opacity="0.09" stroke="#F06E6E" stroke-width="1.6"/><circle cx="913" cy="393" r="3.5" fill="#F06E6E"/>
+<text x="980.0" y="408.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">craft-control</text>
+<text x="980.0" y="426.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">local transport</text>
+</g>
+<g><rect x="520" y="530" width="300" height="80" rx="9" fill="#272B34"/><rect x="520" y="530" width="300" height="80" rx="9" fill="#6FD2A0" fill-opacity="0.09" stroke="#6FD2A0" stroke-width="1.6"/><circle cx="533" cy="543" r="3.5" fill="#6FD2A0"/>
+<text x="670.0" y="567.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="16" font-weight="700" fill="#DEE2E8">engine</text>
+<text x="670.0" y="585.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">project model, commands, undo</text>
+</g>
+<g><rect x="320" y="700" width="135" height="58" rx="9" fill="#272B34"/><rect x="320" y="700" width="135" height="58" rx="9" fill="#6EAFFF" fill-opacity="0.09" stroke="#6EAFFF" stroke-width="1.6"/><circle cx="333" cy="713" r="3.5" fill="#6EAFFF"/>
+<text x="387.5" y="726.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">geometry</text>
+<text x="387.5" y="744.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">regions, solids</text>
+</g>
+<g><rect x="500" y="700" width="140" height="58" rx="9" fill="#272B34"/><rect x="500" y="700" width="140" height="58" rx="9" fill="#6EAFFF" fill-opacity="0.09" stroke="#6EAFFF" stroke-width="1.6"/><circle cx="513" cy="713" r="3.5" fill="#6EAFFF"/>
+<text x="570.0" y="734.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">units</text>
+</g>
+<g><rect x="700" y="700" width="170" height="58" rx="9" fill="#272B34"/><rect x="700" y="700" width="170" height="58" rx="9" fill="#B48EF0" fill-opacity="0.09" stroke="#B48EF0" stroke-width="1.6"/><circle cx="713" cy="713" r="3.5" fill="#B48EF0"/>
+<text x="785.0" y="726.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="700" fill="#DEE2E8">kicad</text>
+<text x="785.0" y="744.0" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">KiCad file reader</text>
+</g>
+<rect x="24" y="818" width="14" height="10" rx="3" fill="#949BA8" fill-opacity="0.2" stroke="#949BA8"/><text x="44" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">Launcher</text>
+<rect x="108.4" y="818" width="14" height="10" rx="3" fill="#3A88EE" fill-opacity="0.2" stroke="#3A88EE"/><text x="128.4" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">UI</text>
+<rect x="155.0" y="818" width="14" height="10" rx="3" fill="#E39A4C" fill-opacity="0.2" stroke="#E39A4C"/><text x="175.0" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">MCP</text>
+<rect x="207.9" y="818" width="14" height="10" rx="3" fill="#6FD2A0" fill-opacity="0.2" stroke="#6FD2A0"/><text x="227.9" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">Engine</text>
+<rect x="279.7" y="818" width="14" height="10" rx="3" fill="#F0C06A" fill-opacity="0.2" stroke="#F0C06A"/><text x="299.7" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">Storage</text>
+<rect x="357.79999999999995" y="818" width="14" height="10" rx="3" fill="#6EAFFF" fill-opacity="0.2" stroke="#6EAFFF"/><text x="377.79999999999995" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">Shared library</text>
+<rect x="479.99999999999994" y="818" width="14" height="10" rx="3" fill="#F06E6E" fill-opacity="0.2" stroke="#F06E6E"/><text x="499.99999999999994" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">Transport</text>
+<rect x="570.6999999999999" y="818" width="14" height="10" rx="3" fill="#B48EF0" fill-opacity="0.2" stroke="#B48EF0"/><text x="590.6999999999999" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">Integration</text>
+<line x1="683.9999999999999" y1="823" x2="709.9999999999999" y2="823" stroke="#6FD2A0" stroke-width="2.4"/><text x="715.9999999999999" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">command path</text>
+<line x1="803.5999999999999" y1="823" x2="829.5999999999999" y2="823" stroke="#3A88EE" stroke-width="2.4" stroke-dasharray="7 5"/><text x="835.5999999999999" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">live MCP</text>
+<line x1="897.9999999999999" y1="823" x2="923.9999999999999" y2="823" stroke="#7D8594" stroke-width="2.4" stroke-dasharray="2 4" stroke-linecap="round"/><text x="929.9999999999999" y="827" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#949BA8">desktop build only</text>
+</svg>

@@ -174,7 +174,6 @@ fn the_notes_fixture_keeps_its_texts_and_text_box_and_reports_its_drawings() {
     assert_eq!(
         report,
         [
-            ("global label shapes left out", 1),
             ("multi-line sheet texts imported as one text note per line", 1),
             ("sheet drawings left out", 4),
             ("text boxes imported as text notes without their border", 1),

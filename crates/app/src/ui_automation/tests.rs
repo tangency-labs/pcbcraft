@@ -79,6 +79,25 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// #1030: the View ribbon's Preferences button is a stable live target that opens the
+/// Preferences dialog at the view options, without changing the project.
+#[test]
+fn named_view_preferences_opens_preferences_at_the_view_options() {
+    let mut h = ready();
+    let before = h.state().session.inspect();
+    crate::tests::click(&mut h, "View");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Editors:"})).unwrap();
+    let names = handles["handles"].as_array().unwrap();
+    assert!(names.iter().any(|t| t["name"] == "toolbar:Editors:Preferences" && t["enabled"] == true), "{handles}");
+    assert!(!names.iter().any(|t| t["name"] == "toolbar:Editors:Settings"), "{handles}");
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Editors:Preferences"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(matches!(h.state().dialog, crate::Dialog::Preferences(_)));
+    h.run();
+    h.get_by_label("Follow selection mode");
+    assert_eq!(h.state().session.inspect(), before);
+}
+
 /// The named Home action starts the open job directly.
 #[test]
 fn named_home_open_starts_the_project_picker() {
@@ -269,6 +288,8 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
+    ("variants", |h| h.state_mut().open_variants()),
+    ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
     ("sheet", |h| {
         let app = h.state_mut();
@@ -1738,6 +1759,62 @@ fn named_board_defaults_use_their_existing_validation() {
     assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().values.clearance_nm, 350_000);
     click_handle(&mut h, "button:Cancel");
     h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The optional drill-spacing fields publish named handles, apply through the shared command,
+/// and an emptied field leaves its rule unchecked again.
+#[test]
+fn named_board_defaults_edit_optional_hole_rules() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    // Enable board values, then scroll the drill-spacing rows into view with named input.
+    let scroll = |h: &mut Harness<'_, PcbApp>, over: &str, delta_y: i64| {
+        command(h, "ui.scroll", json!({"window":0,"target":{"handle":over},"delta_x":0,"delta_y":delta_y})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+    };
+    click_handle(&mut h, &builtin);
+    scroll(&mut h, &builtin, -2000);
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:hole_")})).unwrap();
+    let names: Vec<_> = targets["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    assert!(
+        names.contains(&format!("{scope}:hole_to_hole_nm").as_str()) && names.contains(&format!("{scope}:hole_to_copper_nm").as_str()),
+        "{names:?}"
+    );
+    let (hole, copper) = (format!("{scope}:hole_to_hole_nm"), format!("{scope}:hole_to_copper_nm"));
+    replace_named_text(&mut h, &hole, "0.25 mm");
+    replace_named_text(&mut h, &copper, "0.2 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().hole_spacing;
+    assert_eq!((rules.hole_to_hole_nm, rules.hole_to_copper_nm), (Some(250_000), Some(200_000)));
+
+    click_handle(&mut h, &copper);
+    for (key, modifiers) in [("A", json!({"command":true})), ("Backspace", json!({}))] {
+        command(&mut h, "ui.key", json!({"window":0,"key":key,"modifiers":modifiers})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    click_handle(&mut h, "button:Apply board defaults");
+    let rules = h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().hole_spacing;
+    assert_eq!((rules.hole_to_hole_nm, rules.hole_to_copper_nm), (Some(250_000), None));
+    click_handle(&mut h, "button:Cancel");
+    for _ in 0..2 {
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    }
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 

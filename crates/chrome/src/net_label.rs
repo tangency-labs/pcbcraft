@@ -6,10 +6,21 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2, vec2};
 #[derive(Clone, Copy)]
 pub enum Style {
     Local,
-    Global,
+    /// A global tag, outlined for its signal direction when it has one.
+    Global(Option<Shape>),
     /// A vector bus label: local-style text over a heavy bus stub with a width slash. It makes
     /// no contact, so it never shows the open-pin ring.
     Bus,
+}
+
+/// Signal direction drawn by a global label's outline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Input,
+    Output,
+    Bidirectional,
+    TriState,
+    Passive,
 }
 
 /// Optional net-name appearance uses physical screen offsets supplied by the editor.
@@ -124,16 +135,19 @@ fn draw(
             bounds = bounds.union(Rect::from_two_pos(a, b).expand(heavy.width / 2.));
             vec2(4., -10.)
         }
-        Style::Global => {
+        Style::Global(shape) => {
             let width =
                 crate::canvas_text::layout_no_wrap(painter, name.into(), FontId::proportional(Tokens::get().font_label * scale), color).size().x
                     / scale
                     + 14.;
-            let points = [vec2(0., 0.), vec2(7., -9.), vec2(width, -9.), vec2(width, 9.), vec2(7., 9.), vec2(0., 0.)];
-            for pair in points.windows(2) {
+            let tag = global_tag(shape, width);
+            for pair in tag.outline.windows(2) {
                 line(pair[0], pair[1]);
             }
-            vec2(width / 2. + 3., 0.)
+            if let Some([a, b]) = tag.bar {
+                line(a, b);
+            }
+            vec2(tag.middle, 0.)
         }
     };
     if text.is_none_or(|text| text.visible) {
@@ -155,7 +169,7 @@ fn draw(
         let mut shape = egui::epaint::TextShape::new(text_bounds.min, galley, color);
         if let Some(text) = text {
             shape = shape.with_angle_and_anchor(-(text.rotation as f32).to_radians(), align);
-        } else if matches!(style, Style::Global) {
+        } else if matches!(style, Style::Global(_)) {
             let upright = rotation % 180;
             shape = shape.with_angle_and_anchor(-(upright as f32).to_radians(), Align2::CENTER_CENTER);
         }
@@ -171,4 +185,44 @@ fn draw(
         painter.circle_stroke(at, 2.0, stroke);
     }
     Ink { bounds: bounds.expand(3.), name: name_ink }
+}
+
+/// A global tag in unscaled label space: the anchor at the origin, the tag running along +x
+/// to `width` and nine units either side of the axis.
+struct GlobalTag {
+    /// Closed outline, its first point repeated at the end.
+    outline: Vec<Vec2>,
+    /// A tri-state tag's bar across its inner end.
+    bar: Option<[Vec2; 2]>,
+    /// Where the name is centered along the axis.
+    middle: f32,
+}
+
+/// Outline for a global label's shape, every shape within the same `width` so hit bounds and
+/// spacing stay the same. A point at the anchor reads as a signal coming in, a point at the far
+/// end as one going out, both ends as bidirectional and a square tag as passive. An input tag
+/// also has a notched far end, like an arrow's tail, so it differs from the plain tag. Tri-state
+/// adds a bar behind a shallower anchor point of the bidirectional outline. No shape keeps the plain tag pointing at the anchor.
+fn global_tag(shape: Option<Shape>, width: f32) -> GlobalTag {
+    // Shapes shaped at both ends use half-length noses, so the name keeps the same margin.
+    let (n, h, m) = (7., 9., 3.5);
+    let both = vec![vec2(0., 0.), vec2(m, -h), vec2(width - m, -h), vec2(width, 0.), vec2(width - m, h), vec2(m, h), vec2(0., 0.)];
+    let (outline, bar, middle) = match shape {
+        None => (vec![vec2(0., 0.), vec2(n, -h), vec2(width, -h), vec2(width, h), vec2(n, h), vec2(0., 0.)], None, width / 2. + 3.),
+        Some(Shape::Input) => {
+            (vec![vec2(0., 0.), vec2(m, -h), vec2(width, -h), vec2(width - m, 0.), vec2(width, h), vec2(m, h), vec2(0., 0.)], None, width / 2.)
+        }
+        Some(Shape::Output) => {
+            (vec![vec2(0., -h), vec2(width - n, -h), vec2(width, 0.), vec2(width - n, h), vec2(0., h), vec2(0., -h)], None, (width - n) / 2.)
+        }
+        Some(Shape::Bidirectional) => (both, None, width / 2.),
+        Some(Shape::TriState) => {
+            // A shallow anchor chevron keeps the bar clear of the name.
+            let c = h / 4.;
+            let outline = vec![vec2(0., 0.), vec2(c, -h), vec2(width - m, -h), vec2(width, 0.), vec2(width - m, h), vec2(c, h), vec2(0., 0.)];
+            (outline, Some([vec2(c, -h), vec2(c, h)]), width / 2.)
+        }
+        Some(Shape::Passive) => (vec![vec2(0., -h), vec2(width, -h), vec2(width, h), vec2(0., h), vec2(0., -h)], None, width / 2.),
+    };
+    GlobalTag { outline, bar, middle }
 }

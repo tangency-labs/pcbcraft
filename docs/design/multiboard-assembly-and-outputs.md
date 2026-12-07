@@ -204,7 +204,8 @@ current instance is marked **Do not populate**. A historical placement with no
 current instance still uses its accepted reference; the accepted baseline does
 not record population intent. The writer is not included in the fabrication
 archive and does not apply named variants or write manifest entries. It does not
-apply **Exclude from pick-and-place files**; there is no pick-and-place export yet.
+apply **Exclude from pick-and-place files**; the Base
+[placement file](../manufacturing/bom-and-placement.md) does.
 Bare-board fabrication is unchanged.
 
 Use a new export destination or a deliberate replace operation, with failures

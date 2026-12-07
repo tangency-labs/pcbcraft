@@ -80,7 +80,7 @@ pub(super) fn excluded_at(
     let all = crate::selection_filters::Filters::ALL;
     if let Some((kind, ..)) = crate::hierarchy::hit(project, camera, ui.ctx(), canvas, point, all).filter(|(kind, ..)| !kind.allowed(filters)) {
         excluded.push(match kind {
-            crate::hierarchy::Kind::Sheet => "sheets",
+            crate::hierarchy::Kind::Sheet | crate::hierarchy::Kind::SheetPin => "sheets",
             crate::hierarchy::Kind::Label => "labels",
         });
     }

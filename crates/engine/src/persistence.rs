@@ -26,9 +26,9 @@ pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
-    document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path,
-    project_layout_root, project_registered_board_id,
+    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents,
+    decode_documents, document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
+    project_instances_path, project_layout_root, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -567,6 +567,9 @@ impl Encoder {
         }
         if !project.output_recipes().is_empty() {
             return Err("legacy single-file encoding cannot represent output recipes; use split documents or a packed archive".into());
+        }
+        if !project.assembly_variants().is_empty() {
+            return Err("legacy single-file encoding cannot represent assembly variants; use split documents or a packed archive".into());
         }
         if !project.schematic_packages.assignments.is_empty()
             || !project.board.assignments.is_empty()
@@ -1134,6 +1137,7 @@ fn validate_with_hierarchy(
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
         prefer_compact_part_groups: false,

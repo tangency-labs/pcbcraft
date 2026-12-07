@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- The PCBcraft title-bar mark from crates/chrome/src/shell.rs, light theme colors. -->
+  <polygon points="8,15 32,4 56,15 32,26" fill="#2678da"/>
+  <polygon points="8,15 32,26 32,60 8,49" fill="#2678da"/>
+  <polygon points="32,26 56,15 56,49 32,60" fill="#d6e6fa"/>
+  <polyline points="20,44 20,21 33,15 46,21 46,33 33,39 25,35" fill="none" stroke="#262a32" stroke-width="4.32"/>
+  <circle cx="20" cy="44" r="4.16" fill="#262a32"/>
+</svg>

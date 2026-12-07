@@ -1719,3 +1719,39 @@ fn imported_field_visibility_and_text_geometry_survive_native_reopen() {
     assert_eq!(project.net_labels()[0].text.as_ref().unwrap().height_nm, 750_000);
     assert_eq!(encode_documents(project).unwrap(), saved);
 }
+
+/// Each KiCad global label shape becomes the native shape and survives save and reopen; a
+/// local label has none. An unknown shape is placed with the plain outline and reported.
+#[test]
+fn global_label_shapes_import_and_survive_reopen() {
+    use crate::net_labels::Shape;
+    let labels: String = ["input", "output", "bidirectional", "tri_state", "passive", "diamond"]
+        .iter()
+        .enumerate()
+        .map(|(i, shape)| {
+            let y = 20 + 5 * i;
+            format!(r#"(global_label "G_{shape}" (shape {shape}) (at 20 {y} 0) (effects (font (size 1.27 1.27))))"#)
+        })
+        .chain([r#"(label "LOCAL" (at 20 60 0) (effects (font (size 1.27 1.27))))"#.to_owned()])
+        .collect();
+    let imported = import(&file(&labels), "Shapes").unwrap();
+    let notes: Vec<_> = imported.report.notes().collect();
+    assert!(notes.contains(&("global labels with an unknown shape placed with the plain outline", 1)), "{notes:?}");
+    assert!(!notes.iter().any(|(note, _)| note.contains("global label shapes")), "{notes:?}");
+    let saved = encode_documents(imported.project).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    let shapes: Vec<_> = reopened.net_labels().iter().map(|label| (label.name.as_str(), label.shape)).collect();
+    assert_eq!(
+        shapes,
+        [
+            ("G_input", Some(Shape::Input)),
+            ("G_output", Some(Shape::Output)),
+            ("G_bidirectional", Some(Shape::Bidirectional)),
+            ("G_tri_state", Some(Shape::TriState)),
+            ("G_passive", Some(Shape::Passive)),
+            ("G_diamond", None),
+            ("LOCAL", None),
+        ]
+    );
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+}
