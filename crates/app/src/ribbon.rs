@@ -509,7 +509,6 @@ impl PcbApp {
             }
             Action::CleanUp => self.begin_wire_cleanup(),
             Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
-            _ => {}
         }
     }
 }
