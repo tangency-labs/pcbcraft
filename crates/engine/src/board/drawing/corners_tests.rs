@@ -867,7 +867,7 @@ fn downstream_drc_closure_edge_clearance_and_exports_accept_fillet() {
     let fragment = crate::board::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).unwrap();
     let clipboard_text = fragment.to_text().unwrap();
     let parsed_fragment = crate::board::clipboard::BoardFragment::from_text(&clipboard_text).unwrap();
-    assert_eq!(parsed_fragment.counts().3, 1);
+    assert_eq!(parsed_fragment.counts().1, 1);
     assert!(clipboard_text.contains("\"arcs\""), "clipboard export should carry fillet arcs: {clipboard_text}");
 
     // Gerber fabrication output does not yet support curved drawings on this base.
