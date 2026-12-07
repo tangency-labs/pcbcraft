@@ -2056,4 +2056,44 @@ mod tests {
         preferences.select_canvas_scheme("mine").unwrap();
         assert_eq!(preferences.resolved_canvas_scheme(true).background, egui::Color32::BLACK, "the late file stays");
     }
+
+    /// Cancel the open Preferences window in `app` as its Cancel button does.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_open_window(app: &mut crate::PcbApp) {
+        let crate::Dialog::Preferences(window) = &app.dialog else { panic!("Preferences is open") };
+        cancel(&window.kept, &mut app.preferences);
+    }
+
+    /// A scheme `app.set_preferences` saves while Preferences is open stays after Cancel with the
+    /// colours that call gave it; a later colour edit goes back.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancel_keeps_a_scheme_the_command_saves_but_undoes_later_edits() {
+        let ctx = egui::Context::default();
+        let mut app = crate::PcbApp::default();
+        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone()));
+        let save = serde_json::json!({"canvas_scheme_save": "Bench", "canvas_scheme_colors": {"background": "#112233"}});
+        app.run_window_command(&ctx, "app.set_preferences", &save).unwrap();
+        let edit = serde_json::json!({"canvas_scheme_colors": {"background": "#ffffff"}});
+        app.run_window_command(&ctx, "app.set_preferences", &edit).unwrap();
+        cancel_open_window(&mut app);
+        app.preferences.select_canvas_scheme("bench").unwrap();
+        assert_eq!(app.preferences.resolved_canvas_scheme(true).background, egui::Color32::from_rgb(0x11, 0x22, 0x33));
+    }
+
+    /// A saved scheme `app.set_preferences` replaces while Preferences is open keeps the
+    /// replacement's colours after Cancel instead of the ones the window opened with.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancel_keeps_a_scheme_the_command_replaces() {
+        let ctx = egui::Context::default();
+        let mut app = crate::PcbApp::default();
+        app.preferences.import_canvas_scheme(MINE).unwrap();
+        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone()));
+        let replace = serde_json::json!({"canvas_scheme_import": MINE.replace("#fafaf0", "#000000")});
+        app.run_window_command(&ctx, "app.set_preferences", &replace).unwrap();
+        cancel_open_window(&mut app);
+        assert_eq!(app.preferences.canvas_scheme_id(), "mine");
+        assert_eq!(app.preferences.resolved_canvas_scheme(true).background, egui::Color32::BLACK);
+    }
 }

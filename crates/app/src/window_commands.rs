@@ -1787,7 +1787,14 @@ mod live {
     /// `canvas_scheme_colors` on the scheme in use; any refusal refuses the whole change.
     /// Saving a followed scheme copies the one the interface base after `theme` picks, for a
     /// desktop or browser reporting `system` as its theme.
-    fn updated_preferences_in(mut preferences: Preferences, params: &Value, system: Option<egui::Theme>) -> Result<Preferences, String> {
+    /// Also returns the IDs of the saved schemes `canvas_scheme_import` and `canvas_scheme_save`
+    /// created or replaced, so an open Preferences window's Cancel can keep them as this call
+    /// left them.
+    fn updated_preferences_in(
+        mut preferences: Preferences,
+        params: &Value,
+        system: Option<egui::Theme>,
+    ) -> Result<(Preferences, Vec<String>), String> {
         let text = |key: &str| params.get(key).and_then(Value::as_str);
         let number = |key: &str| params.get(key).and_then(Value::as_u64);
         if let Some(theme) = text("theme") {
@@ -1806,15 +1813,16 @@ mod live {
             Some(Value::Null) => preferences.theme_file = None,
             _ => {}
         }
+        let mut kept_schemes = Vec::new();
         if let Some(file) = text("canvas_scheme_import") {
-            preferences.import_canvas_scheme(file)?;
+            kept_schemes.push(preferences.import_canvas_scheme(file)?);
         }
         if let Some(id) = text("canvas_scheme") {
             preferences.select_canvas_scheme(id)?;
         }
         if let Some(name) = text("canvas_scheme_save") {
             let dark = preferences.is_dark(system);
-            preferences.save_canvas_scheme(name, dark)?;
+            kept_schemes.push(preferences.save_canvas_scheme(name, dark)?);
         }
         if let Some(id) = text("canvas_scheme_remove") {
             preferences.remove_canvas_scheme(id)?;
@@ -1902,13 +1910,13 @@ mod live {
         if let Some(minutes) = params.get("save_to_project_minutes").and_then(interval_minutes) {
             preferences.save_to_project_minutes = minutes;
         }
-        Ok(preferences)
+        Ok((preferences, kept_schemes))
     }
 
     /// [`updated_preferences_in`] with no answer from the system, which reads as dark.
     #[cfg(test)]
     fn updated_preferences(preferences: Preferences, params: &Value) -> Result<Preferences, String> {
-        updated_preferences_in(preferences, params, None)
+        updated_preferences_in(preferences, params, None).map(|(preferences, _)| preferences)
     }
 
     /// Name the view's unfinished gesture, if any.
@@ -2639,7 +2647,15 @@ mod live {
                 }
                 ("app.set_preferences", _, _) => {
                     let libraries = self.library_preferences.updated(params)?;
-                    self.preferences = updated_preferences_in(self.preferences.clone(), params, ctx.system_theme())?;
+                    let (preferences, kept_schemes) = updated_preferences_in(self.preferences.clone(), params, ctx.system_theme())?;
+                    self.preferences = preferences;
+                    // As with a scheme saved or imported in Preferences, an open window's Cancel
+                    // keeps one this command created or replaced and undoes only later edits.
+                    if let Some(window) = self.dialog.preferences_window() {
+                        for id in &kept_schemes {
+                            window.keep_scheme_for_cancel(&self.preferences, id);
+                        }
+                    }
                     self.library_preferences = libraries;
                     self.sync_library_preferences();
                     // Live MCP runs after this frame's style sync, so apply a theme change now
