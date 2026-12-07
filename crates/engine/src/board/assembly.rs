@@ -75,7 +75,7 @@ impl Session {
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
         let project = view.project();
-        let variant = project.selected_variant(params, target.board)?;
+        let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
         let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
         let files = Tables::new(project, origin, variant)?.files(&stem);

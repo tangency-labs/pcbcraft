@@ -3576,7 +3576,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "variant",
                 required: false,
-                summary: "Assembly variant UUID from pcb.inspect_variants; absent or null exports Base",
+                summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
                 kind: ParamKind::VariantSelection,
             },
         ],
@@ -3584,9 +3584,8 @@ const CATALOG: &[Command] = &[
     Command {
         id: CREATE_VARIANT,
         title: "Create Assembly Variant",
-        summary: "Create a named assembly variant. It is one undo step on the board. It starts with no choices, so every part follows Base do-not-populate until pcb.set_variant_population changes it. Names are 1-80 characters, unique on the board without regard to case, and never Base. A board keeps at most 128 variants.",
+        summary: "Create a named assembly variant. It is one undo step on the project; no board is needed. It starts with no choices, so every part follows Base do-not-populate until project.set_variant_population changes it. Names are 1-80 characters, unique in the project without regard to case, and never Base. A project keeps at most 128 variants.",
         params: &[
-            BOARD,
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "variant", required: true, summary: "A new stable variant UUID chosen by the caller", kind: ParamKind::VariantId },
             Param { name: "name", required: true, summary: "Variant name, used in its export file names", kind: ParamKind::Name },
@@ -3598,7 +3597,7 @@ const CATALOG: &[Command] = &[
         summary: "Rename an assembly variant. It is one undo step; its choices and identity are unchanged.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
-            Param { name: "variant", required: true, summary: "Variant UUID from pcb.inspect_variants", kind: ParamKind::VariantId },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
             Param { name: "name", required: true, summary: "New variant name", kind: ParamKind::Name },
         ],
     },
@@ -3608,7 +3607,7 @@ const CATALOG: &[Command] = &[
         summary: "Set which listed parts a variant fits. One undo step: true fits a part, false leaves it off, null clears the choice so the part follows Base do-not-populate again. A choice for a deleted part is kept as stale and can only be cleared. Base do-not-populate, the board and connectivity are not changed.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
-            Param { name: "variant", required: true, summary: "Variant UUID from pcb.inspect_variants", kind: ParamKind::VariantId },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
             Param {
                 name: "population",
                 required: true,
@@ -3623,14 +3622,14 @@ const CATALOG: &[Command] = &[
         summary: "Delete an assembly variant. Its choices go with it, in one undo step.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
-            Param { name: "variant", required: true, summary: "Variant UUID from pcb.inspect_variants", kind: ParamKind::VariantId },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
         ],
     },
     Command {
         id: INSPECT_VARIANTS,
         title: "Inspect Assembly Variants",
-        summary: "List a board's assembly variants. Edits nothing. Each has its ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export.",
-        params: &[BOARD],
+        summary: "List the project's assembly variants. Edits nothing. Each has its ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export.",
+        params: &[],
     },
     Command {
         id: EXPORT_FABRICATION,
@@ -5163,7 +5162,7 @@ impl Session {
         }
         if id == INSPECT_VARIANTS {
             self.validate_project_command(id, params)?;
-            return self.inspect_variants(params);
+            return self.inspect_variants();
         }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
@@ -5597,20 +5596,8 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry = id.starts_with("pcb.")
-            && !matches!(
-                id,
-                INSPECT_LAYER_GROUPS
-                    | SET_OUTPUT_RECIPE
-                    | CHECK_ASSEMBLY
-                    | EXPORT_FABRICATION
-                    | EXPORT_ASSEMBLY
-                    | CREATE_VARIANT
-                    | RENAME_VARIANT
-                    | SET_VARIANT_POPULATION
-                    | DELETE_VARIANT
-                    | INSPECT_VARIANTS
-            );
+        let check_copper_geometry =
+            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY);
         if check_copper_geometry
             && !matches!(
                 id,
@@ -6081,7 +6068,7 @@ impl Session {
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
             CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,
             INSPECT_VARIANTS => {
-                self.inspect_variants(params)?;
+                self.inspect_variants()?;
             }
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),

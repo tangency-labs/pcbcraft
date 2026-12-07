@@ -45,11 +45,10 @@ impl PcbApp {
         }
     }
 
-    /// The board's variants as (ID, name), in stored order.
+    /// The project's variants as (ID, name), in stored order; none without a board to export.
     fn bom_variants(&self) -> Vec<(String, String)> {
-        let (Some(project), Some(board)) = (self.session.project(), self.bom_board()) else { return Vec::new() };
-        let variants = project.assembly_variants().iter().filter(|variant| variant.board == board.board);
-        variants.map(|variant| (variant.id.to_string(), variant.name.clone())).collect()
+        let (Some(project), Some(_)) = (self.session.project(), self.bom_board()) else { return Vec::new() };
+        project.assembly_variants().iter().map(|variant| (variant.id.to_string(), variant.name.clone())).collect()
     }
 
     /// Ask for the build when the board has variants; otherwise capture Base and start the save,

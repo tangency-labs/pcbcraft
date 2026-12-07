@@ -72,11 +72,13 @@ coordinate `-5.0000` or `-.5`, keeps its sign and is not prefixed.
 
 ## Assembly variants
 
-A variant is a named build of the board, such as a Lite build without the radio.
+A variant is a named build of the project, such as a Lite build without the radio.
+Variants belong to the project, not to a board, so they can be made on a schematic
+with no board yet, and every board export reads the same ones.
 It records, part by part, whether that build fits the part. A part the variant
 does not name follows Base, its **Do not populate** attribute. A variant never
 changes the Base attributes: Base stays the default, and exporting Base gives the
-same files with or without variants. A board keeps at most 128 variants, and their
+same files with or without variants. A project keeps at most 128 variants, and their
 names are unique without regard to case; `Base` is reserved.
 
 **Analyze → Reports → Variants**, in both design workspaces, opens a table with one
@@ -86,7 +88,7 @@ variant** or **Rename variant**, or **Delete variant**. Select rows (Shift and
 Ctrl/Command select several) and choose **Mark fitted**, **Mark not fitted** or
 **Follow Base**. Each of these that changes the project is one undo step.
 
-When the board has variants, **BOM** first asks which build to export, with Base
+When the project has variants, **BOM** first asks which build to export, with Base
 chosen. In a variant export, a part the variant does not fit is handled as a
 do-not-populate part in the table above: marked in the per-part BOM, left out of
 the grouped BOM and the placement file. A part it fits is exported as fitted, even
@@ -122,14 +124,14 @@ read-only sessions may run it, and `inspect: false` keeps the result.
 
 | Command | Does |
 | --- | --- |
-| `pcb.create_variant` | Adds an empty variant with the given `variant` ID and `name` to the board (optional `board`) |
-| `pcb.rename_variant` | Renames `variant` to `name` |
-| `pcb.set_variant_population` | Sets `population`, an object of component ID to `true` (fitted), `false` (not fitted) or `null` (follow Base); other parts keep their choice |
-| `pcb.delete_variant` | Deletes `variant` |
-| `pcb.inspect_variants` | Lists the board's variants with their choices, each part's reference and the `stale` choices for deleted parts |
+| `project.create_variant` | Adds an empty variant with the given `variant` ID and `name` to the project |
+| `project.rename_variant` | Renames `variant` to `name` |
+| `project.set_variant_population` | Sets `population`, an object of component ID to `true` (fitted), `false` (not fitted) or `null` (follow Base); other parts keep their choice |
+| `project.delete_variant` | Deletes `variant` |
+| `project.inspect_variants` | Lists the project's variants with their explicit choices only, each with the part's reference (null for a deleted part, whose choice is also listed in `stale`); parts that follow Base are not listed, so a new variant has an empty `population` |
 
-The four edits take `expected_revision`. Each edit that changes the project is one undo
-step; renaming a variant to its own name, or setting the choices it already has, changes
-nothing and adds no step.
-`pcb.inspect_variants` is a read command. A choice can only be set for a part that
+The four edits take `expected_revision`; none needs a board. Each edit that changes
+the project is one undo step; renaming a variant to its own name, or setting the
+choices it already has, changes nothing and adds no step.
+`project.inspect_variants` is a read command. A choice can only be set for a part that
 exists; a stale one can only be cleared with `null`.

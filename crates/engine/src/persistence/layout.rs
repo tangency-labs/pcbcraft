@@ -84,13 +84,13 @@ pub(crate) fn is_instances_path(path: &str) -> bool {
     path.strip_suffix("instances.json").is_some_and(|prefix| is_board_path(&format!("{prefix}board.json")))
 }
 
-/// Classify portable variant document paths, `<board folder>/variants/<uuid>.json`, without
-/// granting ownership: only variants registered in the entry point are read.
+/// Classify portable variant document paths, `variants/<uuid>.json` beside the entry point,
+/// without granting ownership: only variants registered in the entry point are read.
 pub(crate) fn is_variant_path(path: &str) -> bool {
-    path.rsplit_once("/variants/").is_some_and(|(folder, name)| {
-        is_board_path(&format!("{folder}/board.json"))
-            && name.strip_suffix(".json").and_then(|id| Uuid::parse_str(id).ok()).is_some_and(|id| format!("{id}.json") == name)
-    })
+    path.strip_prefix("variants/")
+        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .is_some_and(|id| path == format!("variants/{id}.json"))
 }
 
 impl Project {

@@ -27,9 +27,9 @@
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
   pick-and-place and board exclusions. The export is refused until Update PCB has applied
   pending removals and package or pad-map changes.
-- **Assembly variants** from **Analyze → Reports → Variants** and the `pcb.*_variant` commands:
-  up to 128 named builds per board, each choosing fitted or not fitted per part over Base,
-  exported from the same BOM tool. See
+- **Assembly variants** from **Analyze → Reports → Variants** and the `project.*_variant`
+  commands: up to 128 named builds per project, no board needed, each choosing fitted or not
+  fitted per part over Base, exported from the same BOM tool. See
   [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin

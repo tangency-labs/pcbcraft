@@ -57,7 +57,7 @@ fn each_variant_edit_is_one_undo_step() {
     assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
     assert_eq!(listed[0]["id"], json!(LITE));
     assert_eq!(listed[0]["name"], "Lite build");
-    assert_eq!(listed[0]["board"], json!(f.s.project().unwrap().board_target().unwrap().board));
+    assert!(listed[0].get("board").is_none(), "variants belong to the project: {listed}");
     assert_eq!(listed[0]["population"], json!([{"component":r1,"reference":"R1","fitted":false}]));
     assert_eq!(listed[0]["stale"], json!([]));
     apply(&mut f.s, DELETE_VARIANT, json!({"variant":LITE}));
@@ -71,7 +71,7 @@ fn each_variant_edit_is_one_undo_step() {
     assert_eq!(inspect(&mut f.s)[0]["population"][0]["component"], json!(r1));
 }
 
-/// Names are trimmed text of 1-80 characters, unique per board without case, and never Base.
+/// Names are trimmed text of 1-80 characters, unique in the project without case, and never Base.
 /// An edit prepared against an older revision is refused.
 #[test]
 fn variant_names_and_revisions_are_checked() {
@@ -93,7 +93,7 @@ fn variant_names_and_revisions_are_checked() {
     assert_eq!(inspect(&mut f.s)[0]["name"], "LITE");
 }
 
-/// A board holds at most MAX_VARIANTS variants.
+/// A project holds at most MAX_VARIANTS variants.
 #[test]
 fn variant_count_is_capped() {
     let mut f = valued();
@@ -104,7 +104,7 @@ fn variant_count_is_capped() {
     assert!(error.to_string().contains(&MAX_VARIANTS.to_string()), "{error}");
 }
 
-/// Two variants of one board give different BOM and placement files from the same geometry.
+/// Two variants of one project give different BOM and placement files from the same geometry.
 /// A variant's choice overrides Base DNP in both directions, Base DNP itself is never edited,
 /// and the files are named after the variant.
 #[test]
@@ -216,7 +216,7 @@ fn unknown_variants_and_components_are_refused() {
 }
 
 /// Projects without variants keep the project/68 bytes they had. A variant writes project/69,
-/// registers its UUID and stores its own document in the board folder; folder documents and
+/// registers its UUID and stores its own document in the project's variants folder; folder documents and
 /// the packed archive reopen to the same variants, and deleting the last one restores the
 /// earlier bytes.
 #[test]
@@ -230,11 +230,11 @@ fn variants_save_and_reopen_and_leave_other_projects_unchanged() {
     let saved = encode_documents(f.s.snapshot().unwrap()).unwrap();
     let entry = String::from_utf8_lossy(&saved["project.json"]).into_owned();
     assert!(entry.contains("\"pcbcraft-project/69\"") && entry.contains(&format!("\"assembly_variants\": [\"{LITE}\"]")), "{entry}");
-    let path = saved.keys().find(|path| path.ends_with(&format!("/variants/{LITE}.json"))).cloned().unwrap();
-    assert!(path.starts_with("boards/"), "{path}");
+    let path = format!("variants/{LITE}.json");
+    assert!(saved.contains_key(&path), "{:?}", saved.keys().collect::<Vec<_>>());
     let document = String::from_utf8_lossy(&saved[&path]).into_owned();
     assert!(document.contains("\"pcbcraft-variant/1\"") && document.contains("\"Lite\""), "{document}");
-    assert_eq!(saved.iter().filter(|(path, _)| !path.contains("/variants/") && *path != "project.json").count(), before.len() - 1);
+    assert_eq!(saved.iter().filter(|(path, _)| !path.starts_with("variants/") && *path != "project.json").count(), before.len() - 1);
     for (path, bytes) in &before {
         if path != "project.json" {
             assert_eq!(saved.get(path), Some(bytes), "{path} changed");
@@ -263,7 +263,7 @@ fn inconsistent_variant_storage_is_refused() {
     let before = encode_documents(f.s.snapshot().unwrap()).unwrap();
     create(&mut f.s, LITE, "Lite");
     let saved = encode_documents(f.s.snapshot().unwrap()).unwrap();
-    let path = saved.keys().find(|path| path.contains("/variants/")).cloned().unwrap();
+    let path = saved.keys().find(|path| path.starts_with("variants/")).cloned().unwrap();
 
     let mut missing = saved.clone();
     missing.remove(&path);

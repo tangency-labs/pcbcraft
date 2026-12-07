@@ -1,6 +1,6 @@
-//! Assembly variants from Analyze > Reports: create, rename and delete a board's named builds,
-//! and choose per part whether a build fits it, through the engine's variant commands. Every
-//! edit is one undo step and leaves the Base DNP flags alone.
+//! Assembly variants from Analyze > Reports: create, rename and delete the project's named
+//! builds, and choose per part whether a build fits it, through the engine's variant commands.
+//! No board is needed. Every edit is one undo step and leaves the Base DNP flags alone.
 use crate::{Dialog, PcbApp};
 use pcbcraft_chrome::{
     controls,
@@ -32,9 +32,9 @@ fn fitted(value: bool) -> &'static str {
 }
 
 impl PcbApp {
-    /// Whether the Variants table can open: a board exists and variants can be edited now.
+    /// Whether the Variants table can open: a project is open, with or without a board.
     pub(super) fn variants_enabled(&self) -> bool {
-        self.bom_board().is_some() && self.session.available(CREATE_VARIANT)
+        self.session.available(CREATE_VARIANT)
     }
 
     /// The Variants tool of the PCB Analyze tab, matching the schematic ribbon's.
@@ -50,9 +50,9 @@ impl PcbApp {
         }
     }
 
-    /// Open the table on the board a BOM describes.
+    /// Open the table on the project's variants.
     pub(super) fn open_variants(&mut self) {
-        if self.bom_board().is_some() {
+        if self.variants_enabled() {
             self.dialog = Dialog::Variants(Box::default());
         }
     }
@@ -67,8 +67,8 @@ impl PcbApp {
 
     /// Draw the table: one row per part with its Base and variant population, and the edits.
     pub(super) fn variants_dialog(&mut self, ctx: &egui::Context, mut table: Box<Table>) {
-        let (Some(project), Some(board)) = (self.session.snapshot(), self.bom_board()) else { return };
-        let variants: Vec<_> = project.assembly_variants().iter().filter(|variant| variant.board == board.board).collect();
+        let Some(project) = self.session.snapshot() else { return };
+        let variants: Vec<_> = project.assembly_variants().iter().collect();
         if !variants.iter().any(|variant| variant.id.to_string() == table.variant) {
             table.variant = variants.first().map(|variant| variant.id.to_string()).unwrap_or_default();
         }
@@ -104,7 +104,7 @@ impl PcbApp {
         let (mut population, mut clicked) = (None, None);
         let closing = shell::dialog_width(ctx, "variants", "Assembly variants", 720., |ui| {
             if options.is_empty() {
-                ui.label("This board has no variants yet. Every export uses Base.");
+                ui.label("This project has no variants yet. Every BOM uses Base.");
             } else {
                 properties::choice(ui, "Variant", "variants_choice", &mut table.variant, &options);
             }
@@ -155,7 +155,7 @@ impl PcbApp {
         let name = table.name.trim().to_owned();
         if create {
             match new_id() {
-                Ok(id) if self.edit_variant(&mut table.error, CREATE_VARIANT, json!({"board": board.board, "variant": id, "name": name})) => {
+                Ok(id) if self.edit_variant(&mut table.error, CREATE_VARIANT, json!({"variant": id, "name": name})) => {
                     table.variant = id;
                     table.name.clear();
                 }

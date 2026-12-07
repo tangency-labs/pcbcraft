@@ -1,4 +1,6 @@
-//! Named assembly variants of one board: which parts each build fits.
+//! Named assembly variants of the project: which parts each build fits. Variants belong to the
+//! project, not to a board, so they work on a schematic with no board yet; every BOM of the
+//! project and the board's assembly export read the same variants.
 //!
 //! A variant stores sparse fitted / not-fitted choices keyed by the stable component identity
 //! (`component-N`), so a choice follows the part through reference renames and covers every unit
@@ -13,29 +15,27 @@ use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 /// Create a named variant of a board with no choices yet.
-pub const CREATE_VARIANT: &str = "pcb.create_variant";
+pub const CREATE_VARIANT: &str = "project.create_variant";
 /// Rename a variant.
-pub const RENAME_VARIANT: &str = "pcb.rename_variant";
+pub const RENAME_VARIANT: &str = "project.rename_variant";
 /// Set, change or clear the fitted choice of one or more parts in a variant.
-pub const SET_VARIANT_POPULATION: &str = "pcb.set_variant_population";
+pub const SET_VARIANT_POPULATION: &str = "project.set_variant_population";
 /// Delete a variant.
-pub const DELETE_VARIANT: &str = "pcb.delete_variant";
-/// List a board's variants with their choices and stale references.
-pub const INSPECT_VARIANTS: &str = "pcb.inspect_variants";
-/// The most variants one board keeps.
+pub const DELETE_VARIANT: &str = "project.delete_variant";
+/// List the project's variants with their choices and stale references.
+pub const INSPECT_VARIANTS: &str = "project.inspect_variants";
+/// The most variants one project keeps.
 pub const MAX_VARIANTS: usize = 128;
 /// The longest variant name, in characters.
 pub const MAX_NAME: usize = 80;
 /// The native document format of one variant.
 pub(crate) const FORMAT: &str = "pcbcraft-variant/1";
 
-/// One named variant of a board.
+/// One named variant of the project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Stable identity, independent of the name and the storage path.
     pub id: Uuid,
-    /// The registered board the variant belongs to.
-    pub board: Uuid,
     pub name: String,
     /// Fitted (`true`) or not fitted (`false`) by component ordinal; absent follows Base.
     pub population: BTreeMap<u64, bool>,
@@ -61,12 +61,8 @@ impl Variant {
     /// changed choice changes one line.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
         let text = |value: &str| serde_json::to_string(value).map_err(|error| error.to_string());
-        let mut bytes = format!(
-            "{{\n  \"format\": \"{FORMAT}\",\n  \"id\": \"{}\",\n  \"board\": \"{}\",\n  \"name\": {},\n  \"population\": [",
-            self.id,
-            self.board,
-            text(&self.name)?
-        );
+        let mut bytes =
+            format!("{{\n  \"format\": \"{FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n  \"population\": [", self.id, text(&self.name)?);
         for (index, (ordinal, fitted)) in self.population.iter().enumerate() {
             let comma = if index == 0 { "" } else { "," };
             bytes.push_str(&format!("{comma}\n    {{\"component\": \"{}\", \"fitted\": {fitted}}}", component_id(*ordinal)));
@@ -88,7 +84,6 @@ impl Variant {
         struct Document {
             format: String,
             id: Uuid,
-            board: Uuid,
             name: String,
             population: Vec<Choice>,
         }
@@ -96,8 +91,8 @@ impl Variant {
         if document.format != FORMAT {
             return Err(format!("unsupported variant format {}; this version reads {FORMAT}", document.format));
         }
-        if document.id.is_nil() || document.board.is_nil() {
-            return Err("a variant needs non-nil id and board UUIDs".into());
+        if document.id.is_nil() {
+            return Err("a variant needs a non-nil id".into());
         }
         check_name(&document.name)?;
         let mut population = BTreeMap::new();
@@ -107,7 +102,7 @@ impl Variant {
                 return Err(format!("{}: listed twice", choice.component));
             }
         }
-        Ok(Self { id: document.id, board: document.board, name: document.name, population })
+        Ok(Self { id: document.id, name: document.name, population })
     }
 }
 
@@ -133,15 +128,15 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Check a native variant set against its registered board: bounded, distinct IDs and names.
-pub(crate) fn validate(variants: &[Variant], board: Option<Uuid>) -> Result<(), String> {
+/// Check a native variant set: bounded, sorted distinct IDs and distinct names.
+pub(crate) fn validate(variants: &[Variant]) -> Result<(), String> {
     if variants.len() > MAX_VARIANTS {
-        return Err(format!("A board keeps at most {MAX_VARIANTS} assembly variants."));
+        return Err(format!("A project keeps at most {MAX_VARIANTS} assembly variants."));
     }
     let mut names = std::collections::BTreeSet::new();
     for (index, variant) in variants.iter().enumerate() {
-        if Some(variant.board) != board || index > 0 && variants[index - 1].id >= variant.id {
-            return Err("Assembly variants need distinct IDs and must belong to the registered board.".into());
+        if index > 0 && variants[index - 1].id >= variant.id {
+            return Err("Assembly variants need distinct IDs.".into());
         }
         if !names.insert(variant.name.to_lowercase()) {
             return Err(format!("Two assembly variants are named {}.", variant.name));
@@ -151,17 +146,17 @@ pub(crate) fn validate(variants: &[Variant], board: Option<Uuid>) -> Result<(), 
 }
 
 impl Project {
-    /// Authored assembly variants of every board, sorted by stable variant ID.
+    /// Authored assembly variants, sorted by stable variant ID.
     pub fn assembly_variants(&self) -> &[Variant] {
         &self.assembly_variants
     }
 
-    /// The variant `params["variant"]` selects for `board`: none for an absent or null value
-    /// (Base). An unknown variant, another board's, or one with stale choices is refused.
-    pub(crate) fn selected_variant(&self, params: &Value, board: Uuid) -> Result<Option<&Variant>, CommandError> {
+    /// The variant `params["variant"]` selects: none for an absent or null value (Base). An
+    /// unknown variant or one with stale choices is refused.
+    pub(crate) fn selected_variant(&self, params: &Value) -> Result<Option<&Variant>, CommandError> {
         let Some(value) = params.get("variant").filter(|value| !value.is_null()) else { return Ok(None) };
         let id = variant_id(value)?;
-        let variant = self.assembly_variants.iter().find(|variant| variant.id == id && variant.board == board).ok_or_else(|| missing(id))?;
+        let variant = self.assembly_variants.iter().find(|variant| variant.id == id).ok_or_else(|| missing(id))?;
         let stale = variant.stale(self);
         if !stale.is_empty() {
             return Err(CommandError::Unavailable(format!(
@@ -183,13 +178,13 @@ fn variant_id(value: &Value) -> Result<Uuid, CommandError> {
 }
 
 fn missing(id: Uuid) -> CommandError {
-    CommandError::InvalidParams(format!("There is no assembly variant {id} on this board."))
+    CommandError::InvalidParams(format!("There is no assembly variant {id} in this project."))
 }
 
 impl Session {
     /// Create, rename, repopulate or delete one variant at the supplied revision, as one undo
-    /// step. A refusal or a no-op publishes nothing. The first variant adopts the native board
-    /// folder and sheet occurrences in the same step, so the project saves and reopens with it.
+    /// step. A refusal or a no-op publishes nothing. The first variant adopts the native folder
+    /// layout and sheet occurrences in the same step, so the project saves and reopens with it.
     pub(crate) fn edit_variant(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -197,27 +192,26 @@ impl Session {
         let mut candidate = project.clone();
         let variants = Arc::make_mut(&mut candidate.assembly_variants);
         let found = variants.binary_search_by_key(&id, |variant| variant.id);
-        let name = |variants: &[Variant], board: Uuid, own: Option<Uuid>| -> Result<String, CommandError> {
+        let name = |variants: &[Variant], own: Option<Uuid>| -> Result<String, CommandError> {
             let name = params["name"].as_str().unwrap_or_default();
             check_name(name).map_err(CommandError::InvalidParams)?;
-            if variants.iter().any(|other| other.board == board && Some(other.id) != own && other.name.to_lowercase() == name.to_lowercase()) {
-                return Err(CommandError::InvalidParams(format!("A variant named {name} already exists on this board.")));
+            if variants.iter().any(|other| Some(other.id) != own && other.name.to_lowercase() == name.to_lowercase()) {
+                return Err(CommandError::InvalidParams(format!("A variant named {name} already exists in this project.")));
             }
             Ok(name.to_owned())
         };
         match (command, found) {
             (CREATE_VARIANT, Ok(_)) => return Err(CommandError::InvalidParams(format!("An assembly variant {id} already exists."))),
             (CREATE_VARIANT, Err(index)) => {
-                let board = project.resolve_board(params.get("board").and_then(Value::as_str))?.board;
-                if variants.iter().filter(|variant| variant.board == board).count() >= MAX_VARIANTS {
-                    return Err(CommandError::CapExceeded(format!("A board keeps at most {MAX_VARIANTS} assembly variants.")));
+                if variants.len() >= MAX_VARIANTS {
+                    return Err(CommandError::CapExceeded(format!("A project keeps at most {MAX_VARIANTS} assembly variants.")));
                 }
-                let name = name(variants, board, None)?;
-                variants.insert(index, Variant { id, board, name, population: BTreeMap::new() });
+                let name = name(variants, None)?;
+                variants.insert(index, Variant { id, name, population: BTreeMap::new() });
             }
             (_, Err(_)) => return Err(missing(id)),
             (RENAME_VARIANT, Ok(index)) => {
-                let name = name(variants, variants[index].board, Some(id))?;
+                let name = name(variants, Some(id))?;
                 if variants[index].name == name {
                     return Ok(());
                 }
@@ -243,15 +237,13 @@ impl Session {
         self.change(candidate)
     }
 
-    /// List the addressed board's variants: each choice with the part's current reference
-    /// (null when stale) and the stale component IDs.
-    pub(crate) fn inspect_variants(&self, params: &Value) -> Result<Value, CommandError> {
+    /// List the project's variants: each choice with the part's current reference (null when
+    /// stale) and the stale component IDs.
+    pub(crate) fn inspect_variants(&self) -> Result<Value, CommandError> {
         let project = self.open_project()?;
-        let board = project.resolve_board(params.get("board").and_then(Value::as_str))?.board;
         let variants: Vec<_> = project
             .assembly_variants
             .iter()
-            .filter(|variant| variant.board == board)
             .map(|variant| {
                 let population: Vec<_> = variant
                     .population
@@ -261,7 +253,7 @@ impl Session {
                         json!({"component": component_id(*ordinal), "reference": reference, "fitted": fitted})
                     })
                     .collect();
-                json!({"id": variant.id, "board": variant.board, "name": variant.name, "population": population, "stale": variant.stale(project)})
+                json!({"id": variant.id, "name": variant.name, "population": population, "stale": variant.stale(project)})
             })
             .collect();
         Ok(json!({"revision": self.revision, "variants": variants}))

@@ -357,7 +357,7 @@ enum Dialog {
     KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
-    /// A board's named assembly variants and the parts each one fits.
+    /// The project's named assembly variants and the parts each one fits.
     Variants(Box<assembly_variants::Table>),
     /// The build a BOM export describes: Base (empty) or a variant ID.
     BomExport(String),
