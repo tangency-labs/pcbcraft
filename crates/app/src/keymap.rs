@@ -2469,7 +2469,8 @@ mod tests {
         assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_ADD_TEXT, true, false, &[]));
 
         assert_eq!(km.bind(VIEW_PAN_MODE, "E", true), Ok(()));
-        let repeated = egui::Event::Key { key: egui::Key::E, physical_key: Some(egui::Key::E), pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        let repeated =
+            egui::Event::Key { key: egui::Key::E, physical_key: Some(egui::Key::E), pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
         let mut input = input_with(vec![repeated]);
         assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, false), Some((0, true)));
         assert!(input.events.is_empty(), "a matched non-modifier key is removed");

@@ -3568,7 +3568,12 @@ impl PcbApp {
             self.views.active.nav_toggle.clear();
             return;
         }
-        if !matches!(self.dialog, Dialog::None | Dialog::CommandSearch(_)) {
+        // Command Search (native only) leaves the modes as they are; any other dialog ends them.
+        #[cfg(not(target_arch = "wasm32"))]
+        let keeps_modes = matches!(self.dialog, Dialog::None | Dialog::CommandSearch(_));
+        #[cfg(target_arch = "wasm32")]
+        let keeps_modes = matches!(self.dialog, Dialog::None);
+        if !keeps_modes {
             for view in self.views.all_mut() {
                 view.nav_toggle.clear();
             }
