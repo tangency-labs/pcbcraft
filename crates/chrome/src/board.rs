@@ -158,6 +158,19 @@ pub fn non_plated_slot(p: &Painter, ends: [Pos2; 2], radius: f32, selected: bool
     p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), s.non_plated_hole, Stroke::new(1., ink)));
 }
 
+/// Paint a pad's plated drill or slot on its own, as a board thumbnail does: the outline of
+/// [`non_plated_slot`] (a circle when the ends meet) filled with the scheme's plated hole colour,
+/// as the board canvas fills plated pad openings.
+pub fn plated_slot_opening(p: &Painter, ends: [Pos2; 2], radius: f32) {
+    let s = canvas_scheme::active();
+    let edge = Stroke::new(1., s.text);
+    if ends[0] == ends[1] {
+        p.circle(ends[0], radius, s.plated_hole, edge);
+    } else {
+        p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), s.plated_hole, edge));
+    }
+}
+
 /// Paint a through via: a round pad of `radius` with its drill hole, never smaller than a dot.
 /// Selection lightens through-hole copper without an accent ring. Net focus takes precedence
 /// over selection, matching pads; the placement preview retains its separate ghost color.

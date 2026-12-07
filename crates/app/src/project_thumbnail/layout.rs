@@ -92,6 +92,8 @@ struct Opening {
     ends: [Pos2; 2],
     radius: f32,
     via_radius: Option<f32>,
+    /// A pad's plated drill or slot, filled like the board canvas's plated openings.
+    plated: bool,
 }
 
 impl Opening {
@@ -106,6 +108,8 @@ impl Opening {
         let radius = self.radius * scale;
         if let Some(land_radius) = self.via_radius {
             board::via(p, ends[0], land_radius * scale, radius, false, false, None);
+        } else if self.plated {
+            board::plated_slot_opening(p, ends, radius);
         } else {
             board::non_plated_slot(p, ends, radius, false);
         }
@@ -229,10 +233,15 @@ impl Thumbnail {
                 }
             }
             for hole in footprint.non_plated_holes {
-                thumb.open(Opening { ends: [mm(hole.center); 2], radius: length_mm(hole.diameter_nm) / 2.0, via_radius: None })?;
+                thumb.open(Opening { ends: [mm(hole.center); 2], radius: length_mm(hole.diameter_nm) / 2.0, via_radius: None, plated: false })?;
             }
             for slot in footprint.mechanical_slots {
-                thumb.open(Opening { ends: slot.cap_centres().map(mm), radius: length_mm(slot.width_nm()) / 2.0, via_radius: None })?;
+                thumb.open(Opening {
+                    ends: slot.cap_centres().map(mm),
+                    radius: length_mm(slot.width_nm()) / 2.0,
+                    via_radius: None,
+                    plated: false,
+                })?;
             }
             if thumb.points == start {
                 thumb.mark(mm(footprint.position), Ink::Copper(Some(side), 0))?;
@@ -243,6 +252,7 @@ impl Thumbnail {
                 ends: [mm(via.at); 2],
                 radius: length_mm(via.drill_nm) / 2.0,
                 via_radius: Some(length_mm(via.diameter_nm) / 2.0),
+                plated: true,
             })?;
         }
         thumb.bounds.is_finite().then_some(thumb)
@@ -336,9 +346,9 @@ fn pad_path(land: &PadLand, ink: Ink) -> Option<Path> {
 /// Keep the resolved plated slot or circular drilling separate from the land.
 fn pad_opening(pad: &PadView) -> Option<Opening> {
     if let Some(slot) = pad.plated_slot {
-        Some(Opening { ends: slot.cap_centres().map(mm), radius: length_mm(slot.width_nm()) / 2.0, via_radius: None })
+        Some(Opening { ends: slot.cap_centres().map(mm), radius: length_mm(slot.width_nm()) / 2.0, via_radius: None, plated: true })
     } else {
-        Some(Opening { ends: [mm(pad.center); 2], radius: length_mm(pad.drill_nm?) / 2.0, via_radius: None })
+        Some(Opening { ends: [mm(pad.center); 2], radius: length_mm(pad.drill_nm?) / 2.0, via_radius: None, plated: true })
     }
 }
 
@@ -417,5 +427,37 @@ mod tests {
         assert!(ends[0].x < card.center().x && ends[1].x > card.center().x);
         assert_eq!(ends[0].y, card.center().y);
         assert_eq!(ends[1].y, card.center().y);
+    }
+
+    /// Pad drills and plated slots take the scheme's plated hole colour, as on the board canvas;
+    /// mounting holes and mechanical slots take its non-plated one.
+    #[test]
+    fn plated_and_non_plated_openings_take_their_own_hole_colours() {
+        let mut scheme = pcbcraft_chrome::canvas_scheme::classic().clone();
+        scheme.plated_hole = Color32::from_rgb(0x10, 0x20, 0x30);
+        scheme.non_plated_hole = Color32::from_rgb(0x40, 0x50, 0x60);
+        pcbcraft_chrome::canvas_scheme::apply(Some(&scheme));
+        let fills = |plated: bool, ends: [Pos2; 2]| {
+            let context = egui::Context::default();
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                Opening { ends, radius: 1.0, via_radius: None, plated }.paint(ui.painter(), 10.0, |point| point);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Circle(circle) => Some(circle.fill),
+                    Shape::Path(path) => Some(path.fill),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for ends in [[pos2(50., 50.); 2], [pos2(50., 50.), pos2(90., 50.)]] {
+            assert!(fills(true, ends).contains(&scheme.plated_hole), "plated {ends:?}");
+            assert!(fills(false, ends).contains(&scheme.non_plated_hole), "non-plated {ends:?}");
+            assert!(!fills(true, ends).contains(&scheme.non_plated_hole));
+        }
+        pcbcraft_chrome::canvas_scheme::apply(None);
     }
 }
