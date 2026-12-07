@@ -1375,8 +1375,9 @@ impl Session {
     /// with assembly layers is built once, as the ZIP a caller would save, and read back through
     /// `Package::read` before anything is returned: Manufacturing parses a whole package under
     /// one shared budget, and one it could not open is refused here with the reader's reason. That
-    /// archive is kept, so the caller saves the bytes the review accepted. With `pour_missing`,
-    /// a board whose zone fill has not been calculated is poured in memory first.
+    /// archive is kept, so the caller saves the bytes the review accepted. With `pour_missing`
+    /// in a read-only session, a board whose zone fill has not been calculated is poured in
+    /// memory first; otherwise a pending fill is refused.
     fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
         let project = self.open_project()?;
         let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
