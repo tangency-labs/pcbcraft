@@ -16,6 +16,8 @@ install: build
 	install -Dm755 -- "$(BIN)/pcbcraft" "$(DESTDIR)$(PREFIX)/bin/pcbcraft"
 	install -Dm755 -- "$(BIN)/pcbcraft-cli" "$(DESTDIR)$(PREFIX)/bin/pcbcraft-cli"
 	install -Dm644 -- "packaging/linux/io.tangencylabs.pcbcraft.desktop" "$(DESTDIR)$(PREFIX)/share/applications/io.tangencylabs.pcbcraft.desktop"
+	install -Dm644 -- "crates/app/assets/icon/io.tangencylabs.pcbcraft.svg" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/io.tangencylabs.pcbcraft.svg"
+	install -Dm644 -- "crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/io.tangencylabs.pcbcraft.png"
 	install -Dm644 -- "LICENSE-MIT" "$(DESTDIR)$(PREFIX)/share/licenses/pcbcraft/LICENSE-MIT"
 	install -Dm644 -- "LICENSE-APACHE" "$(DESTDIR)$(PREFIX)/share/licenses/pcbcraft/LICENSE-APACHE"
 	install -Dm644 -- "ATTRIBUTION.md" "$(DESTDIR)$(PREFIX)/share/licenses/pcbcraft/ATTRIBUTION.md"
@@ -23,6 +25,7 @@ install: build
 uninstall:
 	rm -f -- "$(DESTDIR)$(PREFIX)/bin/pcbcraft" "$(DESTDIR)$(PREFIX)/bin/pcbcraft-cli"
 	rm -f -- "$(DESTDIR)$(PREFIX)/share/applications/io.tangencylabs.pcbcraft.desktop"
+	rm -f -- "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/io.tangencylabs.pcbcraft.svg" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/io.tangencylabs.pcbcraft.png"
 	rm -f -- "$(DESTDIR)$(PREFIX)/share/licenses/pcbcraft/LICENSE-MIT" "$(DESTDIR)$(PREFIX)/share/licenses/pcbcraft/LICENSE-APACHE" "$(DESTDIR)$(PREFIX)/share/licenses/pcbcraft/ATTRIBUTION.md"
 	@rmdir -- "$(DESTDIR)$(PREFIX)/share/licenses/pcbcraft" 2>/dev/null || true
 

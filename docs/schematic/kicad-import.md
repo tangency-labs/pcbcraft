@@ -108,9 +108,16 @@ paste use the resolved process clearances where the native opening can represent
 them. Unsupported geometry such as curved primitives, disconnected unions, or
 a convex-hull clearance on concave copper stops import with a pad reference.
 
-Board-only logos can carry supported stroke artwork. A footprint with no
-supported pads, holes, artwork or outline paths reports an error with its
-reference.
+Board-only logos can carry supported stroke artwork. Footprint artwork holds
+outlines only, so the filled silkscreen polygons and rectangles of a board-only
+footprint, such as those of KiCad image-converter logos, become
+[board silkscreen polygons](#board-silkscreen) at their placed position. They
+keep their written face and accept a zero stroke, any number of corners up to
+the board drawing limits and non-convex outlines. They no longer move with the
+footprint. The report names the footprint and counts the polygons. A board-only
+footprint left with no supported pads, holes, artwork or outline paths is left
+out and named in the report; the rest of the board imports. Filled silkscreen
+on a footprint that belongs to a schematic part is still left out and reported.
 
 The project library shows pinned items under **Schematic symbols** and **Board
 footprints**. The footprint rows use source package names and list the
@@ -181,12 +188,16 @@ thickness. Multi-sublayer dielectrics, coating details, and manufacturing
 options are reported as omissions. A detailed stack that conflicts with the
 copper layer order is refused. Missing physical dimensions stay unspecified.
 
+### Board silkscreen
+
 Simple board-level silkscreen polygons keep their coordinates, face, fill, and
 supported stroke. A stroke-free polygon with cutouts linked by retraced edges
 becomes simple filled pieces that leave the cutouts clear. If rounding leaves
 a linked contour invalid, the importer can retry after collapsing edges up to
-2 nm long. Successful repairs and unsupported contours appear in the import
-report.
+2 nm long. A filled polygon whose outline is thinner than the 0.01 mm minimum
+keeps its fill without the outline. Successful repairs and unsupported contours
+appear in the import report, which names the footprint for polygons that came
+from one.
 
 Standalone regular stroke text on either silkscreen face imports as editable
 board text, preserving its anchor, rotation, size, justification, and mirror
