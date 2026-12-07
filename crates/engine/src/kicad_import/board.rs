@@ -193,8 +193,12 @@ fn convert(
     for footprint in &source.footprints {
         let decorative = drawings_only(footprint);
         // What a drawings-only footprint left out entirely must not leave behind: its user
-        // layers, filled silkscreen, reference images, identity or notes.
-        let saved = decorative.then(|| (board.clone(), footprint_silk.len(), asset_payloads.clone(), next, imported.report.clone()));
+        // layers, filled silkscreen, reference images, identity or notes. Its definition and
+        // placement are only added once nothing else can fail.
+        let saved = decorative.then(|| {
+            let payloads = (!footprint.images.is_empty()).then(|| asset_payloads.clone());
+            (board.setup.clone(), footprint_silk.len(), payloads, next, imported.report.clone())
+        });
         let mut owned = false;
         let converted = (|| -> Result<(), CommandError> {
             let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
@@ -598,18 +602,24 @@ fn convert(
                 placed.reference_text = Some(text);
                 placed.reference_offset = (offset != board::DEFAULT_REFERENCE_OFFSET).then_some(offset);
             }
-            board.definitions.insert(definition.key(), Arc::new(definition));
-            board.append(placed).map_err(|why| error(why.into()))?;
+            let key = definition.key();
+            board.definitions.insert(key.clone(), Arc::new(definition));
+            if let Err(why) = board.append(placed) {
+                board.definitions.remove(&key);
+                return Err(error(why.into()));
+            }
             Ok(())
         })();
         match converted {
             Ok(()) => {}
             Err(error @ CommandError::CapExceeded(_)) => return Err(error),
             Err(error) => match saved.filter(|_| !owned) {
-                Some((kept_board, silk, payloads, ids, report)) => {
-                    board = kept_board;
+                Some((setup, silk, payloads, ids, report)) => {
+                    board.setup = setup;
                     footprint_silk.truncate(silk);
-                    asset_payloads = payloads;
+                    if let Some(payloads) = payloads {
+                        asset_payloads = payloads;
+                    }
                     next = ids;
                     imported.report = report;
                     let reason = error.to_string();
