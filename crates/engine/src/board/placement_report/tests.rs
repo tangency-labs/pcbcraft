@@ -187,6 +187,59 @@ fn sweep_matches_all_pairs() {
     assert_eq!(visits, 3);
 }
 
+/// Parallel airwires that share one X range but have disjoint Y ranges are never paired:
+/// the counted candidate work stays far below n² and the result is complete. This is the
+/// sweep that was quadratic when the active set was pruned in X only.
+#[test]
+fn disjoint_y_airwires_sharing_an_x_range_are_not_candidates() {
+    let count = 20_000_i64;
+    for rise in [0, 5_000] {
+        let segments: Vec<(Point, Point)> =
+            (0..count).map(|index| (Point { x_nm: 0, y_nm: index * 10_000 }, Point { x_nm: 100_000_000, y_nm: index * 10_000 + rise })).collect();
+        let mut visits = 0;
+        let outcome = sweep_crossings(&segments, MAX_CROSSING_CANDIDATES, |_, _| {
+            visits += 1;
+            ControlFlow::Continue(())
+        });
+        assert_eq!((outcome.stop, visits), (None, 0), "rise {rise}");
+        assert!(outcome.candidates <= count as u64, "rise {rise}: {} candidates", outcome.candidates);
+    }
+}
+
+/// Airwires whose boxes all overlap are each a candidate; a budget below that count stops
+/// the sweep after exactly the budgeted candidates, and an ample one completes it.
+#[test]
+fn dense_overlapping_boxes_stop_at_the_candidate_budget() {
+    // Parallel diagonals: every pair of boxes overlaps, and none cross.
+    let segments: Vec<(Point, Point)> = (0..200).map(|index| (Point { x_nm: index, y_nm: 0 }, Point { x_nm: 1_000 + index, y_nm: 1_000 })).collect();
+    let all_pairs = 200 * 199 / 2;
+    let full = sweep_crossings(&segments, u64::MAX, |_, _| ControlFlow::Continue(()));
+    assert_eq!(full, SweepOutcome { candidates: all_pairs, stop: None });
+    let exact = sweep_crossings(&segments, all_pairs, |_, _| ControlFlow::Continue(()));
+    assert_eq!(exact, SweepOutcome { candidates: all_pairs, stop: None });
+    let cut = sweep_crossings(&segments, 1_000, |_, _| ControlFlow::Continue(()));
+    assert_eq!(cut, SweepOutcome { candidates: 1_000, stop: Some(SweepStop::WorkBudget) });
+}
+
+/// A report whose crossing sweep runs out of budget keeps exact lengths, reports the
+/// crossings found so far and says they are incomplete; within budget it is complete.
+#[test]
+fn report_marks_crossings_incomplete_when_the_budget_runs_out() {
+    let (mut session, [_, upper]) = two_resistors();
+    transform(&mut session, &upper, 4_000_000, 180);
+    let project = session.project().unwrap();
+    let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
+    let complete = view.placement_report_within(None, DEFAULT_LIMIT, 1).unwrap();
+    assert_eq!((complete.crossings, complete.crossings_complete, complete.crossings_incomplete_reason.as_deref()), (1, true, None));
+    let cut = view.placement_report_within(None, DEFAULT_LIMIT, 0).unwrap();
+    assert_eq!((cut.crossings, cut.crossings_complete), (0, false));
+    assert!(cut.crossings_incomplete_reason.as_deref().is_some_and(|reason| reason.contains("lower bound")));
+    assert_eq!((cut.airwires, cut.length_nm), (complete.airwires, complete.length_nm));
+    assert!(cut.crossing_net_pairs.rows.is_empty());
+    let reply = report(&mut session, json!({}));
+    assert_eq!((reply["crossings_complete"].as_bool(), reply["crossings_incomplete_reason"].is_null()), (Some(true), true));
+}
+
 /// The orientation test is exact at the ends of the `i64` range, where differences and
 /// their products no longer fit the coordinate type.
 #[test]

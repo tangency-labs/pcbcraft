@@ -13,7 +13,8 @@ use crate::schematic::Point;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     ops::ControlFlow,
 };
 
@@ -102,6 +103,12 @@ pub struct PlacementReport {
     pub airwires: usize,
     pub length_nm: i64,
     pub crossings: usize,
+    /// Whether every crossing was counted. `false` when the sweep reached
+    /// [`MAX_CROSSING_CANDIDATES`]: `crossings`, per-net crossings and `crossing_net_pairs`
+    /// are then lower bounds, while airwire counts and lengths stay exact.
+    pub crossings_complete: bool,
+    /// Why crossings are incomplete, or `None` when they are complete.
+    pub crossings_incomplete_reason: Option<String>,
     pub missing_endpoints: usize,
     pub nets: Ranked<NetRow>,
     pub footprints: Ranked<FootprintRow>,
@@ -146,29 +153,102 @@ pub fn segments_cross(a: (Point, Point), b: (Point, Point)) -> bool {
     d1 * d2 < 0 && d3 * d4 < 0
 }
 
-/// Call `visit(i, j)` with `i < j` once for every crossing pair, in sweep order, without
-/// storing the pairs. A sweep over X keeps only segments whose X range still reaches the
-/// current one and tests a pair exactly once its bounding boxes overlap, so the cost is
-/// O(n log n) plus the overlapping-box pairs, not a test of every pair. When `visit`
-/// returns `Break`, the sweep stops at once, tests no further pair and returns `Break`;
-/// otherwise every crossing is visited and it returns `Continue`.
-pub fn for_each_crossing(segments: &[(Point, Point)], mut visit: impl FnMut(usize, usize) -> ControlFlow<()>) -> ControlFlow<()> {
+/// Most candidate pairs one crossing sweep examines before it stops. Every pair whose
+/// X and widened Y windows meet counts, including pairs then rejected by the exact Y overlap
+/// check or the crossing test, so the live report does bounded work however dense the
+/// airwires are.
+pub const MAX_CROSSING_CANDIDATES: u64 = 20_000_000;
+
+/// Why a crossing sweep ended before it visited every crossing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepStop {
+    /// The visitor returned `Break`.
+    Visitor,
+    /// The candidate budget ran out; the crossings visited so far are a lower bound.
+    WorkBudget,
+}
+
+/// Result of [`sweep_crossings`]: the candidate pairs examined and, if the sweep ended
+/// early, why. `stop: None` means every crossing was visited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SweepOutcome {
+    pub candidates: u64,
+    pub stop: Option<SweepStop>,
+}
+
+/// Call `visit(i, j)` with `i < j` once for every crossing pair, without storing the pairs,
+/// examining at most `budget` candidate pairs.
+///
+/// A sweep over X keeps the segments whose X range still reaches the current one, ordered
+/// by their lowest Y. For each segment it examines only active segments whose lowest Y lies
+/// between its own lowest Y less the tallest active Y span and its highest Y, which
+/// includes every active segment whose Y range overlaps it; those whose boxes then overlap
+/// get the exact crossing test. Segments with disjoint Y ranges are therefore never
+/// candidates unless a taller active segment widens the window.
+///
+/// Every examined candidate counts against `budget`, whether or not its boxes overlap.
+/// When one more candidate would exceed the budget, the sweep stops with
+/// [`SweepStop::WorkBudget`]. When `visit` returns `Break`, it stops at once with
+/// [`SweepStop::Visitor`] and tests no further pair. Otherwise every crossing is visited
+/// exactly once and `stop` is `None`.
+pub fn sweep_crossings(segments: &[(Point, Point)], budget: u64, mut visit: impl FnMut(usize, usize) -> ControlFlow<()>) -> SweepOutcome {
     let bounds = |(a, b): (Point, Point)| (a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm), a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm));
     let mut order: Vec<usize> = (0..segments.len()).collect();
     order.sort_by_key(|&index| (bounds(segments[index]).0, index));
-    let mut active: Vec<usize> = Vec::new();
+    // Active segments by (lowest Y, index); their X ends, soonest first; and a count of
+    // their Y spans, so the tallest active span is the last key.
+    let mut active = BTreeSet::<(i64, usize)>::new();
+    let mut expiry = BinaryHeap::<Reverse<(i64, usize)>>::new();
+    let mut spans = BTreeMap::<u64, usize>::new();
+    let mut candidates = 0_u64;
     for &index in &order {
-        let (min_x, _, min_y, max_y) = bounds(segments[index]);
-        active.retain(|&other| bounds(segments[other]).1 >= min_x);
-        for &other in &active {
+        let (min_x, max_x, min_y, max_y) = bounds(segments[index]);
+        while let Some(&Reverse((end_x, other))) = expiry.peek() {
+            if end_x >= min_x {
+                break;
+            }
+            expiry.pop();
             let (_, _, other_min_y, other_max_y) = bounds(segments[other]);
-            if other_max_y >= min_y && other_min_y <= max_y && segments_cross(segments[other], segments[index]) {
-                visit(other.min(index), other.max(index))?;
+            active.remove(&(other_min_y, other));
+            let span = other_max_y.abs_diff(other_min_y);
+            if let Some(count) = spans.get_mut(&span) {
+                *count -= 1;
+                if *count == 0 {
+                    spans.remove(&span);
+                }
             }
         }
-        active.push(index);
+        let tallest = spans.last_key_value().map_or(0, |(&span, _)| span);
+        let low = i64::try_from(i128::from(min_y) - i128::from(tallest)).unwrap_or(i64::MIN);
+        for &(other_min_y, other) in active.range((low, 0)..=(max_y, usize::MAX)) {
+            if candidates >= budget {
+                return SweepOutcome { candidates, stop: Some(SweepStop::WorkBudget) };
+            }
+            candidates += 1;
+            let other_max_y = bounds(segments[other]).3;
+            if other_max_y >= min_y
+                && other_min_y <= max_y
+                && segments_cross(segments[other], segments[index])
+                && visit(other.min(index), other.max(index)).is_break()
+            {
+                return SweepOutcome { candidates, stop: Some(SweepStop::Visitor) };
+            }
+        }
+        active.insert((min_y, index));
+        expiry.push(Reverse((max_x, index)));
+        *spans.entry(max_y.abs_diff(min_y)).or_default() += 1;
     }
-    ControlFlow::Continue(())
+    SweepOutcome { candidates, stop: None }
+}
+
+/// Call `visit(i, j)` with `i < j` once for every crossing pair with no candidate budget.
+/// Returns `Break` as soon as `visit` does, testing no further pair; otherwise every
+/// crossing is visited and it returns `Continue`.
+pub fn for_each_crossing(segments: &[(Point, Point)], visit: impl FnMut(usize, usize) -> ControlFlow<()>) -> ControlFlow<()> {
+    match sweep_crossings(segments, u64::MAX, visit).stop {
+        None => ControlFlow::Continue(()),
+        Some(_) => ControlFlow::Break(()),
+    }
 }
 
 /// Most distinct net pairs a report may count crossings for; past it the report is refused
@@ -198,8 +278,16 @@ impl BoardView<'_> {
     /// name or ID, so the same placement always gives the same report. The ratsnest's own
     /// errors, such as a board without accepted connectivity, are `unavailable`; crossings
     /// among more than [`MAX_CROSSING_NET_PAIRS`] net pairs are `cap_exceeded`, with no
-    /// partial totals.
+    /// partial totals. A crossing sweep that examines [`MAX_CROSSING_CANDIDATES`] candidate
+    /// pairs stops there and reports crossings as incomplete.
     pub fn placement_report(self, footprints: Option<&BTreeSet<u64>>, limit: usize) -> Result<PlacementReport, crate::CommandError> {
+        self.placement_report_within(footprints, limit, MAX_CROSSING_CANDIDATES)
+    }
+
+    /// [`Self::placement_report`] with an explicit crossing candidate budget. When the sweep
+    /// stops at `budget`, the report keeps the crossings found so far, sets
+    /// `crossings_complete` to `false` and names the reason; every other figure is exact.
+    fn placement_report_within(self, footprints: Option<&BTreeSet<u64>>, limit: usize, budget: u64) -> Result<PlacementReport, crate::CommandError> {
         let ratsnest = self.ratsnest().map_err(crate::CommandError::Unavailable)?;
         let project = self.project();
         let baseline = project.board.baseline.as_ref();
@@ -225,7 +313,7 @@ impl BoardView<'_> {
         }
         let mut pairs = BTreeMap::<(usize, usize), usize>::new();
         let mut crossings = 0_usize;
-        let sweep = for_each_crossing(&segments, |left, right| {
+        let sweep = sweep_crossings(&segments, budget, |left, right| {
             let (a, b) = (lines[left].net, lines[right].net);
             let key = (a.min(b), a.max(b));
             if !pairs.contains_key(&key) && pairs.len() >= MAX_CROSSING_NET_PAIRS {
@@ -239,7 +327,7 @@ impl BoardView<'_> {
             }
             ControlFlow::Continue(())
         });
-        if sweep.is_break() {
+        if sweep.stop == Some(SweepStop::Visitor) {
             return Err(crate::CommandError::CapExceeded(format!(
                 "Airwires cross between more than {MAX_CROSSING_NET_PAIRS} pairs of nets; narrow the report with `footprints`."
             )));
@@ -291,6 +379,12 @@ impl BoardView<'_> {
             airwires: lines.len(),
             length_nm: lengths.iter().sum(),
             crossings,
+            crossings_complete: sweep.stop.is_none(),
+            crossings_incomplete_reason: (sweep.stop == Some(SweepStop::WorkBudget)).then(|| {
+                format!(
+                    "The crossing search stopped after examining {budget} candidate pairs of airwires; crossings are a lower bound. Narrow the report with `footprints`."
+                )
+            }),
             missing_endpoints,
             nets: Ranked::cut(net_rows, limit),
             footprints: Ranked::cut(part_rows.into_iter().map(|(_, row)| row).collect(), limit),
