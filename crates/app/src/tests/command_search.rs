@@ -467,4 +467,3 @@ fn command_search_matches_engine_ranking_and_eda_synonyms() {
     let Dialog::CommandSearch(box_state) = &h.state().dialog else { panic!("typed line search open") };
     assert_eq!(box_state.matched_ids(), vec!["pcb.add_tracks"]);
 }
-

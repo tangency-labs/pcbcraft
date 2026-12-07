@@ -195,11 +195,8 @@ struct IndexedCommand {
 pub fn search_commands(commands: &[SearchableCommand<'_>], query: &str) -> Vec<SearchHit> {
     let trimmed = truncate_utf8(query.trim(), MAX_QUERY_BYTES);
     if trimmed.is_empty() {
-        let mut all: Vec<(String, String, usize)> = commands
-            .iter()
-            .enumerate()
-            .map(|(index, cmd)| (cmd.title.to_ascii_lowercase(), cmd.id.to_ascii_lowercase(), index))
-            .collect();
+        let mut all: Vec<(String, String, usize)> =
+            commands.iter().enumerate().map(|(index, cmd)| (cmd.title.to_ascii_lowercase(), cmd.id.to_ascii_lowercase(), index)).collect();
         all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
         return all.into_iter().map(|(_, _, index)| SearchHit { index, score: 0 }).collect();
     }
@@ -325,7 +322,9 @@ fn stem_token(token: &str) -> String {
     if token == "buses" {
         return "bus".to_owned();
     }
-    if token.len() > 4 && let Some(stem) = token.strip_suffix("ies") {
+    if token.len() > 4
+        && let Some(stem) = token.strip_suffix("ies")
+    {
         return format!("{stem}y");
     }
     if token.len() > 4
@@ -334,7 +333,12 @@ fn stem_token(token: &str) -> String {
     {
         return stem.to_owned();
     }
-    if token.len() > 3 && !token.ends_with("ss") && !token.ends_with("us") && !token.ends_with("is") && let Some(stem) = token.strip_suffix('s') {
+    if token.len() > 3
+        && !token.ends_with("ss")
+        && !token.ends_with("us")
+        && !token.ends_with("is")
+        && let Some(stem) = token.strip_suffix('s')
+    {
         return stem.to_owned();
     }
     token.to_owned()
