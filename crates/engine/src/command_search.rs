@@ -159,8 +159,8 @@ const PHRASE_SYNONYMS: &[(&str, &[&str])] = &[
     ("tented via", &["via protection"]),
     ("rip up", &["unroute", "delete tracks"]),
     ("ripup", &["unroute", "delete tracks"]),
-    ("refdes", &["annotate", "reference"]),
-    ("designator", &["annotate", "reference"]),
+    ("refdes", &["annotation", "annotate", "footprint reference", "silkscreen reference"]),
+    ("designator", &["annotation", "annotate", "footprint reference", "silkscreen reference"]),
 ];
 
 /// Classified query token: dotted namespace/ID fragment or plain alphanumeric word.
@@ -429,19 +429,25 @@ fn score_word_token(cmd: &IndexedCommand, word: &str) -> Option<u32> {
     let stem = stem_token(word);
     let direct = direct_word_score(cmd, word, &stem);
     let synonym = synonym_word_score(cmd, word, &stem);
-    let best = direct.max(synonym);
+    // A direct hit that is also reinforced by a title-level EDA synonym (for example "Route Track"
+    // matching "track" directly and "route" by synonym) ranks slightly above a plain direct hit.
+    let best = if direct > 0 && synonym >= 600 { direct.saturating_add(80) } else { direct.max(synonym) };
     (best > 0).then_some(best)
 }
 
 /// Direct match score for `word` / `stem` across title, ID and summary tokens.
 fn direct_word_score(cmd: &IndexedCommand, word: &str, stem: &str) -> u32 {
+    let matches_literal = |tokens: &[String]| tokens.iter().any(|tok| tok == word);
     let matches_exact = |tokens: &[String]| tokens.iter().any(|tok| tok == word || stem_token(tok) == stem);
     let matches_prefix = |tokens: &[String]| tokens.iter().any(|tok| tok.starts_with(word));
 
-    let in_title_exact = matches_exact(&cmd.title_tokens);
+    let in_title_literal = matches_literal(&cmd.title_tokens);
+    let in_title_exact = in_title_literal || matches_exact(&cmd.title_tokens);
     let in_id_exact = matches_exact(&cmd.id_tokens);
 
-    let base = if in_title_exact {
+    let base = if in_title_literal {
+        1_020
+    } else if in_title_exact {
         1_000
     } else if in_id_exact {
         900
