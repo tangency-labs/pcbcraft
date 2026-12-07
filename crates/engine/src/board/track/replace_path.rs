@@ -204,14 +204,26 @@ impl Segments {
     fn reach(&self) -> Option<[f64; 4]> {
         self.shapes.iter().map(PadContour::bounds).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
     }
+}
 
-    /// Whether `shape` touches a segment, testing only segments whose boxes meet `bounds`.
-    /// Returns the answer and the number of exact shape tests spent on it.
-    fn touch(&self, shape: &PadContour, bounds: [f64; 4]) -> (bool, usize) {
-        let near = self.index.candidates(bounds, 0.);
-        let tested = near.len();
-        (near.into_iter().any(|i| self.shapes[i].touches(shape)), tested)
-    }
+/// The board item a [`Probe`] is testing. Its name and layers are built only on a hit.
+enum Subject {
+    /// A track outside the run on the run's layer, with its outline.
+    Track(Uuid, PadContour),
+    /// A via, with its outline.
+    Via(Uuid, PadContour),
+    /// A projected land on the run's layer, by index into the lands, with its outline.
+    Land(usize, PadContour),
+    /// A recorded contact tested against the new path, by index into the contacts.
+    Kept(usize),
+}
+
+/// One item's candidate segments, tested one per budget unit so that an item whose box meets
+/// many segments resumes across steps instead of overrunning one.
+struct Probe {
+    subject: Subject,
+    candidates: Vec<usize>,
+    next: usize,
 }
 
 /// Where a [`ContactCheck`] is in its scan.
@@ -223,15 +235,19 @@ enum Stage {
     /// Other layer groups of touched pads, which a path on another layer may keep.
     PadGroups,
     Keep,
+    /// The scan for the first contact the new path does not keep, in contact order.
+    Lost,
     Done,
 }
 
 /// A budgeted check that the new path keeps every pad, track and via the run touched, by the
 /// island builder's own layer and contact tests. It scans the source board's tracks, vias and
 /// projected lands in order; each item is one unit of work, plus one per exact shape test, and
-/// only the run segments whose boxes meet an item are tested, through a bounds index. The new
-/// path's side shares the same budget. The run's own segments are excluded. Zone fills are not
-/// islands here and are left to refill and DRC. Boards with arc tracks never reach this check:
+/// only the run segments whose boxes meet an item are tested, through a bounds index. Those
+/// tests and the final scan for a lost contact resume across steps, so one step does about its
+/// budget of work however many segments an item meets. The new path's side shares the budget.
+/// The run's own segments are excluded. Zone fills are not islands here and are left to refill
+/// and DRC. Boards with arc tracks never reach this check:
 /// copper preparation refuses them first.
 pub(super) struct ContactCheck {
     run: BTreeSet<Uuid>,
@@ -242,6 +258,8 @@ pub(super) struct ContactCheck {
     layer: Uuid,
     stage: Stage,
     next: usize,
+    /// The item whose candidate segments are still being tested, if any.
+    probe: Option<Probe>,
     contacts: Vec<Contact>,
     touched_pads: BTreeSet<(String, String)>,
     kept: BTreeSet<String>,
@@ -263,23 +281,69 @@ impl ContactCheck {
             layer,
             stage: Stage::Tracks,
             next: 0,
+            probe: None,
             contacts: Vec::new(),
             touched_pads: BTreeSet::new(),
             kept: BTreeSet::new(),
         }
     }
 
-    /// Record `shape` as a contact when it touches a run segment. Returns the work spent.
-    fn consider(&mut self, name: impl FnOnce() -> String, layers: Option<Vec<Uuid>>, shape: PadContour) -> (bool, usize) {
+    /// Start testing an item on the run's side whose outline is in `subject`. An item whose box
+    /// misses the run, or meets no run segment's box, is settled at once. Costs one unit.
+    fn consider(&mut self, subject: Subject) -> usize {
+        let (Subject::Track(_, shape) | Subject::Via(_, shape) | Subject::Land(_, shape)) = &subject else { return 1 };
         let bounds = shape.bounds();
         if !boxes_meet(bounds, self.reach) {
-            return (false, 1);
+            return 1;
         }
-        let (touches, tested) = self.old.touch(&shape, bounds);
-        if touches {
-            self.contacts.push(Contact { name: name(), layers, shape, bounds });
+        let candidates = self.old.index.candidates(bounds, 0.);
+        if !candidates.is_empty() {
+            self.probe = Some(Probe { subject, candidates, next: 0 });
         }
-        (touches, 1 + tested)
+        1
+    }
+
+    /// Test the pending probe's candidates, one unit each, for at most `budget` units. On the
+    /// first touching segment the hit is recorded: a run-side item becomes a contact (a land also
+    /// marks its pad as touched) and a [`Subject::Kept`] contact is marked kept. The probe ends on
+    /// a hit or once every candidate missed. Returns the units spent.
+    fn resume(&mut self, lands: &[Land], budget: usize) -> usize {
+        let Some(probe) = self.probe.as_mut() else { return 0 };
+        let (segments, shape) = match &probe.subject {
+            Subject::Track(_, shape) | Subject::Via(_, shape) | Subject::Land(_, shape) => (&self.old, shape),
+            Subject::Kept(index) => (&self.new, &self.contacts[*index].shape),
+        };
+        let (mut spent, mut hit) = (0, false);
+        while spent < budget && !hit && probe.next < probe.candidates.len() {
+            hit = segments.shapes[probe.candidates[probe.next]].touches(shape);
+            probe.next += 1;
+            spent += 1;
+        }
+        if !hit && probe.next < probe.candidates.len() {
+            return spent;
+        }
+        let Some(Probe { subject, .. }) = self.probe.take() else { return spent };
+        if hit {
+            match subject {
+                Subject::Track(id, shape) => self.record(format!("track {id}"), Some(vec![self.run_layer]), shape),
+                Subject::Via(id, shape) => self.record(format!("via {id}"), None, shape),
+                Subject::Land(index, shape) => {
+                    let land = &lands[index];
+                    self.touched_pads.insert(land.key.clone());
+                    self.record(format!("pad {} of {}", land.key.1, land.key.0), Some(land.layers.clone()), shape);
+                }
+                Subject::Kept(index) => {
+                    self.kept.insert(self.contacts[index].name.clone());
+                }
+            }
+        }
+        spent
+    }
+
+    /// Add a contact the run touches.
+    fn record(&mut self, name: String, layers: Option<Vec<Uuid>>, shape: PadContour) {
+        let bounds = shape.bounds();
+        self.contacts.push(Contact { name, layers, shape, bounds });
     }
 
     /// Advance the scan by about `budget` units over the source board `view` and its projected
@@ -291,66 +355,57 @@ impl ContactCheck {
         let pad_name = |key: &(String, String)| format!("pad {} of {}", key.1, key.0);
         let mut remaining = budget.max(1);
         while remaining > 0 && self.stage != Stage::Done {
+            if self.probe.is_some() {
+                remaining = remaining.saturating_sub(self.resume(lands, remaining).max(1));
+                continue;
+            }
             let index = self.next;
             self.next += 1;
             let spent = match self.stage {
                 Stage::Tracks => match view.tracks().get(index) {
                     Some(track) if track.layer == self.run_layer && !self.run.contains(&track.id) => {
-                        let shape = PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.);
-                        self.consider(|| format!("track {}", track.id), Some(vec![track.layer]), shape).1
+                        self.consider(Subject::Track(track.id, PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)))
                     }
                     Some(_) => 1,
                     None => self.advance(Stage::Vias),
                 },
                 Stage::Vias => match view.vias().get(index) {
-                    Some(via) => {
-                        let shape = PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
-                        self.consider(|| format!("via {}", via.id), None, shape).1
-                    }
+                    Some(via) => self.consider(Subject::Via(via.id, PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.))),
                     None => self.advance(Stage::Lands),
                 },
                 Stage::Lands => match lands.get(index) {
-                    Some(land) if land.layers.contains(&self.run_layer) => {
-                        let (touches, spent) = self.consider(|| pad_name(&land.key), Some(land.layers.clone()), land.contour());
-                        if touches {
-                            self.touched_pads.insert(land.key.clone());
-                        }
-                        spent
-                    }
+                    Some(land) if land.layers.contains(&self.run_layer) => self.consider(Subject::Land(index, land.contour())),
                     Some(_) => 1,
                     None => self.advance(Stage::PadGroups),
                 },
                 Stage::PadGroups => match lands.get(index) {
                     Some(land) if !land.layers.contains(&self.run_layer) && self.touched_pads.contains(&land.key) => {
-                        let shape = land.contour();
-                        let bounds = shape.bounds();
-                        self.contacts.push(Contact { name: pad_name(&land.key), layers: Some(land.layers.clone()), shape, bounds });
+                        self.record(pad_name(&land.key), Some(land.layers.clone()), land.contour());
                         1
                     }
                     Some(_) => 1,
                     None => self.advance(Stage::Keep),
                 },
                 Stage::Keep => match self.contacts.get(index) {
-                    Some(contact) => {
-                        if !contact.layers.as_ref().is_none_or(|layers| layers.contains(&self.layer)) {
-                            1
-                        } else {
-                            let (touches, tested) = self.new.touch(&contact.shape, contact.bounds);
-                            if touches {
-                                self.kept.insert(contact.name.clone());
-                            }
-                            1 + tested
+                    Some(contact) if contact.layers.as_ref().is_none_or(|layers| layers.contains(&self.layer)) => {
+                        let candidates = self.new.index.candidates(contact.bounds, 0.);
+                        if !candidates.is_empty() {
+                            self.probe = Some(Probe { subject: Subject::Kept(index), candidates, next: 0 });
                         }
+                        1
                     }
-                    None => {
-                        if let Some(lost) = self.contacts.iter().find(|c| !self.kept.contains(&c.name)) {
-                            return Err(CommandError::InvalidParams(format!(
-                                "the new path would no longer touch {}, which the run touches; keep the run's width and route the path over it",
-                                lost.name
-                            )));
-                        }
-                        self.advance(Stage::Done)
+                    Some(_) => 1,
+                    None => self.advance(Stage::Lost),
+                },
+                Stage::Lost => match self.contacts.get(index) {
+                    Some(lost) if !self.kept.contains(&lost.name) => {
+                        return Err(CommandError::InvalidParams(format!(
+                            "the new path would no longer touch {}, which the run touches; keep the run's width and route the path over it",
+                            lost.name
+                        )));
                     }
+                    Some(_) => 1,
+                    None => self.advance(Stage::Done),
                 },
                 Stage::Done => 0,
             };
