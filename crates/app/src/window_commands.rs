@@ -1151,7 +1151,7 @@ mod live {
         WindowCommand {
             id: "view.zoom_to_selection",
             title: "Zoom to Selection",
-            summary: "Zoom and pan so the view's selected objects fill it, clear of the visible panels. Fails when nothing in the view is selected.",
+            summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. Fails when nothing in the view is selected.",
             params: &[VIEW],
         },
         WindowCommand {
