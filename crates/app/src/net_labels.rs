@@ -356,6 +356,17 @@ pub(super) fn input(
     } else if !response.context_menu_opened() {
         ui.data_mut(|data| data.remove::<u64>(menu_id));
     }
+    // An open menu whose label disappeared (for example by undo) closes rather than
+    // letting the generic canvas menu draw in the same popup.
+    if let Some(id) = ui.data(|data| data.get_temp::<u64>(menu_id))
+        && !project.net_labels().iter().any(|label| label.id == id && filters.allows_net_label(label.style))
+    {
+        ui.data_mut(|data| data.remove::<u64>(menu_id));
+        if response.context_menu_opened() {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
+            return Some(None);
+        }
+    }
     if let Some(id) = ui.data(|data| data.get_temp::<u64>(menu_id))
         && let Some(label) = project.net_labels().iter().find(|label| label.id == id && filters.allows_net_label(label.style))
         && let Some(menu) =

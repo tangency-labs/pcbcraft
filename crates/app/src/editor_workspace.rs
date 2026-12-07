@@ -20,7 +20,8 @@ use pcbcraft_engine::{
 pub(super) struct RoutedClick {
     owner: ViewId,
     target: ViewId,
-    at: egui::Pos2,
+    /// The canvas click to deliver; `None` only moves focus, as for a peer header.
+    at: Option<egui::Pos2>,
     after_drop: bool,
 }
 
@@ -1623,21 +1624,32 @@ impl PcbApp {
                 let Some(target) = self.pointer_focus_target(ctx, pointer, false) else {
                     continue;
                 };
-                if held_group && !after_drop && target != owner && pre_drop_focus.is_none() {
-                    pre_drop_focus = Some(target);
+                let peer_canvas = held_group && self.split_pan_peer(ctx, owner, pointer) == Some(target);
+                if held_group && !after_drop && target != owner {
+                    // Before the release, only a click on an uncovered peer canvas leaves the
+                    // held move; a peer header or a card over the canvas keeps it.
+                    if !peer_canvas {
+                        continue;
+                    }
+                    pre_drop_focus.get_or_insert(target);
                 }
-                delivery = Some((pointer, target, after_drop));
+                delivery = Some((pointer, target, after_drop, peer_canvas));
             }
             if let Some(target) = pre_drop_focus {
                 self.activate_editor(ctx, target);
             }
-            if let Some((pointer, target, after_drop)) = delivery {
+            if let Some((pointer, target, after_drop, peer_canvas)) = delivery {
                 let defer = after_drop && pre_drop_focus.is_none();
-                if held_group && self.split_pan_peer(ctx, owner, pointer) == Some(target) {
+                if peer_canvas {
                     if !defer {
                         self.activate_editor(ctx, target);
                     }
-                    return Some(RoutedClick { owner, target, at: pointer, after_drop: defer });
+                    return Some(RoutedClick { owner, target, at: Some(pointer), after_drop: defer });
+                }
+                if defer && target != owner {
+                    // A peer header takes focus only after the owner paints its drop, and gets
+                    // no canvas click.
+                    return Some(RoutedClick { owner, target, at: None, after_drop: true });
                 }
                 self.activate_editor(ctx, target);
             }
@@ -1803,8 +1815,8 @@ impl PcbApp {
                 self.activate_editor(ui.ctx(), click.target);
             }
             let click_key = routed_click_key(ui.ctx());
-            if let Some(click) = pane_click.filter(|click| self.views.active.id() == click.target) {
-                ui.data_mut(|data| data.insert_temp(click_key, click.at));
+            if let Some(at) = pane_click.filter(|click| self.views.active.id() == click.target).and_then(|click| click.at) {
+                ui.data_mut(|data| data.insert_temp(click_key, at));
             }
             let tab_ids = self.views.hosts.get(&self.views.host).and_then(|host| host.layout.group(id)).map(Layout::views).unwrap_or_default();
             let pane_id = tab_ids.first().copied().unwrap_or(id);

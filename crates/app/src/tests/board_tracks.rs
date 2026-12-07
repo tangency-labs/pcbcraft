@@ -1961,6 +1961,16 @@ fn split_group_drag_honors_peer_click_and_primary_release_order() {
     }
 }
 
+/// A Secondary tap on a peer header neither ends a held move nor discards the drop it follows.
+#[test]
+fn split_group_drag_peer_header_tap_waits_for_the_drop() {
+    for mixed in [false, true] {
+        for case in ["peer header tap while held", "drop peer header tap"] {
+            split_group_secondary_case_in(case, mixed);
+        }
+    }
+}
+
 /// Raw input order is part of the gesture contract. Repeat the peer cases for both workspace types.
 #[test]
 fn board_group_pointer_batch_matrix() {
@@ -2079,6 +2089,37 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
         assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_none(), "owner drag released ({case})");
         assert_eq!(h.state().session.revision(), revision, "no edit ({case})");
         assert_eq!(footprint_poses(&h), before);
+        return;
+    }
+
+    if matches!(case, "peer header tap while held" | "drop peer header tap") {
+        let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(id, _)| *id == other).unwrap().1;
+        let header = egui::pos2(pane.right() - pane.width() / 4., pane.top() + pcbcraft_chrome::editor::header_height() / 2.);
+        assert!(pane.contains(header) && !other_rect.contains(header), "tap lands in the peer header ({case})");
+        assert_eq!(h.state().split_pan_peer(&h.ctx, owner, header), None, "the header is not a peer canvas ({case})");
+        let tap = [Event::PointerMoved(header), button(header, PointerButton::Secondary, true), button(header, PointerButton::Secondary, false)];
+        if case == "drop peer header tap" {
+            h.input_mut().events.extend([Event::PointerMoved(end), button(end, PointerButton::Primary, false)].into_iter().chain(tap));
+            h.run();
+            assert_eq!(h.state().views.active.id(), other, "the header takes focus after the drop ({case})");
+        } else {
+            h.input_mut().events.extend(tap);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "a header tap keeps focus while held ({case})");
+            assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "a header tap keeps the drag held ({case})");
+            h.hover_at(end);
+            h.run();
+            h.drop_at(end);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "final focus ({case})");
+        }
+        assert!(!egui::Popup::is_any_open(&h.ctx), "a header tap opens no menu ({case})");
+        assert!(!h.state().views.view(owner).unwrap().board.movement.active(), "owner drag cleared ({case})");
+        assert_eq!(h.state().session.revision(), revision + 1, "Primary release commits once ({case})");
+        let after = footprint_poses(&h);
+        for (id, position) in before {
+            assert!(after.contains(&(id, shifted(position, GROUP_DRAG_DELTA))), "{case}");
+        }
         return;
     }
 
@@ -2434,6 +2475,57 @@ fn split_group_drag_routed_secondary_click_opens_schematic_item_menus() {
             );
         }
     }
+}
+
+/// A routed net-label menu closes when undo or delete removes its label, without falling
+/// through to the generic schematic menu; a later right-click opens a new menu normally.
+#[test]
+fn split_group_drag_routed_net_label_menu_closes_when_its_label_disappears() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let SplitSchematicFixture { mut h, owner, other, start, end, items, .. } = split_board_and_schematic_items();
+    let (label_pos, _, label_item) = &items[0];
+    let (text_pos, _, text_item) = &items[1];
+    let label = h.state().session.project().unwrap().net_labels().last().unwrap().object_id();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    h.input_mut().events.extend([
+        Event::PointerMoved(end),
+        button(end, PointerButton::Primary, false),
+        Event::PointerMoved(*label_pos),
+        button(*label_pos, PointerButton::Secondary, true),
+        button(*label_pos, PointerButton::Secondary, false),
+    ]);
+    h.step();
+    h.step();
+    assert_eq!(h.state().views.active.id(), other);
+    assert!(h.query_by_label(label_item).is_some(), "routed click opens the net-label menu");
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::net_labels::DELETE, &json!({"id":label,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    assert!(h.state().session.project().unwrap().net_labels().iter().all(|l| l.object_id() != label), "the label is gone");
+    for frame in 1..=2 {
+        h.step();
+        assert!(!egui::Popup::is_any_open(&h.ctx), "the orphaned menu closes on frame {frame}");
+        assert!(h.query_by_label(label_item).is_none(), "no stale net-label rows on frame {frame}");
+    }
+    h.hover_at(*text_pos);
+    h.run();
+    h.input_mut().events.extend([
+        Event::PointerMoved(*text_pos),
+        button(*text_pos, PointerButton::Secondary, true),
+        button(*text_pos, PointerButton::Secondary, false),
+    ]);
+    h.run();
+    assert!(h.query_by_label(text_item).is_some(), "a later right-click opens its menu normally");
 }
 
 /// An explicit routed peer pan clears any pending Fit request on that peer so the pan survives
