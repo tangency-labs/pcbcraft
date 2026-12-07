@@ -2996,11 +2996,7 @@ fn library_and_project_history_keys_stay_apart(remap: bool) {
     let ctrl = egui::Modifiers::COMMAND;
     let defaults: [Chord; 4] = [(ctrl, egui::Key::S), (ctrl, egui::Key::Z), (ctrl, egui::Key::Y), (ctrl | egui::Modifiers::SHIFT, egui::Key::Z)];
     let (save, undo, redo): (Chord, Chord, Chord) = if remap {
-        (
-            (egui::Modifiers::NONE, egui::Key::F6),
-            (egui::Modifiers::NONE, egui::Key::F7),
-            (egui::Modifiers::NONE, egui::Key::F8),
-        )
+        ((egui::Modifiers::NONE, egui::Key::F6), (egui::Modifiers::NONE, egui::Key::F7), (egui::Modifiers::NONE, egui::Key::F8))
     } else {
         (defaults[0], defaults[1], defaults[2])
     };
@@ -3041,7 +3037,8 @@ fn library_and_project_history_keys_stay_apart(remap: bool) {
         let doc = &h.state().library_editors.documents[&id];
         (doc.session.revision(), doc.session.snapshot(), doc.session.can_undo(), doc.session.can_redo())
     };
-    let same_library = |a: &(u64, Arc<_>, bool, bool), b: &(u64, Arc<_>, bool, bool)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1) && a.2 == b.2 && a.3 == b.3;
+    let same_library =
+        |a: &(u64, Arc<_>, bool, bool), b: &(u64, Arc<_>, bool, bool)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1) && a.2 == b.2 && a.3 == b.3;
 
     if remap {
         // The old default keys no longer act in the definition editor.
