@@ -2698,7 +2698,7 @@ fn main_views(app: &PcbApp) -> Vec<crate::ViewId> {
 
 /// Browse from a published symbol's document opens Parts Library beside it with that symbol
 /// selected. The document keeps its pane and its unsaved edit; a second Browse reuses the
-/// Parts Library pane instead of opening another (#619).
+/// Parts Library pane instead of opening another and expands its collapsed Preview (#619).
 #[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 #[test]
 fn browse_shows_the_published_item_beside_its_document() {
@@ -2724,8 +2724,12 @@ fn browse_shows_the_published_item_beside_its_document() {
     assert_eq!(state.source_id(), Some("deletable-symbol"));
     assert_eq!(state.selected_key(), Some(&key));
 
+    app.views.view_mut(library).unwrap().library.as_mut().unwrap().collapse_preview();
     app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
     assert_eq!(main_views(&app), views, "a second Browse reuses the Parts Library pane");
+    let state = app.views.view(library).unwrap().library.as_ref().unwrap().inspect();
+    assert_eq!(state["preview_collapsed"], false, "Browse expands the collapsed Preview to show the item");
+    assert_eq!(state["selected"], json!(key));
 }
 
 /// Browse from a new draft shows Parts Library with nothing selected, also when it reuses a

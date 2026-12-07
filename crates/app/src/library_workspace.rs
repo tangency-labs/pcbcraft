@@ -54,6 +54,11 @@ impl State {
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()
     }
+    /// Collapse Preview as its panel header does, so tests can start from a collapsed pane.
+    #[cfg(test)]
+    pub(crate) fn collapse_preview(&mut self) {
+        self.preview_collapsed = true;
+    }
     /// Whether `item`, listed under `source` in the Browser tree, is the selected identity of a
     /// source view (not a project pin view), whatever revision is previewed.
     fn tree_selects(&self, source: &str, item: &Key) -> bool {
@@ -66,9 +71,10 @@ impl State {
         self.source.as_deref()
     }
     /// Show `key` from `source` in Browse, as choosing it in the item list does: the list shows
-    /// its kind with no search and a narrow pane shows Preview. Without a key, nothing is
-    /// selected; without a source, the current source stays. A project-pin view and an open
-    /// Updates review give way to the sources, so the result is visible at once.
+    /// its kind with no search and a narrow pane shows Preview, expanded if it was collapsed.
+    /// Without a key, nothing is selected and a collapsed Preview stays collapsed; without a
+    /// source, the current source stays. A project-pin view and an open Updates review give way
+    /// to the sources, so the result is visible at once.
     pub(crate) fn show_item(&mut self, source: Option<String>, key: Option<Key>) {
         self.project = None;
         self.project_library = None;
@@ -81,6 +87,7 @@ impl State {
             self.kind = kind_index(key.kind);
             self.query.clear();
             self.compact = 2;
+            self.preview_collapsed = false;
         } else {
             self.compact = 1;
         }
