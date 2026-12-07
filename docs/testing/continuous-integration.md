@@ -16,7 +16,8 @@ aggregate `checks` result reports whether the selected stage passed.
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
 | Main code push, merge group or manual CI run | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
-| Release branch push or manual run on `release` | Full CI, followed by desktop packaging and a GitHub release draft |
+| Manual CI run on `release` | Full CI on Blacksmith, with the native Windows presentation smoke test on a GitHub-hosted desktop |
+| Manual Release PCBcraft run | Blacksmith native workspace tests and packages in parallel; all must pass before a draft or publication and version tag |
 | Unrelated label change on an approved PR | Repository checks and reuse of an actual approved native pass for the identical head and merge commit; no new native build |
 
 Automatic PR triage labels run when GitHub requests PR CI. The triage workflow
@@ -121,6 +122,10 @@ The [desktop builds guide](desktop-builds-and-releases.md) covers the manual
 preview workflow and the standalone Nightly workflow. Nightly builds and
 publishes desktop packages from `main` independently of the full CI suite.
 
-On `release`, full CI qualifies the exact candidate commit and stages a draft
-with the same native packages. See [Releasing PCBcraft](../releasing.md) for
-versioning and publication.
+Versioned releases use the standalone **Release PCBcraft** workflow. It selects
+and pins the current `release` commit, tests the native workspace on all three
+Blacksmith platforms, builds the packages and stages or publishes only when all
+those jobs pass. Release branch pushes do not trigger a duplicate CI run, and CI
+does not stage releases or gate that workflow. The release tests do not run the
+desktop-only Windows window presentation smoke test. See
+[Releasing PCBcraft](../releasing.md) for versioning and publication.

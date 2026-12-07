@@ -171,6 +171,74 @@ fn a_dry_run_runs_the_transaction_checks() {
     assert_eq!(s.revision(), revision);
 }
 
+/// Dry runs and refusals leave the revision, board and Undo/Redo history unchanged; a
+/// successful replacement adds exactly one Undo step and clears Redo.
+#[test]
+fn dry_runs_and_refusals_keep_revision_and_history() {
+    let (mut s, middle, a, b) = detoured();
+    s.apply("edit.undo", &json!({})).unwrap();
+    s.apply("edit.redo", &json!({})).unwrap();
+    let state = |s: &Session| (s.revision(), s.undo.len(), s.redo.len(), encode_documents(s.snapshot().unwrap()).unwrap());
+    let before = state(&s);
+    replace(&mut s, json!({"tracks":[middle],"points":meander(a, b),"dry_run":true})).unwrap();
+    assert_eq!(state(&s), before, "a dry run");
+    let mut off = meander(a, b);
+    off.last_mut().unwrap().x_nm += 1;
+    for dry_run in [false, true] {
+        replace(&mut s, json!({"tracks":[middle],"points":off,"dry_run":dry_run})).unwrap_err();
+        assert_eq!(state(&s), before, "a refused path, dry run {dry_run}");
+    }
+    s.apply("edit.undo", &json!({})).unwrap();
+    let undone = state(&s);
+    assert_eq!(undone.2, 1, "one redo step to discard");
+    replace(&mut s, json!({"tracks":[middle],"points":meander(a, b),"dry_run":true})).unwrap_err();
+    assert_eq!(state(&s), undone, "a dry run refused on the undone board");
+    s.apply("edit.redo", &json!({})).unwrap();
+    let redone = state(&s);
+    assert_eq!((redone.1, redone.2, &redone.3), (before.1, 0, &before.3), "the refusal kept the Redo step");
+    replace(&mut s, json!({"tracks":[middle],"points":meander(a, b)})).unwrap();
+    let after = state(&s);
+    assert_eq!((after.0, after.1, after.2), (redone.0 + 1, redone.1 + 1, 0), "one Undo step");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&s).3, before.3, "one Undo restores the run");
+}
+
+/// The contact check runs in units of the copper job's budget: one unit per board item at
+/// least, so a budget of one yields many times, and it reaches the same answer as one step.
+#[test]
+fn the_contact_check_yields_within_the_budget() {
+    let (mut s, middle, a, b) = detoured();
+    let front = copper_layers(&s)[0];
+    let x_nm = (a.x_nm + b.x_nm) / 2;
+    let spur = [Point { x_nm, y_nm: a.y_nm + 150_000 }, Point { x_nm, y_nm: a.y_nm + 1_000_000 }];
+    s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":spur,"expected_revision":s.revision()})).unwrap();
+    let project = s.snapshot().unwrap();
+    let board = view(&s);
+    let lands = lands_from_footprints(board.footprints());
+    let check = |width_nm: i64, budget: usize| -> (Result<(), String>, usize) {
+        let mut tracks = project.board.tracks.clone();
+        let params = json!({"tracks":[middle],"points":[a, b],"width_nm":width_nm});
+        let mut check = super::replace(&project, &mut tracks, &params, &mut BTreeSet::new()).unwrap().contacts;
+        let mut steps = 1;
+        loop {
+            match check.step(board, &lands, budget) {
+                Ok(true) => return (Ok(()), steps),
+                Ok(false) => steps += 1,
+                Err(error) => return (Err(error.to_string()), steps),
+            }
+        }
+    };
+    let items = board.tracks().len() + board.vias().len() + lands.len();
+    let (kept, steps) = check(DEFAULT_WIDTH_NM, 1);
+    assert_eq!(kept, Ok(()));
+    assert!(steps > items, "{steps} steps for {items} items");
+    assert_eq!(check(DEFAULT_WIDTH_NM, usize::MAX), (Ok(()), 1));
+    let (lost, steps) = check(100_000, 1);
+    assert!(lost.as_ref().is_err_and(|error| error.contains("track ")), "{lost:?}");
+    assert!(steps > items, "{steps} steps for {items} items");
+    assert_eq!(check(100_000, usize::MAX).0, lost);
+}
+
 /// A bare two-layer board with one two-segment run on front copper, returning the run's IDs
 /// in path order and the front layer.
 fn bare_run() -> (Session, Vec<Uuid>, Uuid) {

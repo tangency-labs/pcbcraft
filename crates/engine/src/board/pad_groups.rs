@@ -597,7 +597,7 @@ mod tests {
         editor.execute(editor.revision(), Action::SetFootprintPadGroups { net_ties: ties.clone(), jumper_groups: jumpers.clone() }).unwrap();
         let snapshot = editor.snapshot();
         let definition = snapshot.footprint().unwrap();
-        assert_eq!(definition.format, super::super::definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, super::super::definition::CURRENT_FORMAT);
         assert_eq!(definition.net_ties, ties);
         assert_eq!(definition.jumper_groups, jumpers);
         let reopened: Item = serde_json::from_value(serde_json::to_value(snapshot.as_ref()).unwrap()).unwrap();

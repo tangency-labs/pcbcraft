@@ -76,6 +76,7 @@ mod net_labels;
 mod no_connect;
 mod output_setup;
 mod pad_properties;
+mod pair_editor;
 mod part_documents;
 mod parts_browser;
 mod path_edit;
@@ -85,6 +86,7 @@ mod placement_filters;
 mod preferences;
 mod project_browser;
 mod project_files;
+mod project_thumbnail;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
@@ -125,7 +127,9 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
-pub use editor_windows::{APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
+#[cfg(not(target_arch = "wasm32"))]
+pub use editor_windows::app_icon;
+pub use editor_windows::{APP_ID, APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};
 use project_files::SaveFormat;
@@ -184,6 +188,27 @@ const COMMAND_SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAN
 
 /// A browser keeps Ctrl+N and Ctrl+Q for itself, and has no window of ours to quit.
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
+
+/// Escape a file path for the status bar's fixed UI font: each non-ASCII character becomes a
+/// distinct `\u{...}` escape and a literal backslash doubles, so two different paths cannot
+/// collapse to the same label and the text still rasterises. Kept local to display.
+#[cfg(not(target_arch = "wasm32"))]
+fn status_path(path: &str) -> String {
+    use std::fmt::Write as _;
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            // Double a literal backslash so an ASCII `\u{...}` in the path stays distinct from
+            // an encoded non-ASCII character.
+            '\\' => escaped.push_str("\\\\"),
+            c if c.is_ascii() => escaped.push(c),
+            c => {
+                let _ = write!(escaped, "\\u{{{:x}}}", c as u32);
+            }
+        }
+    }
+    escaped
+}
 
 /// The Help rows, in SolidCraft's order. Returns the row picked this frame.
 /// Connect AI assistants is desktop only: the browser can't host a local connection.
@@ -375,6 +400,7 @@ enum Dialog {
     BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
+    Pairs(Box<pair_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
     /// Expanded selection properties retain their originating view and revision.
     EditFields(Box<properties::Edit>),
@@ -452,6 +478,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
+    remote_pair: live_control::RemotePair,
+    #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
     #[cfg(not(target_arch = "wasm32"))]
     remote_screenshots: live_control::RemoteScreenshots,
@@ -474,7 +502,7 @@ pub struct PcbApp {
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
-    /// Schematic previews for Home's bundled example cards, prepared when Home is first drawn.
+    /// Project previews for Home's bundled example cards, prepared when Home is first drawn.
     example_previews: example_projects::ExamplePreviews,
     /// The project path the desktop command line asked to open, spent on the first drawn
     /// frame; `None` keeps startup at Home.
@@ -1780,6 +1808,15 @@ impl PcbApp {
     /// A mirrored board keeps its orientation label alongside action hints and errors.
     fn status(&mut self, ui: &mut Ui) {
         let name = self.session.project().map_or("No project open", |p| p.name.as_str()).to_owned();
+        // Show which local copy is open, so two folders/archives of the same project can be told
+        // apart without leaving the editor. Read-only: this never derives document identity.
+        // The status bar uses a fixed UI font without CJK glyphs, so non-ASCII characters become
+        // distinct `\u{...}` escapes: the label rasterises and two paths that differ only there
+        // stay distinguishable. `ProjectFiles::location` still keeps the real path for logic.
+        #[cfg(not(target_arch = "wasm32"))]
+        let location = self.files.location(&self.session).map(|path| status_path(&path));
+        #[cfg(target_arch = "wasm32")]
+        let location: Option<String> = None;
         let message = self.message.clone();
         let cancelable = if matches!(self.dialog, Dialog::None) && !self.home && self.views.active.workspace == Workspace::Board {
             self.cancelable_pour()
@@ -1858,7 +1895,11 @@ impl PcbApp {
         shell::status_bar(
             ui,
             |ui| {
-                ui.label(dim(name));
+                if let Some(location) = &location {
+                    ui.label(dim(name)).on_hover_text(format!("Location: {location}"));
+                } else {
+                    ui.label(dim(name));
+                }
                 if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
                     ui.label(dim(probe.status()));
                 }
@@ -1955,6 +1996,11 @@ impl PcbApp {
                     ui.label(dim("File operation in progress"));
                 } else if let Some(notice) = &self.file_notice {
                     ui.label(dim(notice.as_str()));
+                }
+                // Last, so a long path truncates behind the errors, hints and notices instead of
+                // pushing them past the clip edge. Hovering the project name still shows it all.
+                if let Some(location) = &location {
+                    ui.label(dim(format!(" · {location}")));
                 }
             },
             |ui| {
@@ -2967,6 +3013,7 @@ impl PcbApp {
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
+            Dialog::Pairs(edit) => self.pair_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
@@ -3175,12 +3222,22 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
+        self.run_live_request(ctx, request);
+    }
+
+    /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
         }
         if self.defer_copper(request.body()) {
             self.start_remote_copper(ctx, request, false);
+            return;
+        }
+        if self.defer_pair(request.body()) {
+            self.start_remote_pair(ctx, request, false);
             return;
         }
         if self.defer_package_completion(request.body()) {
@@ -3326,6 +3383,7 @@ impl PcbApp {
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
+            self.poll_remote_pair(&ctx);
             self.poll_remote_package_completion(&ctx);
             self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
@@ -3374,6 +3432,8 @@ impl PcbApp {
         let observing = self.automation.observing;
         #[cfg(target_arch = "wasm32")]
         let observing = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let painted_dialog = std::mem::discriminant(&self.dialog);
         pcbcraft_chrome::automation::begin(ui.ctx(), observing);
         self.editor_host_contents(ui, integrated_titlebar);
         // Native host gestures remain outside every workspace's early return,
@@ -3383,7 +3443,7 @@ impl PcbApp {
         }
         self.editor_drag_cursor(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        self.automation_painted(ui.ctx());
+        self.automation_painted(ui.ctx(), painted_dialog);
     }
 
     /// Dispatch workspace content without bypassing the common native-host epilogue.

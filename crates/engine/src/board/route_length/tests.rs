@@ -477,3 +477,40 @@ fn end_pad_branches_into_one_zone_make_the_path_ambiguous() {
     assert_eq!(path["status"], "ambiguous", "{path}");
     assert!(path["reasons"][0].as_str().unwrap().contains("zone"));
 }
+
+/// A pour at only one pad cannot join it to an unrouted pad elsewhere: the
+/// path is `not_connected`, not `ambiguous`.
+#[test]
+fn a_pour_at_one_pad_does_not_make_an_unrouted_pad_ambiguous() {
+    let (mut session, from, to, target, spare) = routed_path();
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let (a, far) = (center(&session, &from), center(&session, &spare));
+    assert!((far.x_nm - a.x_nm).abs().max((far.y_nm - a.y_nm).abs()) > 3_000_000, "the spare pad lies outside the pour");
+    let net: uuid::Uuid = target["net"].as_str().unwrap().parse().unwrap();
+    let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"board":board,"layer":edge,"points":[
+                {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},
+                {"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"board":board,"layer":layer,"points":[
+                {"x_nm":a.x_nm - 1_500_000,"y_nm":a.y_nm - 1_500_000},{"x_nm":a.x_nm + 1_500_000,"y_nm":a.y_nm - 1_500_000},
+                {"x_nm":a.x_nm + 1_500_000,"y_nm":a.y_nm + 1_500_000},{"x_nm":a.x_nm - 1_500_000,"y_nm":a.y_nm + 1_500_000}],
+                "net":net,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.apply(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+    let routed = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    assert_eq!(routed["route_length"]["path"]["status"], "ambiguous", "the pour touches the copper at `from`");
+    let reply = measure(&mut session, &target, Some((&from, &spare))).unwrap();
+    let path = &reply["route_length"]["path"];
+    assert_eq!(path["status"], "not_connected", "{path}");
+}

@@ -373,7 +373,10 @@ The command uses the same probe handler and **Follow selection** preference as
 the canvas. It preserves zoom, focus, edit selection, revision and history.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
-Headless sessions refuse window commands with a reason.
+Headless sessions refuse window commands with a reason. The exceptions are
+`file.save`, which an editable `pcbcraft-cli mcp --project` session runs to write
+its snapshot back to that project, and `file.save_as`, which writes it as a new
+project; see [saving a headless session](automation/headless-mcp.md#save-a-headless-session).
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
 `ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
@@ -459,6 +462,28 @@ that would break clearance are refused naming the object, its net, the gap and
 the clearance; a segment or range too short and a length outside the amplitude
 limits are refused with a reason too. The reply reports the bumps, the
 length added and the error; see [Length tuning](pcb/length-tuning.md).
+
+## Board regions
+
+`pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of
+one board that meet a rectangle, with their IDs, nets and geometry, optionally
+on one copper layer and of chosen kinds. Use it to plan or check a local edit
+without reading the whole project inspection. Pages are bounded by records and
+bytes (by default 200 records and 32,000 bytes), and a continuation carries the
+revision it belongs to, so a page from an older revision is refused with
+`stale_revision`. The command is read-only, works headless and live, and keeps
+its result with `inspect: false`. See
+[region inspection](automation/board-commands.md#region-inspection).
+
+## Placement report
+
+`pcb.placement_report` sums up the airwires the ratsnest draws: total airwire
+length and count, crossings between airwires overall and per pair of nets, and
+per-net and per-footprint lengths with the longest airwires and their pads. An
+optional `footprints` list limits it to airwires touching those parts, and
+`limit` bounds every list. A dense board can leave crossings as a lower bound,
+flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
+report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
 
 ## MCP reference
 

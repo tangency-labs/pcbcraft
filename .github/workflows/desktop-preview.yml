@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      ref:
+        description: Exact source commit selected by the calling workflow
+        type: string
+        default: ''
       artifact-prefix:
         required: true
         type: string
@@ -36,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
@@ -45,7 +49,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           key: desktop-preview-${{ matrix.platform }}
-          save-if: false
+          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
       - name: Abbreviate the nightly revision
         if: inputs.nightly
         id: nightly
@@ -57,7 +61,7 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: '11.0'
           PCBCRAFT_PACKAGED_BUILD: "1"
-          PCBCRAFT_BUILD_SHA: ${{ github.sha }}
+          PCBCRAFT_BUILD_SHA: ${{ inputs.ref || github.sha }}
           PCBCRAFT_NIGHTLY_REVISION: ${{ steps.nightly.outputs.revision }}
       - name: Build the Linux AppImage packager
         if: matrix.platform == 'linux-x86_64'
