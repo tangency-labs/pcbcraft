@@ -457,21 +457,26 @@ Properties and turn on the visibility checkbox beside it. Leave Value visible to
 show both, or hide Value to show only the part number.
 
 Through MCP, set the field with `part.set_fields`, then show it with
-`schematic.set_symbol_fields`:
+`schematic.set_symbol_fields`, passing the `revision` from the first reply as
+`expected_revision` (if the field already held the number, the first edit changes
+nothing and the revision stays the same):
 
 ```json
 {"edits":[{"component":"component-7","fields":{"manufacturer_part_number":{"name":"Manufacturer part number","value":"TLV75533PDBVR"}}}],"expected_revision":41}
 ```
 
 ```json
-{"symbol":"symbol-7","field_layout":{"value":{"offset":{"x_nm":0,"y_nm":2540000},"visible":false,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000},"manufacturer_part_number":{"offset":{"x_nm":0,"y_nm":2540000},"visible":true,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000}},"expected_revision":42}
+{"symbol":"symbol-7","field_layout":{"value":{"offset":{"x_nm":0,"y_nm":2540000},"visible":false,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000},"manufacturer_part_number":{"offset":{"x_nm":0,"y_nm":2540000},"visible":true,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000}},"expected_revision":<revision from the first reply>}
 ```
 
 `field_layout` replaces the unit's whole appearance map, so start from the
 symbol's current layout in `inspect_project` and change only these entries.
-Omit the `value` entry change to keep Value visible. Fields filled from a pinned
-manufacturer part ([above](#library-data-in-instance-fields)) start hidden in
-the same way and are shown with the same edit.
+This example hides Value and puts the part number in its place. To show both,
+keep the current `value` entry and give the part number an offset of its own, such
+as one grid step further from the body; labels are not moved apart automatically.
+A field newly created from a pinned manufacturer part
+([above](#library-data-in-instance-fields)) starts hidden in the same way and is
+shown with the same edit; an existing field it fills keeps its sheet appearance.
 
 ## Source organization and versioning
 
