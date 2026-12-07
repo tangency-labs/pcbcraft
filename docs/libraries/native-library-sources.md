@@ -148,7 +148,12 @@ Catalog placement picker; Library browsing itself never places an item.
 
 The source loader accepts any number of registrations. Each source is bounded to 8,192
 files, 1 MiB per file and 32 MiB of decoded UTF-8 content. Bundles are
-also bounded to 16 MiB before decoding. Folder reads reject symlinks, special
+also bounded to 16 MiB before decoding. All loaded sources together, built-in
+libraries included, may retain at most 1 GiB of that decoded content (32 full
+sources), in the catalog shared by the desktop app and headless sessions. A load
+or refresh that would pass it is refused before the catalog changes, with the
+replacement counted in place of the source it refreshes, so every loaded source
+stays searchable; remove a source to make room. Folder reads reject symlinks, special
 files and nested item directories. Other root files, such as a library's license
 text, are not treated as native item documents; retain those notices with the
 source and comply with the asset's redistribution terms when sharing it.
@@ -921,7 +926,7 @@ through its lower-right corner. Its result cache tracks source and filter change
 while the existing list renderer draws only visible rows. Search covers all
 loaded libraries, part names/IDs and manufacturer/MPN metadata. The number of native
 sources is not capped; each source keeps its bounds of 8,192 files and 32 MiB,
-with the existing 1 MiB per-file limit.
+with the existing 1 MiB per-file limit, within the 1 GiB total described above.
 
 Expanded Parts Catalog results use a dense table with Part, Default value and
 Library source columns, with the selected symbol and package details on the
