@@ -46,7 +46,9 @@ it, and **Esc** cancels. A moved pin keeps its place through renames, direction
 changes, other labels coming and going, sheet moves and resizes. A resize keeps
 at least one grid step between a moved pin and the corner past it, so a pin never
 lands on a corner; a corner handle stops there and `schematic.resize_sheet`
-refuses a smaller box. Pins that were never moved keep the automatic
+refuses a smaller box. A pin that already sits closer than one grid step to a corner
+keeps that smaller clearance, and a pin already on a corner stays there, so a resize
+never forces a box to grow. Pins that were never moved keep the automatic
 layout above and skip a slot a moved pin holds. Agents use
 `schematic.move_sheet_pin` with the sheet symbol `id`, the pin's `label-N` and a
 point on the outline within half a grid step of a grid point away from its corners
