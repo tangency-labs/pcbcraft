@@ -1,4 +1,5 @@
-//! Fabrication output export: one ZIP containing Gerber/drill files and their manifest.
+//! Board output export: one ZIP of fabrication files, or of the Base BOM and placement files,
+//! with their manifest.
 //!
 //! The UI thread captures the complete ZIP bytes. A native worker selects and writes the
 //! destination; browser builds request one download instead. The editor allows one active
@@ -29,6 +30,31 @@ pub(super) enum Outcome {
 pub(super) struct Source {
     pub board: BoardTarget,
     pub opening: u64,
+    pub kind: Kind,
+}
+
+/// What a captured ZIP holds. Only fabrication saves feed the Manufacturing review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Fabrication,
+    Assembly,
+}
+
+impl Kind {
+    /// The ZIP's name in notices, such as "Saved fabrication ZIP".
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Fabrication => "fabrication ZIP",
+            Self::Assembly => "BOM and placement ZIP",
+        }
+    }
+
+    fn export(self) -> &'static str {
+        match self {
+            Self::Fabrication => "fabrication export",
+            Self::Assembly => "BOM and placement export",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -55,20 +81,26 @@ impl Exports {
         self.pending.is_some()
     }
 
-    /// Take a finished export's result without waiting. A worker that stopped without reporting
-    /// is an error, and the slot is released either way.
-    pub(super) fn poll(&mut self) -> Option<Result<Outcome, String>> {
+    /// Take a finished export's kind and result without waiting. A worker that stopped without
+    /// reporting is an error, and the slot is released either way.
+    pub(super) fn poll(&mut self) -> Option<(Kind, Result<Outcome, String>)> {
         let pending = self.pending.as_ref()?;
+        let kind = pending.source.kind;
         let result = match pending.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("The fabrication export stopped before reporting its result.".into()),
+            Err(TryRecvError::Disconnected) => Err(format!("The {} stopped before reporting its result.", kind.export())),
         };
         if let Ok(Outcome::Saved(path)) = &result {
-            self.latest = Some((pending.source, path.clone()));
+            match kind {
+                Kind::Fabrication => self.latest = Some((pending.source, path.clone())),
+                // A BOM ZIP saved over the recorded fabrication ZIP replaced it.
+                Kind::Assembly if self.latest.as_ref().is_some_and(|(_, latest)| latest == path) => self.latest = None,
+                Kind::Assembly => {}
+            }
         }
         self.pending = None;
-        Some(result)
+        Some((kind, result))
     }
 
     /// Successful saves are discoverable while their captured board belongs to this opening.
@@ -89,8 +121,8 @@ impl Exports {
         archive: Archive,
         directory: Option<PathBuf>,
     ) -> Result<(), String> {
-        if self.busy() {
-            return Err("Finish the current fabrication export first.".into());
+        if let Some(pending) = &self.pending {
+            return Err(format!("Finish the current {} first.", pending.source.kind.export()));
         }
         let (send, receive) = mpsc::sync_channel(1);
         #[cfg(test)]
@@ -106,7 +138,7 @@ impl Exports {
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
-                    let _ = send.send(native(&name, &archive, directory.as_deref()));
+                    let _ = send.send(native(source.kind, &name, &archive, directory.as_deref()));
                     ctx.request_repaint();
                 })
                 .map_err(|e| e.to_string())?;
@@ -132,8 +164,12 @@ impl Exports {
 /// Ask where to save, then publish the captured ZIP at the selected path.
 /// Cancellation writes nothing; publication errors are reported rather than success.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-fn native(name: &str, archive: &Archive, directory: Option<&Path>) -> Result<Outcome, String> {
-    let mut dialog = rfd::FileDialog::new().set_title("Save fabrication outputs").set_file_name(name).add_filter("Zip archive", &["zip"]);
+fn native(kind: Kind, name: &str, archive: &Archive, directory: Option<&Path>) -> Result<Outcome, String> {
+    let title = match kind {
+        Kind::Fabrication => "Save fabrication outputs",
+        Kind::Assembly => "Save BOM and placement files",
+    };
+    let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter("Zip archive", &["zip"]);
     if let Some(directory) = directory {
         dialog = dialog.set_directory(directory);
     }

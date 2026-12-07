@@ -34,6 +34,23 @@ pins occupy the left edge; output and tri-state pins occupy the right. Direction
 does not yet enforce electrical rules. Up to 64 labels fit on a sheet, with stable
 slots so removing one does not move neighboring pins.
 
+Click a sheet pin, on its stub or its name, to select it; a click on the pin's end,
+or just outside the outline beside it, starts a wire as it does at a symbol pin.
+Drag a sheet pin from its stub or name, or select or hover it and press **M** (or
+**G**, or **Move** in the ribbon or its context menu) and then click, to move it
+along the outline. The pin snaps to the nearest grid point on the nearest edge, so
+it slides along an edge and jumps to another one as the pointer crosses over;
+a drop at a corner lands on the nearest grid point beside it, a point held by
+another pin is refused, and `schematic.move_sheet_pin` refuses a corner. Attached wires stretch with
+it, and **Esc** cancels. A moved pin keeps its place through renames, direction
+changes, other labels coming and going, sheet moves and resizes; a resize that
+would cut through it is refused. Pins that were never moved keep the automatic
+layout above and skip a slot a moved pin holds. Agents use
+`schematic.move_sheet_pin` with the sheet symbol `id`, the pin's `label-N` and a
+point on the outline within half a grid step of a grid point away from its corners
+(corners and points beyond that tolerance are refused); `inspect_editor` reports a selected pin as the view's
+`selected_hierarchy` `{"kind":"sheet_pin","id":"label-N"}`.
+
 The sheet name sits above its outline. Drag either the body or name to move the
 sheet, preserving the initial grab offset. Click to select it, then drag any of
 its four corner handles to resize; the opposite corner stays fixed and the
