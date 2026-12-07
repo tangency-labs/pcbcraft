@@ -136,7 +136,7 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
-        Dialog::NoConnects(_) => ("no_connect_check", Some("No-connect check"), fixed(dialog_target!("no_connect_check", "close"))),
+        Dialog::NoConnects(_) => ("no_connect_check", Some("Electrical rules check"), fixed(dialog_target!("no_connect_check", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::KiCadImport(status) => {
             use crate::kicad_import_ui::Status;
@@ -155,6 +155,10 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::DeleteLibraryItem(draft) if draft.command() == "app.library_delete_symbol" => {
             ("delete_library_item", Some("Delete symbol"), fixed("delete_library_symbol:cancel"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::DeleteLibraryItem(draft) if draft.command() == "app.library_delete_footprint" => {
+            ("delete_library_item", Some("Delete footprint"), fixed("delete_library_footprint:cancel"))
         }
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::DeleteLibraryItem(_) => ("delete_library_item", Some("Delete part"), fixed("delete_library_part:cancel")),

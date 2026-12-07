@@ -4,7 +4,8 @@
 //! nets, conflicting intended nets within a copper island, minimum track width, via annular ring,
 //! unrouted connections, the board outline (missing, copper outside it or inside a cut-out,
 //! copper too close to its edge) and overlapping footprint courtyards, decided from their
-//! actual supported shapes. Rule values resolve saved board defaults and bounded request-local
+//! actual supported shapes. Optional drill-spacing rules check hole to hole and hole to
+//! copper when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
 //! Silkscreen clearance uses the plotted same-side solder-mask openings.
@@ -36,6 +37,8 @@ pub const DEFAULT_MIN_ANNULAR_RING_NM: i64 = 100_000;
 /// Violations listed per report; the counts still cover every finding.
 const MAX_LISTED: usize = 1000;
 
+pub use super::relations::advisory::RelationAdvisory;
+
 /// The shared effective board defaults; hard limits and preferences have distinct fields.
 pub use super::rules::Values as Rules;
 
@@ -49,6 +52,8 @@ pub enum Kind {
     ZoneDisconnected,
     /// Current zone geometry could not be calculated or validated completely.
     ZoneFillUnavailable,
+    /// Retained zone fill that fabrication export cannot write as Gerber regions.
+    ZoneFabrication,
     /// Applicable hard requirements contradict, so the affected checking result is incomplete.
     NetClassConflict,
     /// Saved via intent no longer resolves to one active net on this board.
@@ -65,6 +70,10 @@ pub enum Kind {
     ViaDiameter,
     ViaDrill,
     AnnularRing,
+    /// Two drilled holes are closer than the optional hole-to-hole rule, or overlap.
+    HoleToHole,
+    /// A drilled hole is closer than the optional hole-to-copper rule to copper of another net.
+    HoleToCopper,
     Unconnected,
     NoOutline,
     /// Two or more closed Board Outline drawings cross, touch or share an edge, so their
@@ -117,6 +126,9 @@ pub struct Violation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub rules: Rules,
+    /// Drill-spacing minimums used by this check; omitted when neither is set.
+    #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
+    pub hole_spacing: super::rules::HoleSpacing,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -125,6 +137,9 @@ pub struct Report {
     pub violations: Vec<Violation>,
     pub counts: BTreeMap<Kind, usize>,
     pub total: usize,
+    /// Read-only results from the same checked snapshot. Never included in native counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relations: Option<RelationAdvisory>,
 }
 
 /// Count every finding while retaining only the first canonical report page. The sequence
@@ -156,9 +171,20 @@ impl Findings {
             }
         }
     }
-    /// Produce the deterministic capped report after every phase has completed.
-    fn finish(self, rules: Rules, sources: BTreeMap<String, super::rules::Source>) -> Report {
-        Report { rules, sources, class_rules: None, violations: self.listed.into_values().collect(), counts: self.counts, total: self.total }
+    /// Finish either checker with the advisory from its exact board snapshot. Both sections
+    /// are bounded independently; the advisory cannot change native findings or authored state.
+    /// The effective drill-spacing rules are reported beside the board defaults.
+    fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        Report {
+            rules: effective.values,
+            hole_spacing: effective.hole_spacing,
+            sources: effective.sources,
+            class_rules,
+            violations: self.listed.into_values().collect(),
+            counts: self.counts,
+            total: self.total,
+            relations: RelationAdvisory::capture(view.project()),
+        }
     }
 }
 
@@ -314,6 +340,7 @@ impl BoardView<'_> {
                 ProblemKind::Unavailable => Kind::ZoneFillUnavailable,
                 ProblemKind::Clearance => Kind::Clearance,
                 ProblemKind::BoardEdge => Kind::EdgeClearance,
+                ProblemKind::Fabrication => Kind::ZoneFabrication,
             };
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);
@@ -322,6 +349,7 @@ impl BoardView<'_> {
     }
 
     /// Check this board against `rules` and return every finding, sorted by kind and position.
+    /// The board's saved hole-spacing rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
@@ -350,7 +378,7 @@ impl BoardView<'_> {
                 .collect(),
             nets: Vec::new(),
         });
-        found.finish(effective.values, effective.sources.clone())
+        found.finish(self, effective.clone(), None)
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
@@ -367,6 +395,7 @@ impl BoardView<'_> {
             Err(message) => return self.unsupported_geometry(&effective, message),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
+        let holes = holes::board_holes(self, &effective.hole_spacing);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
         Self::add_zone_problems(problems, &mut found);
@@ -408,10 +437,10 @@ impl BoardView<'_> {
         }
         let mut silk = silk.finish(self, &mut found);
         while !silk.step(4096, &mut found) {}
+        let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
+        while !drills.step(&geometry, 4096, &mut found) {}
 
-        let mut report = found.finish(rules, effective.sources);
-        report.class_rules = class_rules;
-        report
+        found.finish(self, effective, class_rules)
     }
 
     fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
@@ -524,9 +553,10 @@ impl BoardView<'_> {
     /// Reports one [`Kind::Short`] violation per copper island that joins distinct intended nets,
     /// including direct pad contacts and arcs touching foreign copper. Listed violations are
     /// capped at [`MAX_LISTED`] (1,000); `report.total > report.violations.len()` indicates
-    /// truncation. Only `violations`, `counts` and `total` carry meaning on the returned
-    /// [`Report`] (`rules` is default and `sources` is empty). Does not run clearance, dimension,
-    /// outline or courtyard DRC checks. Requires a complete unbroken conductor projection.
+    /// truncation. The report carries the board's effective defaults and their sources, but
+    /// physical shorts do not consult class-specific rules, so `class_rules` is absent. Does not
+    /// run clearance, dimension, outline or courtyard DRC checks; refuses teardrop boards.
+    /// Requires a complete unbroken conductor projection.
     pub fn copper_shorts(self) -> Result<Report, String> {
         self.require_pad_group_support()?;
         self.require_no_teardrops()?;
@@ -565,7 +595,7 @@ impl BoardView<'_> {
             },
             &mut found,
         );
-        Ok(found.finish(Rules::default(), BTreeMap::new()))
+        Ok(found.finish(self, self.effective_rules(), None))
     }
 
     /// Report one short per physical island containing pads from distinct intended nets.
@@ -1149,7 +1179,11 @@ pub(crate) mod contour_tests;
 #[cfg(test)]
 pub(crate) mod short_tests;
 
+#[cfg(test)]
+mod hole_tests;
+
 mod courtyard;
+mod holes;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {

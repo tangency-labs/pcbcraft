@@ -1223,7 +1223,9 @@ impl LiveEditor<'_> {
         let app = &*self.app;
         let item_delete_review = matches!(&app.dialog, Dialog::DeleteLibraryItem(draft) if draft.command() == command);
         let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
-        app.editor_blocker(item_delete_review || pin_remap_review)
+        // Reading the displayed ERC report exempts only its dialog, not a pending file or project action.
+        let erc_report = command == pcbcraft_engine::erc::REPORT && matches!(app.dialog, Dialog::NoConnects(_));
+        app.editor_blocker(item_delete_review || pin_remap_review || erc_report)
     }
 
     /// Why the editor cannot run `command` now, in the order the GUI would stop it, with the
@@ -2961,6 +2963,18 @@ mod item_delete_tests {
         crate::native_sources::items::tests::finish(&mut app, &ctx);
         let editor = LiveEditor { app: &mut app, ctx: &ctx };
         assert!(editor.refusal("app.library_delete_symbol").is_none());
+        assert!(editor.refusal("app.library_delete_part").is_some());
+    }
+    /// A footprint review lets only `app.library_delete_footprint` through its modal guard (#707).
+    #[test]
+    fn footprint_review_passes_only_the_footprint_command() {
+        let (_temp, mut app, key) = crate::native_sources::items::tests::footprint_fixture();
+        let ctx = egui::Context::default();
+        app.begin_library_item_delete(&ctx, "deletable-footprint", &key).unwrap();
+        crate::native_sources::items::tests::finish(&mut app, &ctx);
+        let editor = LiveEditor { app: &mut app, ctx: &ctx };
+        assert!(editor.refusal("app.library_delete_footprint").is_none());
+        assert!(editor.refusal("app.library_delete_symbol").is_some());
         assert!(editor.refusal("app.library_delete_part").is_some());
     }
 }
