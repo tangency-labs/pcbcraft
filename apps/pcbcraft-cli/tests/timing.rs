@@ -10,7 +10,8 @@ use std::{
 use serde_json::{Value, json};
 
 /// Read a timing file's JSON Lines and check that every record carries `record_version` 1, one
-/// run id and a UTC RFC 3339 start time, with start times never going backwards; return the run id.
+/// run id and a UTC RFC 3339 start time; return the run id. Start times follow the system clock,
+/// which may step back, so their order is not checked.
 fn record_run_id(path: &Path) -> String {
     let text = std::fs::read_to_string(path).unwrap();
     let records: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -26,9 +27,6 @@ fn record_run_id(path: &Path) -> String {
                 && started_at.bytes().zip(shape.bytes()).all(|(byte, want)| if want == b'd' { byte.is_ascii_digit() } else { byte == want }),
             "{record}"
         );
-    }
-    for pair in records.windows(2) {
-        assert!(pair[0]["started_at"].as_str() <= pair[1]["started_at"].as_str(), "start times went backwards: {} then {}", pair[0], pair[1]);
     }
     records[0]["run_id"].as_str().unwrap().to_owned()
 }

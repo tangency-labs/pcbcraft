@@ -28,7 +28,7 @@ use pcbcraft_mcp::{
         Editor, TOKEN_ENV, call_editor_with_package_commit, call_editor_with_package_commit_timed, check_deferred_version, normalize_request,
         setup_upload::Upload, success_reply,
     },
-    timing::{CallRecord, EditorTiming, PhaseDetails, SessionKind, WIRE_TIMING_KEY, duration_ns, elapsed_ns},
+    timing::{CallRecord, CallStart, EditorTiming, PhaseDetails, SessionKind, WIRE_TIMING_KEY, duration_ns, elapsed_ns},
 };
 use serde_json::{Value, json};
 
@@ -1698,7 +1698,7 @@ fn send_live_reply(
     client_requested_timing: bool,
     timing_sink: Option<&TimingSink>,
     editor_timing: EditorTiming,
-    peer_started: Instant,
+    peer_started: CallStart,
     method: &str,
     command: Option<&str>,
     request_bytes: usize,
@@ -1722,7 +1722,7 @@ fn send_live_reply(
         Ok(timing) => (timing.serialize_ns, timing.write_ns, timing.bytes),
         Err(_) => (0, 0, 0),
     };
-    let total_ns = elapsed_ns(peer_started);
+    let total_ns = elapsed_ns(peer_started.instant);
     let details = editor_details(editor_timing, send_ns, serialize_extra_ns);
     sink.record(&CallRecord::new(
         method.to_owned(),
@@ -1764,7 +1764,7 @@ fn record_unanswered(
     client_requested_timing: bool,
     timing_sink: Option<&TimingSink>,
     editor_timing: EditorTiming,
-    peer_started: Instant,
+    peer_started: CallStart,
     method: &str,
     command: Option<&str>,
     request_bytes: usize,
@@ -1780,7 +1780,7 @@ fn record_unanswered(
         SessionKind::LiveEditor,
         false,
         peer_started,
-        elapsed_ns(peer_started),
+        elapsed_ns(peer_started.instant),
         editor_details(editor_timing, 0, 0),
         request_bytes,
         0,
@@ -1803,7 +1803,7 @@ fn serve_peer(
     wait: Waits,
     timing_sink: Option<&TimingSink>,
 ) {
-    let peer_started = Instant::now();
+    let peer_started = CallStart::now();
     let Ok(mut peer) = peer.configure(IO_TIMEOUT) else {
         return;
     };
@@ -1812,7 +1812,7 @@ fn serve_peer(
     };
     let mut client_requested_timing = body.as_object_mut().and_then(|fields| fields.remove(WIRE_TIMING_KEY)) == Some(Value::Bool(true));
     let mut timed = client_requested_timing || timing_sink.is_some();
-    let mut authenticate_ns = if timed { elapsed_ns(peer_started) } else { 0 };
+    let mut authenticate_ns = if timed { elapsed_ns(peer_started.instant) } else { 0 };
     let mut request_bytes = auth_timing.bytes;
     // Authentication anchors this exchange even while a separate body is in flight.
     let authenticated_generation = generation.load(Ordering::Acquire);
@@ -1835,7 +1835,7 @@ fn serve_peer(
                 timed = client_requested_timing || timing_sink.is_some();
                 request_bytes = request_bytes.saturating_add(extra_bytes);
                 // Authentication and the body transfer, which only an upload has.
-                authenticate_ns = if timed { elapsed_ns(peer_started) } else { 0 };
+                authenticate_ns = if timed { elapsed_ns(peer_started.instant) } else { 0 };
             }
             setup
         }
@@ -3746,8 +3746,8 @@ mod timing_tests {
     };
 
     /// Every record carries `record_version` 1, this process's run id and a UTC RFC 3339 start
-    /// time (`YYYY-MM-DDThh:mm:ss.ffffffZ`), and the start times of these sequential calls never
-    /// go backwards. The fixed-width form orders as text in time order.
+    /// time (`YYYY-MM-DDThh:mm:ss.ffffffZ`). Start times follow the system clock, which may step
+    /// back, so their order is not checked here.
     fn assert_record_identity(records: &[CallRecord]) {
         assert!(!records.is_empty());
         for record in records {
@@ -3761,9 +3761,6 @@ mod timing_tests {
                     && started_at.bytes().zip(shape.bytes()).all(|(byte, want)| if want == b'd' { byte.is_ascii_digit() } else { byte == want }),
                 "{line}"
             );
-        }
-        for pair in records.windows(2) {
-            assert!(pair[0].started_at <= pair[1].started_at, "start times went backwards: {:?} then {:?}", pair[0], pair[1]);
         }
     }
 

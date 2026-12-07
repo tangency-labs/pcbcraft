@@ -20,7 +20,7 @@ use crate::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
-    timing::{CallRecord, PhaseDetails, SessionKind, duration_ns, elapsed_ns},
+    timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns},
     tools::call_tool_timed,
 };
 use serde::{
@@ -291,8 +291,7 @@ impl Server {
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.timing.is_some() {
-            let started = Instant::now();
-            return self.handle_line_timed(line, started, 0, None).ok().flatten();
+            return self.handle_line_timed(line, CallStart::now(), 0, None).ok().flatten();
         }
         self.handle_line_untimed(line)
     }
@@ -344,12 +343,12 @@ impl Server {
     pub fn handle(&mut self, msg: Value) -> Option<Value> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sink) = self.timing.clone() {
-            let started = Instant::now();
+            let started = CallStart::now();
             let (method, tool, command) = call_labels(&msg);
             let mut details = PhaseDetails::default();
             let outcome = self.handle_message_timed(msg, None, &mut details);
             if let Some((reply, ok)) = outcome {
-                let total_ns = elapsed_ns(started);
+                let total_ns = elapsed_ns(started.instant);
                 let session = self.session_kind();
                 sink.record(&CallRecord::new(method, tool, command, session, ok, started, total_ns, details, 0, 0));
                 return Some(reply);
@@ -442,6 +441,7 @@ impl Server {
     #[cfg(not(target_arch = "wasm32"))]
     fn serve_timed(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
         while let Some(timed) = read_frame_timed(&mut input, MAX_LINE)? {
+            let started = CallStart { instant: timed.started_at, wall: timed.started_wall };
             let stdio_read_ns = duration_ns(Instant::now().saturating_duration_since(timed.started_at));
             match timed.frame {
                 Frame::Oversized => {
@@ -460,7 +460,7 @@ impl Server {
                             None,
                             self.session_kind(),
                             false,
-                            timed.started_at,
+                            started,
                             total_ns,
                             details,
                             timed.payload_bytes,
@@ -470,7 +470,7 @@ impl Server {
                 }
                 Frame::Message(line) => match String::from_utf8(line) {
                     Ok(line) => {
-                        let _ = self.handle_line_timed(&line, timed.started_at, stdio_read_ns, Some(&mut output))?;
+                        let _ = self.handle_line_timed(&line, started, stdio_read_ns, Some(&mut output))?;
                     }
                     Err(_) => {
                         let serialize_start = Instant::now();
@@ -488,7 +488,7 @@ impl Server {
                                 None,
                                 self.session_kind(),
                                 false,
-                                timed.started_at,
+                                started,
                                 total_ns,
                                 details,
                                 timed.payload_bytes,
@@ -508,7 +508,7 @@ impl Server {
     fn handle_line_timed(
         &mut self,
         line: &str,
-        started_at: Instant,
+        started_at: CallStart,
         stdio_read_ns: u64,
         output: Option<&mut dyn Write>,
     ) -> std::io::Result<Option<String>> {
@@ -531,7 +531,7 @@ impl Server {
                 write_frame(&mut WriteRef(out), encoded.as_bytes())?;
                 details.stdio_write_ns = details.stdio_write_ns.saturating_add(elapsed_ns(write_start));
             }
-            let total_ns = elapsed_ns(started_at);
+            let total_ns = elapsed_ns(started_at.instant);
             if let Some(sink) = &sink {
                 sink.record(&CallRecord::new(method, tool, command, session, ok, started_at, total_ns, details, request_bytes, encoded.len()));
             }
@@ -598,7 +598,7 @@ impl Server {
                     tool: Option<String>,
                     command: Option<String>,
                     ok: bool,
-                    started: Instant,
+                    started: CallStart,
                     total_ns: u64,
                     details: PhaseDetails,
                     request_bytes: usize,
@@ -607,7 +607,7 @@ impl Server {
                 let mut replies = Vec::new();
                 let mut entries: Vec<BatchEntry> = Vec::new();
                 for (index, msg) in batch.into_iter().enumerate() {
-                    let item_start = Instant::now();
+                    let item_start = CallStart::now();
                     let (method, tool, command) = call_labels(&msg);
                     let mut details = PhaseDetails::default();
                     let raw_text = raw_entries.as_ref().and_then(|raw| raw.get(index)).map(|raw| raw.get());
@@ -628,7 +628,7 @@ impl Server {
                             command,
                             ok,
                             started: item_start,
-                            total_ns: elapsed_ns(item_start),
+                            total_ns: elapsed_ns(item_start.instant),
                             details,
                             request_bytes: item_bytes,
                         });

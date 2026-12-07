@@ -308,11 +308,30 @@ pub struct CallRecord {
     pub clamped_ns: u64,
 }
 
+/// When a call started, on both clocks: the monotonic instant its durations are measured from,
+/// and the system-clock time read at the same moment, kept until the record is written so
+/// `started_at` never depends on when the record was built.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+pub struct CallStart {
+    /// Monotonic start, for `total_ns` and the phases.
+    pub instant: Instant,
+    /// System-clock start, written as `started_at`.
+    pub wall: SystemTime,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CallStart {
+    /// Sample both clocks now.
+    pub fn now() -> Self {
+        Self { instant: Instant::now(), wall: SystemTime::now() }
+    }
+}
+
 impl CallRecord {
-    /// Build a [`CallRecord`] for a call that began at the monotonic instant `started`,
-    /// ensuring `details` and `phases` never exceed `total_ns`. Stamps the record with
-    /// [`RECORD_VERSION`], this process's [`run_id`] and the call's wall-clock start time: the
-    /// system clock now, less the monotonic time elapsed since `started`.
+    /// Build a [`CallRecord`] for a call that began at `started`, ensuring `details` and
+    /// `phases` never exceed `total_ns`. Stamps the record with [`RECORD_VERSION`], this
+    /// process's [`run_id`] and the call's wall-clock start time sampled in `started`.
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -321,13 +340,13 @@ impl CallRecord {
         command: Option<String>,
         session: SessionKind,
         ok: bool,
-        started: Instant,
+        started: CallStart,
         total_ns: u64,
         mut details: PhaseDetails,
         request_bytes: usize,
         reply_bytes: usize,
     ) -> Self {
-        let started_at = format_rfc3339_utc(wall_clock_at(started));
+        let started_at = format_rfc3339_utc(started.wall);
         let clamped_ns = details.clamp_to_budget(total_ns);
         let phases = details.totals();
         Self {
@@ -458,13 +477,6 @@ pub fn run_id() -> &'static str {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos());
         format!("{nanos:x}-{:x}", std::process::id())
     })
-}
-
-/// The system-clock time at the monotonic instant `started`: now, less the time since then.
-#[cfg(not(target_arch = "wasm32"))]
-fn wall_clock_at(started: Instant) -> SystemTime {
-    let now = SystemTime::now();
-    now.checked_sub(started.elapsed()).unwrap_or(now)
 }
 
 /// Format `time` as UTC RFC 3339 with microseconds, e.g. `2000-02-29T00:00:00.000000Z`.

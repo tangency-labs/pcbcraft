@@ -24,6 +24,9 @@ pub struct TimedFrame {
     /// Monotonic instant captured right after the first non-empty chunk arrived, excluding idle
     /// wait before the request began.
     pub started_at: std::time::Instant,
+    /// System-clock time read together with `started_at`, so a timing record's wall-clock start
+    /// is the frame's arrival rather than a later sample less elapsed time.
+    pub started_wall: std::time::SystemTime,
     /// Payload bytes in the frame, excluding its terminating newline.
     pub payload_bytes: usize,
 }
@@ -66,7 +69,7 @@ pub fn read_frame_timed(input: &mut impl BufRead, limit: usize) -> io::Result<Op
     loop {
         let chunk = input.fill_buf()?;
         if chunk.is_empty() {
-            let Some(started_at) = started_at else {
+            let Some((started_at, started_wall)) = started_at else {
                 return Ok(None);
             };
             let frame = if oversized {
@@ -76,9 +79,9 @@ pub fn read_frame_timed(input: &mut impl BufRead, limit: usize) -> io::Result<Op
             } else {
                 Frame::Message(line)
             };
-            return Ok(Some(TimedFrame { frame, started_at, payload_bytes }));
+            return Ok(Some(TimedFrame { frame, started_at, started_wall, payload_bytes }));
         }
-        let start = *started_at.get_or_insert_with(std::time::Instant::now);
+        let (start, start_wall) = *started_at.get_or_insert_with(|| (std::time::Instant::now(), std::time::SystemTime::now()));
         let newline = chunk.iter().position(|&byte| byte == b'\n');
         let content_len = newline.unwrap_or(chunk.len());
         payload_bytes = payload_bytes.saturating_add(content_len);
@@ -93,7 +96,7 @@ pub fn read_frame_timed(input: &mut impl BufRead, limit: usize) -> io::Result<Op
         input.consume(content_len + usize::from(newline.is_some()));
         if newline.is_some() {
             let frame = if oversized { Frame::Oversized } else { Frame::Message(line) };
-            return Ok(Some(TimedFrame { frame, started_at: start, payload_bytes }));
+            return Ok(Some(TimedFrame { frame, started_at: start, started_wall: start_wall, payload_bytes }));
         }
     }
 }
