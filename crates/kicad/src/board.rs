@@ -54,9 +54,29 @@ pub struct Board {
     /// Footprint, routing and Edge.Cuts records with missing or invalid fields, each addressed
     /// by its record, in file order. Reading goes on past them, so one attempt names them all;
     /// an importer refuses a board that has any. A footprint record holding only drawings and
-    /// text ([`is_copper_or_opening_layer`] names none of its layers) is left out with a note
-    /// instead.
+    /// text ([`is_copper_or_opening_layer`] names none of its layers) goes to
+    /// [`Board::left_out_footprints`] instead.
     pub refused: Vec<String>,
+    /// How many of [`Board::refused`] are routing records. When it equals the records read,
+    /// [`Board::routes`] is empty though the board has routing.
+    pub refused_routes: usize,
+    /// Unreadable footprint records holding only drawings and text, in file order. The reader
+    /// can't tell whether a schematic part owns one, so the importer decides: it refuses one a
+    /// schematic part claims and leaves the rest out with a note.
+    pub left_out_footprints: Vec<LeftOutFootprint>,
+}
+
+/// An unreadable footprint record that holds only drawings and text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOutFootprint {
+    /// The record's place among the board's footprint records, counted from 1.
+    pub record: usize,
+    /// Its reference designator, when the record names exactly one non-empty one.
+    pub reference: Option<String>,
+    /// The source author excluded this placement from the schematic.
+    pub board_only: bool,
+    /// Why the record couldn't be read.
+    pub reason: String,
 }
 
 /// One placed footprint, including its optional link back to the schematic.
@@ -236,6 +256,8 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut saw_setup = false;
     let mut pad_count = 0;
     let mut refused = Vec::new();
+    let mut left_out_footprints = Vec::new();
+    let mut refused_routes = 0;
     let (mut footprint_records, mut edge_records) = (0, 0);
     while let Some(item) = reader.next_item()? {
         match item.head() {
@@ -268,17 +290,21 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                     return Err(Error::TooLarge(format!("the board has more than {MAX_FOOTPRINTS} footprints")));
                 }
                 footprint_records += 1;
-                match read_footprint(&item, footprint_records, &mut notes) {
-                    Ok(footprint) => {
+                match read_footprint(&item, footprint_records, &mut notes, &mut refused) {
+                    Ok(None) => {}
+                    Ok(Some(footprint)) => {
                         pad_count += footprint.pads.len();
                         if pad_count > MAX_PADS {
                             return Err(Error::TooLarge(format!("the board has more than {MAX_PADS} pads")));
                         }
                         footprints.push(footprint);
                     }
-                    Err(Error::InvalidRecord(why)) if drawings_only(&item) => {
-                        notes.add(&format!("footprint record {footprint_records} left out, as it holds only drawings and text: {why}"));
-                    }
+                    Err(Error::InvalidRecord(reason)) if drawings_only(&item) => left_out_footprints.push(LeftOutFootprint {
+                        record: footprint_records,
+                        reference: footprint_reference(&item).map(str::to_owned),
+                        board_only: footprint_board_only(&item),
+                        reason,
+                    }),
                     Err(Error::InvalidRecord(why)) => refused.push(why),
                     Err(error) => return Err(error),
                 }
@@ -298,7 +324,10 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                     .map_err(|field| Error::InvalidRecord(format!("board setup has an invalid or repeated {field}")))?;
             }
             Some("segment" | "arc" | "via") => match routes.push(&item, &mut notes) {
-                Err(Error::InvalidRecord(why)) => refused.push(why),
+                Err(Error::InvalidRecord(why)) => {
+                    refused.push(why);
+                    refused_routes += 1;
+                }
                 other => other?,
             },
             Some("net") => {
@@ -382,6 +411,8 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
         zone_record_count: zone_index,
         notes,
         refused,
+        refused_routes,
+        left_out_footprints,
     })
 }
 
@@ -402,12 +433,12 @@ fn drawings_only(node: &Node<'_>) -> bool {
     })
 }
 
-/// Read the placement and its local clearance overrides. Invalid footprint settings name the
-/// footprint, and invalid pad settings also include the pad number or record index.
-fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Footprint, Error> {
+/// The footprint's reference designator: its one `Reference` property, or for older files its
+/// one `reference` text. `None` when it is missing, empty or given more than once.
+fn footprint_reference<'n>(node: &'n Node<'_>) -> Option<&'n str> {
     let reference_properties = node.all("property").filter(|p| p.text(0) == Some("Reference"));
     let mut references = reference_properties.peekable();
-    let reference = if references.peek().is_some() {
+    if references.peek().is_some() {
         let mut values = references.map(|p| p.text(1));
         match (values.next(), values.next()) {
             (Some(Some(reference)), None) if !reference.is_empty() => Some(reference),
@@ -419,8 +450,22 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
             (Some(reference), None) if !reference.is_empty() => Some(reference),
             _ => None,
         }
-    };
-    let reference = reference.ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
+    }
+}
+
+/// Whether the footprint's attributes exclude it from the schematic.
+fn footprint_board_only(node: &Node<'_>) -> bool {
+    node.all("attr").any(|attributes| attributes.flag("board_only"))
+}
+
+/// Read the placement and its local clearance overrides of footprint record `index` (counted
+/// from 1). Invalid footprint settings name the footprint, and invalid pad settings also include
+/// the pad number or record index. A pad with missing or invalid fields doesn't
+/// stop reading: each such pad's reason goes to `refused`, and once every pad is read the
+/// footprint returns `Ok(None)`, blocked, so one attempt names all its bad pads. Any other
+/// invalid field is an [`Error::InvalidRecord`]; a size limit is [`Error::TooLarge`].
+fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mut Vec<String>) -> Result<Option<Footprint>, Error> {
+    let reference = footprint_reference(node).ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
     let edges = node
         .args()
         .iter()
@@ -441,19 +486,25 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     let at = unique(node, "at").map_err(bad)?.and_then(pose).ok_or_else(|| bad("position"))?;
     let uuid = source_id(node).map_err(bad)?;
     let schematic_path = optional_word(node, "path").map_err(bad)?.map(str::to_owned);
-    let board_only = node.all("attr").any(|attributes| attributes.flag("board_only"));
+    let board_only = footprint_board_only(node);
     let process_clearances = ProcessClearances::local(node, true).map_err(bad)?;
     let pad_process = PadProcess::local(node).map_err(bad)?;
     let mut pads = Vec::new();
-    for pad in node.all("pad") {
-        if pads.len() == MAX_PADS_PER_FOOTPRINT {
+    let mut pads_refused = false;
+    for (record, pad) in node.all("pad").enumerate() {
+        if record == MAX_PADS_PER_FOOTPRINT {
             return Err(Error::TooLarge(format!("footprint {reference} has more than {MAX_PADS_PER_FOOTPRINT} pads")));
         }
-        let parsed = read_pad(pad).map_err(|field| {
-            let label =
-                pad.text(0).filter(|text| !text.is_empty()).map_or_else(|| format!("at index {}", pads.len() + 1), |text| format!("{text:?}"));
-            Error::InvalidRecord(format!("footprint {reference}, pad {label} has an invalid or missing {field}"))
-        })?;
+        let parsed = match read_pad(pad) {
+            Ok(parsed) => parsed,
+            Err(field) => {
+                let label =
+                    pad.text(0).filter(|text| !text.is_empty()).map_or_else(|| format!("at index {}", record + 1), |text| format!("{text:?}"));
+                refused.push(format!("footprint {reference}, pad {label} has an invalid or missing {field}"));
+                pads_refused = true;
+                continue;
+            }
+        };
         if parsed.altered_shape && parsed.custom.is_none() && parsed.straight_corners.is_none() {
             notes.add("custom or altered pad shape geometry left out");
         }
@@ -464,6 +515,9 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
             notes.add("castellated pad designation left out");
         }
         pads.push(parsed);
+    }
+    if pads_refused {
+        return Ok(None);
     }
     if has_manufacturing_settings(node) {
         notes.add("footprint manufacturing settings left out");
@@ -549,7 +603,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         .take(64)
         .map(str::to_owned)
         .collect();
-    Ok(Footprint {
+    Ok(Some(Footprint {
         library_id,
         reference: reference.to_owned(),
         layer,
@@ -570,7 +624,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         edges,
         process_clearances,
         pad_process,
-    })
+    }))
 }
 
 /// Net-tie groups are separated strings, while jumper groups contain lists of pad numbers.

@@ -99,6 +99,9 @@ fn resolve_models(
 /// by what the import would leave out or change. A footprint that holds only drawings and text
 /// ([`drawings_only`]) and has no schematic part is left out with a report note when it can't
 /// be converted, since nothing electrical or fabricated besides its printing depends on it.
+/// The same holds for such a record the reader couldn't read
+/// ([`source::Board::left_out_footprints`]); one whose reference a board-eligible schematic part
+/// claims, or that repeats such a reference, is refused instead.
 /// Checks that need the refused items (net comparison, routed copper contacts and zones) are
 /// named as not yet run. Nothing is returned unless every check passes, so a refused import
 /// never yields a partly built project; a size limit stops at once.
@@ -206,12 +209,14 @@ fn convert(
                 crate::schematic::check_reference(&footprint.reference).map_err(error)?;
                 None
             } else {
+                // A schematic part claims this reference even when it repeats, so a repeated
+                // drawings-only footprint is refused rather than left out.
+                owned = components.contains_key(footprint.reference.as_str());
                 if !seen.insert(&footprint.reference) {
                     return Err(error("duplicate reference designator".into()));
                 }
                 let part =
                     *components.get(footprint.reference.as_str()).ok_or_else(|| error("no matching board-eligible schematic component".into()))?;
-                owned = true;
                 Some(part)
             };
             next = next
@@ -630,6 +635,17 @@ fn convert(
             },
         }
     }
+    // The reader can't tell whether a schematic part owns an unreadable drawings-only footprint,
+    // so one whose reference a board-eligible part claims is refused like any owned footprint.
+    for left_out in &source.left_out_footprints {
+        let claimed =
+            !standalone && !left_out.board_only && left_out.reference.as_deref().is_some_and(|reference| components.contains_key(reference));
+        if claimed {
+            refusals.add(left_out.reason.clone());
+        } else {
+            imported.report.note(&format!("footprint record {} left out, as it holds only drawings and text: {}", left_out.record, left_out.reason));
+        }
+    }
     // Parts whose footprints were refused can't be compared, so nets wait until they import.
     if !standalone {
         if refusals.is_empty() {
@@ -666,6 +682,7 @@ fn convert(
         (!standalone).then_some(&source_nets),
         &mut imported.report,
         &mut refusals,
+        source.refused_routes,
     );
     record(&mut refusals, routed)?;
     let complete_keepouts = match zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report) {
@@ -4766,6 +4783,32 @@ mod tests {
         assert_eq!(board.footprints().count(), 0);
         // The board's own silkscreen labels still import.
         assert_eq!(board.drawings().iter().filter(|drawing| drawing.text.is_some()).count(), 2);
+    }
+
+    /// A drawings-only footprint whose reference a schematic part claims is refused, not left
+    /// out: a repeat of an imported reference, and one the reader couldn't read (#1029).
+    #[test]
+    fn claimed_drawings_only_footprints_are_refused() {
+        let logo = r#"(footprint "Own:Logo" (layer "F.Cu") (at 1 1) (property "Reference" "R1")
+            (fp_line (start 0 0) (end 2 0) (stroke (width 0.15) (type solid)) (layer "F.SilkS")))"#;
+        let refusal = |extra: &str| {
+            let source = format!("{}{extra})", ROUTED_BOARD.strip_suffix(')').unwrap());
+            import(super::super::import(SCHEMATIC, "Claimed").unwrap(), &source).unwrap_err().to_string()
+        };
+        let message = refusal(logo);
+        assert!(message.contains("KiCad footprint R1: duplicate reference designator"), "{message}");
+        let message = refusal(&logo.replace("(at 1 1) ", ""));
+        assert!(message.contains("footprint R1 has an invalid or missing position"), "{message}");
+    }
+
+    /// When every routing record is refused, the refusal still says the routed-copper checks
+    /// wait for them (#1029).
+    #[test]
+    fn refused_routing_alone_names_the_waiting_copper_checks() {
+        let source = format!("{}(segment (start 1 2) (end 3 4) (layer \"F.Cu\")))", BOARD.strip_suffix(')').unwrap());
+        let message = import(super::super::import(SCHEMATIC, "Unrouted").unwrap(), &source).unwrap_err().to_string();
+        assert!(message.contains("routing record 1: width"), "{message}");
+        assert!(message.contains("routed copper as a whole and its contacts with pads"), "{message}");
     }
 
     #[test]

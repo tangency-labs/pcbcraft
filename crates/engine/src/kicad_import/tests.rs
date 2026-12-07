@@ -1835,3 +1835,29 @@ fn every_refused_sheet_of_a_hierarchy_is_named_in_one_refusal() {
         "{message}"
     );
 }
+
+/// Content the reader lost in one sheet doesn't hide another sheet's reasons: one refusal names
+/// both, each by its file and instance path (#1029).
+#[test]
+fn lost_content_and_other_sheet_reasons_are_named_together() {
+    const ROOT: &str = "61000000-0000-4000-8000-000000000000";
+    const A: &str = "61000000-0000-4000-8000-000000000001";
+    const B: &str = "61000000-0000-4000-8000-000000000002";
+    let block = |id: &str, x: u32, file: &str| {
+        format!(r#"(sheet (uuid "{id}") (at {x} 20) (size 25 25) (property "Sheetname" "{file}") (property "Sheetfile" "{file}.kicad_sch"))"#)
+    };
+    let root = format!(r#"(kicad_sch (uuid "{ROOT}") {} {})"#, block(A, 10, "lost"), block(B, 50, "bus"));
+    let occurrences = hierarchy::load("root.kicad_sch", |file, _| match file {
+        "root.kicad_sch" => Ok(root.clone()),
+        "lost.kicad_sch" => Ok("(kicad_sch (wire (pts (xy 0 20))))".to_owned()),
+        "bus.kicad_sch" => Ok("(kicad_sch (bus (pts (xy 0 20) (xy 5 20))))".to_owned()),
+        _ => Err("missing sheet".into()),
+    })
+    .unwrap();
+    let message = match hierarchy::import(&occurrences, "Lost and bus") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(message.contains(&format!("\n- lost.kicad_sch (/{ROOT}/{A}): wire without two points")), "{message}");
+    assert!(message.contains(&format!("\n- bus.kicad_sch (/{ROOT}/{B}): it uses buses")), "{message}");
+}

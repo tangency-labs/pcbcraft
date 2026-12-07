@@ -57,13 +57,14 @@ pub const MAX_WIRE_PIECES: usize = 4000;
 /// of the converted documents, so one identity, item and revision always means one content,
 /// as native sources require, and imports of different schematics never conflict.
 const LIBRARY_PREFIX: &str = "kicad-";
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PlacementState {
     components: BTreeMap<(String, String), ImportedComponent>,
     references: BTreeSet<String>,
     reserved: BTreeSet<String>,
 }
 
+#[derive(Clone)]
 struct ImportedComponent {
     id: u64,
     units: BTreeSet<u32>,
@@ -1141,6 +1142,10 @@ impl Builder {
     }
 
     /// Draw the wires, connect touching pins, place the labels and mark the no-connects.
+    ///
+    /// A mirrored, quarter-turned symbol whose pose is ambiguous refuses the sheet as
+    /// [`Blocked::Refused`], carrying `report` as it stands so the refusal still lists what the
+    /// import would leave out or change. Any other error is [`Blocked::Failed`].
     fn wire(
         &mut self,
         schematic: &Schematic,
@@ -1149,7 +1154,7 @@ impl Builder {
         converted: &BTreeMap<&str, symbols::Converted>,
         pins: &LibraryPins,
         report: &mut Report,
-    ) -> Result<(), CommandError> {
+    ) -> Result<(), Blocked> {
         // Where each pin connects, and the pins that share a point.
         let mut pins_at: BTreeMap<Point, Vec<(u64, u64, String)>> = BTreeMap::new();
         for p in placed {
@@ -1169,14 +1174,16 @@ impl Builder {
                     "symbol pin directly touches a hierarchy port at ({:.3}, {:.3}) mm; add a wire between separate endpoints before importing",
                     point.x_nm as f64 / 1e6,
                     point.y_nm as f64 / 1e6
-                )));
+                ))
+                .into());
             }
             if interfaces.insert(point, endpoint).is_some() {
                 return Err(CommandError::InvalidParams(format!(
                     "overlapping hierarchy anchors at ({:.3}, {:.3}) mm",
                     point.x_nm as f64 / 1e6,
                     point.y_nm as f64 / 1e6
-                )));
+                ))
+                .into());
             }
         }
         let mut cuts: BTreeSet<Point> = pins_at.keys().copied().collect();
@@ -1233,7 +1240,9 @@ impl Builder {
                 ));
             }
         }
-        refusals.check()?;
+        if !refusals.is_empty() {
+            return Err(Blocked::Refused(refusals, report.clone()));
+        }
         let routes = wiring::plan(&pieces, &stops);
         let edge_count = routes.len() + touching.len();
         if edge_count > crate::schematic::wiring::MAX_WIRES {
@@ -1241,7 +1250,8 @@ impl Builder {
                 "This KiCad schematic needs {} native wires; a sheet holds at most {}.",
                 edge_count,
                 crate::schematic::wiring::MAX_WIRES
-            )));
+            ))
+            .into());
         }
         let mut junctions: BTreeMap<Point, u64> = BTreeMap::new();
         for route in routes {

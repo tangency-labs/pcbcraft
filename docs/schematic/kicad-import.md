@@ -299,10 +299,11 @@ size limit (`cap_exceeded`), an unreadable file, a missing sheet file or a sheet
 cycle stops at once instead.
 
 Every sheet of a hierarchy is checked, and a source file used by several sheet
-symbols is named once when its reasons are the same. Every footprint, pad,
+symbols is named once for each distinct set of reasons. Every footprint, pad,
 routing record and Edge.Cuts record of a board is checked as well. Problems in
 the sheet structure itself, such as a sheet pin without its hierarchical label,
-still stop at the first, since the sheets can't be checked without it. With
+still stop at the first, since the sheets can't be checked without it; that
+refusal also names any content the reader couldn't read in each file. With
 `--board` or a `.kicad_pro`, the board is checked against the imported schematic,
 so its problems are listed once the schematic imports.
 
@@ -313,6 +314,7 @@ What blocks and what is left out:
 | Anything that changes a connection: the reasons below, a pad or routing record that can't be converted, a board net that disagrees with the schematic | Blocks |
 | Copper, holes, slots, solder mask, paste, adhesive, board outline and stackup that can't be represented | Blocks |
 | A footprint holding only drawings and text (no pads, holes, outline, rule areas, or drawings on copper, mask, paste or adhesive) and no schematic part, that can't be converted, such as a logo with an empty or unmatched reference | Left out, named in the report |
+| Such a footprint whose reference a schematic part claims, or that repeats a claimed reference | Blocks |
 | Footprint drawings on a user layer the board can't add | Left out, counted per footprint |
 | Sheet drawings, board text boxes, unsupported text styles and other appearance listed below | Left out, reported |
 

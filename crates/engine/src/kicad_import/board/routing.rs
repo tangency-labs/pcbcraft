@@ -26,6 +26,8 @@ use uuid::Uuid;
 /// record, so one attempt names them all. While `refusals` holds anything, from these records
 /// or an earlier stage, the copper is neither checked as a whole nor compared with the pads'
 /// nets, which would only repeat those reasons, and the project is left for the caller to drop.
+/// `refused_routes` counts routing records the reader already refused; when there are any, these
+/// checks are named as waiting even if no record was left to convert.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn import<'a>(
     project: &mut Project,
@@ -36,8 +38,9 @@ pub(super) fn import<'a>(
     source_nets: Option<&BTreeMap<SourceNet<'a>, BTreeSet<TerminalRef>>>,
     report: &mut Report,
     refusals: &mut crate::kicad_import::Refusals,
+    refused_routes: usize,
 ) -> Result<(), CommandError> {
-    if routes.is_empty() && (source_nets.is_some() || pad_nets.is_empty()) {
+    if routes.is_empty() && refused_routes == 0 && (source_nets.is_some() || pad_nets.is_empty()) {
         return Ok(());
     }
     let setup = project.board.setup.as_ref().ok_or_else(|| CommandError::InvalidParams("imported board has no setup".into()))?;

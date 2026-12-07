@@ -33,21 +33,58 @@ fn refused_records_are_all_named_and_reading_goes_on() {
     assert_eq!(board.edges.len(), 1);
 }
 
-/// A footprint record holding only drawings and text that can't be read is left out with a
-/// note instead of being refused; one with copper is refused (#1029).
+/// A footprint record holding only drawings and text that can't be read is passed on as left
+/// out, with its reference when it has one, for the importer to decide; one with copper is
+/// refused (#1029).
 #[test]
-fn an_unreadable_drawings_only_footprint_is_left_out_with_a_note() {
+fn an_unreadable_drawings_only_footprint_is_left_out_for_the_importer() {
     let logo = r#"(footprint "Own:Logo" (layer "F.Cu") (at 1 2) (property "Reference" "")
           (fp_poly (pts (xy 0 0) (xy 1 0) (xy 0 1)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS")))"#;
     let board = read_board(&format!("(kicad_pcb (version 20260206) {logo})")).unwrap();
     assert!(board.refused.is_empty() && board.footprints.is_empty(), "{:?}", board.refused);
-    assert!(
-        board.notes.iter().any(|(note, count)| note.starts_with("footprint record 1 left out, as it holds only drawings and text") && count == 1),
-        "{:?}",
-        board.notes.iter().collect::<Vec<_>>()
+    assert_eq!(
+        board.left_out_footprints,
+        [LeftOutFootprint { record: 1, reference: None, board_only: false, reason: "footprint 1 has a missing or invalid reference".into() }]
     );
+    // Without a position, a named one keeps its reference so the importer can find its owner.
+    let named = logo.replace("(at 1 2) (property \"Reference\" \"\")", "(property \"Reference\" \"U1\")");
+    let board = read_board(&format!("(kicad_pcb (version 20260206) {named})")).unwrap();
+    assert_eq!(board.left_out_footprints.len(), 1, "{:?}", board.refused);
+    assert_eq!(board.left_out_footprints[0].reference.as_deref(), Some("U1"));
     let copper = logo.replace("F.SilkS", "F.Cu");
     assert!(refusal(&format!("(kicad_pcb (version 20260206) {copper})")).contains("footprint 1 has a missing or invalid reference"));
+}
+
+/// Every bad pad of one footprint is named, not only the first, and the footprint stays out
+/// (#1029).
+#[test]
+fn every_bad_pad_of_a_footprint_is_named() {
+    let board = read_board(
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Pins" (property "Reference" "J1") (layer "F.Cu") (at 0 0)
+          (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu"))
+          (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu"))
+          (pad "3" thru_hole circle (at 4 0) (size 1 1) (layers "*.Cu"))))"#,
+    )
+    .unwrap();
+    assert!(board.footprints.is_empty());
+    assert_eq!(board.refused.len(), 2, "{:?}", board.refused);
+    assert!(board.refused[0].contains("footprint J1, pad \"1\"") && board.refused[0].contains("drill"), "{:?}", board.refused);
+    assert!(board.refused[1].contains("footprint J1, pad \"3\"") && board.refused[1].contains("drill"), "{:?}", board.refused);
+}
+
+/// A routing record the reader refuses is counted apart from the others, so the importer knows
+/// the board has routing even when none is left to convert (#1029).
+#[test]
+fn refused_routing_records_are_counted() {
+    let board = read_board(
+        r#"(kicad_pcb (version 20260206)
+        (segment (start 1 2) (end 3 4) (layer "F.Cu"))
+        (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts")))"#,
+    )
+    .unwrap();
+    assert!(board.routes.is_empty());
+    assert_eq!((board.refused.len(), board.refused_routes), (1, 1), "{:?}", board.refused);
 }
 
 #[test]
