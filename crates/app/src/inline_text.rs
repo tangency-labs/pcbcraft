@@ -90,7 +90,7 @@ impl PcbApp {
                             ui.painter(),
                             camera.screen(label.at, canvas),
                             &label.name,
-                            crate::net_labels::visual(label.style),
+                            crate::net_labels::visual(label),
                             label.rotation,
                             camera.unit_step(),
                             crate::net_labels::visual_text(label, camera.unit_step()).as_ref(),

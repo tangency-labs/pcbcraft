@@ -11,6 +11,12 @@ and work without an open project. [The native contracts](../libraries/part-schem
 distinguish part definitions from placed part instances. `schematic.place_part`
 pins the full native dependency set; `part.set_selection` edits package, MPN and
 typed requirements through the same revision-checked command path as the GUI.
+Both fill the instance's standard and custom fields from the pinned records when
+the orderable is set or changed. A field follows the new record only while it
+is empty or still holds the previous record's value, so typed text that matches
+that value follows too, and other text stays; read them back with
+`part.inspect_fields`. See
+[library data in instance fields](../libraries/part-schema.md#library-data-in-instance-fields).
 
 `library.check` takes transported `documents` with an optional footprint `item`
 or generic part `record` and returns typed findings for repeated pad numbers and
@@ -61,6 +67,20 @@ deadline no longer ends the reply wait. A client timeout or transport failure ca
 still lose the reply to a committed edit; inspect before retrying. See [package
 completion](../libraries/symbol-schema.md#complete-loose-packages) for the matching and
 electrical restrictions.
+
+On a board with relations, Preview and Apply check relation references the same
+way as other board edits, after the nets are reconciled. Package completion has
+no relation review, so a relation that would need a remap or would lose a
+reference refuses the command with `unavailable` and `details.reason`
+`remap_required` or `would_lose`; `details.rows` lists the relations. Nothing
+is edited. For these two reasons, delete the listed relations, complete the
+packages, then add the relations again.
+
+A short in a changed copper island that holds a relation's footprint refuses
+the command with `details.reason` `affected_short`. Here `details.rows` is
+`{"nets": [a, b]}`, the two nets that would be shorted, not relations, and
+nothing is edited. Resolve the short (for example, reroute or remove the copper
+that joins those nets), then retry package completion.
 
 `part.set_fields` edits several physical components as one revision-checked undo
 step, for a component table or an agent. `edits` holds one row per

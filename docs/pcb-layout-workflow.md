@@ -36,7 +36,7 @@ both PCB Layout and the 3D viewer for that layer.
 
 | Step | What works | Where |
 | --- | --- | --- |
-| Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Board setup |
+| Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
 | Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment and whole-shape edits | Draw |
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
@@ -125,8 +125,8 @@ footprints.
 ### Check the board
 
 Choose **Analyze → DRC**. The DRC card lists findings and the canvas shows where
-they occur. Select a finding to center it, then run the check again after
-editing. The removed track from the routing exercise produces the unrouted
+they occur. Select a finding to select and frame its objects, then run the
+check again after editing; an out-of-date finding does not navigate. The removed track from the routing exercise produces the unrouted
 connection in this example.
 
 [![DRC reports one unrouted connection on the LED flasher and marks it on the board.](book/images/drc-unrouted.png)](book/images/drc-unrouted.png)

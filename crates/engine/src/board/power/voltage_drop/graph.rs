@@ -1,6 +1,8 @@
-//! Routed-graph construction for the voltage-drop analysis.
+//! Routed-graph construction for the voltage-drop analysis and the route-length
+//! measurement.
 //!
-//! The builder turns one addressed net's copper into the node-and-edge graph the
+//! [`topology`] resolves one net's copper connectivity with geometric lengths and
+//! is shared by both analyses; [`build`] applies the resistance model. The builder turns one addressed net's copper into the node-and-edge graph the
 //! tree accumulation solves: pads, vias and zone islands become nodes, straight
 //! and arc tracks become resistive edges split at their contact points, and via
 //! barrels become edges between the layers they are contacted on. Everything the
@@ -137,12 +139,241 @@ impl Builder {
     }
 }
 
+/// One copper edge of a net's topology with its geometric length, before any
+/// electrical model is applied. Endpoints are raw builder nodes; [`Topology::compact`]
+/// turns them into plain indices.
+pub(crate) struct CopperEdge {
+    pub from: usize,
+    pub to: usize,
+    pub object: Uuid,
+    pub kind: EdgeKind,
+    /// Centerline length of a track sub-segment or swept length of a sub-arc; zero
+    /// for a barrel, whose height is [`CopperEdge::height_nm`].
+    pub length_nm: f64,
+    /// Track or arc width; zero for a barrel.
+    pub width_nm: i64,
+    /// The track's layer, or the barrel's upper contacted layer by copper position.
+    pub layer: Uuid,
+    /// The barrel's lower contacted layer; `None` for track and arc edges.
+    pub barrel_to: Option<Uuid>,
+    /// The barrel's stackup distance, `None` when a stratum between the layers has
+    /// no thickness. Always `None` for track and arc edges.
+    pub height_nm: Option<i64>,
+}
+
+/// One track or arc on the net with its full centerline or swept length.
+pub(crate) struct MemberTrack {
+    pub layer: Uuid,
+    pub kind: EdgeKind,
+    pub length_nm: f64,
+}
+
+/// One via on the net with its drill and the copper layers it is contacted on,
+/// ordered by stackup position.
+pub(crate) struct MemberVia {
+    pub id: Uuid,
+    pub drill_nm: i64,
+    pub contacted: Vec<Uuid>,
+}
+
+/// Stackup facts the edge models need: finished copper thickness per layer and
+/// the strata walk for barrel distances.
+#[derive(Default)]
+pub(crate) struct StackupFacts {
+    thickness: BTreeMap<Uuid, i64>,
+    copper_position: BTreeMap<Uuid, usize>,
+    strata: Vec<Option<i64>>,
+    stratum_layers: Vec<Option<Uuid>>,
+}
+
+impl StackupFacts {
+    /// Collect the facts from the project's board setup; a project without a setup
+    /// has no thickness and no distances.
+    fn collect(project: &crate::Project) -> Self {
+        let mut facts = Self::default();
+        if let Some(setup) = project.board_setup() {
+            for (position, stratum) in setup.stackup().strata.iter().enumerate() {
+                match stratum {
+                    crate::board::setup::Stratum::Copper { layer, thickness_nm, .. } => {
+                        facts.copper_position.insert(*layer, position);
+                        if let Some(thickness_nm) = thickness_nm {
+                            facts.thickness.insert(*layer, *thickness_nm);
+                        }
+                        facts.stratum_layers.push(Some(*layer));
+                        facts.strata.push(*thickness_nm);
+                    }
+                    crate::board::setup::Stratum::Dielectric { thickness_nm, .. } => {
+                        facts.stratum_layers.push(None);
+                        facts.strata.push(*thickness_nm);
+                    }
+                }
+            }
+        }
+        facts
+    }
+
+    /// The finished copper thickness of one layer, when the stackup specifies it.
+    pub(crate) fn thickness(&self, layer: Uuid) -> Option<i64> {
+        self.thickness.get(&layer).copied()
+    }
+
+    /// The stratum index of one copper layer in the stackup, top first.
+    pub(crate) fn copper_position(&self, layer: Uuid) -> Option<usize> {
+        self.copper_position.get(&layer).copied()
+    }
+
+    /// The stackup distance between two copper layers; see [`stackup_distance`].
+    pub(crate) fn distance(&self, a: Uuid, b: Uuid) -> Option<i64> {
+        stackup_distance(&self.strata, &self.stratum_layers, a, b)
+    }
+}
+
+/// A compacted graph: node count, edges between plain node indices with their
+/// payloads, and each pad's node by geometry name.
+pub(crate) type Compacted<T> = (usize, Vec<(usize, usize, T)>, BTreeMap<String, usize>);
+
+/// One net's copper connectivity with geometric lengths: the shared base of the
+/// voltage-drop graph and the route-length measurement.
+///
+/// Tracks are split at their contact points, zero-length intervals are joined,
+/// and every via contributes one barrel edge per consecutive pair of contacted
+/// layers whatever its drill or stackup distance; electrical models decide which
+/// edges they can use. Contacts that the model cannot place are refusals.
+pub(crate) struct Topology {
+    builder: Builder,
+    /// Copper edges in member order: tracks and arcs first, then via barrels.
+    pub edges: Vec<CopperEdge>,
+    /// Every track and arc on the net, in member order, including a capped net's.
+    pub tracks: Vec<MemberTrack>,
+    /// Every via on the net, in member order. A capped net's vias have no contacts.
+    pub vias: Vec<MemberVia>,
+    /// The net exceeded [`MAX_NET_COPPER`]: no contacts or edges were built and the
+    /// one refusal names the cap.
+    pub capped: bool,
+    /// Geometry names (`footprint:pad` or object UUID) of the net's items that a
+    /// filled same-net zone island touches, whether or not zones were joined.
+    pub zone_touched: BTreeSet<String>,
+    pub stackup: StackupFacts,
+}
+
+impl Topology {
+    /// Model refusals found while placing contacts; see [`RoutedGraph::refusals`].
+    pub(crate) fn refusals(&self) -> &[String] {
+        &self.builder.refusals
+    }
+
+    /// Missing facts found while building, such as unfilled zones.
+    pub(crate) fn reasons(&self) -> &[String] {
+        &self.builder.reasons
+    }
+
+    /// Pad nodes by geometry name before compaction.
+    fn raw_pads(&self) -> BTreeMap<String, usize> {
+        self.builder.nodes.iter().filter_map(|(key, node)| if let NodeKey::Pad(name) = key { Some((name.clone(), *node)) } else { None }).collect()
+    }
+
+    /// Compact the chosen edges and every pad to plain node indices, numbered in
+    /// first-use order: edges first, then pads in name order. Edges whose ends share
+    /// one junction are dropped. Returns the node count, the edges and the pads.
+    pub(crate) fn compact<T>(&mut self, edges: Vec<(usize, usize, T)>) -> Compacted<T> {
+        let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut index = |builder: &mut Builder, node: usize| -> usize {
+            let root = builder.root(node);
+            let next = remap.len();
+            *remap.entry(root).or_insert(next)
+        };
+        let mut compacted = Vec::with_capacity(edges.len());
+        for (from, to, value) in edges {
+            let (from, to) = (index(&mut self.builder, from), index(&mut self.builder, to));
+            if from != to {
+                compacted.push((from, to, value));
+            }
+        }
+        let mut pads = BTreeMap::new();
+        for (name, node) in self.raw_pads() {
+            pads.insert(name, index(&mut self.builder, node));
+        }
+        (remap.len(), compacted, pads)
+    }
+}
+
 /// Build the routed graph of one board net membership.
 ///
 /// `persistent_net` names the net's registry identity for zone matching; a derived
 /// target passes `None` and zone-only copper stays unattributed. `rise_k` scales
-/// copper resistivity for every edge.
+/// copper resistivity for every edge. Edges on a layer without a finished copper
+/// thickness and barrels without a stackup distance are left out with a reason;
+/// an infeasible via drill is a refusal.
 pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Option<Uuid>, rise_k: f64) -> Result<RoutedGraph, CommandError> {
+    let mut topology = topology(view, membership, persistent_net, true)?;
+    if topology.capped {
+        // Pad membership survives the cap — the request's pads are still on the
+        // net — so the cap refusal is reported instead of a pad lookup failure.
+        return Ok(RoutedGraph {
+            node_count: topology.builder.parent.len(),
+            edges: Vec::new(),
+            pads: topology.raw_pads(),
+            refusals: topology.builder.refusals,
+            reasons: Vec::new(),
+        });
+    }
+    if topology.tracks.iter().any(|track| topology.stackup.thickness(track.layer).is_none()) {
+        topology.builder.reason("a layer's finished copper thickness is unspecified");
+    }
+    let mut drills: BTreeMap<Uuid, i64> = BTreeMap::new();
+    for via in &topology.vias {
+        if !super::via_drill_is_feasible(via.drill_nm) {
+            topology.builder.refusal("a via drill is too small for the published plating range");
+            continue;
+        }
+        drills.insert(via.id, via.drill_nm);
+    }
+    let mut kept: Vec<(usize, usize, GraphEdge)> = Vec::new();
+    let edges = std::mem::take(&mut topology.edges);
+    for edge in edges {
+        let graph_edge = |pessimistic_ohm: f64, optimistic_ohm: f64| GraphEdge {
+            from: 0,
+            to: 0,
+            pessimistic_ohm,
+            optimistic_ohm,
+            object: edge.object,
+            kind: edge.kind,
+        };
+        match edge.kind {
+            EdgeKind::Track | EdgeKind::Arc => {
+                let Some(thickness_nm) = topology.stackup.thickness(edge.layer) else { continue };
+                let resistance = super::track_resistance_ohm(edge.length_nm as i64, edge.width_nm, thickness_nm, rise_k);
+                kept.push((edge.from, edge.to, graph_edge(resistance, resistance)));
+            }
+            EdgeKind::ViaBarrel => {
+                // An infeasible drill was refused above, so it never hides behind an
+                // unspecified distance.
+                let Some(&drill_nm) = drills.get(&edge.object) else { continue };
+                let Some(height_nm) = edge.height_nm else {
+                    topology.builder.reason("a via barrel's layer distance is unspecified in the stackup");
+                    continue;
+                };
+                let super::Barrel::Range { pessimistic_ohm, optimistic_ohm } = super::via_barrel_bounds_ohm(drill_nm, height_nm, rise_k) else {
+                    topology.builder.refusal("a via drill is too small for the published plating range");
+                    continue;
+                };
+                kept.push((edge.from, edge.to, graph_edge(pessimistic_ohm, optimistic_ohm)));
+            }
+        }
+    }
+    let (node_count, edges, pads) = topology.compact(kept);
+    let edges = edges.into_iter().map(|(from, to, edge)| GraphEdge { from, to, ..edge }).collect();
+    Ok(RoutedGraph { node_count, edges, pads, refusals: topology.builder.refusals, reasons: topology.builder.reasons })
+}
+
+/// Build the copper topology of one board net membership.
+///
+/// `persistent_net` names the net's registry identity for zone matching. With
+/// `include_zones`, filled same-net zone islands join their contacted copper as
+/// ideal nodes and that copper joins the net; without it, zones join nothing and
+/// only [`Topology::zone_touched`] records their contacts. A net above
+/// [`MAX_NET_COPPER`] returns its pads, tracks and vias with no contacts.
+pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: Option<Uuid>, include_zones: bool) -> Result<Topology, CommandError> {
     let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
     let fill = view.filled_zones().and_then(|result| result.ok());
     let project = view.project();
@@ -175,6 +406,11 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
             builder.reason("the net's zones are not filled; refill zones to include their copper");
         }
     }
+    let zone_touched: BTreeSet<String> = zone_contacted.iter().filter_map(|&index| geometry.items.get(index)).map(|item| item.name.clone()).collect();
+    if !include_zones {
+        zone_joins.clear();
+        zone_contacted.clear();
+    }
     let mut member_items: Vec<usize> = Vec::new();
     for (index, item) in geometry.items.iter().enumerate() {
         if item.mechanical {
@@ -184,24 +420,45 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
             member_items.push(index);
         }
     }
+
+    // Member tracks and vias with their own lengths and drills; these need no
+    // contacts, so a capped net still reports them.
+    let mut member_tracks: Vec<MemberTrack> = Vec::new();
+    let mut member_vias: Vec<MemberVia> = Vec::new();
+    for &index in &member_items {
+        let item = &geometry.items[index];
+        match item.kind {
+            ObjectKind::Track => {
+                let id = identity(&item.name)?;
+                if let Some(track) = tracks.get(&id) {
+                    let length_nm = track_length_nm(track);
+                    member_tracks.push(MemberTrack { layer: track.layer, kind: EdgeKind::Track, length_nm });
+                } else if let Some(arc) = arcs.get(&id) {
+                    let length_nm = item.contour.arc_geometry().map_or(0., |geometry| geometry.radius() * geometry.sweep());
+                    member_tracks.push(MemberTrack { layer: arc.layer, kind: EdgeKind::Arc, length_nm });
+                }
+            }
+            ObjectKind::Via => {
+                let id = identity(&item.name)?;
+                if let Some(via) = vias.get(&id) {
+                    member_vias.push(MemberVia { id, drill_nm: via.drill_nm, contacted: Vec::new() });
+                }
+            }
+            _ => {}
+        }
+    }
+    let stackup = StackupFacts::collect(project);
+
     if member_items.len() > MAX_NET_COPPER {
-        // Pad membership survives the cap — the request's pads are still on the
-        // net — so the cap refusal is reported instead of a pad lookup failure.
         let mut builder = Builder { nodes: BTreeMap::new(), parent: Vec::new(), splits: BTreeMap::new(), refusals: Vec::new(), reasons: Vec::new() };
-        let mut pads = BTreeMap::new();
         for &index in &member_items {
             let item = &geometry.items[index];
             if item.kind == ObjectKind::Pad {
-                pads.insert(item.name.clone(), builder.node(NodeKey::Pad(item.name.clone())));
+                builder.node(NodeKey::Pad(item.name.clone()));
             }
         }
-        return Ok(RoutedGraph {
-            node_count: builder.parent.len(),
-            edges: Vec::new(),
-            pads,
-            refusals: vec![format!("the net has more than {MAX_NET_COPPER} copper objects for this analysis")],
-            reasons: Vec::new(),
-        });
+        builder.refusal(&format!("the net has more than {MAX_NET_COPPER} copper objects for this analysis"));
+        return Ok(Topology { builder, edges: Vec::new(), tracks: member_tracks, vias: member_vias, capped: true, zone_touched, stackup });
     }
 
     // Allocate pad and splittable-endpoint nodes up front; via layer nodes are
@@ -298,33 +555,8 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
         }
     }
 
-    // Stackup facts: copper thickness per layer, copper positions and the strata
-    // walk for barrel distances.
-    let mut thickness: BTreeMap<Uuid, i64> = BTreeMap::new();
-    let mut copper_position: BTreeMap<Uuid, usize> = BTreeMap::new();
-    let mut strata: Vec<Option<i64>> = Vec::new();
-    let mut stratum_layers: Vec<Option<Uuid>> = Vec::new();
-    if let Some(setup) = project.board_setup() {
-        for (position, stratum) in setup.stackup().strata.iter().enumerate() {
-            match stratum {
-                crate::board::setup::Stratum::Copper { layer, thickness_nm, .. } => {
-                    copper_position.insert(*layer, position);
-                    if let Some(thickness_nm) = thickness_nm {
-                        thickness.insert(*layer, *thickness_nm);
-                    }
-                    stratum_layers.push(Some(*layer));
-                    strata.push(*thickness_nm);
-                }
-                crate::board::setup::Stratum::Dielectric { thickness_nm, .. } => {
-                    stratum_layers.push(None);
-                    strata.push(*thickness_nm);
-                }
-            }
-        }
-    }
-
-    // Straight and arc edges at their own resistances, split at contact points.
-    let mut edges: Vec<GraphEdge> = Vec::new();
+    // Straight and arc edges at their own lengths, split at contact points.
+    let mut edges: Vec<CopperEdge> = Vec::new();
     for &index in &member_items {
         let item = &geometry.items[index];
         if item.kind != ObjectKind::Track {
@@ -332,9 +564,16 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
         }
         let id = identity(&item.name)?;
         let layer = item.layers[0];
-        let Some(&thickness_nm) = thickness.get(&layer) else {
-            builder.reason("a layer's finished copper thickness is unspecified");
-            continue;
+        let edge = |from: usize, to: usize, kind: EdgeKind, length_nm: f64, width_nm: i64| CopperEdge {
+            from,
+            to,
+            object: id,
+            kind,
+            length_nm,
+            width_nm,
+            layer,
+            barrel_to: None,
+            height_nm: None,
         };
         if let Some(track) = tracks.get(&id) {
             let mut points: Vec<(f64, i64, i64, usize)> = Vec::new();
@@ -362,11 +601,7 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
                     builder.join(a.3, b.3);
                     continue;
                 }
-                let resistance = super::track_resistance_ohm(length_nm as i64, track.width_nm, thickness_nm, rise_k);
-                let (from, to) = (builder.root(a.3), builder.root(b.3));
-                if from != to {
-                    edges.push(GraphEdge { from, to, pessimistic_ohm: resistance, optimistic_ohm: resistance, object: id, kind: EdgeKind::Track });
-                }
+                edges.push(edge(a.3, b.3, EdgeKind::Track, length_nm, track.width_nm));
             }
         } else if let Some(arc) = arcs.get(&id) {
             let Some(arc_geometry) = item.contour.arc_geometry() else { continue };
@@ -390,92 +625,45 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
                     builder.join(pair[0].1, pair[1].1);
                     continue;
                 }
-                let length_nm = radius * span;
-                let resistance = super::track_resistance_ohm(length_nm as i64, arc.width_nm, thickness_nm, rise_k);
-                let (from, to) = (builder.root(pair[0].1), builder.root(pair[1].1));
-                if from != to {
-                    edges.push(GraphEdge { from, to, pessimistic_ohm: resistance, optimistic_ohm: resistance, object: id, kind: EdgeKind::Arc });
-                }
+                edges.push(edge(pair[0].1, pair[1].1, EdgeKind::Arc, radius * span, arc.width_nm));
             }
         }
     }
 
-    // Via barrel edges between consecutive contacted layers. The contacted layer
-    // nodes are collected in one pass over the key map; the drill's feasibility
-    // is checked before the stackup distance so an infeasible drill is never
-    // hidden behind an unspecified distance.
-    let via_layers: BTreeMap<Uuid, Vec<(usize, Uuid)>> = {
-        let mut by_via: BTreeMap<Uuid, Vec<(usize, Uuid)>> = BTreeMap::new();
-        for (key, node) in &builder.nodes {
-            if let NodeKey::ViaLayer { via, layer } = key {
-                by_via.entry(*via).or_default().push((*node, *layer));
-            }
+    // Via barrel edges between consecutive contacted layers, ordered by copper
+    // position. The contacted layer nodes are collected in one pass over the key map.
+    let mut via_layers: BTreeMap<Uuid, Vec<(usize, Uuid)>> = BTreeMap::new();
+    for (key, node) in &builder.nodes {
+        if let NodeKey::ViaLayer { via, layer } = key {
+            via_layers.entry(*via).or_default().push((*node, *layer));
         }
-        by_via
-    };
-    for &index in &member_items {
-        let item = &geometry.items[index];
-        if item.kind != ObjectKind::Via {
-            continue;
-        }
-        let via = identity(&item.name)?;
-        let Some(record) = vias.get(&via) else { continue };
-        if !super::via_drill_is_feasible(record.drill_nm) {
-            builder.refusal("a via drill is too small for the published plating range");
-            continue;
-        }
-        let Some(contacted) = via_layers.get(&via) else { continue };
-        if contacted.len() < 2 {
-            continue;
-        }
-        let mut contacted = contacted.clone();
-        contacted.sort_by_key(|(_, layer)| copper_position.get(layer).copied().unwrap_or(usize::MAX));
+    }
+    for via in &mut member_vias {
+        let Some(contacted) = via_layers.get_mut(&via.id) else { continue };
+        contacted.sort_by_key(|(_, layer)| stackup.copper_position.get(layer).copied().unwrap_or(usize::MAX));
+        via.contacted = contacted.iter().map(|(_, layer)| *layer).collect();
         for pair in contacted.windows(2) {
-            let ((node_a, layer_a), (node_b, layer_b)) = (&pair[0], &pair[1]);
-            let Some(height_nm) = stackup_distance(&strata, &stratum_layers, *layer_a, *layer_b) else {
-                builder.reason("a via barrel's layer distance is unspecified in the stackup");
-                continue;
-            };
-            // The drill was checked above, so the barrel is feasible by construction.
-            let super::Barrel::Range { pessimistic_ohm, optimistic_ohm } = super::via_barrel_bounds_ohm(record.drill_nm, height_nm, rise_k) else {
-                builder.refusal("a via drill is too small for the published plating range");
-                continue;
-            };
-            let (from, to) = (builder.root(*node_a), builder.root(*node_b));
-            if from != to {
-                edges.push(GraphEdge { from, to, pessimistic_ohm, optimistic_ohm, object: via, kind: EdgeKind::ViaBarrel });
-            }
+            let ((node_a, layer_a), (node_b, layer_b)) = (pair[0], pair[1]);
+            edges.push(CopperEdge {
+                from: node_a,
+                to: node_b,
+                object: via.id,
+                kind: EdgeKind::ViaBarrel,
+                length_nm: 0.,
+                width_nm: 0,
+                layer: layer_a,
+                barrel_to: Some(layer_b),
+                height_nm: stackup.distance(layer_a, layer_b),
+            });
         }
     }
+    Ok(Topology { builder, edges, tracks: member_tracks, vias: member_vias, capped: false, zone_touched, stackup })
+}
 
-    // Compact nodes to their union-find roots so the accumulation sees plain indices.
-    let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
-    let compact = |builder: &mut Builder, node: usize, remap: &mut BTreeMap<usize, usize>| -> usize {
-        let root = builder.root(node);
-        let next = remap.len();
-        *remap.entry(root).or_insert(next)
-    };
-    let mut final_edges = Vec::with_capacity(edges.len());
-    for edge in edges {
-        let (from, to) = (compact(&mut builder, edge.from, &mut remap), compact(&mut builder, edge.to, &mut remap));
-        if from == to {
-            continue;
-        }
-        final_edges.push(GraphEdge { from, to, ..edge });
-    }
-    let pad_nodes: Vec<(String, usize)> = builder
-        .nodes
-        .iter()
-        .filter_map(|(key, node)| match key {
-            NodeKey::Pad(name) => Some((name.clone(), *node)),
-            _ => None,
-        })
-        .collect();
-    let mut pads = BTreeMap::new();
-    for (name, node) in pad_nodes {
-        pads.insert(name, compact(&mut builder, node, &mut remap));
-    }
-    Ok(RoutedGraph { node_count: remap.len(), edges: final_edges, pads, refusals: builder.refusals, reasons: builder.reasons })
+/// The centerline length of one straight track, in nanometres.
+pub(crate) fn track_length_nm(track: &Track) -> f64 {
+    let (dx, dy) = (track.end.x_nm - track.start.x_nm, track.end.y_nm - track.start.y_nm);
+    ((i128::from(dx).pow(2) + i128::from(dy).pow(2)) as f64).sqrt()
 }
 
 /// How far a core endpoint may sit from an arc's core while still counting as a
@@ -562,7 +750,7 @@ fn junction(
     let (cx, cy) = arc.center();
     // Two same-net arcs can share an endpoint and cross again inside both sweeps:
     // that second junction makes the span between them parallel copper the tree
-    // must refuse. Concentric overlaps surface as parallel edges in the solve.
+    // must refuse. Arcs overlapping along one circle are refused in `join_pair`.
     if let Some(other_arc) = other.contour.arc_geometry() {
         let (ox, oy) = other_arc.center();
         let (dx, dy) = (ox - cx, oy - cy);
@@ -668,11 +856,86 @@ fn clamp_to_sweep(arc: &ArcGeometry, angle: f64) -> f64 {
     if shortest(angle, start) <= shortest(angle, end) { start } else { end }
 }
 
+/// Whether two arcs lie on one circle and share a positive span of it. Arcs that
+/// only meet end to end, such as an arc split in two, do not overlap.
+fn arcs_overlap_on_one_circle(first: &ArcGeometry, second: &ArcGeometry) -> bool {
+    let ((ax, ay), (bx, by)) = (first.center(), second.center());
+    if (ax - bx).hypot(ay - by) > CENTERLINE_MEET_NM || (first.radius() - second.radius()).abs() > CENTERLINE_MEET_NM {
+        return false;
+    }
+    // A point of one arc strictly inside the other's sweep, away from its ends.
+    let strictly_inside = |arc: &ArcGeometry, point: Point| {
+        let (cx, cy) = arc.center();
+        let (px, py) = (point.x_nm as f64, point.y_nm as f64);
+        let away = |end: Point| (end.x_nm as f64 - px).hypot(end.y_nm as f64 - py) > CENTERLINE_MEET_NM;
+        arc.contains_angle((py - cy).atan2(px - cx)) && away(arc.start_point()) && away(arc.end_point())
+    };
+    [second.start_point(), second.end_point(), second.midpoint()].into_iter().any(|point| strictly_inside(first, point))
+        || [first.start_point(), first.end_point(), first.midpoint()].into_iter().any(|point| strictly_inside(second, point))
+}
+
+/// The two boundaries of a positive-length overlap between two collinear straight
+/// tracks, on the first track's core; `None` for any other pair, including collinear
+/// tracks that only touch end to end.
+fn collinear_overlap(
+    left: &crate::board::clearance::Object,
+    right: &crate::board::clearance::Object,
+    tracks: &BTreeMap<Uuid, &Track>,
+) -> Option<[Point; 2]> {
+    let straight = |item: &crate::board::clearance::Object| item.name.parse::<Uuid>().ok().and_then(|id| tracks.get(&id).copied());
+    let (first, second) = (straight(left)?, straight(right)?);
+    let (dx, dy) = ((first.end.x_nm - first.start.x_nm) as f64, (first.end.y_nm - first.start.y_nm) as f64);
+    let length = dx.hypot(dy);
+    if length == 0. {
+        return None;
+    }
+    let mut along = [0.; 2];
+    for (slot, point) in along.iter_mut().zip([second.start, second.end]) {
+        let (px, py) = ((point.x_nm - first.start.x_nm) as f64, (point.y_nm - first.start.y_nm) as f64);
+        if (dx * py - dy * px).abs() / length > CENTERLINE_MEET_NM {
+            return None;
+        }
+        *slot = (dx * px + dy * py) / (length * length);
+    }
+    let (low, high) = (along[0].min(along[1]).max(0.), along[0].max(along[1]).min(1.));
+    if (high - low) * length <= CENTERLINE_MEET_NM {
+        return None;
+    }
+    let at = |t: f64| Point { x_nm: first.start.x_nm + (t * dx).round() as i64, y_nm: first.start.y_nm + (t * dy).round() as i64 };
+    Some([at(low), at(high)])
+}
+
+/// The node of a point on one straight track's core: its endpoint within coordinate
+/// tolerance, otherwise a split recorded at the point's projection.
+fn straight_node(
+    builder: &mut Builder,
+    item_index: usize,
+    item: &crate::board::clearance::Object,
+    tracks: &BTreeMap<Uuid, &Track>,
+    point: Point,
+) -> Result<usize, CommandError> {
+    let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
+    let track = tracks.get(&id).ok_or_else(|| CommandError::InvalidParams("unknown copper identity".into()))?;
+    let layer = item.layers[0];
+    for end in [track.start, track.end] {
+        let (dx, dy) = ((point.x_nm - end.x_nm) as f64, (point.y_nm - end.y_nm) as f64);
+        if dx.hypot(dy) <= CENTERLINE_MEET_NM {
+            return Ok(builder.node(NodeKey::Point { layer, x: end.x_nm, y: end.y_nm }));
+        }
+    }
+    let (dx, dy) = ((track.end.x_nm - track.start.x_nm) as f64, (track.end.y_nm - track.start.y_nm) as f64);
+    let parameter = ((point.x_nm - track.start.x_nm) as f64 * dx + (point.y_nm - track.start.y_nm) as f64 * dy) / (dx * dx + dy * dy);
+    let node = builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm });
+    builder.splits.entry(item_index).or_default().push(Split { parameter, node });
+    Ok(node)
+}
+
 /// Join one overlapping same-net item pair at a shared contact point.
 ///
-/// The contact sits at the contours' shared point. A splittable item whose own
-/// endpoint is within half its width joins there, and otherwise splits at the
-/// contact; a mid-arc contact cannot place its split and becomes a reason. Pads
+/// The contact sits at the contours' shared point. A track or arc with an end
+/// inside the other item's pad or via copper joins at that end. Otherwise a
+/// splittable item whose own endpoint is within coordinate tolerance of the
+/// contact joins there, and otherwise splits at the contact; a mid-arc contact cannot place its split and becomes a reason. Pads
 /// and vias never split: the pad joins its node and the via joins one layer node
 /// per shared layer, which also marks those layers as contacted.
 fn join_pair(
@@ -684,9 +947,28 @@ fn join_pair(
     arcs: &BTreeMap<Uuid, &ArcTrack>,
 ) -> Result<(), CommandError> {
     let (left, right) = (&geometry.items[a], &geometry.items[b]);
+    // Two arcs overlapping along one circle share a positive span: one contact would
+    // leave the overlapped copper as a dead end, so refuse the pair as parallel copper.
+    if let (Some(first), Some(second)) = (left.contour.arc_geometry(), right.contour.arc_geometry())
+        && arcs_overlap_on_one_circle(first, second)
+    {
+        builder.refusal("two arcs overlap along the same circle, forming parallel copper paths");
+        return Ok(());
+    }
     let ((left_point, right_point), witness_gap, parallel_pair) = junction(left, right, tracks, arcs);
     if parallel_pair {
         builder.refusal("a pair of copper objects crosses at two junctions, forming parallel copper paths");
+        return Ok(());
+    }
+    // Collinear straight tracks that overlap over a length share that whole span:
+    // join both of its boundaries, so the overlapped copper surfaces as parallel paths
+    // instead of one contact that leaves part of a track dangling as a stub.
+    if let Some(boundaries) = collinear_overlap(left, right, tracks) {
+        for point in boundaries {
+            let first = straight_node(builder, a, &geometry.items[a], tracks, point)?;
+            let second = straight_node(builder, b, &geometry.items[b], tracks, point)?;
+            builder.join(first, second);
+        }
         return Ok(());
     }
     let contact_node = |builder: &mut Builder, item_index: usize| -> Result<Option<usize>, CommandError> {
@@ -702,6 +984,20 @@ fn join_pair(
                     (_, Some(arc)) => (arc.start, arc.end),
                     _ => return Err(CommandError::InvalidParams("unknown copper identity".into())),
                 };
+                // A track end inside a pad or via joins there, wherever in the land it
+                // ends: the land's copper carries the connection, so the track's own
+                // length starts at its end, never at a split near the land's center.
+                let other = &geometry.items[if item_index == a { b } else { a }];
+                if matches!(other.kind, ObjectKind::Pad | ObjectKind::Via) {
+                    let inside = [start, end]
+                        .into_iter()
+                        .map(|point| (point, other.contour.boundary_margin_nm(point)))
+                        .filter(|(_, margin)| *margin >= 0.)
+                        .max_by(|left, right| left.1.total_cmp(&right.1));
+                    if let Some((point, _)) = inside {
+                        return Ok(Some(builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm })));
+                    }
+                }
                 // This item's junction is on its own core: the exact meet point or
                 // its own nearest core point for a width-only overlap. Endpoints
                 // join within coordinate tolerance; every other on-core junction

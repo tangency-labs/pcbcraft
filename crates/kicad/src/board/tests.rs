@@ -304,3 +304,36 @@ fn reads_custom_pad_ring_line_and_arc_without_collapsing_them_to_points() {
     assert!(custom.polygon_land().is_none());
     assert!(custom.circle_land().is_none());
 }
+
+/// Filled silkscreen polygons, as image-converter logos draw them, keep their fill and zero
+/// stroke and may exceed the 64-corner limit of other footprint polygons.
+#[test]
+fn reads_large_filled_footprint_silkscreen_polygons() {
+    let corners = |count: usize| (0..count).map(|i| format!("(xy {i} {})", i % 2)).collect::<Vec<_>>().join(" ");
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Logos:Logo" (layer "F.Cu") (at 1 2) (attr board_only) (property "Reference" "G1")
+          (fp_poly (pts {}) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
+          (fp_poly (pts {}) (stroke (width 0) (type solid)) (fill solid) (layer "B.SilkS"))
+          (fp_poly (pts {}) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
+          (fp_poly (pts {}) (stroke (width 0.1) (type solid)) (fill none) (layer "F.SilkS"))
+          (fp_poly (pts {} (xy 0 0)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))))"#,
+        corners(911),
+        corners(2048),
+        corners(2049),
+        corners(65),
+        corners(2048)
+    );
+    let board = read_board(&source).unwrap();
+    let artwork = &board.footprints[0].artwork;
+    let sizes: Vec<_> = artwork
+        .iter()
+        .map(|item| match &item.shape {
+            ArtworkShape::Polygon(points) => (item.layer.as_str(), item.filled, item.stroke_nm, points.len()),
+            other => panic!("expected a polygon, got {other:?}"),
+        })
+        .collect();
+    // The last polygon repeats its first corner to close; only distinct corners count.
+    assert_eq!(sizes, [("F.SilkS", true, 0, 911), ("B.SilkS", true, 0, 2048), ("F.SilkS", true, 0, 2048)]);
+    assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"G1\": artwork left out", 2)]);
+}

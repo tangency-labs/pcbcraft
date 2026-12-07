@@ -256,16 +256,25 @@ impl Project {
             .max(self.net_registry.highest_object_id())
             .max(self.board.baseline.as_ref().and_then(|baseline| baseline.components.keys().next_back().copied()).unwrap_or(0))
             .max(self.board.footprints().last().map_or(0, |f| f.id))
+            // A stale variant choice keeps its component ID reserved.
+            .max(self.assembly_variants.iter().filter_map(|variant| variant.population.keys().next_back().copied()).max().unwrap_or(0))
     }
 }
 
 /// Authored schematic geometry takes a sheet target; portable text preparation is independent
-/// of any project/sheet. Logical no-connect intent, the project-wide symbol overlap check,
-/// sheet lifecycle and board setup remain
-/// project operations; their targets do not depend on the current sheet projection.
+/// of any project/sheet. Logical no-connect intent, ERC, the symbol overlap check, sheet lifecycle
+/// and board setup remain project operations; none depends on the current sheet projection.
 pub fn scoped_command(id: &str) -> bool {
     (id.starts_with("schematic.")
-        && !matches!(id, crate::clipboard_text::LABELS | crate::no_connect::SET | crate::no_connect::CHECK | crate::schematic::overlaps::CHECK))
+        && !matches!(
+            id,
+            crate::clipboard_text::LABELS
+                | crate::no_connect::SET
+                | crate::no_connect::CHECK
+                | crate::erc::RUN
+                | crate::erc::REPORT
+                | crate::schematic::overlaps::CHECK
+        ))
         || id == PLACE_FOOTPRINT
 }
 
@@ -289,6 +298,7 @@ impl Session {
             revision: self.revision,
             history_root_revision: self.history_root_revision,
             defer_net_reconciliation: true,
+            relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
         transaction.apply_inner(id, params)?;
