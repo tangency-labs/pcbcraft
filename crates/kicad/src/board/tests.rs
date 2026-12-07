@@ -73,6 +73,62 @@ fn every_bad_pad_of_a_footprint_is_named() {
     assert!(board.refused[1].contains("footprint J1, pad \"3\"") && board.refused[1].contains("drill"), "{:?}", board.refused);
 }
 
+/// Two bad pads with the same number are named apart, each by its record (#1029).
+#[test]
+fn bad_pads_with_the_same_number_are_named_apart() {
+    let refused = refusal(
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Pins" (property "Reference" "J1") (layer "F.Cu") (at 0 0)
+          (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu"))
+          (pad "1" thru_hole circle (at 2 0) (size 1 1) (layers "*.Cu"))))"#,
+    );
+    let lines: Vec<&str> = refused.lines().collect();
+    assert_eq!(lines.len(), 2, "{refused}");
+    assert!(lines[0].starts_with("footprint J1, pad \"1\" (record 1) has"), "{refused}");
+    assert!(lines[1].starts_with("footprint J1, pad \"1\" (record 2) has"), "{refused}");
+}
+
+/// The footprint, pad and Edge.Cuts limits count refused records too, so a file of refused
+/// records still stops at them (#1029).
+#[test]
+fn refused_records_count_against_the_size_limits() {
+    let too_large = |records: String| matches!(read_board(&format!("(kicad_pcb (version 20260206) {records})")), Err(Error::TooLarge(_)));
+    let bad =
+        r#"(footprint "Own:Pin" (property "Reference" "J1") (layer "F.Cu") (at 0 0) (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu")))"#;
+    assert!(!too_large(bad.repeat(MAX_FOOTPRINTS)));
+    assert!(too_large(bad.repeat(MAX_FOOTPRINTS + 1)));
+    let edge = r#"(gr_text "Legend" (at 3 4) (layer "Edge.Cuts"))"#;
+    assert!(!too_large(edge.repeat(512)));
+    assert!(too_large(edge.repeat(513)));
+    // Each footprint is blocked by its first pad; the pads read after it still count.
+    let good = r#"(pad "2" smd circle (at 0 0) (size 1 1) (layers "F.Cu"))"#;
+    let pads = MAX_PADS / 16;
+    let blocked = format!(
+        r#"(footprint "Own:Pins" (property "Reference" "J1") (layer "F.Cu") (at 0 0) (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu")) {})"#,
+        good.repeat(pads - 1)
+    );
+    assert!(!too_large(blocked.repeat(16)));
+    assert!(too_large(blocked.repeat(17)));
+}
+
+/// A footprint keeps whether its source record held only drawings, judged before an
+/// unsupported drawing is left out: a dashed copper line still counts as copper (#1029).
+#[test]
+fn drawings_only_is_judged_from_the_source_record() {
+    let footprint = |layer: &str| {
+        let text = format!(
+            r#"(kicad_pcb (version 20260206) (footprint "Own:Logo" (property "Reference" "G1") (layer "F.Cu") (at 0 0)
+              (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type dash)) (layer "{layer}"))))"#
+        );
+        let board = read_board(&text).unwrap();
+        assert!(board.footprints[0].artwork.is_empty(), "the dashed line is left out");
+        board.footprints[0].drawings_only
+    };
+    assert!(!footprint("F.Cu"));
+    assert!(!footprint("F.Mask"));
+    assert!(footprint("F.SilkS"));
+}
+
 /// A routing record the reader refuses is counted apart from the others, so the importer knows
 /// the board has routing even when none is left to convert (#1029).
 #[test]

@@ -109,6 +109,11 @@ pub struct Footprint {
     pub private_layers: Vec<String>,
     pub pour_keepouts: Vec<PourKeepout>,
     pub edges: Vec<Edge>,
+    /// The record holds only drawings and text, judged from the source record before any
+    /// unsupported drawing is left out: no pad, zone or Board Outline item, and nothing on a
+    /// layer [`is_copper_or_opening_layer`] names. Only such a footprint may be left out of an
+    /// import when it can't be converted.
+    pub drawings_only: bool,
 }
 
 /// A named source property and its optional supported user-layer presentation.
@@ -286,17 +291,16 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 }
             }
             Some("footprint") => {
-                if footprints.len() == MAX_FOOTPRINTS {
+                // Every footprint record counts, refused and left-out ones too.
+                if footprint_records == MAX_FOOTPRINTS {
                     return Err(Error::TooLarge(format!("the board has more than {MAX_FOOTPRINTS} footprints")));
                 }
                 footprint_records += 1;
                 match read_footprint(&item, footprint_records, &mut notes, &mut refused) {
-                    Ok(None) => {}
+                    // A footprint blocked by bad pads still had all its pads read.
+                    Ok(None) => count_pads(&mut pad_count, item.all("pad").count())?,
                     Ok(Some(footprint)) => {
-                        pad_count += footprint.pads.len();
-                        if pad_count > MAX_PADS {
-                            return Err(Error::TooLarge(format!("the board has more than {MAX_PADS} pads")));
-                        }
+                        count_pads(&mut pad_count, footprint.pads.len())?;
                         footprints.push(footprint);
                     }
                     Err(Error::InvalidRecord(reason)) if drawings_only(&item) => left_out_footprints.push(LeftOutFootprint {
@@ -355,7 +359,8 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 }
             }
             _ if outline::is_edge(&item) => {
-                if edges.len() == 512 {
+                // Every Edge.Cuts record counts, refused ones too.
+                if edge_records == 512 {
                     return Err(Error::TooLarge("the board has more than 512 Edge.Cuts records".into()));
                 }
                 edge_records += 1;
@@ -416,6 +421,16 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     })
 }
 
+/// Add a footprint's `pads` to the board's running `count`; [`Error::TooLarge`] once the board
+/// has more than [`MAX_PADS`].
+fn count_pads(count: &mut usize, pads: usize) -> Result<(), Error> {
+    *count += pads;
+    if *count > MAX_PADS {
+        return Err(Error::TooLarge(format!("the board has more than {MAX_PADS} pads")));
+    }
+    Ok(())
+}
+
 /// Whether a footprint record holds only drawings and text: no pad, zone or Board Outline item,
 /// and nothing drawn on a layer [`is_copper_or_opening_layer`] names. Leaving such a footprint
 /// out changes no connection, copper, fabricated opening or board shape. Its own placement
@@ -460,8 +475,8 @@ fn footprint_board_only(node: &Node<'_>) -> bool {
 
 /// Read the placement and its local clearance overrides of footprint record `index` (counted
 /// from 1). Invalid footprint settings name the footprint, and invalid pad settings also include
-/// the pad number or record index. A pad with missing or invalid fields doesn't
-/// stop reading: each such pad's reason goes to `refused`, and once every pad is read the
+/// the pad number and its record among the footprint's pads. A pad with missing or invalid
+/// fields doesn't stop reading: each such pad's reason goes to `refused`, and once every pad is read the
 /// footprint returns `Ok(None)`, blocked, so one attempt names all its bad pads. Any other
 /// invalid field is an [`Error::InvalidRecord`]; a size limit is [`Error::TooLarge`].
 fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mut Vec<String>) -> Result<Option<Footprint>, Error> {
@@ -498,9 +513,9 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
         let parsed = match read_pad(pad) {
             Ok(parsed) => parsed,
             Err(field) => {
-                let label =
-                    pad.text(0).filter(|text| !text.is_empty()).map_or_else(|| format!("at index {}", record + 1), |text| format!("{text:?}"));
-                refused.push(format!("footprint {reference}, pad {label} has an invalid or missing {field}"));
+                // The record number keeps two bad pads with the same number apart.
+                let number = pad.text(0).unwrap_or_default();
+                refused.push(format!("footprint {reference}, pad {number:?} (record {}) has an invalid or missing {field}", record + 1));
                 pads_refused = true;
                 continue;
             }
@@ -624,6 +639,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
         edges,
         process_clearances,
         pad_process,
+        drawings_only: drawings_only(node),
     }))
 }
 

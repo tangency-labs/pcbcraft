@@ -740,15 +740,10 @@ fn record(refusals: &mut super::Refusals, result: Result<(), CommandError>) -> R
 /// rule areas, and no drawing or field on a layer
 /// [`is_copper_or_opening_layer`](source::is_copper_or_opening_layer) names. Leaving it out
 /// changes no connection, copper, fabricated opening or board shape; only its printing goes.
+/// The reader judges this from the source record ([`source::Footprint::drawings_only`]), so a
+/// copper or mask drawing it couldn't read and left out still counts.
 fn drawings_only(footprint: &source::Footprint) -> bool {
-    footprint.pads.is_empty()
-        && footprint.edges.is_empty()
-        && footprint.pour_keepouts.is_empty()
-        && footprint
-            .artwork
-            .iter()
-            .chain(footprint.fields.iter().filter_map(|field| field.artwork.as_ref()))
-            .all(|artwork| !source::is_copper_or_opening_layer(&artwork.layer))
+    footprint.drawings_only
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -4799,6 +4794,22 @@ mod tests {
         assert!(message.contains("KiCad footprint R1: duplicate reference designator"), "{message}");
         let message = refusal(&logo.replace("(at 1 1) ", ""));
         assert!(message.contains("footprint R1 has an invalid or missing position"), "{message}");
+    }
+
+    /// A footprint without a schematic part whose only drawing is copper or mask the importer
+    /// can't draw is refused, not left out as drawings only: the copper it would lose is judged
+    /// from the source record (#1029).
+    #[test]
+    fn unowned_footprints_with_unreadable_copper_drawings_are_refused() {
+        for layer in ["F.Cu", "F.Mask"] {
+            let footprint = format!(
+                r#"(footprint "Own:Logo" (layer "F.Cu") (at 1 1) (property "Reference" "G1")
+                (fp_line (start 0 0) (end 2 0) (stroke (width 0.15) (type dash)) (layer "{layer}")))"#
+            );
+            let source = format!("{}{footprint})", ROUTED_BOARD.strip_suffix(')').unwrap());
+            let message = import(super::super::import(SCHEMATIC, "Copper logo").unwrap(), &source).unwrap_err().to_string();
+            assert!(message.contains("KiCad footprint G1: no matching board-eligible schematic component"), "{layer}: {message}");
+        }
     }
 
     /// When every routing record is refused, the refusal still says the routed-copper checks

@@ -313,7 +313,7 @@ What blocks and what is left out:
 | --- | --- |
 | Anything that changes a connection: the reasons below, a pad or routing record that can't be converted, a board net that disagrees with the schematic | Blocks |
 | Copper, holes, slots, solder mask, paste, adhesive, board outline and stackup that can't be represented | Blocks |
-| A footprint holding only drawings and text (no pads, holes, outline, rule areas, or drawings on copper, mask, paste or adhesive) and no schematic part, that can't be converted, such as a logo with an empty or unmatched reference | Left out, named in the report |
+| A footprint holding only drawings and text (no pads, holes, outline, rule areas, or drawings on copper, mask, paste or adhesive, even ones the import can't draw) and no schematic part, that can't be converted, such as a logo with an empty or unmatched reference | Left out, named in the report |
 | Such a footprint whose reference a schematic part claims, or that repeats a claimed reference | Blocks |
 | Footprint drawings on a user layer the board can't add | Left out, counted per footprint |
 | Sheet drawings, board text boxes, unsupported text styles and other appearance listed below | Left out, reported |
