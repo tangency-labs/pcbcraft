@@ -75,10 +75,13 @@ impl LoopRemovalReport {
     }
 }
 
+/// Resumable planner future returning either the updated candidate and report or a cap error.
+type PlannerFuture = Pin<Box<dyn Future<Output = Result<(Arc<Project>, LoopRemovalReport), CommandError>> + Send>>;
+
 /// Own candidate inputs while native or browser work queues advance loop removal in
 /// bounded units. Dropping the planner cancels all remaining work without mutating state.
 pub(super) struct Planner {
-    work: Pin<Box<dyn Future<Output = Result<(Arc<Project>, LoopRemovalReport), CommandError>> + Send>>,
+    work: PlannerFuture,
     completed: usize,
 }
 

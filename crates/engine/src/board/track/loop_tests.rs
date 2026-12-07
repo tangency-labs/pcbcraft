@@ -2482,7 +2482,10 @@ fn loop_removal_keeps_old_chain_when_deletion_would_disconnect_pads() {
         let view = tests::view(&s);
         let pad_keys: BTreeSet<(String, String)> = view
             .footprints()
-            .flat_map(|fp| fp.pads.into_iter().map(move |pad| (fp.reference.clone(), pad.number, pad.net)))
+            .flat_map(|fp| {
+                let reference = fp.reference.into_owned();
+                fp.pads.into_iter().map(move |pad| (reference.clone(), pad.number, pad.net))
+            })
             .filter(|(_, _, net)| net.as_deref() == Some("ACCEPTED"))
             .map(|(r, p, _)| (r, p))
             .collect();
@@ -2591,9 +2594,10 @@ fn board_local_net_assignment_protects_via_during_loop_removal() {
         if assign_local {
             let mut project = s.project().unwrap().clone();
             let board_data = std::sync::Arc::make_mut(&mut project.board);
-            board_data.local_nets =
+            board_data.local_nets = std::sync::Arc::new(
                 LocalNets::from_rows(vec![Row::Net { id: 1, name: "LOCAL_VIA_NET".into() }, Row::Copper { object: old_vias[0], net: 1 }], board_data)
-                    .unwrap();
+                    .unwrap(),
+            );
             s.open_snapshot(std::sync::Arc::new(project));
         }
         (s, front, a, b, old_vias)
@@ -2791,7 +2795,7 @@ fn loop_removal_reports_removed_teardrops_identically_for_dry_run_and_apply() {
 /// `via_moves` (including empty arrays) must be omitted when either flag is true.
 #[test]
 fn command_discovery_describes_dry_run_preview_and_displacement_omission() {
-    let add_tracks_cmd = crate::commands().iter().find(|cmd| cmd.id == ADD_TRACKS).unwrap();
+    let add_tracks_cmd = crate::command(ADD_TRACKS).unwrap();
     let dry_run_param = add_tracks_cmd.params.iter().find(|p| p.name == "dry_run").unwrap();
     let remove_loops_param = add_tracks_cmd.params.iter().find(|p| p.name == "remove_loops").unwrap();
     assert!(
