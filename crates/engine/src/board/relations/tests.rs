@@ -1851,8 +1851,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs, optional circular arc selection lists, and the ignored
-/// inspection-only arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
+/// contracts to be optional ECO, dry-run and drill-spacing inputs, optional circular arc
+/// selection lists, and the ignored inspection-only arc record fields. The fixture is the
+/// exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1870,6 +1871,7 @@ fn a_eco_compat_exact_base_command_contracts() {
         assert!(seen.insert(id));
         let mut native = current["commands"][id]["params"].clone();
         native["properties"].as_object_mut().unwrap().remove("expected_revision");
+        native["properties"].as_object_mut().unwrap().remove("dry_run");
         native["required"].as_array_mut().unwrap().retain(|p| p != "expected_revision");
         assert_eq!(arm["properties"]["params"], native, "nested native contract drift: {id}");
     }
@@ -1889,6 +1891,9 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
+            }
+            crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
+                assert!(props.remove("dry_run").is_some());
             }
             // Optional drill-spacing inputs (#906); every other rule field is unchanged.
             crate::board::drc::CHECK_DESIGN => {

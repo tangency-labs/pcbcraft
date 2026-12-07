@@ -323,33 +323,117 @@ impl Session {
     /// moving, regardless of its lock flag. A locked mover, invalid input, an out-of-range result
     /// or a new short leaves the board unchanged. An accepted request that moves nothing creates no edit
     /// and reports no dragged tracks; otherwise the tracks whose ends followed are returned.
+    /// `dry_run: true` plans and refuses the same way but publishes nothing.
     pub(crate) fn align_footprints(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
-        let (next, dragged) = self.aligned_footprints(params)?;
-        if let Some(next) = next {
-            // Disclose the selected footprints and the fixed reference even when passed separately.
-            let poses = params["footprints"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .chain(params["reference_footprint"].as_str())
-                .filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-"));
-            self.change_with_native_poses(next, poses)?;
-        }
-        Ok(dragged)
+        let planned = self.aligned_footprints(params)?;
+        self.commit_planned_move(planned.next, planned.poses, params)?;
+        Ok(planned.dragged)
+    }
+
+    /// Prepare a planned move's candidate through the shared transaction validation, including
+    /// locked-copper protection, and publish it unless `params` asks for a dry run. `poses` are
+    /// the native footprint poses the request selects, carried to relation review (see
+    /// `change_with_native_poses`). A dry run is refused exactly as the edit would be and
+    /// publishes nothing, not even into a relation preview; `None` does nothing.
+    fn commit_planned_move(&mut self, next: Option<Project>, poses: Vec<u64>, params: &Value) -> Result<(), CommandError> {
+        let Some(next) = next else { return Ok(()) };
+        if is_dry_run(params) { self.prepare_change(next).map(drop) } else { self.change_with_native_poses(next, poses) }
     }
 
     /// Plan [`Self::align_footprints`] without publishing it: the unprepared candidate, or `None`
-    /// when nothing would move, and the tracks whose ends would follow. Refuses as `align_footprints`.
-    pub(crate) fn aligned_footprints(&self, params: &Value) -> Result<(Option<Project>, DraggedTracks), CommandError> {
+    /// when nothing would move, the footprints that would move and the tracks whose ends would
+    /// follow. Refuses as `align_footprints`.
+    pub(crate) fn aligned_footprints(&self, params: &Value) -> Result<PlannedMove, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let Some((mut next, moved)) = alignment_candidate(project, params)? else {
-            return Ok((None, DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() }));
+            return Ok(PlannedMove::unchanged(project));
         };
         let dragged = super::track::carry_copper(project, &mut next, &moved)?;
-        Ok((Some(next), dragged))
+        // Disclose the selected footprints and the fixed reference even when passed separately.
+        let poses = params["footprints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(params["reference_footprint"].as_str())
+            .filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-"))
+            .collect();
+        Ok(PlannedMove { next: Some(next), moved, poses, dragged })
     }
+}
+
+/// A planned footprint move before transaction preparation.
+pub(crate) struct PlannedMove {
+    /// The unprepared candidate, or `None` when no placement changes.
+    pub(crate) next: Option<Project>,
+    /// IDs of the footprints whose placement changes; empty when `next` is `None`.
+    pub(crate) moved: std::collections::BTreeSet<String>,
+    /// Native IDs of the footprints whose poses the request selects, including an unchanged
+    /// fixed alignment reference, for relation review; empty when `next` is `None`.
+    pub(crate) poses: Vec<u64>,
+    /// Tracks whose ends follow the moved pads.
+    pub(crate) dragged: DraggedTracks,
+}
+
+impl PlannedMove {
+    /// A request that moves nothing: no candidate, no moved footprints and no dragged tracks.
+    fn unchanged(project: &Project) -> Self {
+        Self {
+            next: None,
+            moved: std::collections::BTreeSet::new(),
+            poses: Vec::new(),
+            dragged: DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() },
+        }
+    }
+}
+
+/// What a footprint move reports beside its revision: the dragged tracks and the courtyard
+/// overlaps that involve a moved footprint, both bounded in the reply, and for
+/// `pcb.place_near_pad` the chosen placement.
+pub(crate) struct MoveFeedback {
+    pub(crate) dragged: DraggedTracks,
+    pub(crate) courtyards: super::drc::CourtyardOverlaps,
+    pub(crate) placement: Option<Value>,
+}
+
+impl MoveFeedback {
+    /// Feedback for a request that moves nothing: no overlaps are reported.
+    pub(crate) fn unchanged(dragged: DraggedTracks) -> Self {
+        let courtyards = super::drc::CourtyardOverlaps { board: dragged.board, ..Default::default() };
+        Self { dragged, courtyards, placement: None }
+    }
+
+    /// Check the prepared candidate `next` for courtyard overlaps between the `moved`
+    /// footprints and their neighbours on its board. A project without a board reports none.
+    pub(crate) fn new(next: &Project, moved: &std::collections::BTreeSet<String>, dragged: DraggedTracks) -> Self {
+        let view = next.board_target().and_then(|target| next.board_view(target));
+        let courtyards = view.map(|view| view.courtyard_overlaps_involving(moved)).unwrap_or_default();
+        Self { courtyards: super::drc::CourtyardOverlaps { board: dragged.board, ..courtyards }, dragged, placement: None }
+    }
+
+    /// Attach the `pcb.place_near_pad` placement report; `None` leaves the reply without one.
+    pub(crate) fn with_placement(self, placement: Option<Value>) -> Self {
+        Self { placement, ..self }
+    }
+
+    /// Add `dragged_tracks` and `courtyard_overlaps` to `reply`, `placement` when one was
+    /// attached, and `dry_run: true` for a dry run.
+    pub(crate) fn add_to(&self, reply: &mut Value, dry_run: bool) {
+        if dry_run {
+            reply["dry_run"] = Value::Bool(true);
+        }
+        reply["dragged_tracks"] = self.dragged.report();
+        reply["courtyard_overlaps"] = self.courtyards.report();
+        if let Some(placement) = &self.placement {
+            reply["placement"] = placement.clone();
+        }
+    }
+}
+
+/// Whether a footprint move asks only to be planned and reported (`dry_run: true`).
+pub fn is_dry_run(params: &Value) -> bool {
+    params["dry_run"].as_bool() == Some(true)
 }
 
 /// Plan and apply only the requested footprint translations to a private candidate.
@@ -440,19 +524,18 @@ impl Session {
     /// the placement is locked or moved pads or tracks would join two nets. Mapping, component identity and schematic
     /// geometry are retained; unchanged input creates no history. Returns the tracks whose ends
     /// followed the pads, empty when nothing moved or no track end sat on a moved pad.
+    /// `dry_run: true` plans and refuses the same way but publishes nothing.
     pub(crate) fn set_footprint_transform(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
-        let (next, dragged) = self.transformed_footprint(params)?;
-        if let Some(next) = next {
-            let pose = params["footprint"].as_str().and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-"));
-            self.change_with_native_poses(next, pose)?;
-        }
-        Ok(dragged)
+        let planned = self.transformed_footprint(params)?;
+        self.commit_planned_move(planned.next, planned.poses, params)?;
+        Ok(planned.dragged)
     }
 
     /// Plan [`Self::set_footprint_transform`] without publishing it: the unprepared candidate, or
-    /// `None` for an unchanged transform, and the tracks whose ends would follow. Refuses as
+    /// `None` for an unchanged transform, the footprint that would move and the tracks whose ends
+    /// would follow. Refuses as
     /// `set_footprint_transform`.
-    pub(crate) fn transformed_footprint(&self, params: &Value) -> Result<(Option<Project>, DraggedTracks), CommandError> {
+    pub(crate) fn transformed_footprint(&self, params: &Value) -> Result<PlannedMove, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let id = params["footprint"].as_str().and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-"));
@@ -476,13 +559,14 @@ impl Session {
             return Err(CommandError::InvalidParams("invalid footprint transform".to_owned()));
         }
         if (current.x_nm, current.y_nm, current.rotation, current.bottom) == (footprint.x_nm, footprint.y_nm, footprint.rotation, footprint.bottom) {
-            return Ok((None, DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() }));
+            return Ok(PlannedMove::unchanged(project));
         }
         require_unlocked_placements(project, [Some(current)])?;
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).footprints[index] = footprint;
-        let dragged = super::track::carry_copper(project, &mut next, &std::collections::BTreeSet::from([format!("footprint-{}", current.id)]))?;
-        Ok((Some(next), dragged))
+        let moved = std::collections::BTreeSet::from([format!("footprint-{}", current.id)]);
+        let dragged = super::track::carry_copper(project, &mut next, &moved)?;
+        Ok(PlannedMove { next: Some(next), moved, poses: vec![current.id], dragged })
     }
 }
 

@@ -284,10 +284,13 @@ impl Parameter {
                     .iter()
                     .filter_map(|source| crate::command(source.id()))
                     .map(|native| {
-                        object(
-                            json!({"command":{"const":native.id},"params":native.parameter_schema(Some("expected_revision"))}),
-                            &["command", "params"],
-                        )
+                        // A previewed intent always publishes into the capture, so a native
+                        // `dry_run` (footprint moves) is not part of the nested contract.
+                        let mut params = native.parameter_schema(Some("expected_revision"));
+                        if let Some(properties) = params["properties"].as_object_mut() {
+                            properties.remove("dry_run");
+                        }
+                        object(json!({"command":{"const":native.id},"params":params}), &["command", "params"])
                     })
                     .collect();
                 json!({"oneOf":items})
@@ -300,7 +303,8 @@ impl Parameter {
         if matches!(self, Self::Remaps | Self::RemapIds) { 2 * super::MAX_RELATIONS } else { super::MAX_RELATIONS }
     }
 
-    /// Validate actual typed envelopes, not merely an outer object check.
+    /// Validate actual typed envelopes, not merely an outer object check. An intent may carry
+    /// neither the outer `expected_revision` nor a native `dry_run`.
     pub(crate) fn validate(self, value: &Value) -> Result<(), &'static str> {
         let valid = match self {
             Self::Id => id(value).is_ok(),
@@ -311,7 +315,8 @@ impl Parameter {
             Self::Draft => super::wire::object::<_, Draft>(value.clone()).is_ok_and(|draft| draft.refs.iter().all(Reference::valid)),
             Self::Edit => super::wire::object::<_, Changes>(value.clone())
                 .is_ok_and(|edit| edit.repick.is_none_or(|draft| draft.refs.iter().all(Reference::valid))),
-            Self::Intent => super::wire::object::<_, Intent>(value.clone()).is_ok_and(|i| !i.params.contains_key("expected_revision")),
+            Self::Intent => super::wire::object::<_, Intent>(value.clone())
+                .is_ok_and(|i| !i.params.contains_key("expected_revision") && !i.params.contains_key("dry_run")),
         };
         valid.then_some(()).ok_or("must be a bounded typed relation input")
     }
