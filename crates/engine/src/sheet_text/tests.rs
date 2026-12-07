@@ -102,7 +102,8 @@ fn invalid_edits_are_refused_atomically() {
 }
 
 /// Commands accept line breaks: `\r\n` is read as `\n`, blank lines at either end are dropped
-/// and a blank line inside is kept. The note keeps its limits on characters, lines and the
+/// and a blank line inside is kept, but a tab or other control character at either end is
+/// refused rather than dropped. The note keeps its limits on characters, lines and the
 /// characters in a line, and a refusal changes nothing (#897).
 #[test]
 fn multi_line_text_is_tidied_and_bounded() {
@@ -126,6 +127,10 @@ fn multi_line_text_is_tidied_and_bounded() {
         (vec!["x"; sheet_text::MAX_LINES + 1].join("\n"), "64 lines"),
         (vec!["y".repeat(128); 16].join("\n"), "2048 characters"),
         ("\n \n".to_owned(), "1–2048 characters"),
+        // A control character on a blank-looking end line is refused, not dropped with the line.
+        ("\t\nNote".to_owned(), "no other control characters"),
+        ("Note\n\t".to_owned(), "no other control characters"),
+        ("Note\r".to_owned(), "no other control characters"),
     ] {
         let error = s.apply("schematic.place_text", &json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");

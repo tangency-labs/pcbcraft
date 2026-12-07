@@ -42,13 +42,16 @@ pub fn line_pitch_nm(height_nm: i64) -> i64 {
 
 /// The text a command stores: `\r\n` line breaks become `\n`, and blank lines (empty or only
 /// spaces) before the first and after the last line with text are dropped, so a trailing
-/// line break typed or pasted by the user adds nothing. Other text is kept as written; what
-/// remains is checked by [`Text::validate`].
+/// line break typed or pasted by the user adds nothing. A line holding a tab or another
+/// control character is never blank, so it is kept and [`Text::validate`] refuses it instead
+/// of the character being dropped silently. Other text is kept as written; what remains is
+/// checked by [`Text::validate`].
 pub fn normalize(text: &str) -> String {
     let text = text.replace("\r\n", "\n");
     let lines: Vec<&str> = text.split('\n').collect();
-    let first = lines.iter().position(|line| !line.trim().is_empty());
-    let last = lines.iter().rposition(|line| !line.trim().is_empty());
+    let blank = |line: &&str| line.chars().all(|c| c.is_whitespace() && !c.is_control());
+    let first = lines.iter().position(|line| !blank(line));
+    let last = lines.iter().rposition(|line| !blank(line));
     match (first, last) {
         (Some(first), Some(last)) => lines[first..=last].join("\n"),
         _ => lines.join("\n"),
