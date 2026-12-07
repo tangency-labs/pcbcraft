@@ -194,7 +194,8 @@ for the response, revision requirements, and limits.
 
 `schematic.place_net_label` and
 `schematic.set_net_label` accept optional `text` with the same appearance schema;
-omission preserves a marker's existing appearance. The strict schemas appear in the shared
+omission preserves a marker's existing appearance. They also accept an optional
+global label [`shape`](schematic/net-labels.md#global-label-shapes), or null to clear it. The strict schemas appear in the shared
 command catalog, and dangling field layouts or invalid values reject the entire
 transaction.
 
@@ -482,7 +483,7 @@ its result with `inspect: false`. See
 length and count, crossings between airwires overall and per pair of nets, and
 per-net and per-footprint lengths with the longest airwires and their pads. An
 optional `footprints` list limits it to airwires touching those parts, and
-`limit` bounds every list. A dense board can leave crossings as a lower bound,
+`limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
 

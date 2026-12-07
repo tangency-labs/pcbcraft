@@ -318,6 +318,8 @@ enum ParamKind {
     /// A parent sheet pin, addressed by its child label's `label-N` ID.
     SheetPinId,
     Direction,
+    /// A global label's drawn signal direction, or null for the plain tag.
+    LabelShape,
     SheetExtent,
     /// An ISO paper size spelling, such as `a4`.
     Paper,
@@ -555,6 +557,11 @@ impl ParamKind {
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
             Self::SheetPinId => json!({"type":"string", "pattern":"^label-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
+            Self::LabelShape => {
+                let mut shapes: Vec<Value> = hierarchy::Direction::ALL.map(|d| json!(d.as_str())).into();
+                shapes.push(Value::Null);
+                json!({"enum":shapes})
+            }
             Self::Paper => json!({"type":"string", "enum":sheets::page::Paper::ALL.map(sheets::page::Paper::as_str)}),
             Self::Orientation => json!({"type":"string", "enum":sheets::page::Orientation::ALL.map(sheets::page::Orientation::as_str)}),
             Self::SheetTemplate => {
@@ -1102,6 +1109,7 @@ impl ParamKind {
             }
             Self::SheetExtent if value.as_i64().is_some_and(|n| (1..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::Direction if serde_json::from_value::<hierarchy::Direction>(value.clone()).is_ok() => Ok(()),
+            Self::LabelShape if value.is_null() || value.as_str().and_then(net_labels::parse_shape).is_some() => Ok(()),
             Self::Paper if value.as_str().and_then(sheets::page::Paper::parse).is_some() => Ok(()),
             Self::Orientation if value.as_str().and_then(sheets::page::Orientation::parse).is_some() => Ok(()),
             Self::SheetTemplate if value.is_null() || serde_json::from_value::<sheets::template::TemplateRef>(value.clone()).is_ok() => Ok(()),
@@ -1191,6 +1199,7 @@ impl ParamKind {
             Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
             Self::SheetExtent => Err("must be a positive extent within schematic bounds"),
             Self::Direction => Err("must be input, output, bidirectional, tri_state or passive"),
+            Self::LabelShape => Err("must be input, output, bidirectional, tri_state, passive or null"),
             Self::Paper => Err("must be a4, a3, a2, a1 or a0"),
             Self::SheetTemplate => Err("must be {library, name, revision} or null"),
             Self::Orientation => Err("must be landscape or portrait"),
@@ -1432,6 +1441,12 @@ const UPDATE_PLAN_TOKEN: Param = Param {
     name: "plan_token",
     summary: "Opaque token returned by the current session's board-update preview",
     kind: ParamKind::Text,
+};
+const LABEL_SHAPE: Param = Param {
+    name: "shape",
+    kind: ParamKind::LabelShape,
+    required: false,
+    summary: "Global label outline: input, output, bidirectional, tri_state or passive; null for the plain tag. Only global labels take one. When editing, omission keeps the shape while the label stays global.",
 };
 const LABEL_DRY_RUN: Param = Param {
     required: false,
@@ -1778,6 +1793,7 @@ const CATALOG: &[Command] = &[
         params: &[
             NET_NAME,
             NET_STYLE,
+            LABEL_SHAPE,
             ANCHOR_X,
             ANCHOR_Y,
             NET_ROTATION,
@@ -1799,6 +1815,7 @@ const CATALOG: &[Command] = &[
             NET_OBJECT,
             NET_NAME,
             NET_STYLE,
+            LABEL_SHAPE,
             ANCHOR_X,
             ANCHOR_Y,
             NET_ROTATION,
@@ -5246,11 +5263,16 @@ impl Session {
     }
 
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
-    /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
-    /// `{"revision","dragged_tracks"}`, plus `placement` for `pcb.place_near_pad`; every other command answers `{"revision"}` from
-    /// [`Self::apply`]. Creating board commands add the identities they created
-    /// (see [`Self::create_with_ids`]). Scope and stale-revision refusals come first, as in `execute`.
+    /// clients that asked for none. Creating a differential pair returns the stored record in
+    /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks`, and
+    /// `pcb.place_near_pad` also returns `placement`. Creating board commands include the
+    /// identities they created (see [`Self::create_with_ids`]). Every other command returns the
+    /// revision from [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == nets::CREATE_PAIR && params["dry_run"].as_bool() != Some(true) {
+            let revision = self.apply(id, params)?;
+            return Ok(json!({"revision":revision,"pair":self.created_pair_reply(params)?}));
+        }
         if returns_created_ids(id) {
             let mut result = self.create_with_ids(id, params)?;
             result.insert("revision".into(), json!(self.revision));
