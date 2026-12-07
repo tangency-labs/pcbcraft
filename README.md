@@ -100,8 +100,8 @@ in the browser.
 
 - Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
   assembled 3D models and STEP export remain in development.
-- Arbitrary pad shapes, placement and BOM export, and assembly drawings are not yet
-  supported.
+- Arbitrary pad shapes, slot contours in the Outline Gerber, placement and BOM export,
+  and assembly drawings are not yet supported.
 - The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from

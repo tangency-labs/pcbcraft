@@ -40,7 +40,9 @@
 
 ## Remaining scope
 
-- The manifest does not identify a board revision. Third-party archives, slot plotting and release
+- The manifest does not identify a board revision. Straight slots are routed in the drill files and,
+  where the footprint enables a mask opening, drawn in Gerber solder mask; the Outline (Profile)
+  file carries only the board outline, not slot contours. Third-party archives and release
   comparison are outside this slice. Assembly variants, assembly profiles in the placement file,
   assembly drawings and a profile management UI remain open.
 
