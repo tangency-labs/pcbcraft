@@ -128,11 +128,13 @@ fn named_bus_tools_draw_buses_and_place_entries() {
 
     // The Modify ribbon turns and reflects a selected entry through the same command.
     h.state_mut().views.active.schematic.selected_bus = Some(crate::bus::Item::Entry(entries[0].id));
+    // Repaint so the ribbon publishes Rotate and Mirror as enabled for the selection.
+    h.run();
     for (handle, direction) in [
         ("toolbar:Modify:Rotate", pcbcraft_engine::buses::Direction::DownLeft),
         ("toolbar:Modify:Mirror X", pcbcraft_engine::buses::Direction::DownRight),
     ] {
-        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap_or_else(|error| panic!("{handle}: {error:?}"));
         assert_eq!(finish(&mut h)["state"], "completed");
         assert_eq!(h.state().session.project().unwrap().bus_entries()[0].direction, direction, "{handle}");
     }
