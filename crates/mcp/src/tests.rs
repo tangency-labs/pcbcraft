@@ -2048,7 +2048,9 @@ fn copper_creation_returns_ids_that_delete_and_undo_accept() {
         false,
     );
     let via = execute(pcbcraft_engine::ADD_VIA, json!({"board":board,"at":{"x_nm":5_000_000,"y_nm":5_000_000}}), true);
-    assert_eq!(route.as_object().unwrap().len(), 3, "{route}");
+    assert_eq!(route.as_object().unwrap().len(), 4, "{route}");
+    assert!(route["revision"].is_u64(), "{route}");
+    assert_eq!(route["replacement_track_ids"], json!([]), "a plain route splits no shoved track");
     let inspected = &via["project"]["boards"][0];
     let tracks = inspected["tracks"].as_array().unwrap();
     let track = |id: &Value| tracks.iter().find(|t| t["id"] == *id).unwrap_or_else(|| panic!("{id} is not on the board"));
