@@ -449,6 +449,9 @@ enum Dialog {
 /// its own file/history lifecycle. Its schematic view holds
 /// navigation and unfinished input separately; split panes share the project authority.
 #[derive(Debug, Default)]
+/// The frame-start snapshot [`PcbApp::frame_changed`] compares against.
+type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(u64, u64, bool)>);
+
 pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     automation: ui_automation::Automation,
@@ -643,6 +646,23 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
 };
 
 impl PcbApp {
+    /// The state captured at the start of a frame whose change by its end repaints the editors:
+    /// the session revision, preferences, open dialog kind, home view and library editor stamp.
+    fn frame_state(&self) -> FrameState {
+        (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp())
+    }
+
+    /// Whether the current state differs from `before`. The current state is compared by
+    /// reference, so an unchanged frame copies no preferences or custom themes.
+    fn frame_changed(&self, before: &FrameState) -> bool {
+        let (revision, preferences, dialog, home, stamp) = before;
+        *revision != self.session.revision()
+            || *preferences != self.preferences
+            || *dialog != std::mem::discriminant(&self.dialog)
+            || *home != self.home
+            || *stamp != self.library_editors.stamp()
+    }
+
     /// Start on Home with no project loaded, restoring settings and desktop recent paths.
     /// Restoring history does not read project files.
     /// Successful New/Open actions enter the workspace; cancelling them leaves Home visible.
@@ -3402,8 +3422,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.update_tick(&ctx);
         self.poll_library_sources(&ctx);
-        let before =
-            (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
+        let before = self.frame_state();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.
         #[cfg(not(target_arch = "wasm32"))]
@@ -3469,9 +3488,7 @@ impl PcbApp {
                 if _native_framework { self.autosave.now() } else { std::time::Duration::from_secs_f64(ctx.input(|input| input.time).max(0.0)) };
             self.autosave_tick(&ctx, now);
         }
-        if before
-            != (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp())
-        {
+        if self.frame_changed(&before) {
             self.repaint_editors(&ctx);
         }
     }
@@ -3542,8 +3559,7 @@ impl PcbApp {
             self.library_frame(ui, integrated_titlebar);
             return;
         }
-        let before =
-            (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
+        let before = self.frame_state();
         let had_dialog = !matches!(self.dialog, Dialog::None);
         let was_home = self.home;
         self.pointer = self.pointer_next.take();
@@ -3613,9 +3629,7 @@ impl PcbApp {
             ctx.request_repaint();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
-        if before
-            != (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp())
-        {
+        if self.frame_changed(&before) {
             self.repaint_editors(&ctx);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
