@@ -204,6 +204,11 @@ impl PcbApp {
     /// controls with a read-only summary, preserving clearance without competing field editors.
     /// A drawing's unapplied draft survives only while that drawing stays the single selection.
     pub(super) fn selection_properties(&mut self, ui: &mut Ui, canvas: Rect, area: Rect) -> Rect {
+        // Drop a drawing's draft as soon as the selection moves away, even while the card is
+        // hidden, so reselecting that drawing never restores an edit made before.
+        if self.views.active.schematic.selection.single_graphic().is_none() {
+            self.views.active.schematic.properties.graphic_draft = None;
+        }
         if !self.properties_open || (area.width() < 600.0 && self.parts.open) {
             self.views.active.schematic.properties.rect = Rect::NOTHING;
             return Rect::NOTHING;
@@ -212,11 +217,6 @@ impl PcbApp {
             crate::net_appearance::has_net_selection(self.session.project(), self.views.active.target(), &self.views.active.schematic.selection);
         if !nets_selected {
             self.views.active.schematic.properties.wire_appearance = None;
-        }
-        // Drop a drawing's draft before another inspector can take the card, so reselecting
-        // that drawing never restores an edit made before the selection moved away.
-        if self.views.active.schematic.selection.single_graphic().is_none() {
-            self.views.active.schematic.properties.graphic_draft = None;
         }
         if self.views.active.schematic.selection.single_net_label().is_some() {
             self.views.active.schematic.properties.draft = None;

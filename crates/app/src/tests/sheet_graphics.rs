@@ -328,6 +328,36 @@ fn a_drawing_draft_is_dropped_when_a_note_is_selected() {
     assert!(h.query_by_label("Apply changes").is_none(), "the old draft must not return");
 }
 
+/// The draft is also dropped when the selection moves while Properties is hidden, so reopening
+/// it on the same drawing at the same revision shows no old edit.
+#[test]
+fn a_drawing_draft_is_dropped_while_properties_is_hidden() {
+    let mut h = editor();
+    h.state_mut().properties_open = true;
+    let drawing = rectangle(&mut h, grid(0, 0), grid(10, 6));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheet_text::ADD, &json!({"text":"Note","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":revision}));
+    h.run();
+    let note = h.state().session.project().unwrap().texts()[0].id;
+    h.state_mut().select(Selection::one_graphic(drawing.id));
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Width").click();
+    h.run();
+    clear_name(&mut h);
+    h.get_by_role_and_label(egui::Role::TextInput, "Width").type_text("0.5 mm");
+    h.run();
+    assert!(h.query_by_label("Apply changes").is_some(), "the edit is pending");
+    h.state_mut().properties_open = false;
+    h.run();
+    h.state_mut().select(Selection::one_text(note));
+    h.run();
+    h.state_mut().select(Selection::one_graphic(drawing.id));
+    h.run();
+    h.state_mut().properties_open = true;
+    h.run();
+    assert!(h.query_by_label("Apply changes").is_none(), "the old draft must not return");
+}
+
 /// A line refused at the sheet's drawing limit keeps every clicked point: Enter retries without
 /// losing a point, and Esc drops the refused line before a second Esc leaves the tool.
 #[test]
