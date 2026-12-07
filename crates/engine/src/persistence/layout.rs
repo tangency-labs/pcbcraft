@@ -84,6 +84,15 @@ pub(crate) fn is_instances_path(path: &str) -> bool {
     path.strip_suffix("instances.json").is_some_and(|prefix| is_board_path(&format!("{prefix}board.json")))
 }
 
+/// Classify portable variant document paths, `variants/<uuid>.json` beside the entry point,
+/// without granting ownership: only variants registered in the entry point are read.
+pub(crate) fn is_variant_path(path: &str) -> bool {
+    path.strip_prefix("variants/")
+        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .is_some_and(|id| path == format!("variants/{id}.json"))
+}
+
 impl Project {
     /// Instance records share the registered board folder; schematic-only records have no file.
     pub fn instances_document_path(&self) -> Option<String> {

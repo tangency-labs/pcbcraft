@@ -33,8 +33,8 @@ fn board() -> Session {
     s
 }
 
-/// Every coordinate pair of a Gerber (integer nm) or Excellon (mm, three decimals, read as
-/// integer micrometres) file, in file order, with the rest of each line.
+/// Every coordinate pair of a Gerber (integer nm) or Excellon (mm, six decimals, read as
+/// integer nanometres) file, in file order, with the rest of each line.
 fn coordinates(output: &Output) -> Vec<(i64, i64, String)> {
     let drill = output.name.ends_with(".drl");
     let number = |text: &str| -> i64 { if drill { text.replace('.', "").parse().unwrap() } else { text.parse().unwrap() } };
@@ -90,7 +90,7 @@ fn moving_the_origin_shifts_every_output_coordinate_exactly() {
         assert_eq!(same_coordinates(new), after_id, "{}: same export shares one TF.SameCoordinates", new.name);
         let (old_xy, new_xy) = (coordinates(old), coordinates(new));
         assert_eq!(old_xy.len(), new_xy.len(), "{}", old.name);
-        let step = if old.name.ends_with(".drl") { 10_000 } else { 10 * MM };
+        let step = 10 * MM;
         for (a, b) in old_xy.iter().zip(&new_xy) {
             assert_eq!((b.0, b.1, &b.2), (a.0 - step, a.1 - step, &a.2), "{}", old.name);
             checked += 1;
@@ -104,7 +104,7 @@ fn moving_the_origin_shifts_every_output_coordinate_exactly() {
         assert_eq!(strip(&old.contents), strip(&new.contents), "{}: only coordinates and SameCoordinates change", old.name);
     }
     assert!(checked > 20, "the fixture exercises pads, tracks, vias, silk, outline and holes");
-    assert!(coordinates(after.files.iter().find(|f| f.name.ends_with("-PTH.drl")).unwrap()).iter().any(|(x, _, _)| *x == -3_000));
+    assert!(coordinates(after.files.iter().find(|f| f.name.ends_with("-PTH.drl")).unwrap()).iter().any(|(x, _, _)| *x == -3 * MM));
 
     let id = s.project().unwrap().board.placement_origin.as_ref().unwrap().id;
     let result = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
@@ -308,11 +308,11 @@ fn saved_origins_refuse_nil_ids_out_of_range_points_and_extra_fields() {
     }
 }
 
-/// Excellon coordinates are rounded to 0.001 mm from integer nanometres with halves going up,
-/// so a hole at a half micrometre writes the same rounding on both sides of zero and after any
-/// whole-millimetre shift, and a hole just left of zero writes 0.000 rather than -0.000.
+/// Excellon coordinates are exact nanometres, so a hole half a micrometre off the origin writes
+/// that offset on both sides of zero and after any whole-millimetre shift, and a hole at the
+/// origin writes 0.000000 rather than -0.000000.
 #[test]
-fn drill_coordinates_round_the_same_way_wherever_the_origin_is() {
+fn drill_coordinates_are_exact_wherever_the_origin_is() {
     let mut s = routed_fixture();
     outline(&mut s);
     let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
@@ -325,19 +325,25 @@ fn drill_coordinates_round_the_same_way_wherever_the_origin_is() {
     )
     .unwrap();
     let drill = |s: &Session| view(s).fabrication_outputs().unwrap().into_iter().find(|f| f.name.ends_with("-PTH.drl")).unwrap();
-    for (offset, written) in
-        [(-2_500, "0.003"), (2_500, "-0.002"), (400, "0.000"), (-400, "0.000"), (-10 * MM - 2_500, "10.003"), (10 * MM + 2_500, "-10.002")]
-    {
+    for (offset, written) in [
+        (-2_500, "0.002500"),
+        (2_500, "-0.002500"),
+        (400, "-0.000400"),
+        (-400, "0.000400"),
+        (0, "0.000000"),
+        (-10 * MM - 2_500, "10.002500"),
+        (10 * MM + 2_500, "-10.002500"),
+    ] {
         set(&mut s, json!({"kind":"point","x_nm":via_x + offset,"y_nm":via_y})).unwrap();
         let near = drill(&s);
-        assert!(near.contents.contains(&format!("\nX{written}Y0.000\n")), "{offset}: {}", near.contents);
-        assert!(!near.contents.contains("-0.000"));
+        assert!(near.contents.contains(&format!("\nX{written}Y0.000000\n")), "{offset}: {}", near.contents);
+        assert!(!near.contents.contains("-0.000000"));
         set(&mut s, json!({"kind":"point","x_nm":via_x + offset - 10 * MM,"y_nm":via_y + 10 * MM})).unwrap();
         let shifted = drill(&s);
         let (before, after) = (coordinates(&near), coordinates(&shifted));
         assert_eq!(before.len(), after.len());
         for (a, b) in before.iter().zip(&after) {
-            assert_eq!((b.0, b.1), (a.0 + 10_000, a.1 + 10_000), "{offset}");
+            assert_eq!((b.0, b.1), (a.0 + 10 * MM, a.1 + 10 * MM), "{offset}");
         }
     }
 }
