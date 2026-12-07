@@ -675,7 +675,10 @@ mod substitution {
     /// Route the board: a track on front copper and a via, so a refusal can be shown to leave
     /// routing byte for byte the same.
     fn route(s: &mut Session) {
-        use crate::board::track::{ADD_TRACKS, ADD_VIA, tests::{copper_layers, view}};
+        use crate::board::track::{
+            ADD_TRACKS, ADD_VIA,
+            tests::{copper_layers, view},
+        };
         apply(s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
         let front = copper_layers(s)[0];
         let points = json!([{"x_nm":0,"y_nm":3_000_000},{"x_nm":5_000_000,"y_nm":3_000_000}]);
@@ -816,11 +819,18 @@ mod substitution {
         let (mut s, component) = placed("resistor-sense");
         let plain = request(&s, "resistor", None);
         let reply = s
-            .execute(SET_VARIANT_SUBSTITUTION, &json!({"variant":LITE,"component":component,"substitute":plain,"dry_run":true,"expected_revision":s.revision()}))
+            .execute(
+                SET_VARIANT_SUBSTITUTION,
+                &json!({"variant":LITE,"component":component,"substitute":plain,"dry_run":true,"expected_revision":s.revision()}),
+            )
             .unwrap();
         assert_eq!(reply["dry_run"], true, "without a selected function the primary functions match");
         apply(&mut s, crate::pin_functions::SET, json!({"target":{"part":component,"terminal":"1"},"function":"SENSE"}));
-        refused(&mut s, &component, &[(plain, "terminal function: terminal 1 uses the selected function SENSE (input) in Base, which the substitute does not declare")]);
+        refused(
+            &mut s,
+            &component,
+            &[(plain, "terminal function: terminal 1 uses the selected function SENSE (input) in Base, which the substitute does not declare")],
+        );
         let declaring = request(&s, "resistor-sense-alt", None);
         substitute(&mut s, &component, declaring).unwrap();
         assert_eq!(inspect(&mut s)[0]["substitutions"][0]["mapping"], "mapping-compatible");
