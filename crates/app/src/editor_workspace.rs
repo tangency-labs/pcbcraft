@@ -1953,7 +1953,11 @@ impl PcbApp {
         );
         // Panels belong to individual hosts; apply personal criteria to each bound chooser.
         self.parts.set_filter(self.library_preferences.filter.clone());
-        if let Some(pick) = self.parts.show(ui, area, self.browser.rect(), source, self.session.libraries(), self.session.project()) {
+        let catalog_pick = self.parts.show(ui, area, self.browser.rect(), source, self.session.libraries(), self.session.project());
+        if let Some(filter) = self.parts.take_filter_edit() {
+            self.library_preferences.filter = filter;
+        }
+        if let Some(pick) = catalog_pick {
             match pick {
                 crate::parts_browser::Pick::Filters => {
                     self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences));

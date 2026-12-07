@@ -319,26 +319,6 @@ fn rule(ui: &Ui, y: f32, x: egui::emath::Rangef) {
     ui.painter().hline(x, y, Stroke::new(1., Tokens::get().dialog_rule));
 }
 
-/// Switch the results between one orderable manufacturer part per row (`true`) and one
-/// generic part per row; `labels` name those two segments. Returns whether the choice changed.
-/// Live targets: `catalog:rows:manufacturer` and `catalog:rows:generic`.
-pub fn rows_choice(ui: &mut Ui, manufacturer: &mut bool, labels: [&str; 2]) -> bool {
-    let mut selected = usize::from(!*manufacturer);
-    let targets = ["catalog:rows:manufacturer", "catalog:rows:generic"];
-    // Segment IDs derive from the parent UI; a scope keeps them apart from the density picker's.
-    ui.push_id("catalog_rows", |ui| {
-        kit::segmented(ui, &mut selected, &labels, kit::Segments { small: true, compact: true, targets: &targets, ..Default::default() })
-    });
-    for target in targets {
-        if let Some(rect) = solidcraft_ui_registry::rect_of(target) {
-            crate::automation::region(ui, target, rect, true);
-        }
-    }
-    let changed = *manufacturer != (selected == 0);
-    *manufacturer = selected == 0;
-    changed
-}
-
 /// Regions of a catalog: collection/library navigation, selectable results and a large preview.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Region {

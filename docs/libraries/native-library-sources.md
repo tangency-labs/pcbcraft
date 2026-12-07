@@ -892,22 +892,31 @@ loaded libraries, part names/IDs and manufacturer/MPN metadata. Native source
 bounds allow 32 registrations including built-ins, 8,192 files per source and
 32 MiB per source, with the existing 1 MiB per-file limit.
 
-Expanded Parts Catalog results use a dense table with the selected symbol and
-package details on the right. When any listed record has a manufacturer part,
-results start in **Manufacturer parts**: one row per orderable MPN with Part
-number, Manufacturer, Value, Package, Description and Library columns. Value is the MPN's primary-value specification, else the generic
-part's value. Description is the manufacturer record's name when it differs from
-the MPN, else the generic part's description or name. Search also matches these
-cells and every specification's text. Parts and symbols without a manufacturer
-part stay listed with blank MPN and Manufacturer cells. Choosing an MPN row
-preselects that manufacturer part and its package, and Place binds both, as the
-Package and Manufacturer part dropdowns do. **Generic parts** returns to the
-previous one-row-per-part table with Part, Default value and Library source
-columns. No column gets narrower than its heading: when the side panel or the
-preview takes the room, the results table scrolls sideways. In the details on
-the right, a specification value too long for one line wraps inside the panel,
-and the labels keep one column. The compact panel shows the same choice as
-**MPN** and **Generic** beside **Filters…**.
+The Parts Catalog is one list with one row per reusable part. Expanded results
+use a dense table with Part, Default value and Library source columns, with the
+selected symbol and package details on the right. A part's orderable
+manufacturer parts are its options in the details pane's **Manufacturer part**
+dropdown; parts and symbols without one stay listed and place as before. Search
+also matches the MPN, manufacturer, name, package and specification text of a
+part's options. When the search is exactly one option's MPN, ignoring case,
+that part is selected with the option and its package chosen, and Place binds
+both, as the Package and Manufacturer part dropdowns do. No column gets narrower
+than its heading: when the side panel or the preview takes the room, the results
+table scrolls sideways. In the details on the right, a specification value too
+long for one line wraps inside the panel, and the labels keep one column.
+
+**Filters…** opens a menu in both presentations. **Sort by library** (the
+default) groups the list by library and keeps each library's order; **Sort by
+part name** orders it by name. **Has manufacturer parts**
+narrows it to parts with at least one orderable option. Below them, **Use
+placement filters**, **Require manufacturer and MPN** and **Require footprint
+and pin map** are the saved Preferences → Libraries placement filters above;
+changing one there saves it. **Library preferences…** opens that page for the
+category and typed parameter filters. A row stays listed while at least one of
+its placement choices meets the active filters, and only the orderable options
+that meet them are listed, searched or selected by an exact MPN, so a search
+cannot bypass them. When manufacturer and MPN are required, Place stays disabled
+until an eligible orderable option is chosen.
 
 A **Categories** list above **Libraries** shows **All categories**, every loaded
 category name that has rows, with its row count, and, when some rows have no

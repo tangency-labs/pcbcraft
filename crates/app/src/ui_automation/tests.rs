@@ -2226,6 +2226,7 @@ fn named_catalog_filter_edits_are_applied_through_preferences() {
         assert_eq!(finish(&mut h)["state"], "completed");
         h.run();
         click_handle(&mut h, "catalog:filters");
+        click_handle(&mut h, "catalog:filters:preferences");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"preferences:apply"})).unwrap_err().contains("disabled"));
 
         click_handle(&mut h, "catalog:filter:enabled");
@@ -2307,7 +2308,6 @@ fn named_catalog_controls_place_library_parts_through_the_ui() {
             click_handle(&mut h, "catalog:category");
         }
         click_handle(&mut h, category);
-        click_handle(&mut h, "catalog:rows:generic");
         click_handle(&mut h, "catalog:search");
         command(&mut h, "ui.text", json!({"window":0,"text":"Generic resistor"})).unwrap();
         assert_eq!(finish(&mut h)["state"], "completed");

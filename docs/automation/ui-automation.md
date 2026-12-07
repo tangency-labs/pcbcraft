@@ -251,12 +251,8 @@ opaque. For the semantic command path, see [DC voltage drop](../pcb/voltage-drop
 
 The Parts Catalog uses `catalog:search` in both presentations. A result
 uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after
-`KIND:` is a JSON array and `KIND` is `part`, `symbol` or `manufacturer`. For
-example, `catalog:item:part:["parts-demo","resistor",1]` selects that exact
-revision, and `catalog:item:manufacturer:["parts-demo","test-resistor-100m",1]`
-selects that manufacturer part row. When a manufacturer part is listed,
-`catalog:rows:manufacturer` and `catalog:rows:generic` switch between MPN rows
-and generic part rows.
+`KIND:` is a JSON array and `KIND` is `part` or `symbol`. For example,
+`catalog:item:part:["parts-demo","resistor",1]` selects that exact revision.
 Rows outside the visible results are absent.
 
 Open `catalog:package` or `catalog:manufacturer` before discovering their
@@ -273,16 +269,20 @@ Choose the library filter with `catalog:library:all` or
 open `catalog:library` first. Choose a category with `catalog:category:all`,
 `catalog:category:named:NAME` or `catalog:category:uncategorized`; open
 `catalog:category` first when categories are shown as a dropdown. A category
-with no rows in the current presentation has no handle unless it is the current
-choice. The docked panel exposes `catalog:collapse`,
+with no rows has no handle unless it is the current choice. The docked panel exposes `catalog:collapse`,
 `catalog:expand`, `catalog:close`, and `catalog:position`. After opening
 Position, choose `catalog:position:float`, `left`, or `right` under that
 prefix. When density choices are visible, use `catalog:density:small`,
-`medium`, `large`, or `list`. Use `catalog:filters` for the filter form.
+`medium`, `large`, or `list`. `catalog:filters` opens the Filters menu:
+`catalog:filters:sort:name` and `catalog:filters:sort:library` order the list,
+`catalog:filters:has_manufacturer_parts` keeps parts with an orderable option,
+and `catalog:filters:enabled`, `catalog:filters:manufacturer` and
+`catalog:filters:footprint` change the saved placement filters.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 
-Open `catalog:filters` to edit placement rules in Preferences. Choose a
+Open `catalog:filters`, then `catalog:filters:preferences`, to edit
+placement rules in Preferences. Choose a
 category and parameter through the `catalog:filter:` handles. Comparison
 controls include the category revision and parameter key in their names.
 Use `preferences:apply` to keep the criteria or `preferences:cancel` to
