@@ -388,9 +388,9 @@ the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available, including
 `pcb.inspect_region` for one board rectangle
-([region inspection](board-commands.md#region-inspection)). `pcb.export_fabrication`
-pours a missing zone fill in memory, as `pcb.check_design` does, so a read-only
-session exports an unpoured board without `pcb.refill_zones`
+([region inspection](board-commands.md#region-inspection)). In a read-only
+session, `pcb.export_fabrication` pours a missing zone fill in memory, as
+`pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
 ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
 Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
 `out_of_scope` without changing the snapshot or writing a file. Startup does

@@ -1417,15 +1417,18 @@ impl Session {
         }))
     }
 
-    /// Pour the board's zones in memory when `selection` writes copper and no fill has been
-    /// calculated for the current source, through the same derived fill slot `pcb.check_design`
-    /// uses (#1111). It changes no revision, history or project documents. It does nothing for a
+    /// In a read-only session, pour the board's zones in memory when `selection` writes copper
+    /// and no fill has been calculated for the current source, through the same derived fill slot
+    /// `pcb.check_design` uses (#1111). Edit sessions keep the pending-fill refusal. It changes no revision, history or project documents. It does nothing for a
     /// board without zones, for removed pours or for a fill that already completed, so exporting
     /// a poured board adds no work. A failed fill is left for `Pours::new` to refuse with its Pour
     /// copper retry hint, except in a read-only session, which cannot run Pour copper: there the
     /// failure is refused here with its reason only.
     fn pour_missing_fill(&self, view: BoardView<'_>, selection: Selection<'_>) -> Result<(), CommandError> {
-        if view.zones().is_empty() || !view.zone_fill_enabled() {
+        // Only a read-only session pours here. An edit session (headless or the live editor) can
+        // run Pour copper, which the editor does off its thread; pouring synchronously here would
+        // block a live editor until the fill finished.
+        if self.scope() != crate::SessionScope::ReadOnly || view.zones().is_empty() || !view.zone_fill_enabled() {
             return Ok(());
         }
         let current = view.filled_zones();
@@ -1439,10 +1442,7 @@ impl Session {
                 Err(message) => message,
             },
         };
-        if self.scope() == crate::SessionScope::ReadOnly {
-            return Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} No fabrication files were generated.")));
-        }
-        Ok(())
+        Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} No fabrication files were generated.")))
     }
 }
 

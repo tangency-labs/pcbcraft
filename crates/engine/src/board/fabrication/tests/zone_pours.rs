@@ -806,11 +806,9 @@ fn boards_without_zones_export_exactly_as_before() {
     assert_eq!(format!("{:x}", hasher.finalize()), MAIN_PLAIN_BOARD_SHA256);
 }
 
-/// Export writes only the fill DRC uses for the current board. The interactive archive path
-/// refuses a pending fill (also after an edit makes the previous one stale) without pouring,
-/// while the command path pours it in memory first, as DRC does (#1111). Removed pours and a
-/// failed fill are refused on both paths, naming Pour copper as the way to retry, without
-/// editing the board; a fill completed by DRC is exported.
+/// Export writes only the fill DRC uses for the current board: a pending fill (also after an
+/// edit makes the previous one stale), removed pours and a failed fill are refused, naming Pour
+/// copper as the way to retry, without editing the board; a fill completed by DRC is exported.
 #[test]
 fn fabrication_writes_only_the_current_pour() {
     use std::sync::Arc;
@@ -824,18 +822,10 @@ fn fabrication_writes_only_the_current_pour() {
         }
     };
     let pending = "Copper zones are not poured for the current board yet. Use Pour copper";
-    let archive_refuses_pending = |s: &mut Session| {
-        let error = s.export_fabrication_archive(&params).unwrap_err();
-        assert!(matches!(&error, CommandError::Unavailable(message) if message.contains(pending)), "{error:?}");
-        assert_eq!(s.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"], "pending", "the archive path never pours");
-    };
     let revision = s.revision();
     let snapshot = s.snapshot().unwrap();
     assert_eq!(s.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"], "pending");
-    archive_refuses_pending(&mut s);
-    assert!(file(&s.export_fabrication(&params).unwrap(), "-Top.gbr").contains("G36*"), "the command path pours on demand");
-    assert_eq!(s.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
-    assert_eq!(s.revision(), revision);
+    refused(&mut s, pending);
     assert_eq!(s.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
     assert!(file(&s.export_fabrication(&params).unwrap(), "-Top.gbr").contains("G36*"));
     assert_eq!(s.execute(UNFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "unfilled");
@@ -846,7 +836,7 @@ fn fabrication_writes_only_the_current_pour() {
     s.execute(REFILL_ZONES, &params).unwrap();
     let back = copper_layers(&s)[1];
     route(&mut s, back, &[at(0, 30 * MM), at(2 * MM, 30 * MM)]).unwrap();
-    archive_refuses_pending(&mut s);
+    refused(&mut s, pending);
     let v = view(&s);
     let _ = v.check_design(v.effective_rules().values);
     let drc_fill = v.filled_zones().unwrap().unwrap();
