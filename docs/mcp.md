@@ -30,7 +30,10 @@ the editor does not automatically move the camera when an agent edits.
 When discovering commands, browse the catalog with `list_commands`
 (`{"detail": false}`) and use `describe_commands` (`{"commands": [...]}`) when
 inspecting multiple commands so their full descriptors are fetched in one round
-trip (up to 64 IDs per call); keep `describe_command` for single-ID lookups.
+trip (up to 64 IDs per call; keep batches small — around 8–10 commands, or fewer
+for large schemas — in clients that cap tool output, such as the built-in API
+Assistant's 20,000-character limit); keep `describe_command` for single-ID
+lookups.
 `describe_commands` reads the catalog once, preserves the requested order, keeps
 the same `"allowed": false` annotations and API/scope metadata, and reports
 unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
