@@ -533,6 +533,7 @@ impl EditorView {
                             || !drawing.hierarchical_labels().is_empty()
                             || !drawing.sheet_symbols().is_empty()
                             || !drawing.texts().is_empty()
+                            || !drawing.graphics().is_empty()
                     })
                 {
                     self.camera.request_initial_fit();

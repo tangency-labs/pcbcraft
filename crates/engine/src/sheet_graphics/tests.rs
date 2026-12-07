@@ -1,0 +1,340 @@
+use super::{LineStyle, Shape, SheetGraphic};
+use crate::schematic::{GRID_NM as G, Point};
+use crate::*;
+
+/// Exercise catalog validation and revision checks for every authored test operation.
+fn apply(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.apply(command, &params).unwrap();
+}
+
+/// Create an isolated in-memory project through the production command path.
+fn session() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s
+}
+
+/// The inspected drawing records of one sheet, in their stable saved order.
+fn graphics(s: &Session, sheet: SheetTarget) -> Vec<Value> {
+    s.project().unwrap().for_sheet(sheet).unwrap().inspect_schematic()["graphics"].as_array().cloned().unwrap_or_default()
+}
+
+/// A point in grid steps, as the shared command format writes it.
+fn at(x: i64, y: i64) -> Value {
+    json!({"x_nm":x * G,"y_nm":y * G})
+}
+
+/// Draw one shape on a sheet and return its stable command identity.
+fn draw(s: &mut Session, sheet: SheetTarget, shape: Value) -> String {
+    apply(s, "schematic.place_graphic", json!({"sheet":sheet.id(),"shape":shape}));
+    graphics(s, sheet).last().unwrap()["id"].as_str().unwrap().to_owned()
+}
+
+/// A line and a rectangle are drawn with their defaults, edited and deleted through shared
+/// commands; each edit is one undo step, an unchanged edit records nothing, a dry run changes
+/// nothing, and a rectangle drawn from its bottom-right corner is stored top-left first.
+#[test]
+fn draw_edit_and_delete_are_single_undo_steps() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let line = draw(&mut s, sheet, json!({"kind":"line","points":[at(0, 0), at(4, 0), at(4, 3)]}));
+    let rectangle = draw(&mut s, sheet, json!({"kind":"rectangle","start":at(10, 8),"end":at(2, 2)}));
+    assert_eq!(
+        graphics(&s, sheet),
+        vec![
+            json!({"id":line,"shape":{"kind":"line","points":[at(0, 0), at(4, 0), at(4, 3)]},"stroke_width_nm":152_400,"style":"solid"}),
+            json!({"id":rectangle,"shape":{"kind":"rectangle","start":at(2, 2),"end":at(10, 8)},"stroke_width_nm":152_400,"style":"solid"}),
+        ]
+    );
+    let drawn = s.revision();
+    apply(&mut s, "schematic.set_graphic", json!({"id":rectangle,"shape":{"kind":"rectangle","start":at(2, 8),"end":at(10, 2)}}));
+    assert_eq!(s.revision(), drawn, "the same rectangle from other corners records no history");
+    let before = s.snapshot().unwrap();
+    let preview = s.execute("schematic.set_graphic", &json!({"id":line,"style":"dashed","dry_run":true,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 1, "{preview}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "a dry run changes nothing");
+    apply(&mut s, "schematic.set_graphic", json!({"id":line,"stroke_width_nm":300_000,"style":"dotted"}));
+    assert_eq!((graphics(&s, sheet)[0]["stroke_width_nm"].clone(), graphics(&s, sheet)[0]["style"].clone()), (json!(300_000), json!("dotted")));
+    assert_eq!(graphics(&s, sheet)[0]["shape"]["points"][2], at(4, 3), "omitted properties keep their values");
+    apply(&mut s, "schematic.delete_graphic", json!({"id":rectangle}));
+    assert_eq!(graphics(&s, sheet).len(), 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(graphics(&s, sheet)[1]["id"], json!(rectangle));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(graphics(&s, sheet)[0]["style"], "solid");
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(graphics(&s, sheet)[0]["style"], "dotted");
+}
+
+/// Zero-length lines, segments and degenerate rectangles, drawings off the schematic area,
+/// out-of-range widths, unknown styles, foreign IDs and stale revisions are refused, each
+/// leaving the snapshot intact.
+#[test]
+fn invalid_drawings_are_refused_atomically() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let id = draw(&mut s, sheet, json!({"kind":"line","points":[at(0, 0), at(4, 0)]}));
+    let before = s.snapshot().unwrap();
+    let edge = crate::schematic::MAX_CENTER_NM;
+    let too_many: Vec<_> = (0..65).map(|i| at(i, i % 2)).collect();
+    for patch in [
+        json!({"shape":{"kind":"line","points":[at(1, 1), at(1, 1)]}}),
+        json!({"shape":{"kind":"line","points":[at(0, 0), at(2, 0), at(2, 0), at(3, 3)]}}),
+        json!({"shape":{"kind":"line","points":[at(0, 0)]}}),
+        json!({"shape":{"kind":"line","points":too_many}}),
+        json!({"shape":{"kind":"rectangle","start":at(0, 0),"end":at(0, 5)}}),
+        json!({"shape":{"kind":"rectangle","start":at(0, 0),"end":at(5, 0)}}),
+        json!({"shape":{"kind":"rectangle","start":at(0, 0),"end":at(0, 0)}}),
+        json!({"shape":{"kind":"line","points":[{"x_nm":edge + 1,"y_nm":0}, at(0, 0)]}}),
+        json!({"shape":{"kind":"line","points":[{"x_nm":edge,"y_nm":0}, at(0, 0)],"extra":1}}),
+        json!({"shape":{"kind":"circle","center":at(0, 0)}}),
+        json!({"stroke_width_nm":9_999}),
+        json!({"stroke_width_nm":2_000_001}),
+        json!({"style":"dash_dot"}),
+        json!({"id":"graphic-9999"}),
+        json!({"id":"text-1"}),
+        json!({"expected_revision":0}),
+    ] {
+        let mut params = json!({"id":id,"expected_revision":s.revision()});
+        params.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        assert!(s.apply("schematic.set_graphic", &params).is_err(), "{patch}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "{patch}");
+    }
+    let add = json!({"shape":{"kind":"rectangle","start":at(3, 3),"end":at(3, 9)},"expected_revision":s.revision()});
+    let error = s.apply("schematic.place_graphic", &add).unwrap_err().to_string();
+    assert!(error.contains("nonzero width and height"), "{error}");
+    assert!(s.apply("schematic.place_graphic", &json!({"expected_revision":s.revision()})).is_err(), "a new drawing needs a shape");
+    assert!(s.apply("schematic.delete_graphic", &json!({"id":"graphic-9999","expected_revision":s.revision()})).is_err());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    // A drawing may lie beyond the paper, anywhere within the schematic area.
+    draw(&mut s, sheet, json!({"kind":"line","points":[{"x_nm":edge,"y_nm":edge}, {"x_nm":edge - G,"y_nm":edge}]}));
+}
+
+/// Graphics never touch connectivity: a line over a pin, along a wire and through its free end,
+/// and a rectangle around the circuit leave the netlist, wires and junctions unchanged, also
+/// after the drawings are moved with healing on and after wire cleanup.
+#[test]
+fn drawings_over_wires_and_pins_change_no_connection() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":20 * G,"y_nm":0}));
+    let [first, second] = [0, 1].map(|i| s.project().unwrap().symbols()[i].id());
+    apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"2"},"to":{"symbol":second,"terminal":"1"}}));
+    let wiring = |s: &Session| {
+        let inspected = s.project().unwrap().for_sheet(sheet).unwrap().inspect_schematic();
+        (inspected["netlist"].clone(), inspected["wires"].clone(), inspected["junctions"].clone())
+    };
+    let before = wiring(&s);
+    let pins: Vec<Point> = s.project().unwrap().symbols().iter().flat_map(|symbol| symbol.pins()).collect();
+    let points: Vec<Value> = pins.iter().map(|pin| json!(pin)).collect();
+    let line = draw(&mut s, sheet, json!({"kind":"line","points":points}));
+    let rectangle = draw(&mut s, sheet, json!({"kind":"rectangle","start":at(-10, -10),"end":at(30, 10)}));
+    assert_eq!(wiring(&s), before);
+    let items = json!({"symbols":[],"wires":[],"graphics":[line, rectangle]});
+    apply(&mut s, "schematic.move_items", json!({"items":items,"dx_nm":G,"dy_nm":G,"auto_heal":true}));
+    assert_eq!(wiring(&s), before, "moving drawings heals and joins nothing");
+    apply(&mut s, "schematic.move_items", json!({"items":items,"dx_nm":-G,"dy_nm":-G,"auto_heal":true}));
+    assert_eq!(wiring(&s), before);
+    let wire = s.project().unwrap().wires()[0].id();
+    let healed = s.execute("schematic.heal_wires", &json!({"items":{"symbols":[],"wires":[wire]},"expected_revision":s.revision()}));
+    assert!(healed.is_ok(), "{healed:?}");
+    assert_eq!(graphics(&s, sheet).len(), 2, "healing leaves drawings alone");
+    assert_eq!(wiring(&s).0, before.0);
+}
+
+/// Group commands treat selected drawings like other items: move translates every point,
+/// mirror reflects them with the group, delete removes them, all as single undo steps.
+#[test]
+fn group_move_mirror_and_delete_include_selected_drawings() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let line = draw(&mut s, sheet, json!({"kind":"line","points":[at(0, 0), at(4, 0), at(4, 2)]}));
+    let rectangle = draw(&mut s, sheet, json!({"kind":"rectangle","start":at(0, 4),"end":at(2, 6)}));
+    let items = json!({"symbols":[],"wires":[],"graphics":[line, rectangle]});
+    apply(&mut s, "schematic.move_items", json!({"items":items,"dx_nm":G,"dy_nm":2 * G}));
+    assert_eq!(graphics(&s, sheet)[0]["shape"]["points"], json!([at(1, 2), at(5, 2), at(5, 4)]));
+    assert_eq!(graphics(&s, sheet)[1]["shape"], json!({"kind":"rectangle","start":at(1, 6),"end":at(3, 8)}));
+    // The group spans x 1..5, so it mirrors about x = 3 and stays where it was.
+    apply(&mut s, "schematic.mirror_items", json!({"items":items,"axis":"horizontal"}));
+    assert_eq!(graphics(&s, sheet)[0]["shape"]["points"], json!([at(5, 2), at(1, 2), at(1, 4)]));
+    assert_eq!(graphics(&s, sheet)[1]["shape"], json!({"kind":"rectangle","start":at(3, 6),"end":at(5, 8)}), "corners stay normalized");
+    apply(&mut s, "schematic.delete_items", json!({"items":items}));
+    assert!(graphics(&s, sheet).is_empty());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(graphics(&s, sheet).len(), 2);
+    let stale = json!({"items":{"symbols":[],"wires":[],"graphics":["graphic-9999"]},"dx_nm":G,"dy_nm":0,"expected_revision":s.revision()});
+    assert!(s.apply("schematic.move_items", &stale).is_err());
+}
+
+/// Copy and paste carry drawings to another sheet with new IDs, the paste rotation turning
+/// them; the paste preview shows them where the paste commits them, and cut removes them.
+#[test]
+fn copy_cut_and_paste_carry_drawings_across_sheets() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    apply(&mut s, sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let second = s.project().unwrap().sheets().nth(1).unwrap().target;
+    let id = draw(&mut s, main, json!({"kind":"rectangle","start":at(0, 0),"end":at(4, 2)}));
+    let items = json!({"symbols":[],"wires":[],"graphics":[id]});
+    let copied = s.execute("schematic.copy", &json!({"sheet":main.id(),"items":items,"expected_revision":s.revision()})).unwrap();
+    let clipboard = copied["clipboard"].as_str().unwrap().to_owned();
+    let point = Point { x_nm: 10 * G, y_nm: 10 * G };
+    let fragment = crate::clipboard::Fragment::from_text(&clipboard).unwrap();
+    let destination = s.project().unwrap().for_sheet(second).unwrap();
+    let preview = fragment.preview(&destination, s.next_object_id().unwrap(), &crate::clipboard::PasteOptions::default()).unwrap();
+    let shown = preview.at(point, 1).unwrap().graphics().last().unwrap().clone();
+    apply(&mut s, "schematic.paste", json!({"sheet":second.id(),"text":clipboard,"x_nm":point.x_nm,"y_nm":point.y_nm,"rotation":90}));
+    let pasted = graphics(&s, second);
+    assert_eq!(pasted.len(), 1);
+    assert_ne!(pasted[0]["id"], json!(id));
+    // A quarter turn about the anchor (the first corner) turns the 4 x 2 rectangle into 2 x 4.
+    assert_eq!(pasted[0]["shape"], json!({"kind":"rectangle","start":at(10, 6),"end":at(12, 10)}));
+    assert_eq!(json!(shown.shape), pasted[0]["shape"], "the preview matches the commit");
+    assert_eq!(graphics(&s, main).len(), 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(graphics(&s, second).is_empty());
+    apply(&mut s, "schematic.cut", json!({"sheet":main.id(),"items":items}));
+    assert!(graphics(&s, main).is_empty());
+}
+
+/// Drawings are an optional `graphics` record in the current sheet format: a sheet with
+/// drawings reopens to the same bytes, other sheets keep their exact bytes, and deleting the
+/// last drawing restores the sheet's earlier bytes.
+#[test]
+fn storage_round_trip_keeps_sheets_without_drawings_unchanged() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    apply(&mut s, sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let second = s.project().unwrap().sheets().nth(1).unwrap().target;
+    let before = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let id = draw(&mut s, main, json!({"kind":"line","points":[at(0, 0), at(3, 0)]}));
+    apply(&mut s, "schematic.set_graphic", json!({"sheet":main.id(),"id":id,"style":"dashed"}));
+    apply(&mut s, "schematic.place_text", json!({"sheet":main.id(),"text":"Both records","x_nm":0,"y_nm":G}));
+    let docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let main_path = format!("sheets/{}.json", main.id());
+    let second_path = format!("sheets/{}.json", second.id());
+    assert_eq!(docs[&second_path], before[&second_path]);
+    let saved = String::from_utf8(docs[&main_path].clone()).unwrap();
+    assert!(saved.contains("\"format\": \"pcbcraft-sheet/10\""), "{saved}");
+    let (texts, drawings) = (saved.find("\"texts\": [\n").unwrap(), saved.find("\"graphics\": [\n").unwrap());
+    assert!(texts < drawings, "drawings are the sheet's last record: {saved}");
+    assert!(saved.contains("\"style\":\"dashed\""), "{saved}");
+    let reopened = persistence::decode_documents(&docs).unwrap();
+    assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), docs, "a no-op save keeps every byte");
+    assert_eq!(reopened.for_sheet(main).unwrap().inspect_schematic()["graphics"], json!(graphics(&s, main)));
+    let packed = persistence::encode_packed(reopened).unwrap();
+    assert_eq!(persistence::encode_documents(persistence::decode_packed(&packed).unwrap().project).unwrap(), docs);
+    let text = s.project().unwrap().for_sheet(main).unwrap().texts()[0].object_id();
+    apply(&mut s, "schematic.delete_text", json!({"sheet":main.id(),"id":text}));
+    apply(&mut s, "schematic.delete_graphic", json!({"sheet":main.id(),"id":id}));
+    let cleared = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(cleared[&main_path], before[&main_path], "removing the last drawing restores the sheet's bytes");
+}
+
+/// The reader accepts drawings only in the current sheet formats, as a non-empty optional
+/// record, and checks every record with the same rules as the commands.
+#[test]
+fn reader_refuses_misplaced_or_invalid_drawing_records() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    draw(&mut s, sheet, json!({"kind":"rectangle","start":at(0, 0),"end":at(2, 2)}));
+    let docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = format!("sheets/{}.json", sheet.id());
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let mut bad = docs.clone();
+        let mut value: Value = serde_json::from_slice(&bad[&path]).unwrap();
+        change(&mut value);
+        bad.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+        persistence::decode_documents(&bad)
+    };
+    assert!(edit(&|_| {}).is_ok());
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/9")).unwrap_err().contains("drawings"), "older formats cannot carry drawings");
+    assert!(edit(&|v| v["graphics"] = json!([])).unwrap_err().contains("drawings"), "an empty record is never written");
+    for (key, value) in [
+        ("stroke_width_nm", json!(0)),
+        ("style", json!("wavy")),
+        ("id", json!(0)),
+        ("unknown", json!(true)),
+        ("shape", json!({"kind":"rectangle","start":at(2, 2),"end":at(0, 0)})),
+        ("shape", json!({"kind":"line","points":[at(1, 1), at(1, 1)]})),
+    ] {
+        assert!(edit(&|v| v["graphics"][0][key] = value.clone()).is_err(), "{key} {value}");
+    }
+    assert!(
+        edit(&|v| {
+            let first = v["graphics"][0].clone();
+            v["graphics"].as_array_mut().unwrap().push(first);
+        })
+        .is_err(),
+        "duplicate IDs are refused"
+    );
+}
+
+/// Move to New Sheet carries selected drawings with the circuitry; drawings alone are refused.
+#[test]
+fn move_to_new_sheet_carries_selected_drawings() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let symbol = s.project().unwrap().symbols()[0].id();
+    let moved = draw(&mut s, main, json!({"kind":"rectangle","start":at(-4, -4),"end":at(4, 4)}));
+    let stays = draw(&mut s, main, json!({"kind":"line","points":[at(10, 0), at(12, 0)]}));
+    apply(&mut s, "schematic.split_sheet", json!({"items":{"symbols":[symbol],"wires":[],"graphics":[moved]},"name":"Child"}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+    assert_eq!(graphics(&s, child).iter().map(|g| g["id"].clone()).collect::<Vec<_>>(), vec![json!(moved)]);
+    assert_eq!(graphics(&s, main).iter().map(|g| g["id"].clone()).collect::<Vec<_>>(), vec![json!(stays)]);
+    let revision = s.revision();
+    let refused = s
+        .apply(
+            "schematic.split_sheet",
+            &json!({"items":{"symbols":[],"wires":[],"graphics":[stays]},"name":"Lines","sheet":main.id(),"expected_revision":revision}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Drawings move to a new sheet only with a symbol or net label"), "{refused}");
+    assert_eq!(s.revision(), revision);
+}
+
+/// A sheet holds at most 1024 drawings; the next one is refused without changing anything.
+#[test]
+fn per_sheet_drawing_limit_is_enforced() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    for i in 0..super::MAX_GRAPHICS as i64 {
+        apply(&mut s, "schematic.place_graphic", json!({"shape":{"kind":"line","points":[at(0, i), at(1, i)]}}));
+    }
+    let before = s.snapshot().unwrap();
+    let add = json!({"shape":{"kind":"line","points":[at(0, 0), at(0, 1)]},"expected_revision":s.revision()});
+    let error = s.apply("schematic.place_graphic", &add).unwrap_err();
+    assert!(matches!(error, CommandError::CapExceeded(_)), "{error}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(graphics(&s, sheet).len(), super::MAX_GRAPHICS);
+}
+
+/// Dashes follow the outline and continue around corners; dots are discs at a fixed pitch;
+/// solid lines and rectangles are one closed piece.
+#[test]
+fn line_styles_split_the_outline_into_pieces() {
+    let point = |x, y| Point { x_nm: x, y_nm: y };
+    let mut graphic = SheetGraphic {
+        id: 1,
+        shape: Shape::Rectangle { start: point(0, 0), end: point(10_000_000, 5_000_000) },
+        stroke_width_nm: super::DEFAULT_STROKE_NM,
+        style: LineStyle::Solid,
+    };
+    let solid = graphic.strokes();
+    assert_eq!(solid.len(), 1);
+    assert_eq!(solid[0].first(), solid[0].last(), "a rectangle closes");
+    graphic.style = LineStyle::Dashed;
+    let dashes = graphic.strokes();
+    // A 30 mm outline in 1.651 mm periods.
+    assert_eq!(dashes.len(), 19, "{dashes:?}");
+    assert!(dashes.iter().any(|dash| dash.len() == 3), "a dash bends around a corner");
+    assert!(dashes.iter().flatten().all(|p| p.x_nm == 0 || p.x_nm == 10_000_000 || p.y_nm == 0 || p.y_nm == 5_000_000));
+    graphic.style = LineStyle::Dotted;
+    let dots = graphic.strokes();
+    assert_eq!(dots.len(), 60, "one dot every 0.508 mm");
+    assert!(dots.iter().all(|dot| dot.len() == 2 && (dot[0].x_nm - dot[1].x_nm).abs() + (dot[0].y_nm - dot[1].y_nm).abs() <= 1));
+}

@@ -19,6 +19,7 @@ pub(super) struct State {
     pub(super) collapsed: bool,
     pub(super) net_draft: Option<crate::net_labels::Edit>,
     pub(super) text_draft: Option<crate::sheet_text::Edit>,
+    pub(super) graphic_draft: Option<crate::sheet_graphics::Edit>,
     pub(super) wire_appearance: Option<crate::net_appearance::Inspector>,
     /// Drafts for the sheet's Parameters table, shown while nothing is selected.
     parameters: crate::sheet_parameters::Drafts,
@@ -32,6 +33,7 @@ impl Default for State {
             collapsed: false,
             net_draft: None,
             text_draft: None,
+            graphic_draft: None,
             wire_appearance: None,
             parameters: Default::default(),
             rect: Rect::NOTHING,
@@ -225,6 +227,14 @@ impl PcbApp {
             }
         } else {
             self.views.active.schematic.properties.text_draft = None;
+        }
+        if self.views.active.schematic.selection.single_graphic().is_some() {
+            self.views.active.schematic.properties.draft = None;
+            if let Some(rect) = self.graphic_inspector(ui, canvas, area) {
+                return rect;
+            }
+        } else {
+            self.views.active.schematic.properties.graphic_draft = None;
         }
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
         let Some(current) = self.read_property_edit() else {

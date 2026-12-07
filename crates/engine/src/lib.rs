@@ -42,6 +42,7 @@ pub mod schematic;
 pub mod schematic_pdf;
 pub mod selection;
 mod session_scope;
+pub mod sheet_graphics;
 pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
@@ -102,6 +103,26 @@ const PASTE_STYLE: Param = Param {
 };
 const NET_OBJECT: Param = Param { name: "id", kind: ParamKind::NetLabelId, required: true, summary: "Stable label ID from inspection." };
 const TEXT_OBJECT: Param = Param { name: "id", kind: ParamKind::SheetTextId, required: true, summary: "Stable text ID from inspection." };
+const GRAPHIC_OBJECT: Param = Param { name: "id", kind: ParamKind::SheetGraphicId, required: true, summary: "Stable drawing ID from inspection." };
+const GRAPHIC_SHAPE: Param = Param {
+    name: "shape",
+    kind: ParamKind::GraphicShape,
+    required: true,
+    summary: "A line through 2 to 64 points, {\"kind\":\"line\",\"points\":[...]}, or a rectangle by two opposite corners, {\"kind\":\"rectangle\",\"start\":...,\"end\":...}. Zero-length segments and rectangles without width or height are refused.",
+};
+const GRAPHIC_EDIT_SHAPE: Param = Param { required: false, ..GRAPHIC_SHAPE };
+const GRAPHIC_STROKE: Param = Param {
+    name: "stroke_width_nm",
+    kind: ParamKind::GraphicStroke,
+    required: false,
+    summary: "Line width from 0.01 to 2 mm; default 0.1524 mm, or the current one when editing.",
+};
+const GRAPHIC_STYLE: Param = Param {
+    name: "style",
+    kind: ParamKind::LineStyle,
+    required: false,
+    summary: "Line style: solid, dashed or dotted; default solid, or the current one when editing.",
+};
 const TEXT_BODY: Param =
     Param { name: "text", kind: ParamKind::Text, required: true, summary: "One line of 1–128 characters without control characters." };
 const TEXT_ROTATION: Param = Param {
@@ -174,6 +195,14 @@ enum ParamKind {
     TextHeight,
     /// Which part of a free text line sits on its anchor.
     TextAlign,
+    /// A standalone drawing on the addressed sheet, `graphic-N`.
+    SheetGraphicId,
+    /// A drawing's line or rectangle geometry.
+    GraphicShape,
+    /// A drawing's line width, in nanometres.
+    GraphicStroke,
+    /// Solid, dashed or dotted.
+    LineStyle,
     LibrarySource,
     LibraryDocuments,
     CheckDocuments,
@@ -605,6 +634,7 @@ impl ParamKind {
                 "wires": {"type":"array", "maxItems":MAX_WIRES, "uniqueItems":true, "items":Self::WireId.schema()},
                 "net_labels": {"type":"array", "maxItems":net_labels::MAX_LABELS, "uniqueItems":true, "items":Self::NetLabelId.schema()},
                 "texts": {"type":"array", "maxItems":sheet_text::MAX_TEXTS, "uniqueItems":true, "items":Self::SheetTextId.schema()},
+                "graphics": {"type":"array", "maxItems":sheet_graphics::MAX_GRAPHICS, "uniqueItems":true, "items":Self::SheetGraphicId.schema()},
                 "no_connects": {"type":"array", "maxItems":no_connect::MAX_MARKERS, "uniqueItems":true, "items":Self::PartTerminal.schema()}
             }, "required":["symbols","wires"], "additionalProperties":false}),
             Self::NetLabelStyle => json!({"type":"string","enum":["local","global","bus"]}),
@@ -613,6 +643,15 @@ impl ParamKind {
             Self::SheetTextId => json!({"type":"string","pattern":"^text-[1-9][0-9]*$"}),
             Self::TextHeight => json!({"type":"integer","minimum":sheet_text::HEIGHT_RANGE_NM.start(),"maximum":sheet_text::HEIGHT_RANGE_NM.end()}),
             Self::TextAlign => json!({"type":"string","enum":["start","middle","end"]}),
+            Self::SheetGraphicId => json!({"type":"string","pattern":"^graphic-[1-9][0-9]*$"}),
+            Self::GraphicShape => json!({"oneOf":[
+                {"type":"object","properties":{"kind":{"const":"line"},"points":{"type":"array","minItems":2,"maxItems":sheet_graphics::MAX_POINTS,"items":point_schema()}},"required":["kind","points"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"rectangle"},"start":point_schema(),"end":point_schema()},"required":["kind","start","end"],"additionalProperties":false}
+            ]}),
+            Self::GraphicStroke => {
+                json!({"type":"integer","minimum":sheet_graphics::STROKE_RANGE_NM.start(),"maximum":sheet_graphics::STROKE_RANGE_NM.end()})
+            }
+            Self::LineStyle => json!({"type":"string","enum":["solid","dashed","dotted"]}),
             Self::Name | Self::Text => json!({"type": "string"}),
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
@@ -1192,6 +1231,10 @@ impl ParamKind {
             Self::SheetTextId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "text-")).is_some() => Ok(()),
             Self::TextHeight if value.as_i64().is_some_and(|n| sheet_text::HEIGHT_RANGE_NM.contains(&n)) => Ok(()),
             Self::TextAlign if serde_json::from_value::<schematic::TextAlign>(value.clone()).is_ok() => Ok(()),
+            Self::SheetGraphicId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "graphic-")).is_some() => Ok(()),
+            Self::GraphicShape if serde_json::from_value::<sheet_graphics::Shape>(value.clone()).is_ok() => Ok(()),
+            Self::GraphicStroke if value.as_i64().is_some_and(|n| sheet_graphics::STROKE_RANGE_NM.contains(&n)) => Ok(()),
+            Self::LineStyle if serde_json::from_value::<sheet_graphics::LineStyle>(value.clone()).is_ok() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
             Self::SymbolDefinition if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
@@ -1245,6 +1288,10 @@ impl ParamKind {
             Self::SheetTextId => Err("must identify a text note"),
             Self::TextHeight => Err("must be a letter height from 100000 to 10000000 nanometers"),
             Self::TextAlign => Err("must be start, middle or end"),
+            Self::SheetGraphicId => Err("must identify a drawing"),
+            Self::GraphicShape => Err("must be a line with 2 to 64 points or a rectangle with start and end corners"),
+            Self::GraphicStroke => Err("must be a line width from 10000 to 2000000 nanometers"),
+            Self::LineStyle => Err("must be solid, dashed or dotted"),
             Self::Name | Self::Text => Err("must be a string"),
             Self::SymbolId => Err("must identify a placed symbol"),
             Self::SymbolDefinition => Err("must identify a native symbol"),
@@ -1883,6 +1930,24 @@ const CATALOG: &[Command] = &[
         params: &[TEXT_OBJECT, TEXT_BODY, ANCHOR_X, ANCHOR_Y, TEXT_ROTATION, TEXT_HEIGHT, TEXT_ALIGN, EXPECTED_REVISION],
     },
     Command { id: sheet_text::DELETE, title: "Delete Text", summary: "Remove a text note. Undoable.", params: &[TEXT_OBJECT, EXPECTED_REVISION] },
+    Command {
+        id: sheet_graphics::ADD,
+        title: "Draw Line or Rectangle",
+        summary: "Draw a standalone line or rectangle on a sheet. Drawings have no electrical meaning: they never connect to wires, pins or junctions. Undoable.",
+        params: &[GRAPHIC_SHAPE, GRAPHIC_STROKE, GRAPHIC_STYLE, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: sheet_graphics::SET,
+        title: "Edit Drawing",
+        summary: "Change a drawing's points or corners, line width or line style. Omitted properties are kept. One undo step.",
+        params: &[GRAPHIC_OBJECT, GRAPHIC_EDIT_SHAPE, GRAPHIC_STROKE, GRAPHIC_STYLE, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: sheet_graphics::DELETE,
+        title: "Delete Drawing",
+        summary: "Remove a standalone line or rectangle. Undoable.",
+        params: &[GRAPHIC_OBJECT, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
     Command {
         id: hierarchy::ADD_LABEL,
         title: "Add Hierarchical Label",
@@ -4416,6 +4481,7 @@ impl Project {
             }).collect::<Vec<_>>(),
             "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
             "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
+            "graphics": self.graphics.iter().map(|graphic| graphic.inspect()).collect::<Vec<_>>(),
             "netlist": self.connectivity().inspect(),
             "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
@@ -4785,6 +4851,9 @@ impl Session {
             | sheet_text::ADD
             | sheet_text::SET
             | sheet_text::DELETE
+            | sheet_graphics::ADD
+            | sheet_graphics::SET
+            | sheet_graphics::DELETE
             | hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -5962,6 +6031,7 @@ impl Session {
             }
             net_labels::ADD | net_labels::SET | net_labels::DELETE => self.edit_net_label(id, params)?,
             sheet_text::ADD | sheet_text::SET | sheet_text::DELETE => self.edit_text(id, params)?,
+            sheet_graphics::ADD | sheet_graphics::SET | sheet_graphics::DELETE => self.edit_graphic(id, params)?,
             hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -7152,9 +7222,18 @@ impl Session {
 }
 
 /// Whether this call is an edit's dry run, answered with the proposed native document changes
-/// instead of a new revision: symbol fields and net labels with `dry_run: true`.
+/// instead of a new revision: symbol fields, net labels and sheet drawings with `dry_run: true`.
 pub fn is_document_preview(id: &str, params: &Value) -> bool {
-    matches!(id, SET_SYMBOL_FIELDS | net_labels::ADD | net_labels::SET | net_labels::DELETE) && params["dry_run"].as_bool() == Some(true)
+    matches!(
+        id,
+        SET_SYMBOL_FIELDS
+            | net_labels::ADD
+            | net_labels::SET
+            | net_labels::DELETE
+            | sheet_graphics::ADD
+            | sheet_graphics::SET
+            | sheet_graphics::DELETE
+    ) && params["dry_run"].as_bool() == Some(true)
 }
 
 /// Whether a command's reply names the objects it created: `pcb.add_tracks`, `pcb.add_via`,

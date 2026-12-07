@@ -103,6 +103,7 @@ fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(
         };
         page.text(text.at, text.size_nm, 0, align, &text.text)?;
     }
+    draw_graphics(sheet, &mut page);
     draw_wires(sheet, &mut page);
     for symbol in sheet.symbols() {
         draw_symbol(sheet, &mut page, symbol)?;
@@ -119,6 +120,16 @@ fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
         page.text(text.at, text.height_nm, degrees, align, &text.text)?;
     }
     Ok(())
+}
+
+/// Draw the sheet's standalone lines and rectangles beneath the circuitry, with their own line
+/// width and dash pattern; each dash or dot is a round-capped path.
+fn draw_graphics(sheet: &Project, page: &mut Drawing) {
+    for graphic in sheet.graphics() {
+        for piece in graphic.strokes() {
+            page.path(piece, graphic.stroke_width_nm, false, Fill::None);
+        }
+    }
 }
 
 struct Drawing {

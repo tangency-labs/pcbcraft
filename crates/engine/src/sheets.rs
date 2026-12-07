@@ -52,6 +52,8 @@ pub struct SchematicSheet {
     pub(crate) parameters: Arc<crate::parameters::Parameters>,
     /// Free text notes in ascending identity order; they carry no electrical meaning.
     pub(crate) texts: Arc<Vec<crate::sheet_text::Text>>,
+    /// Standalone lines and rectangles in ascending identity order; they carry no electrical meaning.
+    pub(crate) graphics: Arc<Vec<crate::sheet_graphics::SheetGraphic>>,
 }
 
 impl SchematicSheet {
@@ -75,6 +77,7 @@ impl SchematicSheet {
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            graphics: Arc::default(),
         }
     }
 
@@ -239,6 +242,7 @@ impl Project {
                     .chain(sheet.net_labels.iter().map(|l| l.id))
                     .chain(sheet.subsheets.iter().map(|s| s.id))
                     .chain(sheet.texts.last().map(|t| t.id))
+                    .chain(sheet.graphics.last().map(|g| g.id))
                     .max()
                     .unwrap_or(0)
                     .max(

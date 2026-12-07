@@ -1115,6 +1115,7 @@ fn validate_with_hierarchy(
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            graphics: Arc::default(),
         }]),
         sheet_index: 0,
         name,

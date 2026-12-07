@@ -397,6 +397,10 @@ fn schematic_cases(coverage: &mut Coverage) {
     let sheet = &state["project"]["sheets"][0]["id"];
     let label = &state["project"]["schematic"]["net_labels"][0]["id"];
     let wire = &state["project"]["schematic"]["wires"][0]["id"];
+    let line = json!({"kind":"line","points":[{"x_nm":0,"y_nm":20_320_000},{"x_nm":5_080_000,"y_nm":20_320_000}]});
+    let drawn = seed(&mut s, "schematic.place_graphic", json!({"shape":line}));
+    let graphic = drawn["project"]["schematic"]["graphics"][0]["id"].clone();
+    let rectangle = json!({"kind":"rectangle","start":{"x_nm":0,"y_nm":25_400_000},"end":{"x_nm":5_080_000,"y_nm":30_480_000}});
     let project = s.project().unwrap();
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
@@ -427,12 +431,14 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.copy", Payload("clipboard"), json!({"items":symbols,"expected_revision":null})),
             ("schematic.cut", Cut, json!({"items":symbols,"expected_revision":null})),
             ("schematic.delete_items", CaptureEdit, json!({"items":symbols,"expected_revision":null})),
+            ("schematic.delete_graphic", Edit, json!({"id":graphic,"expected_revision":null})),
             ("schematic.delete_net_label", CaptureEdit, json!({"id":label,"expected_revision":null})),
             ("schematic.delete_symbol", CaptureRevision, json!({"symbol":a,"expected_revision":null})),
             ("schematic.delete_wire", CaptureEdit, json!({"wire":wire,"expected_revision":null})),
             ("schematic.mirror_symbol", Edit, json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", Edit, json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", Revision, json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
+            ("schematic.place_graphic", Edit, json!({"shape":rectangle,"style":"dashed","expected_revision":null})),
             ("schematic.place_resistor", Edit, json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
             ("schematic.place_symbol", Edit, json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
             (
@@ -441,6 +447,7 @@ fn schematic_cases(coverage: &mut Coverage) {
                 json!({"style":"local","text":"A\nB","spacing_nm":2_540_000,"expected_revision":null}),
             ),
             ("schematic.rotate_symbol", Edit, json!({"symbol":a,"expected_revision":null})),
+            ("schematic.set_graphic", Edit, json!({"id":graphic,"stroke_width_nm":254_000,"expected_revision":null})),
             ("schematic.set_net_label", Edit, json!({"id":label,"name":"RESET","style":"local","x_nm":0,"y_nm":10_160_000,"expected_revision":null})),
             ("schematic.set_symbol_fields", Edit, json!({"symbol":a,"reference":"R10","value":"2k2","expected_revision":null})),
             ("schematic.set_no_connect", Edit, json!({"target":unused_pin,"marked":true,"expected_revision":null})),

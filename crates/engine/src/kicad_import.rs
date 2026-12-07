@@ -15,6 +15,7 @@
 //! are left out and listed in the [`Report`].
 
 pub mod board;
+mod drawings;
 pub mod hierarchy;
 mod notes;
 pub mod project_settings;
@@ -291,7 +292,6 @@ fn import_sheet(
         }
     }
     refuse_unsupported(&schematic, &mut refusals);
-    report.add("sheet drawings left out", schematic.graphics.len());
 
     // Convert each library symbol a placed symbol uses, under a distinct native ID.
     let mut converted: BTreeMap<&str, symbols::Converted> = BTreeMap::new();
@@ -404,6 +404,8 @@ fn import_sheet(
     builder.wire(&schematic, &segments, &placed, &converted, &pins, &mut report)?;
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
+    let room = crate::sheet_graphics::MAX_GRAPHICS.saturating_sub(builder.project()?.graphics().len());
+    builder.drawings(&drawings::drawings(&schematic.graphics, room, &mut report))?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
     let groups = if hierarchical {
@@ -828,6 +830,16 @@ impl Builder {
         }
         self.high = self.session.project().map_or(0, Project::highest_id);
         self.session.apply(id, &params).map(|_| ()).map_err(step(what))
+    }
+
+    /// Draw each line and rectangle, in order. [`drawings::drawings`] already left out what the
+    /// sheet can't take.
+    fn drawings(&mut self, drawings: &[crate::sheet_graphics::SheetGraphic]) -> Result<(), CommandError> {
+        for drawing in drawings {
+            let params = json!({"shape": drawing.shape, "stroke_width_nm": drawing.stroke_width_nm, "style": drawing.style});
+            self.apply(crate::sheet_graphics::ADD, params, "drawing a line or rectangle")?;
+        }
+        Ok(())
     }
 
     /// Place each note, in order. [`notes::notes`] already left out what the sheet can't take.

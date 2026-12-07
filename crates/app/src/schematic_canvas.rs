@@ -59,6 +59,11 @@ pub(crate) enum Tool {
         text: pcbcraft_engine::sheet_text::Text,
         revision: u64,
     },
+    /// Drawing a new line or rectangle, or dragging a handle of an existing one.
+    Graphic {
+        draft: crate::sheet_graphics::Draft,
+        revision: u64,
+    },
     SheetGesture {
         drag: Box<crate::hierarchy::Drag>,
         revision: u64,
@@ -123,6 +128,7 @@ impl Tool {
             | Self::Field { revision, .. }
             | Self::NetLabel { revision, .. }
             | Self::Text { revision, .. }
+            | Self::Graphic { revision, .. }
             | Self::SheetGesture { revision, .. }
             | Self::Hierarchy { revision, .. }
             | Self::PlaceSymbol { revision, .. }
@@ -158,6 +164,19 @@ pub(crate) enum Click {
     TextAction(pcbcraft_engine::sheet_text::Text, crate::sheet_text::Action),
     TextCancel,
     TextRotate,
+    /// A clicked point for the active drawing tool; `true` when it was a double click.
+    GraphicPoint(Point, bool),
+    /// Commit the line drawn so far, or drop a lone first point.
+    GraphicFinish,
+    /// Remove the last point of the line being drawn.
+    GraphicBack,
+    /// Leave the drawing tool without drawing.
+    GraphicCancel,
+    /// A drag began on this handle of the selected drawing.
+    GraphicHandle(pcbcraft_engine::sheet_graphics::SheetGraphic, usize),
+    /// The handle drag ended at this snapped point, or `None` to cancel.
+    GraphicReshape(Option<Point>),
+    GraphicAction(pcbcraft_engine::sheet_graphics::SheetGraphic, crate::sheet_graphics::Action),
     GrabSheetGesture(Box<crate::hierarchy::Drag>),
     FinishSheetGesture(Option<crate::hierarchy::Geometry>),
     SelectHierarchy(crate::hierarchy::Kind, u64),
@@ -370,6 +389,7 @@ pub(crate) fn show(
                 | Tool::MoveItems { .. }
                 | Tool::BoxSelect { .. }
                 | Tool::Reshape { .. }
+                | Tool::Graphic { draft: crate::sheet_graphics::Draft::Handle { .. }, .. }
         )
     );
     camera.navigate(&response, rect, project, navigation_enabled && !moving, navigation);
@@ -466,6 +486,11 @@ pub(crate) fn show(
     } else {
         None
     };
+    let graphic_pointer = if matches!(&tool, Some(Tool::Graphic { .. })) {
+        ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect))
+    } else {
+        None
+    };
     let text_pointer = if matches!(&tool, Some(Tool::Text { .. })) {
         ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect))
     } else {
@@ -491,6 +516,8 @@ pub(crate) fn show(
     let screen = |point| camera.screen(point, rect);
     let unit_step = camera.unit_step();
     painter.extend(backdrop(&painter, project, camera, rect, rect, Rect::EVERYTHING, display));
+    // Drawings go beneath the electrical objects, which stay readable over them.
+    crate::sheet_graphics::paint(ui, rect, camera, project, tool.as_ref(), graphic_pointer, selected);
     let mut whole_wires = selected.wires.clone();
     if let Some(leg) = selected_leg {
         whole_wires.remove(&leg.wire);
@@ -685,6 +712,30 @@ pub(crate) fn show(
     {
         return click;
     }
+    // Only a right-click needs the drawing under the pointer, resolved with every object's
+    // precedence so a symbol or wire over a drawing keeps its own menu.
+    let picked_graphic = response
+        .secondary_clicked()
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .and_then(|p| selection::at(ui, project, camera, rect, p, filters).single_graphic())
+        .and_then(|id| project.graphics().iter().find(|graphic| graphic.id == id));
+    if let Some(click) = crate::sheet_graphics::input(
+        ui,
+        &response,
+        view_id,
+        rect,
+        camera,
+        project,
+        tool.as_ref(),
+        input_enabled,
+        selected,
+        graphic_pointer,
+        picked_graphic,
+        filters,
+    ) {
+        return click;
+    }
     // Inspection cannot turn a press on a pin into a drag of its owning definition.
     if input_enabled
         && tool.is_none()
@@ -846,6 +897,10 @@ pub(crate) fn show(
             && let Some(drag) = wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect))
         {
             return Some(Click::GrabReshape(drag));
+        }
+        // A drawing carries no connections, so a drag moves it alone.
+        if hit.single_graphic().is_some() {
+            return Some(Click::MoveItems { items: hit, origin: camera.snap(origin, rect), pickup: false, disconnect: false });
         }
         return grab_symbol(project, camera, rect, origin, false, selected);
     }
@@ -1253,6 +1308,7 @@ pub(crate) fn show(
         | Tool::Field { .. }
         | Tool::NetLabel { .. }
         | Tool::Text { .. }
+        | Tool::Graphic { .. }
         | Tool::SheetGesture { .. }
         | Tool::Hierarchy { .. }
         | Tool::Move { .. }

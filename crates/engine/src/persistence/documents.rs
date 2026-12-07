@@ -435,6 +435,8 @@ struct SheetDocument {
     parameters: Option<crate::parameters::Parameters>,
     #[serde(default, deserialize_with = "present")]
     texts: Option<Vec<crate::sheet_text::Text>>,
+    #[serde(default, deserialize_with = "present")]
+    graphics: Option<Vec<crate::sheet_graphics::SheetGraphic>>,
 }
 
 /// Persisted provenance for a leg drawn by a retained named-contact pose. The exact wire
@@ -996,6 +998,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
             return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
         }
+        // Drawings are another optional record of the current formats, omitted when empty.
+        if sheet.graphics.as_ref().is_some_and(|graphics| !current || graphics.is_empty()) {
+            return Err(format!("{}: drawings require sheet format 10 or 11 and at least one drawing", reference.file));
+        }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
             | (HIERARCHY_FORMAT, true, true, false)
@@ -1108,6 +1114,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             validate_id(&mut hierarchy_ids, text.id)?;
         }
         metadata.texts = Arc::new(texts);
+        let mut graphics = sheet.graphics.take().unwrap_or_default();
+        graphics.sort_by_key(|graphic| graphic.id);
+        for graphic in &graphics {
+            validate_id(&mut hierarchy_ids, graphic.id)?;
+        }
+        metadata.graphics = Arc::new(graphics);
         hierarchy_sheets.push(metadata);
         parsed_sheets.push(sheet);
     }
@@ -1144,6 +1156,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     metadata.validate_hierarchy()?;
     metadata.validate_net_labels()?;
     metadata.validate_texts()?;
+    metadata.validate_graphics()?;
     for sheet in metadata.sheets() {
         let projection = metadata.for_sheet(sheet.target).ok_or("missing sheet")?;
         anchors.extend(projection.hierarchy_endpoints().map(|(end, _)| end));
@@ -1892,6 +1905,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
                 texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
+                graphics: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.graphics.clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -3003,6 +3017,14 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, text)?;
                         self.cursor += 1;
                     } else {
+                        self.finish_sheet_graphics()?;
+                    }
+                }
+                SHEET_GRAPHICS => {
+                    if let Some(graphic) = self.project.sheets[self.sheet_cursor].graphics.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, graphic)?;
+                        self.cursor += 1;
+                    } else {
                         self.finish_sheet()?;
                     }
                 }
@@ -3324,12 +3346,25 @@ impl DocumentsEncoder {
     /// keeps its exact bytes.
     fn finish_sheet_texts(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].texts.is_empty() {
-            return self.finish_sheet();
+            return self.finish_sheet_graphics();
         }
         self.bytes.extend_from_slice(b"  ],\n  \"texts\": [\n");
         self.cursor = 0;
         self.first = true;
         self.phase = SHEET_TEXTS;
+        Ok(())
+    }
+
+    /// Append standalone drawings after any notes, only on sheets that have them, so a sheet
+    /// without drawings keeps its exact bytes.
+    fn finish_sheet_graphics(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].graphics.is_empty() {
+            return self.finish_sheet();
+        }
+        self.bytes.extend_from_slice(b"  ],\n  \"graphics\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_GRAPHICS;
         Ok(())
     }
     /// Advance to the next list and reset its ordering cursor and separator state.
@@ -3352,6 +3387,7 @@ impl DocumentsEncoder {
 }
 
 const SHEET_TEXTS: u8 = 41;
+const SHEET_GRAPHICS: u8 = 44;
 const ASSET_PAYLOADS: u8 = 42;
 const BOARD_RELATIONS: u8 = 43;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";

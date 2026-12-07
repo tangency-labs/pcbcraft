@@ -1752,8 +1752,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO, dry-run and drill-spacing inputs and the ignored
-/// inspection-only arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
+/// contracts to be optional ECO, dry-run and drill-spacing inputs, the optional selection
+/// `graphics` list and the ignored inspection-only arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1772,13 +1772,16 @@ fn a_eco_compat_exact_base_command_contracts() {
         let mut native = base["commands"][id]["params"].clone();
         native["properties"].as_object_mut().unwrap().remove("expected_revision");
         native["required"].as_array_mut().unwrap().retain(|p| p != "expected_revision");
-        assert_eq!(arm["properties"]["params"], native, "nested native contract drift: {id}");
+        let mut nested = arm["properties"]["params"].clone();
+        without_graphics(&mut nested);
+        assert_eq!(nested, native, "nested native contract drift: {id}");
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
     assert_eq!(base["command_api_version"], current["command_api_version"]);
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
+        without_graphics(&mut now);
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
             update::PREVIEW_UPDATE => {
@@ -1817,6 +1820,24 @@ fn a_eco_compat_exact_base_command_contracts() {
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
+    }
+}
+
+/// Drop the optional `graphics` list (#46) from every schematic selection schema in a contract,
+/// so selecting drawings shows as no drift while any other selection change still does.
+fn without_graphics(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(selection) = map.get_mut("items").and_then(|items| items.get_mut("properties")).and_then(Value::as_object_mut)
+                && selection.contains_key("symbols")
+                && selection.contains_key("wires")
+            {
+                selection.remove("graphics");
+            }
+            map.values_mut().for_each(without_graphics);
+        }
+        Value::Array(values) => values.iter_mut().for_each(without_graphics),
+        _ => {}
     }
 }
 

@@ -47,6 +47,7 @@ before treating an older plan as implemented behavior.
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) |
 | Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md) |
+| Lines and rectangles on sheets | [Sheet drawings](schematic/sheet-graphics.md) |
 | Schematic-to-board review and airwires | [Single-board updates](pcb/single-board-update.md) · [Accepted board connections](pcb/board-ratsnest.md) |
 | Inspect individual pins and pads | [Per-view inspection selection](schematic/pin-pad-selection.md) |
 | Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) · [Track current capacity](pcb/track-capacity.md) · [DC voltage drop](pcb/voltage-drop.md) |

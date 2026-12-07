@@ -99,6 +99,7 @@ mod rule_diagram;
 mod schematic_canvas;
 mod selection_filters;
 mod sheet_editing;
+mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
@@ -1231,7 +1232,8 @@ impl PcbApp {
         if self.views.active.workspace != Workspace::Schematic {
             return;
         }
-        if self.views.active.schematic.selection.len() > 1 || self.views.active.schematic.selection.single_text().is_some() {
+        let selection = &self.views.active.schematic.selection;
+        if selection.len() > 1 || selection.single_text().is_some() || selection.single_graphic().is_some() {
             self.run(
                 pcbcraft_engine::MIRROR_ITEMS,
                 &json!({"items":self.views.active.schematic.selection,"axis":axis.as_str(),"expected_revision":self.session.revision()}),
@@ -1985,6 +1987,19 @@ impl PcbApp {
                         }),
                         Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
                         Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
+                        Tool::Graphic { draft: sheet_graphics::Draft::Handle { .. }, .. } => dim("Reshape drawing · Esc to cancel"),
+                        Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind: sheet_graphics::Kind::Line, points }, .. } => {
+                            dim(if points.is_empty() {
+                                "Line · Click a start point · Esc to cancel"
+                            } else {
+                                "Line · Click points · Double-click or Enter to finish · Backspace undo point · Esc finish"
+                            })
+                        }
+                        Tool::Graphic { draft: sheet_graphics::Draft::Draw { points, .. }, .. } => dim(if points.is_empty() {
+                            "Rectangle · Click a corner · Esc to cancel"
+                        } else {
+                            "Rectangle · Click the opposite corner · Esc to restart"
+                        }),
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
                         Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
                         Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
@@ -2148,7 +2163,9 @@ impl PcbApp {
                     if moving
                         && input_enabled
                         && self.views.active.schematic.tool.is_none()
-                        && (self.views.active.schematic.selection.len() > 1 || self.views.active.schematic.selection.single_wire().is_some())
+                        && (self.views.active.schematic.selection.len() > 1
+                            || self.views.active.schematic.selection.single_wire().is_some()
+                            || self.views.active.schematic.selection.single_graphic().is_some())
                     {
                         moving = false;
                         let rect = ui.available_rect_before_wrap();
@@ -2162,10 +2179,14 @@ impl PcbApp {
                             self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
                         }
                     }
-                    // X/Y on a group mirror it about its center; a lone symbol keeps the hover path.
+                    // X/Y on a group or a lone drawing mirror it about its center; a lone symbol
+                    // keeps the hover path.
                     let mirroring = match mirroring {
                         Some(axis)
-                            if input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1 =>
+                            if input_enabled
+                                && self.views.active.schematic.tool.is_none()
+                                && (self.views.active.schematic.selection.len() > 1
+                                    || self.views.active.schematic.selection.single_graphic().is_some()) =>
                         {
                             self.mirror_selected(axis);
                             None
@@ -2352,6 +2373,29 @@ impl PcbApp {
                 self.views.active.schematic.tool = Some(Tool::Text { text, revision });
             }
             (None, Click::TextAction(text, action)) => self.text_action(source, text, action),
+            (Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, points }, revision }), Click::GraphicPoint(at, finish)) => {
+                self.graphic_point(kind, points, revision, at, finish)
+            }
+            (Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, points }, revision }), Click::GraphicFinish) => {
+                self.finish_graphic(kind, points, revision)
+            }
+            (Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, mut points }, revision }), Click::GraphicBack) => {
+                points.pop();
+                self.views.active.schematic.tool = Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, points }, revision });
+            }
+            (Some(Tool::Graphic { .. }), Click::GraphicCancel) => self.views.active.schematic.tool = None,
+            (None, Click::GraphicHandle(graphic, handle)) => {
+                self.select(Selection::one_graphic(graphic.id));
+                self.views.active.schematic.tool =
+                    Some(Tool::Graphic { draft: sheet_graphics::Draft::Handle { graphic, handle }, revision: source.revision });
+            }
+            (Some(Tool::Graphic { draft: sheet_graphics::Draft::Handle { graphic, handle }, revision }), Click::GraphicReshape(to)) => {
+                self.views.active.schematic.tool = None;
+                if let Some(to) = to {
+                    self.reshape_graphic(&graphic, sheet_graphics::reshaped(&graphic.shape, handle, to), revision);
+                }
+            }
+            (None, Click::GraphicAction(graphic, action)) => self.graphic_action(source, graphic, action),
             (None, Click::SelectHierarchy(kind, id)) => {
                 self.select(Selection::default());
                 self.views.active.schematic.selected_hierarchy = Some((kind, id));
@@ -2579,6 +2623,7 @@ impl PcbApp {
             net_labels: project.net_labels().iter().map(|label| label.object_id()).collect(),
             no_connects: project.no_connect_appearances().map(|(target, _)| target).collect(),
             texts: project.texts().iter().map(|text| text.object_id()).collect(),
+            graphics: project.graphics().iter().map(|graphic| graphic.object_id()).collect(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);
@@ -2845,6 +2890,11 @@ impl PcbApp {
                 // Cancel an anchored wire before leaving drawing mode; other tools exit at once.
                 match self.views.active.schematic.tool.take() {
                     Some(Tool::Wire { start: Some(_), .. }) => self.begin_wire(),
+                    // Esc ends the line being drawn, keeping it, or drops a rectangle's first
+                    // corner; a second Esc leaves the tool.
+                    Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, points }, revision }) if !points.is_empty() => {
+                        self.finish_graphic(kind, points, revision)
+                    }
                     Some(_) => self.message = None,
                     None => self.select(Selection::default()),
                 }

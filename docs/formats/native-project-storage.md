@@ -838,7 +838,8 @@ encoder retries with compact records.
 
 The native writer retains the sheet UUID and registered path. It writes sheet/10
 for ordinary sheets and sheet/11 for sheets with explicit parent pin positions;
-either may hold optional [text notes](#sheet-text-records). Every sheet has `net_labels`, `labels`, `subsheets`,
+either may hold optional [text notes](#sheet-text-records) and
+[drawings](#sheet-drawing-records). Every sheet has `net_labels`, `labels`, `subsheets`,
 `symbols`, `junctions` and `wires` arrays, including empty arrays when
 appropriate. Optional fields include symbol field layout and mirroring,
 net-name appearance, generated contact legs, no-connect wire ends, paper and
@@ -1177,7 +1178,7 @@ field on the next save while retaining the current versions and the net identity
 ### Sheet text records
 
 Text notes are an optional `texts` array, the last member of a sheet/10 or
-sheet/11 document. It is written only when the sheet has at least one note, so
+sheet/11 document apart from any [drawings](#sheet-drawing-records). It is written only when the sheet has at least one note, so
 sheets without notes keep their exact bytes, and adding or deleting notes never
 changes the sheet's format. Each record has `id` (a project object ID,
 unique among the sheet's objects), `text`, `at` (`x_nm`, `y_nm`), `rotation`
@@ -1190,6 +1191,27 @@ more than 128 characters, a height outside 0.1–10 mm, other rotations and
 lettering outside the schematic area. Notes have no electrical meaning and do
 not take part in connectivity, netlists or board updates. Builds that predate
 text notes refuse a sheet with a `texts` array as an unknown field. See [text notes](../schematic/sheet-text.md).
+
+### Sheet drawing records
+
+Standalone lines and rectangles are an optional `graphics` array, the last
+member of a sheet/10 or sheet/11 document, after any `texts`. It is written only
+when the sheet has at least one drawing, so sheets without drawings keep their
+exact bytes, and adding or deleting drawings never changes the sheet's format.
+Each record has `id` (a project object ID, unique among the sheet's objects),
+`shape`, `stroke_width_nm` and, when it isn't solid, `style` (`dashed` or
+`dotted`), written in ID order. A `shape` is either
+`{"kind":"line","points":[…]}` with 2 to 64 points (`x_nm`, `y_nm`) or
+`{"kind":"rectangle","start":…,"end":…}` with `start` the top-left corner.
+
+The reader refuses a `graphics` array in an older sheet format, an empty array,
+unknown fields, duplicate IDs, more than 1024 drawings, widths outside
+0.01–2 mm, lines with fewer than 2 or more than 64 points or a zero-length
+segment, rectangles not written top-left first or without width or height, and
+points outside the schematic area. Drawings have no electrical meaning and do
+not take part in connectivity, netlists or board updates. Builds that predate
+drawings refuse a sheet with a `graphics` array as an unknown field. See
+[lines and rectangles](../schematic/sheet-graphics.md).
 
 ### Hierarchical sheet records
 
