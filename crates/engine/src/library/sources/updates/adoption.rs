@@ -201,7 +201,7 @@ impl FootprintRevisionJob {
             |disclosure| disclosure.refuse_decisions(WOULD_LOSE, REMAP_REQUIRED),
         )?;
         let candidate = Project::with_allocation_watermark(Arc::new(candidate), project.numeric_id_high_water);
-        self.pending = Some((candidate.clone(), highest, DocumentsEncoder::new(candidate)));
+        self.pending = Some((candidate.clone(), highest, DocumentsEncoder::new(crate::persistence::without_unsaved_variant_entries(candidate))));
         Ok(None)
     }
 

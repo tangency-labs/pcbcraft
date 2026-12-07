@@ -15,8 +15,9 @@
 //! custom fields) in this build's BOM and placement files; `value` goes through the same typed
 //! check as a Base edit. References and footprint assignments stay those of Base. A substitution
 //! lists another orderable part: a manufacturer alternative of the same library part or another
-//! pinned library part, accepted only when its package, its terminals with their electrical types
-//! and its terminal-to-pad map equal those of the Base part's accepted package. That is a mapping
+//! pinned library part, accepted only when its package, its terminal functions (each terminal's
+//! name and electrical type, and any alternate function selected on the Base part) and its
+//! terminal-to-pad map equal those of the Base part and its accepted package. That is a mapping
 //! check only: whether the substitute is electrically suitable is not verified, and inspection and
 //! the BOM say so separately. Explicit overrides take precedence over a substitute's own fields.
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
     board::assignment::Assignment,
     part_instances::{Selection, fields::typed_value, library_fields},
     schematic::{
-        PartInstance,
+        ElectricalType, PartInstance, PinDefinition,
         fields::{Field, STANDARD},
     },
 };
@@ -230,9 +231,15 @@ fn override_into(part: &mut PartInstance, key: &str, value: &str) {
 }
 
 /// The first way `substitute` differs from the Base part's accepted package, checked in order:
-/// the package (its footprint), the terminals with their electrical types, then the terminal-to-pad
-/// map and unconnected pads. None means mapping-compatible; electrical suitability is not checked.
-pub(crate) fn mismatch(part: &PartInstance, accepted: Option<&Assignment>, substitute: &Selection) -> Option<String> {
+/// the package (its footprint), the terminal functions (each terminal's name and electrical type,
+/// and the alternate function `choices` selects on the Base part, which the substitute must declare
+/// with the same type), then the terminal-to-pad map and unconnected pads. None means mapping-compatible; electrical suitability is not checked.
+pub(crate) fn mismatch(
+    part: &PartInstance,
+    choices: Option<&BTreeMap<String, String>>,
+    accepted: Option<&Assignment>,
+    substitute: &Selection,
+) -> Option<String> {
     let Some(accepted) = accepted else {
         return Some(format!("package: {} has no accepted package in Base to compare the substitute with", part.reference()));
     };
@@ -253,21 +260,49 @@ pub(crate) fn mismatch(part: &PartInstance, accepted: Option<&Assignment>, subst
         Ok(symbol) => symbol,
         Err(error) => return Some(format!("terminal function: {error}")),
     };
-    let theirs: BTreeMap<&str, _> = symbol.pins.iter().map(|pin| (pin.number.as_str(), pin.electrical_type)).collect();
+    let theirs: BTreeMap<&str, &PinDefinition> = symbol.pins.iter().map(|pin| (pin.number.as_str(), pin)).collect();
+    let function = |name: Option<&str>, kind: ElectricalType| match name {
+        Some(name) => format!("{name} ({})", kind.as_str()),
+        None => format!("unnamed ({})", kind.as_str()),
+    };
     for pin in &part.definition.pins {
-        match theirs.get(pin.number.as_str()) {
-            None => {
-                return Some(format!("terminal function: terminal {} ({}) is missing on the substitute", pin.number, pin.electrical_type.as_str()));
+        let Some(other) = theirs.get(pin.number.as_str()) else {
+            return Some(format!(
+                "terminal function: terminal {} {} is missing on the substitute",
+                pin.number,
+                function(pin.name.as_deref(), pin.electrical_type)
+            ));
+        };
+        if (pin.name.as_deref(), pin.electrical_type) != (other.name.as_deref(), other.electrical_type) {
+            return Some(format!(
+                "terminal function: terminal {} is {} in Base but {} on the substitute",
+                pin.number,
+                function(pin.name.as_deref(), pin.electrical_type),
+                function(other.name.as_deref(), other.electrical_type)
+            ));
+        }
+        // An alternate function selected on the Base part must exist, with the same
+        // electrical type, on the substitute's terminal.
+        let selected = choices.and_then(|choices| choices.get(&pin.number));
+        if let Some((selected, kind)) = selected.and_then(|name| pin.alternate(name)).map(|base| (base.name.as_str(), base.electrical_type)) {
+            match other.alternate(selected).map(|alternate| alternate.electrical_type) {
+                None => {
+                    return Some(format!(
+                        "terminal function: terminal {} uses the selected function {} in Base, which the substitute does not declare",
+                        pin.number,
+                        function(Some(selected), kind)
+                    ));
+                }
+                Some(other_kind) if other_kind != kind => {
+                    return Some(format!(
+                        "terminal function: terminal {} uses the selected function {} in Base but the substitute declares it as {}",
+                        pin.number,
+                        function(Some(selected), kind),
+                        function(Some(selected), other_kind)
+                    ));
+                }
+                Some(_) => {}
             }
-            Some(kind) if *kind != pin.electrical_type => {
-                return Some(format!(
-                    "terminal function: terminal {} is {} in Base but {} on the substitute",
-                    pin.number,
-                    pin.electrical_type.as_str(),
-                    kind.as_str()
-                ));
-            }
-            Some(_) => {}
         }
     }
     if let Some(extra) = symbol.pins.iter().find(|pin| !part.definition.pins.iter().any(|base| base.number == pin.number)) {
@@ -357,7 +392,7 @@ impl Project {
             let assignments = self.effective_package_assignments();
             for (ordinal, substitute) in &variant.substitutions {
                 let part = &self.components[ordinal];
-                if let Some(reason) = mismatch(part, assignments.get(ordinal), substitute) {
+                if let Some(reason) = mismatch(part, self.pin_functions.owner(*ordinal), assignments.get(ordinal), substitute) {
                     return Err(CommandError::Unavailable(format!(
                         "Variant {} substitutes {} ({}), which no longer matches its Base part: {reason}. Clear it with {SET_VARIANT_SUBSTITUTION} (null), then export again.",
                         variant.name,
@@ -492,7 +527,7 @@ impl Session {
         let substitute = crate::part_instances::commands::substitute(self, request, part.part.as_ref())
             .map_err(|error| crate::part_instances::fields::row_error(component, error))?;
         let assignments = project.effective_package_assignments();
-        if let Some(reason) = mismatch(part, assignments.get(&ordinal), &substitute) {
+        if let Some(reason) = mismatch(part, project.pin_functions.owner(ordinal), assignments.get(&ordinal), &substitute) {
             return Err(CommandError::InvalidParams(format!(
                 "{component} ({}): the substitute is not mapping-compatible with the Base part: {reason}. The project is unchanged.",
                 part.reference()
@@ -543,7 +578,7 @@ fn entry(project: &Project, variant: &Variant, assignments: &BTreeMap<u64, Assig
         .map(|(ordinal, substitute)| {
             let mapping = match project.components.get(ordinal) {
                 None => json!({"mapping": "stale", "mismatch": null}),
-                Some(part) => match mismatch(part, assignments.get(ordinal), substitute) {
+                Some(part) => match mismatch(part, project.pin_functions.owner(*ordinal), assignments.get(ordinal), substitute) {
                     None => json!({"mapping": MAPPING_COMPATIBLE, "mismatch": null}),
                     Some(reason) => json!({"mapping": "not mapping-compatible", "mismatch": reason}),
                 },

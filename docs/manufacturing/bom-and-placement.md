@@ -149,9 +149,11 @@ of the grouped BOM and the placement file.
 
 A **substituted part** names another orderable part for the build: another
 manufacturer record of the same library part, or another pinned library part. It
-is accepted only when its package uses the same footprint, its terminals and their
-electrical types are the same, and each terminal lands on the same pads as the
-part's accepted package; matching the footprint alone is not enough. A refused
+is accepted only when its package uses the same footprint, its terminal functions
+are the same (each terminal's name and electrical type, and any alternate pin
+function selected on the part, which the substitute must declare with the same
+type), and each terminal lands on the same pads as the part's accepted package;
+matching the footprint alone is not enough. A refused
 substitution names the first difference (package, terminal function or pad) and
 changes nothing. The BOM lists the substitute's manufacturer, MPN and other library
 fields, and explicit overrides take precedence over them. A variant with

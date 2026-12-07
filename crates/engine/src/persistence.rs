@@ -41,17 +41,29 @@ pub use power_migration::migrate_power_markers;
 /// variant field overrides and substitutions: they have no native storage yet, and only the save
 /// itself refuses them, so other edits stay possible while a variant holds them.
 pub(crate) fn check_documents(project: Arc<Project>) -> Result<(), String> {
-    let project = if project.assembly_variants.iter().any(crate::board::assembly::variants::Variant::has_unsaved_entries) {
-        let mut stripped = Project::clone(&project);
-        for variant in Arc::make_mut(&mut stripped.assembly_variants) {
-            variant.overrides.clear();
-            variant.substitutions.clear();
-        }
-        Arc::new(stripped)
-    } else {
-        project
-    };
-    encode_documents(project).map(|_| ())
+    encode_work_documents(project).map(|_| ())
+}
+
+/// Encode `project` for work that is not a save (edit pre-checks, previews, digests, clipboard
+/// text and fill worker requests): the native documents without variant field overrides and
+/// substitutions, which have no native storage yet. [`encode_documents`] refuses them so a save
+/// never drops them silently; this keeps every other operation working while a variant holds them.
+pub fn encode_work_documents(project: Arc<Project>) -> Result<Documents, String> {
+    encode_documents(without_unsaved_variant_entries(project))
+}
+
+/// `project` without variant field overrides and substitutions, for the native writer's checks
+/// that are not a save. A project without them is returned as it is.
+pub(crate) fn without_unsaved_variant_entries(project: Arc<Project>) -> Arc<Project> {
+    if !project.assembly_variants.iter().any(crate::board::assembly::variants::Variant::has_unsaved_entries) {
+        return project;
+    }
+    let mut stripped = Project::clone(&project);
+    for variant in Arc::make_mut(&mut stripped.assembly_variants) {
+        variant.overrides.clear();
+        variant.substitutions.clear();
+    }
+    Arc::new(stripped)
 }
 mod retention;
 pub(crate) use power_migration::reject_duplicate_json_keys;

@@ -1,7 +1,7 @@
 //! Ephemeral, same-build worker transport; native document codecs retain model authority.
 //! The host keeps session/view/revision authority separately from this byte exchange.
 use super::*;
-use crate::persistence::{Documents, decode_documents, encode_documents};
+use crate::persistence::{Documents, decode_documents, encode_work_documents};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -78,7 +78,7 @@ impl FillJob {
         if !self.source.fill_current() {
             return Err("Obsolete pour request.".into());
         }
-        let documents = encode_documents(self.source.snapshot.clone())?
+        let documents = encode_work_documents(self.source.snapshot.clone())?
             .into_iter()
             .map(|(path, bytes)| String::from_utf8(bytes).map(|text| (path, text)).map_err(|e| e.to_string()))
             .collect::<Result<BTreeMap<_, _>, _>>()?;

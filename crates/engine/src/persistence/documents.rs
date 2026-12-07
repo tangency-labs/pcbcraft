@@ -2235,7 +2235,7 @@ impl PairDocumentProbe {
     pub(crate) fn new(project: Arc<Project>, row_bytes: usize) -> Self {
         let home = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
         let has_pairs = project.net_registry.has_pairs();
-        let mut encoder = DocumentsEncoder::new(project);
+        let mut encoder = DocumentsEncoder::new(super::without_unsaved_variant_entries(project));
         encoder.pair_capacity_only = true;
         Self { home, has_pairs, row_bytes, encoder, finished: None }
     }

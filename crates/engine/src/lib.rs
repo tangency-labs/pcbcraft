@@ -3695,7 +3695,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VARIANT_OVERRIDES,
         title: "Set Variant Field Overrides",
-        summary: "Set the field values a variant lists for parts in its BOM and placement files. One undo step: a text replaces value or a component field (a standard field ID or one of the part's custom field IDs) in this variant only; null clears one override, and null for a part clears all of its overrides. value takes the same typed check as a Base edit and is refused with the same error. reference and footprint cannot be overridden. Overrides win over a substitute's own fields. An override for a deleted part is kept as stale and can only be cleared. Base fields, the board and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold overrides is refused until they are cleared.",
+        summary: "Set or clear field overrides of a variant's parts. The variant lists them in its BOM and placement files. One undo step: a text replaces value or a component field (a standard field ID or one of the part's custom field IDs) in this variant only; null clears one override, and null for a part clears all of its overrides. value takes the same typed check as a Base edit and is refused with the same error. reference and footprint cannot be overridden. Overrides win over a substitute's own fields. An override for a deleted part is kept as stale and can only be cleared. Base fields, the board and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold overrides is refused until they are cleared.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
@@ -3716,7 +3716,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VARIANT_SUBSTITUTION,
         title: "Set Variant Substitution",
-        summary: "Substitute another orderable part for one part in a variant, or clear it with null, in one undo step. The substitute is an exact library part revision with its digest, an optional package and an optional manufacturer record: a manufacturer alternative of the same library part or another pinned library part. It is accepted only when its package footprint, its terminals with their electrical types and its terminal-to-pad map equal those of the Base part's accepted package; otherwise the first mismatch (package, terminal function or pad) is named and nothing changes. This is a mapping check only: inspection and the BOM report the substitution as mapping-compatible and its electrical suitability as not verified. The board, routing and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold substitutions is refused until they are cleared.",
+        summary: "Set or clear one part's substitute in a variant. Substitute another orderable part, or clear it with null, in one undo step. The substitute is an exact library part revision with its digest, an optional package and an optional manufacturer record: a manufacturer alternative of the same library part or another pinned library part. It is accepted only when its package footprint, its terminal functions (each terminal's name and electrical type, and any alternate pin function selected on the Base part, which the substitute must declare with the same type) and its terminal-to-pad map equal those of the Base part and its accepted package; otherwise the first mismatch (package, terminal function or pad) is named and nothing changes. This is a mapping check only: inspection and the BOM report the substitution as mapping-compatible and its electrical suitability as not verified. The board, routing and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold substitutions is refused until they are cleared.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
@@ -6511,10 +6511,10 @@ impl Session {
             return Ok(json!({"revision":self.revision,"provisional":true,"changes":[]}));
         }
         let before =
-            persistence::encode_documents(self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
+            persistence::encode_work_documents(self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
                 .map_err(CommandError::InvalidParams)?;
         let after =
-            persistence::encode_documents(candidate.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
+            persistence::encode_work_documents(candidate.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
                 .map_err(CommandError::InvalidParams)?;
         let paths: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
         let mut changes = Vec::new();

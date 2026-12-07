@@ -205,7 +205,7 @@ impl Session {
             let prepared = self.prepare_change(project)?;
             // Refuse this explicit adoption before publishing if it would make the project
             // exceed native storage limits or fail to reopen; ordinary Save does not run an adoption check.
-            let encoded = crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(fail)?;
+            let encoded = crate::persistence::encode_work_documents(prepared.snapshot.clone()).map_err(fail)?;
             crate::persistence::decode_documents(&encoded).map_err(fail)?;
             if !dry_run {
                 self.publish(prepared);

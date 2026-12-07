@@ -379,7 +379,7 @@ impl Session {
                     .any(|f| f.component == component && f.key() == Some(assignment.key()) && f.mapping.as_ref() == Some(&assignment.mapping)))
         {
             if !Arc::ptr_eq(&next.asset_payloads, &project.asset_payloads) {
-                crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+                crate::persistence::check_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
                 self.change(next)?;
             }
             return Ok(());
@@ -400,7 +400,7 @@ impl Session {
             if next.numeric_id_high_water.is_some() {
                 next.numeric_id_high_water = Some(next.allocation_high_water());
             }
-            crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+            crate::persistence::check_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
         }
         self.change(next)?;
         Ok(())
@@ -519,7 +519,7 @@ impl Session {
         if next.numeric_id_high_water.is_some() {
             next.numeric_id_high_water = Some(next.allocation_high_water());
         }
-        crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+        crate::persistence::check_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
         Ok(Arc::new(next))
     }
 }

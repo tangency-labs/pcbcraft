@@ -507,6 +507,44 @@ fn a_dry_run_changes_nothing() {
     assert_eq!(f.s.execute(SET_VARIANT_OVERRIDES, &stale).unwrap_err(), CommandError::StaleRevision { current: revision });
 }
 
+/// Edits and fills that are not a save keep working while a variant holds overrides: a footprint
+/// assignment under an accepted baseline, a group placement, an update preview and the browser
+/// pour fill worker. Only the save refuses them, and the override is kept throughout.
+#[test]
+fn edits_and_fills_keep_working_while_a_variant_holds_overrides() {
+    use crate::board::{
+        assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS},
+        definition, fill,
+        track::tests::view,
+        update::PREVIEW_UPDATE,
+        zones::Connection,
+    };
+    let mut s = fill::tests::fixture(Connection::Solid, 0);
+    assert!(s.project().unwrap().board.baseline.is_some());
+    let first = s.project().unwrap().components().next().unwrap().id();
+    create(&mut s, LITE, "Lite");
+    set_overrides(&mut s, LITE, json!({first.clone(): {"description": "Lite build"}}));
+    assert!(encode_documents(s.snapshot().unwrap()).unwrap_err().contains("cannot save yet"));
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":0}));
+    let component = format!("component-{}", s.project().unwrap().symbols.last().unwrap().component);
+    let footprint = definition::basic_components("resistor-0402").unwrap();
+    apply(
+        &mut s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":component,"library":footprint.library,"definition":footprint.id,
+            "definition_revision":footprint.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    let board = s.project().unwrap().board_target().unwrap().board;
+    apply(&mut s, PLACE_ASSIGNED_FOOTPRINTS, json!({"board":board,"components":[component],"x_nm":10_000_000,"y_nm":20_000_000}));
+    s.execute(PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
+    let mut job = s.prepare_zone_fill(view(&s).target, false).unwrap();
+    let request = job.worker_request().unwrap();
+    let response = fill::worker::execute(&request);
+    assert!(job.accept_worker_response(&response).unwrap().is_some());
+    assert_eq!(inspect(&mut s)[0]["overrides"][0]["fields"]["description"], "Lite build");
+    assert!(encode_documents(s.snapshot().unwrap()).is_err(), "the save still refuses the override");
+}
+
 /// Native parts for substitution: the demo resistor (Base), a manufacturer alternative of it,
 /// another library part on the same package, symbol and pad map, and parts that match the
 /// footprint but not the terminals, the pad map or the package.
@@ -564,17 +602,53 @@ mod substitution {
         let mut wide = part("resistor-wide");
         wide["packages"]["0603"]["footprint"]["id"] = json!("resistor-0603-wide");
         put("parts/resistor-wide.json", wide);
+        // Named terminals A and B, and the same names swapped with equal electrical types.
+        for (id, names) in [("resistor-named", ["A", "B"]), ("resistor-named-swapped", ["B", "A"])] {
+            let mut symbol = json(SYMBOL);
+            symbol["id"] = json!(id);
+            symbol["terminals"][0]["name"] = json!(names[0]);
+            symbol["terminals"][1]["name"] = json!(names[1]);
+            put(&format!("symbols/{id}.json"), symbol);
+            let mut named = part(id);
+            named["symbol"]["id"] = json!(id);
+            put(&format!("parts/{id}.json"), named);
+        }
+        let mut named = part("resistor-named-alt");
+        named["symbol"]["id"] = json!("resistor-named");
+        put("parts/resistor-named-alt.json", named);
+        // Terminal 1 declares an alternate SENSE (input) function, for two parts.
+        let mut sense = json(SYMBOL);
+        sense["format"] = json!("pcbcraft-symbol/5");
+        sense["id"] = json!("resistor-sense");
+        sense["terminals"][0]["alternates"] = json!([{"name":"SENSE","electrical_type":"input"}]);
+        let lead = |orientation: &str| {
+            json!({"orientation":orientation,"length_nm":1_905_000,"style":"line","show_name":false,"show_number":false,
+                "name_height_nm":800_000,"number_height_nm":650_000})
+        };
+        sense["units"][0]["pins"][0]["appearance"] = lead("right");
+        sense["units"][0]["pins"][1]["appearance"] = lead("left");
+        put("symbols/resistor-sense.json", sense);
+        for id in ["resistor-sense", "resistor-sense-alt"] {
+            let mut part = part(id);
+            part["symbol"]["id"] = json!("resistor-sense");
+            put(&format!("parts/{id}.json"), part);
+        }
         documents
     }
 
     /// One placed and board-placed demo resistor, with a variant Lite.
     fn fixture() -> (Session, String) {
+        placed("resistor")
+    }
+
+    /// One placed and board-placed part `base` of the demo library, with a variant Lite.
+    fn placed(base: &str) -> (Session, String) {
         let mut s = Session::default();
         s.apply("project.new", &json!({"create_board":true})).unwrap();
         let loaded = s.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents()})).unwrap();
         let loaded = loaded.as_array().unwrap().iter().find(|source| source["source"] == "native-parts").unwrap().clone();
         assert_eq!(loaded["problems"], json!([]), "{loaded}");
-        let mut params = request(&s, "resistor", None);
+        let mut params = request(&s, base, None);
         params["x_nm"] = json!(0);
         params["y_nm"] = json!(0);
         apply(&mut s, crate::part_instances::PLACE_PART, params);
@@ -595,6 +669,39 @@ mod substitution {
             params["manufacturer_digest"] = json!(sources::manufacturer_digest(&record));
         }
         params
+    }
+
+    /// Route the board: a track on front copper and a via, so a refusal can be shown to leave
+    /// routing byte for byte the same.
+    fn route(s: &mut Session) {
+        use crate::board::track::{ADD_TRACKS, ADD_VIA, tests::{copper_layers, view}};
+        apply(s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        let front = copper_layers(s)[0];
+        let points = json!([{"x_nm":0,"y_nm":3_000_000},{"x_nm":5_000_000,"y_nm":3_000_000}]);
+        apply(s, ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":points}));
+        apply(s, ADD_VIA, json!({"at":{"x_nm":5_000_000,"y_nm":3_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+        assert!(!view(s).tracks().is_empty() && !view(s).vias().is_empty());
+    }
+
+    /// Refuse each case's substitute of `component`, naming its expected mismatch, also as a dry run,
+    /// and check the saved project, with its board geometry and routing, stays byte for byte
+    /// the same.
+    fn refused(s: &mut Session, component: &str, cases: &[(Value, &str)]) {
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+        for (params, expected) in cases {
+            let error = substitute(s, component, params.clone()).unwrap_err();
+            assert!(matches!(error, CommandError::InvalidParams(_)), "{expected}: {error:?}");
+            let message = error.to_string();
+            assert!(message.contains(expected) && message.contains("not mapping-compatible"), "{expected}: {message}");
+            let dry = json!({"variant":LITE,"component":component,"substitute":params,"dry_run":true,"expected_revision":revision});
+            assert_eq!(s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string(), message);
+        }
+        assert_eq!(s.revision(), revision);
+        let after = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(board_bytes(&after), board_bytes(&before));
+        assert_eq!(after, before);
+        assert_eq!(inspect(s)[0]["substitutions"], json!([]));
     }
 
     fn substitute(s: &mut Session, component: &str, substitute: Value) -> Result<u64, CommandError> {
@@ -674,26 +781,48 @@ mod substitution {
     #[test]
     fn incompatible_substitutes_are_refused_without_any_change() {
         let (mut s, component) = fixture();
-        let before = encode_documents(s.snapshot().unwrap()).unwrap();
-        let revision = s.revision();
-        for (id, expected) in [
-            ("resistor-input", "terminal function: terminal 1 is passive in Base but input on the substitute"),
+        route(&mut s);
+        let cases = [
+            ("resistor-input", "terminal function: terminal 1 is unnamed (passive) in Base but unnamed (input) on the substitute"),
             ("resistor-swapped", "pad: terminal 1 lands on 1 in Base but on 2 on the substitute"),
             ("resistor-wide", "package: the substitute's package 0603 uses footprint parts-demo/resistor-0603-wide"),
-        ] {
-            let params = request(&s, id, None);
-            let error = substitute(&mut s, &component, params.clone()).unwrap_err();
-            assert!(matches!(error, CommandError::InvalidParams(_)), "{id}: {error:?}");
-            let message = error.to_string();
-            assert!(message.contains(expected) && message.contains("not mapping-compatible"), "{id}: {message}");
-            let dry = json!({"variant":LITE,"component":component,"substitute":params,"dry_run":true,"expected_revision":revision});
-            assert_eq!(s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string(), message);
-        }
-        assert_eq!(s.revision(), revision);
-        let after = encode_documents(s.snapshot().unwrap()).unwrap();
-        assert_eq!(board_bytes(&after), board_bytes(&before));
-        assert_eq!(after, before);
-        assert_eq!(inspect(&mut s)[0]["substitutions"], json!([]));
+        ]
+        .map(|(id, expected)| (request(&s, id, None), expected));
+        refused(&mut s, &component, &cases);
+    }
+
+    /// Terminal functions are names as well as electrical types: a substitute whose terminals
+    /// swap their names, with equal types, footprint and pad map, is refused on a routed board
+    /// without any change. One with the same names is accepted.
+    #[test]
+    fn a_substitute_with_swapped_terminal_names_is_refused() {
+        let (mut s, component) = placed("resistor-named");
+        route(&mut s);
+        let swapped = request(&s, "resistor-named-swapped", None);
+        refused(&mut s, &component, &[(swapped, "terminal function: terminal 1 is A (passive) in Base but B (passive) on the substitute")]);
+        let unnamed = request(&s, "resistor", None);
+        refused(&mut s, &component, &[(unnamed, "terminal function: terminal 1 is A (passive) in Base but unnamed (passive) on the substitute")]);
+        let named = request(&s, "resistor-named-alt", None);
+        substitute(&mut s, &component, named).unwrap();
+        assert_eq!(inspect(&mut s)[0]["substitutions"][0]["mapping"], "mapping-compatible");
+    }
+
+    /// An alternate function selected on the Base part must exist on the substitute's terminal:
+    /// a substitute without it is refused once the function is selected, one that declares it
+    /// is accepted.
+    #[test]
+    fn a_selected_pin_function_must_exist_on_the_substitute() {
+        let (mut s, component) = placed("resistor-sense");
+        let plain = request(&s, "resistor", None);
+        let reply = s
+            .execute(SET_VARIANT_SUBSTITUTION, &json!({"variant":LITE,"component":component,"substitute":plain,"dry_run":true,"expected_revision":s.revision()}))
+            .unwrap();
+        assert_eq!(reply["dry_run"], true, "without a selected function the primary functions match");
+        apply(&mut s, crate::pin_functions::SET, json!({"target":{"part":component,"terminal":"1"},"function":"SENSE"}));
+        refused(&mut s, &component, &[(plain, "terminal function: terminal 1 uses the selected function SENSE (input) in Base, which the substitute does not declare")]);
+        let declaring = request(&s, "resistor-sense-alt", None);
+        substitute(&mut s, &component, declaring).unwrap();
+        assert_eq!(inspect(&mut s)[0]["substitutions"][0]["mapping"], "mapping-compatible");
     }
 
     /// A value override is checked with the same typed check as a Base edit of the part and is
