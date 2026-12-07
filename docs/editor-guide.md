@@ -1239,20 +1239,24 @@ connections stay where they are; locked segments are left alone.
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
 `remove_loops: true` deletes the redundant old span (and any now-redundant
-internal vias unless `remove_vias: false` is set) of the cycle closed by the new
-route in the same undo step, splitting straight segments at interior contact
-points so surviving outer tails stay intact while pad connectivity and copper
-outside the cycle remain unchanged; a ring that already had two old paths keeps
-both. Loop removal works alongside `replacements` and `via_moves` (excluding
-displaced copper from loop removal) and keeps and reports old paths that are
-wider than the new route, contain locked copper, contain an internal via with an
-explicit net assignment or a test-point mark, or (when `remove_vias: false`)
-contain an internal old via. The `loop_removal` diff (including `split_tracks`
-and `kept_vias`) is also available with `dry_run: true`, without changing the
-board. The same solver is also available as a standalone post-placement cleanup
-command, `pcb.remove_loops`, which preserves the named `keep_tracks` (and
-optional `keep_vias`) while removing redundant old loop spans in one undo step
-under identical mid-segment split, protection, `remove_vias` and `dry_run` rules.
+internal vias unless `remove_vias: false` is set, reporting any removed authored
+teardrops in `removed_teardrops`) of the cycle closed by the new route in the
+same undo step, splitting straight segments at interior contact points so
+surviving outer tails stay intact (a teardrop on a split segment moves to the
+tail that still ends at its via) while pad connectivity and copper outside the
+cycle remain unchanged; a ring that already had two old paths keeps both. Loop
+removal works alongside `replacements` and `via_moves` (excluding displaced
+copper from loop removal) and keeps and reports old paths that are wider than
+the new route, contain locked copper, contain an internal via with an explicit
+net assignment (including board-local net assignments) or a test-point mark, or
+(when `remove_vias: false`) contain an internal old via. Previewing loop
+removals without changing the board requires both `remove_loops: true` and
+`dry_run: true`; the preview returns the same `loop_removal` diff (including
+`split_tracks` and `kept_vias`). The same solver is also available as a
+standalone post-placement cleanup command, `pcb.remove_loops`, which preserves
+the named `keep_tracks` (and optional `keep_vias`) while removing redundant old
+loop spans in one undo step under identical mid-segment split, protection,
+`remove_vias` and `dry_run` rules.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind

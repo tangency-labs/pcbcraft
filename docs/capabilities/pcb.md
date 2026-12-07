@@ -82,7 +82,9 @@
   split straight segments at interior loop contacts to keep outer tails, work alongside
   `replacements` and `via_moves` without removing displaced copper, and keep and report wider old
   paths, paths with locked copper, paths with internal vias that have an explicit net assignment
-  or a test-point mark, and (when `remove_vias` is false) paths containing an internal old via.
+  (including board-local net assignments) or a test-point mark, and (when `remove_vias` is false)
+  paths containing an internal old via; teardrops on removed copper are reported in
+  `removed_teardrops`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), unrouted
