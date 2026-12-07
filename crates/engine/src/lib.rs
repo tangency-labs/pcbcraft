@@ -2178,7 +2178,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: INSPECT_JUNCTION,
         title: "Inspect Junction",
-        summary: "List the wire branches meeting at a junction with their headings and far ends. With a wire, preview what stays connected and what separates if that branch is detached. Read-only.",
+        summary: "List the wire branches meeting at a junction. Each branch shows its heading and far end. With a wire, preview what stays connected and what separates if that branch is detached. Read-only.",
         params: &[
             Param { required: true, name: "junction", summary: "Junction ID from inspection", kind: ParamKind::JunctionId },
             Param { required: false, name: "wire", summary: "Wire ID of the branch to preview detaching", kind: ParamKind::WireId },
@@ -2188,7 +2188,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: DETACH_JUNCTION_BRANCH,
         title: "Detach Junction Branch",
-        summary: "Give one wire's end at a junction its own free endpoint at the same point. The wire keeps its far end, the junction keeps its other branches, and nothing moves. Needs two or more wire ends at the junction. Undoable.",
+        summary: "Detach one wire end from a schematic junction. The chosen end gets its own free endpoint at the same point. The wire keeps its far end, the junction keeps its other branches, and nothing moves. Needs two or more wire ends at the junction. Undoable.",
         params: &[
             Param { required: true, name: "junction", summary: "Junction ID from inspection", kind: ParamKind::JunctionId },
             Param { required: true, name: "wire", summary: "Wire ID of the branch to detach; it must end at the junction", kind: ParamKind::WireId },
