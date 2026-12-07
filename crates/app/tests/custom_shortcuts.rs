@@ -265,6 +265,15 @@ fn custom_shortcuts_conflict_resolution_banner_cancel_move_and_reserved_refusal(
     record_and_settle(&mut h, Modifiers::NONE, Key::Enter);
     h.get_by_label("Enter is reserved by PCBCraft");
     assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("R"));
+
+    // Resetting Rotate while Draw wire holds its default R is refused with an inline reason and
+    // leaves both rows as they are.
+    set_filter(&mut h, "schematic.rotate")?;
+    click_target(&mut h, "keymap:reset:schematic.rotate")?;
+    h.get_by_label("R is already used by Draw wire");
+    assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("R"));
+    assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_ROTATE), None);
+    assert!(find_target(&h, "keymap:reset:schematic.rotate").is_some());
     Ok(())
 }
 

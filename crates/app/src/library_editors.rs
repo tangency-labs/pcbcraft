@@ -988,10 +988,10 @@ impl PcbApp {
             self.open_command_search(&ctx);
         }
         if enabled && !assistant_keys && !ctx.egui_wants_keyboard_input() {
-            // Preserve #418's Shift+Save Publish alias: Save As is inactive in Symbol/Footprint
-            // editors, so extra Shift on FILE_SAVE's chord still reaches Publish unless another
-            // active action is bound to it.
-            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_SAVE, &[crate::keymap::FILE_SAVE_AS]) {
+            // Preserve #418's Shift+Save Publish alias: Save As, Open and the other actions these
+            // editors never dispatch are ignored, so extra Shift on FILE_SAVE's chord still reaches
+            // Publish unless an action active here is bound to it.
+            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_SAVE, &crate::keymap::inactive_in_definition_editors()) {
                 intents.borrow_mut().push(if IN_BROWSER { Intent::Save(false) } else { Intent::Publish });
             }
             // Check Redo before Undo so a shifted Redo chord (Ctrl+Shift+Z) wins over Undo.

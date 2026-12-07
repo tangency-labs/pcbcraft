@@ -1390,22 +1390,16 @@ impl Document {
         // key press only appears when another modifier bypasses that translation.
         // egui-winit emits Paste("") when the OS clipboard read is empty and
         // PasteImage when it holds only an image — both mean "paste intent" here.
-        let copied = ui.input(|i| {
-            i.focused
-                && i.events.iter().any(|event| match event {
-                    egui::Event::Copy => true,
-                    egui::Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } => modifiers.command,
-                    _ => false,
-                })
-        });
-        let cut = ui.input(|i| {
-            i.focused
-                && i.events.iter().any(|event| match event {
-                    egui::Event::Cut => true,
-                    egui::Event::Key { key: egui::Key::X, pressed: true, modifiers, .. } => modifiers.command,
-                    _ => false,
-                })
-        });
+        // A raw C/X/V or modified Delete bound exactly to an action active here runs that
+        // action instead, before any clipboard operation can change the selection.
+        let active = crate::keymap::active_in_definition_editors();
+        let raw_clipboard = |i: &egui::InputState, clip: egui::Key| {
+            crate::keymap::chord_keys_on(i, windows)
+                .into_iter()
+                .any(|ev| ev.pressed && ev.key == clip && ev.raw.command && !keymap.any_exact(&active, ev))
+        };
+        let copied = ui.input(|i| i.focused && (i.events.iter().any(|event| matches!(event, egui::Event::Copy)) || raw_clipboard(i, egui::Key::C)));
+        let cut = ui.input(|i| i.focused && (i.events.iter().any(|event| matches!(event, egui::Event::Cut)) || raw_clipboard(i, egui::Key::X)));
         if copied {
             self.copy(ui.ctx());
         }
@@ -1444,14 +1438,14 @@ impl Document {
             let selecting = matches!(self.tool, Tool::Select);
             match input_key {
                 CanvasKey::Paste => self.paste(ui.ctx()),
-                CanvasKey::Key(ev) if ev.key == egui::Key::V && ev.raw.command => self.paste(ui.ctx()),
+                CanvasKey::Key(ev) if ev.key == egui::Key::V && ev.raw.command && !keymap.any_exact(&active, ev) => self.paste(ui.ctx()),
                 CanvasKey::Key(ev) => {
                     let key = ev.key;
                     let modifiers = ev.modifiers;
                     if key == egui::Key::Escape {
                         self.tool = Tool::Select;
                         backspace_blocked = false;
-                    } else if key == egui::Key::Delete && selecting {
+                    } else if key == egui::Key::Delete && selecting && !keymap.any_exact(&active, ev) {
                         self.delete();
                     } else if key == egui::Key::Backspace
                         && modifiers.is_none()
@@ -1482,6 +1476,12 @@ impl Document {
                         }
                     } else if keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_MOVE, ev, crate::keymap::MatchMode::AnyModifier) {
                         self.begin_move();
+                    } else if self.selection.len() == 1
+                        && keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_PROPERTIES, ev, crate::keymap::MatchMode::AnyModifier)
+                    {
+                        // One press runs at most one action: Properties only when no earlier
+                        // branch (Move included) took this event.
+                        self.details_requested = true;
                     }
                 }
             }
@@ -1489,14 +1489,11 @@ impl Document {
                 backspace_blocked = false;
             }
         }
-        if self.selection.len() == 1
-            && ui.input(|i| {
-                i.focused && keymap.matches_with_mode_on(crate::keymap::LIBRARY_PROPERTIES, i, crate::keymap::MatchMode::AnyModifier, windows)
-            })
-        {
-            self.details_requested = true;
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        // Only an unmodified Enter (by the event's own modifiers) commits a draft, so a modified
+        // Enter bound to another action does not also finish the polyline.
+        if ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none()))
+        }) {
             match self.tool.clone() {
                 Tool::Polyline { kind, points, revision } => match self.finish_polyline(kind, points, false, revision) {
                     Ok(()) if kind == Place::PolygonPad => self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() },
