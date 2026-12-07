@@ -292,12 +292,8 @@ impl Session {
         }
         let start = request.offset.min(total);
         let revision = self.revision();
-        let max_name_count = all_candidates
-            .iter()
-            .map(|item| item.names.len())
-            .chain(all_unregistered.iter().map(|item| item.names.len()))
-            .max()
-            .unwrap_or(0);
+        let max_name_count =
+            all_candidates.iter().map(|item| item.names.len()).chain(all_unregistered.iter().map(|item| item.names.len())).max().unwrap_or(0);
         let probe = json!({
             "revision": revision,
             "pattern": request.pattern,
@@ -427,12 +423,7 @@ impl Session {
                 match fit {
                     Fit::Complete { bytes } => {
                         used_record_bytes += bytes;
-                        page_unregistered.push(UnregisteredEntry {
-                            target: &item.target,
-                            names: &item.names,
-                            name_offset: None,
-                            total_names: None,
-                        });
+                        page_unregistered.push(UnregisteredEntry { target: &item.target, names: &item.names, name_offset: None, total_names: None });
                         returned += 1;
                         next_offset = net_index + 1;
                         next_name_offset = 0;

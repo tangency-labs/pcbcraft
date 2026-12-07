@@ -104,8 +104,7 @@ fn collect_all_pages(session: &mut Session, initial: Value, max_bytes: u64, limi
         assert_eq!(next["offset"], json!(next_expected_offset));
         assert_eq!(next["expected_revision"], json!(expected_rev));
         assert!(
-            next_expected_offset > expected_offset
-                || (next_expected_offset == expected_offset && next_expected_name_offset > expected_name_offset),
+            next_expected_offset > expected_offset || (next_expected_offset == expected_offset && next_expected_name_offset > expected_name_offset),
             "page {pages} continuation did not make forward progress"
         );
         expected_offset = next_expected_offset;
@@ -609,8 +608,7 @@ fn many_alias_nets_split_strictly_within_max_bytes_and_reassemble_deterministica
     assert!(first_count > 0 && first_count < crate::net_labels::MAX_LABELS);
     assert_eq!(first["next"], json!({"offset":0,"name_offset":first_count,"expected_revision":rev}));
 
-    let (cand_min, unreg_min, min_pages) =
-        collect_all_pages(&mut s, json!({"pattern":"*","max_bytes":MIN_MAX_BYTES}), MIN_MAX_BYTES, DEFAULT_LIMIT);
+    let (cand_min, unreg_min, min_pages) = collect_all_pages(&mut s, json!({"pattern":"*","max_bytes":MIN_MAX_BYTES}), MIN_MAX_BYTES, DEFAULT_LIMIT);
     assert!(min_pages > default_pages);
     assert!(unreg_min.is_empty());
     assert_eq!(cand_min, cand_default);
