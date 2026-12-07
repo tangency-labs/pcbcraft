@@ -427,7 +427,8 @@ fn wire_cost(
 /// One bounded pass after the rounds of redrawing: put back the original route of each
 /// redrawn wire whose new route raises the selection's weighted cost, largest increase first.
 /// A wire whose original route entered a drawn shape or passed over a pin ([`Scene::firmly_blocked`])
-/// keeps its new route whatever it costs; leaving such a shape ranks ahead of cost. A revert
+/// and whose new route leaves it keeps the new route whatever it costs; leaving such a shape
+/// ranks ahead of cost. A new route that still enters one is weighed like any other. A revert
 /// that would touch or run along another redrawn wire's current route is skipped, because
 /// healing would join them. Each redrawn wire is weighed in at most two rounds, so the pass
 /// stays linear in the selection. Returns whether any kept route left a drawn shape or pin. Refused with `dense`
@@ -445,8 +446,10 @@ fn revert_costlier(
     let mut suspects = Vec::new();
     for &index in chosen.iter().filter(|&&index| routes[index] != original[index]) {
         let path = &original[index];
-        *budget = budget.checked_sub(path.len().saturating_mul(scene.firm.len().saturating_add(scene.contacts.len()))).ok_or_else(&dense)?;
-        if scene.firmly_blocked(path) {
+        *budget = budget
+            .checked_sub((path.len() + routes[index].len()).saturating_mul(scene.firm.len().saturating_add(scene.contacts.len())))
+            .ok_or_else(&dense)?;
+        if scene.firmly_blocked(path) && !scene.firmly_blocked(&routes[index]) {
             cleared = true;
             continue;
         }
