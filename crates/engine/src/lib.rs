@@ -2994,7 +2994,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "remove_loops",
                 required: false,
-                summary: "Remove redundant old loop spans (splitting straight segments at interior contact points when needed) in the same undo step; keep wider paths, locked copper, displaced copper, and paths with internal vias that have an explicit net assignment or a test-point mark",
+                summary: "Remove redundant old loop spans (splitting straight segments at interior contact points when needed) in the same undo step; keep wider paths, locked copper, displaced copper, and paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark",
                 kind: ParamKind::Flag,
             },
             Param {
@@ -3006,7 +3006,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "dry_run",
                 required: false,
-                summary: "Report the loop removal diff without changing revision or history",
+                summary: "Preview `pcb.add_tracks` without changing revision or history; set both `dry_run` and `remove_loops` to true to preview loop removals (`dry_run: true` alone reports only added copper)",
                 kind: ParamKind::Flag,
             },
         ],
@@ -3094,7 +3094,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: REMOVE_LOOPS,
         title: "Remove Loops",
-        summary: "Remove redundant old loops closed by placed copper. Preserves keep_tracks and optional keep_vias in one undo step, splitting straight segments at interior contact points when needed. Keeps wider paths, locked copper, paths with internal vias that have an explicit net assignment or a test-point mark, and (when remove_vias is false) paths containing an internal old via. Returns the loop_removal diff; dry_run and no-ops leave revision and history unchanged.",
+        summary: "Remove redundant old loops closed by placed copper. Preserves keep_tracks and optional keep_vias in one undo step, splitting straight segments at interior contact points when needed. Keeps wider paths, locked copper, paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark, and (when remove_vias is false) paths containing an internal old via. Returns the loop_removal diff; dry_run and no-ops leave revision and history unchanged.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
