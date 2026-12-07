@@ -6,7 +6,8 @@
 //!
 //! [`framing`] splits a file into records and their `NAME=VALUE` properties, keeping values as
 //! raw bytes. [`values`] decodes them into exact lengths, angles, flags, words and text.
-//! [`inventory`] counts every record kind and property and says whether the importer reads it.
+//! [`inventory`] counts every record kind and, on read kinds, every property, and says whether
+//! the importer reads each one.
 //!
 //! ```
 //! use pcbcraft_altium_ascii::framing::{Dialect, Limits, Records};
