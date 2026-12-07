@@ -166,6 +166,32 @@ fn batch_records_carry_version_run_id_and_start_times() {
     assert_record_identity(&records);
 }
 
+/// A batch's records count its whole frame once, brackets, separators and whitespace included,
+/// also when an entry takes the raw-entry check (an `electrical_intent.set` with object params).
+#[test]
+fn batch_request_bytes_cover_the_whole_frame_once() {
+    let intent = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{"command":"electrical_intent.set","params":{}}}}"#;
+    let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+    let notice = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    for (frame, calls) in [
+        (format!("[{intent}]"), 1),
+        (format!("  [ {intent} ]  "), 1),
+        (format!("[ {intent} ,\t{ping} ]"), 2),
+        (format!("[{ping}, {intent}]"), 2),
+        (format!("[{notice}, {intent}, {ping}]"), 2),
+        (format!("[{ping}, {ping}]"), 2),
+    ] {
+        let (sink, captured) = TimingSink::memory();
+        let backend = Headless::with_scope(SessionScope::Edit, Some(sample_project()));
+        let mut server = Server::new(Box::new(backend)).with_optional_timing(Some(sink));
+        assert!(server.handle_line(&frame).is_some(), "{frame}");
+        let records = captured.lock().unwrap().clone();
+        assert_eq!(records.len(), calls, "{frame}");
+        assert_eq!(records.iter().map(|record| record.request_bytes).sum::<usize>(), frame.len(), "{frame}");
+        assert_eq!(records[0].request_bytes, frame.len(), "{frame}");
+    }
+}
+
 /// The record's identity fields: the version starts at 1, the run id is fixed for the process,
 /// and start times are written as UTC RFC 3339 with microseconds.
 #[test]

@@ -601,7 +601,6 @@ impl Server {
                     started: CallStart,
                     total_ns: u64,
                     details: PhaseDetails,
-                    request_bytes: usize,
                 }
 
                 let mut replies = Vec::new();
@@ -611,7 +610,6 @@ impl Server {
                     let (method, tool, command) = call_labels(&msg);
                     let mut details = PhaseDetails::default();
                     let raw_text = raw_entries.as_ref().and_then(|raw| raw.get(index)).map(|raw| raw.get());
-                    let item_bytes = raw_text.map_or(0, str::len);
                     let raw_error = if let Some(raw) = raw_text {
                         let raw_start = Instant::now();
                         let err = raw_duplicate_error(&msg, raw);
@@ -630,7 +628,6 @@ impl Server {
                             started: item_start,
                             total_ns: elapsed_ns(item_start.instant),
                             details,
-                            request_bytes: item_bytes,
                         });
                     }
                 }
@@ -666,13 +663,9 @@ impl Server {
                                 .saturating_add(serialize_ns)
                                 .saturating_add(stdio_write_ns);
                         }
-                        let req_b = if entry.request_bytes > 0 {
-                            entry.request_bytes
-                        } else if idx == 0 {
-                            request_bytes
-                        } else {
-                            0
-                        };
+                        // The first entry carries the whole frame (brackets, separators and
+                        // whitespace included) once, whether or not the raw-entry check ran.
+                        let req_b = if idx == 0 { request_bytes } else { 0 };
                         let rep_b = if count == 1 || idx == 0 { encoded.len() } else { 0 };
                         sink.record(&CallRecord::new(
                             entry.method,
