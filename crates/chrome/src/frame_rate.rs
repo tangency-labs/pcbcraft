@@ -28,6 +28,8 @@ const WIDEST: &str = "999 FPS · 999.9 ms";
 const MARGIN: f32 = 12.0;
 /// Vertical gap between the readout and an intersecting bottom canvas navigation bar.
 const NAV_BAR_GAP: f32 = 6.0;
+/// Maximum obstacle-avoidance iterations per placement pass.
+const MAX_PLACEMENT_STEPS: usize = 32;
 
 /// One counted frame's wall-clock duration, kept in [`FrameRate`]'s ring buffer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -39,8 +41,8 @@ pub struct Sample {
 /// Per-frame telemetry supplied by the host for the expanded details panel.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameMeta<'a> {
-    /// Host UI CPU time for the frame, in milliseconds.
-    pub frame_ms: f64,
+    /// Previous frame's total CPU time (UI and rendering, excluding vsync), in milliseconds.
+    pub frame_cpu_ms: f64,
     /// Backend and adapter label (`"<backend> · <adapter>"`, or `"CPU"` when unknown).
     pub renderer: &'a str,
 }
@@ -50,6 +52,10 @@ pub struct FrameMeta<'a> {
 pub struct FrameRate {
     mean_dt: f64,
     idle: bool,
+    /// True after a single short frame following an idle gap (such as a maintenance repaint).
+    /// Keeps the readout on `"0 FPS"` without waking until a second consecutive active frame
+    /// confirms ongoing motion.
+    provisional: bool,
     samples: VecDeque<Sample>,
 }
 
@@ -57,8 +63,9 @@ impl FrameRate {
     /// Fold one frame delta (`seconds`) into the EWMA.
     ///
     /// Returns `true` when the frame was counted, `false` when `dt` was non-finite, non-positive
-    /// (such as a second pass within the same frame), or longer than [`IDLE_AFTER`] (which resets
-    /// the running mean and marks the window idle).
+    /// (such as a second pass within the same frame), longer than [`IDLE_AFTER`] (which resets
+    /// the running mean and marks the window idle), or the first short frame after an idle gap
+    /// (held provisional on `"0 FPS"` until a second active frame confirms ongoing motion).
     pub fn record(&mut self, dt: f64) -> bool {
         if !dt.is_finite() || dt <= 0.0 {
             return false;
@@ -66,10 +73,17 @@ impl FrameRate {
         if dt > IDLE_AFTER {
             self.mean_dt = 0.0;
             self.idle = true;
+            self.provisional = false;
             return false;
         }
+        if self.idle {
+            self.idle = false;
+            self.provisional = true;
+            self.mean_dt = 0.0;
+            return false;
+        }
+        self.provisional = false;
         self.mean_dt = if self.mean_dt > 0.0 { self.mean_dt + NEWEST * (dt - self.mean_dt) } else { dt };
-        self.idle = false;
         true
     }
 
@@ -86,14 +100,16 @@ impl FrameRate {
         self.samples.iter()
     }
 
-    /// Current smoothed frames per second, or `None` before a non-idle frame has been counted.
+    /// Current smoothed frames per second, or `None` while idle (including a single provisional
+    /// maintenance frame after an idle gap) or before a non-idle frame has been counted.
     pub fn fps(&self) -> Option<f64> {
-        (self.mean_dt > 0.0).then(|| 1.0 / self.mean_dt)
+        (!self.idle && !self.provisional && self.mean_dt > 0.0).then(|| 1.0 / self.mean_dt)
     }
 
-    /// Formatted readout string (`"60 FPS · 16.7 ms"` while active, `"0 FPS"` when idle).
+    /// Formatted readout string (`"60 FPS · 16.7 ms"` while active, `"0 FPS"` when idle or on a
+    /// single provisional maintenance frame after an idle gap).
     pub fn label(&self) -> Option<String> {
-        if self.idle {
+        if self.idle || self.provisional {
             return Some("0 FPS".to_owned());
         }
         self.fps().map(|fps| format!("{fps:.0} FPS · {:.1} ms", 1000.0 * self.mean_dt))
@@ -123,12 +139,23 @@ impl FrameRate {
     }
 }
 
+/// True when `rect` is finite, positive, and intersects `candidate`.
+fn overlaps(candidate: Rect, rect: Rect) -> bool {
+    rect.is_finite() && rect.is_positive() && rect.intersects(candidate)
+}
+
+/// True when `candidate` overlaps no valid covered pane and no expanded navigation bar.
+fn is_clear(candidate: Rect, covered: &[Rect], nav_bars: &[Rect]) -> bool {
+    !covered.iter().copied().any(|pane| overlaps(candidate, pane))
+        && !nav_bars.iter().copied().any(|nav| nav.is_finite() && nav.is_positive() && candidate.intersects(nav.expand(4.0)))
+}
+
 /// Slide `readout` left past any overlapping right-side `panes` with a [`MARGIN`] gap, clamped
 /// so the readout never leaves `view.left() + MARGIN`.
 pub fn beside_panes(mut readout: Rect, view: Rect, panes: &[Rect]) -> Rect {
     let min_left = view.left() + MARGIN;
-    for _ in 0..panes.len().min(32) {
-        let Some(pane) = panes.iter().copied().find(|pane| pane.is_finite() && pane.is_positive() && pane.intersects(readout)) else {
+    for _ in 0..panes.len().min(MAX_PLACEMENT_STEPS) {
+        let Some(pane) = panes.iter().copied().find(|pane| overlaps(readout, *pane)) else {
             break;
         };
         let left = (pane.left() - MARGIN - readout.width()).max(min_left);
@@ -153,6 +180,85 @@ fn above_nav_bars(mut readout: Rect, view: Rect, nav_bars: &[Rect]) -> Rect {
         }
     }
     readout
+}
+
+/// Slide `readout` left past any overlapping covered pane or expanded navigation bar on the same
+/// row, clamped to `min_left`.
+fn slide_left_clear(mut readout: Rect, min_left: f32, covered: &[Rect], nav_bars: &[Rect]) -> Rect {
+    for _ in 0..MAX_PLACEMENT_STEPS {
+        let mut target_left: Option<f32> = None;
+        for pane in covered.iter().copied().filter(|pane| overlaps(readout, *pane)) {
+            let left = (pane.left() - MARGIN - readout.width()).max(min_left);
+            if left < readout.left() {
+                target_left = Some(target_left.map_or(left, |best| best.min(left)));
+            }
+        }
+        for nav in nav_bars.iter().copied().filter(|nav| nav.is_finite() && nav.is_positive()) {
+            let expanded = nav.expand(4.0);
+            if readout.intersects(expanded) {
+                let left = (expanded.left() - MARGIN - readout.width()).max(min_left);
+                if left < readout.left() {
+                    target_left = Some(target_left.map_or(left, |best| best.min(left)));
+                }
+            }
+        }
+        let Some(left) = target_left else {
+            break;
+        };
+        readout = readout.translate(vec2(left - readout.left(), 0.0));
+    }
+    readout
+}
+
+/// Place the `size`-sized readout inside `view` near the bottom-right corner without overlapping
+/// any covered pane or expanded navigation bar.
+///
+/// Prefers sliding left beside right-side panes and lifting above intersecting navigation bars,
+/// re-checking covered panes after every lift. If lifting hits a wide pane, tries sliding left
+/// past the navigation bar on the bottom row. Returns `None` when no clear position exists so the
+/// readout never covers a card or navigation bar.
+pub fn place_readout(size: egui::Vec2, view: Rect, covered: &[Rect], nav_bars: &[Rect]) -> Option<Rect> {
+    if !view.is_finite() || !view.is_positive() || !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return None;
+    }
+    let initial = Rect::from_min_size(pos2(view.right() - MARGIN - size.x, view.bottom() - MARGIN - size.y), size);
+    let min_left = view.left() + MARGIN;
+    let min_top = view.top() + MARGIN;
+    if initial.left() < min_left || initial.top() < min_top {
+        return is_clear(initial, covered, nav_bars).then_some(initial);
+    }
+
+    // Pass 1: preserve the preferred bottom-right / lifted-above-nav-bar placement, re-running
+    // `beside_panes` after every lift and stepping above blocking panes when a row is full.
+    let mut candidate = initial;
+    for _ in 0..MAX_PLACEMENT_STEPS {
+        candidate = beside_panes(candidate, view, covered);
+        if is_clear(candidate, covered, nav_bars) {
+            return Some(candidate);
+        }
+        let lifted_nav = above_nav_bars(candidate, view, nav_bars);
+        if lifted_nav.top() < candidate.top() {
+            candidate = Rect::from_min_size(pos2(initial.left(), lifted_nav.top()), size);
+            continue;
+        }
+        let lift_pane_top = covered
+            .iter()
+            .copied()
+            .filter(|pane| pane.is_finite() && pane.is_positive() && pane.top() < candidate.bottom() && pane.bottom() > candidate.top())
+            .map(|pane| pane.top() - MARGIN - size.y)
+            .filter(|&top| top >= min_top && top < candidate.top())
+            .reduce(f32::max);
+        if let Some(top) = lift_pane_top {
+            candidate = Rect::from_min_size(pos2(initial.left(), top), size);
+            continue;
+        }
+        break;
+    }
+
+    // Pass 2: if lifting above a bottom navigation bar ran into a card above it that leaves no
+    // higher slot, try sliding left past the navigation bar on the bottom row instead.
+    let bottom_slid = slide_left_clear(initial, min_left, covered, nav_bars);
+    is_clear(bottom_slid, covered, nav_bars).then_some(bottom_slid)
 }
 
 /// Budget colour for a frame duration: accent at <= 60 FPS, warning up to 30 FPS, error above.
@@ -204,12 +310,11 @@ pub fn paint(
     }
     let ctx = ui.ctx().clone();
     let dt = f64::from(ctx.input(|input| input.unstable_dt));
-    let was_idle = state.idle;
     let counted = state.record(dt);
     if counted {
         state.push(Sample { ms: (dt * 1000.0) as f32 });
     }
-    if counted && !was_idle && state.fps().is_some() {
+    if counted && state.fps().is_some() {
         ctx.request_repaint_after(Duration::from_secs_f64(IDLE_AFTER + 0.1));
     }
     let Some(text) = state.label() else {
@@ -220,8 +325,9 @@ pub fn paint(
     let galley = ui.painter().layout_no_wrap(text.clone(), font.clone(), t.text);
     let widest = ui.painter().layout_no_wrap(WIDEST.to_owned(), font, t.text).size().x;
     let size = vec2(galley.size().x.max(widest), galley.size().y) + vec2(16.0, 8.0);
-    let initial = Rect::from_min_size(pos2(rect.right() - MARGIN - size.x, rect.bottom() - MARGIN - size.y), size);
-    let readout = above_nav_bars(beside_panes(initial, rect, covered), rect, nav_bars);
+    let Some(readout) = place_readout(size, rect, covered, nav_bars) else {
+        return;
+    };
 
     let interactive = ui.is_enabled();
     let order = if interactive { Order::Foreground } else { Order::Middle };
@@ -320,7 +426,7 @@ fn paint_details(ctx: &Context, order: Order, interactive: bool, view: Rect, rea
             };
             paint_row(y, "Viewport", format!("{:.0}×{:.0}", phys.x, phys.y));
             y += row;
-            paint_row(y, "UI time", format!("{:.1} ms", meta.frame_ms));
+            paint_row(y, "Frame CPU", format!("{:.1} ms", meta.frame_cpu_ms));
             y += row;
             paint_row(y, "Renderer", backend.to_owned());
             y += row;
@@ -394,7 +500,7 @@ mod tests {
         let input = egui::RawInput { screen_rect: Some(view), time: Some(time), predicted_dt: dt, ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
             crate::automation::begin(ui.ctx(), true);
-            paint(ui, view, &[], &[], enabled, details, FrameMeta { frame_ms: 4.2, renderer: "Vulkan · Test GPU" }, state);
+            paint(ui, view, &[], &[], enabled, details, FrameMeta { frame_cpu_ms: 4.2, renderer: "Vulkan · Test GPU" }, state);
         });
         output.textures_delta.clear();
         let out_delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
@@ -444,6 +550,12 @@ mod tests {
         assert!(!fr.record(IDLE_AFTER + 0.01));
         assert!(fr.fps().is_none());
         assert_eq!(fr.label().as_deref(), Some("0 FPS"));
+        // First short frame after an idle gap stays provisional on "0 FPS" so a lone
+        // maintenance frame cannot stick on a non-zero FPS readout without waking.
+        assert!(!fr.record(1.0 / 60.0));
+        assert!(fr.fps().is_none());
+        assert_eq!(fr.label().as_deref(), Some("0 FPS"));
+        // A second consecutive short frame confirms resumed activity.
         assert!(fr.record(1.0 / 60.0));
         assert_eq!(fr.label().as_deref(), Some("60 FPS · 16.7 ms"));
     }
@@ -481,17 +593,26 @@ mod tests {
         let (zero_dt_delay, _) = run_frame(&ctx, t1, 0.0, view, true, &mut details, &mut state);
         assert!(zero_dt_delay > Duration::from_secs(3600), "zero-dt pass must not arm a wake, got {zero_dt_delay:?}");
 
-        // Transition to idle, then emit one post-idle maintenance frame (was_idle == true): must stay silent.
+        // Transition to idle, then emit one post-idle maintenance frame: must keep "0 FPS" and stay silent.
         let t2 = t1 + 2.0;
         let (idle_delay, _) = run_frame(&ctx, t2, 2.0, view, true, &mut details, &mut state);
         assert_eq!(state.label().as_deref(), Some("0 FPS"));
         assert!(idle_delay > Duration::from_secs(3600), "idle frame must stay silent, got {idle_delay:?}");
         let t3 = t2 + 0.016;
         let (maint_delay, _) = run_frame(&ctx, t3, 0.016, view, true, &mut details, &mut state);
+        assert_eq!(state.label().as_deref(), Some("0 FPS"), "single post-idle maintenance frame must keep 0 FPS label");
+        assert!(state.fps().is_none(), "single post-idle maintenance frame must stay provisional");
         assert!(maint_delay > Duration::from_secs(3600), "single post-idle frame must not arm a wake, got {maint_delay:?}");
 
-        // A second consecutive active frame means genuine motion and re-arms the single idle check.
+        // A zero-dt pass right after the provisional frame must also stay on "0 FPS" and silent.
+        let (maint_zero_delay, _) = run_frame(&ctx, t3, 0.0, view, true, &mut details, &mut state);
+        assert_eq!(state.label().as_deref(), Some("0 FPS"));
+        assert!(maint_zero_delay > Duration::from_secs(3600), "zero-dt after maintenance frame must stay silent, got {maint_zero_delay:?}");
+
+        // A second consecutive active frame means genuine motion, updates the label, and re-arms the single idle check.
         let (active_delay, _) = run_frame(&ctx, t3 + 0.016, 0.016, view, true, &mut details, &mut state);
+        assert!(state.fps().is_some(), "second consecutive active frame resumes FPS readout");
+        assert_ne!(state.label().as_deref(), Some("0 FPS"));
         assert!(active_delay > Duration::from_secs(1) && active_delay < Duration::from_secs(2), "expected 1.1s wake, got {active_delay:?}");
     }
 
@@ -570,6 +691,66 @@ mod tests {
         let nav = Rect::from_min_max(pos2(800.0, 650.0), pos2(960.0, 690.0));
         let lifted = above_nav_bars(readout, view, &[nav]);
         assert!((lifted.bottom() - (nav.top() - NAV_BAR_GAP)).abs() < 0.01);
+    }
+
+    #[test]
+    fn place_readout_stays_clear_of_cards_above_nav_bars_and_hides_when_fully_blocked() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let size = vec2(168.0, 28.0);
+        let nav = Rect::from_min_max(pos2(800.0, 650.0), pos2(960.0, 690.0));
+
+        // Card sitting directly above the navigation bar (within 34 px): lifting above the bar
+        // would collide with the card, so placement slides left of the card at the lifted row.
+        let card_above_nav = Rect::from_min_max(pos2(760.0, 400.0), pos2(990.0, 635.0));
+        let placed = place_readout(size, view, &[card_above_nav], &[nav]).expect("clear slot beside card above nav");
+        assert!(!placed.intersects(card_above_nav), "readout must not overlap card above nav: {placed:?}");
+        assert!(!placed.intersects(nav.expand(4.0)), "readout must not overlap nav bar: {placed:?}");
+        assert!((placed.bottom() - (nav.top() - NAV_BAR_GAP)).abs() < 0.01);
+        assert!((placed.right() - (card_above_nav.left() - MARGIN)).abs() < 0.01);
+
+        // Full-width card covering everything above the nav bar, while the bottom row to the left
+        // of the nav bar is clear: falls back to sliding left of the nav bar on the bottom row.
+        let full_upper_card = Rect::from_min_max(pos2(0.0, 0.0), pos2(990.0, 635.0));
+        let bottom_fallback = place_readout(size, view, &[full_upper_card], &[nav]).expect("clear slot left of nav");
+        assert!(!bottom_fallback.intersects(full_upper_card));
+        assert!(!bottom_fallback.intersects(nav.expand(4.0)));
+
+        // Full-width card above a full-width nav bar with room higher up: lifts above the card.
+        let wide_card = Rect::from_min_max(pos2(0.0, 400.0), pos2(990.0, 635.0));
+        let wide_nav = Rect::from_min_max(pos2(0.0, 650.0), pos2(990.0, 690.0));
+        let above_card = place_readout(size, view, &[wide_card], &[wide_nav]).expect("clear slot above wide card");
+        assert!(!above_card.intersects(wide_card));
+        assert!(!above_card.intersects(wide_nav.expand(4.0)));
+        assert!((above_card.bottom() - (wide_card.top() - MARGIN)).abs() < 0.01);
+
+        // Full-height left sidebar + partial bottom card + tall right card: lifts above the
+        // partial bottom card rather than getting stuck against the full-height sidebar.
+        let left_sidebar = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 700.0));
+        let bottom_middle = Rect::from_min_max(pos2(200.0, 650.0), pos2(760.0, 690.0));
+        let right_card = Rect::from_min_max(pos2(760.0, 500.0), pos2(990.0, 690.0));
+        let above_bottom = place_readout(size, view, &[left_sidebar, bottom_middle, right_card], &[]).expect("clear slot above bottom_middle");
+        for pane in [left_sidebar, bottom_middle, right_card] {
+            assert!(!above_bottom.intersects(pane), "readout overlapped {pane:?}: {above_bottom:?}");
+        }
+
+        // Completely covered viewport: no clear position exists, so placement returns None and
+        // `paint` omits both the readout and details areas rather than overlapping a card.
+        let full_cover = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 700.0));
+        assert!(place_readout(size, view, &[full_cover], &[nav]).is_none());
+
+        let ctx = Context::default();
+        crate::theme::apply(&ctx, true);
+        let mut state = FrameRate::default();
+        let mut details = true;
+        let t = warm_up(&ctx, view, &mut details, &mut state);
+        let input = egui::RawInput { screen_rect: Some(view), time: Some(t + 1.0 / 60.0), predicted_dt: 1.0 / 60.0, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            crate::automation::begin(ui.ctx(), true);
+            paint(ui, view, &[full_cover], &[nav], true, &mut details, FrameMeta { frame_cpu_ms: 4.2, renderer: "CPU" }, &mut state);
+        });
+        output.textures_delta.clear();
+        let targets = crate::automation::targets(&ctx);
+        assert!(targets.is_empty(), "fully covered viewport must omit readout and details, got {targets:?}");
     }
 
     #[test]

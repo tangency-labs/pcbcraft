@@ -543,8 +543,9 @@ pub struct PcbApp {
     applied: Option<(bool, f32)>,
     /// Smoothed frame-rate state and bounded frame-time history for the bottom-right HUD.
     frame_rate: pcbcraft_chrome::frame_rate::FrameRate,
-    /// Last frame's UI CPU time in milliseconds, read from eframe's frame info.
-    frame_ms: f64,
+    /// Previous frame's total CPU time (UI and rendering, excluding vsync) in milliseconds, read
+    /// from eframe's frame info.
+    frame_cpu_ms: f64,
     /// Cached GPU backend and adapter name for the frame-rate details panel (`"CPU"` fallback).
     renderer_label: String,
     /// Recovery snapshots of unsaved work and the opt-in timed save to the project.
@@ -3483,8 +3484,8 @@ impl PcbApp {
             }
         }
         let renderer = if self.renderer_label.is_empty() { "CPU" } else { self.renderer_label.as_str() };
-        let meta = pcbcraft_chrome::frame_rate::FrameMeta { frame_ms: self.frame_ms, renderer };
-        let interactive = matches!(self.dialog, Dialog::None);
+        let meta = pcbcraft_chrome::frame_rate::FrameMeta { frame_cpu_ms: self.frame_cpu_ms, renderer };
+        let interactive = matches!(self.dialog, Dialog::None) && !self.parts.is_modal();
         ui.add_enabled_ui(interactive, |ui| {
             pcbcraft_chrome::frame_rate::paint(
                 ui,
@@ -3748,7 +3749,7 @@ impl eframe::App for PcbApp {
     /// Draw visible hosts, then release a dismissed native root and
     /// flush changed presentation settings and desktop history without an electrical edit or save.
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
-        self.frame_ms = frame.info().cpu_usage.map_or(0.0, |seconds| f64::from(seconds) * 1000.0);
+        self.frame_cpu_ms = frame.info().cpu_usage.map_or(0.0, |seconds| f64::from(seconds) * 1000.0);
         let before = self.preferences;
         let previous_libraries = self.library_preferences.clone();
         self.frame_inner(ui, !IN_BROWSER);
