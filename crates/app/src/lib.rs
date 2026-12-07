@@ -1466,7 +1466,7 @@ impl PcbApp {
         let entries = self.workspace_entries();
         let tabs: &[&str] = if board { &BOARD_RIBBON_TABS } else { &RIBBON_TABS };
         let has_project = self.session.project().is_some();
-        // Keep Fit beside Search commands when the active tab's commands scroll.
+        // Keep Fit beside Search commands when the active tab's commands fold away.
         let quick = [RibbonTool {
             icon: ToolIcon::Fit,
             label: "Fit",

@@ -5,7 +5,7 @@ use std::{
 };
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
-use pcbcraft_chrome::automation::Target;
+use pcbcraft_chrome::automation::{Folded, Target};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -67,6 +67,8 @@ struct Snapshot {
     pointer_down: bool,
     scale: f32,
     targets: Vec<Target>,
+    /// Named controls folded into a menu, each with the visible control that reveals it.
+    folded: Vec<Folded>,
     authority: Authority,
     canvases: Vec<Canvas>,
     /// Popup, menu, window and tooltip areas painted over the editor background.
@@ -104,6 +106,17 @@ struct Job {
     restore: Modifiers,
     guards: Vec<(String, Pos2)>,
     coordinates: Option<CoordinateGuard>,
+    /// A named click on a folded control, waiting for the paint that shows its menu row.
+    reveal: Option<Reveal>,
+}
+
+/// A click whose target is folded into a collapsed ribbon group or the » menu. The host is
+/// asked to open the menu holding it; the click's frames are built once a paint shows it.
+#[derive(Debug)]
+struct Reveal {
+    handle: String,
+    button: PointerButton,
+    keys: Modifiers,
 }
 
 /// At most one bounded input operation and one completion record per editor session.
@@ -255,7 +268,10 @@ impl Snapshot {
             Point::Position(p) => egui::pos2(p.x, p.y),
             Point::Named(name) => {
                 let mut matches = self.targets.iter().filter(|target| target.name == name.handle);
-                let target = matches.next().ok_or_else(|| format!("No visible UI handle `{}` in this window", name.handle))?;
+                let target = matches.next().ok_or_else(|| match self.folded.iter().find(|folded| folded.name == name.handle) {
+                    Some(folded) => format!("UI handle `{}` is folded; open `{}` or ui.click it to reveal and click it", name.handle, folded.reveal),
+                    None => format!("No visible UI handle `{}` in this window", name.handle),
+                })?;
                 if matches.next().is_some() {
                     return Err(format!("UI handle `{}` is ambiguous", name.handle));
                 }
@@ -465,6 +481,7 @@ impl PcbApp {
         let mut snapshot_authority = authority.clone();
         snapshot_authority.dialog = painted_dialog;
         let targets = pcbcraft_chrome::automation::targets(ctx);
+        let folded = pcbcraft_chrome::automation::folded(ctx, &targets);
         let rect = ctx.content_rect();
         let canvases = self.automation_canvases(host);
         let overlays: Vec<Rect> = ctx.memory(|memory| {
@@ -476,7 +493,12 @@ impl PcbApp {
         });
         let window = self.automation_measure(ctx, host);
         let changed = self.automation.snapshots.get(&host).is_none_or(|s| {
-            s.rect != rect || s.targets != targets || s.authority != snapshot_authority || s.canvases != canvases || s.overlays != overlays
+            s.rect != rect
+                || s.targets != targets
+                || s.folded != folded
+                || s.authority != snapshot_authority
+                || s.canvases != canvases
+                || s.overlays != overlays
         });
         if changed {
             self.automation.next_layout = self.automation.next_layout.saturating_add(1);
@@ -492,6 +514,7 @@ impl PcbApp {
                 pointer_down: ctx.input(|i| i.pointer.any_down()),
                 scale: ctx.pixels_per_point(),
                 targets,
+                folded,
                 authority: snapshot_authority,
                 canvases,
                 overlays,
@@ -503,6 +526,7 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.automation_issue_screenshots(ctx, host);
+        self.automation_revealed(ctx, host);
         if let Some(job) = &mut self.automation.job
             && job.host == host
             && job.issued
@@ -532,6 +556,35 @@ impl PcbApp {
         // A closed window cannot receive its off-window release; its gestures were already cancelled.
         if self.automation.release.is_some_and(|(host, _, _)| !self.views.hosts.contains_key(&host)) {
             self.automation.release = None;
+        }
+    }
+
+    /// Turn a pending folded click into ordinary click frames once this host's latest paint shows
+    /// its target (the menu that holds it is open), so the click then proceeds, and is guarded,
+    /// like any named click. A target that appears disabled or ambiguous cancels the job; one
+    /// that has not appeared yet is waited for, within the job's deadline.
+    fn automation_revealed(&mut self, ctx: &egui::Context, host: HostId) {
+        let Some(job) = self.automation.job.as_mut().filter(|job| job.host == host && !job.issued) else { return };
+        let Some(reveal) = &job.reveal else { return };
+        let Some(snapshot) = self.automation.snapshots.get(&host) else { return };
+        let failure = match snapshot.point(Point::Named(Named { handle: reveal.handle.clone() })) {
+            Ok(pos) => {
+                let press = |pressed| Event::PointerButton { pos, button: reveal.button, pressed, modifiers: reveal.keys };
+                let mut frames = VecDeque::from([vec![Event::PointerMoved(pos)], vec![press(true), press(false)]]);
+                if reveal.keys != job.restore {
+                    frames.push_back(vec![Event::ModifiersChanged(job.restore)]);
+                }
+                job.guards = vec![(reveal.handle.clone(), pos)];
+                job.frames = frames;
+                job.reveal = None;
+                None
+            }
+            Err(error) if snapshot.targets.iter().any(|target| target.name == reveal.handle) => Some(error),
+            Err(_) => None,
+        };
+        ctx.request_repaint_after(Duration::from_millis(16));
+        if let Some(error) = failure {
+            self.automation_stop(&error);
         }
     }
 
@@ -596,7 +649,15 @@ impl PcbApp {
                 "x":t.rect.center().x,"y":t.rect.center().y,"rect":[t.rect.min.x,t.rect.min.y,t.rect.width(),t.rect.height()]})
                 })
                 .collect::<Vec<_>>();
-            return Ok(json!({"schema":SCHEMA,"window":host.0,"layout":snapshot.layout,"focused":snapshot.focused,"handles":targets}));
+            let folded = snapshot
+                .folded
+                .iter()
+                .filter(|f| f.name.starts_with(&query.prefix))
+                .map(|f| json!({"name":f.name,"enabled":f.enabled,"reveal":f.reveal}))
+                .collect::<Vec<_>>();
+            return Ok(
+                json!({"schema":SCHEMA,"window":host.0,"layout":snapshot.layout,"focused":snapshot.focused,"handles":targets,"folded":folded}),
+            );
         }
         let name = id.strip_prefix("ui.").ok_or("Unknown UI command")?;
         let mut object = params.as_object().ok_or("UI input takes an object")?.clone();
@@ -629,6 +690,30 @@ impl PcbApp {
         if self.files.busy() {
             return Err("Wait for the current file operation before sending UI input".into());
         }
+        if let Some(reveal) = action.folded_click(snapshot)? {
+            self.automation.next_ticket = self.automation.next_ticket.checked_add(1).ok_or("UI ticket limit reached")?;
+            let ticket = self.automation.next_ticket;
+            pcbcraft_chrome::automation::request_reveal(ctx, viewport(host), &reveal.handle);
+            self.automation.job = Some(Job {
+                ticket,
+                host,
+                owner: None,
+                authority: snapshot.authority.clone(),
+                deadline: Instant::now() + Duration::from_secs(5),
+                frames: VecDeque::new(),
+                modifiers: reveal.keys,
+                issued: false,
+                held: None,
+                rect: snapshot.rect,
+                scale: snapshot.scale,
+                restore: snapshot.modifiers,
+                guards: Vec::new(),
+                coordinates: None,
+                reveal: Some(reveal),
+            });
+            ctx.request_repaint_of(viewport(host));
+            return Ok(json!({"schema":SCHEMA,"ticket":ticket,"state":"queued"}));
+        }
         let guards = action.guards(snapshot)?;
         let coordinates =
             action.coordinate_press().then(|| CoordinateGuard { canvases: snapshot.canvases.clone(), overlays: snapshot.overlays.clone() });
@@ -650,6 +735,7 @@ impl PcbApp {
             restore: snapshot.modifiers,
             guards,
             coordinates,
+            reveal: None,
         });
         ctx.request_repaint_of(viewport(host));
         Ok(json!({"schema":SCHEMA,"ticket":ticket,"state":"queued"}))
@@ -857,6 +943,24 @@ impl Action {
         }
     }
 
+    /// A named click whose target is not visible but folded into a menu: the click to queue
+    /// once that menu is revealed. Disabled folded targets are refused as visible ones are.
+    fn folded_click(&self, snapshot: &Snapshot) -> Result<Option<Reveal>, String> {
+        let Self::Click { target: Point::Named(name), button, modifiers } = self else { return Ok(None) };
+        if snapshot.targets.iter().any(|target| target.name == name.handle) {
+            return Ok(None);
+        }
+        let mut matches = snapshot.folded.iter().filter(|folded| folded.name == name.handle);
+        let Some(folded) = matches.next() else { return Ok(None) };
+        if matches.next().is_some() {
+            return Err(format!("UI handle `{}` is ambiguous", name.handle));
+        }
+        if !folded.enabled {
+            return Err(format!("UI handle `{}` is disabled", name.handle));
+        }
+        Ok(Some(Reveal { handle: name.handle.clone(), button: button.egui(), keys: modifiers.egui() }))
+    }
+
     /// Preserve named destinations across hover/layout transitions before a button event.
     fn guards(&self, snapshot: &Snapshot) -> Result<Vec<(String, Pos2)>, String> {
         let points = match self {
@@ -983,7 +1087,7 @@ pub(super) fn catalog() -> Vec<Value> {
     [
         ("inspect","Inspect queued UI input",json!({}),vec![]),
         ("cancel","Cancel queued UI input",json!({}),vec![]),
-        ("handles","List visible named controls in one window",json!({"window":{"type":"integer"},"prefix":{"type":"string"}}),vec!["window"]),
+        ("handles","List visible and folded named controls in one window",json!({"window":{"type":"integer"},"prefix":{"type":"string"}}),vec!["window"]),
         ("at","Locate one unique enabled control",json!({"window":{"type":"integer"},"handle":{"type":"string"}}),vec!["window","handle"]),
         ("window","Measure one native window",json!({"window":{"type":"integer"}}),vec!["window"]),
         ("resize","Request a native window's client size",json!({"window":{"type":"integer"},"width":{"type":"number"},"height":{"type":"number"}}),vec!["window","width","height"]),

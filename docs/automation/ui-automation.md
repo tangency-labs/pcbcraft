@@ -62,6 +62,32 @@ assuming every visible widget has one. Closed popups and scrolled-out controls
 are absent. Fully covered targets are excluded, and disabled targets remain
 inspectable but cannot be selected by name.
 
+### Folded ribbon commands
+
+The ribbon fits its commands to the window's width. On a narrow window a group
+can show fewer buttons, collapse to a single button, or move into the **»**
+menu at the end of the row. A command keeps its name, such as
+`toolbar:Board:Pour copper`, in every layout. While it has no button on the
+row, `ui.handles` lists it under `folded` rather than `handles`, with its
+enabled state and the visible control that reveals it:
+
+```json
+{"handles":[…],"folded":[{"name":"toolbar:Board:Pour copper","enabled":true,"reveal":"toolbar:Board:menu"}]}
+```
+
+`reveal` is the group's caption (`toolbar:GROUP:menu`) or, for a group in the
+**»** menu, `toolbar:more`. A collapsed group's button is
+`toolbar:GROUP:collapsed`; it opens the same drop-down as the caption.
+
+`ui.click` on a folded name reveals and clicks it in one operation: the editor
+opens the group's drop-down (for a group in **»**, the drop-down opens at the
+**»** button) and then clicks the command's row once a paint shows it. The
+operation completes like any other click, so poll `ui.inspect` once. A folded
+command that is disabled is refused, as a disabled button is. `ui.at` and the
+other input commands do not reveal; their error names the control to open
+first. While a drop-down or the **»** flyout is open, its rows carry the
+command's own name as well as `toolbar:GROUP:menu:ACTION`.
+
 `ui.at` takes `window` and `handle`, returning the enabled target's `x`, `y` and
 `layout`. Missing or duplicate names produce errors. Identical names in separate
 windows are independent; duplicate names within one window are ambiguous.
@@ -153,9 +179,10 @@ as manual input.
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `toolbar:Board:menu:Pour copper`.
 Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows.
+On a narrow window, `toolbar:Board:Pour copper` may be
+[folded](#folded-ribbon-commands); clicking that name still runs it.
 Open `toolbar:workspace` to discover workspace rows by workspace ID,
-including beside and window actions where offered. Use `toolbar:commands`
-as the scroll target when a narrow ribbon clips the commands.
+including beside and window actions where offered.
 
 Canvas context menus use `canvas_menu:VIEW_ID:CONTEXT:ACTION`. Open the
 menu with a right click on a projected point or the canvas. Contexts include

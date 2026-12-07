@@ -1,0 +1,578 @@
+//! The adaptive ribbon command row: a thin adapter over the pinned toolkit's `ribbon::show`,
+//! which fits every group of a tab to the room there is (`ribbon::fit`): buttons narrow, groups
+//! hand their last buttons to their drop-down and collapse to one button, and the last groups
+//! move into the » menu. Nothing scrolls, nothing is dropped, and command order is kept.
+//!
+//! Hosts keep writing a tab's commands as ordinary immediate-mode calls
+//! ([`super::ribbon_group`], [`super::ribbon_control`], [`super::ribbon_separator`]). The
+//! toolkit has to see every group before it draws one, so [`super::ribbon_with_controls`] runs
+//! that host code twice in the same frame: [`collect`] only records the groups, [`show`] draws
+//! the fitted row with their drop-downs, and [`dispatch`] answers each group call with what was
+//! chosen on it. Command state and handling stay with the host.
+//!
+//! Each command keeps its live MCP name (`toolbar:GROUP:LABEL`) in every layout: on its button,
+//! or on its row while the group's drop-down or the » menu is open. While it is folded away it
+//! is published as folded, with the visible control that reveals it
+//! ([`crate::automation::publish_folded`]); a named click asks the row to open that drop-down
+//! ([`crate::automation::request_reveal`]) and then clicks the row.
+
+use std::cell::RefCell;
+
+use egui::{Align, Layout, Rect, Response, Role, Ui, UiBuilder, WidgetInfo, pos2, vec2};
+use solidcraft_ui_kit::ribbon as shared;
+
+use super::{RIBBON_TOOL_ICON, RibbonTool, ToolIcon, paint_icon};
+use crate::{Tokens, menu::CheckKind};
+
+/// The live MCP name of the » button that holds the groups with no room on the row.
+pub const MORE_TARGET: &str = "toolbar:more";
+
+/// An owned copy of a [`RibbonTool`], kept from the collecting pass to the dispatching pass.
+struct Tool {
+    icon: ToolIcon,
+    label: String,
+    description: String,
+    shortcut: String,
+    enabled: bool,
+    active: bool,
+    menu_check: Option<CheckKind>,
+}
+
+impl Tool {
+    fn new(tool: &RibbonTool<'_>) -> Self {
+        Self {
+            icon: tool.icon,
+            label: tool.label.to_owned(),
+            description: tool.description.to_owned(),
+            shortcut: tool.shortcut.to_owned(),
+            enabled: tool.enabled,
+            active: tool.active,
+            menu_check: tool.menu_check,
+        }
+    }
+}
+
+/// One group as the host described it this frame.
+pub(super) struct Entry {
+    title: String,
+    /// Its buttons first, then the entries listed only in its drop-down.
+    tools: Vec<Tool>,
+    buttons: usize,
+    /// An inline control of this width ([`super::ribbon_control`]) in place of buttons.
+    control: Option<f32>,
+}
+
+impl Entry {
+    /// A group of buttons and drop-down-only entries.
+    fn group(title: &str, tools: &[RibbonTool<'_>], menu: &[RibbonTool<'_>]) -> Self {
+        Self { title: title.to_owned(), tools: tools.iter().chain(menu).map(Tool::new).collect(), buttons: tools.len(), control: None }
+    }
+
+    /// The live MCP name of command `index`, the same on its button and its menu rows.
+    fn target(&self, index: usize) -> Option<String> {
+        self.tools.get(index).map(|tool| format!("toolbar:{}:{}", self.title, tool.label))
+    }
+}
+
+/// Where a group's drop-down opens, and whether this frame opens, closes or toggles it.
+#[derive(Clone, Copy)]
+struct Menu {
+    id: egui::Id,
+    anchor: Rect,
+    layer: egui::LayerId,
+    /// The control that opens it, for the shared menu keyboard handling.
+    widget: Option<egui::Id>,
+    command: Option<egui::containers::SetOpenCommand>,
+}
+
+/// What the row made of one group this frame, handed back to the host's call for it.
+#[derive(Default)]
+pub(super) struct Placed {
+    title: String,
+    /// The command chosen on its button, drop-down or » row.
+    picked: Option<usize>,
+    /// The buttons drawn, by command index, for host-owned popups attached to them.
+    buttons: Vec<(usize, Response)>,
+    /// Where an inline control is drawn on the row.
+    control: Option<Rect>,
+    /// A folded inline control's drop-down.
+    menu: Option<Menu>,
+}
+
+/// The pass a host's group call belongs to.
+enum Phase {
+    Collect(Vec<Entry>),
+    Dispatch { placed: Vec<Placed>, next: usize },
+}
+
+thread_local! {
+    /// The command row being fitted on this thread. Ribbons do not nest, and each pass restores
+    /// what it replaced, so a group drawn outside a ribbon is never captured.
+    static PHASE: RefCell<Option<Phase>> = const { RefCell::new(None) };
+}
+
+/// What a host's group call should do in the current pass.
+pub(super) enum Hosted {
+    /// No fitted row is being drawn: draw the group on its own.
+    Unmanaged,
+    /// The group was recorded; draw nothing and report no choice yet.
+    Collected,
+    /// The row was drawn: the choice made on this group and its drawn buttons.
+    Dispatched(Option<usize>, Vec<(usize, Response)>),
+}
+
+/// Whether host calls are being collected or dispatched for a fitted row, in which case
+/// separators are the toolkit's and the host draws none of its own.
+pub(super) fn active() -> bool {
+    PHASE.with(|phase| phase.borrow().is_some())
+}
+
+/// Record a group in the collecting pass, or answer it in the dispatching pass. A dispatched
+/// group whose title no longer matches the recorded one (the host changed its groups between
+/// the passes) reports no choice rather than another group's.
+pub(super) fn group(title: &str, tools: &[RibbonTool<'_>], menu: &[RibbonTool<'_>]) -> Hosted {
+    PHASE.with(|phase| match &mut *phase.borrow_mut() {
+        None => Hosted::Unmanaged,
+        Some(Phase::Collect(entries)) => {
+            entries.push(Entry::group(title, tools, menu));
+            Hosted::Collected
+        }
+        Some(Phase::Dispatch { placed, next }) => {
+            let slot = placed.get_mut(*next);
+            *next += 1;
+            match slot {
+                Some(slot) if slot.title == title => Hosted::Dispatched(slot.picked.take(), std::mem::take(&mut slot.buttons)),
+                _ => Hosted::Dispatched(None, Vec::new()),
+            }
+        }
+    })
+}
+
+/// Record an inline control in the collecting pass, or draw it in the dispatching pass: in its
+/// slot on the row, or in its drop-down while its group is collapsed or in the » menu. Returns
+/// false when no fitted row is being drawn, so the caller draws it inline as before.
+pub(super) fn control(ui: &mut Ui, title: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+    enum Step {
+        Unmanaged,
+        Collected,
+        Slot(Option<Rect>, Option<Menu>),
+    }
+    let step = PHASE.with(|phase| match &mut *phase.borrow_mut() {
+        None => Step::Unmanaged,
+        Some(Phase::Collect(entries)) => {
+            entries.push(Entry { title: title.to_owned(), tools: Vec::new(), buttons: 0, control: Some(width) });
+            Step::Collected
+        }
+        Some(Phase::Dispatch { placed, next }) => {
+            let slot = placed.get(*next).filter(|slot| slot.title == title).map(|slot| (slot.control, slot.menu));
+            *next += 1;
+            let (control, menu) = slot.unwrap_or((None, None));
+            Step::Slot(control, menu)
+        }
+    });
+    match step {
+        Step::Unmanaged => false,
+        Step::Collected => true,
+        Step::Slot(Some(slot), _) => {
+            let t = Tokens::get();
+            let body =
+                Rect::from_min_size(slot.min + vec2(t.space_6, t.space_6), vec2((slot.width() - t.space_12).max(0.0), slot.height() - t.space_8));
+            let mut control_ui = ui.new_child(UiBuilder::new().id_salt(("ribbon_control", title)).max_rect(body));
+            add(&mut control_ui);
+            true
+        }
+        Step::Slot(None, Some(menu)) => {
+            group_menu(ui.ctx(), menu, |ui| {
+                ui.set_min_width(width);
+                add(ui)
+            });
+            true
+        }
+        Step::Slot(None, None) => true,
+    }
+}
+
+/// Run the host's commands without drawing them, recording each group they describe.
+pub(super) fn collect(ui: &mut Ui, host: impl FnOnce(&mut Ui)) -> Vec<Entry> {
+    let previous = PHASE.with(|phase| phase.replace(Some(Phase::Collect(Vec::new()))));
+    let mut scratch = ui.new_child(UiBuilder::new().id_salt("ribbon_collect").max_rect(ui.max_rect()).invisible());
+    host(&mut scratch);
+    match PHASE.with(|phase| phase.replace(previous)) {
+        Some(Phase::Collect(entries)) => entries,
+        _ => Vec::new(),
+    }
+}
+
+/// Run the host's commands again, answering each group call with what [`show`] recorded for
+/// it. Inline controls draw into `ui` at the places the row gave them; nothing is allocated.
+pub(super) fn dispatch(ui: &mut Ui, placed: Vec<Placed>, host: impl FnOnce(&mut Ui)) {
+    let previous = PHASE.with(|phase| phase.replace(Some(Phase::Dispatch { placed, next: 0 })));
+    let mut host_ui = ui.new_child(UiBuilder::new().id_salt("ribbon_dispatch").max_rect(ui.max_rect()));
+    host(&mut host_ui);
+    PHASE.with(|phase| phase.replace(previous));
+}
+
+/// Draw one group outside a fitted row, at its natural width, for a caller that is not
+/// inside [`super::ribbon_with_controls`]. Returns the choice and the drawn buttons.
+pub(super) fn standalone(ui: &mut Ui, title: &str, tools: &[RibbonTool<'_>], menu: &[RibbonTool<'_>]) -> (Option<usize>, Vec<(usize, Response)>) {
+    let entry = Entry::group(title, tools, menu);
+    let width = shared::panel_width(&sizes(ui.painter(), &entry).iter().map(|size| size.width).collect::<Vec<_>>()) + shared::PANEL_GAP + 4.0;
+    let (_, rect) = ui.allocate_space(vec2(width, shared::GROUP_HEIGHT));
+    let mut placed = show(ui, &[entry], rect);
+    placed.pop().map_or((None, Vec::new()), |placed| (placed.picked, placed.buttons))
+}
+
+/// The toolkit sizes of a group's buttons: each measured from its label, never narrower than
+/// its share of the group's caption and caret, so the caption stays inside its group. An
+/// inline control keeps its fixed width.
+fn sizes(painter: &egui::Painter, entry: &Entry) -> Vec<shared::ButtonSize> {
+    if let Some(width) = entry.control {
+        return vec![shared::ButtonSize { width, min_width: width }];
+    }
+    let shown = entry.tools.get(..entry.buttons).unwrap_or_default();
+    let caption_font = egui::FontId::proportional(solidcraft_theme::Tokens::get().font_caption);
+    let caption = painter.layout_no_wrap(entry.title.clone(), caption_font, egui::Color32::WHITE).size().x + 24.0;
+    let gaps = shown.len().saturating_sub(1) as f32 * shared::BUTTON_GAP;
+    let share = (caption - 8.0 - gaps) / shown.len().max(1) as f32;
+    shown
+        .iter()
+        .map(|tool| {
+            let width = shared::button_width(painter, &tool.label).max(share);
+            shared::ButtonSize { width, min_width: shared::BUTTON_MIN_WIDTH.max(share).min(width) }
+        })
+        .collect()
+}
+
+/// The registry names the toolkit publishes the row's parts under; PCBcraft's live MCP names
+/// are published separately by this adapter.
+struct Names {
+    button: String,
+    button_rect: String,
+    split: String,
+    collapsed: String,
+    section: String,
+    section_target: String,
+    group: String,
+    running: String,
+    reveal: String,
+    more: String,
+    more_row: String,
+    collapsed_count: String,
+    more_count: String,
+    trimmed_count: String,
+    drag: String,
+    drag_remove: String,
+}
+
+impl Names {
+    fn new() -> Self {
+        let name = |part: &str| format!("pcbcraft:ribbon:{part}:");
+        Self {
+            button: name("button"),
+            button_rect: name("button_rect"),
+            split: name("split"),
+            collapsed: name("collapsed"),
+            section: name("section"),
+            section_target: name("section_target"),
+            group: name("group"),
+            running: name("running"),
+            reveal: name("reveal"),
+            more: name("more"),
+            more_row: name("more_row"),
+            collapsed_count: name("collapsed_count"),
+            more_count: name("more_count"),
+            trimmed_count: name("trimmed_count"),
+            drag: name("drag"),
+            drag_remove: name("drag_remove"),
+        }
+    }
+}
+
+/// The popup id of a group's drop-down: stable across layouts, so a drop-down opened from the
+/// group's caption, its collapsed button or the » menu is the same menu.
+fn menu_id(title: &str) -> egui::Id {
+    egui::Id::new(("pcbcraft.ribbon.menu", title))
+}
+
+/// Fit and draw the collected groups in `rect` with the toolkit, draw the open drop-downs,
+/// publish live MCP targets (visible and folded) and record each group's choice.
+///
+/// A group's caption opens its drop-down, listing every command with its glyph, shortcut and
+/// check state; a collapsed group's button opens the same drop-down. Groups in the » menu list
+/// their commands in its flyouts; an inline control there opens its own drop-down at ». A
+/// pending reveal request for a folded command opens the drop-down that holds it.
+pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
+    let t = Tokens::get();
+    let ctx = ui.ctx().clone();
+    let names = Names::new();
+    let ids: Vec<Vec<String>> = entries
+        .iter()
+        .map(|entry| {
+            if entry.control.is_some() {
+                vec![format!("{}:control", entry.title)]
+            } else {
+                entry.tools.iter().map(|tool| format!("{}:{}", entry.title, tool.label)).collect()
+            }
+        })
+        .collect();
+    let widths: Vec<Vec<shared::ButtonSize>> = entries.iter().map(|entry| sizes(ui.painter(), entry)).collect();
+    let groups = entries
+        .iter()
+        .zip(&ids)
+        .zip(&widths)
+        .map(|((entry, ids), widths)| {
+            let buttons: Vec<shared::Button<'_>> = if entry.control.is_some() {
+                ids.iter().zip(widths).map(|(id, size)| button(id, "", &entry.title, *size, true, false, true)).collect()
+            } else {
+                entry
+                    .tools
+                    .iter()
+                    .zip(ids)
+                    .zip(widths)
+                    .map(|((tool, id), size)| button(id, &tool.label, &tool.description, *size, tool.enabled, tool.active, false))
+                    .collect()
+            };
+            shared::Group {
+                key: &entry.title,
+                name: &entry.title,
+                label: &entry.title,
+                tip: &entry.title,
+                buttons,
+                cells: Vec::new(),
+                commands: ids.iter().map(String::as_str).collect(),
+                icon: None,
+                enabled: true,
+                open: egui::Popup::is_id_open(&ctx, menu_id(&entry.title)),
+                running: None,
+                more: Vec::new(),
+            }
+        })
+        .collect();
+    let button_prefixes = [names.button.as_str()];
+    let row = shared::Row {
+        groups,
+        labels: true,
+        accent: solidcraft_theme::TabAccent::current(&ctx),
+        exit: false,
+        reveal: None,
+        more_tip: "More commands",
+        handles: shared::Handles {
+            button: &button_prefixes,
+            button_rect: &names.button_rect,
+            split: &names.split,
+            cell: &[],
+            collapsed: &names.collapsed,
+            section: &names.section,
+            section_target: &names.section_target,
+            group: &names.group,
+            running: &names.running,
+            reveal: &names.reveal,
+            more: &names.more,
+            more_row: &names.more_row,
+            collapsed_count: &names.collapsed_count,
+            more_count: &names.more_count,
+            trimmed_count: &names.trimmed_count,
+            drag: &names.drag,
+            drag_remove: &names.drag_remove,
+        },
+    };
+    let mut row_ui = ui.new_child(UiBuilder::new().id_salt("ribbon_row").max_rect(rect).layout(Layout::left_to_right(Align::Min)));
+    row_ui.set_clip_rect(ui.clip_rect().intersect(rect));
+    let mut flyout_picks: Vec<Option<usize>> = entries.iter().map(|_| None).collect();
+    let mut open_at_more = None;
+    let mut more_rows = |ui: &mut Ui, index: usize| {
+        let Some(entry) = entries.get(index) else { return false };
+        if entry.control.is_some() {
+            let label = format!("{}…", entry.title);
+            let handle = format!("toolbar:{}:menu", entry.title);
+            if crate::MenuItem::new(&label).named(&handle).show(ui) {
+                open_at_more = Some(index);
+            }
+        } else if let Some(picked) = menu_rows(ui, entry, &[]) {
+            flyout_picks[index] = Some(picked);
+        }
+        true
+    };
+    let out = shared::show(&mut row_ui, &row, rect, &mut more_rows);
+    let mut placed: Vec<Placed> = entries.iter().map(|entry| Placed { title: entry.title.clone(), ..Placed::default() }).collect();
+    let mut drawn: Vec<Vec<bool>> = entries.iter().map(|entry| vec![false; entry.tools.len()]).collect();
+    for button in out.buttons {
+        let (Some(entry), Some(slot)) = (entries.get(button.group), placed.get_mut(button.group)) else { continue };
+        if entry.control.is_some() {
+            slot.control = Some(button.whole);
+            continue;
+        }
+        let Some(tool) = entry.tools.get(button.index).filter(|_| !button.cell) else {
+            continue;
+        };
+        if let Some(seen) = drawn.get_mut(button.group).and_then(|group| group.get_mut(button.index)) {
+            *seen = true;
+        }
+        crate::automation::publish_enabled(&row_ui, &button.response, format!("toolbar:{}:{}", entry.title, tool.label), tool.enabled);
+        paint_icon(row_ui.painter(), tool.icon, pos2(button.whole.center().x, button.whole.top() + 16.0), RIBBON_TOOL_ICON, t, tool.enabled);
+        button.response.widget_info(|| WidgetInfo::selected(Role::Button, tool.enabled && row_ui.is_enabled(), tool.active, &tool.description));
+        let response = button.response.on_hover_text(tool.description.as_str());
+        slot.buttons.push((button.index, response));
+    }
+    let mut toggled = Vec::new();
+    for action in &out.actions {
+        match action {
+            shared::Action::Run { id, .. } => {
+                if let Some((group, index)) = ids.iter().enumerate().find_map(|(g, ids)| ids.iter().position(|known| known == id).map(|i| (g, i)))
+                    && entries.get(group).is_some_and(|entry| entry.control.is_none())
+                    && let Some(slot) = placed.get_mut(group)
+                {
+                    slot.picked = Some(index);
+                }
+            }
+            shared::Action::Section { group } | shared::Action::Open { group } => toggled.push(*group),
+            _ => {}
+        }
+    }
+    for (slot, picked) in placed.iter_mut().zip(flyout_picks) {
+        slot.picked = slot.picked.or(picked);
+    }
+    let more_rect = solidcraft_ui_registry::rect_of(&names.more).filter(|_| out.groups.len() < entries.len());
+    if let Some(more) = more_rect {
+        crate::automation::layer_region(&ctx, row_ui.layer_id(), MORE_TARGET, more.intersect(row_ui.clip_rect()), row_ui.is_enabled());
+    }
+    let reveal = crate::automation::take_reveal(&ctx);
+    let mut menus: Vec<Option<Menu>> = entries.iter().map(|_| None).collect();
+    for group in &out.groups {
+        let Some(entry) = entries.get(group.group) else { continue };
+        let response = &group.label_response;
+        crate::automation::publish(&row_ui, response, format!("toolbar:{}:menu", entry.title));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, row_ui.is_enabled(), format!("{} menu", entry.title)));
+        if group.collapsed
+            && let Some(collapsed) = ctx.read_response(row_ui.scope_id().with(("panel_free", entry.title.as_str())))
+        {
+            crate::automation::publish(&row_ui, &collapsed, format!("toolbar:{}:collapsed", entry.title));
+            collapsed.widget_info(|| WidgetInfo::labeled(Role::Button, row_ui.is_enabled(), format!("{} commands", entry.title)));
+            if let Some(tool) = entry.tools.first() {
+                paint_icon(row_ui.painter(), tool.icon, collapsed.rect.center() - vec2(0.0, 3.0), RIBBON_TOOL_ICON, t, true);
+            }
+        }
+        if let Some(menu) = menus.get_mut(group.group) {
+            *menu = Some(Menu { id: menu_id(&entry.title), anchor: group.label, layer: response.layer_id, widget: Some(response.id), command: None });
+        }
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(slot) = placed.get_mut(index) else { continue };
+        let folded = |tool: usize| !drawn.get(index).and_then(|group| group.get(tool)).copied().unwrap_or(false);
+        let on_row = menus.get(index).is_some_and(Option::is_some);
+        let Some(mut menu) =
+            menus.get(index).copied().flatten().or_else(|| {
+                more_rect.map(|anchor| Menu { id: menu_id(&entry.title), anchor, layer: row_ui.layer_id(), widget: None, command: None })
+            })
+        else {
+            continue;
+        };
+        let revealed =
+            reveal.as_deref().is_some_and(|name| (0..entry.tools.len()).any(|tool| folded(tool) && entry.target(tool).as_deref() == Some(name)));
+        menu.command = if revealed || open_at_more == Some(index) {
+            Some(egui::containers::SetOpenCommand::Bool(true))
+        } else if toggled.contains(&index) {
+            Some(egui::containers::SetOpenCommand::Toggle)
+        } else {
+            None
+        };
+        if entry.control.is_some() {
+            // An inline control on the row is its own editor; folded away, its drop-down shows it.
+            slot.menu = slot.control.is_none().then_some(menu);
+            continue;
+        }
+        let via = if on_row { format!("toolbar:{}:menu", entry.title) } else { MORE_TARGET.to_owned() };
+        for (tool_index, tool) in entry.tools.iter().enumerate() {
+            if folded(tool_index)
+                && let Some(name) = entry.target(tool_index)
+            {
+                crate::automation::publish_folded(&row_ui, name, via.as_str(), tool.enabled);
+            }
+        }
+        let shown = drawn.get(index).map_or(&[][..], Vec::as_slice);
+        if let Some(Some(picked)) = group_menu(&ctx, menu, |ui| menu_rows(ui, entry, shown)) {
+            slot.picked = Some(picked);
+        }
+    }
+    placed
+}
+
+/// One toolkit button for a command (or an inline control's slot, which the host paints).
+fn button<'a>(
+    id: &'a str,
+    label: &'a str,
+    name: &'a str,
+    size: shared::ButtonSize,
+    enabled: bool,
+    pressed: bool,
+    control: bool,
+) -> shared::Button<'a> {
+    shared::Button {
+        id,
+        run: id,
+        label,
+        name,
+        icon: crate::ribbon_icons::HOST_PAINTED,
+        size,
+        enabled,
+        planned: false,
+        pressed,
+        exit: false,
+        split: None,
+        app_paints: control,
+        covers: &[],
+    }
+}
+
+/// Show a group's drop-down with the shared menu surface, anchored below its caption (or the »
+/// button), with the shared keyboard handling, Escape and click-outside dismissal.
+fn group_menu<R>(ctx: &egui::Context, menu: Menu, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let t = Tokens::get();
+    let popup = egui::Popup::new(menu.id, ctx.clone(), menu.anchor, menu.layer)
+        .kind(egui::containers::PopupKind::Menu)
+        .layout(Layout::top_down_justified(Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .gap(0.0)
+        .frame(crate::menu::frame())
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .open_memory(menu.command);
+    let popup = match menu.widget {
+        Some(widget) => popup.anchor_widget(widget),
+        None => popup,
+    };
+    popup
+        .show(|ui| {
+            ui.set_min_width(t.control_height * 7.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui)
+        })
+        .map(|response| response.inner)
+}
+
+/// List a group's commands as menu rows: its buttons, a separator, then its drop-down-only
+/// entries, each with its glyph, shortcut and check state. Each row is published as
+/// `toolbar:GROUP:menu:LABEL`; a row whose command has no button on the row (`shown` is false
+/// for it) also carries the command's own name, `toolbar:GROUP:LABEL`. Returns the row clicked.
+fn menu_rows(ui: &mut Ui, entry: &Entry, shown: &[bool]) -> Option<usize> {
+    let mut picked = None;
+    for (index, tool) in entry.tools.iter().enumerate() {
+        if index == entry.buttons && index > 0 {
+            ui.separator();
+        }
+        let handle = format!("toolbar:{}:menu:{}", entry.title, tool.label);
+        let mut item = crate::MenuItem::new(&tool.label).named(&handle).tool_icon(tool.icon).shortcut(&tool.shortcut).enabled(tool.enabled);
+        if let Some(kind) = tool.menu_check {
+            item = item.with_check(kind, tool.active);
+        }
+        let response = item.show_response(ui);
+        if !shown.get(index).copied().unwrap_or(false)
+            && let Some(name) = entry.target(index)
+        {
+            crate::automation::publish_enabled(ui, &response, name, tool.enabled);
+        }
+        if response.clicked() {
+            picked = Some(index);
+        }
+    }
+    picked
+}

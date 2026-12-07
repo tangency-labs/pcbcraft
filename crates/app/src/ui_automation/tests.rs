@@ -6,6 +6,7 @@ use egui_kittest::{Harness, kittest::Queryable};
 mod native;
 #[cfg(target_os = "linux")]
 mod native_detached;
+mod ribbon_fit;
 mod screenshot;
 mod window_size;
 

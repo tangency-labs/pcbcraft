@@ -211,7 +211,7 @@ const SHEET_EXTRAS: &[ToolSpec] =
 const SHEET_GROUPS: &[Group] = &[Group { title: "Sheets", tools: SHEETS, extras: SHEET_EXTRAS }];
 
 impl Action {
-    /// Keep future controls visible on wide ribbons but out of compact promoted rows.
+    /// Planned controls stay visible but disabled until they are implemented.
     fn implemented(self) -> bool {
         matches!(
             self,
@@ -348,7 +348,8 @@ impl Action {
 
 impl PcbApp {
     /// Render the ported group definitions with the upstream chrome and command authority.
-    /// Compact ribbons retain working controls; planned tools remain in caption menus.
+    /// Every group keeps its buttons in the same order at every width; the fitted ribbon row
+    /// moves trailing buttons into the group's menu when there is no room for them.
     pub(super) fn ported_ribbon_tab(&mut self, ui: &mut egui::Ui, slot: usize) {
         let groups = match slot {
             2 => ANALYZE,
@@ -356,14 +357,12 @@ impl PcbApp {
             4 => SHEET_GROUPS,
             _ => CAPTURE,
         };
-        let compact = workspace::ribbon_is_compact(ui);
         for (index, group) in groups.iter().enumerate() {
             if index > 0 {
                 workspace::ribbon_separator(ui);
             }
-            let promoted: Vec<_> = group.tools.iter().copied().filter(|t| !compact || t.action.implemented()).collect();
-            let extra: Vec<_> =
-                group.tools.iter().copied().filter(|t| compact && !t.action.implemented()).chain(group.extras.iter().copied()).collect();
+            let promoted = group.tools;
+            let extra = group.extras;
             let render = |t: &ToolSpec| RibbonTool {
                 icon: t.icon,
                 label: t.label,
@@ -376,7 +375,7 @@ impl PcbApp {
             let tools: Vec<_> = promoted.iter().map(render).collect();
             let menu: Vec<_> = extra.iter().map(render).collect();
             if let Some(picked) = workspace::ribbon_group_with_menu(ui, group.title, &tools, &menu)
-                && let Some(tool) = promoted.iter().chain(&extra).nth(picked)
+                && let Some(tool) = promoted.iter().chain(extra).nth(picked)
             {
                 self.ribbon_action(ui.ctx(), tool.action);
             }
