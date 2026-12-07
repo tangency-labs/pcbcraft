@@ -196,9 +196,18 @@ fn dry_runs_and_refusals_keep_revision_and_history() {
     s.apply("edit.redo", &json!({})).unwrap();
     let redone = state(&s);
     assert_eq!((redone.1, redone.2, &redone.3), (before.1, 0, &before.3), "the refusal kept the Redo step");
+    // An unrelated edit, undone, leaves the run in place with one Redo step to keep or clear.
+    let x_nm = (a.x_nm + b.x_nm) / 2;
+    let spur = [Point { x_nm, y_nm: a.y_nm + 150_000 }, Point { x_nm, y_nm: a.y_nm + 1_000_000 }];
+    s.apply(ADD_TRACKS, &json!({"layer":copper_layers(&s)[0],"width_nm":100_000,"points":spur,"expected_revision":s.revision()})).unwrap();
+    s.apply("edit.undo", &json!({})).unwrap();
+    let pending = state(&s);
+    assert_eq!((pending.1, pending.2, &pending.3), (before.1, 1, &before.3), "the run is back with one Redo step");
+    replace(&mut s, json!({"tracks":[middle],"points":meander(a, b),"dry_run":true})).unwrap();
+    assert_eq!(state(&s), pending, "a successful dry run keeps the Redo step");
     replace(&mut s, json!({"tracks":[middle],"points":meander(a, b)})).unwrap();
     let after = state(&s);
-    assert_eq!((after.0, after.1, after.2), (redone.0 + 1, redone.1 + 1, 0), "one Undo step");
+    assert_eq!((after.0, after.1, after.2), (pending.0 + 1, pending.1 + 1, 0), "one Undo step, and Redo is cleared");
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(state(&s).3, before.3, "one Undo restores the run");
 }
@@ -237,6 +246,43 @@ fn the_contact_check_yields_within_the_budget() {
     assert!(lost.as_ref().is_err_and(|error| error.contains("track ")), "{lost:?}");
     assert!(steps > items, "{steps} steps for {items} items");
     assert_eq!(check(100_000, usize::MAX).0, lost);
+}
+
+/// An item whose box meets many run segments but whose copper touches none is tested one
+/// segment per budget unit: with a budget of one, each step runs at most one exact shape test,
+/// and the probe resumes until every candidate has missed.
+#[test]
+fn a_probe_over_many_segments_resumes_across_steps() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    let points: Vec<Point> = (0..=10).map(|i| Point { x_nm: 2_000_000 + i * 1_000_000, y_nm: (i % 2) * 200_000 }).collect();
+    route(&mut s, front, &points).unwrap();
+    let run: Vec<Uuid> = view(&s).tracks().iter().map(|t| t.id).collect();
+    // A shallow diagonal whose box covers the whole zigzag while its copper stays above it.
+    let diagonal = [Point { x_nm: 0, y_nm: 100_000 }, Point { x_nm: 12_000_000, y_nm: 3_000_000 }];
+    s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":diagonal,"expected_revision":s.revision()})).unwrap();
+    let project = s.snapshot().unwrap();
+    let board = view(&s);
+    let lands = lands_from_footprints(board.footprints());
+    let mut tracks = project.board.tracks.clone();
+    let params = json!({"tracks":run,"points":points});
+    let mut check = super::replace(&project, &mut tracks, &params, &mut BTreeSet::new()).unwrap().contacts;
+    let mut widest = 0;
+    loop {
+        let before = check.probe.as_ref().map(|probe| probe.next);
+        let done = check.step(board, &lands, 1).unwrap();
+        if let (Some(before), Some(probe)) = (before, check.probe.as_ref()) {
+            assert!(probe.next <= before + 1, "one exact test per unit of budget");
+        }
+        widest = widest.max(check.probe.as_ref().map_or(0, |probe| probe.candidates.len()));
+        if done {
+            break;
+        }
+    }
+    assert_eq!(widest, 10, "the diagonal's box meets every run segment");
+    assert!(check.contacts.is_empty(), "the diagonal never touches the run");
 }
 
 /// A bare two-layer board with one two-segment run on front copper, returning the run's IDs
