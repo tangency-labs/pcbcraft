@@ -1805,6 +1805,11 @@ fn unsupported_bus_forms_are_refused() {
     assert!(refused("(bus (pts (xy 5 5) (xy 5 5)))").contains("has no length"));
     // A vector past the native member limit is still a bus name, not a scalar label.
     assert!(refused(r#"(label "D[0..127]" (at 5 5 0))"#).contains("isn't on a bus"));
+    // Repeated points are dropped before the point limit and the geometry searches, so a
+    // label on a bus written with many duplicate points still lands on it.
+    let repeated: String = (0..=crate::buses::MAX_POINTS).map(|_| "(xy 0 0) ").collect();
+    let label = r#"(label "D[0..1]" (at 5 0 0))"#;
+    assert!(import(&file(&format!("(bus (pts {repeated}(xy 20 0))){label}")), "x").is_ok());
     // Past the entry limit only the limit is reported; no entry is examined.
     let entries: String = (0..=crate::buses::MAX_ENTRIES).map(|i| format!("(bus_entry (at {i} 50) (size 1.27 1.27))")).collect();
     let message = refused(&format!("{bus}{entries}"));

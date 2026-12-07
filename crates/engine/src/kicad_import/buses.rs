@@ -123,8 +123,10 @@ pub(super) fn plan(schematic: &mut Schematic, interface: &[(String, Point)], she
     if plan.buses.len() > native::MAX_BUSES || schematic.bus_entries.len() > native::MAX_ENTRIES {
         return plan;
     }
-    // A line longer than a native bus is refused above; it is never scanned.
-    let on_bus = |at: Point| schematic.buses.iter().filter(|line| line.points.len() <= native::MAX_POINTS).any(|line| on(&line.points, at));
+    // Search the normalized buses that will import: duplicate points removed, within the
+    // native point limit. A refused line is never scanned.
+    let buses = plan.buses.clone();
+    let on_bus = |at: Point| buses.iter().any(|points| on(points, at));
     for entry in &schematic.bus_entries {
         if entry.size.x_nm.abs() != native::ENTRY_SIZE_NM || entry.size.y_nm.abs() != native::ENTRY_SIZE_NM {
             refusals.add(format!("the bus entry at {} isn't 2.54 mm along each axis", mm(entry.at)));
