@@ -59,11 +59,14 @@ impl Changes {
 
 /// Apply paths to a private candidate and retain every fragment's original source for validation.
 /// Locked/unknown originals fail before their geometry is changed; source dimensions are retained.
+/// `fresh` receives the IDs of legs that do not keep their original's ID, in replacement order and
+/// then leg order; a single-leg replacement adds none.
 pub(super) fn apply(
     tracks: &mut Vec<Track>,
     replacements: &[Replacement],
     bent_drags: &BTreeSet<Uuid>,
     changed: &mut BTreeSet<Uuid>,
+    fresh: &mut Vec<Uuid>,
 ) -> Result<BTreeMap<Uuid, Uuid>, CommandError> {
     let positions: BTreeMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let count = tracks.len() + replacements.iter().map(|r| r.points.len() - 2).sum::<usize>();
@@ -88,6 +91,7 @@ pub(super) fn apply(
                 tracks[index] = track;
             } else {
                 tracks.push(track);
+                fresh.push(id);
             }
             changed.insert(id);
             origins.insert(id, original.id);
