@@ -1350,8 +1350,9 @@ fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, 
 
 impl Session {
     /// Generate the addressed board's fabrication files without editing anything. This is the
-    /// command path, so a zone fill not yet calculated is poured in memory first, as
-    /// [`Self::check_design`] does, without changing the revision, history or documents.
+    /// command path: in a read-only session a zone fill not yet calculated is poured in memory
+    /// first, as [`Self::check_design`] does, without changing the revision, history or
+    /// documents. An edit session refuses a pending fill, as Output Setup does.
     pub fn export_fabrication(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
         self.fabrication(params, true).map(|captured| captured.fabrication.files)
     }
