@@ -1237,7 +1237,10 @@ wider than the new route, contain locked copper, contain an internal via with an
 explicit net assignment or a test-point mark, or (when `remove_vias: false`)
 contain an internal old via. The `loop_removal` diff (including `split_tracks`
 and `kept_vias`) is also available with `dry_run: true`, without changing the
-board.
+board. The same solver is also available as a standalone post-placement cleanup
+command, `pcb.remove_loops`, which preserves the named `keep_tracks` (and
+optional `keep_vias`) while removing redundant old loop spans in one undo step
+under identical mid-segment split, protection, `remove_vias` and `dry_run` rules.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind

@@ -1,6 +1,7 @@
-//! Loop removal after re-route.
+//! Loop removal after re-route (`pcb.add_tracks` with `remove_loops: true`) and
+//! standalone post-placement loop cleanup (`pcb.remove_loops`).
 //!
-//! When a new route (`pcb.add_tracks` with `remove_loops: true`) closes a cycle with
+//! When a new route (or a kept route named by `pcb.remove_loops`) closes a cycle with
 //! existing copper on the same island, redundant old chains in that cycle are removed in
 //! the same undo step while keeping pad connectivity and copper outside the cycle intact.
 //!
@@ -19,7 +20,7 @@ use std::{
 };
 
 /// Work items processed between cooperative yields during budgeted loop removal.
-const WORK_CHUNK: usize = 64;
+pub(super) const WORK_CHUNK: usize = 64;
 
 /// One old straight track physically split by loop removal, keeping its non-redundant outer tail(s).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -286,7 +287,7 @@ async fn remove_redundant_loops_async(
         }
         if !added_split_tracks.is_empty() {
             merge_sorted_tracks_async(&mut board.tracks, added_split_tracks).await;
-            if let Some(nets) = board.local_nets.with_track_fragments(&split_origins) {
+            if let Some(nets) = board.local_nets.with_track_fragments_async(&split_origins, WORK_CHUNK).await {
                 board.local_nets = Arc::new(nets);
             }
         }
