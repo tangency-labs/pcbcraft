@@ -188,7 +188,8 @@ impl Selection {
     /// Set or clear the instance's tolerance from percent text, as `part.set_fields` does.
     ///
     /// Text equal to [`Self::tolerance`] keeps the stored data, so a table row submitted
-    /// unchanged is a no-op. Empty text removes the instance requirement (a fixed value or an
+    /// unchanged is a no-op, as is any spelling of a tolerance the reusable part fixes (`±1%` for
+    /// a fixed `1%`). Empty text removes the instance requirement (a fixed value or an
     /// MPN's specification still applies). Other text must parse with [`tolerance::parse`] and is
     /// stored as an at-most requirement, so an MPN with a tighter tolerance meets it. Refuses a
     /// category without a ratio `pcbcraft:tolerance` field and a value the reusable part fixes
@@ -206,6 +207,9 @@ impl Selection {
             edited.requirements.remove(TOLERANCE);
         } else {
             let value = tolerance::parse(input).map_err(|error| format!("{TOLERANCE}: {error}"))?;
+            if self.resolved.definition.fixed_parameters.get(TOLERANCE) == Some(&value) {
+                return Ok(());
+            }
             edited.requirements.insert(TOLERANCE.to_owned(), Requirement::AtMost { value });
         }
         edited.validate()?;

@@ -2738,7 +2738,7 @@
                   "type": "string"
                 },
                 "tolerance": {
-                  "maxLength": 64,
+                  "maxLength": 2048,
                   "type": "string"
                 },
                 "value": {

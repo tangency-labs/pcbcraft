@@ -66,6 +66,8 @@ struct Footprint {
 }
 
 /// Publish the row shape; footprint members reuse `pcb.assign_footprint`'s parameter schemas.
+/// `tolerance` allows 2048 characters so every requirement inspection can show, up to a 64-value
+/// one-of list, can be submitted back unchanged.
 pub(crate) fn edits_schema() -> Value {
     let field = json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["name","value"],
         "properties":{"name":{"type":"string","minLength":1,"maxLength":64},"value":{"type":"string","maxLength":2048}}}]});
@@ -74,7 +76,7 @@ pub(crate) fn edits_schema() -> Value {
             "mapping":ParamKind::FootprintMapping.schema(),"unconnected_pads":ParamKind::UnconnectedPads.schema()}});
     json!({"type":"array","minItems":1,"maxItems":schematic::MAX_SYMBOLS,"items":{"type":"object","additionalProperties":false,"required":["component"],
         "properties":{"component":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"reference":{"type":"string"},"value":{"type":"string"},
-            "tolerance":{"type":"string","maxLength":64},
+            "tolerance":{"type":"string","maxLength":2048},
             "fields":{"type":"object","maxProperties":MAX_FIELDS,"additionalProperties":field},"footprint":footprint}}})
 }
 
@@ -285,25 +287,30 @@ pub(super) fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64
 
 /// List each changed field of each row: reference, value, tolerance (`pcbcraft:tolerance`, as
 /// percent text), component fields by ID, then the footprint assignment. Absent fields,
-/// tolerances and assignments are null.
+/// tolerances and assignments are null. Tolerance is also listed when only the stored instance
+/// requirement changed, so its `old` and `new` text can match.
 fn changes(before: &Project, after: &Project, edits: &[Edit]) -> Vec<Value> {
     let mut changes = Vec::new();
     for edit in edits {
         let id = ordinal(&edit.component).unwrap_or_default();
         let (Some(old), Some(new)) = (before.components.get(&id), after.components.get(&id)) else { continue };
         let reference = old.reference.clone();
-        let mut push = |field: &str, old: Value, new: Value| {
-            if old != new {
+        let mut push = |field: &str, old: Value, new: Value, edited: bool| {
+            if edited || old != new {
                 changes.push(json!({"component": edit.component, "reference": reference, "field": field, "old": old, "new": new}));
             }
         };
-        push("reference", json!(old.reference), json!(new.reference));
-        push("value", json!(old.value), json!(new.value));
+        push("reference", json!(old.reference), json!(new.reference), false);
+        push("value", json!(old.value), json!(new.value), false);
         let tolerance = |part: &crate::schematic::PartInstance| part.part.as_ref().and_then(super::Selection::tolerance);
-        push(TOLERANCE, json!(tolerance(old)), json!(tolerance(new)));
+        let requirement =
+            |part: &crate::schematic::PartInstance| part.part.as_ref().and_then(|selection| selection.requirements.get(TOLERANCE).cloned());
+        // A stored requirement that changes without changing the shown tolerance, such as one
+        // cleared while the MPN states the same value, is still a saved edit.
+        push(TOLERANCE, json!(tolerance(old)), json!(tolerance(new)), requirement(old) != requirement(new));
         let keys: BTreeSet<_> = old.metadata.fields.keys().chain(new.metadata.fields.keys()).collect();
         for key in keys {
-            push(key, json!(old.metadata.fields.get(key)), json!(new.metadata.fields.get(key)));
+            push(key, json!(old.metadata.fields.get(key)), json!(new.metadata.fields.get(key)), false);
         }
         let assignment = |project: &Project| {
             project.package_assignments().get(&id).map(|assignment| {
@@ -314,7 +321,7 @@ fn changes(before: &Project, after: &Project, edits: &[Edit]) -> Vec<Value> {
                 value
             })
         };
-        push("footprint", json!(assignment(before)), json!(assignment(after)));
+        push("footprint", json!(assignment(before)), json!(assignment(after)), false);
     }
     changes
 }

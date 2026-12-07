@@ -150,3 +150,56 @@ fn a_selected_manufacturer_part_supplies_the_tolerance() {
     let selection = s.project().unwrap().components().next().unwrap().part.clone().unwrap();
     assert_eq!(selection.compatibility()["status"], "does_not_meet_requirements");
 }
+
+/// A reusable part that fixes the tolerance accepts any spelling of the same percentage as a
+/// no-op and still refuses a different one.
+#[test]
+fn a_fixed_tolerance_accepts_equivalent_spellings_and_refuses_others() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":false})).unwrap();
+    let mut documents = documents();
+    let mut part: Json = serde_json::from_str(&documents["parts/resistor.json"]).unwrap();
+    part["fixed_parameters"] = json!({TOLERANCE:{"type":"quantity","value":"0.01","unit":"1"}});
+    documents.insert("parts/resistor.json".into(), part.to_string());
+    s.execute(crate::library::sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    let mut params = placement(&s, false);
+    params["value"] = json!("11k");
+    apply(&mut s, PLACE_PART, params);
+    let id = s.project().unwrap().components().next().unwrap().id();
+    assert_eq!(row_tolerance(&mut s, &id), "1%");
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    for same in ["1%", "±1%", "+/- 1 %"] {
+        assert_eq!(set_fields(&mut s, json!([{"component":id,"tolerance":same}])).unwrap()["changes"], json!([]), "{same}");
+        assert_eq!(s.revision(), revision, "{same}");
+    }
+    let error = set_fields(&mut s, json!([{"component":id,"tolerance":"2%"}])).unwrap_err().to_string();
+    assert!(error.contains(&format!("{TOLERANCE} is fixed by the reusable part")), "{error}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Clearing an instance requirement that repeats the selected MPN's tolerance is saved and
+/// reported, even though the effective tolerance stays the same.
+#[test]
+fn clearing_a_requirement_equal_to_the_mpn_tolerance_is_reported() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":false})).unwrap();
+    let mut documents = documents();
+    let mut part: Json = serde_json::from_str(&documents["parts/resistor.json"]).unwrap();
+    part["fixed_parameters"] = json!({"pcbcraft:resistance":{"type":"quantity","value":"0.1","unit":"Ohm"}});
+    documents.insert("parts/resistor.json".into(), part.to_string());
+    s.execute(crate::library::sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    let params = placement(&s, true);
+    apply(&mut s, PLACE_PART, params);
+    let id = s.project().unwrap().components().next().unwrap().id();
+    assert_eq!(row_tolerance(&mut s, &id), "1%");
+    let set = set_fields(&mut s, json!([{"component":id,"tolerance":"±1%"}])).unwrap();
+    assert_eq!(set["changes"], json!([{"component":id,"reference":"R1","field":TOLERANCE,"old":"1%","new":"1%"}]));
+    let revision = s.revision();
+    let cleared = set_fields(&mut s, json!([{"component":id,"tolerance":""}])).unwrap();
+    assert_eq!(cleared["changes"], json!([{"component":id,"reference":"R1","field":TOLERANCE,"old":"1%","new":"1%"}]));
+    assert_eq!(s.revision(), revision + 1);
+    let selection = s.project().unwrap().components().next().unwrap().part.clone().unwrap();
+    assert_eq!(selection.requirements.get(TOLERANCE), None);
+    assert_eq!(row_tolerance(&mut s, &id), "1%");
+}

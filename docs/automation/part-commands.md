@@ -92,8 +92,11 @@ result. Each row takes optional `reference`, `value`, `tolerance`, `fields` and
 It is stored as an at-most requirement (`1%` as the ratio `0.01`), so an
 orderable with a tighter tolerance still meets it. The text must end in `%` and
 be above 0% and at most 100%. An empty string removes the instance requirement;
-text equal to the current tolerance changes nothing. A part without the field,
-or one whose part fixes a different tolerance, refuses the row. Percent text in
+the removal is listed as a `pcbcraft:tolerance` change even when the selected
+orderable states the same tolerance, so `old` and `new` can match. Text equal to
+the current tolerance, or any spelling of a tolerance the part fixes (such as
+`±1%` for a fixed `1%`), changes nothing. A part without the field, or one whose
+part fixes a different tolerance, refuses the row. Percent text in
 `value`, as in `11k 1%`, is refused, and the message names `pcbcraft:tolerance`. `fields` maps a field ID (`datasheet`, `description`,
 `manufacturer`, `manufacturer_part_number` or a UUID) to `{name, value}`, or to
 `null` to remove that field and its saved appearance on every placed unit.
