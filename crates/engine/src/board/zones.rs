@@ -145,7 +145,7 @@ impl SettingWarning {
     pub fn message(self) -> &'static str {
         match self {
             Self::MinWidthExceedsSpokeWidth => {
-                "Minimum width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers."
+                "Minimum width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
             }
         }
     }
