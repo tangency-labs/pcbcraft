@@ -892,7 +892,7 @@ silkscreen text** button opens these controls even when its text is hidden.
 To author the default for future placements, edit the definition's reference
 offset in the Footprint Editor.
 
-**Layout → Board → Board setup** and **Layers → Board setup…** share a revision-bound
+**Layout → Board → Setup** and **Layers → Board setup…** share a revision-bound
 Craft settings form, including on a board with no saved stackup. The first opening
 shows a complete editable two-layer 1.6 mm FR-4/1 oz draft; nothing changes until Apply.
 Existing setups retain their own dimensions and materials. Board editor layers provides names and optional membership;
@@ -1008,7 +1008,9 @@ different intended nets, copper of different nets closer than the clearance
 connection, a missing closed Board Outline, copper outside the outline or inside a
 cut-out (the finding also names the cut-out drawing, and the same applies to non-plated
 holes), copper within 0.3 mm of any
-edge, and overlapping footprint courtyards. Courtyards on the same side are
+edge, and overlapping footprint courtyards. When Board defaults set the optional
+[drill-spacing rules](pcb/board-rules.md#drill-spacing), it also reports holes too close
+to each other or to copper of another net. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are
@@ -1018,7 +1020,14 @@ contact and via-mediated connections, even with a zero clearance rule. A board w
 reviewed connectivity uses its accepted terminal membership; pending schematic edits
 do not change that intent until accepted. Clearance remains a separate check, so
 direct pad contact can produce both a short and a clearance finding. Click a finding
-to center the view on its marker; the
+to select its objects in the view that owns the card and frame them with the Zoom to
+selection margin and zoom limit. Pads select their footprints. A finding without
+bounded objects, such as a missing outline, centers its marker instead. Split and
+detached views of the same board keep their cameras; schematic views still reveal the
+linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
+the objects the view's selection filters allow, while framing covers them all. It never
+changes the project, its revision or Undo history. Each row is a live target named
+`board_drc:{view}:finding:{index}`. The
 status bar shows the result, and an edit marks it out of date until **Run again**.
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard
@@ -1050,8 +1059,8 @@ Coordinates are in millimeters with Y up, as seen from the top,
 measured from the chosen origin. The default follows the board's placement origin,
 which is board zero unless an origin has been set
 with `pcb.set_placement_origin` (see [MCP](automation/board-commands.md#placement-origin)). Gerber coordinates
-are exact nanometres; Excellon coordinates are rounded to 0.001 mm with halves going up,
-so both shift exactly when the origin moves by a whole micrometre. Mask openings use
+and Excellon coordinates are both exact nanometres, so drill hits stay aligned with the
+Gerber layers wherever the origin is. Mask openings use
 pads on the corresponding outer copper layer; paste includes only surface-mount pads,
 not through-hole pads. Neither adds process expansion. Vias receive no automatic mask
 opening, but authored mask artwork can open them. The shape approximations below also
