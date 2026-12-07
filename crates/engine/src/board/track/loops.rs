@@ -148,10 +148,8 @@ async fn remove_redundant_loops_async(
         return Ok((candidate, report));
     }
     let new_width_nm = new_width_nm.unwrap_or(0);
-    let direct_pad_ties = candidate
-        .board_target()
-        .and_then(|target| candidate.board_view(target))
-        .map_or_else(DirectPadTies::default, DirectPadTies::capture);
+    let direct_pad_ties =
+        candidate.board_target().and_then(|target| candidate.board_view(target)).map_or_else(DirectPadTies::default, DirectPadTies::capture);
     yield_unit().await;
 
     let n_lands = lands.len();
@@ -687,9 +685,7 @@ impl IslandContext<'_> {
                         }
                         Hit::Candidate(j) => {
                             tested = tested.saturating_add(1);
-                            if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties)
-                                && test_contact_pair(i, j, bi, ci, li, &contours, &bounds, &layers)
-                            {
+                            if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties) && test_contact_pair(i, j, bi, ci, li, &contours, &bounds, &layers) {
                                 process_contact_pair(
                                     j,
                                     i,
@@ -1914,9 +1910,10 @@ impl IslandContext<'_> {
     /// Whether an old via carries a lock, explicit net assignment (including board-local nets)
     /// or test-point mark.
     fn is_protected_via(&self, local_vi: usize) -> bool {
-        self.island_vias.get(local_vi).and_then(|&vi| self.vias.get(vi)).is_some_and(|via| {
-            via.locked || via.net_assignment.is_some() || self.local_nets.copper(via.id).is_some() || !via.test_points.is_empty()
-        })
+        self.island_vias
+            .get(local_vi)
+            .and_then(|&vi| self.vias.get(vi))
+            .is_some_and(|via| via.locked || via.net_assignment.is_some() || self.local_nets.copper(via.id).is_some() || !via.test_points.is_empty())
     }
 
     /// Record all tracks and internal vias of one removed old chain in `outcome`.

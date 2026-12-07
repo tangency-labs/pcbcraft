@@ -2483,23 +2483,31 @@ fn loop_removal_keeps_old_chain_when_deletion_would_disconnect_pads() {
     let land_b = lands_vec.iter().find(|l| l.center == pads[1]).unwrap();
     let bounds_a = land_a.contour().bounds();
     let bounds_b = land_b.contour().bounds();
-    let edge_a = bounds_a[2].round() as i64;
-    let edge_b = bounds_b[0].round() as i64;
-    let y_mid = land_a.center.y_nm;
-    assert_eq!(land_b.center.y_nm, y_mid);
+    let top_a = bounds_a[3].round() as i64;
+    let top_b = bounds_b[3].round() as i64;
+    let ax = land_a.center.x_nm;
+    let bx = land_b.center.x_nm;
 
     let width = 600_000i64; // radius = 300_000 nm
-    let old_start = at(edge_a + 250_000, y_mid); // touches pad A (gap -50 um)
-    let old_end = at(edge_b - 250_000, y_mid); // touches pad B (gap -50 um)
-    let new_start = at(edge_a + 800_000, y_mid); // touches old_start cap (dist 550 um < 600 um), misses pad A (+500 um)
-    let new_end = at(edge_b - 800_000, y_mid); // touches old_end cap (dist 550 um < 600 um), misses pad B (+500 um)
+    let old_start = at(ax, top_a + 250_000); // touches pad A above its top edge (overlap 50 um)
+    let old_end = at(bx, top_b + 250_000); // touches pad B above its top edge (overlap 50 um)
+    let new_start = at(ax - 450_000, top_a + 550_000); // touches old_start cap (dist 541 um < 600 um), misses pad A (+250 um above)
+    let new_end = at(bx + 450_000, top_b + 550_000); // touches old_end cap (dist 541 um < 600 um), misses pad B (+250 um above)
 
-    add(&mut s, front, width, &detour(old_start, old_end, y_mid + 5 * MM));
+    add(&mut s, front, width, &[old_start, at(ax, top_a + 6 * MM), at(bx, top_b + 6 * MM), old_end]);
     let old_tracks = all_tracks(&s);
     let before_groups = pad_groups(&s);
     assert!(before_groups.iter().any(|g| g.contains(&land_a.key) && g.contains(&land_b.key)));
 
-    let kept_report = reroute(&mut s, front, width, &detour(new_start, new_end, y_mid - 5 * MM), false);
+    let tip_route = [
+        new_start,
+        at(ax - 4 * MM, top_a + 550_000),
+        at(ax - 4 * MM, top_a + 10 * MM),
+        at(bx + 4 * MM, top_b + 10 * MM),
+        at(bx + 4 * MM, top_b + 550_000),
+        new_end,
+    ];
+    let kept_report = reroute(&mut s, front, width, &tip_route, false);
     assert_eq!(kept_report["changed"], false, "old chain bridging pads must be kept when new route misses pads");
     assert_eq!(kept_report["removed_tracks"], json!([]));
     assert!(old_tracks.iter().all(|id| all_tracks(&s).contains(id)));
@@ -2507,7 +2515,7 @@ fn loop_removal_keeps_old_chain_when_deletion_would_disconnect_pads() {
 
     // Control: undo the tip-only reroute and route directly between pad A and pad B -> old chain IS removed.
     s.apply("edit.undo", &json!({})).unwrap();
-    let removed_report = reroute(&mut s, front, width, &detour(land_a.center, land_b.center, y_mid - 5 * MM), false);
+    let removed_report = reroute(&mut s, front, width, &detour(land_a.center, land_b.center, land_a.center.y_nm - 5 * MM), false);
     assert_eq!(removed_report["changed"], true, "direct pad-to-pad reroute must still remove the redundant old chain");
     assert_eq!(removed_report["removed_tracks"], json!(old_tracks));
     assert_eq!(pad_groups(&s), before_groups);
@@ -2562,13 +2570,8 @@ fn loop_removal_keeps_old_chain_when_deletion_would_disconnect_pads() {
     let new_start_x = x1_max - cap_r + 50_000;
     assert!(new_start_x + cap_r < x2_min, "new route start cap must not touch pad 2");
     let new_start = at(new_start_x, cap_y);
-    let cap_report = reroute(
-        &mut s_cap,
-        front_cap,
-        cap_width,
-        &[new_start, at(new_start.x_nm, cap_y - 8 * MM), at(p_other.x_nm, cap_y - 8 * MM), p_other],
-        false,
-    );
+    let cap_report =
+        reroute(&mut s_cap, front_cap, cap_width, &[new_start, at(new_start.x_nm, cap_y - 8 * MM), at(p_other.x_nm, cap_y - 8 * MM), p_other], false);
     assert_eq!(cap_report["changed"], false, "old track bridging two pads through its end cap must not be deleted");
     assert_eq!(cap_report["removed_tracks"], json!([]));
     assert!(cap_old_tracks.iter().all(|id| all_tracks(&s_cap).contains(id)));
@@ -2787,9 +2790,8 @@ fn loop_removal_reports_removed_teardrops_identically_for_dry_run_and_apply() {
         track: track_at_v1,
         parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
     };
-    let td_reply = s
-        .execute(EDIT_TEARDROPS, &json!({"board":target_board,"edits":{"add":[record],"remove":[]},"expected_revision":s.revision()}))
-        .unwrap();
+    let td_reply =
+        s.execute(EDIT_TEARDROPS, &json!({"board":target_board,"edits":{"add":[record],"remove":[]},"expected_revision":s.revision()})).unwrap();
     assert_eq!(tests::view(&s).teardrops(), &[record], "teardrop edit reply: {td_reply}");
 
     let rev_before = s.revision();
@@ -2873,8 +2875,7 @@ fn command_discovery_describes_dry_run_preview_and_displacement_omission() {
     assert_eq!(dry_only["loop_removal"]["removed_teardrops"], json!([]));
     assert_eq!(dry_only["loop_removal"]["added_tracks"].as_array().unwrap().len(), 3);
 
-    for (flag, extra_key) in
-        [("dry_run", "replacements"), ("dry_run", "via_moves"), ("remove_loops", "replacements"), ("remove_loops", "via_moves")]
+    for (flag, extra_key) in [("dry_run", "replacements"), ("dry_run", "via_moves"), ("remove_loops", "replacements"), ("remove_loops", "via_moves")]
     {
         let mut params = json!({
             "board": board(&s),

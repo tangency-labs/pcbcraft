@@ -780,16 +780,8 @@ impl CopperEditJob {
             && !self.context.source.snapshot.board.teardrops.is_empty()
         {
             let surviving: BTreeSet<Uuid> = project.board.teardrops.iter().map(|td| td.id).collect();
-            let mut removed_teardrops: Vec<Uuid> = self
-                .context
-                .source
-                .snapshot
-                .board
-                .teardrops
-                .iter()
-                .filter(|td| !surviving.contains(&td.id))
-                .map(|td| td.id)
-                .collect();
+            let mut removed_teardrops: Vec<Uuid> =
+                self.context.source.snapshot.board.teardrops.iter().filter(|td| !surviving.contains(&td.id)).map(|td| td.id).collect();
             removed_teardrops.sort_unstable();
             report.removed_teardrops = removed_teardrops;
         }
