@@ -239,16 +239,42 @@ impl PcbApp {
                         property(ui, "Layer", &layer_name);
                         property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
                         property(ui, "Vertices", &drawing.points.len().to_string());
+                        if !drawing.arcs.is_empty() {
+                            property(ui, "Arcs", &drawing.arcs.len().to_string());
+                        }
                     });
                     ui.add_space(6.0);
                     let can_open = settings_enabled && !state.editing_footprint() && input.is_some();
-                    let button =
-                        pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
-                    if button.clicked()
-                        && let Some(source) = input
-                    {
-                        outline_corners_pick = Some(crate::board_outline_corners::OpenRequest { source, drawing: id, corners: None });
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let chamfer =
+                            pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
+                        if chamfer.clicked()
+                            && let Some(source) = input
+                        {
+                            outline_corners_pick = Some(crate::board_outline_corners::OpenRequest {
+                                source,
+                                drawing: id,
+                                style: pcbcraft_engine::board::drawing::CornerStyle::Chamfer,
+                                corners: None,
+                            });
+                        }
+                        let fillet = pcbcraft_chrome::controls::named_button(
+                            ui,
+                            can_open,
+                            "Fillet corners…",
+                            format!("outline_corners:{}:open_fillet", view_id.0),
+                        );
+                        if fillet.clicked()
+                            && let Some(source) = input
+                        {
+                            outline_corners_pick = Some(crate::board_outline_corners::OpenRequest {
+                                source,
+                                drawing: id,
+                                style: pcbcraft_engine::board::drawing::CornerStyle::Fillet,
+                                corners: None,
+                            });
+                        }
+                    });
                     return;
                 }
                 if state.zones.selected.is_some() {

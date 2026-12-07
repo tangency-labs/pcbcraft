@@ -59,6 +59,8 @@ pub enum ToolIcon {
     Rectangle,
     /// Chamfered outline corner glyph (two straight edges joined by a bevel).
     Chamfer,
+    /// Filleted outline corner glyph (two straight edges joined by a tangent circular arc).
+    Fillet,
     Circle,
     Subsheet,
     Power,
@@ -1766,6 +1768,19 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             line(&[(12.0, 26.0), (26.0, 12.0)], stroke(4.2, accent));
             p.circle_filled(at(12.0, 26.0), 3.6 * size / 64.0, accent);
             p.circle_filled(at(26.0, 12.0), 3.6 * size / 64.0, accent);
+        }
+        ToolIcon::Fillet => {
+            line(&[(12.0, 50.0), (12.0, 28.0)], stroke(4.0, ink));
+            line(&[(28.0, 12.0), (52.0, 12.0)], stroke(4.0, ink));
+            let arc: Vec<(f32, f32)> = (0..=8)
+                .map(|i| {
+                    let angle = std::f32::consts::PI + (std::f32::consts::FRAC_PI_2 * i as f32 / 8.0);
+                    (28.0 + 16.0 * angle.cos(), 28.0 + 16.0 * angle.sin())
+                })
+                .collect();
+            line(&arc, stroke(4.2, accent));
+            p.circle_filled(at(12.0, 28.0), 3.6 * size / 64.0, accent);
+            p.circle_filled(at(28.0, 12.0), 3.6 * size / 64.0, accent);
         }
         ToolIcon::Select => {
             line(&[(18.0, 8.0), (18.0, 52.0), (30.0, 39.0), (40.0, 56.0), (47.0, 51.0), (36.0, 34.0), (54.0, 32.0), (18.0, 8.0)], stroke(3.5, ink));

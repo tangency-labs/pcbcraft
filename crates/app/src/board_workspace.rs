@@ -505,29 +505,49 @@ impl PcbApp {
             self.views.active.board.measure.cancel();
             self.views.active.board.drawing.start(tool, layer);
         }
-        let chamfer_target = self
+        let corner_target = self
             .session
             .project()
             .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
             .and_then(|board| crate::board_outline_corners::default_target_drawing(board, self.views.active.board.drawing.selected.as_deref()));
-        let corners = [RibbonTool {
-            icon: ToolIcon::Chamfer,
-            label: "Chamfer",
-            description: "Chamfer corners of a board outline",
-            shortcut: "",
-            enabled: enabled && !editing && chamfer_target.is_some(),
-            active: matches!(self.dialog, Dialog::OutlineCorners(_)),
-            menu_check: None,
-        }];
-        if workspace::ribbon_group(ui, "Corners", &corners) == Some(0)
-            && let Some(drawing) = chamfer_target
+        let active_style = match &self.dialog {
+            Dialog::OutlineCorners(edit) => Some(edit.style()),
+            _ => None,
+        };
+        let corners = [
+            RibbonTool {
+                icon: ToolIcon::Chamfer,
+                label: "Chamfer",
+                description: "Chamfer corners of a board outline",
+                shortcut: "",
+                enabled: enabled && !editing && corner_target.is_some(),
+                active: active_style == Some(pcbcraft_engine::board::drawing::CornerStyle::Chamfer),
+                menu_check: None,
+            },
+            RibbonTool {
+                icon: ToolIcon::Fillet,
+                label: "Fillet",
+                description: "Fillet corners of a board outline",
+                shortcut: "",
+                enabled: enabled && !editing && corner_target.is_some(),
+                active: active_style == Some(pcbcraft_engine::board::drawing::CornerStyle::Fillet),
+                menu_check: None,
+            },
+        ];
+        if let Some(index) = workspace::ribbon_group(ui, "Corners", &corners)
+            && let Some(drawing) = corner_target
             && let Some(source) = self.views.active.input(&self.session)
         {
+            let style = if index == 0 {
+                pcbcraft_engine::board::drawing::CornerStyle::Chamfer
+            } else {
+                pcbcraft_engine::board::drawing::CornerStyle::Fillet
+            };
             self.views.active.board.tracks.cancel();
             self.views.active.board.measure.cancel();
             self.views.active.board.drawing.cancel();
             self.views.active.board.drawing.select(Some(drawing.id.to_string()));
-            self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
+            self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, style, corners: None });
         }
     }
 

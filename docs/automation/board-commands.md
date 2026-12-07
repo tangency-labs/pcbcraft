@@ -437,22 +437,27 @@ teardrops with `unavailable` before listing anything.
 ## Outline corners
 
 `pcb.edit_outline_corners` modifies corners of a closed board outline drawing
-(outer contour, inner cut-out, or other closed non-text polyline drawing) using
-ordinary straight segments with no file-format change. It takes `drawing` (UUID),
-`style` (`"chamfer"`), `size_nm` (positive integer nanometres), and
-`expected_revision`, plus optional `board` (UUID), `corners` (array of 0-based
-vertex indices; omit to target every straight corner of the closed outline), and
-`dry_run` (`true` previews the edit without changing project data, revision, or
-undo history).
+(outer contour, inner cut-out, or other closed non-text closed drawing). It takes
+`drawing` (UUID), `style` (`"chamfer"` or `"fillet"`), `size_nm` (positive
+integer nanometres: cut distance along each adjoining edge for `"chamfer"`, or
+tangent arc radius for `"fillet"`), and `expected_revision`, plus optional
+`board` (UUID), `corners` (array of 0-based vertex indices; omit to target every
+corner between two straight edges), and `dry_run` (`true` previews the edit
+without changing project data, revision, or undo history). `"chamfer"` produces
+ordinary straight segments with no file-format change; `"fillet"` replaces each
+chosen corner with an exact tangent circular arc using the shared drawing-arc
+representation.
 
 Both `dry_run: true` and applied edits return `revision` and `outline_corners`
 (`drawing`, `style`, `size_nm`, `corners`, `dry_run`, `changed`, `before`,
-`after`), including when `inspect: false` is set. Applied edits commit as one
-undo step and are immediately visible to DRC closure, cut-outs, edge clearance,
-3D board substrate, and Gerber profile export. The command refuses atomically
-and identifies the offending corner when the outline is not a closed chain, a
-selected corner is not between two straight edges, the distance does not fit an
-adjoining edge, two chamfers on the same edge would overlap, the edit would
-self-intersect or collide with another outline contour, or `expected_revision` is
-stale.
+`after`, `before_arcs`, `after_arcs`), including when `inspect: false` is set.
+Applied edits commit as one undo step and are immediately visible to DRC closure,
+cut-outs, edge clearance, and native/clipboard persistence (and Gerber profile
+export and 3D board substrate for straight-only chamfers; curved outlines follow
+the board's outline-arc consumer support). The command refuses atomically and
+identifies the offending corner when the outline is not a closed chain, a
+selected corner is not between two straight edges (including arc endpoints), the
+distance or radius does not fit an adjoining edge, two chamfers or fillets on the
+same edge would overlap, the edit would self-intersect or collide with another
+outline contour, or `expected_revision` is stale.
 

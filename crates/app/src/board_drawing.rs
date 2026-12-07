@@ -63,7 +63,8 @@ impl VertexMenu {
         self.zone
     }
 
-    /// Append corner-chamfer menu entries for a non-zone outline drawing when its selection is current.
+    /// Append corner-treatment (chamfer / fillet) menu entries for a non-zone outline drawing when
+    /// its selection is current.
     pub(super) fn show_chamfer(
         &self,
         ui: &mut Ui,
@@ -82,15 +83,57 @@ impl VertexMenu {
             return None;
         }
         use pcbcraft_chrome::menu::MenuItem;
+        use pcbcraft_engine::board::drawing::CornerStyle;
         if let Some(vertex) = self.action.vertex() {
             if MenuItem::new("Chamfer corner…").show(ui) {
-                return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: Some(vec![vertex]) });
+                return Some(crate::board_outline_corners::OpenRequest {
+                    source,
+                    drawing: self.drawing.id,
+                    style: CornerStyle::Chamfer,
+                    corners: Some(vec![vertex]),
+                });
             }
             if MenuItem::new("Chamfer all corners…").show(ui) {
-                return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
+                return Some(crate::board_outline_corners::OpenRequest {
+                    source,
+                    drawing: self.drawing.id,
+                    style: CornerStyle::Chamfer,
+                    corners: None,
+                });
             }
-        } else if MenuItem::new("Chamfer corners…").show(ui) {
-            return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
+            if MenuItem::new("Fillet corner…").show(ui) {
+                return Some(crate::board_outline_corners::OpenRequest {
+                    source,
+                    drawing: self.drawing.id,
+                    style: CornerStyle::Fillet,
+                    corners: Some(vec![vertex]),
+                });
+            }
+            if MenuItem::new("Fillet all corners…").show(ui) {
+                return Some(crate::board_outline_corners::OpenRequest {
+                    source,
+                    drawing: self.drawing.id,
+                    style: CornerStyle::Fillet,
+                    corners: None,
+                });
+            }
+        } else {
+            if MenuItem::new("Chamfer corners…").show(ui) {
+                return Some(crate::board_outline_corners::OpenRequest {
+                    source,
+                    drawing: self.drawing.id,
+                    style: CornerStyle::Chamfer,
+                    corners: None,
+                });
+            }
+            if MenuItem::new("Fillet corners…").show(ui) {
+                return Some(crate::board_outline_corners::OpenRequest {
+                    source,
+                    drawing: self.drawing.id,
+                    style: CornerStyle::Fillet,
+                    corners: None,
+                });
+            }
         }
         None
     }
@@ -694,7 +737,34 @@ pub(super) fn paint(
             }
         }
         if !filled || stroke.is_some() {
-            pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
+            if drawing.arcs.is_empty() {
+                pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
+            } else {
+                let curved =
+                    crate::board_outline_corners::sample_outline_screen(&drawing.points, &drawing.arcs, drawing.closed, |point| {
+                        camera.screen(point, rect)
+                    });
+                let accent = pcbcraft_chrome::Tokens::get().accent;
+                let draw_color = if selected { accent } else { color };
+                if let Some(width) = stroke {
+                    for (a, b) in curved.iter().zip(curved.iter().cycle().skip(1)).take(curved.len().saturating_sub(usize::from(!drawing.closed))) {
+                        if selected {
+                            pcbcraft_chrome::board::track(painter, [*a, *b], width.max(1.) + 3., accent, false, false);
+                        }
+                        pcbcraft_chrome::board::track(painter, [*a, *b], width, draw_color, false, false);
+                    }
+                } else {
+                    painter.add(egui::Shape::Path(egui::epaint::PathShape {
+                        points: curved,
+                        closed: drawing.closed,
+                        fill: egui::Color32::TRANSPARENT,
+                        stroke: egui::Stroke::new(1.5, draw_color).into(),
+                    }));
+                }
+                if selected {
+                    pcbcraft_chrome::board::drawing_vertices(painter, screen);
+                }
+            }
         } else if selected {
             pcbcraft_chrome::board::drawing_vertices(painter, screen);
         }

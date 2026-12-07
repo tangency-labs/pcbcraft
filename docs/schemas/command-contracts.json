@@ -6549,7 +6549,8 @@
           },
           "style": {
             "enum": [
-              "chamfer"
+              "chamfer",
+              "fillet"
             ],
             "type": "string"
           }

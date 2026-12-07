@@ -480,7 +480,7 @@ impl ParamKind {
                 }})
             }
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
-            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
+            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer","fillet"]}),
             Self::OutlineCornerSize => json!({"type":"integer","minimum":1,"maximum":crate::schematic::MAX_CENTER_NM}),
             Self::OutlineCorners => json!({
                 "type":"array",
@@ -1097,7 +1097,7 @@ impl ParamKind {
             }
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
-            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
+            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer or fillet)"),
             Self::OutlineCornerSize if value.as_i64().is_some_and(|n| (1..=crate::schematic::MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::OutlineCornerSize => Err("must be a positive integer in nanometers within board coordinate bounds"),
             Self::OutlineCorners => value
@@ -2800,16 +2800,16 @@ const CATALOG: &[Command] = &[
     Command {
         id: EDIT_OUTLINE_CORNERS,
         title: "Edit Outline Corners",
-        summary: "Apply a corner treatment (currently chamfer) to selected corners or every straight corner of one closed outline drawing. Produces ordinary straight segments in one undo step; dry_run previews before and after vertices without changing history.",
+        summary: "Apply a corner treatment (chamfer or fillet) to selected corners or every straight corner of one closed outline drawing. Chamfers produce straight segments and fillets use exact circular-arc drawing edges in one undo step; dry_run previews before and after geometry without changing history.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
-            Param { name: "style", required: true, summary: "Corner treatment style (chamfer)", kind: ParamKind::OutlineCornerStyle },
+            Param { name: "style", required: true, summary: "Corner treatment style (chamfer or fillet)", kind: ParamKind::OutlineCornerStyle },
             Param {
                 name: "size_nm",
                 required: true,
-                summary: "Positive cut distance in integer nanometers along each adjoining edge",
+                summary: "Positive cut distance (chamfer) or radius (fillet) in integer nanometers",
                 kind: ParamKind::OutlineCornerSize,
             },
             Param {
