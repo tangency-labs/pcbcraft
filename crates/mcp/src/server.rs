@@ -13,13 +13,13 @@ use craft_control::{Frame, read_frame, write_frame};
 use crate::backend::Backend;
 use pcbcraft_engine::error_codes::ErrorCode;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns};
 use crate::{
     Failure,
     timing::TimingSink,
     tools::{call_tool, check_arguments, failure, tool_definitions},
 };
-#[cfg(not(target_arch = "wasm32"))]
-use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns};
 use serde::{
     Deserializer,
     de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},

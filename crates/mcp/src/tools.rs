@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::timing::elapsed_ns;
 use crate::{
     Failure,
-    timing::PhaseDetails,
     backend::{Backend, is_window_command, needs_live_editor},
+    timing::PhaseDetails,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
