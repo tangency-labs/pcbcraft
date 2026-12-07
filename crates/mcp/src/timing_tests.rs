@@ -170,7 +170,8 @@ fn batch_records_carry_version_run_id_and_start_times() {
 /// also when an entry takes the raw-entry check (an `electrical_intent.set` with object params).
 #[test]
 fn batch_request_bytes_cover_the_whole_frame_once() {
-    let intent = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{"command":"electrical_intent.set","params":{}}}}"#;
+    let intent =
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{"command":"electrical_intent.set","params":{}}}}"#;
     let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
     let notice = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
     for (frame, calls) in [
