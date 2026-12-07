@@ -1129,9 +1129,8 @@ mod substitution {
         assert!(listed < base, "the substitute without a record drops Base's manufacturer and MPN: {base} -> {listed}");
         assert!(!s.project().unwrap().components().next().unwrap().metadata.fields.contains_key("description"));
         // Fill Base to exactly 64 fields; the substituted part then holds fewer.
-        let extra: serde_json::Map<String, Value> = (0..64 - base)
-            .map(|n| (format!("aaaaaaaa-0000-4000-8000-{:012x}", n + 1), json!({"name":format!("Field {n}"),"value":"x"})))
-            .collect();
+        let extra: serde_json::Map<String, Value> =
+            (0..64 - base).map(|n| (format!("aaaaaaaa-0000-4000-8000-{:012x}", n + 1), json!({"name":format!("Field {n}"),"value":"x"}))).collect();
         set_base_fields(&mut s, &component, Value::Object(extra));
         assert_eq!(count(&s).0, 64);
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"description": "Lite build"}}}));
