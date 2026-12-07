@@ -162,9 +162,7 @@ fn variant_override_preview_survives_inspect_false() {
     session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let component = session.project().unwrap().components().next().unwrap().id();
     let variant = "11111111-0000-4000-8000-000000000001";
-    session
-        .apply(pcbcraft_engine::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(pcbcraft_engine::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":session.revision()})).unwrap();
     let revision = session.revision();
     let before = session.snapshot().unwrap();
     let mut params = json!({"command":pcbcraft_engine::SET_VARIANT_OVERRIDES,"params":{"variant":variant,

@@ -13,7 +13,8 @@
 //!
 //! A field override replaces `value` or a component field (a standard one or one of the part's
 //! custom fields) in a cell of this build's BOM, and a `value` override also replaces the value
-//! in its placement file; `value` goes through the same typed check as a Base edit. References and footprint assignments stay those of Base. A substitution
+//! in its placement file; `value` goes through the same typed check as a Base edit. References
+//! and footprint assignments stay those of Base. A substitution
 //! lists another orderable part: a manufacturer alternative of the same library part or another
 //! pinned library part, accepted only when its package, its terminal functions (each terminal's
 //! name and electrical type, and any alternate function selected on the Base part) and its
@@ -216,10 +217,7 @@ fn substitute_into(part: &mut PartInstance, substitute: &Selection) {
     // Only a field identity can fail, and the fixed ones above cannot.
     let _ = library_fields::fill_with(&mut part.metadata, previous.as_ref(), Some(substitute), &mut new_id);
     let record = substitute.manufacturer.as_ref();
-    for (id, value) in [
-        ("manufacturer", record.map(|record| &record.manufacturer)),
-        ("manufacturer_part_number", record.map(|record| &record.mpn)),
-    ] {
+    for (id, value) in [("manufacturer", record.map(|record| &record.manufacturer)), ("manufacturer_part_number", record.map(|record| &record.mpn))] {
         match value.filter(|value| !value.is_empty()) {
             Some(value) => {
                 let standard = STANDARD.iter().find(|(key, _)| *key == id).map_or(id, |(_, name)| *name);
@@ -259,7 +257,9 @@ fn effective_fits(variant: &Variant, part: &PartInstance) -> Result<(), String> 
 fn missing_fields<'v>(fields: &'v BTreeMap<String, String>, part: &PartInstance) -> Vec<&'v str> {
     fields
         .keys()
-        .filter(|key| key.as_str() != "value" && !part.metadata.fields.contains_key(key.as_str()) && !STANDARD.iter().any(|(id, _)| *id == key.as_str()))
+        .filter(|key| {
+            key.as_str() != "value" && !part.metadata.fields.contains_key(key.as_str()) && !STANDARD.iter().any(|(id, _)| *id == key.as_str())
+        })
         .map(String::as_str)
         .collect()
 }
@@ -685,9 +685,9 @@ impl Session {
 }
 
 /// One variant as inspection lists it. An override lists in `missing_fields` the fields its part
-/// no longer has, which refuse the variant's export until cleared. A substitution reports its mapping check (`mapping`, with
-/// the first `mismatch` when it no longer matches) and, separately, its electrical suitability,
-/// which is never verified here.
+/// no longer has, which refuse the variant's export until cleared. A substitution reports its
+/// mapping check (`mapping`, with the first `mismatch` when it no longer matches) and,
+/// separately, its electrical suitability, which is never verified here.
 fn entry(project: &Project, variant: &Variant, assignments: &BTreeMap<u64, Assignment>) -> Value {
     let reference = |ordinal: &u64| project.components.get(ordinal).map(PartInstance::reference);
     let population: Vec<_> = variant

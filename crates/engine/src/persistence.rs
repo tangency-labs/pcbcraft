@@ -57,12 +57,8 @@ pub fn encode_work_documents(project: Arc<Project>) -> Result<Documents, String>
 /// variant that does. Desktop recovery records the rest of the project, so Base edits made
 /// while a variant holds them are still recovered.
 pub fn unrecorded_variant_entries(project: &Project) -> Option<String> {
-    let names: Vec<&str> = project
-        .assembly_variants
-        .iter()
-        .filter(|variant| variant.has_unsaved_entries())
-        .map(|variant| variant.name.as_str())
-        .collect();
+    let names: Vec<&str> =
+        project.assembly_variants.iter().filter(|variant| variant.has_unsaved_entries()).map(|variant| variant.name.as_str()).collect();
     (!names.is_empty()).then(|| {
         format!(
             "Recovery keeps your other edits but not the field overrides or substituted parts of variant {}, which this version cannot store yet.",

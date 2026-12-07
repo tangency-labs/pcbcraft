@@ -1609,9 +1609,7 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
         };
         let full = matches!(&message, Message::Opened(_) | Message::Snapshot(_) | Message::Compacted { .. });
         let unrecorded = match &message {
-            Message::Opened(project) | Message::Snapshot(project) | Message::Compacted { project, .. } => {
-                Some(unrecorded_variant_entries(project))
-            }
+            Message::Opened(project) | Message::Snapshot(project) | Message::Compacted { project, .. } => Some(unrecorded_variant_entries(project)),
             Message::Committed(edit) => Some(unrecorded_variant_entries(&edit.project)),
             Message::Sync(_) => None,
         };
