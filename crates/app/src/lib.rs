@@ -1439,7 +1439,9 @@ impl PcbApp {
         if !matches!(self.dialog, Dialog::None) || !self.assistant.enabled() {
             return false;
         }
-        if self.keymap.consume(ctx, keymap::ASSISTANT_TOGGLE) {
+        // A plain-key toggle binding never takes a key from a focused text editor; the default
+        // command chord still toggles while editing.
+        if self.keymap.consume_unless_typing(ctx, keymap::ASSISTANT_TOGGLE, ctx.egui_wants_keyboard_input()) {
             self.toggle_assistant(ctx);
             return true;
         }

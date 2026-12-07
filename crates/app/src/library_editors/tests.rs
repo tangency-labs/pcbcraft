@@ -2832,6 +2832,27 @@ fn library_canvas_modifier_tolerant_keys_preserve_m_e_r_p_l_t_and_command_chords
         h.run();
         let after_ccw = h.state().library_editors.documents[&id].session.snapshot();
         assert_ne!(after_ccw.objects, before_rotate.objects, "{kind:?}: Ctrl+R must rotate CCW");
+        // An object away from the pivot (the first selected object's anchor) must land where a
+        // counterclockwise quarter turn (`quarter_turns: -1`) puts it, so swapped handlers fail.
+        let pivot = h.state().library_editors.documents[&id]
+            .selection
+            .first()
+            .and_then(|object| before_rotate.objects.get(object))
+            .map(pcbcraft_engine::authoring::Primitive::anchor)
+            .expect("a selected object provides the rotation pivot");
+        let ccw = pcbcraft_engine::library_graphics::Transform {
+            pivot,
+            offset: pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 },
+            quarter_turns: -1,
+            mirror_x: false,
+            mirror_y: false,
+        };
+        let (off_pivot, original) = before_rotate.objects.iter().find(|(_, p)| p.anchor() != pivot).expect("an object away from the rotation pivot");
+        assert_eq!(
+            after_ccw.objects.get(off_pivot),
+            Some(&original.transformed(ccw).expect("quarter turn stays in range")),
+            "{kind:?}: Ctrl+R must turn an off-pivot object counterclockwise"
+        );
         h.key_press_modifiers(ctrl_shift, egui::Key::R);
         h.run();
         let after_cw = h.state().library_editors.documents[&id].session.snapshot();
