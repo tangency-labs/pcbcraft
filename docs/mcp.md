@@ -7,7 +7,7 @@ same engine commands and undo history within each session.
 With `library.where_used`, omit `project_paths` to query only the open project.
 Headless or opted-in external live MCP can supply `project_paths`, an explicit
 list of up to eight absolute paths to saved native projects on the host. On
-Windows, direct UNC paths (`\\server\share\…`) are refused before any filesystem
+Windows, direct UNC (network share) paths are refused before any filesystem
 access. Resolving a drive-letter path may itself contact a network share. If
 its parent resolves to UNC, the project is reported unreadable without opening
 it; if resolution fails, the report gives the resolution error. Use a local

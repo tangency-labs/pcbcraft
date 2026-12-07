@@ -469,7 +469,7 @@ IDs. Distinct copies are separate even if they share a UUID. A valid project
 with zero uses is still reported as searched. Saved-mode results do not compare
 with loaded sources, which may differ from host to host.
 
-On Windows, a direct UNC path (`\\server\share\…`) refuses the whole selection
+On Windows, a direct UNC (network share) path refuses the whole selection
 before any filesystem access. Resolving the parent of a drive-letter path may
 itself contact a network share. If the parent resolves to UNC, that input is
 reported `unreadable` without opening the project; if resolution fails, the
