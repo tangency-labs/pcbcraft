@@ -368,3 +368,45 @@ fn saved_where_used_searches_split_folder_with_packaged_footprint_asset() {
         report.inputs[0].outcome
     );
 }
+
+/// A saved split-folder project with an assembly variant (project/69) reads its direct
+/// `variants/` documents through the held folder, skips user files and subfolders there, and
+/// reports a registered variant document that is missing as unreadable.
+#[test]
+fn saved_where_used_searches_split_folder_with_assembly_variant() {
+    use pcbcraft_engine::{CREATE_VARIANT, persistence::VARIANT_PROJECT_FORMAT};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut session = fixture("Variant Project", 2);
+    let id = "00000000-0000-0000-0000-000000000069";
+    session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], VARIANT_PROJECT_FORMAT);
+    let variant_path = format!("variants/{id}.json");
+    assert!(docs.contains_key(&variant_path));
+
+    let folder = dir.join("variant-split");
+    crate::save(&folder, None, &docs, &mut |_| Ok(())).unwrap();
+    fs::write(folder.join("variants/notes.txt"), b"unrelated user notes").unwrap();
+    fs::create_dir_all(folder.join("variants/boards")).unwrap();
+    fs::write(folder.join("variants/boards/outline.json"), b"not a variant document").unwrap();
+
+    let path = folder.clone().into_os_string().into_string().unwrap();
+    let report = search(Query::new(key(), vec![path.clone()]).unwrap(), || false).unwrap();
+    assert_eq!(report.instance_count, 2);
+    assert!(
+        matches!(&report.inputs[0].outcome, Outcome::Searched { name, instance_count: 2, .. } if name == "Variant Project"),
+        "{:?}",
+        report.inputs[0].outcome
+    );
+
+    fs::remove_file(folder.join(&variant_path)).unwrap();
+    let report = search(Query::new(key(), vec![path]).unwrap(), || false).unwrap();
+    assert!(
+        matches!(&report.inputs[0].outcome, Outcome::Unreadable { reason } if reason.contains("missing assembly variant document")),
+        "{:?}",
+        report.inputs[0].outcome
+    );
+}

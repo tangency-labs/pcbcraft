@@ -214,6 +214,8 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
     use pcbcraft_engine::persistence::{project_board_path, project_instances_path, project_sheet_paths};
     let entry = root.read(ENTRY_POINT, MAX_DOCUMENT_BYTES).map_err(error)?.ok_or("No project.json in the selected project folder")?;
     let paths = project_sheet_paths(&entry)?.into_iter().chain(project_board_path(&entry)?).chain(project_instances_path(&entry)?);
+    // Only a variant entry point owns `variants/`; older projects may keep unrelated data there.
+    let owns_variants = document_format(&entry).is_some_and(|format| format == VARIANT_PROJECT_FORMAT);
     let mut remaining_bytes = MAX_DOCUMENTS_BYTES - entry.len();
     let mut documents = Documents::from([(ENTRY_POINT.into(), entry)]);
     for relative in paths {
@@ -249,6 +251,21 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
             if is_document_path(&relative) {
                 append_selected(
                     assets.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
+                    relative,
+                    &mut documents,
+                    &mut remaining_bytes,
+                )?;
+            }
+        }
+    }
+    // Read only the direct variant documents, as the folder reader does: subfolders and user
+    // files in `variants/` are skipped, and the decoder reports any registered one that is missing.
+    if owns_variants && let Some(variants) = root.child("variants", false).map_err(error)? {
+        for name in variants.names(&mut remaining_entries).map_err(error)? {
+            let relative = format!("variants/{name}");
+            if is_document_path(&relative) {
+                append_selected(
+                    variants.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
                     relative,
                     &mut documents,
                     &mut remaining_bytes,
