@@ -177,7 +177,8 @@ command accepted `layers` before.
 
 The raise affects only pinned calls. A client that pins `"version": 1`, on
 `execute` or `engine.execute_versioned`, receives `version_mismatch` with
-`"current_version": 2` for every known command, and the command does not run.
+`"current_version": 2` for a known, routable command that passes the admission
+checks above, and the command does not run.
 Refresh `list_commands` and pin 2; the requests themselves need no change.
 Unpinned calls are unaffected.
 
