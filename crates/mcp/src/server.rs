@@ -565,10 +565,15 @@ impl Server {
                 finish_single(error(Value::Null, INVALID_REQUEST, "batch too large"), "<batch>".to_owned(), None, None, false, details, output)
             }
             Ok(Value::Array(batch)) => {
+                // The frame's parse time: the decode above, plus the raw reparse when it runs.
+                let mut frame_parse_ns = parse_ns;
                 let raw_entries: Option<Vec<&RawValue>> = if batch.iter().any(needs_raw_check) {
                     let raw_parse_start = Instant::now();
                     match serde_json::from_str::<Vec<&RawValue>>(trimmed) {
-                        Ok(raw) => Some(raw),
+                        Ok(raw) => {
+                            frame_parse_ns = frame_parse_ns.saturating_add(elapsed_ns(raw_parse_start));
+                            Some(raw)
+                        }
                         Err(e) => {
                             let details = PhaseDetails {
                                 stdio_read_ns,
@@ -650,13 +655,13 @@ impl Server {
                             // starts with the frame.
                             entry.started = started_at;
                             entry.details.stdio_read_ns = entry.details.stdio_read_ns.saturating_add(stdio_read_ns);
-                            entry.details.parse_ns = entry.details.parse_ns.saturating_add(parse_ns);
+                            entry.details.parse_ns = entry.details.parse_ns.saturating_add(frame_parse_ns);
                             entry.details.serialize_ns = entry.details.serialize_ns.saturating_add(serialize_ns);
                             entry.details.stdio_write_ns = entry.details.stdio_write_ns.saturating_add(stdio_write_ns);
                             entry.total_ns = entry
                                 .total_ns
                                 .saturating_add(stdio_read_ns)
-                                .saturating_add(parse_ns)
+                                .saturating_add(frame_parse_ns)
                                 .saturating_add(serialize_ns)
                                 .saturating_add(stdio_write_ns);
                         }
