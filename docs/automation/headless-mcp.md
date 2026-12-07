@@ -325,9 +325,11 @@ An unknown `board_view` is refused with `invalid_params`. Every other field is t
 same for each choice. For a bounded subset of footprints, pads and copper in an area,
 use `pcb.inspect_region`.
 
-Board outline geometry is not a footprint field. The board's edge is the closed paths
-on its Board Outline layer in `project.boards[].drawings`. `project.boards[].footprint_outline`
-lists the Board Outline paths a footprint owns, such as a connector's cut-out,
+Board outline geometry is not a footprint field. The board's edge is built from the
+Board Outline paths in `project.boards[].drawings` and `project.boards[].footprint_outline`.
+A path need not be closed: open paths from both lists join into closed contours, so three
+drawn sides and a footprint-owned fourth form one edge. `footprint_outline` lists the Board
+Outline paths a footprint owns, such as a connector's cut-out or board-edge segment,
 projected into board coordinates at the current placement. `project.board.outline` is
 the superseded rectangle record kept for read compatibility and is `null` on boards
 drawn with layer drawings. Footprint entries report pads, holes, slots and reference
