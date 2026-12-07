@@ -702,8 +702,12 @@ fn zone_layer_selectors_match_the_published_schema() {
         let mut stated = params.clone();
         stated["expected_revision"] = json!(s.revision());
         assert!(published_selector_accepts(ADD_ZONE, &stated), "{stated}");
+        let before: Vec<Uuid> = s.project().unwrap().board.zones.iter().map(|zone| zone.id).collect();
         edit(&mut s, ADD_ZONE, params.clone()).unwrap();
-        assert_eq!(s.project().unwrap().board.zones.last().unwrap().layers, stored);
+        // Zones are kept in ID order, so find the new one rather than taking the last.
+        let zones = &s.project().unwrap().board.zones;
+        let added = zones.iter().find(|zone| !before.contains(&zone.id)).unwrap();
+        assert_eq!(added.layers, stored);
     }
     // Refused by both the schema and the command: both selectors, or neither.
     for params in [&both, &neither] {
@@ -716,7 +720,8 @@ fn zone_layer_selectors_match_the_published_schema() {
     }
 
     // Editing without a layer selector keeps the zone's layers; one selector replaces them.
-    let zone = s.project().unwrap().board.zones[0].id;
+    // The single-layer zone added first; zones are kept in ID order, so find it by its layers.
+    let zone = s.project().unwrap().board.zones.iter().find(|zone| zone.layers.len() == 1).unwrap().id;
     let moved: Vec<Point> = points().into_iter().map(|p| Point { x_nm: p.x_nm + 1_000_000, y_nm: p.y_nm }).collect();
     let edits = [
         (json!({"zone":zone,"points":moved}), vec![serde_json::from_value::<Uuid>(single.clone()).unwrap()]),
@@ -729,7 +734,8 @@ fn zone_layer_selectors_match_the_published_schema() {
         stated["expected_revision"] = json!(s.revision());
         assert!(published_selector_accepts(SET_ZONE, &stated), "{stated}");
         edit(&mut s, SET_ZONE, params.clone()).unwrap();
-        assert_eq!(s.project().unwrap().board.zones[0].layers, layers, "{params}");
+        let edited = s.project().unwrap().board.zones.iter().find(|candidate| candidate.id == zone).unwrap().layers.clone();
+        assert_eq!(edited, layers, "{params}");
     }
     let refused = json!({"zone":zone,"layer":single,"layers":sorted});
     let mut stated = refused.clone();
