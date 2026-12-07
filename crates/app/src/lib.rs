@@ -3517,7 +3517,7 @@ impl PcbApp {
             && !self.project_action_pending()
             && ctx.input(|input| input.focused)
             && !ctx.egui_wants_keyboard_input()
-            && self.keymap.consume(&ctx, keymap::FILE_COMMAND_SEARCH)
+            && self.keymap.consume_ignoring(&ctx, keymap::FILE_COMMAND_SEARCH, &keymap::inactive_outside_editors())
         {
             self.open_command_search(&ctx);
         }

@@ -1926,6 +1926,32 @@ mod tests {
     }
 
     #[test]
+    fn editorless_workspaces_ignore_editor_actions_for_preferences_and_command_search() {
+        let inactive = inactive_outside_editors();
+        assert!(!inactive.contains(&FILE_PREFERENCES) && !inactive.contains(&FILE_COMMAND_SEARCH));
+        let ctrl_alt = egui::Modifiers { alt: true, ..CTRL };
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+Alt+Comma", false), Ok(()));
+        assert_eq!(km.bind(BOARD_ROUTE, "Ctrl+Alt+K", false), Ok(()));
+        // With no ignore list the inactive editor bindings block the tolerant fallbacks.
+        let mut input = input_with(vec![pressed(egui::Key::Comma, ctrl_alt), pressed(egui::Key::K, ctrl_alt)]);
+        assert!(!km.consume_in_input_on(&mut input, FILE_PREFERENCES, false, false, &[]));
+        assert!(!km.consume_in_input_on(&mut input, FILE_COMMAND_SEARCH, false, false, &[]));
+        // The Parts Library catalog and 3D Render ignore editor actions, so both fire.
+        assert!(km.consume_in_input_on(&mut input, FILE_PREFERENCES, false, false, &inactive));
+        assert!(km.consume_in_input_on(&mut input, FILE_COMMAND_SEARCH, false, false, &inactive));
+        assert!(input.events.is_empty());
+        // Plain Ctrl+Comma still opens Preferences.
+        let mut input = input_with(vec![pressed(egui::Key::Comma, CTRL)]);
+        assert!(km.consume_in_input_on(&mut input, FILE_PREFERENCES, false, false, &inactive));
+        // An exact binding on an active application action stays authoritative.
+        assert_eq!(km.bind(FILE_COMMAND_SEARCH, "Ctrl+Alt+Comma", true), Ok(()));
+        let mut input = input_with(vec![pressed(egui::Key::Comma, ctrl_alt)]);
+        assert!(!km.consume_in_input_on(&mut input, FILE_PREFERENCES, false, false, &inactive));
+        assert!(km.consume_in_input_on(&mut input, FILE_COMMAND_SEARCH, false, false, &inactive));
+    }
+
+    #[test]
     fn definition_editor_everywhere_fallbacks_ignore_inactive_actions() {
         let ctrl_alt = egui::Modifiers { alt: true, ..CTRL };
         let inactive = inactive_in_definition_editors();
