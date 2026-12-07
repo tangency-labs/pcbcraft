@@ -124,6 +124,7 @@ pub fn named_multi_choice(
         let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
         let chosen: Vec<_> = options.iter().filter(|(key, _)| values.iter().any(|value| value == key)).map(|(_, text)| text.as_str()).collect();
         let selected = if chosen.is_empty() { "None".to_owned() } else { chosen.join(", ") };
+        let escape = escape_pending(ui);
         let response = solidcraft_ui_kit::dropdown_menu_with_close_behavior(ui, id, &selected, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
             for (key, text) in options {
                 let mut checked = values.iter().any(|value| value == key);
@@ -137,6 +138,7 @@ pub fn named_multi_choice(
             }
             values.sort_by_key(|value| options.iter().position(|(key, _)| key == value));
         });
+        release_after_escape(ui, &response, escape);
         crate::shell::keep_dropdown_above(ui, &response);
         crate::automation::publish(ui, &response, handle);
         response.labelled_by(label.id)
@@ -157,6 +159,7 @@ fn choice_control(
     ui.horizontal(|ui| {
         let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
         let selected = options.iter().find(|(key, _)| *key == value.as_str()).map(|(_, text)| text.as_str()).unwrap_or(value.as_str()).to_owned();
+        let escape = escape_pending(ui);
         let response = solidcraft_ui_kit::dropdown_menu(ui, id, &selected, |ui| {
             for (key, text) in options {
                 let option = ui.selectable_value(value, (*key).into(), text);
@@ -165,6 +168,7 @@ fn choice_control(
                 }
             }
         });
+        release_after_escape(ui, &response, escape);
         crate::shell::keep_dropdown_above(ui, &response);
         if let Some(handle) = handle {
             crate::automation::publish(ui, &response, handle);
@@ -172,6 +176,23 @@ fn choice_control(
         response.labelled_by(label.id)
     })
     .inner
+}
+
+/// Report an unhandled Escape press before a dropdown is shown, for [`release_after_escape`].
+fn escape_pending(ui: &Ui) -> bool {
+    ui.input(|input| input.key_pressed(egui::Key::Escape))
+}
+
+/// Release keyboard focus when this dropdown's open popup consumed a pending Escape.
+///
+/// The shared dropdown closes its popup on Escape and hands focus back to its trigger, but the
+/// application ignores editor shortcuts such as Undo while any widget holds focus. Releasing it
+/// here lets Escape followed by Ctrl/Cmd+Z undo the choice just committed. A closed dropdown leaves
+/// Escape unconsumed, so other owners of that key keep their behaviour and focus is unchanged.
+fn release_after_escape(ui: &Ui, response: &egui::Response, escape_before: bool) {
+    if escape_before && !escape_pending(ui) && response.has_focus() {
+        response.surrender_focus();
+    }
 }
 
 /// Compose a value selector with one creation action using the shared dropdown and aligned

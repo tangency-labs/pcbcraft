@@ -210,6 +210,8 @@ fn zone_properties_choices_commit_and_restore_exact_history() {
         h.run();
         h.key_press(Key::Escape);
         h.run();
+        assert!(!egui::Popup::is_any_open(&h.ctx), "{field}: Escape closes the options");
+        assert!(!h.ctx.egui_wants_keyboard_input(), "{field}: Escape leaves editor shortcuts available");
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
         h.get_by_role_and_label(Role::ComboBox, field).click();
         h.run();
@@ -220,6 +222,9 @@ fn zone_properties_choices_commit_and_restore_exact_history() {
             h.key_press(Key::Escape);
             h.run();
             assert_eq!(h.state().session.revision(), revision + 1);
+            assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closes the layer options");
+            // Focus returned to the trigger would hide the next Ctrl/Cmd+Z from the editor.
+            assert!(!h.ctx.egui_wants_keyboard_input(), "Escape releases keyboard focus");
         }
         let project = h.state().session.project().unwrap();
         let zone = project.boards().next().unwrap().zones()[0].clone();
