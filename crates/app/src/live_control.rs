@@ -540,6 +540,15 @@ impl PreparedRemoteEdit {
         }
     }
 
+    /// Reply fields naming what a creating copper command adds once published (see
+    /// [`PreparedCopperEdit::created_report`]); `None` for other edits.
+    fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
+        match self {
+            Self::Copper(edit) => edit.created_report(),
+            Self::Footprint(_) => None,
+        }
+    }
+
     /// Consume the opaque engine edit; no project reconstruction happens on the editor here.
     fn commit(self, session: &mut Session) -> Result<(u64, Option<Value>), CommandError> {
         match self {
@@ -849,14 +858,19 @@ impl PcbApp {
                         let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
                         return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
                     }
+                    let created = edit.created_report();
                     let (revision, report) = edit.commit(&mut self.session)?;
-                    Ok(if let Some(report) = report {
+                    let mut reply = if let Some(report) = report {
                         report
                     } else if request.body()["params"]["inspect"].as_bool() == Some(false) {
                         json!({"revision":revision})
                     } else {
                         self.session.inspect()
-                    })
+                    };
+                    if let (Some(created), Some(fields)) = (created, reply.as_object_mut()) {
+                        fields.extend(created);
+                    }
+                    Ok(reply)
                 })
             };
             if self.session.revision() != revision {
@@ -1997,7 +2011,8 @@ mod copper_tests {
             }
             let result = reply.try_recv().unwrap();
             if mode == 0 || mode == 6 {
-                assert_eq!(result["result"], json!({"revision":revision+1}));
+                let track = app.session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+                assert_eq!(result["result"], json!({"revision":revision+1,"track_ids":[track],"via_ids":[],"replacement_track_ids":[]}));
                 assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 1);
                 app.session.apply("edit.undo", &Value::Null).unwrap();
             } else {
@@ -2027,6 +2042,76 @@ mod copper_tests {
             assert!(!app.remote_copper.queue.busy());
         }
     }
+    /// Run one deferred copper request to completion and return its reply.
+    fn run(app: &mut PcbApp, ctx: &egui::Context, body: Value) -> Value {
+        let (r, reply, _) = request(app, body);
+        app.start_remote_copper(ctx, r, false);
+        for _ in 0..100 {
+            app.poll_remote_copper(ctx);
+        }
+        reply.try_recv().unwrap()
+    }
+
+    /// Live `pcb.add_tracks` and `pcb.add_via` name the tracks and vias they created, in path
+    /// order, beside the revision and the inspection. Deleting by those IDs removes exactly
+    /// them, and Undo removes a created route.
+    #[test]
+    fn live_copper_creation_returns_ids_that_delete_and_undo_accept() {
+        let (mut app, ctx, mut body) = fixture();
+        let p = app.session.project().unwrap();
+        let view = p.board_view(p.board_target().unwrap()).unwrap();
+        let back = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+        let board = body["params"]["params"]["board"].clone();
+        body["params"]["params"]["points"] = json!([{"x_nm":0,"y_nm":0},{"x_nm":1_000_000,"y_nm":0},{"x_nm":1_000_000,"y_nm":1_000_000}]);
+        body["params"]["params"]["layer_changes"] = json!([{"at":1,"layer":back}]);
+        let route = run(&mut app, &ctx, body.clone())["result"].clone();
+        let board_now = |app: &PcbApp| {
+            let p = app.session.project().unwrap();
+            let b = p.boards().next().unwrap();
+            (b.tracks().to_vec(), b.vias().to_vec())
+        };
+        let (tracks, vias) = board_now(&app);
+        let ids: Vec<_> = route["track_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().parse::<uuid::Uuid>().unwrap()).collect();
+        assert_eq!(ids.len(), 2, "{route}");
+        for (id, start) in ids.iter().zip([(0, 0), (1_000_000, 0)]) {
+            let track = tracks.iter().find(|t| t.id == *id).unwrap();
+            assert_eq!((track.start.x_nm, track.start.y_nm), start);
+        }
+        assert_eq!(route["via_ids"], json!([vias[0].id]), "{route}");
+        assert_eq!(route["revision"], json!(app.session.revision()));
+
+        let revision = app.session.revision();
+        let via = run(
+            &mut app,
+            &ctx,
+            json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ADD_VIA,"params":{
+                "board":board,"at":{"x_nm":5_000_000,"y_nm":5_000_000},"expected_revision":revision}}}),
+        )["result"]
+            .clone();
+        let (_, vias) = board_now(&app);
+        let placed = vias.iter().find(|v| v.at.x_nm == 5_000_000).unwrap().id;
+        assert_eq!(via["via_id"], json!(placed));
+        assert!(via["project"].is_object(), "the inspection stays in the default reply");
+
+        let revision = app.session.revision();
+        let deleted = run(
+            &mut app,
+            &ctx,
+            json!({"method":"engine.execute","params":{"command":pcbcraft_engine::DELETE_TRACKS,"inspect":false,"params":{
+                "board":board,"tracks":[route["track_ids"][0]],"vias":[via["via_id"]],"expected_revision":revision}}}),
+        );
+        assert_eq!(deleted["result"], json!({"revision":app.session.revision()}), "{deleted}");
+        let (tracks, vias) = board_now(&app);
+        assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), [ids[1]]);
+        assert_eq!(vias.len(), 1);
+
+        for _ in 0..3 {
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+        }
+        let (tracks, vias) = board_now(&app);
+        assert!(tracks.is_empty() && vias.is_empty());
+    }
+
     /// A valid unroute is deferred and cannot publish after its lease expires. A fresh
     /// request returns the same report as headless preview and publishes exactly once.
     #[test]
@@ -2321,7 +2406,12 @@ mod copper_tests {
                 reply.try_recv().ok()
             })
             .expect("live deferred edit must answer");
-        assert_eq!(committed["result"], json!({"revision": live_revision + 1}), "{committed}");
+        let track = app.session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+        assert_eq!(
+            committed["result"],
+            json!({"revision": live_revision + 1,"track_ids":[track],"via_ids":[],"replacement_track_ids":[]}),
+            "{committed}"
+        );
         assert_eq!(app.session.revision(), live_revision + 1);
         assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 1);
         assert_eq!(authority.next_wait(Instant::now()), Some(ACCEPT_POLL));
@@ -2963,6 +3053,18 @@ mod item_delete_tests {
         crate::native_sources::items::tests::finish(&mut app, &ctx);
         let editor = LiveEditor { app: &mut app, ctx: &ctx };
         assert!(editor.refusal("app.library_delete_symbol").is_none());
+        assert!(editor.refusal("app.library_delete_part").is_some());
+    }
+    /// A footprint review lets only `app.library_delete_footprint` through its modal guard (#707).
+    #[test]
+    fn footprint_review_passes_only_the_footprint_command() {
+        let (_temp, mut app, key) = crate::native_sources::items::tests::footprint_fixture();
+        let ctx = egui::Context::default();
+        app.begin_library_item_delete(&ctx, "deletable-footprint", &key).unwrap();
+        crate::native_sources::items::tests::finish(&mut app, &ctx);
+        let editor = LiveEditor { app: &mut app, ctx: &ctx };
+        assert!(editor.refusal("app.library_delete_footprint").is_none());
+        assert!(editor.refusal("app.library_delete_symbol").is_some());
         assert!(editor.refusal("app.library_delete_part").is_some());
     }
 }
