@@ -329,14 +329,23 @@ fn cleanup_never_leaves_the_selection_costlier() {
 #[test]
 fn wires_left_through_a_body_or_over_a_pin_are_listed() {
     let mut s = session();
+    let across = draw(&mut s, p(16, 0), &[], p(24, 0));
+    let held = draw(&mut s, p(32, 0), &[], p(40, 0));
+    let routes = s.snapshot().unwrap();
     for x in [20, 40] {
         run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x, 0).x_nm,"y_nm":0}));
     }
     let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| (symbol.id(), symbol.pins())).collect();
     assert_eq!(symbols[0].1, [p(16, 0), p(24, 0)]);
     assert_eq!(symbols[1].1, [p(36, 0), p(44, 0)]);
-    let across = draw(&mut s, p(16, 0), &[], p(24, 0));
-    let held = draw(&mut s, p(32, 0), &[], p(40, 0));
+    // Simulate routes already present in a saved drawing. Normal edits can attach pins
+    // to these runs and remove the span between pins before cleanup can inspect it.
+    let mut project = s.project().unwrap().clone();
+    let sheet = project.sheet_mut();
+    sheet.wires = Arc::clone(&routes.wires);
+    sheet.junctions = Arc::clone(&routes.junctions);
+    sheet.connectivity = Arc::default();
+    s.change(project).unwrap();
     run(&mut s, net_labels::ADD, json!({"name":"TAP","style":"local","x_nm":p(34, 0).x_nm,"y_nm":0}));
     let items = wires(&[&across, &held]);
 
