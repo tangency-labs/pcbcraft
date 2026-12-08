@@ -431,7 +431,8 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Dispatch with the serving backend's version before invoking engine handlers.
 /// Symbol-field, net-label, and pair previews return the engine result even when inspection is disabled.
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
-/// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves.
+/// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves. `project.inspect` reads an
+/// optional `board_view` projection and refuses an unknown one as invalid parameters.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
@@ -529,7 +530,11 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }
         }
-        "project.inspect" => Ok(session.inspect()),
+        "project.inspect" => {
+            let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
+                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
+            Ok(session.inspect_projected(projection))
+        }
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
             let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])
