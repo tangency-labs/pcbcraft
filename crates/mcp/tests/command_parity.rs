@@ -689,6 +689,13 @@ fn placement_cases(coverage: &mut Coverage) {
     let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| &footprint["id"]).collect();
     let align = json!({"footprints":footprints,"mode":"top","expected_revision":null});
     coverage.run(&s, &[("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align)]);
+    // Stack both parts so the second part's reference covers the first one's default reference.
+    let footprints: Vec<_> = footprints.into_iter().cloned().collect();
+    for footprint in &footprints {
+        seed(&mut s, "pcb.set_footprint_transform", json!({"footprint":footprint,"x_nm":1_000_000,"y_nm":1_000_000,"rotation":0}));
+    }
+    let tidy = json!({"footprints":[footprints[0]],"expected_revision":null});
+    coverage.run(&s, &[("pcb.tidy_footprint_references", Edit, tidy)]);
 }
 
 /// Compare variant edits and BOM payloads from a schematic without a board. Seed the first
