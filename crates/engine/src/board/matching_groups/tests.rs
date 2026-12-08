@@ -294,16 +294,36 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
         documents.insert(path.clone(), text.into_bytes());
         documents
     };
-    assert!(decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/71")).err().unwrap().contains("minimum width requires board format 69 or 75"));
-    assert!(decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69")).err().unwrap().contains("matching_groups require board format 71 or 75"));
-    assert!(decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75")).err().unwrap().contains("format 75 requires a zone minimum width"));
+    assert!(
+        decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/71"))
+            .err()
+            .unwrap()
+            .contains("minimum width requires board format 69 or 75")
+    );
+    assert!(
+        decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69"))
+            .err()
+            .unwrap()
+            .contains("matching_groups require board format 71 or 75")
+    );
+    assert!(
+        decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75"))
+            .err()
+            .unwrap()
+            .contains("format 75 requires a zone minimum width")
+    );
 
     let id = &created["matching_group"]["id"];
     apply(&mut session, REMOVE, json!({"group":id}));
     let narrowed = save(&session);
     assert_eq!(format(&narrowed), "pcbcraft-board/69");
     assert_eq!(encode_documents(decode_documents(&narrowed).unwrap()).unwrap(), narrowed);
-    assert!(decode_documents(&header(&narrowed, "pcbcraft-board/69", "pcbcraft-board/75")).err().unwrap().contains("matching_groups require board format 71 or 75"));
+    assert!(
+        decode_documents(&header(&narrowed, "pcbcraft-board/69", "pcbcraft-board/75"))
+            .err()
+            .unwrap()
+            .contains("matching_groups require board format 71 or 75")
+    );
 
     session.execute(CREATE, &group(&session, &nets)).unwrap();
     width(&mut session, 0);
