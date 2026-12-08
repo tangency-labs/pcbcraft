@@ -22815,7 +22815,7 @@
             "type": "boolean"
           },
           "canvas_scheme": {
-            "maxLength": 128,
+            "maxLength": 192,
             "minLength": 1,
             "type": "string"
           },
@@ -22834,7 +22834,7 @@
             "type": "string"
           },
           "canvas_scheme_remove": {
-            "maxLength": 128,
+            "maxLength": 192,
             "minLength": 1,
             "type": "string"
           },

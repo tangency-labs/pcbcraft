@@ -410,7 +410,9 @@ mod live {
                 Self::Color => json!({"oneOf":[{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},{"type":"null"}]}),
                 Self::ThemeId => json!({"oneOf":[{"type":"string","minLength":1,"maxLength":128},{"type":"null"}]}),
                 Self::ThemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::theme::theme_files::MAX_BYTES}),
-                Self::SchemeId | Self::SavedSchemeId => json!({"type":"string","minLength":1,"maxLength":128}),
+                Self::SchemeId | Self::SavedSchemeId => {
+                    json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::canvas_scheme::MAX_ID_BYTES})
+                }
                 Self::SchemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::canvas_scheme::MAX_BYTES}),
                 Self::SchemeColors => {
                     json!({"type":"object","minProperties":1,"maxProperties":128,"additionalProperties":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"}})
@@ -475,7 +477,9 @@ mod live {
                 Self::Color => value.is_null() || value.as_str().is_some_and(|text| crate::board_appearance::parse_color(text).is_ok()),
                 Self::ThemeId => value.is_null() || value.as_str().is_some_and(|id| (1..=128).contains(&id.len())),
                 Self::ThemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::theme::theme_files::MAX_BYTES).contains(&text.len())),
-                Self::SchemeId | Self::SavedSchemeId => value.as_str().is_some_and(|id| (1..=128).contains(&id.len())),
+                Self::SchemeId | Self::SavedSchemeId => {
+                    value.as_str().is_some_and(|id| (1..=pcbcraft_chrome::canvas_scheme::MAX_ID_BYTES).contains(&id.len()))
+                }
                 Self::SchemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::canvas_scheme::MAX_BYTES).contains(&text.len())),
                 Self::SchemeColors => scheme_colors(value).is_some(),
                 Self::Choice(values) => value.as_str().is_some_and(|value| values.contains(&value)),

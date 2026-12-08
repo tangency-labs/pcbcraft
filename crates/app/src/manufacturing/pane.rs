@@ -3,7 +3,7 @@ use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use pcbcraft_chrome::{Tokens, board, canvas_navigation, controls};
 use pcbcraft_engine::{
-    board::fabrication::review::{Finding, LayerRole, Mark},
+    board::fabrication::review::{Finding, Layer, LayerRole, Mark},
     schematic::Point,
 };
 
@@ -78,7 +78,7 @@ impl PcbApp {
                         for (index, (layer, visible)) in opened.package.layers.iter().zip(&mut state.visible).enumerate() {
                             ui.push_id(index, |ui| {
                                 ui.horizontal(|ui| {
-                                    board::layer_swatch(ui, layer_color(layer.role, &scheme));
+                                    board::layer_swatch(ui, layer_color(layer, &scheme));
                                     let label = if layer.role == LayerRole::InnerCopper { layer.name.as_str() } else { layer.role.label() };
                                     controls::checkbox(ui, visible, label).on_hover_text(&layer.name);
                                 });
@@ -139,7 +139,7 @@ fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation
     let points_per_nm = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for drill in [false, true] {
         for (layer, _) in opened.package.layers.iter().zip(visible).filter(|(layer, shown)| **shown && layer.role.is_drill() == drill) {
-            let color = layer_color(layer.role, &scheme);
+            let color = layer_color(layer, &scheme);
             for mark in &layer.marks {
                 let [a, b] = mark.bounds();
                 if Rect::from_two_pos(screen(a), screen(b)).intersects(rect) {
@@ -210,10 +210,11 @@ fn view_point(point: Point) -> Point {
 /// Review layer colours from [`review_scheme`]: each layer takes the scheme's colour for that
 /// layer, assembly drawings its fabrication colours, plated drills its through-hole pad colour
 /// and non-plated drills its mechanical colour.
-fn layer_color(role: LayerRole, scheme: &pcbcraft_chrome::canvas_scheme::CanvasScheme) -> Color32 {
-    match role {
+fn layer_color(layer: &Layer, scheme: &pcbcraft_chrome::canvas_scheme::CanvasScheme) -> Color32 {
+    match layer.role {
         LayerRole::TopCopper => scheme.copper_front,
-        LayerRole::InnerCopper => scheme.inner(0),
+        // `L2` is the first inner layer; the number comes from the file, not the visible order.
+        LayerRole::InnerCopper => scheme.inner(usize::from(layer.copper.unwrap_or(2).saturating_sub(2))),
         LayerRole::BottomCopper => scheme.copper_back,
         LayerRole::TopMask => scheme.mask.front,
         LayerRole::BottomMask => scheme.mask.back,

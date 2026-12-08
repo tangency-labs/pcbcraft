@@ -28,6 +28,11 @@ pub const MAX_NAME: usize = 80;
 pub const MAX_INNER: usize = 30;
 /// Most schemes a person may keep besides the built-in ones.
 pub const MAX_CUSTOM: usize = 64;
+
+/// The longest ID a scheme can be kept under: a [`MAX_NAME`] name whose every character
+/// lowercases to two (`İ` gives `i-`), behind the `custom-` prefix a built-in's ID gets and a
+/// `-64` collision suffix, with room to spare.
+pub const MAX_ID_BYTES: usize = 192;
 /// The ID that means "follow the interface theme" in preferences and commands.
 pub const FOLLOW: &str = "follow";
 
@@ -775,6 +780,9 @@ mod tests {
         assert_eq!((mine.id.as_str(), mine.name.as_str()), ("bench-green", "Bench green"));
         assert!(classic().renamed(&"x".repeat(MAX_NAME)).is_ok());
         assert!(classic().renamed(&format!(" {}", "x".repeat(MAX_NAME))).is_err(), "the limit counts the name as given");
+        // The longest ID a valid name can give still fits MAX_ID_BYTES with prefix and suffix.
+        let widest = classic().renamed(&"\u{130}".repeat(MAX_NAME)).unwrap();
+        assert!(format!("custom-{}-{MAX_CUSTOM}", widest.id).len() <= MAX_ID_BYTES, "{}", widest.id.len());
         let mut kept = Vec::new();
         assert_eq!(add(&mut kept, mine.clone()), Ok("bench-green".into()));
         kept[0].id = "bench-green-2".into();
