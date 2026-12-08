@@ -788,8 +788,26 @@ and `placement: "here"`, `"beside"` or `"window"`. `inspect_editor` reports
 Type, query and selected exact key. `app.library_browse` changes those view-only
 choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable part.
 `app.library_source` uses the same source actions as the ribbon: `add`, `refresh`,
-`relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add/relocate/export open host pickers, and Delete retains
+`relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add and relocate open a host picker only when `path` is absent (below); export always opens one, and Delete retains
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
+
+On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
+the picker, so an agent can finish the step without a person. `new` with `path`
+also takes optional `name` (default: the folder name), `library_id` (default:
+derived from the name, as the form does) and `license` (default:
+`MIT OR Apache-2.0`). The command refuses a `name` or `library_id` longer than
+64 characters and a `license` longer than 128, the library manifest's own limits.
+It applies the form's ID rules and writes through the same create path as the
+New library folder picker: an empty folder (or a path that does not exist yet)
+becomes the library itself, with no subfolder, and a folder that already holds
+anything is refused with nothing written. `add` with `path` loads the library in
+that folder; an empty folder keeps the load error instead of opening **Create a
+library here**, so use `new` with `path` for it. `path` is limited to 4096 UTF-8
+bytes (the schema's `maxLength` counts characters, so it is only an upper bound):
+a longer `path` is refused when the command is admitted, and a longer folder from
+a picker is refused before it registers, because saved registrations keep at most
+4096 bytes. The library is
+registered when `inspect_editor` shows it as a source.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
 exact symbol/footprint/part/orderable, or switches to the open document when that
@@ -841,8 +859,11 @@ that fixed requirement. Each package selects an exact footprint revision. When a
 explicitly assign every physical pad to a symbol terminal or to Unconnected.
 Several pads can belong to one terminal. Selecting a mapping row highlights its
 pad and corresponding terminal, including a terminal on another symbol unit.
-Units are read-only here and remain editable in the Symbol Editor. The model
-slot is reserved for future package-bound 3D support.
+Units are read-only here and remain editable in the Symbol Editor. Package
+details bind the package to an exact 3D model revision, mark it as having no
+body, or leave it unbound, and a bound model takes an alignment; see the
+[library workspace](library-workspace.md) for the form and the
+[model record contract](../design/3d-model-records.md) for the binding.
 
 The part document also carries **Description**, **Keywords** and **Links**
 fields: a one-line summary, a list of search tags and a list of label/URL
@@ -856,7 +877,9 @@ declared envelope and resolves the exact dependencies.
 
 The editor prepares new generic part revisions in `pcbcraft-part/6`, whether
 or not they carry device ratings or descriptive metadata. Clearing an optional
-field keeps the format current. An edited definition has a different dependency
+field keeps the format current. A package with a 3D model binding makes the
+revision `pcbcraft-part/7`, and publication requires its exact model record to
+be loaded. An edited definition has a different dependency
 digest, so placement captured against the earlier content must be refreshed.
 Schematic placement still requires an exact symbol.
 
@@ -902,7 +925,10 @@ filesystem paths and never confirms a save.
 `app.part_reference` chooses a typed association field at the captured document
 revision. A `new_package` field includes a new stable package ID and creates it
 only when an exact footprint is confirmed. A footprint field includes its stable package ID; changing it clears
-that package's old map before explicit remapping. Category and generic-part
+that package's old map before explicit remapping. A package's 3D model binding,
+including `no_body` and its alignment, is set through `app.part_edit`; the part
+form's model chooser keeps the alignment when another revision of the same model
+is chosen. Category and generic-part
 changes clear only their dependent values. Re-selecting the same exact address
 is a no-op. `library.search` accepts `include_older: true` to browse the same
 available, unambiguous exact revisions through MCP; default search stays latest-only.
