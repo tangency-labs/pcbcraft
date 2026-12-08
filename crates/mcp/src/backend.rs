@@ -585,6 +585,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::fill::INSPECT_FILL
                 | pcbcraft_engine::EXPORT_FABRICATION
                 | pcbcraft_engine::board::arc::SET_ARCS
+                | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::MERGE_TRACKS
                 | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                 | pcbcraft_engine::netlist::EXPORT_NETLIST
