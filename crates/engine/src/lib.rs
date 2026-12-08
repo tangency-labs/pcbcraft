@@ -266,6 +266,14 @@ enum ParamKind {
     FootprintPitch,
     BoardSide,
     RuleLength,
+    /// A design-check page start in the canonical finding order, from 0.
+    FindingOffset,
+    /// Most findings one design-check page lists, from 1 to its listing cap.
+    FindingLimit,
+    /// An earlier design-check report's fingerprint, 32 lowercase hex digits.
+    FindingFingerprint,
+    /// An earlier design-check report's `next` cursor, passed back unchanged.
+    FindingCursor,
     BoardRules,
     HoleSpacing,
     PlacementOrigin,
@@ -559,6 +567,10 @@ impl ParamKind {
             Self::PairName => nets::pair_name_schema(),
             Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
+            Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
+            Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
+            Self::FindingFingerprint => json!({"type":"string","pattern":"^[0-9a-f]{32}$"}),
+            Self::FindingCursor => json!({"type":"string","pattern":"^[A-Za-z0-9_-]+$","maxLength":board::drc::MAX_CURSOR_LEN}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
@@ -1086,6 +1098,16 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
+            Self::FindingOffset => {
+                Err("must be an integer finding offset from 0 to 9000; read later findings with after set to the report's next cursor")
+            }
+            Self::FindingLimit if value.as_u64().is_some_and(|n| (1..=board::drc::MAX_LISTED as u64).contains(&n)) => Ok(()),
+            Self::FindingLimit => Err("must be an integer page size from 1 to 1000"),
+            Self::FindingFingerprint if value.as_str().and_then(board::drc::Fingerprint::parse).is_some() => Ok(()),
+            Self::FindingFingerprint => Err("must be the 32 lowercase hex digits of an earlier report's fingerprint"),
+            Self::FindingCursor if value.as_str().and_then(board::drc::Cursor::parse).is_some() => Ok(()),
+            Self::FindingCursor => Err("must be the next cursor of an earlier report"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {
@@ -3550,9 +3572,28 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check the board for clearance, track width, annular ring, optional hole spacing, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report.",
+        summary: "Check the board for clearance, track width, annular ring, optional hole spacing, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
+            Param {
+                name: "offset",
+                required: false,
+                summary: "Findings to skip in the canonical order, 0 to 9000; defaults to 0. Use the report's next_offset to read the next page, or after for findings beyond the offset range",
+                kind: ParamKind::FindingOffset,
+            },
+            Param {
+                name: "after",
+                required: false,
+                summary: "The report's next cursor; lists the findings after the last one that report listed. Reads any page with bounded memory; not combined with offset",
+                kind: ParamKind::FindingCursor,
+            },
+            Param { name: "limit", required: false, summary: "Most findings to list, 1 to 1000; defaults to 1000", kind: ParamKind::FindingLimit },
+            Param {
+                name: "fingerprint",
+                required: false,
+                summary: "The first page's report fingerprint; the report's stale is then true when the findings changed since, for example after removing or refilling pours, so read again from offset 0",
+                kind: ParamKind::FindingFingerprint,
+            },
             Param {
                 name: "clearance_nm",
                 required: false,
