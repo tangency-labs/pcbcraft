@@ -61,6 +61,7 @@ pub mod projection;
 pub mod query;
 pub mod ratsnest;
 pub mod reference;
+pub mod reference_check;
 pub mod region;
 pub(crate) mod relations;
 pub mod route;
