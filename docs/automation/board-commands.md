@@ -172,8 +172,10 @@ for a logical pin, or `target: {"junction":"junction-N"}` for a physical open
 wire end, plus `marked` and `expected_revision`. Both forms use the same edits
 as Q and the Capture tool. To mark or clear many at once, send `targets`, a
 list of 1 to 4096 such objects, instead of `target`; every listed target gets
-the same `marked` state. The list is checked as a whole before anything
-changes and is one revision and one Undo step. An unknown or malformed target
+the same `marked` state. The published parameter schema requires exactly one
+of `target` and `targets` with a top-level `oneOf`, so a schema validator
+refuses a call with both or neither, as the command does. The list is checked
+as a whole before anything changes and is one revision and one Undo step. An unknown or malformed target
 refuses the whole call with an error that starts `targets[N]` and the target's
 value, and the revision stays the same. With `marked: true`, so does a wire end
 that is not dangling or a target past the marker limit. Removing marks

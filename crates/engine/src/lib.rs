@@ -1367,12 +1367,16 @@ pub struct Command {
 impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
+    /// `schematic.set_no_connect` publishes a top-level `oneOf` so exactly one of `target` and
+    /// `targets` is given, the same rule its handler enforces.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
     }
 
     /// Build a closed parameter schema directly from typed entries. Nested review
     /// intents omit the outer revision, but use the same native parameter declarations.
+    /// Cross-parameter rules that a `Param` list cannot express (`dependentRequired`, `allOf`,
+    /// `if`/`then`, a top-level `oneOf` of exclusive forms) are added here by command ID.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -1394,6 +1398,9 @@ impl Command {
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
+        }
+        if self.id == no_connect::SET {
+            schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
         }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({

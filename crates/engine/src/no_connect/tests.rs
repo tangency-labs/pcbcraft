@@ -139,6 +139,39 @@ fn one_bad_target_refuses_the_whole_list() {
     }
 }
 
+/// Whether a call's top-level parameters satisfy the published object schema: every required
+/// name present, no name outside `properties`, and exactly one `oneOf` alternative matched.
+/// Alternatives are `required` lists only; nested values are left to the parameter kinds.
+fn top_level_accepts(schema: &Value, params: &Value) -> bool {
+    let params = params.as_object().unwrap();
+    let has_all = |names: &Value| names.as_array().unwrap().iter().all(|name| params.contains_key(name.as_str().unwrap()));
+    let known = schema["properties"].as_object().unwrap();
+    let matched = schema["oneOf"].as_array().unwrap().iter().filter(|alternative| has_all(&alternative["required"])).count();
+    has_all(&schema["required"]) && params.keys().all(|name| known.contains_key(name)) && matched == 1
+}
+
+/// The published contract requires exactly one of `target` and `targets`: the single-target
+/// forms and a batch validate, both or neither do not, and the snapshot publishes the same rule.
+#[test]
+fn published_schema_requires_exactly_one_target_form() {
+    let command = crate::catalog().iter().find(|command| command.id == SET).unwrap().to_json();
+    let schema = &command["params"];
+    assert_eq!(schema["oneOf"], json!([{"required":["target"]},{"required":["targets"]}]));
+    let snapshot: Value = serde_json::from_str(include_str!("../../../../docs/schemas/command-contracts.json")).unwrap();
+    assert_eq!(snapshot["commands"][SET]["params"]["oneOf"], schema["oneOf"]);
+    let pin = json!({"part":"component-1","terminal":"1"});
+    let end = json!({"junction":"junction-1"});
+    for (params, accepted) in [
+        (json!({"target":pin,"marked":true,"expected_revision":0}), true),
+        (json!({"target":end,"marked":false,"expected_revision":0}), true),
+        (json!({"targets":[pin, end],"marked":true,"expected_revision":0}), true),
+        (json!({"target":pin,"targets":[end],"marked":true,"expected_revision":0}), false),
+        (json!({"marked":true,"expected_revision":0}), false),
+    ] {
+        assert_eq!(top_level_accepts(schema, &params), accepted, "{params}");
+    }
+}
+
 /// Open a project whose first part carries marks on pin 1, captured as an output, and on a
 /// terminal `OLD` with no placed appearance, as an older or edited project can hold them.
 fn retained_marks() -> (Session, Target) {

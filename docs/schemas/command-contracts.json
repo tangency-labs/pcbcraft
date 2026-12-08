@@ -19917,6 +19917,18 @@
     "schematic.set_no_connect": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "target"
+            ]
+          },
+          {
+            "required": [
+              "targets"
+            ]
+          }
+        ],
         "properties": {
           "expected_revision": {
             "minimum": 0,
