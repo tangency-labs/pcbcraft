@@ -2387,13 +2387,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: wire::cleanup::PREVIEW,
         title: "Preview Wire Cleanup",
-        summary: "Preview rerouting selected wires without editing. Includes each changed route and the before-and-after totals for bends, crossings and length. Endpoints, junctions and unselected wires stay fixed.",
+        summary: "Preview rerouting selected wires without editing. Includes each changed route, the before-and-after totals for bends, crossings and length, and the selected wires still through a symbol body or over a pin. Endpoints, junctions and unselected wires stay fixed.",
         params: &[ITEMS, Param { required: false, ..EXPECTED_REVISION }],
     },
     Command {
         id: wire::cleanup::CLEAN_UP,
         title: "Clean Up Selected Wires",
-        summary: "Reroute selected wires between their existing endpoints. Uses the previewed routes, clear of symbols, labels and other wires' contacts, with the lowest weighted cost of crossings, bends and length. The netlist and unselected wires are unchanged. Undoable.",
+        summary: "Reroute selected wires between their existing endpoints. Uses the previewed routes, clear of symbols, labels and other wires' contacts, with the lowest weighted cost of crossings, bends and length, and lists the selected wires still through a symbol body or over a pin. The netlist and unselected wires are unchanged. Undoable.",
         params: &[ITEMS, EXPECTED_REVISION],
     },
     Command {
@@ -5537,7 +5537,8 @@ impl Session {
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
-    /// board has no setup.
+    /// board has no setup. Wire cleanup adds `wire_cleanup.obstructed`, the selected wires
+    /// still through or along a symbol body or over a pin after the cleanup.
     /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -5820,6 +5821,11 @@ impl Session {
             return self.check_reference_copper(params);
         }
         self.apply(id, params)?;
+        if id == wire::cleanup::CLEAN_UP {
+            let mut result = self.inspect();
+            result["wire_cleanup"] = self.wire_cleanup_reply(params)?;
+            return Ok(result);
+        }
         if id == board::identity::CREATE_BOARD {
             let mut result = self.inspect();
             if let Some(next) = self.create_board_next() {
@@ -5850,9 +5856,9 @@ impl Session {
     /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks` and
     /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`, and a footprint-move
     /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Creating board
-    /// commands include the identities they created (see [`Self::create_with_ids`]). Every other
-    /// command returns the revision from [`Self::apply`]. Scope and stale-revision refusals come
-    /// first, as in `execute`.
+    /// commands include the identities they created (see [`Self::create_with_ids`]). Wire cleanup
+    /// also returns `wire_cleanup.obstructed`. Every other command returns the revision from
+    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, false);
@@ -5865,6 +5871,10 @@ impl Session {
             let mut result = self.create_with_ids(id, params)?;
             result.insert("revision".into(), json!(self.revision));
             return Ok(Value::Object(result));
+        }
+        if id == wire::cleanup::CLEAN_UP {
+            let revision = self.apply(id, params)?;
+            return Ok(json!({"revision":revision,"wire_cleanup":self.wire_cleanup_reply(params)?}));
         }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
