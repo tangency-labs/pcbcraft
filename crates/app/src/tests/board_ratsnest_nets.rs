@@ -9,8 +9,9 @@ use pcbcraft_engine::{
 };
 use uuid::Uuid;
 
-/// Four resistors on an accepted board, R1.1–R2.1 and R3.1–R4.1 joined on separate rows, open in
-/// PCB Layout: two persistent nets with one airwire each. Returns the symbol IDs in order.
+/// Four resistors on an accepted board, R1.1–R2.1 (net NA) and R3.1–R4.1 (net NB) joined on
+/// separate rows and named by local labels, open in PCB Layout: two persistent nets with one
+/// airwire each. Returns the symbol IDs in order.
 pub(crate) fn two_nets<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
@@ -34,6 +35,15 @@ pub(crate) fn two_nets<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
             CONNECT_PINS,
             &json!({"from":{"symbol":symbols[from],"terminal":"1"},"to":{"symbol":symbols[to],"terminal":"1"},"expected_revision":revision}),
         );
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    }
+    // Name each net with a local label on its first pin, which gives it a persistent net record.
+    for (symbol, name) in [(&symbols[0], "NA"), (&symbols[2], "NB")] {
+        let terminal = pcbcraft_engine::schematic::Terminal::parse(&json!({"symbol":symbol,"terminal":"1"})).unwrap();
+        let at = h.state().session.project().unwrap().terminal_position(terminal).unwrap();
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
     }
     let revision = h.state().session.revision();
@@ -171,8 +181,8 @@ fn board_context_menu_hides_shows_only_and_restores_a_nets_airwires() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn ratsnest_net_command_is_per_view_saved_and_survives_a_rename() {
-    use pcbcraft_engine::{net_labels, schematic::Terminal};
-    let (mut h, symbols) = two_nets();
+    use pcbcraft_engine::net_labels;
+    let (mut h, _) = two_nets();
     let nets = ratsnest_nets(&mut h);
     let (a, b) = (nets[0].0, nets[1].0);
     let before = document(&h);
@@ -205,12 +215,16 @@ fn ratsnest_net_command_is_per_view_saved_and_survives_a_rename() {
     restored.sync(&h.state().session);
     assert_eq!(restored.board.ratsnest_nets, filter);
 
-    // Name both connected nets on the schematic; the hidden one keeps its persistent ID and filter.
-    for (symbol, name) in [(&symbols[0], "SIG_A"), (&symbols[2], "SIG_B")] {
-        let terminal = Terminal::parse(&json!({"symbol":symbol,"terminal":"1"})).unwrap();
-        let at = h.state().session.project().unwrap().terminal_position(terminal).unwrap();
+    // Rename both nets' labels on the schematic; the hidden one keeps its persistent ID and filter.
+    for name in ["SIG_A", "SIG_B"] {
+        let project = h.state().session.project().unwrap();
+        let old = if name == "SIG_A" { "NA" } else { "NB" };
+        let label = project.net_labels().iter().find(|label| label.name == old).unwrap().clone();
         let revision = h.state().session.revision();
-        h.state_mut().run(net_labels::ADD, &json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+        h.state_mut().run(
+            net_labels::SET,
+            &json!({"id":label.object_id(),"name":name,"style":"local","x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"rotation":label.rotation,"expected_revision":revision}),
+        );
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
     }
     h.run();
