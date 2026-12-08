@@ -776,6 +776,12 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_document_browse",
+            title: "Browse Library Beside Document",
+            summary: "Show Parts Library beside the symbol or footprint document in a pane and select that document's item when a loaded source holds it. Reuses a Parts Library pane in the same window; the document and its edits stay in place.",
+            params: &[VIEW],
+        },
+        WindowCommand {
             id: "app.library_browse",
             title: "Browse Library",
             summary: "Browse registered sources or exact project pins without changing project revision/history. Inspect its selection through inspect_editor.",
