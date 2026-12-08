@@ -424,6 +424,8 @@ fn every_rule_holds_in_the_listed_schema_positions() {
         ("uniqueItems false made true", json!({"uniqueItems": false}), json!({"uniqueItems": true}), true),
         ("additionalProperties loosened", closed(json!({})), open(json!({})), false),
         ("items loosened", json!({"items": {"maximum": 3}}), json!({"items": {"maximum": 4}}), false),
+        ("propertyNames loosened", json!({"propertyNames": {"minLength": 3}}), json!({"propertyNames": {"minLength": 2}}), false),
+        ("propertyNames tightened", json!({"propertyNames": {"minLength": 2}}), json!({"propertyNames": {"minLength": 3}}), true),
         ("anyOf alternative appended", json!({"anyOf": [{"type": "string"}]}), json!({"anyOf": [{"type": "string"}, {"type": "null"}]}), false),
         ("prefixItems child loosened", json!({"prefixItems": [{"maximum": 3}]}), json!({"prefixItems": [{"maximum": 4}]}), false),
         ("prefixItems child tightened", json!({"prefixItems": [{"maximum": 4}]}), json!({"prefixItems": [{"maximum": 3}]}), true),
@@ -768,6 +770,25 @@ fn empty_reference_targets_cannot_disappear_without_a_diagnostic() {
             }
         }
     }
+}
+
+/// A UUID key constraint is independent of the permitted values in a sheet-override map.
+#[test]
+fn property_names_comparison_tracks_sheet_key_constraints() {
+    let sheets = |key_schema: Option<Value>| {
+        let mut map = json!({"type": "object", "additionalProperties": {"type": "object"}});
+        if let Some(key_schema) = key_schema {
+            map["propertyNames"] = key_schema;
+        }
+        json!({"type": "object", "properties": {"sheets": map}, "additionalProperties": false})
+    };
+    let uuid = || Some(json!({"format": "uuid"}));
+    let path = "`schematic.synthetic` params.properties.sheets.propertyNames";
+    assert_eq!(differences(sheets(None), sheets(uuid())), [format!("breaking: {path}: changed from absent to {{\"format\":\"uuid\"}}")]);
+    assert_eq!(differences(sheets(uuid()), sheets(None)), [format!("compatible: {path}: changed from {{\"format\":\"uuid\"}} to absent")]);
+    let date = Some(json!({"format": "date"}));
+    assert_eq!(differences(sheets(uuid()), sheets(date)), [format!("breaking: {path}.format: changed from \"uuid\" to \"date\"")]);
+    assert!(differences(sheets(uuid()), sheets(uuid())).is_empty());
 }
 
 /// Every keyword the real catalog uses has its own rule in `compare`; any other keyword falls to
@@ -1153,4 +1174,48 @@ fn all_of_guards_on_equivalent_composite_values_are_breaking() {
         let changes = differences(old, new);
         assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.allOf")), "{changes:?}");
     }
+}
+
+/// A top-level `oneOf` of exclusive `required` forms joins a closed schema compatibly when the
+/// old required parameters select one form and every other form needs a parameter the old
+/// schema refused, as the bulk no-connect `target`/`targets` rule does. Other shapes stay breaking.
+#[test]
+fn exclusive_required_forms_added_beside_an_old_form_are_compatible() {
+    let one = json!({"type": "integer"});
+    let old = json!({"type": "object", "properties": {"target": one, "marked": one, "note": one}, "required": ["target", "marked"], "additionalProperties": false});
+    let with = |one_of: Value, required: Value| {
+        let mut new = old.clone();
+        new["properties"]["targets"] = json!({"type": "array"});
+        new["properties"]["extra"] = json!({"type": "integer"});
+        new["required"] = required;
+        new["oneOf"] = one_of;
+        new
+    };
+    let exclusive = json!([{"required": ["target"]}, {"required": ["targets"]}]);
+    let changes = differences(old.clone(), with(exclusive.clone(), json!(["marked"])));
+    assert!(changes.iter().any(|change| change.contains("params.oneOf")), "{changes:?}");
+    assert!(changes.iter().all(|change| change.starts_with("compatible:")), "{changes:?}");
+
+    for (case, one_of) in [
+        ("no form matches old calls", json!([{"required": ["targets"]}, {"required": ["extra"]}])),
+        ("two forms match old calls", json!([{"required": ["target"]}, {"required": ["marked"]}])),
+        ("a form an old call may match", json!([{"required": ["target"]}, {"required": ["note"]}])),
+        ("a form with another keyword", json!([{"required": ["target"]}, {"required": ["targets"], "type": "object"}])),
+        ("an empty form", json!([{"required": ["target"]}, {"required": []}])),
+    ] {
+        let changes = differences(old.clone(), with(one_of, json!(["marked"])));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "{case}: {changes:?}");
+    }
+
+    let mut open = old.clone();
+    open["additionalProperties"] = json!(true);
+    let mut open_new = with(exclusive.clone(), json!(["marked"]));
+    open_new["additionalProperties"] = json!(true);
+    let changes = differences(open, open_new);
+    assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "open schema: {changes:?}");
+
+    let mut existing = old.clone();
+    existing["oneOf"] = json!([{"required": ["target"]}]);
+    let changes = differences(existing, with(exclusive, json!(["marked"])));
+    assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "changed oneOf: {changes:?}");
 }

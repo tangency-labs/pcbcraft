@@ -21,7 +21,7 @@ const MAX_FIELDS: usize = 64;
 pub(crate) const COMMAND: Command = Command {
     id: SET_FIELDS,
     title: "Edit Component Fields",
-    summary: "Set reference, value, component fields and footprint assignments on several physical components in one undo step. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
+    summary: "Set reference, value, component fields and footprint assignments on several components in one undo step. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
     params: &[
         Param {
             name: "edits",
@@ -247,7 +247,7 @@ impl Session {
 
 /// Drop layouts that refer to deleted fields on every placed unit, copying only sheets whose
 /// symbols actually need an edit. This runs on the candidate for both preview and apply.
-fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64, Vec<&str>>) {
+pub(super) fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64, Vec<&str>>) {
     if removed.is_empty() {
         return;
     }

@@ -19,6 +19,9 @@ use std::{
 const JOIN_MM: f64 = TOLERANCE_MM * 0.1;
 /// Only treat supports as identical when their disagreement is below the join tolerance.
 const SUPPORT_MM: f64 = JOIN_MM;
+/// Most input boundary loops one arrangement accepts. Result loops are not capped by this:
+/// they are already bounded by [`MAX_SEGMENTS`] result pieces and by the [`MAX_WORK`] budget
+/// that hole ownership spends, so a result with many small islands stays analytic (#873).
 const MAX_LOOPS: usize = 1_024;
 const MAX_SEGMENTS: usize = 8_192;
 const MAX_WORK: usize = 4_194_304;
@@ -613,6 +616,7 @@ fn cell(p: Vec2) -> (i64, i64) {
 }
 
 /// Join supported pieces into closed loops when each join has a unique continuation.
+/// Every loop holds at least one piece, so the caller's piece limit also bounds the loop count.
 fn stitch(pieces: Vec<Seg2>) -> Option<Vec<Loop2>> {
     let mut starts = BTreeMap::new();
     for (i, &piece) in pieces.iter().enumerate() {
@@ -655,7 +659,7 @@ fn stitch(pieces: Vec<Seg2>) -> Option<Vec<Loop2>> {
             segs.push(pieces[next]);
             next = outgoing[next];
         }
-        if next != start || loops.len() >= MAX_LOOPS {
+        if next != start {
             return None;
         }
         let lp = Loop2 { segs };
@@ -864,5 +868,39 @@ mod tests {
         let cut = difference_many(&stock, &cutters).expect("a single relevant cutter fits the budget");
         assert_eq!(cut.regions[0].holes.len(), 1);
         assert_eq!(cut.contains([0, 0]).unwrap(), Some(false));
+    }
+
+    /// A grid of 33 by 33 crossing strips leaves 1,024 enclosed islands, so the result has more
+    /// loops than the input limit. Few inputs and pieces must still resolve here, instead of
+    /// falling back to the general kernel, which took about 100 times longer on a zone fill (#873).
+    #[test]
+    fn many_result_loops_stay_in_one_arrangement() {
+        const K: i64 = 33;
+        const PITCH: i64 = 1_000_000;
+        const HALF: i64 = 150_000;
+        let span = (K - 1) * PITCH;
+        let strips: Vec<_> = (0..K)
+            .flat_map(|i| {
+                let at = i * PITCH;
+                [rectangle(-PITCH, at - HALF, span + PITCH, at + HALF), rectangle(at - HALF, -PITCH, at + HALF, span + PITCH)]
+            })
+            .collect();
+        let stock = rectangle(-5 * PITCH, -5 * PITCH, span + 5 * PITCH, span + 5 * PITCH);
+        let (length, width) = ((span + 2 * PITCH) as f64, (2 * HALF) as f64);
+        let strip_area = 2.0 * K as f64 * width * length - (K * K) as f64 * width * width;
+        let islands = ((K - 1) * (K - 1)) as usize;
+        assert!(islands + 2 > MAX_LOOPS);
+
+        let cut = difference_many(&stock, &strips).expect("1,026 result loops from 67 inputs fit the piece and work budgets");
+        assert_eq!(cut.region_count(), islands + 1);
+        let expected = stock.area().unwrap().value_nm2 - strip_area;
+        assert!((cut.area().unwrap().value_nm2 - expected).abs() < 100.0, "{} vs {expected}", cut.area().unwrap().value_nm2);
+        assert_eq!(cut.contains([PITCH / 2, PITCH / 2]).unwrap(), Some(true));
+        assert_eq!(cut.contains([0, 0]).unwrap(), Some(false));
+
+        let united = union(&strips).expect("one outline with 1,024 holes stays analytic");
+        assert_eq!(united.region_count(), 1);
+        assert_eq!(united.regions[0].holes.len(), islands);
+        assert!((united.area().unwrap().value_nm2 - strip_area).abs() < 100.0);
     }
 }

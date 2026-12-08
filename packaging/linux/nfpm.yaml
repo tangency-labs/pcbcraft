@@ -64,3 +64,9 @@ contents:
   - src: packaging/linux/io.tangencylabs.pcbcraft.desktop
     dst: /usr/share/applications/io.tangencylabs.pcbcraft.desktop
     file_info: { mode: 0644 }
+  - src: crates/app/assets/icon/io.tangencylabs.pcbcraft.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.tangencylabs.pcbcraft.svg
+    file_info: { mode: 0644 }
+  - src: crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/io.tangencylabs.pcbcraft.png
+    file_info: { mode: 0644 }

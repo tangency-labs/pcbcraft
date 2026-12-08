@@ -256,6 +256,8 @@ impl Project {
             .max(self.net_registry.highest_object_id())
             .max(self.board.baseline.as_ref().and_then(|baseline| baseline.components.keys().next_back().copied()).unwrap_or(0))
             .max(self.board.footprints().last().map_or(0, |f| f.id))
+            // A stale variant choice keeps its component ID reserved.
+            .max(self.assembly_variants.iter().filter_map(|variant| variant.population.keys().next_back().copied()).max().unwrap_or(0))
     }
 }
 
@@ -278,7 +280,8 @@ pub fn scoped_command(id: &str) -> bool {
 
 impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
-    /// no-op preserves the exact canonical snapshot and history; success commits once project-wide.
+    /// no-op preserves the exact canonical snapshot and history; success commits once project-wide
+    /// and carries a drawn wire's lineage back for its reply.
     /// `schematic.connect_pins` without `sheet` in a multi-sheet project targets the sheet
     /// holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
@@ -307,6 +310,7 @@ impl Session {
             }
             project.sheet_index = 0;
             self.change(project)?;
+            self.wire_lineage = transaction.wire_lineage.take();
         }
         Ok(self.revision)
     }

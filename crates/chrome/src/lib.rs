@@ -26,6 +26,7 @@ pub mod i18n;
 pub mod library_sources;
 pub mod library_workspace;
 pub mod menu;
+mod movable_modal;
 pub mod net_label;
 pub mod paper;
 pub mod part_form;
