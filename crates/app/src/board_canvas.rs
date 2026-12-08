@@ -209,7 +209,7 @@ fn paint_reference_location(
             crate::board_reference_check::Marker::Finding => tokens.error,
             crate::board_reference_check::Marker::MaterialWitness => tokens.accent,
         };
-        painter.rect_stroke(bounds, 0., egui::Stroke::new(3.5, tokens.board_canvas), egui::StrokeKind::Middle);
+        painter.rect_stroke(bounds, 0., egui::Stroke::new(3.5, pcbcraft_chrome::canvas_scheme::active().background), egui::StrokeKind::Middle);
         painter.rect_stroke(bounds, 0., egui::Stroke::new(1.5, color), egui::StrokeKind::Middle);
     }
 }
