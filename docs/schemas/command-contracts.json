@@ -16136,6 +16136,14 @@
     "pcb.tune_track_length": {
       "params": {
         "additionalProperties": false,
+        "dependentRequired": {
+          "from": [
+            "to"
+          ],
+          "to": [
+            "from"
+          ]
+        },
         "oneOf": [
           {
             "not": {

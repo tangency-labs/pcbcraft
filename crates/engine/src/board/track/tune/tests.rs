@@ -271,3 +271,10 @@ fn a_range_avoids_a_crowded_stretch() {
     let error = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"to_nm":length + 10})).unwrap_err();
     assert!(error.contains("0 <= from_nm < to_nm"), "{error}");
 }
+
+/// The published schema requires `from` and `to` together, as tuning refuses one pad alone.
+#[test]
+fn the_schema_requires_both_pads_or_neither() {
+    let command = crate::catalog().iter().find(|command| command.id == TUNE_TRACK_LENGTH).unwrap();
+    assert_eq!(command.to_json()["params"]["dependentRequired"], serde_json::json!({"from": ["to"], "to": ["from"]}));
+}

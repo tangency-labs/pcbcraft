@@ -1411,6 +1411,8 @@ impl Command {
                 {"required": ["add_length_nm"], "not": {"anyOf": measurement}},
                 {"required": ["target_length_nm", "target"], "not": {"required": ["add_length_nm"]}}
             ]);
+            // A measured span names both pads or neither.
+            schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
         }
         schema
     }
