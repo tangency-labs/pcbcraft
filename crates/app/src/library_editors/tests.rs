@@ -2723,3 +2723,179 @@ fn symbol_handles_keep_the_plain_accent_under_any_pcb_scheme() {
     assert_eq!(super::canvas::handle_color(Kind::Symbol), pcbcraft_chrome::Tokens::plain().accent);
     pcbcraft_chrome::canvas_scheme::apply(None);
 }
+
+/// The views of the main window, in layout order.
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+fn main_views(app: &PcbApp) -> Vec<crate::ViewId> {
+    app.views.hosts[&app.views.main].layout.views()
+}
+
+/// Browse from a published symbol's document opens Parts Library beside it with that symbol
+/// selected. The document keeps its pane and its unsaved edit; a second Browse reuses the
+/// Parts Library pane instead of opening another and expands its collapsed Preview (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_shows_the_published_item_beside_its_document() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let pane = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":pane.0})).unwrap();
+    let id = app.library_editors.active.unwrap();
+    assert_eq!(app.views.view(pane).unwrap().definition, Some(id));
+    let first = *app.library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+    app.library_editors.edit(id, 0, Action::Delete { objects: vec![first] }).unwrap();
+    let edited = app.library_editors.documents[&id].session.snapshot();
+
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    let views = main_views(&app);
+    assert_eq!(views.len(), 2, "Parts Library opens beside the document");
+    let library = *views.iter().find(|view| **view != pane).unwrap();
+    assert_eq!(app.views.active.id(), library, "the Parts Library pane becomes active");
+    assert_eq!(app.views.view(pane).unwrap().definition, Some(id), "the document keeps its pane");
+    assert_eq!(app.library_editors.documents[&id].session.snapshot(), edited, "the unsaved edit is kept");
+    assert!(app.library_editors.documents[&id].session.dirty());
+    let state = app.views.view(library).unwrap().library.as_ref().unwrap();
+    assert_eq!(state.source_id(), Some("deletable-symbol"));
+    assert_eq!(state.selected_key(), Some(&key));
+
+    app.views.view_mut(library).unwrap().library.as_mut().unwrap().collapse_preview();
+    app.home = true;
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    assert_eq!(main_views(&app), views, "a second Browse reuses the Parts Library pane");
+    assert!(!app.home, "reusing the pane leaves Home so the result is visible");
+    let state = app.views.view(library).unwrap().library.as_ref().unwrap().inspect();
+    assert_eq!(state["preview_collapsed"], false, "Browse expands the collapsed Preview to show the item");
+    assert_eq!(state["selected"], json!(key));
+}
+
+/// A Parts Library tab in the document's own pane is not reused: switching to it would hide
+/// the document. Browse opens Parts Library in a pane beside it instead, and the document stays
+/// the active tab of its pane (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_does_not_reuse_a_library_tab_in_the_documents_pane() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let pane = app.views.active.id();
+    // The pane gets a second tab showing the root sheet, then that tab shows Parts Library.
+    let root = app.session.project().unwrap().sheet_target();
+    let tab = app.views.open_document(pane, crate::editor_view::DocumentTarget::Sheet(root), &app.session).unwrap();
+    assert_ne!(tab, pane);
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"view":tab.0,"workspace":"library","placement":"here"})).unwrap();
+    app.activate_editor(&ctx, pane);
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":pane.0})).unwrap();
+    let group = |app: &PcbApp| app.views.hosts[&app.views.main].layout.group(pane).unwrap().views();
+    assert_eq!(group(&app), vec![pane, tab], "the document and a Parts Library tab share one pane");
+    assert!(app.views.view(tab).unwrap().library.is_some());
+
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    assert_eq!(group(&app), vec![pane, tab], "the document's pane keeps its tabs");
+    assert!(app.views.hosts[&app.views.main].layout.visible_views().contains(&pane), "the document stays visible");
+    let views = main_views(&app);
+    let library = *views.iter().find(|view| !group(&app).contains(view)).expect("Parts Library opens in another pane");
+    assert_eq!(app.views.view(library).unwrap().library.as_ref().unwrap().selected_key(), Some(&key));
+}
+
+/// Browse from a new draft shows Parts Library with nothing selected, also when it reuses a
+/// pane that had another item selected, and a pane without a definition document refuses it
+/// (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_from_a_draft_selects_nothing_and_needs_a_document() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let library = app.views.active.id();
+    assert!(
+        app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":library.0})).unwrap_err().contains("Symbol or Footprint Editor")
+    );
+    let selected = |app: &PcbApp, view| app.views.view(view).unwrap().library.as_ref().unwrap().selected_key().cloned();
+    app.new_library_item(Kind::Footprint);
+    let pane = app.views.active.id();
+    assert!(app.views.view(pane).unwrap().definition.is_some());
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    let views = main_views(&app);
+    let library = *views.iter().find(|view| **view != pane).unwrap();
+    assert_eq!(selected(&app, library), None);
+
+    // A second Browse reuses that pane; an item chosen there meanwhile is unrelated to the draft.
+    // Without a publish source (no writable library chosen) Browse has neither source nor item.
+    let draft = app.views.view(pane).unwrap().definition.unwrap();
+    app.library_editors.documents.get_mut(&draft).unwrap().publish_source = None;
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":library.0,"source":"deletable-symbol","item":key.id})).unwrap();
+    assert_eq!(selected(&app, library), Some(key));
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    assert_eq!(main_views(&app), views, "Browse reuses the Parts Library pane");
+    assert_eq!(selected(&app, library), None, "the unrelated item is no longer selected");
+}
+
+/// **Library › Browse** is a named live target on the Library tab and opens Parts Library
+/// beside the document when clicked (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_ribbon_tool_is_named_and_opens_parts_library() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    app.automation.observing = true;
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click_tab(&mut h, "Library");
+    h.run();
+    let ctx = h.ctx.clone();
+    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"toolbar:Parts Library:"})).unwrap();
+    assert!(
+        handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == "toolbar:Parts Library:Browse" && item["enabled"] == true),
+        "{handles}"
+    );
+    h.get_by_label("Show this item in Parts Library beside the document").click();
+    h.run();
+    let app = h.state();
+    let views = main_views(app);
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().any(|view| app.views.view(*view).unwrap().library.is_some()));
+    assert!(views.iter().any(|view| app.views.view(*view).unwrap().definition.is_some()), "the document stays open");
+}
+
+/// When two loaded sources hold the same symbol identity at different revisions, Browse
+/// selects the source holding the revision the document was published as, even when the
+/// document's publish source holds only an older revision (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_prefers_the_source_holding_the_published_revision() {
+    use pcbcraft_engine::authoring::publishing;
+    use pcbcraft_engine::library::sources::{Documents, NativeSource};
+    let manifest = publishing::new_library("dup", "Duplicate", "MIT OR Apache-2.0").unwrap();
+    let item = Arc::new(Item::new(Kind::Symbol).unwrap());
+    let source = |latest: u32| {
+        let prepared = publishing::prepare(item.clone(), &manifest, latest, Some(latest), false).unwrap();
+        let mut documents = Documents::from([("library.json".to_owned(), manifest.clone())]);
+        documents.extend(prepared.documents().clone());
+        Arc::new(NativeSource::load(&documents).unwrap())
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    app.session.install_library_source("a-old", source(0)).unwrap();
+    app.session.install_library_source("b-new", source(1)).unwrap();
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "b-new".into(),
+        path: temp.path().to_string_lossy().into_owned(),
+        name: "Duplicate".into(),
+        writable: true,
+    });
+    let ctx = egui::Context::default();
+    app.place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    let pane = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":pane.0,"source":"b-new","item":item.id})).unwrap();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":pane.0})).unwrap();
+    let document = app.library_editors.active.unwrap();
+    assert_eq!(app.library_editors.documents[&document].session.published().unwrap().revision, 2);
+    assert_eq!(app.library_editors.documents[&document].publish_source.as_deref(), Some("b-new"), "Edit records its source");
+    // The user picks another destination that holds only revision 1.
+    app.library_editors.documents.get_mut(&document).unwrap().publish_source = Some("a-old".into());
+
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    let library = *main_views(&app).iter().find(|view| **view != pane).unwrap();
+    let state = app.views.view(library).unwrap().library.as_ref().unwrap();
+    assert_eq!(state.source_id(), Some("b-new"), "the source holding revision 2, although the publish source comes first");
+    assert_eq!(state.selected_key().map(|key| key.revision), Some(2));
+}

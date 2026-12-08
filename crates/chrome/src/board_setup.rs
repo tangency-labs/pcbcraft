@@ -228,6 +228,36 @@ pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Int
     response
 }
 
+/// Name a Board Setup value whose card heading already gives its owner, so `label` can stay
+/// short while `name` remains the complete accessible name. `example` is shown dimmed only
+/// while the field is empty and never becomes its text, so a blank field stays blank. A `unit`
+/// is drawn beside the input at its natural width, reserved before the input is sized, so a
+/// narrow label column or field cannot elide it.
+pub fn named_value(
+    ui: &mut Ui,
+    label: &str,
+    name: &str,
+    value: &mut String,
+    unit: Option<&str>,
+    example: &str,
+    handle: impl Into<String>,
+) -> egui::Response {
+    let t = Tokens::get();
+    let response = field(ui, label, |ui| {
+        let unit = unit.map(|unit| ui.painter().layout_no_wrap(unit.to_owned(), egui::TextStyle::Body.resolve(ui.style()), t.text_dim));
+        let reserved = unit.as_ref().map_or(0., |unit| unit.size().x + ui.spacing().item_spacing.x);
+        let input = crate::properties::input(value).hint_text(example.to_owned());
+        let response = ui.add_sized(vec2((ui.available_width() - reserved).max(0.), t.control_height), input);
+        if let Some(unit) = unit {
+            ui.add(egui::Label::new(unit).extend());
+        }
+        response
+    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// A material's routine card gives its family and usage before optional technical records.
 pub fn material_heading(ui: &mut Ui, name: &str, family: Option<&str>, used: bool) {
     let t = Tokens::get();
