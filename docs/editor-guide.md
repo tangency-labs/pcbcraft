@@ -1259,7 +1259,8 @@ tracks, follow, and a move that would detach a direct pad, track or via contact 
 nets is refused, leaving the board unchanged. Connections made only through zone fills are
 not checked, and DRC may not report every one that is lost, such as an unassigned via and
 its track moved off a zone; refill and inspect them after moving copper. A selected track whose end meets the middle of an
-unselected track keeps that end there and pivots. Otherwise the move is rigid, and a track touching a via off-centre stays
+unselected track keeps that end there and pivots, unless an end of the unselected track also
+touches the selected one; then that end follows instead. Otherwise the move is rigid, and a track touching a via off-centre stays
 where it is. Properties shows the selected tracks and vias, with editable **Width**, **Via
 pad** and **Via drill** fields in the display units; a value applies to every selected
 item when you release a drag or press Enter. Copper Properties stays read-only while
