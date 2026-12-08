@@ -1254,6 +1254,7 @@ impl CopperEditJob {
                         (source.revision() + 1).max(regeneration.highest),
                         &crate::board::relations::RelationInput::default(),
                         contacts,
+                        false,
                         true,
                     )?;
                     if self.command == MERGE_TRACKS {
