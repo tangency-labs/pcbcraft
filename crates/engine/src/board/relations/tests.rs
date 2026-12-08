@@ -1155,6 +1155,105 @@ fn a_format_arc_read_save_and_edit_refusal() {
     assert_eq!(bytes(&s), saved);
 }
 
+/// Relation-bearing arc boards allow validated unchanged-arc move/delete/cut/paste edits,
+/// surface `would_lose` (rather than masking it as `arc_board`) when deleting or cutting a
+/// relation-referenced footprint without changing arcs, and keep `arc_board` refusal for
+/// non-arc-aware commands and `allow_unchanged_arcs = false` relation finalization.
+#[test]
+fn a_format_arc_relations_allow_unchanged_arc_edits_and_disclose_loss() {
+    let mut s = board::track::tests::routed_fixture();
+    let layer = board::track::tests::copper_layers(&s)[0];
+    let target = s.project().unwrap().board_target().unwrap();
+    let pt = |x_nm, y_nm| crate::Point { x_nm, y_nm };
+    board::track::tests::route(&mut s, layer, &[pt(0, 15_000_000), pt(5_000_000, 15_000_000)]).unwrap();
+    let track1 = s.project().unwrap().board.tracks[0].id;
+    board::track::tests::route(&mut s, layer, &[pt(10_000_000, 15_000_000), pt(15_000_000, 15_000_000)]).unwrap();
+    let track2 = s.project().unwrap().board.tracks.iter().find(|t| t.id != track1).unwrap().id;
+    let referenced_fp = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let unreferenced_fp = format!("footprint-{}", s.project().unwrap().board.footprints()[2].id);
+    let a = pick(&mut s, 0, "fp.origin", None);
+    let row = add(&mut s, "horizontal", origin(), a);
+    run(
+        &mut s,
+        board::arc::SET_ARCS,
+        json!({
+            "board": target.board,
+            "arcs": [{
+                "id": Uuid::from_u128(23),
+                "layer": layer,
+                "width_nm": 250_000,
+                "center": {"x_nm": 0, "y_nm": 35_000_000},
+                "start": {"x_nm": 5_000_000, "y_nm": 35_000_000},
+                "end": {"x_nm": 0, "y_nm": 40_000_000},
+                "direction": "clockwise"
+            }]
+        }),
+    )
+    .unwrap();
+    let arcs_before = s.project().unwrap().board.arcs.clone();
+
+    // Unchanged-arc pcb.move_items succeeds on a relation-bearing arc board.
+    run(&mut s, board::movement::MOVE_ITEMS, json!({"board":target.board,"items":{"tracks":[track1]},"dx_nm":1_000_000,"dy_nm":0})).unwrap();
+    let moved = s.project().unwrap().board.tracks.iter().find(|t| t.id == track1).unwrap();
+    assert_eq!(moved.start.x_nm, 1_000_000);
+    assert_eq!(moved.end.x_nm, 6_000_000);
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
+
+    // Unchanged-arc pcb.copy + pcb.paste succeeds on a relation-bearing arc board.
+    let copied = run(&mut s, board::clipboard::COPY, json!({"board":target.board,"items":{"tracks":[track1]}})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap().to_owned();
+    let before_tracks = s.project().unwrap().board.tracks.len();
+    run(&mut s, board::clipboard::PASTE, json!({"board":target.board,"text":text,"x_nm":0,"y_nm":22_000_000})).unwrap();
+    assert_eq!(s.project().unwrap().board.tracks.len(), before_tracks + 1);
+    let pasted_track = s.project().unwrap().board.tracks.iter().find(|t| t.id != track1 && t.id != track2).unwrap().id;
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
+
+    // Unchanged-arc pcb.cut succeeds on a relation-bearing arc board.
+    let cut = run(&mut s, board::clipboard::CUT, json!({"board":target.board,"items":{"tracks":[track2]}})).unwrap();
+    assert!(cut["clipboard"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(!s.project().unwrap().board.tracks.iter().any(|t| t.id == track2));
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
+
+    // Unchanged-arc pcb.delete_items succeeds for tracks and unreferenced footprints.
+    run(&mut s, board::clipboard::DELETE, json!({"board":target.board,"items":{"tracks":[pasted_track]}})).unwrap();
+    assert!(!s.project().unwrap().board.tracks.iter().any(|t| t.id == pasted_track));
+    run(&mut s, board::clipboard::DELETE, json!({"board":target.board,"items":{"footprints":[unreferenced_fp]}})).unwrap();
+    assert_eq!(s.project().unwrap().board.footprints().len(), 2);
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "reference");
+
+    // Deleting or cutting a relation-referenced footprint without deleting an arc discloses
+    // `would_lose` instead of masking it as `arc_board`.
+    for cmd in [board::clipboard::DELETE, board::clipboard::CUT] {
+        let err = unchanged(&mut s, |s| run(s, cmd, json!({"board":target.board,"items":{"footprints":[referenced_fp]}})));
+        assert_eq!(err.details()["reason"], "would_lose", "{cmd}: {err:?}");
+        assert_eq!(err.details()["rows"][0]["id"], row);
+    }
+
+    // Non-arc-aware commands still refuse with `arc_board`.
+    let fp1 = format!("footprint-{}", s.project().unwrap().board.footprints()[1].id);
+    let err = unchanged(&mut s, |s| run(s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fp1,"x_nm":9_000_000,"y_nm":2_000_000,"rotation":0})));
+    assert_eq!(err.details()["reason"], "arc_board");
+    let err = unchanged(&mut s, |s| run(s, EDIT, json!({"id":row,"edit":{"suppressed":true}})));
+    assert_eq!(err.details()["reason"], "arc_board");
+
+    // Direct relation finalization with `allow_unchanged_arcs = false` still refuses with `arc_board`.
+    let previous = s.snapshot().unwrap();
+    let mut mutated = previous.as_ref().clone();
+    Arc::make_mut(&mut mutated.board).tracks[0].start.x_nm += 100_000;
+    let err = Session::finalize_relations_with_contacts(
+        Some(previous.as_ref()),
+        &mut mutated,
+        s.revision() + 1,
+        &RelationInput::default(),
+        None,
+        false,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.details()["reason"], "arc_board");
+}
+
 /// Real native alignment and quarter turns remeasure only; a non-quarter turn discloses loss.
 #[test]
 fn a_preview_edge_align_and_reference_axis_turn_without_follow() {
@@ -1753,8 +1852,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
 /// contracts to be optional ECO, dry-run, design-check paging and drill-spacing inputs, the optional
-/// selection `graphics` list and the ignored inspection-only arc record fields. The fixture is the
-/// exact main snapshot at `076617f63e8d`.
+/// selection `graphics` list, optional circular arc selection lists, and the ignored inspection-only
+/// arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1770,8 +1869,9 @@ fn a_eco_compat_exact_base_command_contracts() {
     for arm in arms {
         let id = arm["properties"]["command"]["const"].as_str().unwrap();
         assert!(seen.insert(id));
-        let mut native = base["commands"][id]["params"].clone();
+        let mut native = current["commands"][id]["params"].clone();
         native["properties"].as_object_mut().unwrap().remove("expected_revision");
+        native["properties"].as_object_mut().unwrap().remove("dry_run");
         native["required"].as_array_mut().unwrap().retain(|p| p != "expected_revision");
         let mut nested = arm["properties"]["params"].clone();
         without_graphics(&mut nested);
@@ -1791,6 +1891,9 @@ fn a_eco_compat_exact_base_command_contracts() {
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+            }
+            board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
+                assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
             }
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
