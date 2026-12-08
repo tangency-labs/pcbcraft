@@ -193,6 +193,33 @@ pub(super) fn queue_click(harness: &mut Harness<'_, PcbApp>, label: &str) {
     harness.get_by_label(label).click();
 }
 
+/// Run a ribbon command by its description when its button is on the row; otherwise open its
+/// group's drop-down, where a narrow ribbon folds it, and pick its `label` row there.
+pub(super) fn click_ribbon(harness: &mut Harness<'_, PcbApp>, description: &str, group: &str, label: &str) {
+    if harness.query_by_label(description).is_some() {
+        harness.get_by_label(description).click();
+    } else {
+        click(harness, &format!("{group} menu"));
+        harness.get_all_by_label(label).last().unwrap_or_else(|| panic!("{group}: no {label} row")).click();
+    }
+    harness.run();
+}
+
+/// Whether a ribbon command is enabled, read from its button on the row or, when the ribbon
+/// folds it into its group's drop-down, from the published folded target `toolbar:GROUP:LABEL`.
+pub(super) fn ribbon_enabled(harness: &Harness<'_, PcbApp>, description: &str, group: &str, label: &str) -> bool {
+    if let Some(node) = harness.query_by_label(description) {
+        return !node.accesskit_node().is_disabled();
+    }
+    let name = format!("toolbar:{group}:{label}");
+    let targets = pcbcraft_chrome::automation::targets(&harness.ctx);
+    pcbcraft_chrome::automation::folded(&harness.ctx, &targets)
+        .into_iter()
+        .find(|folded| folded.name == name)
+        .unwrap_or_else(|| panic!("{name} is neither on the ribbon nor folded"))
+        .enabled
+}
+
 /// Select an actual ribbon tab when a Browser row has the same visible label.
 pub(super) fn click_tab(harness: &mut Harness<'_, PcbApp>, label: &str) {
     harness.get_by_role_and_label(egui::Role::Tab, label).click();
@@ -1489,14 +1516,8 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
 
     // In a narrow window the parts list scrolls, so search for each part and press Enter.
     for (name, x) in [("Resistor", -81.28), ("LED", 81.28)] {
-        if harness.query_by_label("Add symbol (A)").is_some() {
-            harness.get_by_label("Add symbol (A)").click();
-        } else {
-            // Too narrow for the button: the command is folded into its group's drop-down.
-            click(&mut harness, "Place menu");
-            harness.get_all_by_label("Symbol").last().unwrap().click();
-        }
-        harness.run();
+        // Too narrow for every button: a folded command is picked from its group's drop-down.
+        click_ribbon(&mut harness, "Add symbol (A)", "Place", "Symbol");
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
         harness.get_by_role(egui::accesskit::Role::TextInput).type_text(name);
         harness.run();
@@ -1504,8 +1525,7 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
         harness.run();
         click_canvas_offset(&mut harness, egui::vec2(x, 0.0));
     }
-    harness.get_by_label("Draw wire (W)").click();
-    harness.run();
+    click_ribbon(&mut harness, "Draw wire (W)", "Connect", "Wire");
     click_pin(&mut harness, 0, 1);
     click_pin(&mut harness, 1, 0);
     let wired = harness.state().session().inspect();

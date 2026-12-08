@@ -1930,7 +1930,8 @@ mod ribbon_tests {
                         assert!(response.rect.width() <= buttons.width() + 20., "extra viewport space must not expand the group");
                         assert!((buttons.center().x - response.rect.center().x).abs() <= 1.0);
                         assert!((buttons.center().x - caption.center().x).abs() <= 1.0);
-                        assert_eq!(first.size(), second.size());
+                        // The toolkit measures each button from its label, at one shared height.
+                        assert_eq!(first.height(), second.height());
                     });
                 });
             });
