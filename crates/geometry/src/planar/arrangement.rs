@@ -777,7 +777,7 @@ fn clockwise_next(arriving: Seg2, candidates: &[usize], pieces: &[Seg2]) -> Opti
             return None;
         } else if curvature < bend {
             // Bending right of the reversed arrival is just clockwise of it.
-            (0, curvature)
+            (0, -curvature)
         } else {
             // Bending left of it is almost a full turn clockwise.
             (2, -curvature)
@@ -831,8 +831,6 @@ fn assemble(loops: Vec<Loop2>, work: &mut usize) -> Option<Vec<Region2>> {
     }
     outlines.sort_by(|a, b| a.area.total_cmp(&b.area));
     for (hole, envelope) in holes {
-        // A vertex may be a point where the hole touches its outline; a midpoint never is.
-        let point = solidcore_convert::vec2(at(*hole.segs.first()?, 0.5)?);
         spend(work, outlines.len())?;
         let mut owner = None;
         for (i, outer) in outlines.iter().enumerate() {
@@ -841,8 +839,18 @@ fn assemble(loops: Vec<Loop2>, work: &mut usize) -> Option<Vec<Region2>> {
                 && outer.bounds[2] + JOIN_MM >= envelope[2]
                 && outer.bounds[3] + JOIN_MM >= envelope[3]
             {
-                spend(work, outer.region.outer.segs.len())?;
-                if outer.profile.holds(point)? {
+                // A hole can touch an outline at a vertex or midway along a segment.
+                // Try another point when containment is undecided, within the same work budget.
+                let mut contained = None;
+                for (segment, along) in hole.segs.iter().flat_map(|segment| [(segment, 0.5), (segment, 0.0)]) {
+                    spend(work, outer.region.outer.segs.len())?;
+                    let point = solidcore_convert::vec2(at(*segment, along)?);
+                    if let Some(inside) = outer.profile.holds(point) {
+                        contained = Some(inside);
+                        break;
+                    }
+                }
+                if contained? {
                     owner = Some(i);
                     break;
                 }
@@ -940,6 +948,27 @@ mod tests {
         let actual = union(&[a, b, c]).unwrap();
         assert_eq!(actual.region_count(), expected.region_count());
         assert!((actual.area().unwrap().value_nm2 - expected.area().unwrap().value_nm2).abs() < 1.0);
+    }
+
+    /// Among tangent arcs bending right, prefer the one closest to the reversed arrival.
+    #[test]
+    fn tangent_departures_take_the_first_clockwise_arc() {
+        let arriving = Seg2::Line { a: Vec2::new(1.0, 0.0), b: Vec2::new(0.0, 0.0) };
+        let departure = |radius: f64| Seg2::Arc { center: Vec2::new(0.0, -radius), radius, start: FRAC_PI_2, sweep: -FRAC_PI_2 };
+        let pieces = [departure(1.0), departure(3.0)];
+        assert_eq!(clockwise_next(arriving, &[0, 1], &pieces), Some(1));
+        assert_eq!(clockwise_next(arriving, &[1, 0], &pieces), Some(1));
+    }
+
+    /// A notch tip touching the middle of the first hole edge leaves a valid hole.
+    #[test]
+    fn hole_ownership_can_use_a_point_beside_a_midpoint_contact() {
+        let polygon = |points: &[[f64; 2]]| Loop2::polygon(&points.iter().map(|&[x, y]| Vec2::new(x, y)).collect::<Vec<_>>());
+        let outer = polygon(&[[0., 0.], [10., 0.], [10., 10.], [6., 10.], [5., 5.], [4., 10.], [0., 10.]]);
+        let hole = polygon(&[[4., 5.], [6., 5.], [6., 3.], [4., 3.]]);
+        let regions = assemble(vec![outer, hole], &mut 0).expect("the hole still has an owner");
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].holes.len(), 1);
     }
 
     /// Round pads that touch the squares of an exposed-pad lattice at one point each. One row
