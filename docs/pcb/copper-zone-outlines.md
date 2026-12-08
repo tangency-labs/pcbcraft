@@ -187,10 +187,13 @@ promise a maximum duration for an individual native kernel operation.
 
 **Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` write the
 current fill, the same material DRC checks, into the copper Gerber file of each
-zone's layer. Export never pours copper itself. While the fill for the current
-board is still being calculated, or after **Remove pours**, it is refused with a
-message naming **Pour copper**; it is also refused when the fill failed or a
-zone has no fill because its net is not active. A zone whose fill completed
+zone's layer. Export never pours copper itself in an edit session: while the fill for the
+current board is still being calculated it is refused with a message naming
+**Pour copper**. A `--read-only` MCP session, which cannot pour copper, has
+`pcb.export_fabrication` pour a fill that has not been calculated in memory
+first, like `pcb.check_design`, without changing the revision, Undo history or
+project files. Both refuse after **Remove pours**, when the
+fill failed, or when a zone has no fill because its net is not active. A zone whose fill completed
 without keeping any island, for example because **Remove unconnected islands**
 removed them all, writes no copper and does not block the export.
 

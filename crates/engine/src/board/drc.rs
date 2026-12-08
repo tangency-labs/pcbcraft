@@ -1183,8 +1183,8 @@ pub(super) struct Outline {
 pub(super) struct OutlineEdge {
     drawing: Uuid,
     closed: bool,
-    start: Point,
-    end: Point,
+    pub(super) start: Point,
+    pub(super) end: Point,
 }
 
 impl OutlineEdge {
@@ -1338,8 +1338,10 @@ impl Outline {
         self.cutout_error.is_none() && outline_anchors(contour).all(|point| self.on_board(point))
     }
 
-    /// Even-odd parity of the boundary-meeting components containing `point`.
-    fn on_board(&self, point: Point) -> bool {
+    /// Even-odd parity of the boundary-meeting components containing `point`: whether it is on
+    /// the board as DRC and fabrication see it. Only closed drawings count, so open outline paths
+    /// never change the answer; with no closed drawing nothing is on the board.
+    pub(super) fn on_board(&self, point: Point) -> bool {
         let mut seen = vec![false; self.component_count];
         let mut around = 0usize;
         for (polygon, &comp) in self.polygons.iter().zip(&self.component) {
