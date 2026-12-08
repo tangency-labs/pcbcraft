@@ -47,6 +47,9 @@ pub(super) struct Edit {
     /// geometry-only moves have no preferred path and retain their length-based policy.
     preferred: BTreeSet<u64>,
     pub touched: BTreeSet<u64>,
+    /// Wires visited by endpoint rewrites in `merge` and `merge_within`, so tests can bound
+    /// that work independently of the comparison budget.
+    rewrites: usize,
 }
 
 /// Remove repeated, redundant collinear and doubled-back points without changing the endpoints.
@@ -92,6 +95,8 @@ type Contacts = BTreeMap<(i64, i64), Vec<WireEndpoint>>;
 /// candidate. `connect_drawn_pins` keeps these current through its own splits and merges.
 struct DrawnPiece {
     id: u64,
+    /// The piece's position in the sheet's wire list; wires are only appended while pins attach.
+    index: usize,
     endpoints: [WireEndpoint; 2],
     path: Vec<Point>,
 }
@@ -289,11 +294,13 @@ impl Edit {
     ///
     /// Each drawn route gathers the pins on it in one pass over the sheet, skipping pins
     /// outside its bounds without spending the comparison budget, and then only searches its
-    /// own pieces for each pin. Those pieces are carried with their paths and endpoints through
-    /// each split and merge, so one comparison reads one piece rather than the sheet's wire
-    /// list. The budget therefore grows with the pins on the route, not with the pins or wires
-    /// on the sheet times the splits. Each attachment's own split and merge still pass over
-    /// the wire list once, like every other split and merge in an edit.
+    /// own pieces for each pin. Those pieces are carried with their list positions, paths and
+    /// endpoints through each split and merge, so one comparison reads one piece rather than the
+    /// sheet's wire list. Each split addresses its piece by position, and each merge rewrites
+    /// only the wires holding the junction it removes: the route's own junction ends, whose
+    /// holders are gathered once per route, or a split point, held by its two halves. The work
+    /// therefore grows with the pins on the route, not with the wires on the sheet times the
+    /// attachments.
     pub(super) fn connect_drawn_pins(&mut self) -> Result<(), CommandError> {
         // A named marker already joins coincident pins and the routes through its anchor.
         let named: BTreeSet<_> = self
@@ -357,7 +364,23 @@ impl Edit {
             // The drawn route and the pieces it is split into, carried with their endpoints and
             // paths through each split and merge, so finding a hit's piece never rescans the
             // sheet's wire list. Only these pieces can hold a hit.
-            let mut pieces = vec![DrawnPiece { id, endpoints: wire.endpoints, path: path.clone() }];
+            let Some(start) = self.project.wires.iter().position(|w| w.ordinal == id) else {
+                continue;
+            };
+            // The wires holding each junction a pin may merge into: the drawn route's own
+            // junction ends, gathered once, and each split point, held only by its two halves.
+            let mut holders: BTreeMap<WireEndpoint, Vec<usize>> =
+                wire.endpoints.iter().filter(|end| matches!(end, WireEndpoint::Junction(_))).map(|&end| (end, Vec::new())).collect();
+            if !holders.is_empty() {
+                for (index, other) in self.project.wires.iter().enumerate() {
+                    for end in other.endpoints {
+                        if let Some(list) = holders.get_mut(&end) {
+                            list.push(index);
+                        }
+                    }
+                }
+            }
+            let mut pieces = vec![DrawnPiece { id, index: start, endpoints: wire.endpoints, path: path.clone() }];
             let mut attached = BTreeSet::new();
             for (pin, at) in hits {
                 let mut found = None;
@@ -371,7 +394,7 @@ impl Edit {
                 let Some(slot) = found else {
                     continue;
                 };
-                let DrawnPiece { id: piece, endpoints, ref path } = pieces[slot];
+                let DrawnPiece { id: piece, index, endpoints, ref path } = pieces[slot];
                 if endpoints.contains(&pin) {
                     continue;
                 }
@@ -392,16 +415,28 @@ impl Edit {
                     None => {
                         let before = self.project.wires.len();
                         let halves = split_path(path, at)?;
-                        let node = self.split(piece, at)?;
+                        let node = self.split_index(index, at)?;
                         // `split` keeps the first half under the piece's ID and appends the second.
                         if let (Some((left, right_path)), Some(right)) = (halves, self.project.wires.get(before)) {
-                            pieces.push(DrawnPiece { id: right.ordinal, endpoints: right.endpoints, path: right_path });
-                            pieces[slot] = DrawnPiece { id: piece, endpoints: [endpoints[0], node], path: left };
+                            pieces.push(DrawnPiece { id: right.ordinal, index: before, endpoints: right.endpoints, path: right_path });
+                            pieces[slot] = DrawnPiece { id: piece, index, endpoints: [endpoints[0], node], path: left };
+                            // The piece's far end moved to the appended half.
+                            if let Some(list) = holders.get_mut(&endpoints[1]) {
+                                for held in list.iter_mut().filter(|held| **held == index) {
+                                    *held = before;
+                                }
+                            }
+                            holders.insert(node, vec![index, before]);
                         }
                         node
                     }
                 };
-                let keep = self.merge(node, pin)?;
+                // A pin is kept over the junction, so only the junction's holders change. A
+                // junction without gathered holders falls back to the whole wire list.
+                let keep = match holders.remove(&node) {
+                    Some(held) => self.merge_within(node, pin, held)?,
+                    None => self.merge(node, pin)?,
+                };
                 for end in pieces.iter_mut().flat_map(|piece| piece.endpoints.iter_mut()) {
                     if *end == node {
                         *end = keep;
@@ -519,6 +554,7 @@ impl Edit {
             protected,
             preferred: BTreeSet::new(),
             touched: BTreeSet::new(),
+            rewrites: 0,
         }
     }
 
@@ -616,6 +652,13 @@ impl Edit {
     /// and second wire are allocated atomically.
     pub fn split(&mut self, id: u64, at: Point) -> Result<WireEndpoint, CommandError> {
         let index = self.project.wires.iter().position(|w| w.ordinal == id).ok_or_else(|| CommandError::NotFound("wire does not exist".into()))?;
+        self.split_index(index, at)
+    }
+
+    /// Split the wire at `index` in the sheet's wire list, as `split` does, without searching
+    /// the list for it. `index` must be in range; the second piece is appended to the list.
+    fn split_index(&mut self, index: usize, at: Point) -> Result<WireEndpoint, CommandError> {
+        let id = self.project.wires[index].ordinal;
         let wire = self.project.wires[index].clone();
         let path = self.project.wire_path(&wire);
         let (left, right) = match split_path(&path, at)? {
@@ -642,6 +685,14 @@ impl Edit {
     /// Merge coincident identities, retaining a pin over a junction and otherwise the older
     /// junction. Marked contacts and distinct coincident fixed pins are refused rather than losing intent or identity.
     pub fn merge(&mut self, a: WireEndpoint, b: WireEndpoint) -> Result<WireEndpoint, CommandError> {
+        let all = 0..self.project.wires.len();
+        self.merge_within(a, b, all)
+    }
+
+    /// Merge as `merge` does, but rewrite the removed endpoint only on the wires at `indices`.
+    /// The caller guarantees that no other wire holds the endpoint removed; each listed wire counts
+    /// as one rewrite visit.
+    fn merge_within(&mut self, a: WireEndpoint, b: WireEndpoint, indices: impl IntoIterator<Item = usize>) -> Result<WireEndpoint, CommandError> {
         if a == b {
             return Ok(a);
         }
@@ -663,7 +714,10 @@ impl Edit {
         if self.protected.remove(&remove) {
             self.protected.insert(keep);
         }
-        for wire in Arc::make_mut(&mut self.project.sheet_mut().wires) {
+        let wires = Arc::make_mut(&mut self.project.sheet_mut().wires);
+        for index in indices {
+            self.rewrites += 1;
+            let wire = &mut wires[index];
             if wire.endpoints.contains(&remove) {
                 for end in &mut wire.endpoints {
                     if *end == remove {
