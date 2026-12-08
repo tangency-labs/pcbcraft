@@ -136,6 +136,10 @@ resolvable name, its `name` is empty and the message stays "Unrouted connection"
 without terminals and names it in the message. When the via's net index cannot be resolved,
 the finding has no `nets` entry; when the index resolves but its name does not, the `nets`
 entry has an empty `name`. In both cases the message names no net.
+With a ready zone fill, `thermal_spokes` reports a thermal-relief pad that exactly
+one of the two required spokes reaches. Its message gives both counts, its `at` is
+the thermal-relief pad's position rather than the zone's first outline point, and its
+`items` end with the pad. A pad that no spoke reaches does not get this finding.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
 disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains
@@ -231,6 +235,37 @@ that holds a relation's footprint is shorted, the merge is refused with
 lost reference would be refused with `remap_required` or `would_lose` and
 `details.rows`.
 
+`pcb.replace_track_path` replaces one connected run of track segments with a new
+path between the same two ends in one undo step, so a straight run can become a
+meander, or a run can be rerouted, without leaving the net open between a delete and
+an add. It takes optional `board`, the required `expected_revision`, `tracks` (unique UUIDs of
+one run, in any order), 2–256 ordered `points`, and optional `layer`, `width_nm` and
+`dry_run`. The run must lie on one copper layer, consecutive segments must share an
+exact end point, and it must not branch or close into a loop. The first and last
+`points` must be the run's two free ends exactly, in either order; there is no
+tolerance, since `pcb.add_tracks` joins its own segments at shared vertices. `layer`
+and `width_nm` default to the run's own; a run of mixed widths needs `width_nm`. The
+candidate removes the run first and then checks the new path as `pcb.add_tracks`
+does: copper that would join two different nets, or enter a footprint rule area that
+forbids tracks on that layer, is refused, and so is a locked segment in the run. Each
+refusal names the problem and leaves the board, revision and history unchanged. A
+board with arc tracks is refused with `unavailable`, as for other copper edits. The
+new path must also keep every contact the run had: each pad, other track or via
+that the run's copper touches must still touch the new path, on its layer and at
+its width, by the same contact test the connectivity uses. A narrower `width_nm` or
+another `layer` that would drop such a contact, leaving an airwire, is refused and the
+contact is named. A touched plated pad counts on whichever of its layers the new path
+uses, so a path moved to the back may keep the contact through the pad's back land. A
+board-authored net assignment (such as on imported routing) shared by every segment of
+the run is carried to the new segments; a run whose segments carry different
+assignments, or only some of which carry one, is refused. Zone fills are not checked here; refill and run the design check. The result is `revision` plus `replace_track_path`:
+`removed` (the run in chain order), `added` (the new track UUIDs in path order),
+`segments`, `layer`, `width_nm` and `dry_run`. With `dry_run` true the same checks
+run, including the transaction checks an applied edit passes, `added` is empty and
+nothing changes. The reply is the same with
+`inspect: false`, and an open editor prepares it off the editor thread like the other
+track edits.
+
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
@@ -320,6 +355,39 @@ unavailable states at a captured revision; see [pin/pad correspondence](../forma
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
 
+### Board views in `inspect_project`
+
+`project.boards[]` is the canonical, board-addressed view: each entry carries its
+`id`, layers, drawings, zones, tracks, vias, rules and other board-local objects
+([board identity](../design/multiboard-and-sheet-instances.md)). `project.board` is
+the compatibility view for existing clients. It keeps the sole board's placed
+footprints, assignments, board netlist, setup, footprint definitions and update
+baseline. Both views take footprint records from the same inspection, so they never
+disagree.
+
+The optional `board_view` argument chooses where placed footprints appear:
+
+- `compatibility` (the default): under `project.board.footprints` only; the reply is
+  unchanged from earlier releases.
+- `boards`: under each `project.boards[].footprints`, and `project.board` omits its
+  copy. Use this for a coherent board view without fetching footprints twice.
+- `both`: in both places, for clients migrating between views. This doubles the
+  footprint data in the reply.
+
+An unknown `board_view` is refused with `invalid_params`. Every other field is the
+same for each choice. For a bounded subset of footprints, pads and copper in an area,
+use `pcb.inspect_region`.
+
+Board outline geometry is not a footprint field. The board's edge is built from the
+Board Outline paths in `project.boards[].drawings` and `project.boards[].footprint_outline`.
+A path need not be closed: open paths from both lists join into closed contours, so three
+drawn sides and a footprint-owned fourth form one edge. `footprint_outline` lists the Board
+Outline paths a footprint owns, such as a connector's cut-out or board-edge segment,
+projected into board coordinates at the current placement. `project.board.outline` is
+the superseded rectangle record kept for read compatibility and is `null` on boards
+drawn with layer drawings. Footprint entries report pads, holes, slots and reference
+appearance, not an outline.
+
 ### Save a headless session
 
 An editable headless session started with `pcbcraft-cli mcp --project P` can
@@ -382,9 +450,9 @@ failures, such as a missing parent folder elsewhere, return `unavailable`. The
 opened project is never written, and `file.save` keeps writing to the opened
 project, not to the copy.
 
-Every other `file.` command still returns `needs_live_editor`. `list_commands`
-and `describe_command` list `file.save` and `file.save_as` with the session's
-scope; a `--read-only` session refuses both with `out_of_scope`.
+Every other `file.` command still returns `needs_live_editor`. `list_commands`,
+`describe_command` and `describe_commands` list `file.save` and `file.save_as`
+with the session's scope; a `--read-only` session refuses both with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -393,11 +461,12 @@ pcbcraft-cli mcp --read-only --project path/to/project.pc
 ```
 
 The host sets this scope at startup; no MCP request can widen it. `inspect_project`
-reports `scope: "read_only"`. `describe_command` and `list_commands` report it
+reports `scope: "read_only"`. `describe_command`, `describe_commands` and
+`list_commands` report it
 in `structuredContent` and the second text part. The first text part keeps the
 catalog's command descriptors, except that every command the session would
 refuse with `out_of_scope` carries `"allowed": false`, in the detailed and
-compact lists and in `describe_command`. Commands the session admits carry no
+compact lists, in `describe_command` and in `describe_commands`. Commands the session admits carry no
 `allowed` field, so an edit session's descriptors stay identical to the catalog.
 Pass `"allowed_only": true` to `list_commands` to list only the commands this
 session can run. The mark comes from the same check `execute` applies, and
@@ -406,7 +475,10 @@ the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available, including
 `pcb.inspect_region` for one board rectangle
-([region inspection](board-commands.md#region-inspection)). Project edits,
+([region inspection](board-commands.md#region-inspection)). In a read-only
+session, `pcb.export_fabrication` pours a missing zone fill in memory, as
+`pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
+([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
 Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
 `out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;
@@ -433,6 +505,22 @@ terminal references, `{"junction":"junction-N"}` references from inspection, or
 new free points as `{"x_nm":0,"y_nm":0}`, plus an ordered `bends` array and
 `expected_revision`. Every leg must be horizontal or vertical. One complete route
 is one undo step; `schematic.delete_wire` removes an inspected wire ID.
+The reply, with or without `inspect: false`, carries `wire_changes` for that
+sheet: `created` lists the drawn wires that survive, `split` lists each existing
+wire the draw cut (for example at a `{"wire":"wire-N","at":...}` T-join) or
+healing merged into another as `wire` with the wires that now carry its route
+in `into`, and `changed` and `removed` cover any other existing wire that
+healing altered or dropped. Pieces are tracked by identity, not geometry: with
+healing off, a new branch drawn back along the wire it splits is created, not a
+piece. With healing on, a drawn leg that healing keeps in place of an
+overlapping run of an older wire takes that wire's place and is listed in its
+`split.into`. A piece that healing joins to an older neighbouring wire is
+listed under that wire's ID, which is also reported, in `changed` or `split`,
+only when its own endpoints or route change. Created, split and changed wires come with
+their `route` points, so the next join can target the piece that covers its
+point without reading the project back. The first piece of a split wire usually
+keeps its ID, but healing can merge it into a neighbouring wire and drop that
+ID, so use the IDs the reply returns.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 

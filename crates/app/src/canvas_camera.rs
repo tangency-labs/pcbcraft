@@ -583,7 +583,6 @@ impl Camera {
     }
 
     /// The current zoom factor, where 1 shows one 50 mil drawing unit at its default size.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn zoom(&self) -> f32 {
         self.zoom
     }
@@ -778,6 +777,16 @@ impl Camera {
             .map_or(self.zoom, |motion| motion.target);
         let target = (base * delta.clamp(-2.0, 2.0).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
         self.wheel_zoom = (target != self.zoom).then_some(WheelZoom { from: self.zoom, target, elapsed: 0.0, anchor, navigation });
+    }
+
+    /// Pan a split peer while another canvas retains the primary drag response.
+    /// Cancels pending fit and centering requests so explicit panning supersedes them.
+    pub(super) fn pan_by(&mut self, delta: Vec2) {
+        self.cancel_zoom();
+        self.center_requested = None;
+        self.fit_requested = None;
+        let limit = Vec2::splat((MAX_CENTER_NM + MAX_PIN_OFFSET_NM) as f32 / GRID_NM as f32 * self.unit_step());
+        self.offset = (self.offset + delta).clamp(-limit, limit);
     }
 
     /// Advance a finite, eased transition in logarithmic scale. Return whether another frame
