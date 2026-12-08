@@ -1922,9 +1922,9 @@ mod ribbon_tests {
                             })
                             .collect();
                         let response = ui.scope(|ui| ribbon_group(ui, "Board", &tools)).response;
-                        let first = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:Board:button_rect:Update PCB").unwrap();
-                        let second = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:Board:button_rect:Setup").unwrap();
-                        let caption = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:Board:section_target:Board").unwrap();
+                        let first = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:button_rect:Board:Update PCB").unwrap();
+                        let second = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:button_rect:Board:Setup").unwrap();
+                        let caption = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:section_target:Board").unwrap();
                         let buttons = first.union(second);
                         assert!(response.rect.width() <= buttons.width() + 20., "extra viewport space must not expand the group");
                         assert!((buttons.center().x - response.rect.center().x).abs() <= 1.0);
@@ -1956,9 +1956,8 @@ mod ribbon_tests {
                             menu_check: None,
                         }];
                         let response = ui.scope(|ui| ribbon_group(ui, title, &tools)).response;
-                        let prefix = format!("pcbcraft:ribbon:{title}:");
-                        let button = solidcraft_ui_registry::rect_of(&format!("{prefix}button_rect:{label}")).unwrap();
-                        let caption = solidcraft_ui_registry::rect_of(&format!("{prefix}section_target:{title}")).unwrap();
+                        let button = solidcraft_ui_registry::rect_of(&format!("pcbcraft:ribbon:button_rect:{title}:{label}")).unwrap();
+                        let caption = solidcraft_ui_registry::rect_of(&format!("pcbcraft:ribbon:section_target:{title}")).unwrap();
                         assert!((button.center().x - response.rect.center().x).abs() <= 1.0, "{title}: {button:?}, {:?}", response.rect);
                         assert!((button.center().x - caption.center().x).abs() <= 1.0, "{title}");
                     }
