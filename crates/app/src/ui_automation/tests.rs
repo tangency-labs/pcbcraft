@@ -3008,3 +3008,81 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
     assert_eq!(h.state().library_editors.notice(), Some("Switched to the open symbol; its edits were kept."));
     assert_eq!(h.state().message, None);
 }
+
+/// A package's 3D model row, the chooser's exact-revision rows and the alignment fields publish
+/// live targets distinct from the footprint row, so a model is chosen, aligned, marked as having
+/// no body and cleared by name through `ui.handles` and named input.
+#[test]
+fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{ModelBinding, Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let bodies = pcbcraft_engine::authoring::publishing::new_library("bodies", "Bodies", "CC0-1.0").unwrap();
+    let model = json!({"format":"pcbcraft-model/1","library":"bodies","id":"header-body","revision":1,"name":"Header body","license":"CC0-1.0",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
+        "geometry":{"kind":"step","sha256":"a".repeat(64),"size_bytes":2048}});
+    let documents =
+        pcbcraft_engine::library::sources::Documents::from([("library.json".into(), bodies), ("models/header-body.json".into(), model.to_string())]);
+    let source = pcbcraft_engine::library::sources::NativeSource::load(&documents).unwrap();
+    h.state_mut().session.install_library_source("bodies", std::sync::Arc::new(source)).unwrap();
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+    let binding = |h: &Harness<'_, PcbApp>| {
+        let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+        part.packages["header"].model.clone()
+    };
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let package = format!("part_document:{id}:package:header");
+    let model = format!("{package}:model");
+    click_handle(&mut h, &format!("{package}:details"));
+    let shown = names(&mut h, &format!("{package}:"));
+    for handle in [format!("{package}:footprint:browse"), format!("{model}:browse"), format!("{model}:no_body")] {
+        assert!(shown.contains(&handle), "missing {handle} in {shown:?}");
+    }
+    assert!(!shown.contains(&format!("{model}:clear")), "an unbound package has nothing to clear");
+
+    click_handle(&mut h, &format!("{model}:browse"));
+    let choice = "part_reference_picker:choice:bodies/header-body/r1";
+    assert_eq!(names(&mut h, "part_reference_picker:choice:"), [choice]);
+    click_handle(&mut h, choice);
+    click_handle(&mut h, "part_reference_picker:primary");
+    let body: Reference = serde_json::from_value(json!({"library":"bodies","id":"header-body","revision":1})).unwrap();
+    assert_eq!(binding(&h), Some(ModelBinding::Library { definition: body.clone(), alignment: None }));
+
+    click_handle(&mut h, &format!("{model}:rotation_z"));
+    command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.text", json!({"window":0,"text":"90"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    click_handle(&mut h, &format!("{model}:apply"));
+    let aligned = serde_json::to_value(binding(&h)).unwrap();
+    assert_eq!(aligned, json!({"kind":"library","definition":body,"alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}}));
+
+    click_handle(&mut h, &format!("{model}:no_body"));
+    assert_eq!(binding(&h), Some(ModelBinding::NoBody {}));
+    assert!(!names(&mut h, &format!("{model}:")).contains(&format!("{model}:rotation_z")));
+    click_handle(&mut h, &format!("{model}:clear"));
+    assert_eq!(binding(&h), None);
+}
