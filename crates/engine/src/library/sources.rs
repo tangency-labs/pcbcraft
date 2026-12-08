@@ -335,7 +335,7 @@ pub(crate) const COMMANDS: [Command; 18] = [
     Command {
         id: CHECK_LAND_PATTERN_DEVIATION,
         title: "Check land pattern deviation",
-        summary: "Compare a footprint's surface pads against IPC-7351 lands computed from package dimensions. Read-only; changes no document or project.",
+        summary: "Check footprint pads against IPC-7351 lands. Compares each surface pad against lands computed from package dimensions. Read-only; changes no document or project.",
         params: &[
             Param {
                 name: "item",
