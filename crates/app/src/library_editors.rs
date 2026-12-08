@@ -1,4 +1,5 @@
 //! Library definitions are document workspaces, separate from project instances and history.
+mod browse;
 mod canvas;
 pub(crate) use canvas::grid_ink;
 pub(super) mod courtyard;
@@ -1124,6 +1125,7 @@ impl PcbApp {
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
+        let mut browse = false;
         // Other windows may show this document; they repaint when a display toggle changes.
         let display_before = (doc.show_pin_types, doc.show_courtyard);
         let response = workspace::ribbon(
@@ -1155,6 +1157,17 @@ impl PcbApp {
                         menu_check: None,
                     });
                     file_action = workspace::ribbon_group(ui, "Definition", &tools);
+                    workspace::ribbon_separator(ui);
+                    let browse_tool = [RibbonTool {
+                        icon: ToolIcon::Shared("library"),
+                        label: "Browse",
+                        description: "Show this item in Parts Library beside the document",
+                        shortcut: "",
+                        enabled: true,
+                        active: false,
+                        menu_check: None,
+                    }];
+                    browse = workspace::ribbon_group(ui, "Parts Library", &browse_tool).is_some();
                 }
                 _ => {
                     doc.view_tools(ui);
@@ -1181,6 +1194,9 @@ impl PcbApp {
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
+        } else if browse {
+            self.message = None;
+            self.library_editors.notice = self.browse_library_beside(ui.ctx(), self.views.active.id()).err();
         } else if let Some(action) = file_action {
             // A new action replaces an older shell message as well as the library notice.
             self.message = None;
@@ -1277,6 +1293,16 @@ impl PcbApp {
         let kind = || if params["kind"] == "symbol" { Kind::Symbol } else { Kind::Footprint };
         let document = || params["document"].as_u64().ok_or("A library document ID is required.");
         match id {
+            "app.library_document_browse" => {
+                // Bind the pane's own window, as the other live Library commands do, so a
+                // document in a detached window gets its Parts Library pane activated there.
+                let view = crate::ViewId(params["view"].as_u64().ok_or("A view ID is required.")?);
+                let host = self.views.owner(view).ok_or("Unknown view ID")?;
+                self.bind_editor_host(host);
+                let result = self.browse_library_beside(ctx, view);
+                self.bind_editor_host(self.views.main);
+                result?;
+            }
             "app.library_new" => {
                 let preferred = self.preferred_library_source();
                 let item = Item::new(kind())?;

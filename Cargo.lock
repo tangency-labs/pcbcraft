@@ -3067,6 +3067,8 @@ name = "pcbcraft-altium-ascii"
 version = "0.2.0"
 dependencies = [
  "pcbcraft-units",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
