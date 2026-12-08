@@ -378,14 +378,14 @@ same historical records.
 
 Boards whose stackup records a
 [solder mask entry](../pcb/board-materials.md#solder-mask-entries) use
-`pcbcraft-board/71`. The entries are `front_solder_mask` and `back_solder_mask`
-in `setup.stackup`. Format 71 requires at least one of them and accepts all format
+`pcbcraft-board/72`. The entries are `front_solder_mask` and `back_solder_mask`
+in `setup.stackup`. Format 72 requires at least one of them and accepts all format
 68 records, including via protection. Boards without an entry retain their
 existing storage format, and clearing both entries returns the board to it.
 Formats 59 through 68 also accept the entries, because earlier releases saved
 them under those headers; such a board opens unchanged and its next save writes
-format 71. Headers before 59 refuse the entries. Builds that predate format 71
-refuse a format 71 board as saved by a newer release.
+format 72. Headers before 59 refuse the entries. Builds that predate format 72
+refuse a format 72 board as saved by a newer release.
 
 Boards with [via protection](../pcb/via-protection.md#storage) use
 `pcbcraft-board/68`. A via record may carry `protection`, and the board may
@@ -394,7 +394,7 @@ carry a top-level `via_protection` default; each is one of `open`,
 `filled_capped`. Absence means the board default for a via and an unspecified
 default for the board; explicit null and unknown values are refused. Format 68
 requires at least one of these fields and accepts all format 67 records,
-including windowed paste openings and an optional local net table. Format 71
+including windowed paste openings and an optional local net table. Format 72
 also accepts both fields, and earlier formats refuse them. Boards without via
 protection retain their existing storage format, and clearing the last
 protection returns the board to it.

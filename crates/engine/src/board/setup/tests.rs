@@ -9,7 +9,7 @@ mod integers;
 mod solder_mask;
 
 /// The board header written while the stackup records a solder mask entry.
-const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/71";
+const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 
 /// The reader's reason for refusing the stack fields under an older header.
 const STACK_REFUSAL: &str = "require board format 23";

@@ -138,7 +138,7 @@ pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// Format 68 vocabulary plus `front_solder_mask` or `back_solder_mask` in `setup.stackup`.
 /// Written only when the stackup records either entry, so boards without one keep their
 /// earlier format. Formats 59 through 68 still read the entries written before this format.
-pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/71";
+pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -570,8 +570,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
 /// assembly profiles and extended stack fields optionally. Earlier headers refuse the reports.
-/// Board format 71 accepts every format 68 record and requires a front or back solder mask
-/// entry; formats 59 through 68 also accept the entries, as saved before format 71 existed.
+/// Board format 72 accepts every format 68 record and requires a front or back solder mask
+/// entry; formats 59 through 68 also accept the entries, as saved before format 72 existed.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1245,7 +1245,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    // Format 71 adds only solder mask entries, checked once the setup is decoded below; it
+    // Format 72 adds only solder mask entries, checked once the setup is decoded below; it
     // accepts every format 68 record without requiring one.
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let supports_via_protection = solder_mask_format || board.format == VIA_PROTECTION_BOARD_FORMAT;
@@ -1700,12 +1700,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
-    // Formats 59 through 68 keep reading the solder mask entries saved before format 71 existed;
-    // the next save moves such a board to format 71. Format 71 itself requires an entry.
+    // Formats 59 through 68 keep reading the solder mask entries saved before format 72 existed;
+    // the next save moves such a board to format 72. Format 72 itself requires an entry.
     let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     if (!has_island_policy && has_solder_mask) || (solder_mask_format && !has_solder_mask) {
         return Err(format!(
-            "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 71 requires a front or back solder mask entry"
+            "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 72 requires a front or back solder mask entry"
         ));
     }
     let relations = board

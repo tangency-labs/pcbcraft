@@ -1,5 +1,5 @@
-//! Board format 71: the header follows the stackup's solder mask entries, and boards saved with
-//! the entries under an earlier header keep opening and move to format 71 on their next save.
+//! Board format 72: the header follows the stackup's solder mask entries, and boards saved with
+//! the entries under an earlier header keep opening and move to format 72 on their next save.
 use super::*;
 use crate::persistence::documents::{SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT};
 use crate::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_VIA_PROTECTION};
@@ -61,10 +61,10 @@ fn assert_round_trip(s: &Session, d: &Documents) {
     assert_eq!(encode_documents(reopened).unwrap(), *d);
 }
 
-/// Front only, back only and both sides save under format 71 and reopen losslessly; clearing
+/// Front only, back only and both sides save under format 72 and reopen losslessly; clearing
 /// both returns the board to its earlier header and bytes.
 #[test]
-fn solder_mask_entries_select_board_format_71() {
+fn solder_mask_entries_select_board_format_72() {
     let mut s = board_session();
     let plain = documents(&s);
     assert_eq!(board_format(&plain), CURRENT_BOARD_FORMAT);
@@ -80,10 +80,10 @@ fn solder_mask_entries_select_board_format_71() {
 }
 
 /// Boards saved with mask entries under an earlier header still open, are reported as needing
-/// an upgrade, and save the same body under format 71. Format 71 without an entry is refused, and
+/// an upgrade, and save the same body under format 72. Format 72 without an entry is refused, and
 /// a newer header is still refused as newer.
 #[test]
-fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_71() {
+fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     let mut s = board_session();
     let (front, back) = masks();
     set_masks(&mut s, Some(front), Some(back));
@@ -96,14 +96,14 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_71() {
 
     let path = board_path(&saved);
     let unmasked = with_board_header(&documents(&board_session()), CURRENT_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT);
-    assert!(decode_documents(&unmasked).unwrap_err().contains("format 71 requires a front or back solder mask entry"));
+    assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/72");
-    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/72", SOLDER_MASK_BOARD_FORMAT));
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/73");
+    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/73", SOLDER_MASK_BOARD_FORMAT));
 }
 
-/// Mask entries combine with via protection under format 71 and round-trip both. A board saved
-/// with both under format 68 moves to 71, clearing the masks returns it to 68, and clearing the
+/// Mask entries combine with via protection under format 72 and round-trip both. A board saved
+/// with both under format 68 moves to 72, clearing the masks returns it to 68, and clearing the
 /// protection too restores the original bytes.
 #[test]
 fn solder_mask_format_keeps_via_protection() {
