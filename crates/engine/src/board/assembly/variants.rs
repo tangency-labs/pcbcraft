@@ -680,9 +680,8 @@ impl Session {
                 part.reference()
             )));
         }
-        substitute_into(&mut part.clone(), &substitute).map_err(|message| {
-            CommandError::InvalidParams(format!("{component} ({}): {message}. The project is unchanged.", part.reference()))
-        })?;
+        substitute_into(&mut part.clone(), &substitute)
+            .map_err(|message| CommandError::InvalidParams(format!("{component} ({}): {message}. The project is unchanged.", part.reference())))?;
         if let Some(value) = variant.overrides.get(&ordinal).and_then(|fields| fields.get("value")) {
             value_fits(part, Some(&substitute), value).map_err(|message| {
                 CommandError::InvalidParams(format!("{component}: the variant's value override {value:?} does not fit the substitute: {message}"))
