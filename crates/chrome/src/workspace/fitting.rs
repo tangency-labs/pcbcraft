@@ -672,7 +672,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::install(&ctx);
         let host = menu_id("Grid");
-        let list = egui::Id::new("grid_choice_list");
+        let list = egui::Id::unique("grid_choice_list");
         // 0: open the drop-down and its list; 1: the list stays open; 2: the list closes; 3: after.
         for (frame, command) in [Some(egui::containers::SetOpenCommand::Bool(true)), None, None, None].into_iter().enumerate() {
             let mut shown = false;
