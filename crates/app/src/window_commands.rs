@@ -222,6 +222,8 @@ mod live {
         RemapRuntime,
         RemapToken,
         PartRecord,
+        /// Model record metadata, as `library.prepare_model_import` takes it.
+        ModelMetadata,
         PlacementFilter,
         PartReference,
         PartReferenceField,
@@ -297,6 +299,7 @@ mod live {
                 Self::PartRecord => {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
                 }
+                Self::ModelMetadata => pcbcraft_engine::library::model_import::metadata_schema(),
                 Self::LibraryAction => {
                     let pad_groups = json!({
                         "type": "array",
@@ -416,6 +419,7 @@ mod live {
         fn validate(self, value: &Value) -> Result<(), String> {
             let fits = match self {
                 Self::PlacementFilter => return crate::placement_filters::filter_from_value(value).map(|_| ()),
+                Self::ModelMetadata => return pcbcraft_engine::library::model_import::Metadata::parse(value).map(|_| ()),
                 Self::PinRemaps => return pcbcraft_engine::authoring::remap::decode(value).map(|_| ()),
                 Self::RemapRuntime => return pcbcraft_engine::authoring::remap::Scalar::Runtime.parse(value).map(|_| ()),
                 Self::RemapToken => return pcbcraft_engine::authoring::remap::Scalar::Token.parse(value).map(|_| ()),
@@ -476,6 +480,7 @@ mod live {
                 Self::PartReference => "must contain an exact native library reference".into(),
                 Self::PartRecord => "must contain a bounded native part or manufacturer record".into(),
                 Self::PlacementFilter => "must contain valid bounded placement criteria".into(),
+                Self::ModelMetadata => "must contain valid model record metadata".into(),
                 Self::LibraryAction => "must be a bounded native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
@@ -776,6 +781,12 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_document_browse",
+            title: "Browse Library Beside Document",
+            summary: "Show Parts Library beside the symbol or footprint document in a pane and select that document's item when a loaded source holds it. Reuses a Parts Library pane in the same window; the document and its edits stay in place.",
+            params: &[VIEW],
+        },
+        WindowCommand {
             id: "app.library_browse",
             title: "Browse Library",
             summary: "Browse registered sources or exact project pins without changing project revision/history. Inspect its selection through inspect_editor.",
@@ -933,6 +944,29 @@ mod live {
                     kind: Kind::Bool,
                 },
             ],
+        },
+        WindowCommand {
+            id: "app.library_import_model",
+            title: "Import 3D Model",
+            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop; the result arrives in library_editors.notice and publication.",
+            params: &[
+                Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
+                Param { name: "path", summary: "Absolute path of a .step or .stp file of at most 64 MiB", required: true, kind: Kind::Path },
+                Param { name: "metadata", summary: "Model record metadata", required: true, kind: Kind::ModelMetadata },
+                Param {
+                    name: "base_revision",
+                    summary: "Latest revision of this model ID the import is based on",
+                    required: false,
+                    kind: Kind::Integer { min: 1, max: u32::MAX as i64, step: 1 },
+                },
+                Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "app.library_verify_model_import",
+            title: "Verify 3D Model Import",
+            summary: "Verify the unconfirmed 3D model import in library_editors.publication: write or confirm that same captured revision, never another. Other imports are refused until it is verified.",
+            params: &[],
         },
         WindowCommand {
             id: "app.library_copy",

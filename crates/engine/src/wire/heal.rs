@@ -49,6 +49,9 @@ pub(super) struct Edit {
     pub touched: BTreeSet<u64>,
     /// Which wires each wire of the candidate descends from, through splits and healing merges.
     pub lineage: Lineage,
+    /// Wires visited by endpoint rewrites in `merge` and `merge_within`, so tests can bound
+    /// that work independently of the comparison budget.
+    rewrites: usize,
 }
 
 /// Which wires of the project before an edit each wire of its candidate descends from. A wire
@@ -115,6 +118,34 @@ fn return_corner(path: &[Point]) -> Option<Point> {
         return None;
     };
     (at != a && at != b && at != d && on_segment(at, a, b)).then_some(at)
+}
+
+/// Pins hit by a drawn route, grouped by exact grid position: each entry is one contact.
+type Contacts = BTreeMap<(i64, i64), Vec<WireEndpoint>>;
+
+/// One piece of a route drawn in this edit, with the endpoints and path it has in the
+/// candidate. `connect_drawn_pins` keeps these current through its own splits and merges.
+struct DrawnPiece {
+    id: u64,
+    /// The piece's position in the sheet's wire list; wires are only appended while pins attach.
+    index: usize,
+    endpoints: [WireEndpoint; 2],
+    path: Vec<Point>,
+}
+
+/// The two halves of a split wire path; both contain the split point.
+type Halves = (Vec<Point>, Vec<Point>);
+
+/// Split a wire path at a point on it into the two halves `Edit::split` stores, sharing the
+/// point. Returns `None` when the point is either end of the path, where nothing is split, and
+/// an error when it is not on exactly one leg or corner (see `locate`).
+fn split_path(path: &[Point], at: Point) -> Result<Option<Halves>, CommandError> {
+    Ok(match locate(path, at)? {
+        OnPath::Corner(0) => None,
+        OnPath::Corner(k) if k + 1 == path.len() => None,
+        OnPath::Corner(k) => Some((path[..=k].to_vec(), path[k..].to_vec())),
+        OnPath::Leg(k) => Some((path[..=k].iter().copied().chain([at]).collect(), [at].into_iter().chain(path[k + 1..].iter().copied()).collect())),
+    })
 }
 
 /// A strictly positive collinear overlap; perpendicular crossings and point contact are excluded.
@@ -258,8 +289,241 @@ impl Edit {
         Ok(())
     }
 
+    /// Whether two endpoints are already on one net through the candidate's wires.
+    pub(super) fn joined(&self, a: WireEndpoint, b: WireEndpoint) -> bool {
+        let graph = crate::schematic::Connectivity::build(&self.project.symbols, &self.project.wires);
+        graph.net_index_for_endpoint(a).is_some_and(|net| graph.net_index_for_endpoint(b) == Some(net))
+    }
+
+    /// Whether two endpoints are already on one net through wires or a shared name, such as
+    /// a contact label or power terminal at the point.
+    pub(super) fn named_joined(&self, a: WireEndpoint, b: WireEndpoint) -> bool {
+        let graph = self.project.named_connectivity(false);
+        graph.net_index_for_endpoint(a).is_some_and(|net| graph.net_index_for_endpoint(b) == Some(net))
+    }
+
+    /// Join two touching pins with a zero-length wire, the same edge `schematic.connect_pins`
+    /// and KiCad import store for coincident terminals. Pins already on one net, through wires
+    /// or a shared name, gain no wire. A no-connect marker at the point refuses the edit, as
+    /// for any other new wire. The wire is not marked as touched, so route cleanup never tries
+    /// to merge the two fixed pins.
+    pub(super) fn link_pins(&mut self, a: WireEndpoint, b: WireEndpoint, at: Point) -> Result<(), CommandError> {
+        if a == b || self.named_joined(a, b) {
+            return Ok(());
+        }
+        self.attachments.check(at)?;
+        if self.project.wires.len() >= MAX_WIRES {
+            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
+        }
+        let ordinal = self.id()?;
+        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints: [a.min(b), a.max(b)], bends: None });
+        Ok(())
+    }
+
+    /// Connect stationary pins lying on the routes drawn in this edit, as placing a part on
+    /// a wire does. A pin inside a leg splits the route there; a free end of the route on a
+    /// pin merges into it. Ends already on a pin or other fixed contact are left alone, and
+    /// pins under a power terminal or contact label keep joining through that name. A
+    /// no-connect marker on a pin under the route refuses the edit, and so do unjoined pins
+    /// stacked at one point of the route (see `pin_contact`). A pin where the route crosses
+    /// itself is left unattached rather than refusing the draw. A straight piece left between
+    /// both pins of a two-pin part is removed, as placing the part on the wire does, also when
+    /// one of those pins shares an exact contact with a pin the route attached first.
+    ///
+    /// Each drawn route gathers the pins on it in one pass over the sheet, skipping pins
+    /// outside its bounds without spending the comparison budget, and then only searches its
+    /// own pieces for each pin. Those pieces are carried with their list positions, paths and
+    /// endpoints through each split and merge, so one comparison reads one piece rather than the
+    /// sheet's wire list. Each split addresses its piece by position, and each merge rewrites
+    /// only the wires holding the junction it removes: the route's own junction ends, whose
+    /// holders are gathered once per route, or a split point, held by its two halves. The work
+    /// therefore grows with the pins on the route, not with the wires on the sheet times the
+    /// attachments.
+    pub(super) fn connect_drawn_pins(&mut self) -> Result<(), CommandError> {
+        // A named marker already joins coincident pins and the routes through its anchor.
+        let named: BTreeSet<_> = self
+            .project
+            .power_terminals()
+            .map(|(_, _, at)| at)
+            .chain(self.project.net_labels().iter().filter(|label| label.style.contact()).map(|label| label.at))
+            .map(|at| (at.x_nm, at.y_nm))
+            .collect();
+        let pins: Vec<_> = self
+            .project
+            .symbols
+            .iter()
+            .flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()))
+            .map(|(pin, at)| (WireEndpoint::Terminal(pin), at))
+            .filter(|(_, at)| !named.contains(&(at.x_nm, at.y_nm)))
+            .collect();
+        let drawn: Vec<u64> = self.preferred.iter().copied().collect();
+        for id in drawn {
+            let Some(wire) = self.project.wires.iter().find(|w| w.ordinal == id).cloned() else {
+                continue;
+            };
+            let path = self.project.wire_path(&wire);
+            let Some((low, high)) = super::bounds(path.iter().copied()) else {
+                continue;
+            };
+            let mut hits = Vec::new();
+            for &(pin, at) in &pins {
+                if at.x_nm < low.x_nm || at.x_nm > high.x_nm || at.y_nm < low.y_nm || at.y_nm > high.y_nm {
+                    continue;
+                }
+                self.compare()?;
+                // A pin where the drawn route crosses itself is ambiguous there; leave it alone
+                // even after other pins split the route into pieces that each pass it once.
+                if path.windows(2).any(|s| on_segment(at, s[0], s[1])) && locate(&path, at).is_ok() {
+                    hits.push((pin, at));
+                }
+            }
+            // Pins at a fixed end of the drawn route are not joined by it, as before. Elsewhere,
+            // unjoined pins stacked at one point are as ambiguous as for a wire dropped there.
+            let fixed_ends: Vec<_> = wire
+                .endpoints
+                .iter()
+                .filter(|end| !matches!(end, WireEndpoint::Junction(_)))
+                .filter_map(|&end| self.project.endpoint_position(end))
+                .collect();
+            hits.retain(|(_, at)| !fixed_ends.contains(at));
+            let mut stacked = BTreeSet::new();
+            for (index, &(_, at)) in hits.iter().enumerate() {
+                if hits[..index].iter().any(|(_, other)| *other == at) && stacked.insert((at.x_nm, at.y_nm)) {
+                    self.pin_contact(at, None)?;
+                }
+            }
+            // Every pin at a hit point is one exact contact: stacked pins that are not already
+            // joined were refused above. The part-span cut works on these contacts, so a pin
+            // the route reaches through an earlier joined pin still counts as attached.
+            let mut contacts: Contacts = BTreeMap::new();
+            for &(pin, at) in &hits {
+                contacts.entry((at.x_nm, at.y_nm)).or_default().push(pin);
+            }
+            // The drawn route and the pieces it is split into, carried with their endpoints and
+            // paths through each split and merge, so finding a hit's piece never rescans the
+            // sheet's wire list. Only these pieces can hold a hit.
+            let Some(start) = self.project.wires.iter().position(|w| w.ordinal == id) else {
+                continue;
+            };
+            // The wires holding each junction a pin may merge into: the drawn route's own
+            // junction ends, gathered once, and each split point, held only by its two halves.
+            let mut holders: BTreeMap<WireEndpoint, Vec<usize>> =
+                wire.endpoints.iter().filter(|end| matches!(end, WireEndpoint::Junction(_))).map(|&end| (end, Vec::new())).collect();
+            if !holders.is_empty() {
+                for (index, other) in self.project.wires.iter().enumerate() {
+                    for end in other.endpoints {
+                        if let Some(list) = holders.get_mut(&end) {
+                            list.push(index);
+                        }
+                    }
+                }
+            }
+            let mut pieces = vec![DrawnPiece { id, index: start, endpoints: wire.endpoints, path: path.clone() }];
+            let mut attached = BTreeSet::new();
+            for (pin, at) in hits {
+                let mut found = None;
+                for (slot, piece) in pieces.iter().enumerate() {
+                    self.compare()?;
+                    if piece.path.windows(2).any(|s| on_segment(at, s[0], s[1])) {
+                        found = Some(slot);
+                        break;
+                    }
+                }
+                let Some(slot) = found else {
+                    continue;
+                };
+                let DrawnPiece { id: piece, index, endpoints, ref path } = pieces[slot];
+                if endpoints.contains(&pin) {
+                    continue;
+                }
+                let end = if path.first() == Some(&at) {
+                    Some(endpoints[0])
+                } else if path.last() == Some(&at) {
+                    Some(endpoints[1])
+                } else {
+                    None
+                };
+                let node = match end {
+                    Some(end @ WireEndpoint::Junction(_)) => end,
+                    // A pin of this contact is already on the piece's end at this point.
+                    Some(_) => {
+                        attached.insert((at.x_nm, at.y_nm));
+                        continue;
+                    }
+                    None => {
+                        let before = self.project.wires.len();
+                        let halves = split_path(path, at)?;
+                        let node = self.split_index(index, at)?;
+                        // `split` keeps the first half under the piece's ID and appends the second.
+                        if let (Some((left, right_path)), Some(right)) = (halves, self.project.wires.get(before)) {
+                            pieces.push(DrawnPiece { id: right.ordinal, index: before, endpoints: right.endpoints, path: right_path });
+                            pieces[slot] = DrawnPiece { id: piece, index, endpoints: [endpoints[0], node], path: left };
+                            // The piece's far end moved to the appended half.
+                            if let Some(list) = holders.get_mut(&endpoints[1]) {
+                                for held in list.iter_mut().filter(|held| **held == index) {
+                                    *held = before;
+                                }
+                            }
+                            holders.insert(node, vec![index, before]);
+                        }
+                        node
+                    }
+                };
+                // A pin is kept over the junction, so only the junction's holders change. A
+                // junction without gathered holders falls back to the whole wire list.
+                let keep = match holders.remove(&node) {
+                    Some(held) => self.merge_within(node, pin, held)?,
+                    None => self.merge(node, pin)?,
+                };
+                for end in pieces.iter_mut().flat_map(|piece| piece.endpoints.iter_mut()) {
+                    if *end == node {
+                        *end = keep;
+                    }
+                }
+                attached.insert((at.x_nm, at.y_nm));
+            }
+            contacts.retain(|at, _| attached.contains(at));
+            self.cut_part_spans(&pieces, &contacts);
+        }
+        Ok(())
+    }
+
+    /// Remove each straight piece of a drawn route that runs between the two pins of one
+    /// two-pin part, as placing the part on the wire cuts that span. Without this the part
+    /// would be shorted, depending on edit order. `contacts` holds the pins of each exact
+    /// contact this route attached, keyed by position; a pin counts when it belongs to the
+    /// contact at a piece's end, even if the route reached it through another pin already
+    /// joined to it there. Pieces ending at a fixed end of the drawn route have no entry and
+    /// are kept.
+    fn cut_part_spans(&mut self, pieces: &[DrawnPiece], contacts: &Contacts) {
+        let two_pin = |symbol: u64| self.project.symbols.iter().find(|s| s.ordinal == symbol).is_some_and(|s| s.terminals().len() == 2);
+        let contact = |at: Point| contacts.get(&(at.x_nm, at.y_nm));
+        let spans: BTreeSet<u64> = pieces
+            .iter()
+            .filter(|piece| {
+                let [first, last] = piece.path[..] else {
+                    return false;
+                };
+                let (Some(near), Some(far)) = (contact(first), contact(last)) else {
+                    return false;
+                };
+                first != last
+                    && near.iter().any(|a| {
+                        far.iter().any(|b| {
+                            matches!((a, b), (WireEndpoint::Terminal(a), WireEndpoint::Terminal(b)) if a != b && a.symbol == b.symbol && two_pin(a.symbol))
+                        })
+                    })
+            })
+            .map(|piece| piece.id)
+            .collect();
+        if !spans.is_empty() {
+            Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|wire| !spans.contains(&wire.ordinal));
+        }
+    }
+
     /// Resolve one exact contact. A named marker deliberately joins coincident physical pins;
-    /// without that marker, multiple fixed pins remain ambiguous. An existing route target is
+    /// without that marker, multiple fixed pins remain ambiguous unless they belong to one
+    /// symbol or are already joined into one net. An existing route target is
     /// retained when it already belongs to the declared contact rather than rewriting its ID.
     fn pin_contact(&self, point: Point, preferred: Option<WireEndpoint>) -> Result<Option<WireEndpoint>, CommandError> {
         let pins: Vec<_> = self
@@ -279,7 +543,8 @@ impl Edit {
             let WireEndpoint::Terminal(first) = pins[0] else {
                 return Err(CommandError::InvalidParams("wire drop meets coincident component pins".into()));
             };
-            if pins.iter().any(|end| !matches!(end, WireEndpoint::Terminal(pin) if pin.symbol == first.symbol)) {
+            // Pins of one symbol, or touching pins already joined into one net, are one contact.
+            if pins.iter().any(|end| !matches!(end, WireEndpoint::Terminal(pin) if pin.symbol == first.symbol || self.joined(pins[0], *end))) {
                 return Err(CommandError::InvalidParams("wire drop meets coincident component pins".into()));
             }
             return Ok(Some(preferred.filter(|end| pins.contains(end)).unwrap_or(pins[0])));
@@ -328,6 +593,7 @@ impl Edit {
             preferred: BTreeSet::new(),
             touched: BTreeSet::new(),
             lineage: Lineage::default(),
+            rewrites: 0,
         }
     }
 
@@ -425,13 +691,19 @@ impl Edit {
     /// junction and second wire are allocated atomically.
     pub fn split(&mut self, id: u64, at: Point) -> Result<WireEndpoint, CommandError> {
         let index = self.project.wires.iter().position(|w| w.ordinal == id).ok_or_else(|| CommandError::NotFound("wire does not exist".into()))?;
+        self.split_index(index, at)
+    }
+
+    /// Split the wire at `index` in the sheet's wire list, as `split` does, without searching
+    /// the list for it. `index` must be in range; the second piece is appended to the list.
+    fn split_index(&mut self, index: usize, at: Point) -> Result<WireEndpoint, CommandError> {
+        let id = self.project.wires[index].ordinal;
         let wire = self.project.wires[index].clone();
         let path = self.project.wire_path(&wire);
-        let (left, right) = match locate(&path, at)? {
-            OnPath::Corner(0) => return Ok(wire.endpoints[0]),
-            OnPath::Corner(k) if k + 1 == path.len() => return Ok(wire.endpoints[1]),
-            OnPath::Corner(k) => (path[..=k].to_vec(), path[k..].to_vec()),
-            OnPath::Leg(k) => (path[..=k].iter().copied().chain([at]).collect(), [at].into_iter().chain(path[k + 1..].iter().copied()).collect()),
+        let (left, right) = match split_path(&path, at)? {
+            Some(halves) => halves,
+            None if path.first() == Some(&at) => return Ok(wire.endpoints[0]),
+            None => return Ok(wire.endpoints[1]),
         };
         if self.project.wires.len() >= MAX_WIRES {
             return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
@@ -453,6 +725,14 @@ impl Edit {
     /// Merge coincident identities, retaining a pin over a junction and otherwise the older
     /// junction. Marked contacts and distinct coincident fixed pins are refused rather than losing intent or identity.
     pub fn merge(&mut self, a: WireEndpoint, b: WireEndpoint) -> Result<WireEndpoint, CommandError> {
+        let all = 0..self.project.wires.len();
+        self.merge_within(a, b, all)
+    }
+
+    /// Merge as `merge` does, but rewrite the removed endpoint only on the wires at `indices`.
+    /// The caller guarantees that no other wire holds the endpoint removed; each listed wire counts
+    /// as one rewrite visit.
+    fn merge_within(&mut self, a: WireEndpoint, b: WireEndpoint, indices: impl IntoIterator<Item = usize>) -> Result<WireEndpoint, CommandError> {
         if a == b {
             return Ok(a);
         }
@@ -474,7 +754,10 @@ impl Edit {
         if self.protected.remove(&remove) {
             self.protected.insert(keep);
         }
-        for wire in Arc::make_mut(&mut self.project.sheet_mut().wires) {
+        let wires = Arc::make_mut(&mut self.project.sheet_mut().wires);
+        for index in indices {
+            self.rewrites += 1;
+            let wire = &mut wires[index];
             if wire.endpoints.contains(&remove) {
                 for end in &mut wire.endpoints {
                     if *end == remove {
@@ -741,6 +1024,8 @@ impl Edit {
     }
 
     /// Normalize touched routes and their positive overlaps in a bounded, deterministic candidate.
+    /// A route that shrinks to a point merges its ends, except a wire between two touching
+    /// fixed pins, which stays as a zero-length contact.
     pub fn heal(self) -> Result<Project, CommandError> {
         self.heal_with_lineage().map(|(project, _)| project)
     }
@@ -757,8 +1042,14 @@ impl Edit {
             let mut path = original.clone();
             simplify(&mut path);
             loops::erase_path_loops(&mut path, &mut self.budget)?;
-            if path.len() < 2 {
-                let [a, b] = self.project.wires[index].endpoints;
+            let [a, b] = self.project.wires[index].endpoints;
+            let fixed = |end: WireEndpoint| !matches!(end, WireEndpoint::Junction(_));
+            if path.len() < 2 && fixed(a) && fixed(b) && a != b {
+                // Two touching pins stay joined by a zero-length wire; they cannot merge.
+                if path != original {
+                    Arc::make_mut(&mut self.project.sheet_mut().wires)[index].bends = None;
+                }
+            } else if path.len() < 2 {
                 self.merge(a, b)?;
                 Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| w.ordinal != id);
             } else if path != original {
