@@ -2541,7 +2541,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: PREVIEW_REFERENCE_RENAME,
         title: "Preview Board Reference Rename",
-        summary: "Review one proposed schematic reference rename by placed footprint identity without editing the project. Printed text is not a part reference.",
+        summary: "Preview a schematic reference rename for a placed footprint. Addresses the part by placed footprint identity and does not edit the project. Printed text is not a part reference.",
         params: &[
             Param { required: true, name: "board", summary: "UUID of the physical board from project inspection", kind: ParamKind::BoardId },
             Param { required: true, name: "footprint", summary: "Placed footprint ID from the addressed board", kind: ParamKind::FootprintId },
