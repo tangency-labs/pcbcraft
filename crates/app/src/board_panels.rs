@@ -68,10 +68,17 @@ impl PcbApp {
         if collapse {
             state.browser_collapsed = !state.browser_collapsed;
         }
+        // The Net Inspector takes a right-docked Properties slot while open, as in the schematic,
+        // so a floating Properties card neither gives it the whole canvas nor lets it overlap
+        // the cards below. The saved Properties position is untouched and returns when it closes.
+        let mut slot_panels = self.views.active.panels.clone();
+        if self.net_inspector.open {
+            slot_panels[crate::workspace_panels::PROPERTIES] = workspace::panels::Panel::new(workspace::panels::Position::Right);
+        }
         let slots = crate::workspace_panels::areas(
             area,
             browser,
-            &self.views.active.panels,
+            &slot_panels,
             [true, true, self.views.active.filters_open, state.router_settings_open],
             false,
         );
@@ -182,8 +189,8 @@ impl PcbApp {
         let mut via_net_pick = None;
         let properties_dock = {
             use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
-            let side = self.views.active.panels[PROPERTIES].position();
-            follow(slots[PROPERTIES], [on_side(&self.views.active.panels, LAYERS, side, layers)], compact)
+            let side = slot_panels[PROPERTIES].position();
+            follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
         };
         // The Net Inspector takes the Properties slot while open, as it does in the schematic.
         let mut inspector_action = None;
@@ -392,9 +399,8 @@ impl PcbApp {
         match inspector_action {
             Some(crate::net_inspector::BoardAction::Ratsnest(change)) => {
                 // The same view-local handler as the board context menu and `view.set_ratsnest_net`.
-                if let Err(error) = state.ratsnest_nets.apply(change) {
-                    self.message = Some(error);
-                }
+                // Success clears an earlier filter error, such as the cap that Show all resolves.
+                self.message = state.ratsnest_nets.apply(change).err();
                 self.repaint_editors(ui.ctx());
             }
             Some(crate::net_inspector::BoardAction::Highlight(membership)) => {
@@ -451,12 +457,12 @@ impl PcbApp {
         }
         use crate::workspace_panels::{FILTERS, LAYERS, PROPERTIES, ROUTER, follow, on_side};
         let router_dock = {
-            let (panels, side) = (&self.views.active.panels, self.views.active.panels[ROUTER].position());
+            let (panels, side) = (&slot_panels, slot_panels[ROUTER].position());
             follow(slots[ROUTER], [on_side(panels, LAYERS, side, layers), on_side(panels, PROPERTIES, side, properties)], compact)
         };
         let router = self.router_settings_panel(ui, area, router_dock);
         let filters = {
-            let (panels, side) = (&self.views.active.panels, self.views.active.panels[FILTERS].position());
+            let (panels, side) = (&slot_panels, slot_panels[FILTERS].position());
             follow(
                 slots[FILTERS],
                 [on_side(panels, LAYERS, side, layers), on_side(panels, PROPERTIES, side, properties), on_side(panels, ROUTER, side, router)],

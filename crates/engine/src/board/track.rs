@@ -357,6 +357,11 @@ pub struct CopperPresentation {
     pub net_memberships: Vec<Option<usize>>,
     /// Active persistent net per physical island. Unresolved or conflicting islands have no ID.
     pub net_ids: Vec<Option<Uuid>>,
+    /// Each pad's own accepted persistent net and membership, keyed by footprint ID and pad
+    /// number, whatever copper touches it. A pad on a shorted island keeps its logical net here
+    /// while its island in `net_ids` stays unidentified. Empty when built without IDs; pads
+    /// without an accepted membership or whose membership has no active persistent ID are absent.
+    pub pad_nets: BTreeMap<(String, String), (Uuid, usize)>,
     /// Why a routed track, via or arc has no entry in `names` when its island reaches intent
     /// that cannot name one net. Objects in islands that reach no net at all are absent.
     pub net_gaps: BTreeMap<Uuid, NetGap>,
@@ -548,14 +553,23 @@ impl<'a> BoardView<'a> {
         } else {
             island_net
         };
-        let net_ids = if include_ids {
+        let (net_ids, pad_nets) = if include_ids {
             let ids: BTreeMap<_, _> = intent.ids.iter().map(|(&id, &member)| (member, id)).collect();
-            net_memberships.iter().map(|member| member.and_then(|index| ids.get(&index).copied())).collect()
+            let net_ids = net_memberships.iter().map(|member| member.and_then(|index| ids.get(&index).copied())).collect();
+            // A pad's logical net does not depend on contact, so a shorted island cannot hide it.
+            let pad_nets = lands
+                .iter()
+                .filter_map(|land| {
+                    let member = land.role_membership?;
+                    Some((land.key.clone(), (*ids.get(&member)?, member)))
+                })
+                .collect();
+            (net_ids, pad_nets)
         } else {
-            Vec::new()
+            (Vec::new(), BTreeMap::new())
         };
         let accepted_intent = intent_is_accepted.then_some(intent);
-        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, net_gaps, routed_members, accepted_intent })
+        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, pad_nets, net_gaps, routed_members, accepted_intent })
     }
 
     /// Resolve query memberships from authored copper, including circular arcs and direct pad

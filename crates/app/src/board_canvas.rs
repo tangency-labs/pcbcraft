@@ -754,13 +754,11 @@ pub(super) fn show(
         && let Some(ratsnest) = &ratsnest
     {
         let draft = shown.and_then(|draft| footprints.iter().find(|footprint| footprint.id == draft.footprint).map(|footprint| (draft, footprint)));
+        let overlay = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
         for (index, line) in ratsnest.lines.iter().enumerate() {
-            let selected = selected_reference.as_ref().is_some_and(|id| line.from.footprint == *id || line.to.footprint == *id);
-            if state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY) && !selected {
-                continue;
-            }
-            // A selected reference still links to all of its owner's airwires, as with the global toggle.
-            if !selected && filter_airwires && state.ratsnest_nets.hides(airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten())) {
+            let selected = airwire_selected(line, selected_reference.as_deref());
+            let hidden = || filter_airwires && state.ratsnest_nets.hides(airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten()));
+            if !airwire_drawn(overlay, selected, hidden) {
                 continue;
             }
             let at = |endpoint: &pcbcraft_engine::board::ratsnest::Endpoint| {
@@ -973,7 +971,11 @@ pub(super) fn show(
                 && let Some(pointer) = response.interact_pointer_pos()
                 && let Ok(connectivity) = state.copper_connectivity(project, Some(source), true)
             {
-                let drawn = ratsnest.as_deref().filter(|_| !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY));
+                let drawn = DrawnAirwires {
+                    ratsnest: ratsnest.as_deref(),
+                    overlay: !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY),
+                    selected: selected_reference.as_deref(),
+                };
                 let target = ratsnest_target(
                     project,
                     footprints,
@@ -1371,10 +1373,35 @@ fn segment_distance(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     point.distance(a + along * t)
 }
 
+/// Whether an airwire belongs to the selected reference's footprint, which always links to its
+/// owner's airwires.
+fn airwire_selected(line: &pcbcraft_engine::board::ratsnest::Airwire, selected: Option<&str>) -> bool {
+    selected.is_some_and(|id| line.from.footprint == id || line.to.footprint == id)
+}
+
+/// Whether the canvas draws one airwire: a selected reference's airwire always, any other only
+/// while the Ratsnest overlay is on and `hidden` (this view's per-net filter) says it is not
+/// hidden. Drawing and right-click picking share this decision.
+fn airwire_drawn(overlay: bool, selected: bool, hidden: impl FnOnce() -> bool) -> bool {
+    selected || (overlay && !hidden())
+}
+
+/// The accepted airwires and what decides which of them the canvas draws.
+#[derive(Clone, Copy)]
+struct DrawnAirwires<'a> {
+    /// `None` when the board has no accepted ratsnest.
+    ratsnest: Option<&'a pcbcraft_engine::board::ratsnest::Ratsnest>,
+    /// Whether the view's Ratsnest overlay is on.
+    overlay: bool,
+    /// The footprint whose reference is selected, whose airwires are drawn regardless.
+    selected: Option<&'a str>,
+}
+
 /// Resolve the persistent net under a right click: a visible pad first, then routed copper,
-/// then the nearest drawn airwire within [`AIRWIRE_PICK_PX`]. `drawn` is `None` while the
-/// Ratsnest overlay is off; airwires the filter hides are not picked. `None` when nothing
-/// there has a persistent net, so the menu offers no ratsnest rows.
+/// then the nearest drawn airwire within [`AIRWIRE_PICK_PX`]. Only airwires the canvas draws
+/// are picked, by the same [`airwire_drawn`] decision: a selected reference's airwires even
+/// while the overlay is off or the filter hides their net. `None` when nothing there has a
+/// persistent net, so the menu offers no ratsnest rows.
 #[allow(clippy::too_many_arguments)]
 fn ratsnest_target(
     project: BoardView<'_>,
@@ -1385,11 +1412,7 @@ fn ratsnest_target(
     pointer: Pos2,
     layers: (&BTreeSet<String>, &FootprintColors),
     active: Option<&str>,
-    (connectivity, drawn, filter): (
-        &crate::board_appearance::Connectivity,
-        Option<&pcbcraft_engine::board::ratsnest::Ratsnest>,
-        &crate::editor_view::RatsnestNets,
-    ),
+    (connectivity, drawn, filter): (&crate::board_appearance::Connectivity, DrawnAirwires<'_>, &crate::editor_view::RatsnestNets),
 ) -> Option<RatsnestTarget> {
     let pad = crate::inspection_selection::pads_at(project, footprints, bounds, camera, rect, pointer, layers).find_map(|pad| {
         let address = pad.inspect();
@@ -1401,10 +1424,11 @@ fn ratsnest_target(
                 .find_map(|id| connectivity.copper_identity(&id))
         })
         .or_else(|| {
-            drawn?
+            drawn
+                .ratsnest?
                 .lines
                 .iter()
-                .filter(|line| !filter.hides(connectivity.airwire_net(line)))
+                .filter(|line| airwire_drawn(drawn.overlay, airwire_selected(line, drawn.selected), || filter.hides(connectivity.airwire_net(line))))
                 .map(|line| (segment_distance(pointer, camera.screen(line.from.position, rect), camera.screen(line.to.position, rect)), line))
                 .filter(|(distance, _)| *distance <= AIRWIRE_PICK_PX)
                 .min_by(|a, b| a.0.total_cmp(&b.0))

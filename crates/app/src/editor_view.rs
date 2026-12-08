@@ -308,6 +308,14 @@ impl AirwireNets {
         self.0 = Some(AirwireNetsEntry { ratsnest: ratsnest.clone(), connectivity: connectivity.clone(), nets: nets.clone() });
         nets
     }
+
+    /// How many airwires of `ratsnest` `filter` hides, from the nets the canvas last resolved
+    /// for that same ratsnest snapshot. `None` until the canvas has resolved them, for example
+    /// in the frame the filter first hides a net, so the caller never counts from stale nets.
+    pub(super) fn hidden(&self, ratsnest: &Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, filter: &RatsnestNets) -> Option<usize> {
+        let entry = self.0.as_ref().filter(|entry| Arc::ptr_eq(&entry.ratsnest, ratsnest))?;
+        Some(entry.nets.iter().filter(|net| filter.hides(**net)).count())
+    }
 }
 
 /// Schematic interaction state is separate from board selection and input handling.
@@ -420,13 +428,14 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, .. } =
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, .. } =
             board.copper_presentation(include_ids)?;
         let connectivity = Arc::new(crate::board_appearance::Connectivity {
             copper,
             nets: names,
             net_memberships,
             net_ids,
+            pad_nets,
             names_pending: board.net_names_pending(),
         });
         self.copper_connectivity_cache =

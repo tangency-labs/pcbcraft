@@ -16,8 +16,9 @@ to route. Each PCB view can hide the airwires of chosen nets while keeping the r
 
 - In **View → Nets**, the Net Inspector lists the board's nets, those with pads on
   the board. The eye beside a net hides or shows its airwires and is crossed out
-  while they are hidden. Above the list, "Ratsnest hidden for N of M nets" counts
-  them, with **Show all ratsnest** to bring every net back. Clicking a net name
+  while they are hidden. While the view's filter hides a net or shows only chosen
+  nets, "Ratsnest hidden for N of M nets" above the list counts the hidden ones,
+  with **Show all ratsnest** to bring every net back. Clicking a net name
   highlights it, as Backtick over its copper does. The eyes appear once the board
   has accepted connectivity.
 - Right-click a pad, track, via or a drawn airwire and choose **Hide ratsnest for
@@ -32,9 +33,10 @@ to route. Each PCB view can hide the airwires of chosen nets while keeping the r
   after **Show only** `{"only": true, "nets": [...]}` lists the nets still drawn.
 
 The filter is keyed by the persistent net ID, resolved for each airwire through the
-nets of the copper islands it joins, never by the airwire's ratsnest index or the
-net's name. A net renamed in the schematic keeps its setting, and a new net does not
-inherit an old one's. IDs that no longer exist on the board are kept and ignored, so
+accepted net of the pads it joins, never by the airwire's ratsnest index or the
+net's name. Because each pad keeps its own accepted net, a net whose copper is
+shorted to another keeps its row, eye and airwire filtering. A net renamed in the
+schematic keeps its setting, and a new net does not inherit an old one's. IDs that no longer exist on the board are kept and ignored, so
 an Undo that brings a net back restores its setting. After **Show only**, nets added
 later are hidden too, until **Show all ratsnest**. An airwire whose net has no
 persistent ID is always drawn unless the view shows only chosen nets.
@@ -47,8 +49,11 @@ project. It is never part of the project: hiding or showing airwires changes no
 file, revision or Undo step. It changes only which airwires are drawn. The status
 bar's airwire count, **Unrouted** in Properties, DRC's unconnected report, the
 placement report, copper, connectivity and net highlighting all still include the
-hidden nets, so hiding GND never makes the board look routed. While a footprint's
-reference is selected, its own airwires are drawn even when their net is hidden.
+hidden nets, so hiding GND never makes the board look routed. While the filter is
+not in its default state the status bar adds how many of those airwires this view
+hides, such as "12 airwires · 9 hidden". While a footprint's reference is
+selected, its own airwires are drawn even when their net is hidden or the Ratsnest
+overlay is off, and right-clicking one offers its net's rows.
 The airwires previewed while placing parts from the schematic are not filtered.
 
 `BoardView::ratsnest()` resolves the accepted baseline's component/terminal groups

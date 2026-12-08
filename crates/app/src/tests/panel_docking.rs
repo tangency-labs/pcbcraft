@@ -407,6 +407,29 @@ fn net_inspector_reserves_space_above_filters_without_moving_properties() {
     }
 }
 
+/// In PCB Layout the Net Inspector also takes a right-docked slot above Selection filters,
+/// whatever the stored Properties position, and closing it restores that position.
+#[test]
+fn board_net_inspector_reserves_space_above_filters_without_moving_properties() {
+    for position in [Position::Left, Position::Floating, Position::Right] {
+        let mut h = fixture(true);
+        h.state_mut().views.active.panels[PROPERTIES].set_position(position, None);
+        let before = document(&h);
+        h.state_mut().net_inspector.open = true;
+        h.run();
+        assert!(h.query_by_label("Move Properties").is_none());
+        let inspector = h.state().net_inspector.rect;
+        let filters = h.get_by_label("Move Selection filters").rect();
+        assert!(inspector.is_positive());
+        assert!(inspector.bottom() <= filters.top(), "{position:?}: {inspector:?} {filters:?}");
+        h.state_mut().net_inspector.open = false;
+        h.run();
+        h.get_by_label("Move Properties");
+        assert_eq!(h.state().views.active.panels[PROPERTIES].position(), position);
+        assert_eq!(document(&h), before);
+    }
+}
+
 /// Exhausting a short Compact column hides DRC without changing its open state or dock intent.
 #[test]
 fn compact_short_column_does_not_overlay_filters_and_drc() {

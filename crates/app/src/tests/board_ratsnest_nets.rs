@@ -135,7 +135,10 @@ fn net_inspector_eye_hides_one_nets_airwires_only() {
     assert_eq!(drawn.len(), 1);
     assert!(drawn[0].contains(&kept), "the other net's airwire stays: {drawn:?} {kept:?}");
     h.get_by_label(&format!("Ratsnest hidden for 1 of {total} nets"));
-    assert!(h.query_by_label_contains("· 2 airwires").is_some(), "a hidden airwire still counts as unrouted");
+    assert!(
+        h.query_by_label_contains("· 2 airwires · 1 hidden").is_some(),
+        "a hidden airwire still counts as unrouted, and the status says the view hides it"
+    );
 
     h.get_by_label(&format!("Show ratsnest for {}", nets[1].1)).click();
     h.run();
@@ -265,4 +268,99 @@ fn ratsnest_net_command_is_per_view_saved_and_survives_a_rename() {
     assert!(filter_of(&h, view).is_default());
     assert!(filter_of(&h, other).hides(Some(a)));
     assert_eq!(h.state().session.revision(), before.0 + 2, "only the two schematic labels edited the project");
+}
+
+/// A short clears the identity of the copper islands it joins, but each pad keeps its own
+/// accepted persistent net: airwires still resolve for the filter, the Net Inspector still lists
+/// both nets with the same pad counts, and net colors still leave the conflicting copper unnamed.
+#[test]
+fn shorted_copper_keeps_each_pads_net_for_airwires_and_rows() {
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    let app = h.state_mut();
+    let project = app.session.snapshot().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let input = app.views.active.input(&app.session);
+    let accepted = app.views.active.board.copper_connectivity(board, input, true).unwrap();
+    assert!(!accepted.pad_nets.is_empty(), "the presentation reports each pad's own net");
+    // Every island unidentified, as the engine leaves copper that joins two nets.
+    let shorted = crate::board_appearance::Connectivity {
+        copper: accepted.copper.clone(),
+        names_pending: accepted.names_pending,
+        nets: accepted.nets.clone(),
+        net_ids: vec![None; accepted.net_ids.len()],
+        net_memberships: vec![None; accepted.net_memberships.len()],
+        pad_nets: accepted.pad_nets.clone(),
+    };
+    let resolved: Vec<_> = board.ratsnest().unwrap().lines.iter().map(|line| shorted.airwire_net(line)).collect();
+    assert_eq!(resolved, nets.iter().map(|(net, _, _)| Some(*net)).collect::<Vec<_>>());
+    let rows = shorted.board_nets();
+    assert_eq!(rows, accepted.board_nets());
+    assert!(nets.iter().all(|(net, _, _)| rows.contains_key(net)), "{rows:?}");
+    for (footprint, number) in shorted.copper.pads.keys() {
+        assert_eq!(shorted.pad_net(footprint, number), None, "conflicting copper stays unnamed for net colors");
+    }
+}
+
+/// A selected reference's airwires stay drawn while the filter hides their net and the
+/// Ratsnest overlay is off, so a right click on one still offers that net's rows.
+#[test]
+fn a_selected_references_hidden_airwire_can_still_be_picked() {
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    let (net, name, _) = nets[0].clone();
+    let line = {
+        let project = h.state().session.snapshot().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().ratsnest().unwrap().lines[0].clone()
+    };
+    let before = document(&h);
+    let board = &mut h.state_mut().views.active.board;
+    board.ratsnest_nets.apply(crate::editor_view::RatsnestChange::Hide(net)).unwrap();
+    board.set_ratsnest_visibility(false);
+    board.reference.selected = Some(line.from.footprint.clone());
+    h.run();
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let camera = &h.state().views.active.camera;
+    let middle = camera.screen(line.from.position, canvas).lerp(camera.screen(line.to.position, canvas), 0.5);
+    super::tool_modes::right_click(&mut h, middle);
+    click(&mut h, &format!("Show ratsnest for {name}"));
+    assert!(!h.state().views.active.board.ratsnest_nets.hides(Some(net)));
+    unchanged(&h, &before);
+}
+
+/// Reaching the filter's cap reports an error that Show all ratsnest resolves; the successful
+/// Show all clears it from the status bar.
+#[test]
+fn show_all_clears_the_ratsnest_filter_cap_error() {
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    for index in 0..crate::editor_view::MAX_RATSNEST_NETS as u128 {
+        h.state_mut().views.active.board.ratsnest_nets.apply(crate::editor_view::RatsnestChange::Hide(Uuid::from_u128(index + 10))).unwrap();
+    }
+    click(&mut h, "View");
+    click(&mut h, "Toggle Net Inspector");
+    h.get_by_label(&format!("Show ratsnest for {}", nets[0].1)).click();
+    h.run();
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Show all ratsnest")), "{:?}", h.state().message);
+    click(&mut h, "Show all ratsnest");
+    assert!(h.state().views.active.board.ratsnest_nets.is_default());
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+}
+
+/// In PCB Layout, Nets lists a board's nets, so it is disabled until the project has a board;
+/// the schematic keeps it available.
+#[test]
+fn nets_needs_a_board_in_pcb_layout() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().start_new_project();
+    h.run();
+    assert!(h.state().session.project().unwrap().board_target().is_none());
+    click(&mut h, "View");
+    assert!(!h.get_by_label("Toggle Net Inspector").accesskit_node().is_disabled());
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    assert_eq!(h.state().views.active.workspace, Workspace::Board);
+    click(&mut h, "View");
+    assert!(h.get_by_label("Toggle Net Inspector").accesskit_node().is_disabled());
 }

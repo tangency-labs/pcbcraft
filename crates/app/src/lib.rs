@@ -1526,6 +1526,10 @@ impl PcbApp {
         let has_project = self.session.project().is_some();
         let schematic = self.views.active.workspace == Workspace::Schematic;
         let parts = schematic && self.session.available(PLACE_SYMBOL);
+        // PCB Layout lists a board's nets, so it needs a board this view can resolve.
+        let board_nets = self.views.active.workspace == Workspace::Board
+            && !self.views.active.auxiliary()
+            && self.session.project().zip(self.views.active.board.target).is_some_and(|(project, target)| project.board_view(target).is_some());
         let grid = [RibbonTool {
             icon: ToolIcon::Grid,
             label: "Grid",
@@ -1564,7 +1568,7 @@ impl PcbApp {
                 description: "Toggle Net Inspector",
                 shortcut: "",
                 // PCB Layout lists the board's nets with their per-view ratsnest toggles.
-                enabled: has_project && (schematic || !self.views.active.auxiliary()),
+                enabled: has_project && (schematic || board_nets),
                 active: has_project && self.net_inspector.open,
                 menu_check: Some(CheckKind::Toggle),
             },
@@ -1881,8 +1885,18 @@ impl PcbApp {
             } else {
                 format!(" · {} missing endpoint{}", ratsnest.missing.len(), if ratsnest.missing.len() == 1 { "" } else { "s" })
             };
+            // The count stays unfiltered; a per-net filter says how many of them this view hides.
+            let board = &self.views.active.board;
+            let filtered = if board.ratsnest_nets.is_default() {
+                String::new()
+            } else {
+                board
+                    .airwire_nets
+                    .hidden(ratsnest, &board.ratsnest_nets)
+                    .map_or_else(|| " · ratsnest filtered".to_owned(), |n| format!(" · {n} hidden"))
+            };
             board_status = Some(format!(
-                "{} · {} airwire{}{missing}",
+                "{} · {} airwire{}{filtered}{missing}",
                 board_status.as_deref().unwrap_or("Board"),
                 ratsnest.lines.len(),
                 if ratsnest.lines.len() == 1 { "" } else { "s" }

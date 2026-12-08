@@ -93,7 +93,8 @@ impl NetInspector {
     /// Draw the board form of the inspector in the Properties slot of a PCB view. Rows publish
     /// `net_inspector:VIEW:net:NET` and, once the board has accepted connectivity, an eye toggle
     /// `net_inspector:VIEW:ratsnest:NET`; `net_inspector:VIEW:ratsnest:all` appears while the
-    /// view's filter hides anything. Returns the chosen action; the caller applies it.
+    /// view's filter is not in its default state, including a show-only filter that now draws
+    /// every listed net. Returns the chosen action; the caller applies it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show_board(
         &mut self,
