@@ -11,6 +11,8 @@ pub mod geometry;
 
 /// Replace the addressed board's exact arc records without running conductive validation.
 pub const SET_ARCS: &str = "pcb.set_arc_tracks";
+/// Translate, quarter-turn rotate, or mirror addressed circular arcs in exact integer nanometres.
+pub const TRANSFORM_ARCS: &str = "pcb.transform_arc_tracks";
 /// Storage bound independent of the straight-segment budget.
 pub const MAX_ARCS: usize = 4096;
 /// Shared refusal text for consumers without a circular copper contour.
@@ -22,6 +24,16 @@ pub const UNSUPPORTED: &str = "circular copper arcs are stored but unsupported b
 pub enum Direction {
     Clockwise,
     Counterclockwise,
+}
+
+impl Direction {
+    /// Reverse sweep direction for a reflection across a horizontal or vertical axis.
+    pub const fn flipped(self) -> Self {
+        match self {
+            Self::Clockwise => Self::Counterclockwise,
+            Self::Counterclockwise => Self::Clockwise,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Direction {
@@ -50,6 +62,12 @@ pub struct ArcTrack {
     pub direction: Direction,
 }
 impl ArcTrack {
+    /// The swept centerline length (radius times sweep), rounded to the nanometre; `None`
+    /// when the arc's geometry does not resolve.
+    pub fn length_nm(&self) -> Option<i64> {
+        geometry::ArcGeometry::from_track(self).ok().map(|arc| (arc.radius() * arc.sweep()).round() as i64)
+    }
+
     /// Exact squared radius in nm²; out-of-range center/start coordinates return an error.
     pub fn radius_squared_nm2(&self) -> Result<i128, String> {
         if !crate::wire::valid_point(&self.center) || !crate::wire::valid_point(&self.start) {
@@ -86,6 +104,165 @@ impl ArcTrack {
         }
         Ok(())
     }
+
+    /// Shift `center`, `start` and `end` by exact integer nanometres, preserving radius and sweep.
+    pub fn translated(&self, dx_nm: i64, dy_nm: i64) -> Result<Self, CommandError> {
+        let next = Self {
+            center: shift_point(self.center, dx_nm, dy_nm)?,
+            start: shift_point(self.start, dx_nm, dy_nm)?,
+            end: shift_point(self.end, dx_nm, dy_nm)?,
+            ..self.clone()
+        };
+        next.validate().map_err(CommandError::InvalidParams)?;
+        Ok(next)
+    }
+
+    /// Rotate `center`, `start` and `end` by counterclockwise quarter turns about `anchor`.
+    /// Quarter-turn rotations are orientation-preserving integer isometries: endpoints stay on the
+    /// exact integer circle (0 nm error) and sweep direction is unchanged.
+    pub fn rotated_quarter_turns(&self, anchor: Point, turns: u8) -> Result<Self, CommandError> {
+        let next = Self {
+            center: rotate_point_about(self.center, anchor, turns)?,
+            start: rotate_point_about(self.start, anchor, turns)?,
+            end: rotate_point_about(self.end, anchor, turns)?,
+            ..self.clone()
+        };
+        next.validate().map_err(CommandError::InvalidParams)?;
+        Ok(next)
+    }
+
+    /// Reflect `center`, `start` and `end` across `anchor` along `axis` and flip sweep direction.
+    /// Axis-aligned reflections are exact integer isometries (0 nm error) that reverse handedness,
+    /// turning clockwise arcs counterclockwise and vice versa.
+    pub fn mirrored(&self, anchor: Point, axis: crate::schematic::MirrorAxis) -> Result<Self, CommandError> {
+        let next = Self {
+            center: mirror_point_about(self.center, anchor, axis)?,
+            start: mirror_point_about(self.start, anchor, axis)?,
+            end: mirror_point_about(self.end, anchor, axis)?,
+            direction: self.direction.flipped(),
+            ..self.clone()
+        };
+        next.validate().map_err(CommandError::InvalidParams)?;
+        Ok(next)
+    }
+
+    /// Apply optional reflection across `anchor`, counterclockwise quarter-turn rotation about
+    /// `anchor`, and translation by `(dx_nm, dy_nm)` as one composed integer isometry, checking
+    /// native coordinate bounds only on the final points.
+    pub(crate) fn apply_transform(
+        &self,
+        anchor: Point,
+        mirror: Option<crate::schematic::MirrorAxis>,
+        turns: u8,
+        dx_nm: i64,
+        dy_nm: i64,
+    ) -> Result<Self, CommandError> {
+        let next = Self {
+            center: transform_point(self.center, anchor, mirror, turns, dx_nm, dy_nm)?,
+            start: transform_point(self.start, anchor, mirror, turns, dx_nm, dy_nm)?,
+            end: transform_point(self.end, anchor, mirror, turns, dx_nm, dy_nm)?,
+            direction: if mirror.is_some() { self.direction.flipped() } else { self.direction },
+            ..self.clone()
+        };
+        next.validate().map_err(CommandError::InvalidParams)?;
+        Ok(next)
+    }
+
+    /// Apply the shared clipboard quarter-turn rotation and translation from `anchor` to `at`.
+    /// The anchor, destination, source points and placed points must be within native coordinate bounds.
+    pub fn transformed(&self, anchor: Point, at: Point, turns: u8) -> Result<Self, CommandError> {
+        if ![anchor, at, self.center, self.start, self.end].iter().all(crate::wire::valid_point) {
+            return Err(CommandError::InvalidParams("paste exceeds coordinate bounds".into()));
+        }
+        let next = Self {
+            center: crate::clipboard::transformed(self.center, anchor, at, turns)?,
+            start: crate::clipboard::transformed(self.start, anchor, at, turns)?,
+            end: crate::clipboard::transformed(self.end, anchor, at, turns)?,
+            ..self.clone()
+        };
+        next.validate().map_err(CommandError::InvalidParams)?;
+        Ok(next)
+    }
+}
+/// Compose optional reflection across `anchor`, counterclockwise quarter-turn rotation about
+/// `anchor`, and translation on unchecked `i128` coordinates, validating only the final point.
+fn transform_point(
+    point: Point,
+    anchor: Point,
+    mirror: Option<crate::schematic::MirrorAxis>,
+    turns: u8,
+    dx_nm: i64,
+    dy_nm: i64,
+) -> Result<Point, CommandError> {
+    let dx = i128::from(point.x_nm) - i128::from(anchor.x_nm);
+    let dy = i128::from(point.y_nm) - i128::from(anchor.y_nm);
+    let (mx, my) = match mirror {
+        None => (dx, dy),
+        Some(crate::schematic::MirrorAxis::Horizontal) => (-dx, dy),
+        Some(crate::schematic::MirrorAxis::Vertical) => (dx, -dy),
+    };
+    let (rx, ry) = match turns % 4 {
+        0 => (mx, my),
+        1 => (my, -mx),
+        2 => (-mx, -my),
+        _ => (-my, mx),
+    };
+    let bounds = || CommandError::InvalidParams("arc transform exceeds coordinate bounds".into());
+    let x_nm = i64::try_from(i128::from(anchor.x_nm) + rx + i128::from(dx_nm)).map_err(|_| bounds())?;
+    let y_nm = i64::try_from(i128::from(anchor.y_nm) + ry + i128::from(dy_nm)).map_err(|_| bounds())?;
+    let next = Point { x_nm, y_nm };
+    if !crate::wire::valid_point(&next) {
+        return Err(bounds());
+    }
+    Ok(next)
+}
+/// Shift one integer point within native coordinate bounds.
+fn shift_point(point: Point, dx_nm: i64, dy_nm: i64) -> Result<Point, CommandError> {
+    let x_nm = point.x_nm.checked_add(dx_nm).ok_or_else(|| CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()))?;
+    let y_nm = point.y_nm.checked_add(dy_nm).ok_or_else(|| CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()))?;
+    let next = Point { x_nm, y_nm };
+    if !crate::wire::valid_point(&next) {
+        return Err(CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()));
+    }
+    Ok(next)
+}
+/// Rotate one integer point about `anchor` by `turns` counterclockwise quarter turns.
+fn rotate_point_about(point: Point, anchor: Point, turns: u8) -> Result<Point, CommandError> {
+    let dx = i128::from(point.x_nm) - i128::from(anchor.x_nm);
+    let dy = i128::from(point.y_nm) - i128::from(anchor.y_nm);
+    let (rx, ry) = match turns % 4 {
+        0 => (dx, dy),
+        1 => (dy, -dx),
+        2 => (-dx, -dy),
+        _ => (-dy, dx),
+    };
+    let x_nm =
+        i64::try_from(i128::from(anchor.x_nm) + rx).map_err(|_| CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()))?;
+    let y_nm =
+        i64::try_from(i128::from(anchor.y_nm) + ry).map_err(|_| CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()))?;
+    let next = Point { x_nm, y_nm };
+    if !crate::wire::valid_point(&next) {
+        return Err(CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()));
+    }
+    Ok(next)
+}
+/// Reflect one integer point across `anchor` along a horizontal or vertical axis.
+fn mirror_point_about(point: Point, anchor: Point, axis: crate::schematic::MirrorAxis) -> Result<Point, CommandError> {
+    let dx = i128::from(point.x_nm) - i128::from(anchor.x_nm);
+    let dy = i128::from(point.y_nm) - i128::from(anchor.y_nm);
+    let (mx, my) = match axis {
+        crate::schematic::MirrorAxis::Horizontal => (-dx, dy),
+        crate::schematic::MirrorAxis::Vertical => (dx, -dy),
+    };
+    let x_nm =
+        i64::try_from(i128::from(anchor.x_nm) + mx).map_err(|_| CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()))?;
+    let y_nm =
+        i64::try_from(i128::from(anchor.y_nm) + my).map_err(|_| CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()))?;
+    let next = Point { x_nm, y_nm };
+    if !crate::wire::valid_point(&next) {
+        return Err(CommandError::InvalidParams("arc transform exceeds coordinate bounds".into()));
+    }
+    Ok(next)
 }
 /// Squared distance after coordinate validation; the ±1 m bounds fit i128.
 fn squared_distance(a: Point, b: Point) -> i128 {
@@ -146,7 +323,7 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let mut arcs: Vec<ArcTrack> = serde_json::from_value(params["arcs"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let mut arcs = parse_records(&params["arcs"]).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
         validate(project, &arcs).map_err(CommandError::InvalidParams)?;
         if !arcs.is_empty() && !project.board.teardrops.is_empty() {
             return Err(CommandError::Unavailable(super::teardrop::UNSUPPORTED.into()));
@@ -164,18 +341,110 @@ impl Session {
         }
         Ok(json!({"revision":self.revision(),"arc_tracks":diff}))
     }
+
+    /// Translate, quarter-turn rotate, or mirror addressed circular arcs atomically in exact
+    /// integer nanometres. Applies optional reflection across `anchor`, then counterclockwise
+    /// quarter-turn rotation about `anchor`, then translation by `(dx_nm, dy_nm)`. Refuses
+    /// transforms that short distinct nets; `dry_run` reports the full diff without editing history.
+    pub(crate) fn transform_arc_tracks(&mut self, params: &Value) -> Result<Value, CommandError> {
+        self.validate_project_command(TRANSFORM_ARCS, params)?;
+        self.check_revision(params)?;
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        if !project.board.teardrops.is_empty() {
+            return Err(CommandError::Unavailable(super::teardrop::UNSUPPORTED.into()));
+        }
+        let ids: Vec<Uuid> = serde_json::from_value(params["arcs"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let selected: BTreeSet<Uuid> = ids.into_iter().collect();
+        let existing: BTreeSet<Uuid> = project.board.arcs.iter().map(|a| a.id).collect();
+        if selected.iter().any(|id| !existing.contains(id)) {
+            return Err(CommandError::NotFound("unknown circular arc".into()));
+        }
+        let anchor: Point = match params.get("anchor") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?,
+            None => Point { x_nm: 0, y_nm: 0 },
+        };
+        let dx_nm = params.get("dx_nm").and_then(Value::as_i64).unwrap_or(0);
+        let dy_nm = params.get("dy_nm").and_then(Value::as_i64).unwrap_or(0);
+        let turns = (params.get("rotation").and_then(Value::as_u64).unwrap_or(0) / 90) as u8;
+        let mirror = params.get("mirror").and_then(Value::as_str).and_then(crate::schematic::MirrorAxis::parse);
+        let mut arcs = project.board.arcs.clone();
+        let mut changed_arcs = BTreeSet::new();
+        for arc in &mut arcs {
+            if selected.contains(&arc.id) {
+                let updated = arc.apply_transform(anchor, mirror, turns, dx_nm, dy_nm)?;
+                if updated != *arc {
+                    changed_arcs.insert(arc.id);
+                }
+                *arc = updated;
+            }
+        }
+        validate(project, &arcs).map_err(CommandError::InvalidParams)?;
+        arcs.sort_by_key(|a| a.id);
+        let mut next = project.clone();
+        Arc::make_mut(&mut next.board).arcs = arcs.clone();
+        if let Some(join) = super::track::short_for_copper_edit(&next, &selected, &BTreeSet::new()).map_err(CommandError::InvalidParams)? {
+            return Err(join.refuse(|a, b| format!("This arc transform would connect nets {a} and {b}."), &Default::default()));
+        }
+        let before = &project.board.arcs;
+        let changed = before != &arcs;
+        let dry_run = params["dry_run"].as_bool().unwrap_or(false);
+        let diff =
+            json!({"board":target.board,"before":before,"after":arcs,"changed":changed,"dry_run":dry_run,"geometry_supported":arcs.is_empty()});
+        if changed {
+            let next = crate::clipboard::validate_candidate(next)?;
+            if super::track::has_placed_net_ties(&next) {
+                let view = next.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+                let geometry = super::clearance::BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+                super::track::validate_tie_contacts(project, target, &geometry, &changed_arcs, &BTreeSet::new())?;
+            }
+            let prepared = self.prepare_change(next)?;
+            if !dry_run {
+                self.publish(prepared);
+            }
+        }
+        Ok(json!({"revision":self.revision(),"arc_tracks":diff}))
+    }
+}
+
+/// Parse one lowercase hyphenated non-nil arc UUID so runtime checks match the published schema.
+pub(crate) fn parse_canonical_id(text: &str) -> Option<Uuid> {
+    Uuid::parse_str(text).ok().filter(|id| !id.is_nil() && id.hyphenated().to_string() == text)
+}
+
+/// Derived fields that board inspection adds to each arc row (#925). Records copied from the
+/// inspection may carry them back; replacement ignores them and stores the exact record.
+pub const INSPECTION_ONLY_FIELDS: [&str; 5] = ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"];
+
+/// Parse a complete arc list after dropping [`INSPECTION_ONLY_FIELDS`] from each record object.
+/// Every other unknown field, explicit null or malformed record is still refused.
+pub(crate) fn parse_records(value: &Value) -> Result<Vec<ArcTrack>, serde_json::Error> {
+    let mut value = value.clone();
+    if let Some(records) = value.as_array_mut() {
+        for record in records.iter_mut().filter_map(Value::as_object_mut) {
+            for field in INSPECTION_ONLY_FIELDS {
+                record.remove(field);
+            }
+        }
+    }
+    serde_json::from_value(value)
 }
 
 /// Catalog vocabulary for full-list record replacement; an empty list removes all arcs.
+/// Inspection-only fields are listed as accepted and ignored, with no constraint of their own.
 pub(crate) fn schema() -> Value {
-    json!({"type":"array","maxItems":MAX_ARCS,
+    let mut schema = json!({"type":"array","maxItems":MAX_ARCS,
         "description":"Integer nanometre fields require JSON integer tokens; fractional, exponent and negative-zero spellings are refused even where JSON Schema type:integer permits their mathematical value.",
         "items":{"type":"object","additionalProperties":false,
         "required":["id","layer","width_nm","center","start","end","direction"],
         "properties":{"id":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
             "width_nm":{"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM},
             "center":crate::point_schema(),"start":crate::point_schema(),"end":crate::point_schema(),
-            "direction":{"type":"string","enum":["clockwise","counterclockwise"]}}}})
+            "direction":{"type":"string","enum":["clockwise","counterclockwise"]}}}});
+    for field in INSPECTION_ONLY_FIELDS {
+        schema["items"]["properties"][field] = json!({"description":"Board inspection output; ignored."});
+    }
+    schema
 }
 
 #[cfg(test)]

@@ -870,7 +870,7 @@ fn pcb_grid_preferences_restore_hidden_grid() {
         h.state_mut().preferences.board_grid_visible = false;
         h.state_mut().preferences.grid_opacity_percent = opacity;
         h.run();
-        let hidden = h.state().preferences;
+        let hidden = h.state().preferences.clone();
         let before = h.state().session.snapshot().unwrap();
         let canvas = h.get_by_label("PCB canvas").rect();
         assert!(super::split_editors::painted_grid_dots(&h, canvas).is_empty());

@@ -1911,7 +1911,7 @@ pub(super) fn paint(
                     &painter,
                     [camera.screen(*a, rect), camera.screen(*b, rect)],
                     width_px(camera, rect, committed.width_nm),
-                    pcbcraft_chrome::Tokens::get().text_dim,
+                    pcbcraft_chrome::Tokens::plain().text_dim,
                     false,
                     true,
                 );

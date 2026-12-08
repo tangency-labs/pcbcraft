@@ -710,7 +710,7 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
                 app.session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
             }
             1 => app.session.open_snapshot(app.session.snapshot().unwrap()),
-            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences)),
+            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences.clone())),
             3 => app.preferences.selection_follow = preferences::SelectionFollow::Off,
             4 => app.select(Selection::default()),
             5 => {
@@ -737,13 +737,13 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
 fn view_settings_support_cancel_apply_defaults_and_search() {
     use preferences::SelectionFollow;
     let mut h = split_harness();
-    click(&mut h, "View settings");
+    click(&mut h, "Open Preferences at the view options");
     click(&mut h, "Follow selection mode");
     click(&mut h, "Other views follow primary");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::SecondaryFollowsPrimary);
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::Off);
-    click(&mut h, "View settings");
+    click(&mut h, "Open Preferences at the view options");
     click(&mut h, "Follow selection mode");
     click(&mut h, "All views");
     click(&mut h, "Apply");
@@ -769,7 +769,7 @@ fn a_reopened_preferences_dropdown_takes_the_new_pick() {
     use preferences::SelectionFollow;
 
     let mut h = split_harness();
-    click(&mut h, "View settings");
+    click(&mut h, "Open Preferences at the view options");
     let dropdown = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Follow selection mode").rect().center();
     let at = dropdown(&h);
     same_frame_click(&mut h, at);
