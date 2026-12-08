@@ -256,38 +256,41 @@ impl Project {
     }
 }
 
-impl Session {
-    /// Mark a live dangling endpoint or remove its existing intent atomically. New wire
-    /// attachments are blocked while marked; retained saved conflicts remain inspectable.
-    pub(super) fn set_wire_no_connect(&mut self, target: &WireTarget, params: &Value) -> Result<(), CommandError> {
+impl Project {
+    /// Mark a live dangling endpoint or remove its existing intent in this candidate. Returns
+    /// whether the candidate changed; an endpoint already in the requested state is unchanged.
+    /// Marking needs a wire end of degree one that no bus entry touches and room under the
+    /// project marker limit. New wire attachments are blocked while marked; retained saved
+    /// conflicts remain inspectable.
+    /// Errors leave the candidate unchanged.
+    pub(super) fn mark_wire_end(&mut self, target: &WireTarget, marked: bool) -> Result<bool, CommandError> {
         let id = target.ordinal().ok_or_else(|| CommandError::InvalidParams("Invalid wire endpoint.".into()))?;
-        let marked = params["marked"].as_bool().ok_or_else(|| CommandError::InvalidParams("marked must be a boolean".into()))?;
-        let original = self.open_project()?;
-        let index = original
+        let index = self
             .sheets
             .iter()
             .position(|sheet| sheet.junctions.contains_key(&id))
             .ok_or_else(|| CommandError::NotFound("Unknown wire endpoint.".into()))?;
-        let present = original.sheets[index].no_connect_ends.contains(&id);
-        if present == marked {
-            return Ok(());
+        if self.sheets[index].no_connect_ends.contains(&id) == marked {
+            return Ok(false);
         }
-        let mut next = original.clone();
-        next.sheet_index = index;
-        let touches_entry = next.junctions.get(&id).is_some_and(|&at| next.on_bus_entry(at));
-        if marked && (next.wire_end_degree(id) != 1 || touches_entry) {
-            return Err(CommandError::InvalidParams("A wire no-connect mark requires a dangling wire end.".into()));
-        }
-        if marked && next.no_connect_count() >= MAX_MARKERS {
-            return Err(CommandError::CapExceeded("No-connect marker limit reached.".into()));
-        }
-        if marked {
-            Arc::make_mut(&mut next.sheet_mut().no_connect_ends).insert(id);
+        let current = std::mem::replace(&mut self.sheet_index, index);
+        // A bus entry connects the end it touches, so it is not dangling (#43).
+        let touches_entry = self.junctions.get(&id).is_some_and(|&at| self.on_bus_entry(at));
+        let checked = if marked && (self.wire_end_degree(id) != 1 || touches_entry) {
+            Err(CommandError::InvalidParams("A wire no-connect mark requires a dangling wire end.".into()))
+        } else if marked && self.no_connect_count() >= MAX_MARKERS {
+            Err(CommandError::CapExceeded("No-connect marker limit reached.".into()))
         } else {
-            Arc::make_mut(&mut next.sheet_mut().no_connect_ends).remove(&id);
-        }
-        next.sheet_index = original.sheet_index;
-        self.change(next)
+            let ends = Arc::make_mut(&mut self.sheet_mut().no_connect_ends);
+            if marked {
+                ends.insert(id);
+            } else {
+                ends.remove(&id);
+            }
+            Ok(true)
+        };
+        self.sheet_index = current;
+        checked
     }
 }
 
