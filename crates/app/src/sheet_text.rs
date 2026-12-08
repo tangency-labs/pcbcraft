@@ -212,8 +212,13 @@ pub(super) fn input(
     pointer: Option<Point>,
     filters: crate::selection_filters::Filters,
 ) -> Option<Option<Click>> {
+    let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if let Some(Tool::Text { text, .. }) = tool {
-        if !enabled || response.secondary_clicked() || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
+        if !enabled
+            || routed.is_some()
+            || response.secondary_clicked()
+            || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+        {
             return Some(Some(Click::TextCancel));
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
@@ -249,36 +254,45 @@ pub(super) fn input(
     if !enabled && !response.context_menu_opened() {
         return None;
     }
+    let menu_id = response.id.with("sheet_text_context");
+    let secondary_click = routed.is_some() || response.secondary_clicked();
     if selection.len() > 1 {
+        if secondary_click || !response.context_menu_opened() {
+            ui.data_mut(|data| data.remove::<u64>(menu_id));
+        }
         return None;
     }
-    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(|p| at(ui.ctx(), project, camera, rect, p, filters)).cloned();
-    let menu_id = response.id.with("sheet_text_context");
-    if response.secondary_clicked() {
-        ui.data_mut(|data| match &hit {
+    let hit_at = |p| at(ui.ctx(), project, camera, rect, p, filters).cloned();
+    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&hit_at);
+    if secondary_click {
+        let context_hit = if let Some(p) = routed { hit_at(p) } else { hit.clone() };
+        ui.data_mut(|data| match &context_hit {
             Some(text) => {
                 data.insert_temp(menu_id, text.id);
             }
             None => data.remove::<u64>(menu_id),
         });
+    } else if !response.context_menu_opened() {
+        ui.data_mut(|data| data.remove::<u64>(menu_id));
     }
     if let Some(id) = ui.data(|data| data.get_temp::<u64>(menu_id))
         && let Some(text) = project.texts().iter().find(|text| text.id == id && filters.text)
-        && let Some(menu) = pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), |ui| {
-            for (name, key, action) in [
-                ("Properties…", "E", Action::Properties),
-                ("Move", "M", Action::Move),
-                ("Rotate", "R", Action::Rotate),
-                ("Mirror X", "X", Action::Mirror(MirrorAxis::Horizontal)),
-                ("Mirror Y", "Y", Action::Mirror(MirrorAxis::Vertical)),
-                ("Delete Text", "Del", Action::Delete),
-            ] {
-                if MenuItem::new(name).shortcut(key).show(ui) {
-                    return Some(Click::TextAction(text.clone(), action));
+        && let Some(menu) =
+            pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), routed, |ui| {
+                for (name, key, action) in [
+                    ("Properties…", "E", Action::Properties),
+                    ("Move", "M", Action::Move),
+                    ("Rotate", "R", Action::Rotate),
+                    ("Mirror X", "X", Action::Mirror(MirrorAxis::Horizontal)),
+                    ("Mirror Y", "Y", Action::Mirror(MirrorAxis::Vertical)),
+                    ("Delete Text", "Del", Action::Delete),
+                ] {
+                    if MenuItem::new(name).shortcut(key).show(ui) {
+                        return Some(Click::TextAction(text.clone(), action));
+                    }
                 }
-            }
-            None
-        })
+                None
+            })
     {
         return Some(menu.inner);
     }

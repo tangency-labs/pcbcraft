@@ -118,7 +118,11 @@
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
   reruns, stale-completion rejection and deferred live MCP checks.
 - Backtick highlights nets in the layer color. Starting a route from a trace emphasizes its copper
-  automatically. Copper edits that would short nets are refused.
+  automatically. Copper edits that would short nets are refused. The desktop shows a message
+  naming both nets; the [command API](../automation/command-api.md#error-codes) error also gives
+  the edited object, the copper it touches and, where found, the layer and a contact point. A join
+  that cannot be traced to one touch, or lies in a very large copper island, keeps only the two
+  net names.
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
