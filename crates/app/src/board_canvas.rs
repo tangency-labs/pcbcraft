@@ -224,7 +224,8 @@ pub(super) fn show(
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let enabled = owner_enabled && !egui::Popup::is_any_open(ui.ctx());
     let route_menu_open = state.tracks.tool && response.context_menu_opened();
-    if secondary_pressed_here(&response) {
+    let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
+    if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, label));
@@ -300,9 +301,11 @@ pub(super) fn show(
         }
         hit(pointer).map(|footprint| PropertiesTarget::Footprint(footprint.id.clone()))
     };
-    let double_click = enabled && idle && !extend_selection && response.double_clicked_by(PointerButton::Primary);
-    let context_click = response.secondary_clicked() && idle && state.context_menu_allowed;
-    let properties_hit = (double_click || context_click).then(|| response.interact_pointer_pos().and_then(properties_at)).flatten();
+    let secondary_click = routed.is_some() || response.secondary_clicked();
+    let double_click = enabled && idle && !extend_selection && !secondary_click && response.double_clicked_by(PointerButton::Primary);
+    let context_click = secondary_click && idle && state.context_menu_allowed;
+    let properties_pointer = if context_click { routed.or_else(|| response.interact_pointer_pos()) } else { response.interact_pointer_pos() };
+    let properties_hit = (double_click || context_click).then(|| properties_pointer.and_then(properties_at)).flatten();
     let enabled = enabled && !(double_click && properties_hit.is_some());
     let copper_pick = response.clicked() || state.tracks.connected_requested || state.tracks.drag_segment_requested;
     let over_pad = response.hover_pos().filter(|_| filters.pads || (copper_pick && hovered.is_some())).and_then(pad_at);
@@ -482,7 +485,7 @@ pub(super) fn show(
         filters.graphics,
     );
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
-    let properties = if response.secondary_clicked() {
+    let properties = if secondary_click {
         state.properties_menu = source.zip(properties_hit);
         None
     } else {
@@ -949,15 +952,15 @@ pub(super) fn show(
     }
     out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation);
     if let Some(source) = source.filter(|_| !circular && idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
-        if response.secondary_clicked() {
-            state.vertex_menu = response.interact_pointer_pos().and_then(|pointer| {
+        if let Some(pointer) = routed.or_else(|| response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten()) {
+            state.vertex_menu = {
                 [(&state.zones, filters.zones), (&state.drawing, filters.graphics)]
                     .into_iter()
                     .filter(|(_, selectable)| *selectable)
                     .find_map(|(outline, _)| crate::board_drawing::vertex_menu(outline, project, &state.hidden_layers, pointer, camera, rect, source))
-            });
+            };
         }
-        pcbcraft_chrome::menu::named_context(&response, format!("canvas_menu:{}:board", source.view().0), |ui| {
+        pcbcraft_chrome::menu::named_context_with_click(&response, format!("canvas_menu:{}:board", source.view().0), routed, |ui| {
             use crate::board_clipboard::Action;
             use pcbcraft_chrome::menu::MenuItem;
             if let Some(menu) = &state.vertex_menu {
