@@ -1797,6 +1797,13 @@ impl PcbApp {
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let revision = self.session.revision();
             let view = self.views.active.id();
+            if self.views.active.board.drc.refresh_hidden_layers_hint(
+                &self.session,
+                self.views.active.board.target,
+                &self.views.active.board.hidden_layers,
+            ) {
+                ui.ctx().request_repaint();
+            }
             match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units, view) {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
@@ -1804,7 +1811,11 @@ impl PcbApp {
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
                 crate::board_drc::Action::Page { trail } => self.page_drc(trail),
-                crate::board_drc::Action::None => {}
+                crate::board_drc::Action::Cancel { cancel_deferred_frame: true }
+                | crate::board_drc::Action::Close { cancel_deferred_frame: true } => self.views.active.cancel_board_pending_frame(),
+                crate::board_drc::Action::Cancel { cancel_deferred_frame: false }
+                | crate::board_drc::Action::Close { cancel_deferred_frame: false }
+                | crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
             #[cfg(not(target_arch = "wasm32"))]
@@ -1942,10 +1953,16 @@ impl PcbApp {
                 }
                 pcbcraft_chrome::automation::region(ui, format!("canvas:{}", id.0), uncovered, matches!(self.dialog, Dialog::None));
                 if self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board) {
-                    if let Some(view) = self.views.view_mut(id)
-                        && view.camera.set_uncovered(canvas, uncovered)
-                    {
-                        ui.ctx().request_repaint();
+                    if let Some(view) = self.views.view_mut(id) {
+                        let invalidated = view.board.drc.invalidate_stale_deferred_frame(&self.session, view.board.target);
+                        if invalidated {
+                            view.cancel_board_pending_frame();
+                        }
+                        let settled = view.camera.set_uncovered(canvas, uncovered);
+                        let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
+                        if invalidated || settled || cleared {
+                            ui.ctx().request_repaint();
+                        }
                     }
                     if matches!(self.dialog, Dialog::None) {
                         self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance);

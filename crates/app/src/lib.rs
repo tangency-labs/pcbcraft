@@ -1858,6 +1858,9 @@ impl PcbApp {
             view.snapshot(&self.session).map_or(egui::Rect::NOTHING, |project| view.camera.selection_bounds(&project, &view.schematic.selection))
         };
         if view.camera.request_frame(bounds) {
+            if view.workspace == Workspace::Board {
+                view.board.drc.clear_deferred_frame_hint();
+            }
             ctx.request_repaint();
         }
     }
@@ -1991,6 +1994,13 @@ impl PcbApp {
                     }
                     if !empty {
                         ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, self.session.revision())));
+                        if let Some(hint) = self.views.active.board.drc.collapsed_focus_hint(
+                            self.views.active.board.target,
+                            self.session.revision(),
+                            self.views.active.camera.has_pending_frame(),
+                        ) {
+                            ui.label(dim(hint));
+                        }
                     }
                     if let Some(status) = self.views.active.board.fills.status() {
                         ui.add(egui::Label::new(dim(status)).truncate());
@@ -2764,7 +2774,9 @@ impl PcbApp {
         } else if !assistant_keys && !egui::Popup::is_any_open(ctx) && self.views.active.workspace == Workspace::Board {
             self.consume_inspection_edit_keys(ctx);
             if self.views.active.board.drc.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.views.active.board.drc.cancel();
+                if self.views.active.board.drc.cancel() {
+                    self.views.active.cancel_board_pending_frame();
+                }
                 return;
             }
             // Ctrl temporarily bypasses the routing grid while these tool controls stay available.
@@ -3560,8 +3572,12 @@ impl PcbApp {
             if view.board.reference_check.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }
+            let had_deferred = view.board.drc.has_deferred_frame_hint();
             if view.board.drc.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
+            if had_deferred && !view.board.drc.has_deferred_frame_hint() {
+                view.cancel_board_pending_frame();
             }
         }
         self.finish_arrangement_action(&ctx);
