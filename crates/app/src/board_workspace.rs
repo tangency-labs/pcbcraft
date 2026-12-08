@@ -704,10 +704,15 @@ impl PcbApp {
     /// List another page of the focused board view's displayed DRC result, the one after the
     /// last cursor of `trail` (the first page when it is empty), by rerunning the same read-only
     /// check job for that page. An out-of-date result is refused with a status message and its
-    /// page stays as it is.
+    /// page stays as it is. A queued page clears the focused finding, so a deferred frame it
+    /// owned is canceled like on Run again.
     pub(super) fn page_drc(&mut self, trail: Vec<pcbcraft_engine::board::drc::Cursor>) {
         if let Some(target) = self.views.active.board.target {
+            let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.turn_page(&self.session, target, trail).err();
+            if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
+                self.views.active.cancel_board_pending_frame();
+            }
         }
     }
 

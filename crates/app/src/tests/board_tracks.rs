@@ -2650,6 +2650,83 @@ fn drc_closing_card_cancels_deferred_narrow_pane_frame() {
     assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
 }
 
+/// Turning to another DRC page while a narrow-pane finding frame is deferred clears the focused
+/// finding and cancels the pending frame, so freeing the canvas does not frame a finding that is
+/// no longer focused.
+#[test]
+fn drc_page_turn_cancels_deferred_narrow_pane_frame() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
+    // Listing the first page again queues a read-only page check and drops the deferred frame.
+    let revision = h.state().session.revision();
+    h.state_mut().page_drc(Vec::new());
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.drc.pending());
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint());
+    assert!(!h.state().views.active.camera.has_pending_frame(), "a page turn cancels the deferred frame");
+    finish_drc(&mut h);
+    assert_eq!(h.state().session.revision(), revision);
+
+    // Widening the pane afterwards leaves the camera where it was.
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
+}
+
 /// A zoomed Browser footprint pick replaces DRC's pending deferred frame and drops DRC ownership
 /// so closing the DRC card does not cancel the Browser frame.
 #[test]
