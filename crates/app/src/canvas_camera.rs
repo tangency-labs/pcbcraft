@@ -583,7 +583,6 @@ impl Camera {
     }
 
     /// The current zoom factor, where 1 shows one 50 mil drawing unit at its default size.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn zoom(&self) -> f32 {
         self.zoom
     }

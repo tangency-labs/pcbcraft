@@ -2240,7 +2240,9 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
     let batched_click = drop_first || matches!(case, "peer click before drop" | "peer click drop peer click");
     let clicked = matches!(case, "peer click" | "coalesced peer click") || batched_click;
     let coalesced = case == "coalesced peer pan";
-    let symbol = Point { x_nm: 0, y_nm: 0 };
+    // The route crosses the first symbol's body. Use the second symbol so this
+    // exercises menu routing without relying on symbol-vs-wire hit precedence.
+    let symbol = Point { x_nm: 10_000_000, y_nm: 0 };
     let target = if clicked {
         if mixed {
             screen(&h, other, symbol, other_rect)
@@ -2475,7 +2477,7 @@ fn split_group_drag_routed_schematic_context_menus_do_not_hijack_stale_items() {
         let SplitSchematicFixture { mut h, owner, other, other_rect, start, end, items } = split_board_and_schematic_items();
         let (item_pos, item_target, item_label) = &items[index];
         let _ = item_target;
-        let symbol_pos = h.state().views.view(other).unwrap().camera.screen(Point { x_nm: 0, y_nm: 0 }, other_rect);
+        let symbol_pos = h.state().views.view(other).unwrap().camera.screen(Point { x_nm: 10_000_000, y_nm: 0 }, other_rect);
         assert!(other_rect.contains(symbol_pos));
         let ctx = h.ctx.clone();
         h.state_mut().activate_editor(&ctx, other);
@@ -3848,6 +3850,97 @@ fn modify_menu_aligns_selected_footprints() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let ys: Vec<_> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.position.y_nm).collect();
     assert_eq!(ys[0], ys[1], "identical footprints aligned by their tops share a Y");
+}
+
+/// Modify › Tidy Reference Text moves a selected footprint's reference off a neighbour's pads
+/// through the shared `pcb.tidy_footprint_references` command; one Undo restores the board.
+#[test]
+fn modify_menu_tidies_reference_text_in_one_undo_step() {
+    let mut h = routable();
+    let reference_box = |h: &Harness<'_, PcbApp>, id: &str| {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.boards().next().unwrap().footprints().find(|f| f.id == id).unwrap();
+        let points: Vec<_> = footprint.graphics.iter().filter(|graphic| graphic.reference).flat_map(|graphic| graphic.points.clone()).collect();
+        let ys = points.iter().map(|p| p.y_nm);
+        let xs = points.iter().map(|p| p.x_nm);
+        [xs.clone().min().unwrap(), ys.clone().min().unwrap(), xs.max().unwrap(), ys.max().unwrap()]
+    };
+    let ids: Vec<String> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.id.clone()).collect();
+    let (first, second) = (ids[0].clone(), ids[1].clone());
+    let at = h.state().session.project().unwrap().boards().next().unwrap().footprints().find(|f| f.id == first).unwrap().position;
+    let text = reference_box(&h, &first);
+    // Stand the neighbour's pads across the first footprint's default reference.
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":second,"x_nm":(text[0] + text[2]) / 2,"y_nm":(text[1] + text[3]) / 2,"rotation":90,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    // Drive the ribbon as a live client does: discover named targets, then send named input.
+    // Named targets exist only for controls drawn on screen, so leave room for every Layout group.
+    h.set_size(egui::vec2(2000., 1000.));
+    h.run();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let input = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| {
+        command(h, id, params);
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut events = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut events);
+            *h.input_mut() = events;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                h.run();
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    const MENU: &str = "toolbar:Modify:menu";
+    const TIDY: &str = "toolbar:Modify:menu:Tidy Reference Text";
+    let enabled = |h: &mut Harness<'_, PcbApp>, handle: &str| -> Option<bool> {
+        let targets = command(h, "ui.handles", json!({"window":0,"prefix":"toolbar:Modify:"}));
+        targets["handles"].as_array().unwrap().iter().find(|target| target["name"] == handle).map(|target| target["enabled"] == true)
+    };
+    let published = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:"}));
+    assert_eq!(enabled(&mut h, MENU), Some(true), "{published}");
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
+    assert_eq!(enabled(&mut h, TIDY), Some(false), "tidying needs a selected footprint");
+    input(&mut h, "ui.key", json!({"window":0,"key":"Escape"}));
+    assert_eq!(enabled(&mut h, TIDY), None, "Escape closes the menu");
+    h.state_mut().views.active.board.selection = BTreeSet::from([first.clone()]);
+    h.run();
+    let revision = h.state().session.revision();
+    enabled(&mut h, MENU);
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
+    assert_eq!(enabled(&mut h, TIDY), Some(true));
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":TIDY}}));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit");
+    assert!(reference_box(&h, &first)[1] > at.y_nm, "the reference moved below the footprint");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Modify › Merge Tracks joins a selected straight run into one segment through the shared
