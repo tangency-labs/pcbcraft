@@ -214,10 +214,15 @@ pub(super) fn dispatch(ui: &mut Ui, placed: Vec<Placed>, host: impl FnOnce(&mut 
 
 /// Draw one group outside a fitted row, at its natural width, for a caller that is not
 /// inside [`super::ribbon_with_controls`]. Returns the choice and the drawn buttons.
+///
+/// The host allocation is exactly the visible panel, so its buttons and caption are centred in
+/// what the caller lays out. The toolkit's separator gap and fitting reserve extend past the
+/// allocation's right edge, so the toolkit fits the group at its natural width without folding it.
 pub(super) fn standalone(ui: &mut Ui, title: &str, tools: &[RibbonTool<'_>], menu: &[RibbonTool<'_>]) -> (Option<usize>, Vec<(usize, Response)>) {
     let entry = Entry::group(title, tools, menu);
-    let width = shared::panel_width(&sizes(ui.painter(), &entry).iter().map(|size| size.width).collect::<Vec<_>>()) + shared::PANEL_GAP + 4.0;
-    let (_, rect) = ui.allocate_space(vec2(width, shared::GROUP_HEIGHT));
+    let panel = shared::panel_width(&sizes(ui.painter(), &entry).iter().map(|size| size.width).collect::<Vec<_>>());
+    let (_, allocated) = ui.allocate_space(vec2(panel, shared::GROUP_HEIGHT));
+    let rect = Rect::from_min_size(allocated.min, vec2(panel + shared::PANEL_GAP + 4.0, allocated.height()));
     let mut placed = show(ui, &[entry], rect);
     placed.pop().map_or((None, Vec::new()), |placed| (placed.picked, placed.buttons))
 }

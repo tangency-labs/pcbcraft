@@ -1922,7 +1922,8 @@ mod ribbon_tests {
                             })
                             .collect();
                         let response = ui.scope(|ui| ribbon_group(ui, "Board", &tools)).response;
-                        let first = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:button_rect:Board:Update PCB").unwrap();
+                        let first = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:button_rect:Board:Update PCB")
+                            .unwrap_or_else(|| panic!("{:?}", solidcraft_ui_registry::rects("pcbcraft:ribbon:")));
                         let second = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:button_rect:Board:Setup").unwrap();
                         let caption = solidcraft_ui_registry::rect_of("pcbcraft:ribbon:section_target:Board").unwrap();
                         let buttons = first.union(second);
@@ -1956,7 +1957,8 @@ mod ribbon_tests {
                             menu_check: None,
                         }];
                         let response = ui.scope(|ui| ribbon_group(ui, title, &tools)).response;
-                        let button = solidcraft_ui_registry::rect_of(&format!("pcbcraft:ribbon:button_rect:{title}:{label}")).unwrap();
+                        let button = solidcraft_ui_registry::rect_of(&format!("pcbcraft:ribbon:button_rect:{title}:{label}"))
+                            .unwrap_or_else(|| panic!("{:?}", solidcraft_ui_registry::rects("pcbcraft:ribbon:")));
                         let caption = solidcraft_ui_registry::rect_of(&format!("pcbcraft:ribbon:section_target:{title}")).unwrap();
                         assert!((button.center().x - response.rect.center().x).abs() <= 1.0, "{title}: {button:?}, {:?}", response.rect);
                         assert!((button.center().x - caption.center().x).abs() <= 1.0, "{title}");
