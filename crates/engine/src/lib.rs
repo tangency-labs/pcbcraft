@@ -262,6 +262,12 @@ enum ParamKind {
     ArcTracks,
     ArcIds,
     TeardropEdits,
+    /// Matching-group members: net member objects; counts and duplicates are checked by the command.
+    MatchingMembers,
+    /// An optional matching-group reference member, or null.
+    MatchingReference,
+    /// A matching-group length tolerance; its sign and bound are checked by the command.
+    MatchingTolerance,
     TrackReplacements,
     ViaMoves,
     AlignMode,
@@ -373,6 +379,10 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// Model record metadata for an import.
+    ModelMetadata,
+    /// A STEP file as base64, bounded by the MCP frame.
+    StepBase64,
 }
 
 impl ParamKind {
@@ -459,6 +469,8 @@ impl ParamKind {
             Self::PinTableText => json!({"type":"string","maxLength":authoring::pin_table::MAX_BYTES}),
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
+            Self::ModelMetadata => library::model_import::metadata_schema(),
+            Self::StepBase64 => json!({"type":"string","minLength":1,"maxLength":library::model_import::MAX_TRANSPORT_BASE64}),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
@@ -515,6 +527,9 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
             }
             Self::TeardropEdits => board::teardrop::schema(),
+            Self::MatchingMembers => board::matching_groups::members_schema(),
+            Self::MatchingReference => board::matching_groups::reference_schema(),
+            Self::MatchingTolerance => board::matching_groups::tolerance_schema(),
             Self::PreviousRoute => {
                 let mut schema = board::track::path_schema();
                 schema["minItems"] = json!(0);
@@ -871,6 +886,14 @@ impl ParamKind {
             Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
             Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
+            Self::ModelMetadata if library::model_import::Metadata::parse(value).is_ok() => Ok(()),
+            Self::ModelMetadata => Err("must contain name, license, redistribution and source, and optional id, up_axis and origin_offset"),
+            Self::StepBase64 if value.as_str().is_some_and(|text| !text.is_empty() && text.len() <= library::model_import::MAX_TRANSPORT_BASE64) => {
+                Ok(())
+            }
+            Self::StepBase64 => Err(
+                "must be base64 of a STEP file of at most 8 MiB; import a larger file from a path with app.library_import_model in the desktop app",
+            ),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
@@ -1019,6 +1042,9 @@ impl ParamKind {
             Self::TeardropEdits => board::teardrop::Batch::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain bounded add and remove lists with valid teardrop dimensions"),
+            Self::MatchingMembers => board::matching_groups::validate_members_param(value),
+            Self::MatchingReference => board::matching_groups::validate_reference_param(value),
+            Self::MatchingTolerance => board::matching_groups::validate_tolerance_param(value),
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
                 .map_err(|_| "must contain complete zone options")
                 .and_then(|options| options.validate().map_err(|_| "zone option values are out of range")),
@@ -1488,6 +1514,29 @@ const BOARD: Param = Param {
     summary: "Board UUID from inspection; omission uses the single-board compatibility default",
     kind: ParamKind::BoardId,
 };
+const MATCHING_GROUP_ID: Param = Param { required: true, name: "group", summary: "Matching group UUID from inspection", kind: ParamKind::ClassId };
+const MATCHING_GROUP_NAME: Param =
+    Param { required: true, name: "name", summary: "Display name, trimmed, at most 200 characters; not an identity", kind: ParamKind::Text };
+const MATCHING_GROUP_MEMBERS: Param = Param {
+    required: true,
+    name: "members",
+    summary: "Two to 128 distinct members, each {\"kind\":\"net\",\"net\":<persistent net UUID>}",
+    kind: ParamKind::MatchingMembers,
+};
+const MATCHING_GROUP_REFERENCE: Param = Param {
+    required: false,
+    name: "reference",
+    summary: "Optional member the others are compared against; omit or null for none",
+    kind: ParamKind::MatchingReference,
+};
+const MATCHING_GROUP_TOLERANCE: Param = Param {
+    required: true,
+    name: "tolerance",
+    summary: "absolute: longest minus shortest member; relative_to_reference: each member against the reference; length_nm from 1 nm to 1 m",
+    kind: ParamKind::MatchingTolerance,
+};
+const MATCHING_GROUP_DRY_RUN: Param =
+    Param { required: false, name: "dry_run", summary: "Validate the same edit and report it without publishing", kind: ParamKind::Flag };
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
 const PAIR_REVISION: Param = Param {
@@ -2863,6 +2912,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[14],
     library::sources::COMMANDS[15],
     library::sources::COMMANDS[16],
+    library::sources::COMMANDS[17],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -4237,6 +4287,50 @@ const CATALOG: &[Command] = &[
             summary: "Optional part-instance ID; omit to list every part instance that belongs to a group",
         }],
     },
+    Command {
+        id: board::matching_groups::CREATE,
+        title: "Create Matching Group",
+        summary: "Create a board-scoped length-matching group of persistent nets with an optional reference member and a tolerance, in one undo step, or validate it without changing the board.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            MATCHING_GROUP_NAME,
+            MATCHING_GROUP_MEMBERS,
+            MATCHING_GROUP_REFERENCE,
+            MATCHING_GROUP_TOLERANCE,
+            MATCHING_GROUP_DRY_RUN,
+        ],
+    },
+    Command {
+        id: board::matching_groups::UPDATE,
+        title: "Update Matching Group",
+        summary: "Replace a matching group's name, members, reference and tolerance, keeping its UUID, in one undo step, or validate it without changing the board.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            MATCHING_GROUP_ID,
+            MATCHING_GROUP_NAME,
+            MATCHING_GROUP_MEMBERS,
+            MATCHING_GROUP_REFERENCE,
+            MATCHING_GROUP_TOLERANCE,
+            MATCHING_GROUP_DRY_RUN,
+        ],
+    },
+    Command {
+        id: board::matching_groups::REMOVE,
+        title: "Remove Matching Group",
+        summary: "Remove one matching group from a board in one undo step, or validate the removal without changing the board.",
+        params: &[BOARD, EXPECTED_REVISION, MATCHING_GROUP_ID, MATCHING_GROUP_DRY_RUN],
+    },
+    Command {
+        id: board::matching_groups::INSPECT,
+        title: "Inspect Matching Groups",
+        summary: "Read a board's matching groups, or one group, with members whose nets are no longer current; nothing is measured or evaluated.",
+        params: &[
+            BOARD,
+            Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to list every group" },
+        ],
+    },
     Command { id: "edit.undo", title: "Undo", summary: "Undo the last change.", params: &[] },
     Command { id: "edit.redo", title: "Redo", summary: "Redo the last undone change.", params: &[] },
 ];
@@ -4250,9 +4344,10 @@ pub fn replaces_project(id: &str) -> bool {
 
 /// Whether the synchronous command must stay out of live editor automation. Live hosts leave
 /// these commands out of discovery and refuse them before work. A dedicated desktop worker can
-/// still run a library check on an immutable capture.
+/// still run a library check on an immutable capture; a model import reads STEP, so the desktop
+/// runs it on a worker through `app.library_import_model`.
 pub fn headless_only(id: &str) -> bool {
-    matches!(id, kicad_import::IMPORT | library::check::CHECK)
+    matches!(id, kicad_import::IMPORT | library::check::CHECK | library::sources::PREPARE_MODEL_IMPORT)
 }
 
 /// Whether a board relation command uses the typed relation reply, independent of session scope.
@@ -4312,6 +4407,12 @@ pub enum CommandError {
     OutOfScope {
         command: &'static str,
     },
+    /// A parameter value the command understood but refused, reported as `invalid_params`
+    /// with a stable snake_case `reason` in [`Self::details`] that clients can branch on.
+    InvalidValue {
+        reason: &'static str,
+        message: String,
+    },
 }
 
 impl CommandError {
@@ -4320,7 +4421,7 @@ impl CommandError {
         use error_codes::ErrorCode;
         match self {
             Self::Unknown(_) => ErrorCode::UnknownCommand,
-            Self::InvalidParams(_) | Self::CopperCollision { .. } => ErrorCode::InvalidParams,
+            Self::InvalidParams(_) | Self::CopperCollision { .. } | Self::InvalidValue { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
@@ -4340,6 +4441,7 @@ impl CommandError {
             Self::OutOfScope { command } => json!({"command": command, "scope": SessionScope::ReadOnly.as_str()}),
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
+            Self::InvalidValue { reason, .. } => json!({"reason": reason}),
             _ => json!({}),
         }
     }
@@ -4350,7 +4452,9 @@ impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown(id) => write!(f, "unknown command `{id}`"),
-            Self::InvalidParams(m) | Self::Unavailable(m) | Self::NotFound(m) | Self::CapExceeded(m) => f.write_str(m),
+            Self::InvalidParams(m) | Self::Unavailable(m) | Self::NotFound(m) | Self::CapExceeded(m) | Self::InvalidValue { message: m, .. } => {
+                f.write_str(m)
+            }
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::RelationRefused { message, .. } => f.write_str(message),
@@ -5007,6 +5111,7 @@ impl Session {
             | library::sources::PARSE_QUANTITY
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
+            | library::sources::PREPARE_MODEL_IMPORT
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
             | library::check::CHECK
@@ -5192,6 +5297,10 @@ impl Session {
             | board::movement::MOVE_ITEMS
             | board::clipboard::DELETE
             | DELETE_ITEMS => self.project.is_some(),
+            // Matching groups belong to a board, so a schematic-only project does not offer them.
+            board::matching_groups::CREATE | board::matching_groups::UPDATE | board::matching_groups::REMOVE | board::matching_groups::INSPECT => {
+                self.project.as_ref().is_some_and(|p| p.board_target().is_some())
+            }
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
             SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
@@ -5229,6 +5338,8 @@ impl Session {
     /// each board lists its exact adopted revisions. Authored recipes appear only when present.
     /// The board's `footprint_outline` contains footprint-owned paths projected into board
     /// coordinates. Editable board drawings and the assembled fabrication profile are separate.
+    /// A board with matching groups lists them under `matching_groups`, as
+    /// `matching_groups.inspect` reports them; the key is absent otherwise.
     /// Each board's `tracks`, `arcs` and `vias` report their resolved `net`, `net_status` and
     /// `connected_to_pad` from one shared copper island pass; see `BoardView::inspect_routed`.
     /// Placed footprints appear under the `project.board` compatibility view; see
@@ -5246,9 +5357,13 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| { let routed = board.inspect_routed(); let mut entry = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
-                    if projection.in_boards() { entry["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
-                    entry
+                "boards": p.boards().map(|board| {
+                    let routed = board.inspect_routed();
+                    let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
+                    let groups = board.inspect_matching_groups();
+                    if !groups.is_empty() { value["matching_groups"] = json!(groups); }
+                    if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
+                    value
                 }).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
@@ -5546,6 +5661,19 @@ impl Session {
         if matches!(id, part_groups::INSPECT | part_groups::INSPECT_GROUPS) {
             self.validate_project_command(id, params)?;
             return self.part_group_query(id, params);
+        }
+        if id == board::matching_groups::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.inspect_matching_groups(params);
+        }
+        if matches!(id, board::matching_groups::CREATE | board::matching_groups::UPDATE | board::matching_groups::REMOVE) {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.edit_matching_group(id, params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
         }
         if matches!(id, parameters::LIST | parameters::RESOLVE) {
             self.validate_project_command(id, params)?;
@@ -6026,6 +6154,14 @@ impl Session {
             );
         if !handler_checks_state && !self.available(id) {
             return Err(CommandError::Unavailable(match id {
+                board::matching_groups::CREATE
+                | board::matching_groups::UPDATE
+                | board::matching_groups::REMOVE
+                | board::matching_groups::INSPECT
+                    if self.project.is_some() =>
+                {
+                    "no physical board exists; create a board first".to_owned()
+                }
                 sheets::CREATE_SHEET
                 | sheets::RENAME_SHEET
                 | sheets::page::SET_PAGE
@@ -6067,6 +6203,10 @@ impl Session {
                 | part_groups::INSPECT
                 | part_groups::SET_GROUPS
                 | part_groups::INSPECT_GROUPS
+                | board::matching_groups::CREATE
+                | board::matching_groups::UPDATE
+                | board::matching_groups::REMOVE
+                | board::matching_groups::INSPECT
                 | nets::PROMOTE
                 | nets::RESOLVE_AMBIGUITY
                 | PLACE_RESISTOR
@@ -6228,6 +6368,12 @@ impl Session {
             part_groups::SET_GROUPS => self.set_part_instance_groups(params)?,
             part_groups::INSPECT | part_groups::INSPECT_GROUPS => {
                 self.part_group_query(id, params)?;
+            }
+            board::matching_groups::CREATE | board::matching_groups::UPDATE | board::matching_groups::REMOVE => {
+                self.edit_matching_group(id, params)?;
+            }
+            board::matching_groups::INSPECT => {
+                self.inspect_matching_groups(params)?;
             }
             part_instances::INSPECT_FIELDS => {
                 self.inspect_part_fields()?;
