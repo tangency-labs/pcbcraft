@@ -264,7 +264,7 @@ save unchanged, and their parts have no tolerance.
 When a placed part's category declares the field, `part.set_fields` takes
 `tolerance` as percent text and stores an at-most requirement (see
 [part commands](../automation/part-commands.md)). The
-component table, project inspection and the [BOM](../manufacturing/bom-and-placement.md#columns)
+component rows from `part.inspect_fields`, project inspection and the [BOM](../manufacturing/bom-and-placement.md#columns)
 show it as a percentage, from the instance requirement or the part's fixed
 value, else from the selected orderable's specification. A new or changed
 tolerance requirement must be above 0% and at most 100%. Percent text in the
