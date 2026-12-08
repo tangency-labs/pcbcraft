@@ -205,6 +205,38 @@ pub(super) struct SchematicState {
     pub(super) filter_hint: Option<String>,
 }
 
+/// An offer raised by hiding or showing an outer copper layer in the Layers panel: hide the
+/// other visible layers of that copper's side, or show again the ones an earlier offer hid.
+/// `layers` is the exact set the offer changes, so accepting it never touches other layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SideOffer {
+    /// The copper layer whose toggle raised the offer.
+    pub(super) copper: String,
+    /// The side shared by the copper layer and `layers`.
+    pub(super) side: pcbcraft_engine::board::setup::Side,
+    /// True to hide `layers`, false to show them again.
+    pub(super) hide: bool,
+    pub(super) layers: std::collections::BTreeSet<String>,
+}
+
+/// The other layers on `copper`'s side that a "hide this side" action covers: same side, not
+/// copper and not user layers. Layers without a side, such as the board outline and inner
+/// copper, never belong to a side. Empty when `copper` is not an outer copper layer.
+pub(super) fn side_layers(
+    copper: &pcbcraft_engine::board::setup::Layer,
+    layers: &[pcbcraft_engine::board::setup::Layer],
+) -> std::collections::BTreeSet<String> {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    let Some(side) = copper.side.filter(|_| copper.purpose == LayerPurpose::Copper) else {
+        return std::collections::BTreeSet::new();
+    };
+    layers
+        .iter()
+        .filter(|layer| layer.side == Some(side) && !matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::User))
+        .map(|layer| layer.id.to_string())
+        .collect()
+}
+
 /// Board interaction state. Layer visibility and selection are local, never authored edits.
 /// New views hide fabrication/courtyard layers once setup exists; restores preserve user choices.
 #[derive(Debug, Default)]
@@ -251,6 +283,12 @@ pub(super) struct BoardState {
     pub(super) copper_connectivity_cache: Option<CopperConnectivityCache>,
     pub(super) selection: std::collections::BTreeSet<String>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
+    /// The Layers panel's pending offer to finish hiding or showing one copper layer's side.
+    /// View-local and never saved, like the toggle that raised it.
+    pub(super) side_offer: Option<SideOffer>,
+    /// For each outer copper layer, the other layers of its side that an accepted hide offer
+    /// hid. Showing that copper again offers to restore only these layers.
+    pub(super) side_hidden: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub(super) layer_defaults_applied: bool,
     pub(super) active_layer: Option<String>,
     /// An outline chosen as the only default before copper is available.
@@ -365,10 +403,46 @@ impl BoardState {
             self.hidden_layers.iter().filter(|id| matches!(id.as_str(), RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY)).cloned().collect();
         self.hidden_layers = layers.into_iter().filter(|id| active_only && self.active_layer.as_ref() != Some(id)).collect();
         self.hidden_layers.extend(overlays);
+        self.side_offer = None;
+        self.side_hidden.clear();
+    }
+
+    /// After the Layers panel hides or shows `copper`, offer to finish the job for its side.
+    /// Hiding offers the side's other layers that are still visible; showing offers back only
+    /// the layers an accepted hide offer hid and that are still hidden. Anything else, including
+    /// a toggle on a technical or inner layer, leaves no offer.
+    pub(super) fn offer_side(&mut self, copper: &pcbcraft_engine::board::setup::Layer, layers: &[pcbcraft_engine::board::setup::Layer]) {
+        self.side_offer = None;
+        let Some(side) = copper.side else { return };
+        let id = copper.id.to_string();
+        let candidates = side_layers(copper, layers);
+        let hide = self.hidden_layers.contains(&id);
+        let offered: std::collections::BTreeSet<String> = if hide {
+            candidates.into_iter().filter(|layer| !self.hidden_layers.contains(layer)).collect()
+        } else {
+            let hid = self.side_hidden.remove(&id).unwrap_or_default();
+            hid.into_iter().filter(|layer| candidates.contains(layer) && self.hidden_layers.contains(layer)).collect()
+        };
+        if !offered.is_empty() {
+            self.side_offer = Some(SideOffer { copper: id, side, hide, layers: offered });
+        }
+    }
+
+    /// Apply the pending side offer through the ordinary visibility handler, then clear it.
+    /// An accepted hide remembers its exact set so showing the copper can offer it back.
+    pub(super) fn accept_side_offer(&mut self) {
+        let Some(offer) = self.side_offer.take() else { return };
+        for layer in &offer.layers {
+            self.set_layer(layer, false, Some(!offer.hide));
+        }
+        if offer.hide {
+            self.side_hidden.insert(offer.copper, offer.layers);
+        }
     }
 
     /// Apply view-local layer choices through the same handler for Layers and live control.
-    /// Changing the active layer or hiding it cancels disposable drawing gestures.
+    /// Changing the active layer or hiding it cancels disposable drawing gestures. Any
+    /// visibility change withdraws a pending side offer, whose set may no longer be accurate.
     pub(super) fn set_layer(&mut self, id: &str, active: bool, visible: Option<bool>) {
         if active {
             self.default_outline_active = false;
@@ -379,6 +453,7 @@ impl BoardState {
             self.active_layer = Some(id.to_owned());
         }
         if let Some(visible) = visible {
+            self.side_offer = None;
             if visible {
                 self.hidden_layers.remove(id);
             } else {

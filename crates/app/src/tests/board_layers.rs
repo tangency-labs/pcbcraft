@@ -364,3 +364,100 @@ fn board_setup_replaces_only_the_temporary_outline_selection() {
         assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(expected.as_str()));
     }
 }
+
+/// The other layers of one side, by name, for side-offer assertions.
+fn side(h: &Harness<'_, PcbApp>, prefix: &str) -> std::collections::BTreeSet<String> {
+    h.state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .filter(|layer| layer.name.starts_with(prefix))
+        .map(|layer| layer.id.to_string())
+        .collect()
+}
+
+/// Hiding outer copper offers the rest of that side that is still visible; accepting hides
+/// exactly that set. Showing the copper offers back only what the offer hid and is still
+/// hidden, so default-hidden and user-hidden layers stay hidden and the other side, the board
+/// outline and the document never change.
+#[test]
+fn hiding_copper_offers_its_side_and_showing_it_restores_only_that_offer() {
+    let mut h = board();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let bottom = layer(&h, "Bottom");
+    let edge = layer(&h, "Board Outline");
+    let back = side(&h, "Back ");
+    let front = side(&h, "Front ");
+    let default_hidden: std::collections::BTreeSet<String> =
+        back.iter().filter(|id| h.state().views.active.board.hidden_layers.contains(*id)).cloned().collect();
+    let visible_back: std::collections::BTreeSet<String> = back.difference(&default_hidden).cloned().collect();
+    assert_eq!((back.len(), visible_back.len()), (5, 3), "two-layer setup: five back layers, fabrication and courtyard hidden by default");
+
+    click(&mut h, "Show layer Bottom");
+    let offer = h.state().views.active.board.side_offer.clone().expect("hiding Bottom raises an offer");
+    assert!(offer.hide);
+    assert_eq!(offer.layers, visible_back);
+    h.get_by_label("Bottom hidden. Also hide the other back layers (3)?");
+    click(&mut h, "Hide 3");
+    let hidden = &h.state().views.active.board.hidden_layers;
+    assert!(back.iter().all(|id| hidden.contains(id)));
+    assert!(front.iter().all(|id| !default_hidden.contains(id) || hidden.contains(id)));
+    assert!(!hidden.contains(&edge));
+    assert!(h.state().views.active.board.side_offer.is_none());
+
+    // A back layer the user shows again is no longer the offer's to restore.
+    let mask = layer(&h, "Back mask");
+    click(&mut h, "Expand Manufacturing");
+    click(&mut h, "Show layer Back mask");
+    assert!(!h.state().views.active.board.hidden_layers.contains(&mask));
+    click(&mut h, "Show layer Bottom");
+    let offer = h.state().views.active.board.side_offer.clone().expect("showing Bottom offers the hidden set back");
+    assert!(!offer.hide);
+    let restored: std::collections::BTreeSet<String> = visible_back.iter().filter(|id| **id != mask).cloned().collect();
+    assert_eq!(offer.layers, restored);
+    click(&mut h, "Show 2");
+    let hidden = &h.state().views.active.board.hidden_layers;
+    assert!(!hidden.contains(&bottom));
+    assert!(visible_back.iter().all(|id| !hidden.contains(id)));
+    assert!(default_hidden.iter().all(|id| hidden.contains(id)), "default-hidden layers stay hidden");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Keeping as is changes nothing and leaves nothing to restore; technical and outline toggles
+/// raise no offer; any other visibility change, Show all, or a live command withdraws one.
+#[test]
+fn side_offers_are_dismissable_and_withdrawn_by_other_visibility_changes() {
+    let mut h = board();
+    let top = layer(&h, "Top");
+    click(&mut h, "Show layer Top");
+    let hidden = h.state().views.active.board.hidden_layers.clone();
+    click(&mut h, "Keep as is");
+    assert!(h.state().views.active.board.side_offer.is_none());
+    assert_eq!(h.state().views.active.board.hidden_layers, hidden);
+    click(&mut h, "Show layer Top");
+    assert!(h.state().views.active.board.side_offer.is_none(), "nothing was hidden by an offer");
+
+    click(&mut h, "Show layer Board Outline");
+    assert!(h.state().views.active.board.side_offer.is_none());
+    click(&mut h, "Show layer Board Outline");
+
+    click(&mut h, "Show layer Top");
+    assert!(h.state().views.active.board.side_offer.is_some());
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.side_offer.as_ref().is_some_and(|offer| offer.copper != top), "the newer toggle owns the offer");
+    click(&mut h, "Show all");
+    assert!(h.state().views.active.board.side_offer.is_none());
+
+    click(&mut h, "Show layer Top");
+    assert!(h.state().views.active.board.side_offer.is_some());
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_layer", &json!({"view":view,"layer":top,"visible":true})).unwrap();
+    h.run();
+    assert!(h.state().views.active.board.side_offer.is_none(), "a live visibility change withdraws the offer and raises none");
+}
