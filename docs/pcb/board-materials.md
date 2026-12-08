@@ -44,7 +44,8 @@ No electrical value, supplier property or manufacturing qualification is inferre
 Impedance calculations and manufacturing-profile/rule editors remain follow-up work;
 the stackup can already record the [solder mask](#solder-mask-entries) such a
 calculation needs.
-Portable manufacturer/process profiles are a separate planned resource; see
+The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
+are available. Attaching, adopting and pinning profiles on a board remain planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
 
