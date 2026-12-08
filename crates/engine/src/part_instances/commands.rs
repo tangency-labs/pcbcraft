@@ -40,7 +40,7 @@ pub(crate) const COMMANDS: [Command; 2] = [
     Command {
         id: PLACE_PART,
         title: "Place Part",
-        summary: "Pin an exact native part, its dependencies, package and optional manufacturer selection in one undoable placement.",
+        summary: "Pin an exact native part, its dependencies, package and optional manufacturer selection in one undo step.",
         params: &[
             Param { name: "library", required: true, summary: "Native part library", kind: ParamKind::LibrarySource },
             Param { name: "definition", required: true, summary: "Reusable part ID", kind: ParamKind::LibrarySource },

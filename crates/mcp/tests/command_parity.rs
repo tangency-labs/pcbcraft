@@ -558,6 +558,7 @@ fn hierarchy_cases(coverage: &mut Coverage) {
         ("schematic.delete_hierarchical_label", CaptureEdit, json!({"sheet":child,"id":label,"expected_revision":null})),
         ("schematic.edit_hierarchical_label", Edit, json!({"sheet":child,"id":label,"name":"SENSE","direction":"input","x_nm":1_270_000,"y_nm":0,"expected_revision":null})),
         ("schematic.move_sheet", Edit, json!({"sheet":parent,"id":block,"x_nm":1_270_000,"y_nm":2_540_000,"expected_revision":null})),
+        ("schematic.move_sheet_pin", Edit, json!({"sheet":parent,"id":block,"pin":label,"x_nm":5_080_000,"y_nm":0,"expected_revision":null})),
         ("schematic.remove_sheet", CaptureEdit, json!({"sheet":parent,"id":block,"expected_revision":null})),
         ("schematic.resize_sheet", Edit, json!({"sheet":parent,"id":block,"x_nm":-1_270_000,"y_nm":-2_540_000,"width_nm":30_480_000,"height_nm":20_320_000,"expected_revision":null})),
         ("sheet.delete", CaptureEdit, json!({"sheet":child,"expected_revision":null})),
@@ -718,6 +719,62 @@ fn assembly_cases(coverage: &mut Coverage) {
     );
 }
 
+/// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
+fn arc_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let board = &state["project"]["boards"][0]["id"];
+    let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
+    let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
+    let arc_id = "00000000-0000-0000-0000-000000000001";
+    let arc = json!({
+        "id":arc_id,
+        "layer":copper,
+        "width_nm":250_000,
+        "center":{"x_nm":0,"y_nm":0},
+        "start":{"x_nm":5_000_000,"y_nm":0},
+        "end":{"x_nm":0,"y_nm":5_000_000},
+        "direction":"clockwise"
+    });
+    seed(&mut s, "pcb.set_arc_tracks", json!({"board":board,"arcs":[arc]}));
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let revision = before["revision"].as_u64().unwrap();
+    let mut params = json!({
+        "board":board,
+        "expected_revision":revision,
+        "arcs":[arc_id],
+        "anchor":{"x_nm":1_000_000,"y_nm":-500_000},
+        "rotation":90,
+        "mirror":"horizontal",
+        "dx_nm":250_000,
+        "dy_nm":-250_000,
+        "dry_run":true
+    });
+    let dry = pair.same_reply("engine.execute", json!({"command":"pcb.transform_arc_tracks","params":params}));
+    assert_eq!(dry["revision"], revision);
+    assert_eq!(dry["arc_tracks"]["changed"], true);
+    assert_eq!(dry["arc_tracks"]["dry_run"], true);
+    assert_eq!(pair.inspect(), before);
+    params["dry_run"] = json!(false);
+    let reply = pair.same_reply("engine.execute", json!({"command":"pcb.transform_arc_tracks","params":params}));
+    let after = pair.inspect();
+    assert_eq!(reply["revision"], after["revision"]);
+    assert_eq!(after["revision"], revision + 1);
+    assert_eq!(after["can_undo"], true);
+    assert_eq!(reply["arc_tracks"]["changed"], true);
+    assert_eq!(reply["arc_tracks"]["dry_run"], false);
+    assert_eq!(reply["arc_tracks"]["after"][0]["direction"], "counterclockwise");
+    assert_ne!(before["project"], after["project"]);
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone, pair.inspect());
+    assert_eq!(undone["revision"], revision + 2);
+    assert_eq!(undone["project"], before["project"]);
+    assert_eq!(undone["can_undo"], false);
+    assert!(coverage.0.insert("pcb.transform_arc_tracks"));
+}
+
 // These commands remain outside the paired cases of this partial slice, not necessarily
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
@@ -864,7 +921,6 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.erc_report",
             "schematic.inspect_bus_members",
             "schematic.join_wires",
-            "schematic.move_sheet_pin",
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
@@ -895,6 +951,7 @@ fn command_parity_catalog_and_successful_cases() {
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);
+    arc_cases(&mut coverage);
     placement_cases(&mut coverage);
     assembly_cases(&mut coverage);
     for id in coverage.0 {
