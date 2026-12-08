@@ -1617,3 +1617,120 @@ fn direct_library_navigation_replaces_an_old_library_notice() {
     assert_eq!(h.state().library_editors.notice(), None);
     assert!(h.query_by_label("Old library notice").is_none());
 }
+
+/// A live client names the folder for new, add and relocate, so no picker opens. The form's
+/// ID rules and the folder picker's rule still apply: a new or empty folder becomes the library itself
+/// and an occupied one is refused with nothing written. Calls without `path` keep the picker flow.
+#[test]
+fn library_source_path_creates_adds_and_relocates_without_a_picker() {
+    use pcbcraft_engine::authoring::publishing;
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(&ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let wait = |app: &mut PcbApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (app.library_editors.publisher.busy() || app.library_sources.busy()) && Instant::now() < deadline {
+            app.poll_library_publication(&ctx);
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.library_editors.publisher.busy() && !app.library_sources.busy(), "library worker did not finish");
+    };
+    let source_at = |app: &PcbApp, path: &std::path::Path| {
+        app.library_sources.registered.iter().find(|r| r.path == path.to_str().unwrap()).map(|r| r.source.clone())
+    };
+    let run = |app: &mut PcbApp, params: Value| app.run_window_command(&ctx, "app.library_source", &params);
+
+    // New: an existing empty folder becomes the library root, with no subfolder. The name
+    // defaults to the folder name and the ID follows it, as the form does.
+    let made = temp.path().join("Agent Parts");
+    std::fs::create_dir(&made).unwrap();
+    run(&mut app, json!({"view":view,"action":"new","path":made.to_str().unwrap(),"license":"CC0-1.0"})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    let made_source = source_at(&app, &made).expect("new library is registered");
+    let loaded = app.session.libraries().inspect();
+    let entry = loaded.as_array().unwrap().iter().find(|s| s["source"] == made_source.as_str()).unwrap();
+    assert_eq!((entry["library"].as_str(), entry["name"].as_str()), (Some("agent-parts"), Some("Agent Parts")));
+    let manifest = std::fs::read(made.join("library.json")).unwrap();
+
+    // New: a path that does not exist yet is created and becomes the library root.
+    let fresh = temp.path().join("fresh");
+    run(&mut app, json!({"view":view,"action":"new","path":fresh.to_str().unwrap(),"name":"Fresh parts","library_id":"fresh"})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(source_at(&app, &fresh).is_some());
+    assert!(fresh.join("library.json").is_file());
+
+    // The form's rules: a bad or taken ID writes nothing; an occupied folder is refused unchanged.
+    let other = temp.path().join("other");
+    assert!(run(&mut app, json!({"view":view,"action":"new","path":other.to_str().unwrap(),"library_id":"Bad ID"})).is_err());
+    assert!(run(&mut app, json!({"view":view,"action":"new","path":other.to_str().unwrap(),"library_id":"agent-parts"})).is_err());
+    assert!(!other.exists());
+    run(&mut app, json!({"view":view,"action":"new","path":made.to_str().unwrap(),"library_id":"again"})).unwrap();
+    wait(&mut app);
+    assert!(app.library_editors.notice.is_some());
+    assert_eq!(std::fs::read(made.join("library.json")).unwrap(), manifest);
+    assert_eq!(app.library_sources.registered.len(), 2);
+    let occupied = temp.path().join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("notes.txt"), "keep").unwrap();
+    app.library_editors.notice = None;
+    run(&mut app, json!({"view":view,"action":"new","path":occupied.to_str().unwrap(),"library_id":"occupied"})).unwrap();
+    wait(&mut app);
+    assert!(app.library_editors.notice.is_some());
+    let left: Vec<_> = std::fs::read_dir(&occupied).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["notes.txt"]);
+    assert_eq!(std::fs::read_to_string(occupied.join("notes.txt")).unwrap(), "keep");
+    assert!(source_at(&app, &occupied).is_none());
+    assert_eq!(app.library_sources.registered.len(), 2);
+
+    // Add registers an existing library folder named by path.
+    let shelf = temp.path().join("shelf");
+    pcbcraft_storage::library::publishing::create(&shelf, &publishing::new_library("shelf", "Shelf", "MIT OR Apache-2.0").unwrap()).unwrap();
+    run(&mut app, json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(source_at(&app, &shelf).is_some());
+
+    // Add with a path naming an empty folder keeps the load error: no Create library here
+    // form opens for a live client, and nothing is written or registered.
+    let empty = temp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    run(&mut app, json!({"view":view,"action":"add","path":empty.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    assert!(source_at(&app, &empty).is_none());
+
+    // Relocate points the same registration at a moved copy.
+    let moved = temp.path().join("moved");
+    pcbcraft_storage::library::publishing::create(&moved, &String::from_utf8(manifest).unwrap()).unwrap();
+    run(&mut app, json!({"view":view,"action":"relocate","source":made_source,"path":moved.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert_eq!(source_at(&app, &moved), Some(made_source.clone()));
+    assert!(source_at(&app, &made).is_none());
+
+    // Path rules: absolute only, only for new/add/relocate; metadata only for new with a path.
+    let count = app.library_sources.registered.len();
+    for params in [
+        json!({"view":view,"action":"add","path":"relative/folder"}),
+        json!({"view":view,"action":"refresh","source":made_source,"path":moved.to_str().unwrap()}),
+        json!({"view":view,"action":"new","name":"No path"}),
+        json!({"view":view,"action":"add","path":shelf.to_str().unwrap(),"license":"MIT"}),
+    ] {
+        assert!(run(&mut app, params.clone()).is_err(), "{params}");
+    }
+    assert_eq!(app.library_sources.registered.len(), count);
+
+    // Without path the picker flow is unchanged.
+    run(&mut app, json!({"view":view,"action":"new"})).unwrap();
+    assert!(matches!(app.dialog, Dialog::NewLibrary(_)));
+    app.dialog = Dialog::None;
+    run(&mut app, json!({"view":view,"action":"add"})).unwrap();
+    assert!(matches!(app.dialog, Dialog::AddLibrary(None)));
+}
