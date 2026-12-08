@@ -175,7 +175,15 @@ impl Registry {
     /// Check a validated registry's canonical UUID order without scanning the full list.
     /// Historical records count as registered; callers needing authority check state separately.
     pub(crate) fn has_canonical_record(&self, id: Uuid) -> bool {
-        self.records.binary_search_by_key(&id, |record| record.id).is_ok()
+        self.canonical_record(id).is_some()
+    }
+
+    /// Resolve an exact identity, including historical reservations, by binary search in a
+    /// validated registry's canonical UUID order. For such a registry this returns the same record
+    /// as [`Self::record`] in O(log n) comparisons instead of a scan; callers that may hold an
+    /// unvalidated, unsorted registry use [`Self::record`].
+    pub(crate) fn canonical_record(&self, id: Uuid) -> Option<&Record> {
+        self.records.binary_search_by_key(&id, |record| record.id).ok().map(|index| &self.records[index])
     }
 
     /// Resolve an exact identity, including historical reservations, without promoting a net.

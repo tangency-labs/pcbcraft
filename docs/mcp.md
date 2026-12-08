@@ -34,6 +34,13 @@ trip (up to 64 IDs per call; keep batches small — around 8–10 commands, or f
 for large schemas — in clients that cap tool output, such as the built-in API
 Assistant's 20,000-character limit); keep `describe_command` for single-ID
 lookups.
+A client that already holds the catalog passes its `catalog_revision` to
+`list_commands` as `if_none_match`; while the catalog is unchanged the reply
+is only `{"unchanged": true, "catalog_revision": "..."}` (with `scope` in a
+headless session) instead of every command again. With a live editor the MCP
+bridge also caches the catalog by revision, so repeated discovery calls reuse
+it until the editor's revision, the session scope or the connection changes; see
+[the command API](automation/command-api.md).
 `describe_commands` reads the catalog once, preserves the requested order, keeps
 the same `"allowed": false` annotations and API/scope metadata, and reports
 unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
@@ -328,6 +335,16 @@ field placement, either from a loaded library record or from a placed symbol's
 definition pinned in the open project. It keeps its reply with `inspect:false`
 and changes nothing; see
 [reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
+
+`library.prepare_model_import` prepares a 3D model record and its asset
+identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). It
+keeps its reply with `inspect:false`, never echoes the bytes and writes nothing.
+It is headless only; an open editor refuses it as `unavailable` and names the
+window command `app.library_import_model`, which imports a file of up to 64 MiB
+by path, publishes it to a writable library on a worker thread and reports the
+result in `library_editors.notice`. Headless MCP answers that command with
+`needs_live_editor`; see
+[importing a 3D model](libraries/native-library-sources.md#importing-a-3d-model).
 
 It also lists presentation commands, marked `"scope": "window"`, which run through
 the same handlers as the editor's own controls without editing the project, its
