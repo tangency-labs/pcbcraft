@@ -1873,9 +1873,7 @@ fn a_eco_compat_exact_base_command_contracts() {
         native["properties"].as_object_mut().unwrap().remove("expected_revision");
         native["properties"].as_object_mut().unwrap().remove("dry_run");
         native["required"].as_array_mut().unwrap().retain(|p| p != "expected_revision");
-        let mut nested = arm["properties"]["params"].clone();
-        without_graphics(&mut nested);
-        assert_eq!(nested, native, "nested native contract drift: {id}");
+        assert_eq!(arm["properties"]["params"], native, "nested native contract drift: {id}");
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
