@@ -1,12 +1,19 @@
 //! Dispatch MCP tools to a headless session or an open desktop editor.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use pcbcraft_engine::{
     CommandError, Project, Session, SessionScope,
     board::Pad,
     catalog,
-    command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation},
+    command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation, catalog_revision},
     error_codes::ErrorCode,
     persistence::Encoding,
     schematic::Terminal,
@@ -47,12 +54,84 @@ pub(crate) fn headless_only_refusal(id: &str) -> Failure {
     if id == pcbcraft_engine::library::check::CHECK {
         return Failure::new(ErrorCode::Unavailable, "Run `library.check` in headless MCP, or use Check library in the desktop Parts Library");
     }
+    if id == pcbcraft_engine::library::sources::PREPARE_MODEL_IMPORT {
+        return Failure::new(
+            ErrorCode::Unavailable,
+            "Import a STEP model in an open editor with `app.library_import_model`, which reads the file on a worker; `library.prepare_model_import` runs only in headless MCP",
+        );
+    }
     Failure::new(ErrorCode::Unavailable, format!("`{id}` runs only in a headless MCP session or from the command line, not in an open editor"))
 }
 
 /// The `command` of an `engine.execute` request.
 pub(crate) fn command_id(params: &Value) -> Result<&str, Failure> {
     params["command"].as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidRequest, "missing `command`"))
+}
+
+/// A discovered command catalog: the descriptors in discovery order, the serving backend's API
+/// metadata, the `catalog_revision` of the whole list and an index by command ID. It is built once
+/// per discovery, so a backend that caches it (the live bridge does) answers `list_commands`,
+/// `describe_command` and `describe_commands` without describing or hashing the catalog again.
+#[derive(Debug)]
+pub struct Catalog {
+    commands: Vec<Value>,
+    metadata: Value,
+    revision: String,
+    index: HashMap<String, usize>,
+    /// How long computing `revision` took, in nanoseconds, until a timed call takes it.
+    hash_ns: AtomicU64,
+}
+
+impl Catalog {
+    /// Index `commands`, a discovery array (anything else is an empty catalog, as discovery has
+    /// always read it), and compute its revision. A repeated ID resolves to its first entry.
+    pub fn new(commands: Value, metadata: Value) -> Self {
+        let commands = match commands {
+            Value::Array(commands) => commands,
+            _ => Vec::new(),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = Instant::now();
+        let revision = catalog_revision(&commands);
+        #[cfg(not(target_arch = "wasm32"))]
+        let hash_ns = AtomicU64::new(elapsed_ns(started));
+        #[cfg(target_arch = "wasm32")]
+        let hash_ns = AtomicU64::new(0);
+        let mut index = HashMap::with_capacity(commands.len());
+        for (position, command) in commands.iter().enumerate() {
+            if let Some(id) = command["id"].as_str() {
+                index.entry(id.to_owned()).or_insert(position);
+            }
+        }
+        Self { commands, metadata, revision, index, hash_ns }
+    }
+
+    /// The time hashing this catalog's revision took, the first time it is asked, and zero after:
+    /// a timed call that built the catalog counts the hash once, and one that reuses a cached
+    /// catalog hashed nothing.
+    pub(crate) fn take_hash_ns(&self) -> u64 {
+        self.hash_ns.swap(0, Ordering::Relaxed)
+    }
+
+    /// Every descriptor, in discovery order.
+    pub fn commands(&self) -> &[Value] {
+        &self.commands
+    }
+
+    /// The serving backend's command API metadata.
+    pub fn metadata(&self) -> &Value {
+        &self.metadata
+    }
+
+    /// The `catalog_revision` of the whole, unfiltered catalog.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// The first descriptor with this ID.
+    pub fn get(&self, id: &str) -> Option<&Value> {
+        self.index.get(id).map(|&position| &self.commands[position])
+    }
 }
 
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
@@ -74,6 +153,13 @@ pub trait Backend {
     /// legacy metadata; a backend must explicitly opt in to version checks or warnings.
     fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
         self.call("engine.commands", json!({})).map(|commands| (commands, legacy_api_metadata()))
+    }
+    /// The discovered catalog that `list_commands`, `describe_command` and `describe_commands`
+    /// read. The default discovers it afresh through [`Backend::command_catalog`] on every call; a
+    /// backend may return a cached catalog, but only one whose revision, scope and connection
+    /// it has confirmed are still current.
+    fn catalog(&mut self) -> Result<Arc<Catalog>, Failure> {
+        self.command_catalog().map(|(commands, metadata)| Arc::new(Catalog::new(commands, metadata)))
     }
     /// Execute a command, returning its ordinary result and any deprecation warnings separately.
     /// The default only accepts unpinned requests, since a legacy handler may ignore a pin.
