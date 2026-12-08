@@ -1545,6 +1545,7 @@ fn library_check_is_read_only_and_matches_engine_report() {
         part.packages.insert(
             "header".into(),
             Package {
+                model: None,
                 name: "Header".into(),
                 footprint: reference("header-1x02-254", 3),
                 mapping: [("1".into(), vec!["1".into()])].into(),
@@ -2913,8 +2914,9 @@ fn populated_setup_and_footprint_deletion_are_discoverable_shared_commands() {
     assert_eq!(execute(&mut s, "edit.undo", json!({}))["project"], configured["project"]);
 }
 
-/// A footprint move adds its `dragged_tracks` report to the project inspection, and keeps it
-/// as the whole answer, beside the revision, when inspection is suppressed.
+/// A footprint move adds its `dragged_tracks` and `courtyard_overlaps` reports to the project
+/// inspection, and keeps them as the whole answer, beside the revision, when inspection is
+/// suppressed.
 #[test]
 fn footprint_moves_report_dragged_tracks_with_and_without_inspection() {
     use pcbcraft_engine::{PLACE_FOOTPRINT, SET_FOOTPRINT_TRANSFORM};
@@ -2934,6 +2936,7 @@ fn footprint_moves_report_dragged_tracks_with_and_without_inspection() {
     let board = placed["project"]["board"]["id"].clone();
     let footprint = placed["project"]["board"]["footprints"][0]["id"].clone();
     let none = json!({"board":board,"count":0,"truncated":false,"tracks":[]});
+    let clear = json!({"board":board,"count":0,"truncated":false,"overlaps":[]});
     let moved = execute(
         &mut s,
         SET_FOOTPRINT_TRANSFORM,
@@ -2942,13 +2945,14 @@ fn footprint_moves_report_dragged_tracks_with_and_without_inspection() {
     );
     assert!(moved["project"].is_object());
     assert_eq!(moved["dragged_tracks"], none);
+    assert_eq!(moved["courtyard_overlaps"], clear);
     let turned = execute(
         &mut s,
         SET_FOOTPRINT_TRANSFORM,
         json!({"footprint":footprint,"x_nm":1_000_000,"y_nm":0,"rotation":90,"expected_revision":moved["revision"]}),
         false,
     );
-    assert_eq!(turned, json!({"revision":moved["revision"].as_u64().unwrap() + 1,"dragged_tracks":none}));
+    assert_eq!(turned, json!({"revision":moved["revision"].as_u64().unwrap() + 1,"dragged_tracks":none,"courtyard_overlaps":clear}));
 }
 
 /// The shared dispatcher retains clipboard payloads with inspect:false, while paste remains
@@ -3113,6 +3117,121 @@ fn assembly_files_match_through_headless_and_live_mcp() {
     let mut editor = OpenEditor(live);
     let request = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{},"inspect":false}});
     assert_eq!(call_editor(&mut editor, &request).unwrap()["assembly"], result["assembly"]);
+
+    // A variant made through MCP leaves R1 off its placement file, live and headless alike.
+    let variant = "00000000-0000-0000-0000-000000000084";
+    let ordinal = component.as_str().unwrap();
+    for (command, params) in [
+        (pcbcraft_engine::CREATE_VARIANT, json!({"variant":variant,"name":"Lite"})),
+        (pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":variant,"population":{ordinal:false}})),
+    ] {
+        let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+        let mut params = params;
+        params["expected_revision"] = revision;
+        let response = call(&mut server, "execute", json!({"command":command,"params":params.clone(),"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":params,"inspect":false}});
+        call_editor(&mut editor, &request).unwrap();
+    }
+    let response = call(&mut server, "execute", json!({"command":EXPORT_ASSEMBLY,"params":{"variant":variant},"inspect":false}));
+    assert_ne!(response["isError"], true, "{response}");
+    let lite = body(&response)["assembly"].clone();
+    assert!(lite["files"][0]["name"].as_str().unwrap().contains("-Lite-"), "{lite}");
+    assert!(!lite["files"][2]["contents"].as_str().unwrap().contains("R1,"), "{lite}");
+    let request = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{"variant":variant},"inspect":false}});
+    assert_eq!(call_editor(&mut editor, &request).unwrap()["assembly"], lite);
+}
+
+/// A project with no board answers the BOM rows and files through headless MCP, also in a
+/// read-only session, and the same through live MCP. A variant made through MCP marks its part
+/// DNP and names the files; nothing is edited by either read.
+#[test]
+fn schematic_bom_rows_and_files_through_headless_read_only_and_live_mcp() {
+    use crate::live::{Editor, call_editor};
+    use pcbcraft_engine::{BOM, CREATE_VARIANT, EXPORT_BOM, SET_VARIANT_POPULATION, SessionScope};
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"name":"Sensor"})).unwrap();
+    for x in [0, 10_000_000] {
+        setup.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    }
+    assert!(setup.project().unwrap().board_target().is_none());
+    let r2 = setup.inspect()["project"]["components"][1]["id"].as_str().unwrap().to_owned();
+    let variant = "00000000-0000-0000-0000-000000000084";
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    for (command, params) in [
+        (CREATE_VARIANT, json!({"variant":variant,"name":"Lite"})),
+        (SET_VARIANT_POPULATION, json!({"variant":variant,"population":{r2.as_str():false}})),
+    ] {
+        let mut params = params;
+        params["expected_revision"] = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+        let response = call(&mut server, "execute", json!({"command":command,"params":params.clone(),"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        params["expected_revision"] = json!(setup.revision());
+        setup.apply(command, &params).unwrap();
+    }
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let execute = |server: &mut Server, command: &str, params: Value| {
+        let response = call(server, "execute", json!({"command":command,"params":params,"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        body(&response)
+    };
+    let rows = execute(&mut server, BOM, json!({"variant":variant}));
+    assert_eq!(rows["variant"], json!({"id":variant,"name":"Lite"}));
+    assert_eq!(rows["columns"][7], "DNP");
+    assert_eq!(rows["rows"].as_array().unwrap().len(), 2, "{rows}");
+    assert_eq!(rows["rows"][1][7], "DNP");
+    let grouped = execute(&mut server, BOM, json!({"variant":variant,"grouped":true}));
+    assert_eq!(grouped["rows"], json!([["R1", "R", "", "", "", "", "", "1"]]));
+    let csv = execute(&mut server, EXPORT_BOM, json!({"format":"csv","variant":variant}));
+    assert_eq!(csv["file"]["name"], "Sensor-Lite-BOM.csv");
+    assert_eq!(csv["file"]["encoding"], "utf-8");
+    assert!(csv["file"]["contents"].as_str().unwrap().starts_with("Reference,Value,Footprint"), "{csv}");
+    let xlsx = execute(&mut server, EXPORT_BOM, json!({"format":"xlsx"}));
+    assert_eq!(xlsx["file"]["name"], "Sensor-BOM.xlsx");
+    assert_eq!(xlsx["file"]["encoding"], "base64");
+    assert!(xlsx["file"]["contents"].as_str().unwrap().starts_with("UEsDB"), "a ZIP container");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before, "reading the BOM edits nothing");
+
+    let mut read_only = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, setup.snapshot())));
+    // Each host counts its own revisions; the rest of every answer must agree.
+    let same = |mut answer: Value, expected: &Value| {
+        answer["revision"] = expected["revision"].clone();
+        assert_eq!(&answer, expected);
+    };
+    same(execute(&mut read_only, BOM, json!({"variant":variant})), &rows);
+    same(execute(&mut read_only, EXPORT_BOM, json!({"format":"csv","variant":variant})), &csv);
+    let refused = call(
+        &mut read_only,
+        "execute",
+        json!({"command":CREATE_VARIANT,"params":{"variant":variant,"name":"Again","expected_revision":rows["revision"]}}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+
+    let mut live = Session::default();
+    live.open_snapshot(setup.snapshot().unwrap());
+    let mut editor = OpenEditor(live);
+    for (command, params, expected) in [(BOM, json!({"variant":variant}), &rows), (EXPORT_BOM, json!({"format":"csv","variant":variant}), &csv)] {
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":params,"inspect":false}});
+        same(call_editor(&mut editor, &request).unwrap(), expected);
+    }
 }
 
 /// The placement origin is set through the shared dispatcher, and the fabrication result names
@@ -3675,6 +3794,93 @@ fn merging_tracks_over_mcp_returns_the_diff() {
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }
 
+/// Headless and live dispatch both list `pcb.replace_track_path` and answer it with the same
+/// removed/added report when inspection is suppressed; one Undo restores the original run.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn replacing_a_track_path_matches_over_headless_and_live() {
+    use crate::{
+        Backend,
+        live::{Editor, call_editor},
+    };
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        /// The live dispatcher uses this same command session.
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        /// This fixture has no modal interaction.
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        /// The fixture exposes engine commands only.
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        /// No editor-local state participates in a track edit.
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        /// A mistaken window dispatch fails explicitly with an unavailable failure.
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let route = json!({"board":board.board,"layer":layer,"width_nm":250_000,
+        "points":[{"x_nm":0,"y_nm":0},{"x_nm":6_000_000,"y_nm":0}],"expected_revision":setup.revision()});
+    setup.apply(pcbcraft_engine::ADD_TRACKS, &route).unwrap();
+    let track = setup.project().unwrap().board_view(board).unwrap().tracks()[0].id;
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = Session::default();
+    live.open_snapshot(snapshot);
+    let mut editor = OpenEditor(live);
+    let listed = |commands: Value| commands.as_array().unwrap().iter().any(|c| c["id"] == pcbcraft_engine::REPLACE_TRACK_PATH);
+    assert!(listed(headless.call("engine.commands", json!({})).unwrap()));
+    assert!(listed(call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap()));
+    let before = headless.call("project.inspect", json!({})).unwrap();
+    let meander = json!([{"x_nm":0,"y_nm":0},{"x_nm":2_000_000,"y_nm":0},{"x_nm":2_000_000,"y_nm":1_000_000},
+        {"x_nm":4_000_000,"y_nm":1_000_000},{"x_nm":4_000_000,"y_nm":0},{"x_nm":6_000_000,"y_nm":0}]);
+    let params = json!({"board":board.board,"tracks":[track],"points":meander,"expected_revision":before["revision"]});
+    let request = json!({"command":pcbcraft_engine::REPLACE_TRACK_PATH,"params":params,"inspect":false});
+    let from_headless = headless.call("engine.execute", request.clone()).unwrap();
+    let from_live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    for reply in [&from_headless, &from_live] {
+        assert_eq!(reply["replace_track_path"]["removed"], json!([track]), "{reply}");
+        assert_eq!(reply["replace_track_path"]["added"].as_array().unwrap().len(), 5);
+        assert!(reply.get("project").is_none(), "inspect: false returns the report alone");
+    }
+    assert_eq!(from_headless["revision"], from_live["revision"]);
+    let undone = headless.call("engine.execute", json!({"command":"edit.undo","params":{}})).unwrap();
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// The largest `pcb.replace_track_path` report, a run of the most tracks a board holds replaced
+/// by the longest path, fits the live editor's reply frame.
+#[test]
+fn the_largest_track_path_report_fits_the_live_reply_limit() {
+    let id = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    let removed = vec![id; pcbcraft_engine::board::track::MAX_TRACKS];
+    let added = vec![id; pcbcraft_engine::board::track::MAX_PATH_POINTS - 1];
+    let reply = json!({"result":{"revision":u64::MAX,"replace_track_path":{"dry_run":false,"removed":removed,"added":added,
+        "segments":added.len(),"layer":id,"width_nm":pcbcraft_engine::board::track::MAX_WIDTH_NM}}});
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= crate::live::MAX_REPLY_BYTES);
+}
+
 /// The largest merge report the engine accepts still fits the live editor's reply frame with
 /// its wrapper, so a merge is never published and then refused by the transport.
 #[test]
@@ -3970,4 +4176,214 @@ fn connected_shove_drag_over_mcp_matches_the_editor_command() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), dragged);
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// `describe_commands` returns descriptors in the requested order with the same metadata as
+/// `list_commands`, handles duplicates and missing/window IDs per entry without failing valid
+/// entries, and matches `describe_command` for every entry.
+#[test]
+fn describe_commands_batches_headless_descriptors_errors_and_metadata() {
+    use pcbcraft_engine::{kicad_import::IMPORT, library::check::CHECK};
+
+    let mut s = server();
+    let init = rpc(&mut s, "initialize", json!({"protocolVersion": crate::PROTOCOL_VERSION}));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("describe_commands"), "{init}");
+    let tool = tool_definitions().into_iter().find(|tool| tool["name"] == "describe_commands").unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["inputSchema"]["required"], json!(["commands"]));
+    assert_eq!(tool["inputSchema"]["properties"]["commands"]["minItems"], 1);
+    assert_eq!(tool["inputSchema"]["properties"]["commands"]["maxItems"], crate::MAX_DESCRIBE_COMMANDS);
+
+    let listed = call(&mut s, "list_commands", json!({}));
+    let mut expected_meta = listed["structuredContent"].clone();
+    expected_meta.as_object_mut().unwrap().remove("commands");
+
+    let ids = ["edit.redo", "project.new", IMPORT, CHECK, "edit.redo", "view.fit", "schematic.nothing", "", "schematic.nothing"];
+    let batched = call(&mut s, "describe_commands", json!({"commands": ids}));
+    assert_ne!(batched["isError"], true, "{batched}");
+    let entries = body(&batched);
+    assert_eq!(batched["structuredContent"]["commands"], entries);
+    let about: Value = serde_json::from_str(batched["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(about, expected_meta);
+    let mut structured_meta = batched["structuredContent"].clone();
+    structured_meta.as_object_mut().unwrap().remove("commands");
+    assert_eq!(structured_meta, expected_meta);
+
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), ids.len());
+    for (id, entry) in ids.iter().zip(entries) {
+        let single = call(&mut s, "describe_command", json!({"command": id}));
+        if single["isError"] == true {
+            assert_eq!(entry, &json!({"id": id, "error": single["structuredContent"]["error"]}), "id {id}");
+        } else {
+            assert_eq!(entry, &body(&single), "id {id}");
+        }
+    }
+    assert_eq!(entries[5]["error"]["code"], "needs_live_editor");
+    assert_eq!(entries[6]["error"]["code"], "unknown_command");
+    assert_eq!(entries[7]["error"]["code"], "unknown_command");
+    assert_eq!(entries[0], entries[4], "duplicates preserve the full descriptor in order");
+    assert_eq!(entries[6], entries[8], "duplicate errors stay aligned in order");
+}
+
+/// `describe_commands` enforces its non-empty bounded string-array input at both JSON-RPC and
+/// direct `call_tool` boundaries, fetches the catalog exactly once per call, and classifies
+/// headless-only vs unknown IDs cleanly on a live backend without adding a session scope.
+#[test]
+fn describe_commands_validates_bounds_and_fetches_catalog_once() {
+    use pcbcraft_engine::{kicad_import::IMPORT, library::check::CHECK};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingLiveBackend {
+        fetches: Arc<AtomicUsize>,
+        fail: bool,
+    }
+    impl crate::Backend for CountingLiveBackend {
+        fn call(&mut self, method: &str, _: Value) -> Result<Value, crate::Failure> {
+            assert_eq!(method, "engine.commands");
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(crate::Failure::new(pcbcraft_engine::error_codes::ErrorCode::NoReply, "lost connection"));
+            }
+            Ok(json!([
+                {"id": "project.new", "title": "New Project", "summary": "Create a project.", "params": {"type": "object"}},
+                {"id": "view.fit", "title": "Fit", "summary": "Fit the active view.", "params": {"type": "object"}, "scope": "window"},
+            ]))
+        }
+        fn has_live_editor(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "a counting live fixture".into()
+        }
+    }
+
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let mut s = Server::new(Box::new(CountingLiveBackend { fetches: Arc::clone(&fetches), fail: false }));
+
+    let too_many: Vec<&str> = vec!["project.new"; crate::MAX_DESCRIBE_COMMANDS + 1];
+    for bad in [
+        json!({}),
+        json!({"commands": ["project.new"], "extra": true}),
+        json!({"commands": "project.new"}),
+        json!({"commands": Value::Null}),
+        json!({"commands": []}),
+        json!({"commands": ["project.new", 7]}),
+        json!({"commands": [Value::Null]}),
+        json!({"commands": too_many}),
+    ] {
+        let reply = rpc(&mut s, "tools/call", json!({"name": "describe_commands", "arguments": bad}));
+        assert_eq!(reply["error"]["code"], -32602, "{bad} -> {reply}");
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 0, "invalid arguments never fetch the catalog");
+
+    let mut direct = CountingLiveBackend { fetches: Arc::clone(&fetches), fail: false };
+    for bad in [json!({}), json!({"commands": []}), json!({"commands": [1]}), json!({"commands": too_many})] {
+        let refused = crate::call_tool(&mut direct, "describe_commands", &bad);
+        assert_eq!(refused["isError"], true, "{bad} -> {refused}");
+        assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params", "{bad} -> {refused}");
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 0, "direct call_tool validation runs before catalog fetch");
+
+    let ids = ["view.fit", "project.new", "view.fit", IMPORT, CHECK, "view.no_such_command"];
+    let batched = call(&mut s, "describe_commands", json!({"commands": ids}));
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "catalog must be fetched exactly once per describe_commands call");
+    assert_ne!(batched["isError"], true, "{batched}");
+    let entries = body(&batched);
+    assert_eq!(batched["structuredContent"]["commands"], entries);
+    let about: Value = serde_json::from_str(batched["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert!(about.get("scope").is_none(), "unscoped live backend omits scope: {about}");
+    assert!(batched["structuredContent"].get("scope").is_none());
+    assert_eq!(about["command_api_version"], 1);
+    assert!(about["catalog_revision"].as_str().is_some_and(|rev| rev.len() == 64), "{about}");
+
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), ids.len());
+    assert_eq!(entries[0]["id"], "view.fit");
+    assert_eq!(entries[1]["id"], "project.new");
+    assert_eq!(entries[2], entries[0]);
+    assert_eq!(entries[3]["id"], IMPORT);
+    assert_eq!(entries[3]["error"]["code"], "unavailable");
+    assert!(entries[3]["error"]["message"].as_str().unwrap().contains("headless"), "{entries:?}");
+    assert_eq!(entries[4]["id"], CHECK);
+    assert_eq!(entries[4]["error"]["code"], "unavailable");
+    assert!(entries[4]["error"]["message"].as_str().unwrap().contains("Parts Library"), "{entries:?}");
+    assert_eq!(entries[5]["id"], "view.no_such_command");
+    assert_eq!(entries[5]["error"]["code"], "unknown_command");
+
+    for (id, entry) in ids.iter().zip(entries) {
+        let single = call(&mut s, "describe_command", json!({"command": id}));
+        if single["isError"] == true {
+            assert_eq!(entry, &json!({"id": id, "error": single["structuredContent"]["error"]}), "id {id}");
+        } else {
+            assert_eq!(entry, &body(&single), "id {id}");
+        }
+    }
+
+    let at_limit: Vec<&str> = vec!["project.new"; crate::MAX_DESCRIBE_COMMANDS];
+    let before_limit = fetches.load(Ordering::SeqCst);
+    let max_ok = call(&mut s, "describe_commands", json!({"commands": at_limit}));
+    assert_ne!(max_ok["isError"], true, "{max_ok}");
+    assert_eq!(body(&max_ok).as_array().unwrap().len(), crate::MAX_DESCRIBE_COMMANDS);
+    assert_eq!(fetches.load(Ordering::SeqCst), before_limit + 1);
+
+    let mut failing = Server::new(Box::new(CountingLiveBackend { fetches: Arc::new(AtomicUsize::new(0)), fail: true }));
+    let failed = call(&mut failing, "describe_commands", json!({"commands": ["project.new"]}));
+    assert_eq!(failed["isError"], true);
+    assert_eq!(failed["structuredContent"]["error"]["code"], "no_reply");
+}
+
+/// Read-only sessions mark refused commands with `"allowed": false` in `describe_commands`,
+/// leave admitted commands unmarked, include host-offered `file.save`/`file.save_as`, and keep
+/// exact parity with `describe_command` and `list_commands`.
+#[test]
+fn describe_commands_marks_read_only_refusals_and_matches_describe_command() {
+    use pcbcraft_engine::{REFILL_ZONES, SessionScope, persistence::Encoding};
+
+    let read = "project.export_netlist";
+    for scope in [SessionScope::ReadOnly, SessionScope::Edit] {
+        let mut editor = Session::default();
+        editor.apply("project.new", &json!({"name": "Batch scope fixture"})).unwrap();
+        let snapshot = editor.snapshot();
+        let save = crate::Save::new(|project| {
+            Ok(crate::SavedProject { snapshot: project, path: std::env::temp_dir().join("saved.pc"), encoding: Encoding::Zip })
+        });
+        let save_as = crate::SaveAs::new(|_, _, _| Ok(()));
+        let mut s = Server::new(Box::new(Headless::with_scope(scope, snapshot).with_save(save).with_save_as(save_as)));
+        let refused = scope == SessionScope::ReadOnly;
+
+        let ids = [REFILL_ZONES, read, crate::SAVE, crate::SAVE_AS, "view.fit", "schematic.nothing", REFILL_ZONES];
+        let batched = call(&mut s, "describe_commands", json!({"commands": ids}));
+        assert_ne!(batched["isError"], true, "{batched}");
+        assert_eq!(batched["structuredContent"]["scope"], scope.as_str());
+        let about: Value = serde_json::from_str(batched["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(about["scope"], scope.as_str());
+
+        let listed = call(&mut s, "list_commands", json!({"detail": false}));
+        assert_eq!(about["catalog_revision"], listed["structuredContent"]["catalog_revision"]);
+
+        let entries = body(&batched);
+        assert_eq!(batched["structuredContent"]["commands"], entries);
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), ids.len());
+        assert_eq!(entries[0].get("allowed"), refused.then_some(&json!(false)));
+        assert!(entries[1].get("allowed").is_none());
+        assert_eq!(entries[2].get("allowed"), refused.then_some(&json!(false)));
+        assert_eq!(entries[3].get("allowed"), refused.then_some(&json!(false)));
+        assert_eq!(entries[4]["error"]["code"], "needs_live_editor");
+        assert_eq!(entries[5]["error"]["code"], "unknown_command");
+        assert_eq!(entries[6], entries[0]);
+
+        for (id, entry) in ids.iter().zip(entries) {
+            let single = call(&mut s, "describe_command", json!({"command": id}));
+            if single["isError"] == true {
+                assert_eq!(entry, &json!({"id": id, "error": single["structuredContent"]["error"]}), "scope {scope:?} id {id}");
+            } else {
+                assert_eq!(entry, &body(&single), "scope {scope:?} id {id}");
+            }
+        }
+    }
 }

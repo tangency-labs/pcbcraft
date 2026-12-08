@@ -78,6 +78,8 @@ pub(crate) mod chains;
 mod locks;
 mod merge;
 pub mod preparation;
+mod replace_path;
+pub use replace_path::REPLACE_TRACK_PATH;
 pub mod replacements;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1051,13 +1053,26 @@ impl IslandBuilder {
     /// to check before publishing any edit.
     pub(super) fn complete(lands: &[Land], tracks: &[Track], vias: &[Via], pad_contacts: Option<&DirectPadTies>) -> Self {
         let mut builder = Self::new(lands, tracks, vias);
-        while !builder.step(usize::MAX) {}
-        if let Some(ties) = pad_contacts {
-            builder.begin_pad_contacts();
-            builder.install_direct_pad_ties(lands, ties);
-            while !builder.step_pads(lands.len(), usize::MAX) {}
-        }
+        builder.finish_with_pads(lands, pad_contacts);
         builder
+    }
+
+    /// Finish mixed-geometry contact enumeration (pads, straight tracks, vias and circular arcs),
+    /// with optional direct pad contacts. Fails closed on invalid arc geometry.
+    pub(super) fn complete_with_arcs(items: CopperItems<'_>, pad_contacts: Option<&DirectPadTies>) -> Result<Self, String> {
+        let mut builder = Self::try_with_arcs(items)?;
+        builder.finish_with_pads(items.lands, pad_contacts);
+        Ok(builder)
+    }
+
+    /// Run the routed contact walk and optional direct pad pass to completion.
+    fn finish_with_pads(&mut self, lands: &[Land], pad_contacts: Option<&DirectPadTies>) {
+        while !self.step(usize::MAX) {}
+        if let Some(ties) = pad_contacts {
+            self.begin_pad_contacts();
+            self.install_direct_pad_ties(lands, ties);
+            while !self.step_pads(lands.len(), usize::MAX) {}
+        }
     }
 
     /// The same builder forced onto one path, to check that both give the same islands.
@@ -1333,7 +1348,7 @@ fn short(project: &Project, added: &BTreeSet<Uuid>) -> Option<(String, String)> 
 }
 
 /// Skip bridge validation on ordinary boards and boards with only unused tie definitions.
-fn has_placed_net_ties(project: &Project) -> bool {
+pub(super) fn has_placed_net_ties(project: &Project) -> bool {
     let board = &project.board;
     board.definitions.values().any(|definition| !definition.net_ties.is_empty())
         && board.footprints().iter().any(|footprint| board.definition_for(footprint).is_some_and(|definition| !definition.net_ties.is_empty()))
@@ -1341,7 +1356,7 @@ fn has_placed_net_ties(project: &Project) -> bool {
 
 /// Reject an unauthorized candidate bridge contact if the edit changed either endpoint
 /// or changed the ordinary connectivity that had previously allowed the contact.
-fn validate_tie_contacts(
+pub(super) fn validate_tie_contacts(
     before: &Project,
     target: super::view::BoardTarget,
     geometry: &super::clearance::BoardGeometry,
@@ -1861,6 +1876,10 @@ struct CandidateEdit {
     candidate: Option<Project>,
     added: BTreeSet<Uuid>,
     replacements: Option<BTreeMap<Uuid, Uuid>>,
+    /// The command's own reply, for commands that answer with one instead of the inspection.
+    report: Option<Value>,
+    /// A path replacement's contact check, run later in the copper job's budgeted phases.
+    contact_check: Option<replace_path::ContactCheck>,
     /// Ordered identities of new tracks and vias, for creating commands that changed the board.
     created: Option<CreatedCopper>,
 }
@@ -1981,6 +2000,9 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut tracks = project.board.tracks.clone();
     let mut vias = project.board.vias.clone();
     let mut added = BTreeSet::new();
+    let mut report = None;
+    let mut fragments = None;
+    let mut contact_check = None;
     let mut bent_drags = BTreeSet::new();
     let mut created = matches!(command, ADD_TRACKS | ADD_VIA)
         .then(|| CreatedCopper { command: if command == ADD_VIA { ADD_VIA } else { ADD_TRACKS }, ..CreatedCopper::default() });
@@ -2092,12 +2114,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             assigned.insert(via.id);
         }
         if assigned.is_empty() {
-            return Ok(CandidateEdit { candidate: None, added: assigned, replacements: None, created: None });
+            return Ok(CandidateEdit { candidate: None, added: assigned, replacements: None, report: None, contact_check: None, created: None });
         }
         let mut next = next;
         std::sync::Arc::make_mut(&mut next.board).vias = vias;
         protect_locked(original, &next)?;
-        return Ok(CandidateEdit { candidate: Some(next), added: assigned, replacements: None, created: None });
+        return Ok(CandidateEdit { candidate: Some(next), added: assigned, replacements: None, report: None, contact_check: None, created: None });
     } else if command == MOVE_TRACKS {
         let moved_tracks = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         let moved_vias = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
@@ -2134,6 +2156,11 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             }
         }
         added.extend(unique);
+    } else if command == REPLACE_TRACK_PATH {
+        let replaced = replace_path::replace(project, &mut tracks, params, &mut added)?;
+        report = Some(replaced.report);
+        fragments = replaced.origins;
+        contact_check = Some(replaced.contacts);
     } else if command == SET_TRACK_WIDTH {
         let changed = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         if changed.is_empty() {
@@ -2187,13 +2214,13 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     };
     validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
     if tracks == project.board.tracks && vias == project.board.vias {
-        return Ok(CandidateEdit { candidate: None, added, replacements, created: None });
+        return Ok(CandidateEdit { candidate: None, added, replacements, report, contact_check, created: None });
     }
     let mut next = project.clone();
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
-    if let Some(origins) = &replacements
+    if let Some(origins) = replacements.as_ref().or(fragments.as_ref())
         && let Some(nets) = board.local_nets.with_track_fragments(origins)
     {
         board.local_nets = std::sync::Arc::new(nets);
@@ -2207,7 +2234,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         size_from_zone_net(&mut next, via, address, params)?;
     }
     protect_locked(project, &next)?;
-    Ok(CandidateEdit { candidate: Some(next), added, replacements, created })
+    Ok(CandidateEdit { candidate: Some(next), added, replacements, report, contact_check, created })
 }
 
 /// Give a via that took a zone's net the default dimensions of that net's class policy, as an

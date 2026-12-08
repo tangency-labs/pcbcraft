@@ -652,8 +652,11 @@ A footprint takes the catalog's default pin mapping, or matching terminal and pa
 The table reads `part.inspect_fields` and edits through `part.set_fields`, the
 [part commands](automation/part-commands.md) agents use.
 
-**Analyze → Reports → BOM** saves the Base [BOM and placement files](manufacturing/bom-and-placement.md)
-of the board as one ZIP. The same button is in the PCB Layout Analyze tab.
+**Analyze → Reports → BOM** opens the [bill of materials](manufacturing/bom-and-placement.md)
+table from the schematic, with no board needed: per part or grouped, for Base or an
+assembly variant, saved as CSV, TSV, XLSX or HTML, plus the BOM and placement ZIP when the
+project has a board. **Variants** next to it edits the assembly variants. The same buttons are
+in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
@@ -897,7 +900,10 @@ renames the shared component in the schematic and outputs. **Reset silkscreen**
 removes local appearance and position overrides. A footprint body's **Edit
 silkscreen text** button opens these controls even when its text is hidden.
 To author the default for future placements, edit the definition's reference
-offset in the Footprint Editor.
+offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
+the selected footprints' default references that cover pads, other references
+or the board edge to the first clear side of the footprint, in one undo step;
+see [Tidy reference text](pcb/tidy-reference-text.md).
 
 **Layout → Board → Setup** and **Layers → Board setup…** share a revision-bound
 Craft settings form, including on a board with no saved stackup. The first opening
@@ -1009,7 +1015,7 @@ is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect
 pads on two different nets is refused with a message, leaving the board unchanged.
 **Analyze → Checks → DRC** starts a read-only snapshot check and opens a DRC card
-listing up to 1,000 findings. It reports a short when one copper island joins pads from
+listing its findings 1,000 at a time. It reports a short when one copper island joins pads from
 different intended nets, copper of different nets closer than the clearance
 (0.2 mm), tracks narrower than 0.15 mm, via annular rings under 0.1 mm, each unrouted
 connection, a missing closed Board Outline, copper outside the outline or inside a
@@ -1034,7 +1040,8 @@ detached views of the same board keep their cameras; schematic views still revea
 linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
 the objects the view's selection filters allow, while framing covers them all. It never
 changes the project, its revision or Undo history. Each row is a live target named
-`board_drc:{view}:finding:{index}`. The
+`board_drc:{view}:finding:{index}`, where `index` is the finding's position in the
+whole report, counted from 0, so the same name means the same finding on every page. The
 status bar shows the result, and an edit marks it out of date until **Run again**.
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard
@@ -1044,9 +1051,20 @@ project reopening discards obsolete completions, and stale findings stop drawing
 canvas markers. Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
-request expires. A headless command still returns its report directly. Both the
-card and headless report list at most 1,000 violations, while `counts` and `total`
-cover every finding.
+request expires. A headless command still returns its report directly. The card
+lists 1,000 findings at a time; `counts` and `total` always cover every finding.
+When there are more, a row above the list shows the listed range and the total, such
+as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
+targets `board_drc:{view}:page:previous` and `:next`). The buttons are disabled at
+the first and last page, while a check runs and once the result is out of date. A
+page runs the same read-only check again for the current board and lists the requested
+part of the same finding order, continuing after the last finding of the page before it,
+so the totals stay the same and late pages need no more memory than early ones; an
+out-of-date result does not page, and **Run again** checks the edited board from its
+first page. The rows and page buttons take keyboard focus with **Tab** and activate with
+**Enter** or **Space**, and the paging row wraps in a narrow pane. `pcb.check_design`
+reads the same pages with `limit` and either `offset` or the `after` cursor (see
+[Headless MCP](automation/headless-mcp.md)).
 These rule values are fixed defaults until net classes and board rules arrive (#77);
 zones, hole spacing, silkscreen and solder mask are not checked, so a clean result is
 not a manufacturing sign-off.
