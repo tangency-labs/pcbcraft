@@ -68,8 +68,9 @@ so it carries selected drawings only together with at least one symbol or net
 label.
 
 The schematic PDF export draws each drawing on its own sheet's page at its line
-width, beneath the wires and symbols. Dashes and dots are computed once in the
-engine and shared by the canvas and the PDF, so both show the same pattern.
+width, beneath the wires and symbols, in the label ink when printing in colour.
+Dashes and dots are computed once in the engine and shared by the canvas and
+the PDF, so both show the same pattern.
 Dashes are four, and gaps two and a half, times the line width (at least
 0.254 mm); dots are two such units apart. The pattern continues around corners.
 

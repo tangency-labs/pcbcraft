@@ -65,6 +65,8 @@ pub const PARSE_QUANTITY: &str = "library.parse_quantity";
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
 /// Prepare drawing documents through the same durable host boundary.
 pub const PREPARE_PUBLICATION: &str = "library.prepare_publication";
+/// Validate inline STEP bytes and metadata into a model record and its asset; only a host writes them.
+pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 /// Validate an explicit draft pin remap and inspect current placed nets without changing a project.
 pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 /// Parse and validate a CSV/TSV pin table without creating pins or changing any document.
@@ -101,11 +103,11 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 17] = [
+pub(crate) const COMMANDS: [Command; 18] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
-        summary: "Prepare an explicit simultaneous draft remap and report current placed nets and native part maps. No save, project edit or history step.",
+        summary: "Prepare a simultaneous draft remap and report current placed nets and native part maps. No save, project edit or history step.",
         params: &[
             Param { name: "item", summary: "Captured native authoring envelope", required: true, kind: ParamKind::AuthoringItem },
             Param { name: "pins", summary: "Explicit unit/object to new terminal correspondences", required: true, kind: ParamKind::PinRemaps },
@@ -178,7 +180,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: SEARCH,
         title: "Search libraries",
-        summary: "Search native records, excluding conflicts; latest revisions by default, with explicit older-revision browsing.",
+        summary: "Search native records, excluding conflicts; latest revisions by default, older revisions on request.",
         params: &[
             Param {
                 name: "query",
@@ -251,7 +253,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: PREVIEW_FOOTPRINT_REVISION,
         title: "Preview footprint revision",
-        summary: "Compare a placed footprint with its latest available library revision without editing the board or resolving pad maps.",
+        summary: "Compare a placed footprint with its latest library revision without editing the board or resolving pad maps.",
         params: &[
             Param { name: "board", summary: "Explicit physical board ID", required: true, kind: ParamKind::BoardId },
             Param { name: "part_instance", summary: "Part instance ID from library.available_revisions", required: true, kind: ParamKind::Text },
@@ -280,7 +282,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: PREPARE_PART_PUBLICATION,
         title: "Prepare part publication",
-        summary: "Resolve a native part or orderable draft and return immutable publication bytes without paths or a project edit.",
+        summary: "Resolve a native part or orderable draft to immutable publication bytes, without paths or a project edit.",
         params: &[
             Param { name: "record", summary: "Captured native part or manufacturer record", required: true, kind: ParamKind::PartDraft },
             Param {
@@ -297,6 +299,33 @@ pub(crate) const COMMANDS: [Command; 17] = [
             },
             Param { name: "allow_older", summary: "Confirm publication without merging a newer revision", required: false, kind: ParamKind::Flag },
             Param { name: "copy", summary: "Publish a derivative under a fresh item identity", required: false, kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: PREPARE_MODEL_IMPORT,
+        title: "Prepare 3D model import",
+        summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
+        params: &[
+            Param {
+                name: "documents",
+                summary: "Destination native documents including library.json",
+                required: true,
+                kind: ParamKind::LibraryDocuments,
+            },
+            Param { name: "metadata", summary: "Model record metadata", required: true, kind: ParamKind::ModelMetadata },
+            Param {
+                name: "step_base64",
+                summary: "The STEP file as standard padded base64, at most 8 MiB decoded; use app.library_import_model for larger files",
+                required: true,
+                kind: ParamKind::StepBase64,
+            },
+            Param {
+                name: "base_revision",
+                summary: "Published revision of this model ID on which this import is based",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -333,7 +362,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: WHERE_USED,
         title: "Find library item uses",
-        summary: "List actual instances of one exact native item revision in the open project without editing it.",
+        summary: "List instances of one exact native item revision in the open project without editing it.",
         params: &[
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "kind", summary: "Native item kind", required: true, kind: ParamKind::LibraryKind },
@@ -1391,6 +1420,7 @@ impl Session {
                 .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
                 .map_err(fail)
             }
+            PREPARE_MODEL_IMPORT => super::model_import::execute(params, &self.libraries).map_err(CommandError::InvalidParams),
             PREPARE_PUBLICATION => {
                 let fail = CommandError::InvalidParams;
                 let item = crate::authoring::Item::decode(&serde_json::to_vec(&params["item"]).map_err(|e| fail(e.to_string()))?).map_err(fail)?;

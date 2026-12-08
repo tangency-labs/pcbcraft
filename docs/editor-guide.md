@@ -909,7 +909,10 @@ renames the shared component in the schematic and outputs. **Reset silkscreen**
 removes local appearance and position overrides. A footprint body's **Edit
 silkscreen text** button opens these controls even when its text is hidden.
 To author the default for future placements, edit the definition's reference
-offset in the Footprint Editor.
+offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
+the selected footprints' default references that cover pads, other references
+or the board edge to the first clear side of the footprint, in one undo step;
+see [Tidy reference text](pcb/tidy-reference-text.md).
 
 **Layout → Board → Setup** and **Layers → Board setup…** share a revision-bound
 Craft settings form, including on a board with no saved stackup. The first opening

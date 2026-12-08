@@ -46,21 +46,36 @@ pub fn read_manifest(root: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
-/// Recover durable confirmation of an already visible exact revision without writing another.
+/// Recover durable confirmation of an already visible exact revision, and of its asset, without
+/// writing another.
 pub fn confirm(root: &Path, prepared: &impl Publication) -> Result<(), String> {
     let directory = Directory::open(root).map_err(|e| e.to_string())?;
     if read_manifest(root)? != prepared.manifest() {
         return Err("Destination manifest changed after publication.".into());
     }
-    for (path, text) in prepared.documents() {
-        let (parent, name) = path.split_once('/').ok_or("Invalid prepared document path.")?;
-        let target = directory.child(parent, false).map_err(|e| e.to_string())?.ok_or("Published record directory is missing.")?;
+    let asset = prepared.asset().into_iter();
+    for (path, bytes) in asset.chain(prepared.documents().iter().map(|(path, text)| (path.as_str(), text.as_bytes()))) {
+        let (target, name) = parent(&directory, path, false)?.ok_or("Published record directory is missing.")?;
         target
-            .confirm_file(name, text.as_bytes())
+            .confirm_file(name, bytes)
             .map_err(|error| format!("Published revision could not be confirmed: {error}; inspect the destination before retrying."))?;
         target.sync().map_err(|e| e.to_string())?;
     }
     directory.sync().map_err(|e| e.to_string())
+}
+
+/// Open the directory holding `path`'s leaf, walking each component without following links.
+/// `None` when a component is missing and `create` is false.
+fn parent<'a>(directory: &Directory, path: &'a str, create: bool) -> Result<Option<(Directory, &'a str)>, String> {
+    let (directories, name) = path.rsplit_once('/').ok_or("Invalid prepared document path.")?;
+    let mut target = directory.clone();
+    for component in directories.split('/') {
+        match target.child(component, create).map_err(|e| e.to_string())? {
+            Some(child) => target = child,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some((target, name)))
 }
 
 /// Resume the same captured revision after an uncertain worker outcome. An absent final record
@@ -80,8 +95,9 @@ pub fn recover(root: &Path, prepared: &impl Publication) -> Result<(), Failure> 
     if present { confirm(root, prepared).map_err(Failure::Published) } else { publish(root, prepared) }
 }
 
-/// Validate the destination again, then stage, sync and expose exactly one complete native record.
-/// Existing revisions and unrelated files are never replaced, including raced-in destinations.
+/// Validate the destination again, then stage, sync and expose exactly one complete native record,
+/// after its optional asset. Existing revisions, assets and unrelated files are never replaced,
+/// including raced-in destinations; a failure after the asset leaves the record unpublished.
 pub fn publish(root: &Path, prepared: &impl Publication) -> Result<(), Failure> {
     let before = |e: String| Failure::BeforeWrite(e);
     if !super::writable(root) {
@@ -116,8 +132,47 @@ pub fn publish(root: &Path, prepared: &impl Publication) -> Result<(), Failure> 
     }
     documents.extend(prepared.documents().clone());
     pcbcraft_engine::library::sources::check_documents(&documents).map_err(before)?;
-    let (parent, name) = path.split_once('/').ok_or_else(|| before("Invalid prepared document path.".into()))?;
-    let target = directory.child(parent, true).map_err(|e| before(e.to_string()))?.ok_or_else(|| before("Missing item directory.".into()))?;
+    if let Some((asset, bytes)) = prepared.asset() {
+        write_asset(&directory, asset, bytes).map_err(before)?;
+    }
+    let (target, name) = parent(&directory, path, true).map_err(before)?.ok_or_else(|| before("Missing item directory.".into()))?;
+    let cleanup = write_new(&directory, &target, name, text.as_bytes()).map_err(before)?;
+    target.sync().and_then(|_| directory.sync()).map_err(|e| Failure::Published(e.to_string()))?;
+    if let Err(error) = cleanup {
+        // The complete final file and directory are durable, so report this separately from save failure.
+        log_cleanup(root, error);
+    }
+    Ok(())
+}
+
+/// Write the immutable asset under `models/assets/` before its record. An existing file is
+/// accepted only when its bytes are identical, and is never replaced. A written asset without
+/// a record is harmless: loading skips the directory and a later import of the same bytes
+/// reuses it.
+fn write_asset(directory: &Directory, path: &str, bytes: &[u8]) -> Result<(), String> {
+    if !path.strip_prefix("models/assets/").is_some_and(|name| !name.contains('/')) {
+        return Err("Invalid prepared asset path.".into());
+    }
+    let (target, name) = parent(directory, path, true)?.ok_or("Missing asset directory.")?;
+    if target.open_file(name).map_err(|e| e.to_string())?.is_some() {
+        target.confirm_file(name, bytes).map_err(|error| {
+            format!("A different file already exists at {path} and was left unchanged ({error}); inspect the library folder before importing again.")
+        })?;
+        // An earlier attempt may have linked it and then failed its directory sync.
+        return target.sync().and_then(|_| directory.sync()).map_err(|e| format!("Could not confirm the model file: {e}"));
+    }
+    let cleanup = write_new(directory, &target, name, bytes)?;
+    target.sync().and_then(|_| directory.sync()).map_err(|e| format!("Could not confirm the model file: {e}"))?;
+    if let Err(error) = cleanup {
+        eprintln!("Wrote model asset {path}, but could not remove its staging link: {error}");
+    }
+    Ok(())
+}
+
+/// Stage `bytes` in a root `.pending` file, sync it, and link it as `name` in `target` without
+/// replacing anything. A failure removes the stage and exposes nothing. On success the result
+/// is the stage cleanup, which the caller reports separately because the final file is complete.
+fn write_new(directory: &Directory, target: &Directory, name: &str, bytes: &[u8]) -> Result<std::io::Result<()>, String> {
     // Root staging files are outside native item directories. A crash leaves inspectable bytes
     // without making the source invalid or preventing a retry from choosing another stage.
     let mut stage = None;
@@ -129,27 +184,21 @@ pub fn publish(root: &Path, prepared: &impl Publication) -> Result<(), Failure> 
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(before(error.to_string())),
+            Err(error) => return Err(error.to_string()),
         }
     }
-    let (staged, mut file) = stage.ok_or_else(|| before("Too many interrupted publication stages; inspect the library folder.".into()))?;
-    let write = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
+    let (staged, mut file) = stage.ok_or("Too many interrupted publication stages; inspect the library folder.")?;
+    let write = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
     if let Err(error) = write {
         let cleanup = directory.remove_file(&staged);
-        return Err(before(format!("Could not stage revision: {error}; cleanup: {cleanup:?}")));
+        return Err(format!("Could not stage revision: {error}; cleanup: {cleanup:?}"));
     }
-    if let Err(error) = directory.publish_new(&staged, &target, name) {
+    if let Err(error) = directory.publish_new(&staged, target, name) {
         let cleanup = directory.remove_file(&staged);
-        return Err(before(format!("Could not publish unused revision: {error}; cleanup: {cleanup:?}")));
+        return Err(format!("Could not publish unused revision: {error}; cleanup: {cleanup:?}"));
     }
-    let cleanup = directory.remove_file(&staged);
-    target.sync().and_then(|_| directory.sync()).map_err(|e| Failure::Published(e.to_string()))?;
-    if let Err(error) = cleanup {
-        // The complete final file and directory are durable, so report this separately from save failure.
-        log_cleanup(root, error);
-    }
-    Ok(())
+    Ok(directory.remove_file(&staged))
 }
 
 /// Creation uses the same validated manifest and bounded installation as imported libraries.
