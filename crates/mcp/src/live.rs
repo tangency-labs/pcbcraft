@@ -588,6 +588,20 @@ mod reply_size_tests {
         assert_eq!(editor.0.inspect(), before);
     }
 
+    /// An open editor neither offers nor runs the inline model import, which reads STEP
+    /// synchronously; the refusal names the live command that imports on a worker.
+    #[test]
+    fn model_import_preparation_points_the_live_editor_to_its_worker_command() {
+        let mut editor = TestEditor(Session::default());
+        let command = pcbcraft_engine::library::sources::PREPARE_MODEL_IMPORT;
+        let list = call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap();
+        assert!(!list.as_array().unwrap().iter().any(|entry| entry["id"] == command));
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":{}}});
+        let error = call_editor(&mut editor, &request).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unavailable.as_str());
+        assert!(error.message().contains("app.library_import_model"), "{}", error.message());
+    }
+
     /// The live editor offers the symbol definition read and answers it with the definition,
     /// even with inspection suppressed, without touching the project or its history.
     #[test]

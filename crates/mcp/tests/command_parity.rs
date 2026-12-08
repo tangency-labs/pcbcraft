@@ -844,6 +844,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         "no synthetic native library documents, pinned part or publication candidate supplied to these adapters",
         &[
             "library.load_source",
+            "library.prepare_model_import",
             "library.prepare_part_publication",
             "library.prepare_publication",
             "library.preview_pin_remap",
