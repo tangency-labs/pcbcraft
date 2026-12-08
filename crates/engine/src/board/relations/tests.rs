@@ -1850,16 +1850,14 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
     }
 }
 
-/// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO, dry-run, design-check paging and drill-spacing inputs,
-/// optional solder-mask stackup entries and circular arc selection lists, the optional zone
-/// minimum width (`options.min_width_nm` on `pcb.add_zone` and `pcb.set_zone`) and the ignored
-/// inspection-only arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
+/// Check that existing contracts differ from the retained base only in the compatibility
+/// cases below. The fixture starts at the `076617f63e8d` pre-relations snapshot and includes
+/// the API version 2 update and `annotate.preview.options`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
     let frozen = include_bytes!("base-command-contracts.json");
-    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "f7777bc639423be298bc4de8facc46a8496a9e0e4af71284570953ec1c509f12");
+    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "eb8b26560c267d3c5222ed95972591961326061b0836bac70dc807ee39a9b8a4");
     let base: Value = serde_json::from_slice(frozen).unwrap();
     let current: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
     let described: Vec<_> = crate::CATALOG.iter().map(crate::Command::to_json).collect();
@@ -1924,6 +1922,19 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            crate::no_connect::SET => {
+                // Bulk marking (#918): optional `targets` lists the frozen `target` objects, and
+                // `target` is optional because either form may be sent; a top-level `oneOf`
+                // requires exactly one of them. Nothing else changes.
+                let targets = props.remove("targets").expect("targets");
+                let items = json!({"oneOf": prior["params"]["properties"]["target"]["oneOf"]});
+                assert_eq!(targets, json!({"type":"array","minItems":1,"maxItems":4096,"items":items}));
+                let exclusive = now["params"].as_object_mut().unwrap().remove("oneOf");
+                assert_eq!(exclusive, Some(json!([{"required":["target"]},{"required":["targets"]}])));
+                let required = now["params"]["required"].as_array_mut().unwrap();
+                assert!(!required.contains(&json!("target")));
+                required.insert(1, json!("target"));
             }
             // Optional global label shape (#876): one of five strings, or null to clear it.
             crate::net_labels::ADD | crate::net_labels::SET => {
