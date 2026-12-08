@@ -33,6 +33,10 @@ app ID `io.tangencylabs.pcbcraft`, the desktop entry's name, so task managers
 show that icon and pin the installed launcher. To use the tarball, extract it and run
 `./pcbcraft` from the extracted directory.
 
+The title bar, browser favicon and packaged icons use the approved PCBcraft
+green/gold board-stack logo. The macOS bundle includes its ICNS. Artwork sources
+and regeneration instructions are in [the branding guide](../../assets/branding/README.md).
+
 After moving `PCBCraft.app` to Applications, you can run the macOS CLI directly
 from the app bundle.
 

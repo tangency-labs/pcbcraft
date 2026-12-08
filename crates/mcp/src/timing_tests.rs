@@ -589,6 +589,7 @@ fn required_arguments(tool: &Value) -> Value {
             Some("string") => json!("mock.command"),
             Some("integer") => json!(0),
             Some("boolean") => json!(true),
+            Some("array") => json!(["mock.command"]),
             _ => json!({}),
         };
         args.insert(key.to_owned(), value);

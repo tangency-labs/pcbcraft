@@ -19,7 +19,7 @@ pub use backend::{Backend, Headless, SAVE, SAVE_AS, Save, SaveAs, SavedProject, 
 pub use failure::Failure;
 pub use server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS, Server};
 pub use timing::{TIMING_ENV, TimingSink};
-pub use tools::{call_tool, tool_definitions};
+pub use tools::{MAX_DESCRIBE_COMMANDS, call_tool, tool_definitions};
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
