@@ -313,8 +313,9 @@ also travel with schematic clipboard fragments; diagnostic single-document
 export refuses to discard them.
 [Device supply ranges](../libraries/part-schema.md#device-supply-range) live in the same
 pinned generic part closure. Historical ratings use `pcbcraft-part/4` or
-`pcbcraft-part/5`, and current part revisions use `pcbcraft-part/6`. Folders
-and packed projects carry the same bytes.
+`pcbcraft-part/5`, and current part revisions use `pcbcraft-part/6`, or
+`pcbcraft-part/7` when a package binds a 3D model. Projects do not pin the bound
+model record yet. Folders and packed projects carry the same bytes.
 
 Board format `pcbcraft-board/17` extends the physical vocabulary through board/16
 with multi-pad terminal maps and explicitly `unconnected_pads`. Accepted input
@@ -1356,10 +1357,15 @@ zero radius, zero sweep, full circles, invalid dimensions/layers and duplicate
 copper IDs are rejected with exact integer predicates. Formats 26 and 35 require
 nonempty `arcs`. Formats 41, 42, 43 and 59 support arcs as an optional array.
 Native documents and archives round-trip the exact records; the diagnostic
-single-file writer refuses them. Copper connectivity, ratsnest, via inspection
-and engine short detection evaluate exact circular contact geometry; clearance,
-DRC, preparation, transforms, clipboard, rendering/editing and fabrication
-refuse rather than flatten these records.
+single-file writer refuses them. Copper connectivity, ratsnest, via inspection,
+engine short detection, shared clearance queries and DRC evaluate exact circular
+geometry. Explicit engine and MCP arc transforms, group moves, and board
+clipboard operations also preserve exact records. The board clipboard uses
+`pcbcraft-clipboard/14` for fragments containing arcs. PCB Layout renders arc
+boards view-only (unless teardrops are also present), while canvas picking and
+editing, copper preparation, route planning, straight-only PCB edits, and
+default fabrication exports or recipes selecting copper layers still refuse
+rather than flatten these records.
 
 Board format 12 adds a `tracks` array and may carry every earlier field, so routing
 a board never drops its baseline, pending intent, graphics or setup. Each record is

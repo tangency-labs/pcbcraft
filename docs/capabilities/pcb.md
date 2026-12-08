@@ -118,7 +118,9 @@
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
-  editor-only label that grows with zoom up to a fixed size.
+  editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
+  `pcb.tidy_footprint_references` move default references clear of pads, other references and
+  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
@@ -265,12 +267,14 @@ share contact and clearance predicates for pads, straight and circular tracks,
 and vias. Queries retain board, snapshot, revision and rule authority, with
 conservative candidates and an exhaustive reference.
 [Exact circular copper records](../pcb/circular-copper-records.md) support
-revision-checked replacement, dry-run diffs, native save and reopen. Their
-geometry contributes to connectivity, ratsnest, via inspection, clearance and
-DRC. PCB Layout displays arcs for viewing and navigation. Copper preparation,
-route planning, PCB editing, transforms and clipboard still refuse boards
-containing arcs, as do default fabrication exports and recipes that select
-copper layers.
+revision-checked replacement, dry-run diffs, native save and reopen, exact
+integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and board
+clipboard (`pcbcraft-clipboard/14`). Their geometry contributes to
+connectivity, ratsnest, via inspection, clearance and DRC. PCB Layout renders
+arc boards view-only for viewing and navigation (unless teardrops are also
+present). Canvas picking and editing, copper preparation, route planning and
+other straight-only PCB edits still refuse boards containing arcs, as do
+default fabrication exports and recipes that select copper layers.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or
