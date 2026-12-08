@@ -11,6 +11,12 @@ use crate::schematic::{Point, TextAlign};
 use crate::sheet_text::{HEIGHT_RANGE_NM, MAX_LINE_CHARS, Text as Note, line_pitch_nm};
 use pcbcraft_kicad::schematic::{Justify, Text, TextBox, VJustify};
 
+/// Whether [`notes`] keeps a text, or a text box's text, rather than leaving it out: it must be
+/// visible and turned by a quarter turn. Notes past a sheet's room are still counted as kept.
+pub(super) fn imported(text: &Text) -> bool {
+    !text.hidden && text.rotation_mdeg.rem_euclid(90_000) == 0
+}
+
 /// The notes, still without IDs, for a sheet's texts and text boxes, in file order: texts first,
 /// then boxes. Each text becomes one note, or one note per line when it is split (see
 /// [`Frame::place`]). At most `room` notes are returned; a line past them, or one reaching past

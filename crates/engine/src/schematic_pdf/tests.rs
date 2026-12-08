@@ -556,9 +556,9 @@ fn repeated_definition_has_two_destinations_and_reproducible_bytes() {
     let parent = records.iter().find(|r| r.definition == right.id()).unwrap().id;
     let id = (1..).map(uuid::Uuid::from_u128).find(|id| records.iter().all(|r| r.id != *id)).unwrap();
     records.push(crate::instances::SheetOccurrence { id, parent: Some(parent), parent_slot: Some(1), ..shared_occurrence.clone() });
-    let bytes = export_occurrences(&project, &records).unwrap();
+    let bytes = export_occurrences(&project, &records, PrintStyle::Monochrome).unwrap();
     records.reverse();
-    assert_eq!(bytes, export_occurrences(&project, &records).unwrap());
+    assert_eq!(bytes, export_occurrences(&project, &records, PrintStyle::Monochrome).unwrap());
     let objects = objects(&bytes);
     let pages = kids(&objects);
     assert_eq!(pages.len(), 6);
@@ -598,7 +598,7 @@ fn hierarchy_export_refuses_an_incomplete_document() {
     let root = records.iter_mut().find(|r| r.definition == root.id()).unwrap();
     root.parent = Some(leaf);
     root.parent_slot = Some(1);
-    assert_eq!(export_occurrences(&project, &records), Err(PdfError::InvalidHierarchy));
+    assert_eq!(export_occurrences(&project, &records, PrintStyle::Monochrome), Err(PdfError::InvalidHierarchy));
     let mut active = project.for_sheet(shared).unwrap();
     active.sheet_mut().page = None;
     assert_eq!(export_project(&active), Err(PdfError::MissingPaper));
@@ -981,10 +981,82 @@ fn lettering_on_a_solid_fill_prints_white() {
     let clips: Vec<_> = ink.split("re W n\n").collect();
     assert_eq!(clips.len(), 4, "paper, Solid rectangle, and covering Background clips: {ink}");
     let base = clips[1];
-    assert!(base.find("1 g B 0 g").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
+    assert!(base.find("B\nQ\n").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
     assert!(!base.contains("1 g 1 G"), "{ink}");
-    assert!(clips[2].starts_with("1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
+    assert!(clips[2].starts_with("q\n1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
     assert!(clips[3].starts_with("BT\n"), "black lettering across the covering Background: {ink}");
+}
+
+/// Both entry points stay monochrome by default. Colour adds only print-ink selections to
+/// the command-built drawing; extracted content and drawing coordinates must stay identical.
+#[test]
+fn print_styles_change_ink_not_the_drawing() {
+    let (session, target) = fixture();
+    let project = session.project().unwrap();
+    let mono = export_with_style(project, target, PrintStyle::Monochrome).unwrap();
+    let colour = export_with_style(project, target, PrintStyle::Color).unwrap();
+    assert_eq!(export(project, target).unwrap(), mono);
+    assert_eq!(export_project(project).unwrap(), export_project_with_style(project, PrintStyle::Monochrome).unwrap());
+    let mono = objects(&mono);
+    let colour = objects(&colour);
+    let ink_change = |line: &str| line.ends_with(" RG") || line.ends_with(" rg");
+    assert!(mono[3].lines().all(|line| !ink_change(line)));
+    let inks: Vec<_> = colour[3].lines().filter(|line| ink_change(line)).collect();
+    assert_eq!(inks.len(), 6);
+    assert_eq!(inks.iter().map(|line| line.rsplit_once(' ').unwrap().0).collect::<std::collections::BTreeSet<_>>().len(), 3);
+    // Compare the stream bodies: the `/Length` headers differ by exactly the added ink lines.
+    let body = |object: &str| object.split_once("\nstream\n").unwrap().1.to_owned();
+    let (mono_body, colour_body) = (body(mono[3]), body(colour[3]));
+    assert!(mono_body.lines().eq(colour_body.lines().filter(|line| !ink_change(line))));
+    let length = |object: &str| -> usize { object.split_once("/Length ").unwrap().1.split_once(' ').unwrap().0.parse().unwrap() };
+    assert_eq!(length(colour[3]) - length(mono[3]), inks.iter().map(|line| line.len() + 1).sum::<usize>());
+    assert_eq!(extract(&mono, 3), extract(&colour, 3));
+}
+
+/// A white knockout scopes its paper fill around the path, preserving both the coloured
+/// outline and the ink used by the next text object.
+#[test]
+fn paper_fill_does_not_leak_into_the_next_object() {
+    let mut page = pdf::Page::new([80., 60.]);
+    page.set_ink([255, 0, 0]);
+    page.path([[1., 2.], [3., 2.], [3., 4.]], 1., true, Fill::Background);
+    page.text([5., 7.], 2., 0., TextAlign::Start, "After").unwrap();
+    let data = page.finish().unwrap();
+    let objects = objects(&data);
+    let content = objects[3];
+    assert!(content.contains("1.00000 0.00000 0.00000 RG\n1.00000 0.00000 0.00000 rg\nq\n1 g\n1.00000 w\n"));
+    assert!(content.contains("h\nB\nQ\nBT\n"));
+    assert_eq!(extract(&objects, 3).trim_end(), "After");
+}
+
+/// White knockout lettering over a Solid fill scopes its paper-white ink so colour print
+/// mode restores the active symbol ink rather than leaking black into later text or paths.
+#[test]
+fn white_knockout_lettering_preserves_color_ink() {
+    use crate::{library_graphics::Geometry, schematic::Shape};
+    let (session, target) = fixture();
+    let sheet = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = sheet.symbols()[0].clone();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let text = |x_nm, label: &str| {
+        Shape::Graphic(Graphic {
+            geometry: Geometry::Text { at: point(x_nm, 0), text: label.into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        })
+    };
+    let solid =
+        Shape::Graphic(Graphic { geometry: Geometry::Circle { center: point(0, 0), radius_nm: 2_540_000 }, stroke_nm: 100_000, fill: Fill::Solid });
+    let mut page = Drawing::new(sheet.page().unwrap());
+    page.pdf.set_ink(SYMBOL_INK);
+    draw_shapes(&mut page, &symbol, vec![solid, text(0, "IN"), text(5_080_000, "OUT")], &mut [0; 2]).unwrap();
+    let ink = page.pdf.ink();
+    assert!(ink.contains("q\n1 g 1 G\nBT\n"), "{ink}");
+    assert!(ink.contains("ET\nQ\nBT\n"), "{ink}");
+    assert!(!ink.contains("0 g 0 G"), "{ink}");
+    let data = page.pdf.finish().unwrap();
+    let objects = objects(&data);
+    assert_eq!(extract(&objects, 3).trim_end(), "IN\nOUT");
 }
 
 /// Each sheet pin draws its stub into the box from the edge it sits on, and its name past the
