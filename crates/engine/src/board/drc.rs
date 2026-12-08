@@ -1264,12 +1264,22 @@ pub(super) struct Outline {
 pub(super) struct OutlineEdge {
     drawing: Uuid,
     closed: bool,
-    start: Point,
-    end: Point,
+    pub(super) start: Point,
+    pub(super) end: Point,
     arc: Option<ArcEdge>,
 }
 
 impl OutlineEdge {
+    /// Whether a circular-arc edge enters the open interior of the axis-aligned box
+    /// `[min x, min y, max x, max y]`, by the exact sharp-core test DRC applies to rectangular
+    /// copper: tangency and boundary contact do not count. `None` for a straight edge.
+    pub(super) fn arc_enters_box(&self, area: [i64; 4]) -> Option<bool> {
+        let arc = self.arc?;
+        let corner = |x_nm, y_nm| Point { x_nm, y_nm };
+        let core = [corner(area[0], area[1]), corner(area[2], area[1]), corner(area[2], area[3]), corner(area[0], area[3])];
+        Some(Contour::quadrilateral(core).penetrates_arc(arc))
+    }
+
     /// Measure the shared gap to this straight or circular-arc edge and distinguish interior
     /// penetration from boundary contact.
     fn measure(&self, contour: &Contour) -> (f64, bool) {
@@ -1430,8 +1440,10 @@ impl Outline {
         self.cutout_error.is_none() && outline_anchors(contour).all(|point| self.on_board(point))
     }
 
-    /// Even-odd parity of the boundary-meeting components containing `point`.
-    fn on_board(&self, point: Point) -> bool {
+    /// Even-odd parity of the boundary-meeting components containing `point`: whether it is on
+    /// the board as DRC and fabrication see it. Only closed drawings count, so open outline paths
+    /// never change the answer; with no closed drawing nothing is on the board.
+    pub(super) fn on_board(&self, point: Point) -> bool {
         let mut seen = vec![false; self.component_count];
         let mut around = 0usize;
         for (polygon, &comp) in self.polygons.iter().zip(&self.component) {
