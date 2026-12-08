@@ -4115,6 +4115,9 @@
           "layers": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
             "maxItems": 64,
@@ -15711,6 +15714,9 @@
           "layers": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
             "maxItems": 64,

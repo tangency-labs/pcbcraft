@@ -483,7 +483,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
             Self::ZoneLayers => {
-                json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_LAYERS,"uniqueItems":true,"items":Self::DrawingId.schema()})
+                json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_LAYERS,"uniqueItems":true,"items":non_nil_uuid_schema()})
             }
             Self::FillRegion => {
                 let coordinate = Self::Coordinate.schema();
