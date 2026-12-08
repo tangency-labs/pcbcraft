@@ -2023,8 +2023,9 @@ mod tests {
         preferences.select_canvas_scheme("realistic").unwrap();
         assert_eq!(preferences.resolved_canvas_scheme(false).id, "realistic");
         preferences.select_canvas_scheme(canvas_scheme::FOLLOW).unwrap();
-        preferences.select_theme("high-contrast").unwrap();
-        assert_eq!(preferences.resolved_canvas_scheme(true), canvas_scheme::classic());
+        // Every built-in theme has a scheme; an imported one falls back to its base's.
+        preferences.import_theme(BENCH).unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(false), canvas_scheme::light());
     }
 
     /// A file kept after its Preferences window closed is not used, and one that would replace
