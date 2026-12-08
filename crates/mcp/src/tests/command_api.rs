@@ -39,7 +39,7 @@ fn legacy_backend_refuses_pins_without_dispatching_and_still_executes_unpinned()
 fn a_version_two_api_refuses_mismatches_and_warns_on_deprecated_use() {
     let mut fixture = Server::new(Box::new(Headless::with_command_api(2, FIXTURE)));
     let list = call(&mut fixture, "list_commands", json!({"filter": "project.new"}));
-    assert_eq!(list["structuredContent"]["command_api_version"], 3);
+    assert_eq!(list["structuredContent"]["command_api_version"], 2);
     let command = body(&call(&mut fixture, "describe_command", json!({"command": "project.new"})));
     assert_eq!(body(&list), json!([command]));
     let param = &command["params"]["properties"]["create_board"];
@@ -49,12 +49,12 @@ fn a_version_two_api_refuses_mismatches_and_warns_on_deprecated_use() {
     let execute = |fixture: &mut Server, version| {
         call(fixture, "execute", json!({"command": "project.new", "params": {"create_board": true}, "version": version}))
     };
-    for stated in [1, 2, 4, u64::MAX] {
+    for stated in [1, 3, u64::MAX] {
         let refused = execute(&mut fixture, stated);
         let error = &refused["structuredContent"]["error"];
         assert_eq!(refused["isError"], true);
         assert_eq!(error["code"], "version_mismatch");
-        assert_eq!(error["details"], json!({"command": "project.new", "stated_version": stated, "current_version": 3}));
+        assert_eq!(error["details"], json!({"command": "project.new", "stated_version": stated, "current_version": 2}));
         assert_eq!(refused["content"][0]["text"], error["message"]);
         assert!(refused["structuredContent"].get("warnings").is_none());
         assert!(body(&call(&mut fixture, "inspect_project", json!({})))["project"].is_null());
@@ -92,7 +92,7 @@ fn structured_content_carries_the_payload_of_the_first_text_part() {
     let structured = &listed["structuredContent"];
     assert_eq!(structured["commands"], body(&listed));
     assert_eq!(structured["commands"][0]["id"], "project.new");
-    assert_eq!((&structured["command_api_version"], &structured["scope"]), (&json!(3), &json!("edit")));
+    assert_eq!((&structured["command_api_version"], &structured["scope"]), (&json!(2), &json!("edit")));
     let about: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
     assert!(about.get("commands").is_none(), "{about}");
 
