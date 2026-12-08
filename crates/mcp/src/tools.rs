@@ -1,12 +1,15 @@
 //! MCP tool definitions and dispatch. Every tool wraps an engine or window command, or an inspection.
 
-use pcbcraft_engine::{SessionScope, command_api::catalog_revision, error_codes::ErrorCode};
+use pcbcraft_engine::{SessionScope, error_codes::ErrorCode};
 use serde_json::{Value, json};
 
 use crate::{
     Failure,
-    backend::{Backend, is_window_command, needs_live_editor},
+    backend::{Backend, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
 };
+
+/// Most command IDs accepted in one `describe_commands` call.
+pub const MAX_DESCRIBE_COMMANDS: usize = 64;
 
 /// What a tool may do, for the client's approval prompts (MCP tool annotations). Clients that
 /// auto-approve on these hints must not be told less than the truth.
@@ -35,8 +38,8 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command. `filter` keeps those whose id or summary contains it. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
-            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}}),
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` keeps those whose id or summary contains it. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have.",
+            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}}),
             &[],
             Effect::ReadOnly,
         ),
@@ -46,6 +49,14 @@ pub fn tool_definitions() -> Vec<Value> {
             "One command's summary and parameters. A command this session refuses with `out_of_scope` carries `\"allowed\": false`.",
             json!({"command": {"type": "string"}}),
             &["command"],
+            Effect::ReadOnly,
+        ),
+        tool(
+            "describe_commands",
+            "Describe commands",
+            "Full summaries and parameters for up to 64 commands in one call (use smaller batches when the client caps tool output size), returned in the requested order. A command this session refuses with `out_of_scope` carries `\"allowed\": false`. Unknown or unavailable IDs return per-entry errors without failing unrelated valid IDs. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
+            json!({"commands": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_DESCRIBE_COMMANDS}}),
+            &["commands"],
             Effect::ReadOnly,
         ),
         tool(
@@ -72,7 +83,14 @@ pub fn tool_definitions() -> Vec<Value> {
             &["source", "expected_revision"],
             Effect::ReadOnly,
         ),
-        tool("inspect_project", "Inspect the project", "The open project and whether undo and redo can run.", json!({}), &[], Effect::ReadOnly),
+        tool(
+            "inspect_project",
+            "Inspect the project",
+            "The open project and whether undo and redo can run. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`.",
+            json!({"board_view": {"type": "string", "enum": pcbcraft_engine::board::projection::BoardProjection::NAMES, "default": "compatibility"}}),
+            &[],
+            Effect::ReadOnly,
+        ),
         tool(
             "inspect_editor",
             "Inspect the editor",
@@ -97,6 +115,7 @@ pub(crate) fn check_arguments(name: &str, args: &Value) -> Result<(), String> {
             "object" => value.is_object(),
             "boolean" => value.is_boolean(),
             "integer" => value.is_i64() || value.is_u64(),
+            "array" => value.is_array(),
             _ => false,
         };
         if !fits {
@@ -104,6 +123,9 @@ pub(crate) fn check_arguments(name: &str, args: &Value) -> Result<(), String> {
         }
         if name == "execute" && key == "version" && value.as_u64().is_none_or(|version| version == 0) {
             return Err("`version` must be a positive integer".into());
+        }
+        if name == "describe_commands" && key == "commands" {
+            parse_command_ids(value)?;
         }
     }
     for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -119,12 +141,13 @@ fn text(value: &Value) -> Value {
 }
 
 /// The command list as clients have always read it, followed by the command API version, the
-/// revision of the whole unfiltered catalog `all`, the optional features this build offers and
+/// revision of the whole unfiltered catalog, the optional features this build offers and
 /// the session scope when the backend has one. The structured result carries the same metadata
 /// with the listed commands under `commands`, so a client that reads only `structuredContent`
 /// still sees the requested list (#860).
-fn listing(commands: Value, all: &[Value], mut about: Value, scope: Option<SessionScope>) -> Value {
-    about["catalog_revision"] = Value::String(catalog_revision(all));
+fn listing(commands: Value, catalog: &Catalog, scope: Option<SessionScope>) -> Value {
+    let mut about = catalog.metadata().clone();
+    about["catalog_revision"] = Value::String(catalog.revision().to_owned());
     if let Some(scope) = scope {
         about["scope"] = json!(scope.as_str());
     }
@@ -176,15 +199,41 @@ pub(crate) fn failure(failure: &Failure) -> Value {
     })
 }
 
+/// Validate a bounded, non-empty array of command ID strings for `describe_commands`.
+fn parse_command_ids(value: &Value) -> Result<Vec<&str>, String> {
+    let Some(items) = value.as_array() else {
+        return Err("`commands` must be of type array".into());
+    };
+    if items.is_empty() {
+        return Err("`commands` must contain at least one command ID".into());
+    }
+    if items.len() > MAX_DESCRIBE_COMMANDS {
+        return Err(format!("`commands` accepts at most {MAX_DESCRIBE_COMMANDS} command IDs"));
+    }
+    items.iter().map(|item| item.as_str().ok_or_else(|| "every entry in `commands` must be a string".to_owned())).collect()
+}
+
+/// Why a command ID absent from the backend's catalog could not be described.
+fn missing_command(backend: &dyn Backend, id: &str) -> Failure {
+    if is_window_command(id) && !backend.has_live_editor() {
+        needs_live_editor(&format!("`{id}`"))
+    } else if pcbcraft_engine::headless_only(id) && backend.has_live_editor() {
+        headless_only_refusal(id)
+    } else {
+        Failure::new(ErrorCode::UnknownCommand, format!("unknown command `{id}`"))
+    }
+}
+
 /// Describe a command from the backend's own discovery, so a live editor's window commands are
 /// described too. The first text part contains the catalog descriptor, with `"allowed": false`
 /// when the session refuses the command. A scoped session sends scope as a second text part
 /// and puts the same descriptor under `command` beside `scope` in the structured result (#860).
 /// An unscoped session sends the descriptor as text. A missing window command in a headless
-/// session reports that it needs the live editor. Other missing IDs report `unknown_command`.
+/// session reports that it needs the live editor, a headless-only command in a live editor
+/// reports `unavailable`, and other missing IDs report `unknown_command`.
 fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failure> {
-    let commands = backend.call("engine.commands", json!({}))?;
-    match commands.as_array().into_iter().flatten().find(|command| command["id"] == id) {
+    let catalog = backend.catalog()?;
+    match catalog.get(id) {
         Some(command) => Ok(match backend.scope() {
             Some(scope) => {
                 let mut command = command.clone();
@@ -197,9 +246,73 @@ fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failur
             }
             None => text(command),
         }),
-        None if is_window_command(id) && !backend.has_live_editor() => Err(needs_live_editor(&format!("`{id}`"))),
-        None => Err(Failure::new(ErrorCode::UnknownCommand, format!("unknown command `{id}`"))),
+        None => Err(missing_command(backend, id)),
     }
+}
+
+/// Describe several commands in one round trip against a single fetch of the backend's catalog.
+/// Results stay in the requested order: found commands carry the same descriptor and optional
+/// `"allowed": false` annotation as [`describe_command`], while missing or unavailable IDs carry
+/// a per-entry `{"id", "error"}` matching [`describe_command`]'s refusal without failing valid
+/// entries. The second text part and `structuredContent` carry the catalog API metadata and
+/// optional session scope, as `list_commands` does.
+fn describe_commands(backend: &mut dyn Backend, args: &Value) -> Result<Value, Failure> {
+    let ids = parse_command_ids(&args["commands"]).map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
+    let catalog = backend.catalog()?;
+    let scope = backend.scope();
+    let described: Vec<Value> = ids
+        .into_iter()
+        .map(|id| match catalog.get(id) {
+            Some(command) => {
+                let mut command = command.clone();
+                mark_refused(&mut command, scope);
+                command
+            }
+            None => json!({"id": id, "error": missing_command(backend, id).to_json()}),
+        })
+        .collect();
+    Ok(listing(Value::Array(described), &catalog, scope))
+}
+
+/// The `list_commands` reply to a client whose `if_none_match` names the current catalog
+/// revision: only `{"unchanged": true, "catalog_revision": ...}`, plus the session `scope` when
+/// the backend has one, so the client can confirm its list was taken under the same scope, whose
+/// `"allowed": false` marks it carries. No command entry is sent again.
+fn unchanged(catalog: &Catalog, scope: Option<SessionScope>) -> Value {
+    let mut about = json!({"unchanged": true, "catalog_revision": catalog.revision()});
+    if let Some(scope) = scope {
+        about["scope"] = json!(scope.as_str());
+    }
+    json!({"content": [{"type": "text", "text": about.to_string()}], "structuredContent": about})
+}
+
+/// `list_commands`: the unchanged reply when `if_none_match` names the current revision, else
+/// the filtered list with its metadata, exactly as without `if_none_match`.
+fn list_commands(backend: &mut dyn Backend, args: &Value) -> Result<Value, Failure> {
+    let catalog = backend.catalog()?;
+    let scope = backend.scope();
+    if args["if_none_match"].as_str() == Some(catalog.revision()) {
+        return Ok(unchanged(&catalog, scope));
+    }
+    let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
+    let keeps = |c: &&Value| {
+        let field = |key: &str| c[key].as_str().unwrap_or_default().to_lowercase();
+        field("id").contains(&filter) || field("summary").contains(&filter)
+    };
+    let detail = args["detail"].as_bool().unwrap_or(true);
+    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
+    let listed = catalog
+        .commands()
+        .iter()
+        .filter(keeps)
+        .map(|command| {
+            let mut command = if detail { command.clone() } else { brief(command) };
+            mark_refused(&mut command, scope);
+            command
+        })
+        .filter(|command| !allowed_only || command["allowed"] != false)
+        .collect();
+    Ok(listing(Value::Array(listed), &catalog, scope))
 }
 
 /// A `ui.screenshot` result as MCP image content followed by what the picture shows, which is
@@ -240,44 +353,24 @@ fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
     }
 }
 
-/// Run a tool whose arguments have been checked. `list_commands` and `describe_command` mark
-/// commands the session's scope refuses, and `allowed_only` drops them from the list.
+/// Run a tool whose arguments have been checked. `list_commands`, `describe_command` and
+/// `describe_commands` read the backend's [`Catalog`] and mark commands the session's scope
+/// refuses, and `allowed_only` drops them from the list.
 pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
     let result = match name {
         "list_commands" => {
-            return match backend.command_catalog() {
-                Ok((all, metadata)) => {
-                    let all = all.as_array().cloned().unwrap_or_default();
-                    let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
-                    let keeps = |c: &&Value| {
-                        let field = |key: &str| c[key].as_str().unwrap_or_default().to_lowercase();
-                        field("id").contains(&filter) || field("summary").contains(&filter)
-                    };
-                    let detail = args["detail"].as_bool().unwrap_or(true);
-                    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
-                    let scope = backend.scope();
-                    let listed = all
-                        .iter()
-                        .filter(keeps)
-                        .map(|command| {
-                            let mut command = if detail { command.clone() } else { brief(command) };
-                            mark_refused(&mut command, scope);
-                            command
-                        })
-                        .filter(|command| !allowed_only || command["allowed"] != false)
-                        .collect();
-                    listing(Value::Array(listed), &all, metadata, scope)
-                }
-                Err(message) => failure(&message),
-            };
+            return list_commands(backend, args).unwrap_or_else(|error| failure(&error));
         }
         "describe_command" => {
             return describe_command(backend, args["command"].as_str().unwrap_or_default()).unwrap_or_else(|error| failure(&error));
         }
+        "describe_commands" => {
+            return describe_commands(backend, args).unwrap_or_else(|error| failure(&error));
+        }
         "execute" => return execute(backend, args),
         "cross_probe" => backend.call("project.cross_probe", args.clone()),
         "resolve_counterparts" => backend.call("project.resolve_counterparts", args.clone()),
-        "inspect_project" => backend.call("project.inspect", json!({})),
+        "inspect_project" => backend.call("project.inspect", args.clone()),
         "inspect_editor" => backend.call("editor.inspect", json!({})),
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`"))),
     };

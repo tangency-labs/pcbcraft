@@ -508,7 +508,7 @@ fn saved_board(s: &Session) -> (crate::persistence::Documents, String, Value) {
 }
 
 /// A zone takes several copper layers through `layers` (#1062): they are stored once, in
-/// ascending UUID order, under board format 69, and returning to one layer restores the exact
+/// ascending UUID order, under board format 70, and returning to one layer restores the exact
 /// single-layer bytes. Each edit is one undo step and inspection always lists `layers`.
 #[test]
 fn multi_layer_zones_store_a_layer_list_and_one_layer_keeps_its_bytes() {
@@ -535,7 +535,7 @@ fn multi_layer_zones_store_a_layer_list_and_one_layer_keeps_its_bytes() {
     assert_eq!(s.revision(), revision + 1);
     assert_eq!(s.project().unwrap().board.zones[0].layers, sorted);
     let (both, _, board) = saved_board(&s);
-    assert_eq!(board["format"], "pcbcraft-board/69");
+    assert_eq!(board["format"], "pcbcraft-board/70");
     assert_eq!(board["zones"][0]["layers"], json!(sorted));
     assert!(board["zones"][0].get("layer").is_none());
     assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
@@ -626,8 +626,9 @@ fn rejected_zone_layer_lists_preserve_everything() {
     }
 }
 
-/// Stored layer lists are canonical: format 69 needs one, earlier formats refuse one, and a
-/// list must hold two or more distinct ascending copper layers, never alongside `layer`.
+/// Stored layer lists are canonical: format 70 needs one, earlier formats and the undefined
+/// format 69 refuse one, and a list must hold two or more distinct ascending copper layers,
+/// never alongside `layer`.
 #[test]
 fn stored_zone_layer_lists_are_canonical() {
     let mut s = fixture();
@@ -652,7 +653,7 @@ fn stored_zone_layer_lists_are_canonical() {
     // A stored board, its documents, and the edit that should make decoding refuse it.
     type Refusal<'a> = (&'a Value, &'a crate::persistence::Documents, Box<dyn Fn(&mut Value)>);
     let refused: [Refusal; 7] = [
-        (&plain_board, &plain, Box::new(|b: &mut Value| b["format"] = json!("pcbcraft-board/69"))),
+        (&plain_board, &plain, Box::new(|b: &mut Value| b["format"] = json!("pcbcraft-board/70"))),
         (&multi_board, &multi, Box::new(move |b: &mut Value| b["format"] = format.clone())),
         (&multi_board, &multi, Box::new(|b: &mut Value| b["zones"][0]["layers"] = json!([b["zones"][0]["layers"][0]]))),
         (&multi_board, &multi, {
@@ -666,6 +667,9 @@ fn stored_zone_layer_lists_are_canonical() {
     for (index, (board, docs, change)) in refused.into_iter().enumerate() {
         assert!(decode(docs, board, change.as_ref()).is_err(), "case {index}");
     }
+    let undefined = decode(&multi, &multi_board, &|b: &mut Value| b["format"] = json!("pcbcraft-board/69"));
+    let error = undefined.unwrap_err();
+    assert!(!error.contains("newer"), "format 69 is undefined here, not newer: {error}");
 }
 
 /// Whether a command's published top-level `required`, `oneOf` and `not` accept `params`.

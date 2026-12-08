@@ -161,10 +161,13 @@ promise a maximum duration for an individual native kernel operation.
 
 **Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` write the
 current fill, the same material DRC checks, into the copper Gerber file of each
-layer the zone is on. Export never pours copper itself. While the fill for the current
-board is still being calculated, or after **Remove pours**, it is refused with a
-message naming **Pour copper**; it is also refused when the fill failed or a
-zone has no fill because its net is not active. A zone whose fill completed
+layer the zone is on. Export never pours copper itself in an edit session: while the fill for the
+current board is still being calculated it is refused with a message naming
+**Pour copper**. A `--read-only` MCP session, which cannot pour copper, has
+`pcb.export_fabrication` pour a fill that has not been calculated in memory
+first, like `pcb.check_design`, without changing the revision, Undo history or
+project files. Both refuse after **Remove pours**, when the
+fill failed, or when a zone has no fill because its net is not active. A zone whose fill completed
 without keeping any island, for example because **Remove unconnected islands**
 removed them all, writes no copper and does not block the export.
 
@@ -318,10 +321,11 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 ## Storage and limits
 
 Current board files use [format 59](../formats/native-project-storage.md#current-board-records),
-or format 69 when a zone has several copper layers. A one-layer zone stores
+or format 70 when a zone has several copper layers (71 when the board also has
+length-matching groups). A one-layer zone stores
 `layer`; a zone on several layers stores `layers` instead, so projects whose
 zones each have one layer save with unchanged bytes. Releases that predate
-format 69 refuse such a board as newer.
+format 70 refuse such a board as newer.
 Each zone is one JSON line in UUID order and contains only authored intent,
 including whether to remove unconnected islands. Older boards load with that
 option off.
