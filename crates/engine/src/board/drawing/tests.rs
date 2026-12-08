@@ -415,7 +415,7 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
     let mut no_arc_clip = clip.clone();
     no_arc_clip["drawings"][0].as_object_mut().unwrap().remove("arcs");
     let err = crate::board::clipboard::BoardFragment::from_text(&no_arc_clip.to_string()).unwrap_err().to_string();
-    assert!(err.contains("unsupported board clipboard format"), "{err}");
+    assert!(err.contains("does not match its circular copper arcs or curved drawings"), "{err}");
 
     s.apply(crate::board::clipboard::PASTE, &json!({"text":text,"x_nm":40_000_000,"y_nm":15_000_000,"rotation":90,"expected_revision":s.revision()}))
         .unwrap();
