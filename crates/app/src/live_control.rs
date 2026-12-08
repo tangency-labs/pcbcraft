@@ -558,7 +558,7 @@ impl PreparedRemoteEdit {
     fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
         match self {
             Self::Copper(edit) => edit.created_report(),
-            Self::Footprint(_) => None,
+            Self::Footprint(_) | Self::MatchingGroup(_) => None,
         }
     }
 
