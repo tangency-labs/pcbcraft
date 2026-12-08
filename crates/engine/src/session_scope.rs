@@ -117,12 +117,14 @@ pub fn is_read_command(id: &str) -> bool {
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
+            | nets::FIND_CLASS_CANDIDATES
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
             | crate::net_labels::bus::INSPECT
             | nets::INSPECT_APPEARANCE
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
+            | board::matching_groups::INSPECT
             | part_instances::INSPECT_FIELDS
             | sources::LIST
             | sources::SEARCH
@@ -137,6 +139,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
+            | sources::PREPARE_MODEL_IMPORT
             | check::CHECK
             | sources::lifecycle::LOOKUP
             | sources::lifecycle::INSPECT

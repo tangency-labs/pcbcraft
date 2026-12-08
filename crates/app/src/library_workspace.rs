@@ -322,6 +322,9 @@ impl PcbApp {
         let source = self.views.active.library.as_ref().and_then(|s| s.source.as_deref());
         let project = self.views.active.library.as_ref().and_then(|s| s.project);
         let idle = !self.library_sources.busy() && !self.library_mutation_busy();
+        let can_import_model = idle && !crate::IN_BROWSER && !self.writable_libraries().is_empty();
+        // An unconfirmed import turns the tool into its explicit verify action.
+        let verify_model = self.library_editors.publisher.unconfirmed() == Some(0);
         // A source tool that cannot act names why in its tooltip and accessible name.
         let [refresh, relocate, remove, delete] =
             [Action::Refresh, Action::Relocate, Action::Remove, Action::Delete].map(|action| self.source_action_refusal(action, source));
@@ -333,7 +336,7 @@ impl PcbApp {
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Add),
                 "Add library",
                 "Add library",
-                idle && self.library_sources.can_add(&self.session),
+                idle && self.library_sources.can_add(),
             ),
             (
                 Action::Refresh,
@@ -448,6 +451,12 @@ impl PcbApp {
                                 ("Symbol", ToolIcon::Symbol, "New symbol", true),
                                 ("Footprint", ToolIcon::Footprint, "New footprint", true),
                                 ("Generic part", ToolIcon::Bom, "New generic part", true),
+                                (
+                                    "3D model",
+                                    ToolIcon::Shared("box"),
+                                    if verify_model { "Verify unconfirmed 3D model import" } else { "Import 3D model…" },
+                                    can_import_model,
+                                ),
                             ],
                         ),
                         (
@@ -540,6 +549,10 @@ impl PcbApp {
                     pcbcraft_engine::authoring::Kind::Footprint
                 }),
                 (0, 3) => self.message = self.new_part_document(ui.ctx(), None).map(|_| ()).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                (0, 4) if self.library_editors.publisher.unconfirmed() == Some(0) => self.message = self.verify_model_import(ui.ctx()).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                (0, 4) => self.message = self.pick_model_import(ui.ctx()).err(),
                 (1, copy @ (0 | 1)) => self.message = self.edit_catalog_selection(ui.ctx(), copy == 1).err(),
                 (1, tool @ (2..=4)) => {
                     // Each tool deletes only its own kind, even if its enabled state were wrong.
@@ -1107,7 +1120,7 @@ impl PcbApp {
                         state.part_document = None;
                     }
                     if open {
-                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts")] {
+                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts"), (5, "3D models")] {
                             if counts[kind] == 0 {
                                 continue;
                             }
@@ -1597,7 +1610,8 @@ fn kind_slug(kind: usize) -> (&'static str, ToolIcon) {
         1 => ("symbol", ToolIcon::Symbol),
         2 => ("footprint", ToolIcon::Footprint),
         3 => ("part", ToolIcon::Bom),
-        _ => ("orderable", ToolIcon::Shared("library")),
+        4 => ("orderable", ToolIcon::Shared("library")),
+        _ => ("model", ToolIcon::Shared("box")),
     }
 }
 
@@ -1608,7 +1622,8 @@ fn kind_index(kind: Kind) -> usize {
         Kind::Footprint => 2,
         Kind::Part => 3,
         Kind::ManufacturerPart => 4,
-        Kind::Category | Kind::Model => 0,
+        Kind::Model => 5,
+        Kind::Category => 0,
     }
 }
 /// User-facing names follow #315 without renaming persisted records or commands.
@@ -1636,7 +1651,7 @@ struct TreeRow {
 #[derive(Clone, Debug, Default)]
 struct TreeCache {
     identity: Option<Arc<()>>,
-    counts: BTreeMap<String, [usize; 5]>,
+    counts: BTreeMap<String, [usize; 6]>,
     rows: BTreeMap<(String, usize), Arc<[TreeRow]>>,
 }
 impl TreeCache {
@@ -1648,7 +1663,7 @@ impl TreeCache {
         }
     }
     /// Identity counts per kind for `source`, as [`latest_counts`] computes them.
-    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 5] {
+    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 6] {
         self.sync(catalog);
         *self.counts.entry(source.to_owned()).or_insert_with(|| latest_counts(catalog.source_items(source)))
     }
@@ -1675,9 +1690,9 @@ impl TreeCache {
 const TREE_ITEM_LIMIT: usize = 500;
 
 /// How many identities of each kind `items` holds, counting each identity once whatever its
-/// revisions, indexed like [`kind_index`] (index 0 collects categories and models).
-fn latest_counts(items: &[Item]) -> [usize; 5] {
-    let mut counts = [0; 5];
+/// revisions, indexed like [`kind_index`] (index 0 collects categories).
+fn latest_counts(items: &[Item]) -> [usize; 6] {
+    let mut counts = [0; 6];
     for item in latest_items(items) {
         counts[kind_index(item.key.kind)] += 1;
     }
