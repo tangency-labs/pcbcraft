@@ -212,6 +212,9 @@ pub enum Kind {
     ZoneNetUnavailable,
     /// Minimum-area removal detached pads from a filled island.
     ZoneDisconnected,
+    /// A thermal-relief pad reaches its zone's fill with fewer spokes than the required
+    /// minimum. Its copper still joins the zone; the message gives both counts.
+    ThermalSpokes,
     /// Current zone geometry could not be calculated or validated completely.
     ZoneFillUnavailable,
     /// Retained zone fill that fabrication export cannot write as Gerber regions.
@@ -558,6 +561,7 @@ impl BoardView<'_> {
             let kind = match problem.kind {
                 ProblemKind::NetUnavailable => Kind::ZoneNetUnavailable,
                 ProblemKind::RemovedIslandPads => Kind::ZoneDisconnected,
+                ProblemKind::ThermalSpokes => Kind::ThermalSpokes,
                 ProblemKind::Unavailable => Kind::ZoneFillUnavailable,
                 ProblemKind::Clearance => Kind::Clearance,
                 ProblemKind::BoardEdge => Kind::EdgeClearance,
@@ -1178,8 +1182,8 @@ pub(super) struct Outline {
 pub(super) struct OutlineEdge {
     drawing: Uuid,
     closed: bool,
-    start: Point,
-    end: Point,
+    pub(super) start: Point,
+    pub(super) end: Point,
 }
 
 impl OutlineEdge {
@@ -1333,8 +1337,10 @@ impl Outline {
         self.cutout_error.is_none() && outline_anchors(contour).all(|point| self.on_board(point))
     }
 
-    /// Even-odd parity of the boundary-meeting components containing `point`.
-    fn on_board(&self, point: Point) -> bool {
+    /// Even-odd parity of the boundary-meeting components containing `point`: whether it is on
+    /// the board as DRC and fabrication see it. Only closed drawings count, so open outline paths
+    /// never change the answer; with no closed drawing nothing is on the board.
+    pub(super) fn on_board(&self, point: Point) -> bool {
         let mut seen = vec![false; self.component_count];
         let mut around = 0usize;
         for (polygon, &comp) in self.polygons.iter().zip(&self.component) {

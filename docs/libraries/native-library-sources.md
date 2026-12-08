@@ -156,9 +156,14 @@ native relative paths to UTF-8 file contents, validated with the same engine
 rules on both platforms. Press **A** in Schematic to use the existing Parts
 Catalog placement picker; Library browsing itself never places an item.
 
-The source loader accepts at most 32 registrations including the bundled libraries, 8,192 files per
-source, 1 MiB per file and 32 MiB of decoded UTF-8 content per source. Bundles are
-also bounded to 16 MiB before decoding. Folder reads reject symlinks, special
+The source loader accepts any number of registrations. Each source is bounded to 8,192
+files, 1 MiB per file and 32 MiB of decoded UTF-8 content. Bundles are
+also bounded to 16 MiB before decoding. All loaded sources together, built-in
+libraries included, may retain at most 1 GiB of that decoded content (32 full
+sources), in the catalog shared by the desktop app and headless sessions. A load
+or refresh that would pass it is refused before the catalog changes, with the
+replacement counted in place of the source it refreshes, so every loaded source
+stays searchable; remove a source to make room. Folder reads reject symlinks, special
 files and nested item directories. Other root files, such as a library's license
 text, are not treated as native item documents; retain those notices with the
 source and comply with the asset's redistribution terms when sharing it.
@@ -592,7 +597,8 @@ On desktop, **New → Library** creates a native library in a folder you choose 
 registers it after its manifest is durably written. Choose its name, portable
 library ID and license, then **Choose folder…**. Pick an existing empty folder to
 make it the library itself, or make a new folder in the picker. A folder that
-already contains anything is refused and nothing is written. If creation fails
+already contains anything is refused and nothing is written, and so is a new library
+when the saved library list or the 1 GiB catalog limit is already full. If creation fails
 partway, cleanup removes the files and folders it made, including a folder it
 created, so a chosen folder is usually left empty for another try. Cleanup is best
 effort: anything another program made or replaced meanwhile is kept, and the error
@@ -668,18 +674,20 @@ engine to read a path.
 | --- | --- |
 | `library.load_source` | `source` is a personal portable ID; `documents` maps supported relative paths to file text. Returns source inspection. |
 | `library.list_sources` | No parameters. Returns source identities, trusted `builtin` status, licenses, counts and file/conflict diagnostics. |
-| `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category` or `part`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
+| `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category`, `part`, `manufacturer_part` or `model`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
 | `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
+| `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record and its asset identity without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
 
 Part search also matches authored description and keyword text, but not link
 labels or URLs; see [descriptive metadata](part-schema.md#descriptive-metadata-and-search)
 for the normalization and bounds.
 
-Use `execute` with normal inspection enabled to receive these results;
-`inspect: false` intentionally returns only the unchanged project revision for
-these source commands. The focused headless `library.preview_pin_remap` query is
-an exception: it preserves its candidate/current-evidence report with `inspect:false`.
+With `inspect: false`, `library.load_source` and `library.remove_source` return
+only the unchanged project revision; the read commands (`library.list_sources`,
+`library.search`, `library.read_symbol`, `library.prepare_model_import` and the
+focused headless `library.preview_pin_remap` query with its candidate/current-evidence
+report) keep their results.
 The live `app.library_pin_remap` window command instead follows normal editor
 inspection suppression; use inspection to obtain its captured token/report.
 See [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering).
@@ -747,6 +755,69 @@ in read-only sessions and through live MCP, and keeps its reply with
 placed symbol or unavailable record gives `not_found`; a record with
 conflicting loaded copies gives `unavailable`.
 
+### Importing a 3D model
+
+`library.prepare_model_import` turns one STEP file into a
+[`pcbcraft-model/1`](../design/3d-model-records.md) record for a native library.
+It takes the destination `documents` (including `library.json`, as for
+`library.prepare_publication`), `metadata`, `step_base64`, and optional
+`base_revision` and `allow_older`. It writes nothing and accepts no path.
+
+| `metadata` field | Meaning |
+| --- | --- |
+| `name`, `license` | Required, as for other records |
+| `redistribution` | Required: `allowed`, `not_allowed` or `unknown`; there is no default |
+| `source` | Required provenance: `kind`, `reference`, `locator` |
+| `id` | Optional portable ID. Omitted, it is derived from `name` like a file name stem, and must be new to the library |
+| `up_axis` | Optional `z` (default) or `y` |
+| `origin_offset` | Optional `{x_nm, y_nm, z_nm}`, each within ±100,000,000 |
+
+- **File.** 1 byte to 8 MiB inline (about 10.7 MiB as base64). The whole
+  request, `documents` and the JSON envelope included, must fit the 16 MiB MCP
+  frame, so a large library can still get `request too large`; a model record allows 64 MiB, which the desktop imports from a path.
+  The STEP reader must accept every solid: a file it rejects, one with no
+  solid, or one with any refused solid is refused. Any refused solid is
+  reported first: the error counts them and names the first refused entity
+  and its geometry code. Only a file with no solid and no refused solid
+  reports that it contains no solid.
+- **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
+  for other publications, needs a `base_revision` no older than the latest
+  revision, or `allow_older`. Content identical to the latest revision is refused
+  as already published; older revisions are not compared.
+- **Result.** `address`, the record in `documents` under its generated path
+  (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
+  stem, and a taken name gets a `-N` suffix, so use the returned key rather
+  than building it from `name`),
+  `asset` with its `path` (`models/assets/<sha256>.step`), `sha256` and
+  `size_bytes`, and `saved: false`. The bytes are not echoed; the result is
+  kept with `inspect: false`.
+
+It runs in headless and read-only sessions. An open editor refuses it with
+`unavailable`, because reading STEP would block the editor.
+
+In the desktop app, **Parts Library › New › 3D model** opens a file picker and
+a form for the name, license, redistribution and source
+([how to](library-workspace.md#how-to-import-a-3d-model)). The form derives the
+ID from the name, so it imports new models only. A new revision, an explicit
+ID or an orientation needs the command itself: `id`, `up_axis` and
+`origin_offset` go inside `metadata`, while `base_revision` and `allow_older`
+are top-level parameters beside it. The form runs `app.library_import_model`, which imports a file by path and
+publishes it: `source` (a registered writable library, as for
+`app.library_publish`), `path` (an absolute `.step` or `.stp` file), the same
+`metadata`, and optional `base_revision` and `allow_older`. A worker thread reads
+at most 64 MiB + 1 byte, runs the same preparation, writes the asset and then
+the record, and refreshes the catalog, so `library.search` with `kind: "model"`
+lists the model. The outcome is reported in `library_editors.notice`, and an
+uncertain write in `library_editors.publication.unconfirmed` (document `0`).
+While it is unconfirmed, `app.library_verify_model_import` (no parameters)
+verifies it: it writes or confirms that same captured revision, never another.
+In the desktop app, **New › 3D model** becomes **Verify unconfirmed 3D model
+import** for this, and **Review edits** in the close prompt runs it too when no
+part or library document is unsaved. Importing the captured request again (same
+`source`, `metadata` and file contents) is a retry and also verifies it. Any
+other import is refused with nothing written, and runs as asked once the
+capture is verified. Headless MCP answers `needs_live_editor`.
+
 ## Part definitions and categories
 
 The [native part example](../../examples/native-parts/README.md) exercises the same
@@ -788,8 +859,26 @@ and `placement: "here"`, `"beside"` or `"window"`. `inspect_editor` reports
 Type, query and selected exact key. `app.library_browse` changes those view-only
 choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable part.
 `app.library_source` uses the same source actions as the ribbon: `add`, `refresh`,
-`relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add/relocate/export open host pickers, and Delete retains
+`relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add and relocate open a host picker only when `path` is absent (below); export always opens one, and Delete retains
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
+
+On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
+the picker, so an agent can finish the step without a person. `new` with `path`
+also takes optional `name` (default: the folder name), `library_id` (default:
+derived from the name, as the form does) and `license` (default:
+`MIT OR Apache-2.0`). The command refuses a `name` or `library_id` longer than
+64 characters and a `license` longer than 128, the library manifest's own limits.
+It applies the form's ID rules and writes through the same create path as the
+New library folder picker: an empty folder (or a path that does not exist yet)
+becomes the library itself, with no subfolder, and a folder that already holds
+anything is refused with nothing written. `add` with `path` loads the library in
+that folder; an empty folder keeps the load error instead of opening **Create a
+library here**, so use `new` with `path` for it. `path` is limited to 4096 UTF-8
+bytes (the schema's `maxLength` counts characters, so it is only an upper bound):
+a longer `path` is refused when the command is admitted, and a longer folder from
+a picker is refused before it registers, because saved registrations keep at most
+4096 bytes. The library is
+registered when `inspect_editor` shows it as a source.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
 exact symbol/footprint/part/orderable, or switches to the open document when that
@@ -799,6 +888,9 @@ accepts `definition_revision` with `item` to select an older revision explicitly
 `source`, and optional `allow_older` or `copy`. A different destination library
 creates a new item identity; `copy: true` does the same within one library. These live commands share the GUI handlers.
 `app.library_copy` creates an independent copy of an open draft.
+`app.library_import_model` imports a STEP file by path into a writable source, and
+`app.library_verify_model_import` verifies an unconfirmed import
+(see [importing a 3D model](#importing-a-3d-model)).
 
 Headless or live MCP can call `library.prepare_publication` with the captured
 `item` envelope, transported destination `documents` (including `library.json`),
@@ -940,9 +1032,9 @@ edits unchanged; they are not a project validation policy.
 The expanded catalog starts at about 70% of the window and remembers resizing
 through its lower-right corner. Its result cache tracks source and filter changes,
 while the existing list renderer draws only visible rows. Search covers all
-loaded libraries, part names/IDs and manufacturer/MPN metadata. Native source
-bounds allow 32 registrations including built-ins, 8,192 files per source and
-32 MiB per source, with the existing 1 MiB per-file limit.
+loaded libraries, part names/IDs and manufacturer/MPN metadata. The number of native
+sources is not capped; each source keeps its bounds of 8,192 files and 32 MiB,
+with the existing 1 MiB per-file limit, within the 1 GiB total described above.
 
 Expanded Parts Catalog results use a dense table with Part, Default value and
 Library source columns, with the selected symbol and package details on the
