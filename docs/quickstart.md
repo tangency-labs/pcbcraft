@@ -989,7 +989,9 @@ stored value text until a real board update captures typed history.
 
 When a board has an accepted update baseline, the PCB canvas shows thin airwires
 between its mapped physical pads. **Layers → Ratsnest** hides or shows them for
-that view, and the status bar reports airwires and missing endpoints. Schematic
+that view, and the status bar reports airwires and missing endpoints. To hide only
+one net's airwires, such as GND on a poured board, use its eye in **View → Nets** or
+right-click its pad and choose **Hide ratsnest for GND**. Schematic
 changes affect those connections after a reviewed board update accepts them;
 footprint moves and rotations update the displayed geometry immediately. These
 lines show logical connections and do not establish routed copper or fabrication

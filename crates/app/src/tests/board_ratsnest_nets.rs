@@ -1,0 +1,248 @@
+//! Hiding one net's airwires is a per-view display choice keyed by the persistent net.
+use super::board_ratsnest::airwires;
+use super::*;
+use pcbcraft_engine::{
+    CONNECT_PINS, PLACE_FOOTPRINT, PLACE_SYMBOL,
+    board::update::INITIALIZE_BASELINE,
+    persistence::{Documents, encode_documents},
+    schematic::Point,
+};
+use uuid::Uuid;
+
+/// Four resistors on an accepted board, R1.1–R2.1 and R3.1–R4.1 joined on separate rows, open in
+/// PCB Layout: two persistent nets with one airwire each. Returns the symbol IDs in order.
+pub(crate) fn two_nets<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for (x_nm, y_nm) in [(0, 0), (10_000_000, 0), (0, 20_000_000), (10_000_000, 20_000_000)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":y_nm / 2,"expected_revision":revision}),
+        );
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    }
+    for (from, to) in [(0, 1), (2, 3)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[from],"terminal":"1"},"to":{"symbol":symbols[to],"terminal":"1"},"expected_revision":revision}),
+        );
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    (h, symbols)
+}
+
+/// Each accepted airwire's persistent net, accepted name and first pad center, resolved through
+/// the active view's copper presentation the way the canvas filter resolves them.
+pub(crate) fn ratsnest_nets(h: &mut Harness<'_, PcbApp>) -> Vec<(Uuid, String, Point)> {
+    let app = h.state_mut();
+    let project = app.session.snapshot().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let input = app.views.active.input(&app.session);
+    let connectivity = app.views.active.board.copper_connectivity(board, input, true).unwrap();
+    board
+        .ratsnest()
+        .unwrap()
+        .lines
+        .iter()
+        .map(|line| {
+            let (net, membership) = connectivity.airwire_identity(line).expect("every fixture airwire resolves to a persistent net");
+            (net, board.net_membership_name(membership).unwrap(), line.from.position)
+        })
+        .collect()
+}
+
+/// How many persistent nets have pads on the board: the Net Inspector's row count.
+fn board_net_count(h: &mut Harness<'_, PcbApp>) -> usize {
+    let app = h.state_mut();
+    let project = app.session.snapshot().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let input = app.views.active.input(&app.session);
+    app.views.active.board.copper_connectivity(board, input, true).unwrap().board_nets().len()
+}
+
+/// The same bytes, revision and dirty state as `before`: the filter never edits the project.
+fn unchanged(h: &Harness<'_, PcbApp>, before: &(u64, bool, Documents)) {
+    assert_eq!(h.state().session.revision(), before.0);
+    assert_eq!(h.state().files.dirty(&h.state().session), before.1);
+    assert_eq!(&encode_documents(h.state().session.snapshot().unwrap()).unwrap(), &before.2);
+}
+
+/// Capture what [`unchanged`] compares.
+fn document(h: &Harness<'_, PcbApp>) -> (u64, bool, Documents) {
+    (h.state().session.revision(), h.state().files.dirty(&h.state().session), encode_documents(h.state().session.snapshot().unwrap()).unwrap())
+}
+
+/// The Net Inspector lists the board's nets in PCB Layout. Its eye toggle hides one net's
+/// airwires and keeps the other's; the header counts hidden nets and Show all brings them back.
+/// The status bar keeps the full airwire count, and the project is never edited.
+#[test]
+fn net_inspector_eye_hides_one_nets_airwires_only() {
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    assert_eq!(nets.len(), 2);
+    assert_ne!(nets[0].0, nets[1].0);
+    assert_eq!(airwires(&h).len(), 2);
+    let total = board_net_count(&mut h);
+    assert!(total >= 2);
+    let before = document(&h);
+    click(&mut h, "View");
+    click(&mut h, "Toggle Net Inspector");
+    for (_, name, _) in &nets {
+        h.get_by_label(&format!("Net {name}"));
+    }
+    assert!(h.query_by_label("Show all ratsnest").is_none());
+
+    h.get_by_label(&format!("Show ratsnest for {}", nets[0].1)).click();
+    h.run();
+    assert!(h.state().views.active.board.ratsnest_nets.hides(Some(nets[0].0)));
+    assert!(!h.state().views.active.board.ratsnest_nets.hides(Some(nets[1].0)));
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let camera = &h.state().views.active.camera;
+    let kept = camera.screen(nets[1].2, canvas);
+    let drawn = airwires(&h);
+    assert_eq!(drawn.len(), 1);
+    assert!(drawn[0].contains(&kept), "the other net's airwire stays: {drawn:?} {kept:?}");
+    h.get_by_label(&format!("Ratsnest hidden for 1 of {total} nets"));
+    assert!(h.query_by_label_contains("· 2 airwires").is_some(), "a hidden airwire still counts as unrouted");
+
+    h.get_by_label(&format!("Show ratsnest for {}", nets[1].1)).click();
+    h.run();
+    assert!(airwires(&h).is_empty());
+    h.get_by_label(&format!("Ratsnest hidden for 2 of {total} nets"));
+    click(&mut h, "Show all ratsnest");
+    assert_eq!(airwires(&h).len(), 2);
+    assert!(h.state().views.active.board.ratsnest_nets.is_default());
+    unchanged(&h, &before);
+}
+
+/// The board context menu over a pad offers hide, show only and show all for that pad's net,
+/// through the same filter as the Net Inspector.
+#[test]
+fn board_context_menu_hides_shows_only_and_restores_a_nets_airwires() {
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    let before = document(&h);
+    let pad = |h: &Harness<'_, PcbApp>, at: Point| h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+    let (net, name, at) = nets[0].clone();
+
+    let screen = pad(&h, at);
+    super::tool_modes::right_click(&mut h, screen);
+    click(&mut h, &format!("Hide ratsnest for {name}"));
+    assert!(h.state().views.active.board.ratsnest_nets.hides(Some(net)));
+    assert_eq!(airwires(&h).len(), 1);
+
+    // The pad still names its hidden net, now offering to show it again.
+    let screen = pad(&h, at);
+    super::tool_modes::right_click(&mut h, screen);
+    h.get_by_label(&format!("Show ratsnest for {name}"));
+    click(&mut h, &format!("Show only ratsnest for {name}"));
+    assert!(h.state().views.active.board.ratsnest_nets.only());
+    assert!(!h.state().views.active.board.ratsnest_nets.hides(Some(net)));
+    assert!(h.state().views.active.board.ratsnest_nets.hides(Some(nets[1].0)));
+    assert_eq!(airwires(&h).len(), 1);
+
+    let screen = pad(&h, at);
+    super::tool_modes::right_click(&mut h, screen);
+    click(&mut h, "Show all ratsnest");
+    assert!(h.state().views.active.board.ratsnest_nets.is_default());
+    assert_eq!(airwires(&h).len(), 2);
+    unchanged(&h, &before);
+}
+
+/// `view.set_ratsnest_net` uses the same filter. It is saved with the view, stays with the
+/// persistent net when the schematic renames it, and each split pane keeps its own choice.
+/// Bad requests fail without changing the filter.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ratsnest_net_command_is_per_view_saved_and_survives_a_rename() {
+    use pcbcraft_engine::{net_labels, schematic::Terminal};
+    let (mut h, symbols) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    let (a, b) = (nets[0].0, nets[1].0);
+    let before = document(&h);
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let set = |h: &mut Harness<'_, PcbApp>, params: Value| {
+        let result = h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &params);
+        h.run();
+        result
+    };
+    set(&mut h, json!({"view":view,"action":"hide","net":a})).unwrap();
+    assert_eq!(airwires(&h).len(), 1);
+    let inspected = crate::window_commands::inspect_editor(h.state());
+    let entry = inspected["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap().clone();
+    assert_eq!(entry["board"]["ratsnest_nets"], json!({"only":false,"nets":[a]}));
+
+    let filter = h.state().views.active.board.ratsnest_nets.clone();
+    for params in [
+        json!({"view":view,"action":"hide","net":Uuid::nil()}),
+        json!({"view":view,"action":"only"}),
+        json!({"view":view,"action":"all","net":b}),
+        json!({"view":999,"action":"hide","net":b}),
+    ] {
+        assert!(set(&mut h, params.clone()).is_err(), "{params}");
+        assert_eq!(h.state().views.active.board.ratsnest_nets, filter, "{params}");
+    }
+
+    let saved = h.state().views.active.saved_state(&h.state().session).unwrap();
+    let mut restored = crate::editor_view::EditorView::from_state(ViewId(99), &saved, &h.state().session);
+    restored.sync(&h.state().session);
+    assert_eq!(restored.board.ratsnest_nets, filter);
+
+    // Name both connected nets on the schematic; the hidden one keeps its persistent ID and filter.
+    for (symbol, name) in [(&symbols[0], "SIG_A"), (&symbols[2], "SIG_B")] {
+        let terminal = Terminal::parse(&json!({"symbol":symbol,"terminal":"1"})).unwrap();
+        let at = h.state().session.project().unwrap().terminal_position(terminal).unwrap();
+        let revision = h.state().session.revision();
+        h.state_mut().run(net_labels::ADD, &json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    }
+    h.run();
+    let names: Vec<_> = {
+        let graph = h.state().session.project().unwrap().connectivity();
+        (0..graph.nets.len()).map(|index| graph.net_name(index)).collect()
+    };
+    assert!(names.iter().any(|name| name == "SIG_A") && names.iter().any(|name| name == "SIG_B"), "{names:?}");
+    let renamed: Vec<_> = ratsnest_nets(&mut h).into_iter().map(|(net, _, _)| net).collect();
+    assert_eq!(renamed, vec![a, b], "a schematic rename keeps the persistent nets");
+    assert!(h.state().views.active.board.ratsnest_nets.hides(Some(a)));
+    assert_eq!(airwires(&h).len(), 1);
+
+    // A second PCB pane starts from its own filter and changes independently.
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let ids: Vec<u64> = crate::window_commands::inspect_editor(h.state())["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["workspace"] == "board")
+        .map(|entry| entry["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let other = ids.into_iter().find(|id| *id != view).unwrap();
+    set(&mut h, json!({"view":other,"action":"only","net":b})).unwrap();
+    let filter_of = |h: &Harness<'_, PcbApp>, id: u64| h.state().views.view(ViewId(id)).unwrap().board.ratsnest_nets.clone();
+    assert!(filter_of(&h, other).only());
+    assert!(!filter_of(&h, view).only());
+    assert!(filter_of(&h, view).hides(Some(a)) && !filter_of(&h, view).hides(Some(b)));
+    set(&mut h, json!({"view":view,"action":"all"})).unwrap();
+    assert!(filter_of(&h, view).is_default());
+    assert!(filter_of(&h, other).hides(Some(a)));
+    assert_eq!(h.state().session.revision(), before.0 + 2, "only the two schematic labels edited the project");
+}

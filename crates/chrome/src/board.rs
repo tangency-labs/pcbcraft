@@ -821,6 +821,13 @@ pub fn layer_visibility(ui: &mut egui::Ui, name: &str, visible: bool) -> egui::R
     visibility(ui, &format!("layer {name}"), visible)
 }
 
+/// The eye toggle for one net's airwires: open when they are drawn, crossed out when hidden.
+/// Its accessible name is "Show ratsnest for NET". Returns a click intent; the caller changes
+/// the view's ratsnest filter through its shared handler.
+pub fn ratsnest_net_visibility(ui: &mut egui::Ui, net: &str, visible: bool) -> egui::Response {
+    visibility(ui, &format!("ratsnest for {net}"), visible)
+}
+
 /// Shared eye toggle for authored field visibility and canvas layers, with explicit accessibility.
 /// `name` identifies the object, such as "layer F.Cu" or "Reference", without an action prefix.
 pub fn visibility(ui: &mut egui::Ui, name: &str, visible: bool) -> egui::Response {

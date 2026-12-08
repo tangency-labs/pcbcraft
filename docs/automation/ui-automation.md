@@ -162,6 +162,12 @@ menu with a right click on a projected point or the canvas. Contexts include
 `board`, `route`, `schematic`, and `schematic_tool`. Schematic symbol and wire
 menus include the object ID, and wire menus also include the segment index.
 Use `ui.handles` to discover the current menu actions and their availability.
+Over a pad, copper or airwire with a persistent net, the `board` menu also has
+`ratsnest:hide` or `ratsnest:show`, `ratsnest:only` and `ratsnest:all`, for
+example `canvas_menu:VIEW_ID:board:ratsnest:only`; `all` is disabled while every
+net is drawn. In PCB Layout the Net Inspector publishes `net_inspector:VIEW_ID:net:NET`
+for each row and `net_inspector:VIEW_ID:ratsnest:NET` for its ratsnest eye, keyed by
+persistent net UUID, and `net_inspector:VIEW_ID:ratsnest:all` while any net is hidden.
 Net labels, text, and hierarchy objects expose the same view and object
 scoping. Hierarchy menus use `canvas_menu:VIEW_ID:schematic:hierarchy:OBJECT`,
 where `OBJECT` is `sheet-symbol-N`, or `label-N` for a hierarchical label and

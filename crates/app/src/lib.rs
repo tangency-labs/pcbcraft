@@ -1563,7 +1563,8 @@ impl PcbApp {
                 label: "Nets",
                 description: "Toggle Net Inspector",
                 shortcut: "",
-                enabled: has_project && schematic,
+                // PCB Layout lists the board's nets with their per-view ratsnest toggles.
+                enabled: has_project && (schematic || !self.views.active.auxiliary()),
                 active: has_project && self.net_inspector.open,
                 menu_check: Some(CheckKind::Toggle),
             },
