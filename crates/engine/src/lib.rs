@@ -89,6 +89,13 @@ const MAX_OBJECT_ID: u64 = i64::MAX as u64;
 const MAX_NAME: usize = 200;
 const NET_NAME: Param =
     Param { name: "name", kind: ParamKind::Text, required: true, summary: "Case-sensitive electrical net name (1–200 characters)." };
+const REFERENCE_SIDES: Param = Param {
+    name: "references",
+    required: true,
+    summary: "Chosen above/below copper layer and net pairs to compare against the track's layer",
+    kind: ParamKind::ReferenceSides,
+};
+
 const NET_STYLE: Param = Param {
     name: "style",
     kind: ParamKind::NetLabelStyle,
@@ -132,6 +139,8 @@ pub const UNTITLED: &str = "Untitled";
 
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
+    ReferenceSides,
+    ReferenceCopperMethod,
     /// Where `pcb.place_near_pad` puts the part relative to its anchor.
     PlacementDirection,
     Relation(board::relations::commands::Parameter),
@@ -391,6 +400,8 @@ impl ParamKind {
         match self {
             Self::Relation(kind) => kind.schema(),
             Self::Flag => json!({"type":"boolean"}),
+            Self::ReferenceSides => board::reference_check::references_schema(),
+            Self::ReferenceCopperMethod => json!({"type":"string","enum":["zone_fill"],"default":"zone_fill"}),
             Self::LogicalPartTerminal => {
                 json!({"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false})
             }
@@ -733,6 +744,10 @@ impl ParamKind {
     fn validate(self, value: &Value) -> Result<(), &'static str> {
         match self {
             Self::Relation(kind) => kind.validate(value),
+            Self::ReferenceSides if value.is_object() => Ok(()),
+            Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
+            Self::ReferenceCopperMethod if value == "zone_fill" => Ok(()),
+            Self::ReferenceCopperMethod => Err("must be zone_fill"),
             Self::Flag => {
                 if value.is_boolean() {
                     Ok(())
@@ -3716,6 +3731,28 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::reference_check::CHECK,
+        title: "Check Reference Copper",
+        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references. Does not refill or certify terminal continuity.",
+        params: &[
+            Param { required: true, summary: "Physical board UUID from inspection", ..BOARD },
+            Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::TrackId },
+            Param {
+                name: "expected_revision",
+                required: true,
+                summary: "Revision from inspect_project; encode as an unsigned 64-bit JSON integer token without a fraction or exponent",
+                kind: ParamKind::Revision,
+            },
+            REFERENCE_SIDES,
+            Param {
+                name: "method",
+                required: false,
+                summary: "Coverage method; zone_fill compares retained zone copper",
+                kind: ParamKind::ReferenceCopperMethod,
+            },
+        ],
+    },
+    Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
         summary: "Check the board for clearance, track width, annular ring, optional hole spacing, unrouted connections, outline and courtyard problems. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
@@ -5707,6 +5744,9 @@ impl Session {
         if id == schematic::overlaps::CHECK {
             return self.symbol_overlap_report();
         }
+        if id == board::reference_check::CHECK {
+            return self.check_reference_copper(params);
+        }
         if id == PREVIEW_UPDATE {
             return Ok(json!({"revision":self.revision,"board_update_preview":self.board_update_report()}));
         }
@@ -6002,8 +6042,11 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(
+                id,
+                INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY | board::reference_check::CHECK
+            );
         if check_copper_geometry
             && !matches!(
                 id,
@@ -6121,7 +6164,8 @@ impl Session {
         let handler_checks_state = self.project.is_some()
             && matches!(
                 id,
-                INITIALIZE_BOARD_SETUP
+                board::reference_check::CHECK
+                    | INITIALIZE_BOARD_SETUP
                     | SET_BOARD_SETUP
                     | PREVIEW_BOARD_SETUP
                     | CANCEL_BOARD_SETUP_PREVIEW
@@ -6527,6 +6571,9 @@ impl Session {
                 self.align_footprints(params)?;
             }
             CHECK_DESIGN => self.validate_design_check(params)?,
+            board::reference_check::CHECK => {
+                self.check_reference_copper(params)?;
+            }
             UNFILL_ZONES => {
                 self.unfill_zones(params)?;
             }

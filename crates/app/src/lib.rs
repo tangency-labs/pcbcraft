@@ -30,6 +30,8 @@ mod board_panels;
 mod board_presets;
 mod board_properties;
 mod board_reference;
+#[cfg(not(target_arch = "wasm32"))]
+mod board_reference_check;
 mod board_rules;
 mod board_setup;
 mod board_tracks;
@@ -2672,6 +2674,17 @@ impl PcbApp {
         if self.views.active.schematic.clipboard.active() || self.views.active.board.clipboard.active() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.home
+            && !assistant_keys
+            && !egui::Popup::is_any_open(ctx)
+            && self.views.active.workspace == Workspace::Board
+            && self.views.active.board.reference_check.pending()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.views.active.board.reference_check.cancel();
+            return;
+        }
         // An idle Escape dismisses the shared probe before touching local edit selection.
         let idle = match self.views.active.workspace {
             Workspace::Schematic => self.views.active.schematic.tool.is_none(),
@@ -3355,12 +3368,14 @@ impl PcbApp {
         self.finish_waiting(ctx);
     }
 
-    /// Native timers must run even when the window has no paint pass. Held screenshots are
-    /// answered here too, so a window that stops painting still gets its timeout reply.
+    /// Native timers and already admitted read-only checks can complete without painting.
+    /// Admission stays on a painted pass: window input targets depend on a current layout,
+    /// and effectful requests retain their existing editor and settings lifecycle.
     #[cfg(not(target_arch = "wasm32"))]
     fn native_project_tick(&mut self, ctx: &egui::Context, now: std::time::Duration) {
         self.project_file_tick(ctx);
         self.autosave_tick(ctx, now);
+        self.poll_remote_check(ctx);
         self.poll_remote_screenshots(ctx);
         self.assistant.poll_chat_events(ctx);
         self.update_tick(ctx);
@@ -3434,6 +3449,19 @@ impl PcbApp {
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
         for view in self.views.all_mut() {
+            // Canvas input runs after the card; use its final selection before publication.
+            #[cfg(not(target_arch = "wasm32"))]
+            if view.board.reference_check.needs_sync() {
+                let board = view.board.target.and_then(|target| self.session.project()?.board_view(target));
+                let selection = board.and_then(|board| Self::reference_check_selection(view, board));
+                if view.board.reference_check.sync(&self.session, board, selection) {
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if view.board.reference_check.poll(&self.session, view.board.target) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
             if view.board.drc.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }
