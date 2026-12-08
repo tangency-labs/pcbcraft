@@ -15,7 +15,8 @@
 - [class-aware routing, queries and DRC](../formats/net-class-consumers.md) use effective dimensions with
   per-object provenance. The [shared editor form](../pcb/net-class-editor.md) creates/edits classes,
   assigns supported current nets and inspects effective values and conflicts without requiring a
-  board.
+  board. [Net-name pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+  preview matches for an explicit bulk assignment.
 ### Remaining scope
 
 - Advanced electrical and manufacturing analyses remain under #77.
@@ -76,6 +77,9 @@
   rotations, flips and alignments carry attached track ends and refuse new shorts.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- `pcb.replace_track_path` replaces one connected run of segments with a new path between the
+  same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
+  of `pcb.add_tracks`. It has no canvas tool yet.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), unrouted
@@ -118,7 +122,9 @@
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
-  editor-only label that grows with zoom up to a fixed size.
+  editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
+  `pcb.tidy_footprint_references` move default references clear of pads, other references and
+  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
