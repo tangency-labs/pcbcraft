@@ -15,7 +15,8 @@
 - [class-aware routing, queries and DRC](../formats/net-class-consumers.md) use effective dimensions with
   per-object provenance. The [shared editor form](../pcb/net-class-editor.md) creates/edits classes,
   assigns supported current nets and inspects effective values and conflicts without requiring a
-  board.
+  board. [Net-name pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+  preview matches for an explicit bulk assignment.
 ### Remaining scope
 
 - Advanced electrical and manufacturing analyses remain under #77.
