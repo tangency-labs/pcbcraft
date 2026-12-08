@@ -69,6 +69,7 @@ pub(crate) fn validate(
     footprint: &FootprintDefinition,
 ) -> Result<(), String> {
     super::Package {
+        model: None,
         name: "Assigned package".into(),
         footprint: super::Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision },
         mapping: mapping.iter().map(|(terminal, pads)| (terminal.clone(), pads.pads().to_vec())).collect(),

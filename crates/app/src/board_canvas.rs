@@ -2036,6 +2036,7 @@ fn combine_box(
         zones: combine(&base.zones, hits.zones, add, toggle),
         tracks: combine(&base.tracks, hits.tracks, add, toggle),
         vias: combine(&base.vias, hits.vias, add, toggle),
+        arcs: combine(&base.arcs, hits.arcs, add, toggle),
     }
 }
 

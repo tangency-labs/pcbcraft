@@ -2,6 +2,7 @@ mod clearance;
 mod contact;
 mod limits;
 mod reconciliation;
+mod transforms;
 
 use super::*;
 use crate::{
@@ -209,14 +210,13 @@ fn invalid_arcs_fail_atomically_on_the_shared_command_path() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
-/// Connectivity and short detection handle circular arcs; every remaining unsupported geometry
-/// consumer still refuses curves instead of substituting a chord, while stackup inspection and
-/// the assembly check remain available.
+/// Connectivity, short detection, clearance queries, DRC and board clipboard handle circular arcs;
+/// every remaining unsupported geometry consumer still refuses curves instead of substituting a
+/// chord, while stackup inspection and the assembly check remain available.
 #[test]
 fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     let (mut s, arc) = fixture();
     let selection = super::super::clipboard::BoardSelection { footprints: view(&s).footprint_ids().collect(), ..Default::default() };
-    let fragment = super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).unwrap();
     s.apply(SET_ARCS, &params(&s, &[arc])).unwrap();
     let v = view(&s);
     let target = v.target;
@@ -238,8 +238,7 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     assert!(s.design_check_job(&json!({"board":target.board})).is_ok());
     assert_unavailable(s.copper_preparation(target).err().unwrap(), UNSUPPORTED);
     assert_unavailable(super::super::movement::MovePlan::new(s.snapshot().unwrap(), target, selection.clone()).err().unwrap(), UNSUPPORTED);
-    assert_unavailable(super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).err().unwrap(), UNSUPPORTED);
-    assert_unavailable(fragment.preview(s.project().unwrap(), 1_000, &Default::default()).err().unwrap(), UNSUPPORTED);
+    assert!(super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).is_ok());
     let original = encode_documents(s.snapshot().unwrap()).unwrap();
     let groups = view(&s).setup().unwrap().layer_groups();
     assert_eq!(
@@ -258,6 +257,14 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     );
     assert_unavailable(
         s.apply(crate::ADD_VIA, &json!({"board":target.board,"at":{"x_nm":0,"y_nm":0},"expected_revision":s.revision()})).unwrap_err(),
+        UNSUPPORTED,
+    );
+    assert_unavailable(
+        s.apply(
+            crate::MOVE_TRACKS,
+            &json!({"board":target.board,"tracks":[Uuid::from_u128(1)],"dx_nm":1,"dy_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap_err(),
         UNSUPPORTED,
     );
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
