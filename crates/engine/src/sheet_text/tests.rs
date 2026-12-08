@@ -263,7 +263,7 @@ fn reader_refuses_misplaced_or_invalid_text_records() {
         .is_err(),
         "duplicate IDs are refused"
     );
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/12")).unwrap_err().contains("saved by a newer PCBCraft"));
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/99")).unwrap_err().contains("saved by a newer PCBCraft"));
 }
 
 /// A sheet holds at most 256 notes; the next placement is refused without changing anything.

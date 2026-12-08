@@ -94,6 +94,9 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
+/// Sheet format 12: format 11 plus wire locks. Written only when a sheet has a locked wire, so
+/// sheets without locks stay readable by builds that know formats 10 and 11.
+pub(super) const LOCKED_WIRE_SHEET_FORMAT: &str = "pcbcraft-sheet/12";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -192,7 +195,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
         })
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
-            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()));
+            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()), sheet.wires.iter().any(|wire| wire.locked));
             has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
         })
 }
@@ -207,9 +210,16 @@ fn variant_path(id: Uuid) -> String {
     format!("variants/{id}.json")
 }
 
-/// Select the sheet writer generation from the presence of an authored parent-pin position.
-fn sheet_write_format(has_parent_pin: bool) -> &'static str {
-    if has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT }
+/// Select the sheet writer generation: format 12 when a wire is locked (it also carries
+/// parent-pin positions), else format 11 when a parent-pin position is authored, else 10.
+fn sheet_write_format(has_parent_pin: bool, has_locked_wire: bool) -> &'static str {
+    if has_locked_wire {
+        LOCKED_WIRE_SHEET_FORMAT
+    } else if has_parent_pin {
+        SHEET_PIN_FORMAT
+    } else {
+        CURRENT_SHEET_FORMAT
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -992,18 +1002,23 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     for reference in &project.sheets {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
-        let current = explicit_pins || sheet.format == CURRENT_SHEET_FORMAT;
+        let locks = sheet.format == LOCKED_WIRE_SHEET_FORMAT;
+        let current = explicit_pins || locks || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
-        if explicit_pins != has_pin_positions {
-            return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
+        if !locks && explicit_pins != has_pin_positions {
+            return Err(format!(
+                "{}: explicit parent pin positions require sheet format 11 or 12, and format 11 requires a position",
+                reference.file
+            ));
         }
         // Notes are an optional record of the current formats; the writer omits an empty one.
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
+            return Err(format!("{}: text notes require sheet format 10, 11 or 12 and at least one note", reference.file));
         }
-        // Wire locks are an optional field of the current formats, written only when true.
-        if !current && sheet.wires.iter().any(|wire| wire.locked) {
-            return Err(format!("{}: wire locks require sheet format 10 or 11", reference.file));
+        // Wire locks have their own format so older builds refuse them by version, not by an
+        // unknown field; format 12 requires at least one lock.
+        if locks != sheet.wires.iter().any(|wire| wire.locked) {
+            return Err(format!("{}: wire locks require sheet format 12, and format 12 requires a locked wire", reference.file));
         }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
@@ -1014,7 +1029,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT, true, true, true) => {}
+            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | LOCKED_WIRE_SHEET_FORMAT, true, true, true) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -2160,7 +2175,7 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = SHEET_PIN_FORMAT;
+    const NEWEST: &'static str = LOCKED_WIRE_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3334,7 +3349,8 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        let format = sheet_write_format(self.sheet_has_parent_pin);
+        let locked = self.project.sheets[self.sheet_cursor].wires.iter().any(|wire| wire.locked);
+        let format = sheet_write_format(self.sheet_has_parent_pin, locked);
         sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
         self.phase = 12;
         Ok(())

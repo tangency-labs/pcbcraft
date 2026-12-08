@@ -97,10 +97,11 @@ fn lock_round_trips_and_unlocked_saves_keep_their_bytes() {
     assert_eq!(locked.iter().filter(|(k, v)| unlocked.get(*k) != Some(*v)).map(|(k, _)| k.as_str()).collect::<Vec<_>>(), vec![path.as_str()]);
     let (before, after) = (String::from_utf8(unlocked[&path].clone()).unwrap(), String::from_utf8(locked[&path].clone()).unwrap());
     assert_eq!(before.lines().count(), after.lines().count());
-    let changed: Vec<_> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).collect();
-    assert_eq!(changed.len(), 1, "only the locked wire's line changes: {changed:?}");
-    assert!(changed[0].1.contains("\"locked\":true") && changed[0].1.contains(&format!("\"id\":{}", &first["wire-".len()..])), "{changed:?}");
-    assert!(after.contains(persistence::CURRENT_SHEET_FORMAT), "the sheet format is unchanged");
+    let changed: Vec<_> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).map(|(_, b)| b).collect();
+    let wire_line = |line: &&str| line.contains("\"locked\":true") && line.contains(&format!("\"id\":{}", &first["wire-".len()..]));
+    assert_eq!(changed.len(), 2, "only the format and the locked wire's line change: {changed:?}");
+    assert!(changed.iter().any(|line| line.contains("\"pcbcraft-sheet/12\"")), "{changed:?}");
+    assert!(changed.iter().any(wire_line), "{changed:?}");
 
     let reopened = persistence::decode_documents(&locked).unwrap();
     assert!(reopened.wires().iter().find(|wire| wire.id() == first).unwrap().locked());
@@ -112,8 +113,8 @@ fn lock_round_trips_and_unlocked_saves_keep_their_bytes() {
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), unlocked, "unlocking restores the earlier bytes");
 }
 
-/// The reader accepts a lock only in the current sheet formats, and the legacy single
-/// document cannot save one.
+/// The reader accepts a lock only in sheet/12, which requires one, so older builds refuse a
+/// locked sheet by its format; the legacy single document cannot save one.
 #[test]
 fn older_formats_refuse_wire_locks() {
     let mut s = session();
@@ -129,7 +130,12 @@ fn older_formats_refuse_wire_locks() {
         persistence::decode_documents(&bad)
     };
     assert!(edit(&|_| {}).is_ok());
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/9")).unwrap_err().contains("wire locks"));
+    for older in ["pcbcraft-sheet/9", "pcbcraft-sheet/10"] {
+        assert!(edit(&|v| v["format"] = json!(older)).unwrap_err().contains("wire locks"), "{older}");
+    }
+    // Format 11 needs a parent pin position, which this sheet lacks; that refusal comes first.
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/11")).unwrap_err().contains("format 11 requires a position"));
+    assert!(edit(&|v| v["wires"][0].as_object_mut().unwrap().remove("locked").map(|_| ()).unwrap()).unwrap_err().contains("wire locks"));
     assert!(edit(&|v| v["wires"][0]["locked"] = json!("yes")).is_err());
     assert!(edit(&|v| v["wires"][0]["locked"] = json!(null)).is_err());
     assert!(persistence::encode_file(s.snapshot().unwrap(), persistence::Encoding::Json).unwrap_err().contains("wire locks"));
