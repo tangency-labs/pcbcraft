@@ -118,7 +118,9 @@
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
-  editor-only label that grows with zoom up to a fixed size.
+  editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
+  `pcb.tidy_footprint_references` move default references clear of pads, other references and
+  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and

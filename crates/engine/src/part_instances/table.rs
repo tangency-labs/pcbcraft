@@ -12,7 +12,7 @@ pub const INSPECT_FIELDS: &str = "part.inspect_fields";
 pub(crate) const COMMAND: Command = Command {
     id: INSPECT_FIELDS,
     title: "Inspect Component Fields",
-    summary: "List every physical component once, in project order, with its reference, value, placed unit count, component fields and footprint assignment. A multi-unit part is one row. Reading changes nothing; edit the rows with part.set_fields.",
+    summary: "List each physical component in project order with reference, value, placed unit count, fields and footprint assignment. A multi-unit part is one row. Reading changes nothing; edit the rows with part.set_fields.",
     params: &[],
 };
 

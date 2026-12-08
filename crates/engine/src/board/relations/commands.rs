@@ -75,7 +75,7 @@ pub(crate) const LIST_COMMAND: Command = Command {
 pub(crate) const FEATURES_COMMAND: Command = Command {
     id: FEATURES,
     title: "List Reference Features",
-    summary: "List currently offered native features for a placement, or the native board datum when omitted.",
+    summary: "List native features offered for a placement, or the native board datum when omitted.",
     params: &[crate::BOARD, Param { name: "fp", kind: ParamKind::FootprintId, required: false, summary: "Native placed footprint ID." }],
 };
 
