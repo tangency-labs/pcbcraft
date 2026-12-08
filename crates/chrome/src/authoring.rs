@@ -68,9 +68,9 @@ pub fn board_selection_stroke() -> egui::Stroke {
 pub fn origin(painter: &egui::Painter, at: egui::Pos2) {
     cross(painter, at, selection_stroke());
 }
-/// [`origin`] on a footprint's canvas, in the canvas scheme's label colour.
+/// [`origin`] on a footprint's canvas, in the canvas scheme's origin colour.
 pub fn board_origin(painter: &egui::Painter, at: egui::Pos2) {
-    cross(painter, at, egui::Stroke::new(1.0, crate::canvas_scheme::active().text));
+    cross(painter, at, egui::Stroke::new(1.0, crate::canvas_scheme::active().origin));
 }
 /// A 12-point screen-space cross centred on `at`.
 fn cross(painter: &egui::Painter, at: egui::Pos2, stroke: egui::Stroke) {

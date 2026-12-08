@@ -46,6 +46,7 @@ struct Recipe {
     grid: &'static str,
     text: &'static str,
     cursor: &'static str,
+    origin: &'static str,
     copper_front: &'static str,
     copper_back: &'static str,
     copper_inner: &'static [&'static str],
@@ -62,10 +63,13 @@ struct Recipe {
     via: &'static str,
     through_hole_pad: &'static str,
     selection: &'static str,
+    hover: &'static str,
     route_preview: &'static str,
     collision: &'static str,
+    locked: &'static str,
     ratsnest: &'static str,
     drc_error: &'static str,
+    drc_warning: &'static str,
     /// Whether marks are mixed toward legibility on the canvas. A hand-picked recipe is used as
     /// written.
     adjust: bool,
@@ -77,6 +81,7 @@ const GENERIC: Recipe = Recipe {
     grid: "grid_major",
     text: "text",
     cursor: "accent",
+    origin: "text",
     copper_front: "axis_x",
     copper_back: "axis_z",
     copper_inner: &["axis_y", "icon_palette.surface.1", "dimension", "icon_palette.solid.1"],
@@ -93,10 +98,13 @@ const GENERIC: Recipe = Recipe {
     via: "icon_palette.mesh.1",
     through_hole_pad: "icon_palette.mesh.1",
     selection: "accent",
+    hover: "accent",
     route_preview: "accent",
     collision: "sketch_accent",
+    locked: "construction_geom",
     ratsnest: "text_dim",
     drc_error: "error",
+    drc_warning: "warning",
     adjust: true,
 };
 
@@ -108,6 +116,7 @@ const SOLIDCRAFT_95: Recipe = Recipe {
     grid: "sketch",                                                          // navy
     text: "dimension",                                                       // white
     cursor: "dimension",                                                     // white
+    origin: "dimension",                                                     // white
     copper_front: "warning",                                                 // yellow
     copper_back: "axis_y",                                                   // lime
     copper_inner: &["app_bar_icon.2", "icon_palette.form.0", "accent_soft"], // cyan, pink, silver
@@ -124,10 +133,13 @@ const SOLIDCRAFT_95: Recipe = Recipe {
     via: "accent_soft",
     through_hole_pad: "accent_soft",
     selection: "accent",              // navy
+    hover: "accent",                  // navy
     route_preview: "form_error_fill", // pale yellow
     collision: "app_bar_icon.2",      // cyan
+    locked: "text",                   // black
     ratsnest: "accent_soft",
     drc_error: "form_error", // maroon
+    drc_warning: "warning",  // yellow
     adjust: false,
 };
 
@@ -183,6 +195,7 @@ fn derive(id: &str, text: &str) -> Option<CanvasScheme> {
         grid: mark(recipe.grid, 3.0)?,
         text: mark(recipe.text, 4.5)?,
         cursor: mark(recipe.cursor, 3.0)?,
+        origin: mark(recipe.origin, 4.5)?,
         copper_front: mark(recipe.copper_front, 3.0)?,
         copper_back: mark(recipe.copper_back, 3.0)?,
         copper_inner: recipe.copper_inner.iter().map(|key| mark(key, 3.0)).collect::<Option<_>>()?,
@@ -200,10 +213,13 @@ fn derive(id: &str, text: &str) -> Option<CanvasScheme> {
         via: mark(recipe.via, 3.0)?,
         through_hole_pad: mark(recipe.through_hole_pad, 3.0)?,
         selection: mark(recipe.selection, 3.0)?,
+        hover: mark(recipe.hover, 3.0)?,
         route_preview: mark(recipe.route_preview, 3.0)?,
         collision: mark(recipe.collision, 3.0)?,
+        locked: mark(recipe.locked, 3.0)?,
         ratsnest: mark(recipe.ratsnest, 3.0)?,
         drc_error: mark(recipe.drc_error, 3.0)?,
+        drc_warning: mark(recipe.drc_warning, 3.0)?,
     })
 }
 

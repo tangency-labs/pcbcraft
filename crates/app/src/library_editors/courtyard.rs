@@ -165,7 +165,8 @@ pub(super) fn pick_edge_midpoint(points: &[Point], camera: &crate::canvas_camera
 }
 
 /// Paint interactive vertex handles and edge midpoint insertion markers on the selected
-/// courtyard outline.
+/// courtyard outline. The selected vertex takes the canvas scheme's selection colour; a hovered
+/// vertex or midpoint that is not selected takes its hover colour; the rest are hollow.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_handles(
     painter: &Painter,
@@ -184,23 +185,30 @@ pub(super) fn paint_handles(
             let screen = camera.screen(mid, area);
             let active = hovered_edge == Some(edge);
             let r = if active { MIDPOINT_HANDLE_RADIUS + 1.0 } else { MIDPOINT_HANDLE_RADIUS };
-            let fill = if active { s.selection } else { s.background };
-            let stroke = Stroke::new(1.0, if active { s.selection } else { s.text });
+            let fill = if active { s.hover } else { s.background };
+            let stroke = Stroke::new(1.0, if active { s.hover } else { s.text });
             painter.circle(screen, r, fill, stroke);
         }
     }
     for (index, &point) in points.iter().enumerate() {
         let screen = camera.screen(point, area);
-        let active = selected_vertex == Some(index) || hovered_vertex == Some(index);
-        let r = if active { VERTEX_HANDLE_RADIUS + 1.0 } else { VERTEX_HANDLE_RADIUS };
+        let ink = if selected_vertex == Some(index) {
+            Some(s.selection)
+        } else if hovered_vertex == Some(index) {
+            Some(s.hover)
+        } else {
+            None
+        };
+        let r = if ink.is_some() { VERTEX_HANDLE_RADIUS + 1.0 } else { VERTEX_HANDLE_RADIUS };
         let rect = Rect::from_center_size(screen, vec2(r * 2.0, r * 2.0));
-        let fill = if active { s.selection } else { s.background };
-        let stroke = Stroke::new(1.5, if active { s.selection } else { s.text });
+        let fill = ink.unwrap_or(s.background);
+        let stroke = Stroke::new(1.5, ink.unwrap_or(s.text));
         painter.rect(rect, 1.0, fill, stroke, egui::StrokeKind::Middle);
     }
 }
 
-/// Paint a live preview while drawing a new closed courtyard outline point-by-point.
+/// Paint a live preview while drawing a new closed courtyard outline point-by-point. The first
+/// point takes the canvas scheme's hover colour while the cursor rests on it to close the outline.
 pub(super) fn paint_draw_preview(painter: &Painter, points: &[Point], cursor: Point, camera: &crate::canvas_camera::Camera, area: Rect) {
     let s = pcbcraft_chrome::canvas_scheme::active();
     let stroke = Stroke::new(1.5, s.courtyard.front);
@@ -220,7 +228,7 @@ pub(super) fn paint_draw_preview(painter: &Painter, points: &[Point], cursor: Po
     for (index, &pos) in screen_pts.iter().enumerate() {
         let closing = index == 0 && points.len() >= courtyard::MIN_VERTICES && points.first() == Some(&cursor);
         let r = if closing { VERTEX_HANDLE_RADIUS + 1.5 } else { VERTEX_HANDLE_RADIUS - 0.5 };
-        painter.circle(pos, r, if closing { s.selection } else { s.background }, stroke);
+        painter.circle(pos, r, if closing { s.hover } else { s.background }, stroke);
     }
 }
 

@@ -68,6 +68,8 @@ pub struct CanvasScheme {
     pub text: Color32,
     /// The routing crosshair.
     pub cursor: Color32,
+    /// The origin cross of the footprint editor's canvas, where its grid is anchored.
+    pub origin: Color32,
     pub copper_front: Color32,
     pub copper_back: Color32,
     /// Inner copper from the top: Inner 1, Inner 2 and so on. Never empty; inner layers past the
@@ -93,14 +95,20 @@ pub struct CanvasScheme {
     pub through_hole_pad: Color32,
     /// Selected items, editing handles and the selection box.
     pub selection: Color32,
+    /// The editing handle under the pointer.
+    pub hover: Color32,
     /// The track, via and drawing being placed.
     pub route_preview: Color32,
     /// Copper that blocks the route being placed, and rule areas.
     pub collision: Color32,
+    /// The tint of locked items. Not drawn yet: the canvas marks no item as locked.
+    pub locked: Color32,
     /// Ratsnest lines (airwires), drawn see-through.
     pub ratsnest: Color32,
     /// Design rule check markers.
     pub drc_error: Color32,
+    /// Design rule warning markers. Not drawn yet: design rule findings carry no severity.
+    pub drc_warning: Color32,
 }
 
 /// How one item is read from and written to a scheme.
@@ -128,6 +136,7 @@ pub const ITEMS: &[Item] = &[
     item!("grid", "Canvas", "Grid", grid),
     item!("text", "Canvas", "Labels and pad numbers", text),
     item!("cursor", "Canvas", "Cursor", cursor),
+    item!("origin", "Canvas", "Origin", origin),
     item!("copper.front", "Copper", "Front copper", copper_front),
     item!("copper.back", "Copper", "Back copper", copper_back),
     item!("silkscreen.front", "Silkscreen", "Front silkscreen", silkscreen.front),
@@ -150,10 +159,13 @@ pub const ITEMS: &[Item] = &[
     item!("via", "Holes and pads", "Via", via),
     item!("pad.through_hole", "Holes and pads", "Through-hole pad", through_hole_pad),
     item!("selection", "Interaction", "Selection", selection),
+    item!("hover", "Interaction", "Hover", hover),
     item!("route_preview", "Interaction", "Route preview", route_preview),
     item!("collision", "Interaction", "Blocking copper", collision),
+    item!("locked", "Interaction", "Locked-item tint", locked),
     item!("ratsnest", "Connectivity", "Ratsnest", ratsnest),
-    item!("drc.error", "Checks", "Design rule marker", drc_error),
+    item!("drc.error", "Checks", "Design rule error marker", drc_error),
+    item!("drc.warning", "Checks", "Design rule warning marker", drc_warning),
 ];
 
 /// The file key of the inner copper list.
@@ -246,6 +258,7 @@ fn build_classic() -> CanvasScheme {
         grid: rgb(96, 112, 128),
         text,
         cursor: accent,
+        origin: text,
         copper_front: rgb(255, 48, 48),
         copper_back: rgb(64, 96, 255),
         copper_inner: vec![rgb(178, 169, 207), rgb(115, 190, 136)],
@@ -263,10 +276,13 @@ fn build_classic() -> CanvasScheme {
         via: rgb(224, 188, 50),
         through_hole_pad: rgb(224, 188, 50),
         selection: accent,
+        hover: accent,
         route_preview: accent,
         collision: rgb(83, 234, 153),
+        locked: rgb(150, 110, 230),
         ratsnest: text,
         drc_error: rgb(240, 110, 110),
+        drc_warning: rgb(250, 170, 50),
     }
 }
 
@@ -280,6 +296,7 @@ fn build_dark() -> CanvasScheme {
         background,
         grid: rgb(110, 112, 118),
         text,
+        origin: text,
         copper_front: rgb(240, 80, 70),
         copper_back: rgb(90, 140, 255),
         copper_inner: vec![rgb(200, 160, 235), rgb(120, 205, 145), rgb(235, 150, 90), rgb(90, 200, 210)],
@@ -307,6 +324,7 @@ fn build_light() -> CanvasScheme {
         grid: rgb(120, 128, 140),
         text: rgb(40, 44, 52),
         cursor: accent,
+        origin: rgb(40, 44, 52),
         copper_front: rgb(200, 36, 36),
         copper_back: rgb(36, 72, 200),
         copper_inner: vec![rgb(120, 80, 170), rgb(30, 135, 75)],
@@ -324,10 +342,13 @@ fn build_light() -> CanvasScheme {
         via: rgb(176, 132, 16),
         through_hole_pad: rgb(176, 132, 16),
         selection: accent,
+        hover: accent,
         route_preview: accent,
         collision: rgb(0, 150, 85),
+        locked: rgb(120, 70, 190),
         ratsnest: rgb(60, 64, 72),
         drc_error: rgb(190, 40, 40),
+        drc_warning: rgb(190, 110, 0),
     }
 }
 
@@ -341,6 +362,7 @@ fn build_realistic() -> CanvasScheme {
         background,
         grid: rgb(90, 140, 110),
         text: rgb(235, 235, 225),
+        origin: rgb(235, 235, 225),
         copper_front: rgb(200, 160, 70),
         copper_back: rgb(170, 135, 70),
         copper_inner: vec![rgb(150, 120, 80), rgb(130, 110, 95)],
@@ -367,6 +389,7 @@ fn build_colour_blind() -> CanvasScheme {
         grid: rgb(100, 100, 100),
         text: rgb(240, 240, 240),
         cursor: rgb(255, 255, 255),
+        origin: rgb(240, 240, 240),
         copper_front: rgb(230, 159, 0),
         copper_back: rgb(86, 180, 233),
         copper_inner: vec![rgb(0, 158, 115), rgb(204, 121, 167), rgb(0, 114, 178)],
@@ -382,10 +405,13 @@ fn build_colour_blind() -> CanvasScheme {
         via: rgb(213, 94, 0),
         through_hole_pad: rgb(213, 94, 0),
         selection: rgb(255, 255, 255),
+        hover: rgb(255, 255, 255),
         route_preview: rgb(255, 255, 255),
         collision: rgb(213, 94, 0),
+        locked: rgb(204, 121, 167),
         ratsnest: rgb(200, 200, 200),
         drc_error: rgb(255, 80, 80),
+        drc_warning: rgb(240, 228, 66),
         ..build_classic()
     }
 }
@@ -647,6 +673,8 @@ mod tests {
         assert_eq!(s.silkscreen.front, rgb(245, 235, 145));
         assert_eq!(s.mask.back, rgb(20, 103, 55));
         assert_eq!((s.fabrication.front, s.courtyard.front), (rgb(148, 155, 168), rgb(232, 120, 220)));
+        // The footprint editor's origin cross and hovered handles keep the colours they had.
+        assert_eq!((s.origin, s.hover), (s.text, s.selection));
     }
 
     #[test]
@@ -692,6 +720,9 @@ mod tests {
             assert!(contrast(s.grid, s.background) >= 3.0, "{} grid", s.id);
             assert!(contrast(s.courtyard.front, s.background) >= 3.0, "{} courtyard", s.id);
             assert!(contrast(s.text, s.background) >= 4.5, "{} text", s.id);
+            for (mark, name) in [(s.origin, "origin"), (s.hover, "hover"), (s.locked, "locked"), (s.drc_warning, "drc warning")] {
+                assert!(contrast(mark, s.background) >= 3.0, "{} {name}", s.id);
+            }
         }
     }
 
@@ -757,6 +788,24 @@ mod tests {
         assert_eq!(add(&mut kept, mine.clone()), Ok("bench-green".into()));
         kept[0].id = "bench-green-2".into();
         assert_eq!(read_list(&save_list(&kept)), (kept, Vec::new()), "the saved ID survives a rename");
+    }
+
+    /// The origin, hover, locked-item and design rule warning items are written by export and
+    /// read back with the colours they were given.
+    #[test]
+    fn new_items_round_trip_through_a_file() {
+        let mut scheme = classic().renamed("Marks").unwrap();
+        let keys = ["origin", "hover", "locked", "drc.warning"];
+        for (n, key) in (1u8..).zip(keys) {
+            assert!(scheme.set(key, rgb(n, 2 * n, 3 * n)), "{key}");
+        }
+        let text = export(&scheme);
+        for key in keys {
+            assert!(text.contains(&format!("\"{key}\"")), "{key} missing from {text}");
+        }
+        let read = parse(&text).unwrap();
+        assert_eq!(read, scheme);
+        assert_eq!((read.origin, read.hover, read.locked, read.drc_warning), (rgb(1, 2, 3), rgb(2, 4, 6), rgb(3, 6, 9), rgb(4, 8, 12)));
     }
 
     /// A partial file takes the rest from its base; inner copper may be shorter than the base's.
