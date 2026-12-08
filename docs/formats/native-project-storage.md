@@ -376,6 +376,17 @@ same historical records.
 
 ### Current board records
 
+Boards whose stackup records a
+[solder mask entry](../pcb/board-materials.md#solder-mask-entries) use
+`pcbcraft-board/71`. The entries are `front_solder_mask` and `back_solder_mask`
+in `setup.stackup`. Format 71 requires at least one of them and accepts all format
+68 records, including via protection. Boards without an entry retain their
+existing storage format, and clearing both entries returns the board to it.
+Formats 59 through 68 also accept the entries, because earlier releases saved
+them under those headers; such a board opens unchanged and its next save writes
+format 71. Headers before 59 refuse the entries. Builds that predate format 71
+refuse a format 71 board as saved by a newer release.
+
 Boards with [via protection](../pcb/via-protection.md#storage) use
 `pcbcraft-board/68`. A via record may carry `protection`, and the board may
 carry a top-level `via_protection` default; each is one of `open`,
@@ -383,10 +394,10 @@ carry a top-level `via_protection` default; each is one of `open`,
 `filled_capped`. Absence means the board default for a via and an unspecified
 default for the board; explicit null and unknown values are refused. Format 68
 requires at least one of these fields and accepts all format 67 records,
-including windowed paste openings and an optional local net table. Earlier
-formats refuse both fields. Boards without via protection retain their
-existing storage format, and clearing the last protection returns the board to
-it.
+including windowed paste openings and an optional local net table. Format 71
+also accepts both fields, and earlier formats refuse them. Boards without via
+protection retain their existing storage format, and clearing the last
+protection returns the board to it.
 
 Boards with a board-local pad override that lists
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
@@ -413,12 +424,6 @@ single-line content, nominal height and width in nanometers, counterclockwise
 rotation in millidegrees, horizontal and vertical justification, and a
 mirror flag. Format 65 also accepts keepouts, zone holes, and earlier
 board records.
-
-Formats 59 through 68 accept optional `front_solder_mask` and `back_solder_mask`
-entries in `setup.stackup`, with no board format change: a stackup without them writes
-no field and keeps its bytes, and headers before 59 refuse them. Builds that predate the
-entries refuse a board that has one as an unknown field rather than dropping it. See
-[solder mask entries](../pcb/board-materials.md#solder-mask-entries).
 
 Normal board saves and packed exports use `pcbcraft-board/59`, even when
 no zones are present. Board-local Pad Properties use `pcbcraft-board/60`

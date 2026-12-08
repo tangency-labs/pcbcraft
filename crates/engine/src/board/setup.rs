@@ -587,8 +587,9 @@ impl BoardSetup {
             })
     }
 
-    /// Whether either surface records a solder mask entry. Board and setup-profile readers accept
-    /// the entries only under their current headers.
+    /// Whether either surface records a solder mask entry. The board writer then uses board format
+    /// 71; board readers accept the entries under format 59 or later, and setup-profile readers
+    /// only under the current profile header.
     pub(crate) fn has_solder_mask(&self) -> bool {
         self.stackup.front_solder_mask.is_some() || self.stackup.back_solder_mask.is_some()
     }
