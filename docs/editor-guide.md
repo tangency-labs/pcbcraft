@@ -1257,7 +1257,8 @@ step. When an unselected track ends exactly at a moved via's centre, the move ke
 attached, as the arrow keys do: that end, and the ends of unselected tracks joined to moved
 tracks, follow, and a move that would detach a direct pad, track or via contact or join two
 nets is refused, leaving the board unchanged. Connections made only through zone fills are
-not checked; refill and DRC report them. A selected track whose end meets the middle of an
+not checked, and DRC may not report every one that is lost, such as an unassigned via and
+its track moved off a zone; refill and inspect them after moving copper. A selected track whose end meets the middle of an
 unselected track keeps that end there and pivots. Otherwise the move is rigid, and a track touching a via off-centre stays
 where it is. Properties shows the selected tracks and vias, with editable **Width**, **Via
 pad** and **Via drill** fields in the display units; a value applies to every selected
