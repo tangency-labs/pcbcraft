@@ -380,10 +380,12 @@ Boards with a zone that sets a fill
 [minimum width](../pcb/copper-zone-outlines.md#shared-commands) use
 `pcbcraft-board/69` unless another feature needs a newer header, and store
 `min_width_nm` in that zone's options. Format 69 also accepts every format 68
-record, and format 71 accepts the field as well. The field is omitted when the
-width is 0, so boards that do not use it keep their earlier format and bytes.
-An older header that carries the field, a stored 0, and format 69 without a
-minimum width are refused. Format 70 is not defined and is refused.
+record. A board that also has [length-matching groups](matching-groups.md#storage)
+uses `pcbcraft-board/75`, which is format 71 plus zone minimum widths; format 71
+itself refuses the field. The field is omitted when the width is 0, so boards
+that do not use it keep their earlier format and bytes. An older header that
+carries the field, a stored 0, and format 69 or 75 without a minimum width are
+refused. Format 70 is not defined and is refused.
 
 Boards with [via protection](../pcb/via-protection.md#storage) use
 `pcbcraft-board/68` unless another feature needs a newer header. A via record may carry `protection`, and the board may
@@ -731,9 +733,10 @@ and a `tolerance` of kind `absolute` or `relative_to_reference` with a positive
 ambiguous member keeps its UUID. The array is never stored empty, and removing
 the last group omits it, so a board without groups keeps its exact bytes.
 
-A board with groups uses `pcbcraft-board/71`, which also accepts the format 69
-records, including zone minimum widths and via protection. Earlier headers refuse `matching_groups`,
-and format 71 requires at least one group. Builds that predate format 71
+A board with groups uses `pcbcraft-board/71`, which also accepts the format 68
+records, including via protection. A board with groups and a zone minimum width
+uses `pcbcraft-board/75` instead. Earlier headers refuse `matching_groups`, and
+formats 71 and 75 require at least one group. Builds that predate format 71
 identify a grouped board as a newer board format.
 
 ## Document ownership

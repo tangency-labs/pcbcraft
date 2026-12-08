@@ -138,8 +138,11 @@ pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// Format 68 vocabulary plus a zone fill minimum width. Written only when a zone sets one, so
 /// boards without one keep their earlier format.
 pub(crate) const ZONE_MIN_WIDTH_BOARD_FORMAT: &str = "pcbcraft-board/69";
-/// Format 69 vocabulary (format 68 plus zone minimum widths) plus authored length-matching groups.
+/// Format 68 vocabulary plus authored length-matching groups. Zone minimum widths are refused.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
+/// Format 71 vocabulary plus zone fill minimum widths. Written only when a board has both
+/// matching groups and a zone minimum width, so boards with either alone keep format 71 or 69.
+pub(crate) const MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/75";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1248,15 +1251,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
+    let both_format = board.format == MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
+    let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT || both_format;
     if matching_group_format != board.matching_groups.is_some() {
-        return Err("board.json: matching_groups require board format 71, and format 71 requires matching_groups".into());
+        return Err("board.json: matching_groups require board format 71 or 75, and those formats require matching_groups".into());
     }
-    // Format 69 requires a zone minimum width; format 71 accepts one as part of its vocabulary.
-    let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT;
-    let supports_zone_min_width = zone_min_width_format || matching_group_format;
+    // Formats 69 and 75 require a zone minimum width; format 71 refuses one.
+    let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || both_format;
+    let supports_zone_min_width = zone_min_width_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = supports_zone_min_width || via_protection_format;
+    let supports_via_protection = supports_zone_min_width || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1616,7 +1620,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            MATCHING_GROUP_BOARD_FORMAT
+            MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | ZONE_MIN_WIDTH_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -1634,7 +1639,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            MATCHING_GROUP_BOARD_FORMAT
+            MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | ZONE_MIN_WIDTH_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -2021,7 +2027,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes, supports_zone_min_width))
         .collect::<Result<Vec<_>, _>>()?;
     if zone_min_width_format && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
-        return Err("board.json: board format 69 requires a zone minimum width".into());
+        return Err(format!("board.json: board format {} requires a zone minimum width", board.format.trim_start_matches("pcbcraft-board/")));
     }
     if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
         return Err("board.json: board format 63 requires an authored zone hole".into());
@@ -2044,7 +2050,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-/// A minimum width needs format 69 or 71 (`supports_min_width`) and is omitted, never stored
+/// A minimum width needs format 69 or 75 (`supports_min_width`) and is omitted, never stored
 /// as 0, when disabled.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
@@ -2075,7 +2081,7 @@ fn decode_zone(
         ));
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69 or later and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69 or 75 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2186,7 +2192,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = MATCHING_GROUP_BOARD_FORMAT;
+    const NEWEST: &'static str = MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3967,15 +3973,18 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Matching groups need format 71, which also
-/// carries zone minimum widths; otherwise a zone minimum width needs format 69, via protection
+/// header needs keeps its earlier format and bytes. Matching groups with a zone minimum width
+/// need format 75, matching groups alone format 71, a zone minimum width alone format 69, via protection
 /// format 68 and a windowed pad override format 67. Metered writers supply the placement facts
 /// from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if !board.matching_groups.is_empty() {
+    let min_width = board.zones.iter().any(|zone| zone.options.min_width_nm != 0);
+    if !board.matching_groups.is_empty() && min_width {
+        MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+    } else if !board.matching_groups.is_empty() {
         MATCHING_GROUP_BOARD_FORMAT
-    } else if board.zones.iter().any(|zone| zone.options.min_width_nm != 0) {
+    } else if min_width {
         ZONE_MIN_WIDTH_BOARD_FORMAT
     } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT
