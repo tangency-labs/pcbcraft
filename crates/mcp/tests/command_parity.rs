@@ -438,6 +438,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ),
             ("net_classes.inspect", Read, json!({})),
             ("net_classes.resolve", Read, json!({"classes":[]})),
+            ("nets.find_class_candidates", Payload("candidates"), json!({"pattern":"SIG*"})),
             ("parameter.list", Read, json!({"scope":"project"})),
             ("parameter.resolve", Read, json!({"sheet":sheet,"text":"@project.TITLE"})),
             ("parameter.set", ParameterEdit, json!({"scope":"project","name":"TITLE","value":"Parity","expected_revision":null})),
@@ -630,6 +631,16 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.preview_reference_rename",
                 Payload("back_annotation_preview"),
                 json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":null}),
+            ),
+            // An applied path edit allocates fresh track IDs that both replies and the UUID-sorted
+            // track list expose, so compare the dry runs: same validation and report, no edit.
+            (
+                "pcb.replace_track_path",
+                Payload("replace_track_path"),
+                json!({"tracks":[track],"points":[
+                    {"x_nm":4_000_000,"y_nm":3_000_000},{"x_nm":5_000_000,"y_nm":4_000_000},
+                    {"x_nm":8_000_000,"y_nm":4_000_000},{"x_nm":9_000_000,"y_nm":3_000_000}
+                ],"dry_run":true,"expected_revision":null}),
             ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
