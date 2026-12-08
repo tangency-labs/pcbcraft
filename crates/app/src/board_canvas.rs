@@ -195,7 +195,7 @@ fn paint_reference_location(
 ) {
     let tokens = pcbcraft_chrome::Tokens::get();
     if let Some(id) = location.zone
-        && let Some(zone) = board.zones().iter().find(|zone| zone.id == id && zone.layer == location.layer)
+        && let Some(zone) = board.zones().iter().find(|zone| zone.id == id && zone.layers.contains(&location.layer))
     {
         for ring in std::iter::once(&zone.points).chain(&zone.holes) {
             let points = ring.iter().map(|&point| camera.screen(point, canvas)).collect();
@@ -2165,7 +2165,7 @@ mod tests {
         let session = &mut h.state_mut().session;
         let board = session.project().unwrap().boards().next().unwrap();
         let target = board.target;
-        let (zone, layer) = (board.zones()[0].id, board.zones()[0].layer);
+        let (zone, layer) = (board.zones()[0].id, board.zones()[0].layers[0]);
         let hole =
             [[3_000_000, 1_000_000], [4_000_000, 1_000_000], [4_000_000, 2_000_000], [3_000_000, 2_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
         session
