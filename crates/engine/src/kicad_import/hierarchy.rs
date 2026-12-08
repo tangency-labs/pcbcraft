@@ -285,18 +285,188 @@ fn enlarge_sheet_symbols(schematic: &mut Schematic, report: &mut Report) -> Vec<
     moves
 }
 
+/// Most candidate items [`check_stubs`] examines on one sheet, across all its moved pins: wire
+/// runs, other stubs and terminals found along a stub's line. Connectivity is built once per
+/// sheet, so ordinary sheets use a handful per pin; only a contrived pile of items along the
+/// stubs reaches this.
+const MAX_STUB_VISITS: usize = 256 * super::MAX_WIRE_PIECES;
+
+/// Closed spans along horizontal (rows, keyed by y) or vertical (columns, keyed by x) lines:
+/// `(start, end, value)`, sorted by start.
+type Lines = BTreeMap<i64, Vec<(i64, i64, usize)>>;
+
+/// The index into a `[Lines; 2]` pair: rows first, then columns.
+fn side(horizontal: bool) -> usize {
+    usize::from(!horizontal)
+}
+
+/// A horizontal or vertical piece as the line it lies on: whether it is horizontal, the line's y
+/// (horizontal) or x (vertical), and its closed span along the line. A zero-length piece counts
+/// as horizontal. `None` for a diagonal piece, which the import refuses before stubs are checked.
+fn on_line(a: pcbcraft_kicad::Point, b: pcbcraft_kicad::Point) -> Option<(bool, i64, i64, i64)> {
+    if a.y_nm == b.y_nm {
+        Some((true, a.y_nm, a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm)))
+    } else if a.x_nm == b.x_nm {
+        Some((false, a.x_nm, a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm)))
+    } else {
+        None
+    }
+}
+
+/// The point at `at` along a row (`horizontal`) or column numbered `line`.
+fn along(horizontal: bool, line: i64, at: i64) -> pcbcraft_kicad::Point {
+    if horizontal { pcbcraft_kicad::Point { x_nm: at, y_nm: line } } else { pcbcraft_kicad::Point { x_nm: line, y_nm: at } }
+}
+
+/// The value of the span in `spans` that contains `at`, when the spans are disjoint and sorted.
+fn run_at(spans: &[(i64, i64, usize)], at: i64) -> Option<usize> {
+    let index = spans.partition_point(|span| span.0 <= at);
+    index.checked_sub(1).map(|index| spans[index]).filter(|span| span.1 >= at).map(|span| span.2)
+}
+
+/// The union-find root of `index`, halving the path on the way.
+fn find(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
+}
+
+/// Join the union-find sets of `a` and `b`.
+fn union(parent: &mut [usize], a: usize, b: usize) {
+    let (a, b) = (find(parent, a), find(parent, b));
+    if a != b {
+        parent[a] = b;
+    }
+}
+
+/// A sheet's authored wiring, connected once for every moved pin on it.
+///
+/// Wire pieces join where they share an end or where one's end lies on the other (a T-join);
+/// pieces that only cross mid-segment stay apart, as in the source tool, and zero-length pieces
+/// are ignored, as the rest of the import ignores them. Collinear pieces that overlap or touch
+/// on one line are merged into a run, since each of them has an end on another; runs on a line
+/// are then disjoint, so a point finds the run through it with one binary search per direction.
+struct SourceWiring {
+    /// The merged runs on each line, each with its connected component.
+    runs: [Lines; 2],
+}
+
+impl SourceWiring {
+    /// Connect `wires`, which must be horizontal or vertical: one sort per line and a near-linear
+    /// union-find over the pieces' ends. Diagonal pieces, refused earlier, are skipped.
+    fn new(wires: &[pcbcraft_kicad::schematic::Line]) -> Self {
+        let mut lines: [Lines; 2] = Default::default();
+        let mut ends = Vec::new();
+        for piece in wires.iter().flat_map(|wire| wire.points.windows(2)) {
+            if piece[0] == piece[1] {
+                continue;
+            }
+            if let Some((horizontal, line, low, high)) = on_line(piece[0], piece[1]) {
+                lines[side(horizontal)].entry(line).or_default().push((low, high, ends.len()));
+                ends.push([piece[0], piece[1]]);
+            }
+        }
+        let mut parent: Vec<usize> = (0..ends.len()).collect();
+        let mut runs: [Lines; 2] = Default::default();
+        for (index, lines) in lines.into_iter().enumerate() {
+            for (line, mut spans) in lines {
+                spans.sort_unstable();
+                let mut merged: Vec<(i64, i64, usize)> = Vec::new();
+                for (low, high, piece) in spans {
+                    match merged.last_mut() {
+                        Some(run) if low <= run.1 => {
+                            run.1 = run.1.max(high);
+                            union(&mut parent, run.2, piece);
+                        }
+                        _ => merged.push((low, high, piece)),
+                    }
+                }
+                runs[index].insert(line, merged);
+            }
+        }
+        let mut wiring = Self { runs };
+        for (piece, ends) in ends.iter().enumerate() {
+            for end in ends {
+                for other in wiring.components_at(*end).into_iter().flatten() {
+                    union(&mut parent, piece, other);
+                }
+            }
+        }
+        for run in wiring.runs.iter_mut().flat_map(|lines| lines.values_mut()).flatten() {
+            run.2 = find(&mut parent, run.2);
+        }
+        wiring
+    }
+
+    /// The components of the row run and the column run through `point`, if any. Before
+    /// [`SourceWiring::new`] finishes, these are pieces in each run rather than components.
+    fn components_at(&self, point: pcbcraft_kicad::Point) -> [Option<usize>; 2] {
+        [
+            self.runs[0].get(&point.y_nm).and_then(|spans| run_at(spans, point.x_nm)),
+            self.runs[1].get(&point.x_nm).and_then(|spans| run_at(spans, point.y_nm)),
+        ]
+    }
+}
+
+/// Points on a sheet indexed by row and by column, with how many lie at each.
+struct Marks([BTreeMap<(i64, i64), usize>; 2]);
+
+impl Marks {
+    /// Index `points`; repeated points are counted.
+    fn new(points: impl IntoIterator<Item = pcbcraft_kicad::Point>) -> Self {
+        let mut marks: [BTreeMap<(i64, i64), usize>; 2] = Default::default();
+        for point in points {
+            *marks[0].entry((point.y_nm, point.x_nm)).or_default() += 1;
+            *marks[1].entry((point.x_nm, point.y_nm)).or_default() += 1;
+        }
+        Self(marks)
+    }
+
+    /// Each distinct point on the row (`horizontal`) or column `line` from `low` to `high`
+    /// inclusive, in order along it, with its count.
+    fn along(&self, horizontal: bool, line: i64, low: i64, high: i64) -> impl Iterator<Item = (pcbcraft_kicad::Point, usize)> + '_ {
+        self.0[side(horizontal)].range((line, low)..=(line, high)).map(move |(&(_, at), &count)| (along(horizontal, line, at), count))
+    }
+}
+
+/// Counts the candidates [`check_stubs`] examines, refusing the import past its limit.
+struct Budget {
+    used: usize,
+    limit: usize,
+}
+
+impl Budget {
+    /// Count one candidate; a `CapExceeded` error once more than `limit` have been counted.
+    fn visit(&mut self) -> Result<(), CommandError> {
+        self.used += 1;
+        if self.used > self.limit {
+            return Err(CommandError::CapExceeded(format!(
+                "Checking the short wires that join moved sheet pins to their wiring examines more than {} items on this sheet; \
+                 an import examines at most that many for now. Enlarge the small sheet symbols in KiCad",
+                self.limit
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Refuse a stub wire from [`enlarge_sheet_symbols`] that would touch anything on its sheet
 /// that isn't already on the pin's source net, since the native wiring would connect it there
 /// and change the authored nets.
 ///
-/// The source net's own wire pieces are the authored ones through the pin's authored position;
-/// a stub may run along them, and items or wire ends lying on them are already connected in
-/// KiCad. Beyond
-/// that, each stub, from the authored position (exclusive) to the new one (inclusive), must stay
-/// clear of other wire pieces, including other stubs and crossings without a dot; symbol pins;
-/// labels and hierarchical labels; junction dots and no-connect marks; and sheet pins other than
-/// its own. The stubs must be the last `moved.len()` wires, in order. The error names the sheet
-/// symbol, the pin, what is in the way and where.
+/// The source net is the authored wiring connected to the pin's authored position (see
+/// [`SourceWiring`]); a stub may run along it, and items or wire ends lying on it are already
+/// connected in KiCad. Beyond that, each stub, from the authored position (exclusive) to the new
+/// one (inclusive), must stay clear of other wire pieces, including other stubs and crossings
+/// without a dot; symbol pins; labels and hierarchical labels; junction dots and no-connect
+/// marks; and sheet pins other than its own. The stubs must be the last `moved.len()` wires, in
+/// order. The error names the sheet symbol, the pin, what is in the way and where.
+///
+/// The authored connectivity and the item indexes are built once per sheet and shared by every
+/// moved pin, so the work is about `(wires + items) log(wires + items)` plus what lies along the
+/// stubs; the latter is capped at [`MAX_STUB_VISITS`] with a `CapExceeded` error.
 pub(super) fn check_stubs(
     schematic: &Schematic,
     moved: &[MovedPin],
@@ -304,62 +474,125 @@ pub(super) fn check_stubs(
     sheet_pins: &[pcbcraft_kicad::Point],
     interface_labels: &[(String, pcbcraft_kicad::Point)],
 ) -> Result<(), CommandError> {
-    type P = pcbcraft_kicad::Point;
-    // The closed box two horizontal or vertical pieces share, if any.
-    let common = |(a, b): (P, P), (c, d): (P, P)| {
-        let (x0, x1) = (a.x_nm.min(b.x_nm).max(c.x_nm.min(d.x_nm)), a.x_nm.max(b.x_nm).min(c.x_nm.max(d.x_nm)));
-        let (y0, y1) = (a.y_nm.min(b.y_nm).max(c.y_nm.min(d.y_nm)), a.y_nm.max(b.y_nm).min(c.y_nm.max(d.y_nm)));
-        (x0 <= x1 && y0 <= y1).then_some((P { x_nm: x0, y_nm: y0 }, P { x_nm: x1, y_nm: y1 }))
-    };
+    check_stubs_within(schematic, moved, placed, sheet_pins, interface_labels, MAX_STUB_VISITS).map(|_| ())
+}
+
+/// [`check_stubs`] with the candidate limit given, returning how many candidates the moved pins
+/// examined together. The count doesn't include building the shared indexes.
+fn check_stubs_within(
+    schematic: &Schematic,
+    moved: &[MovedPin],
+    placed: &[Placed],
+    sheet_pins: &[pcbcraft_kicad::Point],
+    interface_labels: &[(String, pcbcraft_kicad::Point)],
+    limit: usize,
+) -> Result<usize, CommandError> {
+    let mut budget = Budget { used: 0, limit };
     if moved.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let first_stub = schematic.wires.len().saturating_sub(moved.len());
-    // Each authored piece once, ends in a fixed order: the file may repeat a wire, and the source
-    // search below is quadratic in the pieces it visits.
-    let key = |p: P| (p.x_nm, p.y_nm);
-    let mut authored: Vec<(P, P)> = schematic.wires[..first_stub]
-        .iter()
-        .flat_map(|wire| wire.points.windows(2).map(|piece| if key(piece[1]) < key(piece[0]) { (piece[1], piece[0]) } else { (piece[0], piece[1]) }))
-        .collect();
-    authored.sort_by_key(|(a, b)| (key(*a), key(*b)));
-    authored.dedup();
+    let wiring = SourceWiring::new(&schematic.wires[..first_stub]);
+    let mut stubs: [Lines; 2] = Default::default();
+    for (index, pin) in moved.iter().enumerate() {
+        if let Some((horizontal, line, low, high)) = on_line(pin.from, pin.to) {
+            stubs[side(horizontal)].entry(line).or_default().push((low, high, index));
+        }
+    }
+    for spans in stubs.iter_mut().flat_map(|lines| lines.values_mut()) {
+        spans.sort_unstable();
+    }
+    let terminals = [
+        ("a symbol pin", Marks::new(placed.iter().flat_map(|part| &part.pins).map(|(_, point)| *point))),
+        ("a label", Marks::new(schematic.labels.iter().map(|label| label.at).chain(interface_labels.iter().map(|(_, point)| *point)))),
+        ("a junction", Marks::new(schematic.junctions.iter().map(|marker| marker.at))),
+        ("a no-connect mark", Marks::new(schematic.no_connects.iter().map(|marker| marker.at))),
+    ];
+    let sheet_pins = Marks::new(sheet_pins.iter().copied());
     for (offset, pin) in moved.iter().enumerate() {
-        let stub = (pin.from, pin.to);
-        let source = source_pieces(&authored, pin.from, common);
-        let through = |piece: (P, P)| source.contains(&piece);
-        // A point the stub reaches beyond its authored end that isn't already on its source net.
-        let blocks = |point: P| {
-            point != pin.from && common(stub, (point, point)).is_some() && !source.iter().any(|piece| common(*piece, (point, point)).is_some())
-        };
-        let others = authored.iter().copied().filter(|piece| !through(*piece));
-        let stubs = moved.iter().enumerate().filter(|(index, _)| *index != offset).map(|(_, other)| (other.from, other.to));
-        // The source net's run along the stub is one stretch from the authored end, so a piece
-        // meeting the stub is in the way when either end of what they share is beyond it.
-        let wire = others.chain(stubs).find_map(|piece| {
-            let (low, high) = common(piece, stub)?;
-            [low, high].into_iter().find(|point| blocks(*point)).map(|point| ("a wire", point))
-        });
-        let found = wire
-            .or_else(|| {
-                placed.iter().flat_map(|part| &part.pins).map(|(_, point)| *point).find(|point| blocks(*point)).map(|point| ("a symbol pin", point))
-            })
-            .or_else(|| {
-                let mut labels = schematic.labels.iter().map(|label| label.at).chain(interface_labels.iter().map(|(_, point)| *point));
-                labels.find(|point| blocks(*point)).map(|point| ("a label", point))
-            })
-            .or_else(|| schematic.junctions.iter().map(|marker| marker.at).find(|point| blocks(*point)).map(|point| ("a junction", point)))
-            .or_else(|| schematic.no_connects.iter().map(|marker| marker.at).find(|point| blocks(*point)).map(|point| ("a no-connect mark", point)))
-            .or_else(|| {
-                // The pin's own new place is `to`; any other sheet pin on the stub is in the way.
-                let mut own = false;
-                sheet_pins
-                    .iter()
-                    .copied()
-                    .filter(|point| blocks(*point))
-                    .find(|point| *point != pin.to || std::mem::replace(&mut own, true))
-                    .map(|point| ("another sheet pin", point))
-            });
+        // Stubs run along a grown edge's normal, so they are never diagonal.
+        let Some((horizontal, line, low, high)) = on_line(pin.from, pin.to) else { continue };
+        let source = wiring.components_at(pin.from);
+        let on_source = |component: usize| source.contains(&Some(component));
+        // A point on the stub beyond its authored end that isn't already on its source net.
+        let blocks = |point: pcbcraft_kicad::Point| point != pin.from && !wiring.components_at(point).into_iter().flatten().any(on_source);
+        let span_blocks =
+            |start: i64, end: i64| [start.max(low), end.min(high)].into_iter().map(|at| along(horizontal, line, at)).find(|point| blocks(*point));
+        let mut found = None;
+        // Authored runs along the stub's line; the runs are disjoint, so the overlapping ones
+        // are consecutive.
+        if let Some(spans) = wiring.runs[side(horizontal)].get(&line) {
+            let first = spans.partition_point(|span| span.1 < low);
+            for &(start, end, component) in spans[first..].iter().take_while(|span| span.0 <= high) {
+                budget.visit()?;
+                if !on_source(component)
+                    && let Some(point) = span_blocks(start, end)
+                {
+                    found = Some(("a wire", point));
+                    break;
+                }
+            }
+        }
+        // Authored runs crossing the stub's line.
+        if found.is_none() {
+            for (&at, spans) in wiring.runs[side(!horizontal)].range(low..=high) {
+                budget.visit()?;
+                let point = along(horizontal, line, at);
+                if run_at(spans, line).is_some_and(|component| !on_source(component)) && blocks(point) {
+                    found = Some(("a wire", point));
+                    break;
+                }
+            }
+        }
+        // Other stubs on the same line, then across it.
+        if found.is_none()
+            && let Some(spans) = stubs[side(horizontal)].get(&line)
+        {
+            for &(start, end, index) in spans.iter().take_while(|span| span.0 <= high) {
+                budget.visit()?;
+                if index != offset
+                    && end >= low
+                    && let Some(point) = span_blocks(start, end)
+                {
+                    found = Some(("a wire", point));
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            'across: for (&at, spans) in stubs[side(!horizontal)].range(low..=high) {
+                for &(start, end, _) in spans {
+                    budget.visit()?;
+                    let point = along(horizontal, line, at);
+                    if (start..=end).contains(&line) && blocks(point) {
+                        found = Some(("a wire", point));
+                        break 'across;
+                    }
+                }
+            }
+        }
+        for (what, marks) in &terminals {
+            if found.is_some() {
+                break;
+            }
+            for (point, _) in marks.along(horizontal, line, low, high) {
+                budget.visit()?;
+                if blocks(point) {
+                    found = Some((*what, point));
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            // The pin's own new place is `to`; any other sheet pin on the stub is in the way.
+            for (point, count) in sheet_pins.along(horizontal, line, low, high) {
+                budget.visit()?;
+                if blocks(point) && (point != pin.to || count > 1) {
+                    found = Some(("another sheet pin", point));
+                    break;
+                }
+            }
+        }
         if let Some((what, point)) = found {
             return Err(CommandError::InvalidParams(format!(
                 "sheet symbol {:?} is smaller than the native minimum of 10.16 × 7.62 mm; the wire joining its pin {:?} to its source wiring \
@@ -371,40 +604,7 @@ pub(super) fn check_stubs(
             )));
         }
     }
-    Ok(())
-}
-
-/// The authored wire pieces connected to `start`: the pieces through it, then every piece that
-/// meets one already found at an end of either piece (a shared end or a T-join), so a source
-/// wire split into several pieces is followed whole. Pieces that only cross mid-segment are
-/// not joined, as in the source tool. `common` gives the closed box two pieces share.
-fn source_pieces(
-    authored: &[(pcbcraft_kicad::Point, pcbcraft_kicad::Point)],
-    start: pcbcraft_kicad::Point,
-    common: impl Fn(
-        (pcbcraft_kicad::Point, pcbcraft_kicad::Point),
-        (pcbcraft_kicad::Point, pcbcraft_kicad::Point),
-    ) -> Option<(pcbcraft_kicad::Point, pcbcraft_kicad::Point)>,
-) -> Vec<(pcbcraft_kicad::Point, pcbcraft_kicad::Point)> {
-    let touches = |piece: (pcbcraft_kicad::Point, pcbcraft_kicad::Point), point| common(piece, (point, point)).is_some();
-    let mut found = vec![false; authored.len()];
-    let mut queue: Vec<usize> = Vec::new();
-    for (index, piece) in authored.iter().enumerate() {
-        if touches(*piece, start) {
-            found[index] = true;
-            queue.push(index);
-        }
-    }
-    while let Some(index) = queue.pop() {
-        let (a, b) = authored[index];
-        for (other, piece) in authored.iter().enumerate() {
-            if !found[other] && (touches(*piece, a) || touches(*piece, b) || touches((a, b), piece.0) || touches((a, b), piece.1)) {
-                found[other] = true;
-                queue.push(other);
-            }
-        }
-    }
-    authored.iter().zip(found).filter(|(_, found)| *found).map(|(piece, _)| *piece).collect()
+    Ok(budget.used)
 }
 
 fn native_point(point: pcbcraft_kicad::Point) -> Point {

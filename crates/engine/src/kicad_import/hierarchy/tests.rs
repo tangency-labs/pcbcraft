@@ -684,6 +684,64 @@ fn thin_sheet_symbol_stub_refuses_to_join_an_unrelated_terminal() {
     }
 }
 
+/// A staircase of `steps` treads and risers, each its own wire, so one source net is a chain of
+/// `2 × steps` pieces joined end to end; then a short downward stub from the middle of each of
+/// the first `pins` treads, as [`enlarge_sheet_symbols`] appends them, with their moved pins.
+fn staircase_with_stubs(steps: i64, pins: i64) -> (Schematic, Vec<MovedPin>) {
+    const STEP: i64 = 2_540_000;
+    let p = |x_nm, y_nm| pcbcraft_kicad::Point { x_nm, y_nm };
+    let wire = |a, b| pcbcraft_kicad::schematic::Line { uuid: None, points: vec![a, b] };
+    let mut schematic = Schematic::default();
+    for i in 0..steps {
+        schematic.wires.push(wire(p(i * STEP, i * STEP), p((i + 1) * STEP, i * STEP)));
+        schematic.wires.push(wire(p((i + 1) * STEP, i * STEP), p((i + 1) * STEP, (i + 1) * STEP)));
+    }
+    let moved: Vec<MovedPin> = (0..pins)
+        .map(|i| {
+            let from = p(i * STEP + STEP / 2, i * STEP);
+            MovedPin { sheet: "Strip".into(), pin: format!("P{i}"), from, to: p(from.x_nm, from.y_nm + STEP / 2) }
+        })
+        .collect();
+    schematic.wires.extend(moved.iter().map(|pin| wire(pin.from, pin.to)));
+    (schematic, moved)
+}
+
+/// Many moved pins on one long source net: the net's connectivity is built once and shared, so
+/// the work each stub check does is the same whatever the net's length and however many other
+/// moved pins share it, and stays a few candidates per pin.
+#[test]
+fn stub_checks_share_one_long_source_net_with_bounded_work() {
+    let work = |steps, pins| {
+        let (schematic, moved) = staircase_with_stubs(steps, pins);
+        let sheet_pins: Vec<_> = moved.iter().map(|pin| pin.to).collect();
+        check_stubs_within(&schematic, &moved, &[], &sheet_pins, &[], usize::MAX).unwrap()
+    };
+    let one = work(1_500, 1);
+    assert!((1..=4).contains(&one), "{one}");
+    assert_eq!(work(10, 1), one);
+    assert_eq!(work(1_500, 16), 16 * one);
+    assert_eq!(work(1_500, 1_000), 1_000 * one);
+
+    // The shared connectivity still tells an unrelated wire from the source net: a separate
+    // piece crossing the first stub mid-segment is in the way.
+    let (mut schematic, moved) = staircase_with_stubs(1_500, 16);
+    let p = |x_nm, y_nm| pcbcraft_kicad::Point { x_nm, y_nm };
+    let stubs = schematic.wires.split_off(schematic.wires.len() - moved.len());
+    schematic.wires.push(pcbcraft_kicad::schematic::Line { uuid: None, points: vec![p(635_000, 635_000), p(1_905_000, 635_000)] });
+    schematic.wires.extend(stubs);
+    let error = check_stubs_within(&schematic, &moved, &[], &[], &[], usize::MAX).unwrap_err().to_string();
+    assert!(error.contains("pin \"P0\""), "{error}");
+    assert!(error.contains("would touch a wire at (1.27 mm, 0.635 mm)"), "{error}");
+}
+
+/// Past its candidate limit, the stub check refuses the sheet as too large rather than running on.
+#[test]
+fn stub_checks_refuse_past_their_work_limit() {
+    let (schematic, moved) = staircase_with_stubs(100, 16);
+    let error = check_stubs_within(&schematic, &moved, &[], &[], &[], 10).unwrap_err();
+    assert!(matches!(error, CommandError::CapExceeded(_)), "{error}");
+}
+
 /// Sheet text and text boxes that the import keeps are covered by the grown area like any other
 /// item; text outside it, or text the import leaves out, isn't.
 #[test]
