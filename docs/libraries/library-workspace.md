@@ -135,7 +135,13 @@ supports ordering and close protection. Selecting a draft returns compact hosts
 to Items; Browse and source-tree navigation retain the open session document.
 The part form keeps its primary Publish action in a fixed footer outside the
 scrolling fields. A single footprint needs no package selector; package naming
-and the reserved model slot are in Package details.
+and the package's 3D model are in Package details. **Browse…** on the 3D model
+row chooses an exact [model record](../design/3d-model-records.md), **No body**
+marks a package that has no body on purpose, and **Clear** leaves it unbound.
+A bound model shows its alignment: offsets in millimetres and rotations in
+degrees, which stay pending until **Apply alignment**, like supply ranges.
+Pending alignment stays with its package while another package is shown, and
+is dropped only when that package is removed or loses its model.
 
 The docked Preview width is limited by the available workspace rather than a
 fixed 640-point cap. Its sash leaves at least 360 logical points for Items and
@@ -146,9 +152,10 @@ viewport during rendering. Browser width and project contents are unaffected.
 
 **Item › Delete part** removes the selected generic/orderable identity's revisions
 from a writable external folder, after review and dependency checks.
-**Item › Delete symbol** does the same for a selected symbol; parts in loaded
-libraries that use it block removal (#707). When either tool is disabled, its
-tooltip names the reason. **Delete
+**Item › Delete symbol** does the same for a selected symbol, and **Item › Delete
+footprint** for a selected footprint; parts in loaded libraries that use the
+symbol, or have a package using the footprint, block removal (#707). When a
+delete tool is disabled, its tooltip names the reason. **Delete
 library** remains a separate source action. See the [source guide](native-library-sources.md)
 for trash recovery and platform limits.
 

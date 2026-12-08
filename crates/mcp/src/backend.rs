@@ -37,6 +37,15 @@ In the desktop app choose Help → Connect AI assistants…, then connect with `
     )
 }
 
+/// Why an open editor refuses a headless-only command; the same answer whether the editor or
+/// the client in front of it refuses.
+pub(crate) fn headless_only_refusal(id: &str) -> Failure {
+    if id == pcbcraft_engine::library::check::CHECK {
+        return Failure::new(ErrorCode::Unavailable, "Run `library.check` in headless MCP, or use Check library in the desktop Parts Library");
+    }
+    Failure::new(ErrorCode::Unavailable, format!("`{id}` runs only in a headless MCP session or from the command line, not in an open editor"))
+}
+
 /// The `command` of an `engine.execute` request.
 pub(crate) fn command_id(params: &Value) -> Result<&str, Failure> {
     params["command"].as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidRequest, "missing `command`"))
@@ -422,7 +431,8 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Dispatch with the serving backend's version before invoking engine handlers.
 /// Symbol-field, net-label, and pair previews return the engine result even when inspection is disabled.
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
-/// plus `dragged_tracks` for footprint moves.
+/// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves. `project.inspect` reads an
+/// optional `board_view` projection and refuses an unknown one as invalid parameters.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
@@ -445,6 +455,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 && !matches!(
                     id,
                     pcbcraft_engine::nets::INSPECT_CLASSES
+                        | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                         | pcbcraft_engine::nets::intent::INSPECT
                         | pcbcraft_engine::nets::SHEET_OVERVIEW
                         | pcbcraft_engine::nets::INSPECT_APPEARANCE
@@ -452,8 +463,10 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::board::power::TRACK_CAPACITY
                         | pcbcraft_engine::board::region::INSPECT_REGION
                         | pcbcraft_engine::board::power::VOLTAGE_DROP
+                        | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                         | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                         | pcbcraft_engine::board::route::PLAN_ROUTE
+                        | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT
                         | pcbcraft_engine::net_classes::RESOLVE
@@ -481,7 +494,9 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::board::fill::INSPECT_FILL
                         | pcbcraft_engine::EXPORT_FABRICATION
                         | pcbcraft_engine::board::arc::SET_ARCS
+                        | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                         | pcbcraft_engine::MERGE_TRACKS
+                        | pcbcraft_engine::REPLACE_TRACK_PATH
                         | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                         | pcbcraft_engine::netlist::EXPORT_NETLIST
                         | pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST
@@ -519,7 +534,11 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }
         }
-        "project.inspect" => Ok(session.inspect()),
+        "project.inspect" => {
+            let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
+                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
+            Ok(session.inspect_projected(projection))
+        }
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
             let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])
