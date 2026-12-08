@@ -1506,6 +1506,29 @@ fn a_pad_reached_by_one_spoke_is_reported_with_found_and_required_counts() {
     assert_eq!(hemmed_airwires, airwires, "the single spoke still joins the pad");
 }
 
+/// With a minimum width, every thermal pad is recounted against the trimmed copper. A spoke
+/// exactly as wide as the minimum survives the trim, so the pad keeps its one spoke and the
+/// finding still names one of two, with the pad still joined.
+#[test]
+fn a_spoke_as_wide_as_the_minimum_width_still_counts_after_the_trim() {
+    use super::super::drc::Kind;
+    let mut s = fixture(Connection::Thermal, 0);
+    let (pad, _, [north, south]) = thermal_spoke_blocks(&s);
+    block_thermal_spoke(&mut s, north);
+    block_thermal_spoke(&mut s, south);
+    let v = view(&s);
+    let airwires = v.ratsnest_with_copper(&compute(v).unwrap().copper).unwrap().lines.len();
+    let zone = v.zones()[0].id;
+    let options = Options { min_width_nm: v.zones()[0].options.spoke_width_nm, ..v.zones()[0].options };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"options":options,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let report = v.check_design(v.effective_rules().values);
+    let found: Vec<_> = report.violations.into_iter().filter(|violation| violation.kind == Kind::ThermalSpokes).collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].message, format!("Pad {pad} reaches the zone with 1 of 2 required thermal spokes."));
+    assert_eq!(v.ratsnest_with_copper(&compute(v).unwrap().copper).unwrap().lines.len(), airwires, "the spoke still joins the pad");
+}
+
 #[test]
 fn a_pad_is_not_credited_when_its_only_spoke_lands_on_a_removed_island() {
     use super::super::drc::Kind;
