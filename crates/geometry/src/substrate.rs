@@ -112,7 +112,8 @@ pub fn build_with_recesses(
 }
 
 /// Mesh the board with Z = 0 at the top. Use direct profile triangulation for separated
-/// holes and fall back to the solid kernel when a drill crosses a boundary or another drill.
+/// holes and slots, and fall back to the solid kernel when an opening crosses or comes near
+/// a boundary or another opening.
 pub fn display_board(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64, chord_nm: i64) -> Result<BoardMesh> {
     display_board_with_slots(paths, drills, &[], thickness_nm, chord_nm)
 }
@@ -129,9 +130,7 @@ pub fn display_board_with_slots(
         return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
     }
     let (regions, drills) = inputs(paths, drills, thickness_nm)?;
-    if slots.is_empty()
-        && let Some(mesh) = preview::mesh(&regions, &drills, thickness_nm, chord_nm)
-    {
+    if let Some(mesh) = preview::mesh(&regions, &drills, slots, thickness_nm, chord_nm) {
         return Ok(mesh);
     }
     let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
@@ -150,15 +149,19 @@ pub fn planar_outline(paths: &[OutlinePath]) -> Result<crate::planar::Regions> {
 impl SlotDrill {
     /// Build the exact round-ended cutter profile in the substrate plane.
     pub fn profile(self) -> Result<crate::planar::Regions> {
-        if !(1..=MAX_LENGTH_NM).contains(&self.width_nm)
-            || self
-                .ends
-                .iter()
-                .any(|&end| !bounded(end) || end.0.iter().map(|p| p.abs()).max().unwrap_or_default() * 2 + self.width_nm > MAX_LENGTH_NM * 2)
-        {
+        if !self.in_range() {
             return Err(invalid("through slot must be positive and lie within the geometry range"));
         }
         crate::planar::Regions::rounded_core(&self.ends.map(|end| end.0), self.width_nm as f64 / 2.)
+    }
+
+    /// Whether the width is positive and the whole slot lies within the geometry range.
+    pub(crate) fn in_range(self) -> bool {
+        (1..=MAX_LENGTH_NM).contains(&self.width_nm)
+            && self
+                .ends
+                .iter()
+                .all(|&end| bounded(end) && end.0.iter().map(|p| p.abs()).max().unwrap_or_default() * 2 + self.width_nm <= MAX_LENGTH_NM * 2)
     }
 }
 

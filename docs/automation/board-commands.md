@@ -33,9 +33,9 @@ Fabrication outputs shift every coordinate to this origin and write Y up, as see
 from the top; rotations are unchanged. The export result's `fabrication.origin` names
 the `anchor`, its `source` (`{"kind":"builtin"}` without a saved origin, otherwise
 `{"kind":"board","origin":"<uuid>"}`), the resolved `at` point in board coordinates, and `axes: "x_right_y_up"`. Without a saved origin, outputs
-are measured from board zero. Gerber writes exact nanometres; Excellon rounds each
-millimetre value to three decimals from integer nanometres with halves going up, so
-moving the origin by whole micrometres shifts every written value by exactly that amount.
+are measured from board zero. Gerber and Excellon coordinates are both exact
+nanometres (Excellon writes six decimal millimetres), so moving the origin by any
+whole number of nanometres shifts every written coordinate by exactly that amount.
 
 ## Assembly output profiles
 
@@ -86,7 +86,8 @@ identity. Limits are 64 identities including retired and watermark-only ones, 12
 and 4096 corrections across retained revisions. Cleanup on edits releases only
 unadopted superseded or retired payloads; adopted revisions survive retirement,
 offline save/reopen and Undo/Redo. Undo shares immutable payloads. Profiles change
-no board geometry or fabrication output. No placement exporter, import/export
+no board geometry or fabrication output. The Base
+[placement file](../manufacturing/bom-and-placement.md) does not apply them yet. No import/export
 wrapper or profile-management UI is provided here.
 
 ## Assembly orientation check
@@ -169,7 +170,23 @@ names are not checked yet.
 `schematic.set_no_connect` uses `target: {"part":"component-N","terminal":"1"}`
 for a logical pin, or `target: {"junction":"junction-N"}` for a physical open
 wire end, plus `marked` and `expected_revision`. Both forms use the same edits
-as Q and the Capture tool. `schematic.check_no_connects` returns a read-only,
+as Q and the Capture tool. To mark or clear many at once, send `targets`, a
+list of 1 to 4096 such objects, instead of `target`; every listed target gets
+the same `marked` state. The published parameter schema requires exactly one
+of `target` and `targets` with a top-level `oneOf`, so a schema validator
+refuses a call with both or neither, as the command does. The list is checked
+as a whole before anything changes and is one revision and one Undo step. An unknown or malformed target
+refuses the whole call with an error that starts `targets[N]` and the target's
+value, and the revision stays the same. With `marked: true`, so does a wire end
+that is not dangling or a target past the marker limit. Removing marks
+(`marked: false`) has no dangling-end requirement, so a list can clear retained
+marks whose wire end has since been connected. A target
+already in the requested state, or listed twice, is left unchanged, and a list
+that changes nothing is a no-op. This includes a marked pin whose placed
+appearance was removed or whose electrical type changed after it was marked:
+marking it again keeps the stored mark and its captured type, and
+`schematic.check_no_connects` keeps reporting the conflict. To capture the new
+type, remove the mark and add it again. `schematic.check_no_connects` returns a read-only,
 revision-qualified report even with `inspect:false`; its `markers`/`findings`
 arrays describe pins and `wire_markers`/`wire_findings` describe wire ends.
 Totals and truncation cover both. These markers record intent without changing
@@ -246,6 +263,10 @@ These commands honor the caller's command API version pin, including dry runs.
 For live MCP and Assistant requests, cancellation before the commit grant
 leaves the document and history unchanged. Previews and identical updates do
 not consume the grant.
+When an applied create is answered with `inspect: false`, the reply carries
+`revision` and `pair`: the stored record in the same shape as
+`project.net_registry.pairs` (`id`, `name`, `positive`, `negative`, and `state`
+when review is needed).
 A stale revision returns `stale_revision`; a missing pair on update or removal
 returns `not_found`; exceeding the pair count, registry byte limit, or native
 per-file or project byte budget returns `cap_exceeded`. Each applied change has
@@ -263,6 +284,14 @@ explicitly addressed `board`. Both queries return their data with `inspect: fals
 See the [property, conflict and storage contract](../formats/net-classes.md) for examples
 and precedence. `nets.inspect_classes` discovers current typed targets without
 promotion; with a target it returns bindings, origins and conflicts.
+`nets.find_class_candidates` previews authored names matching a `*`/`?` pattern
+and returns typed targets and current classes in strictly bounded pages
+(`offset`, `name_offset`, `limit`, `max_bytes`, `expected_revision`) across
+`candidates` then `unregistered`, with a revision-pinned `next` continuation
+when more matches or split aliases remain. It returns data with `inspect: false`
+and does not edit the project. See
+[pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+for applying reviewed choices with `nets.set_properties`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
@@ -310,7 +339,7 @@ field is still refused. Saved records never contain them.
 
 ## Footprint moves and dragged tracks
 
-`pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
+`pcb.set_footprint_transform`, `pcb.place_near_pad` and `pcb.align_footprints` carry the ends of tracks
 that sit on a moved pad on the track's layer; the rest of each track stretches
 (see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
 Their result names those tracks in `dragged_tracks`, taken from the same pass
@@ -334,14 +363,102 @@ number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.
 
-With the default `inspect: true`, `dragged_tracks` is added beside the project
-inspection. With `inspect: false` the result is only `revision` and
-`dragged_tracks`. Undo restores the tracks with the footprints in one step.
-In an open editor, a move whose complete reply (the inspection with
-`dragged_tracks`) would exceed the 16 MiB live reply limit is refused with
+The same result lists courtyard overlaps between the moved footprints and
+their neighbours in `courtyard_overlaps`. These are warnings: the move is still
+made. Each entry is the `courtyard_overlap` finding that `pcb.check_design`
+reports for that pair, with the same `items` (earlier placement first),
+`message` and `at` point:
+
+```json
+{"courtyard_overlaps": {
+  "board": "<board uuid>", "count": 1, "truncated": false,
+  "overlaps": [{"kind": "courtyard_overlap", "message": "Footprint courtyards overlap",
+                "at": {"x_nm": 1075000, "y_nm": 500000}, "items": ["footprint-3", "footprint-5"]}]}}
+```
+
+Only pairs that include a moved footprint are checked, and only neighbours
+whose courtyard can reach a moved courtyard on the same side are resolved, so
+the cost follows the moved set rather than the board. Zones are not refilled
+and nothing else from the design check runs: footprint rule areas, silkscreen
+and copper findings still need `pcb.check_design`. The list is in the design
+check's report order (by `at` point, then `items`) and stops at the first 256
+entries in that order, with `count` and `truncated` as for `dragged_tracks`. A move that
+changes nothing reports `count: 0`.
+
+With the default `inspect: true`, `dragged_tracks` and `courtyard_overlaps` are
+added beside the project inspection. With `inspect: false` the result is only
+`revision`, `dragged_tracks` and `courtyard_overlaps`, plus `placement` for
+`pcb.place_near_pad`. Undo restores the tracks with the footprints in one step.
+
+For `pcb.set_footprint_transform` and `pcb.align_footprints`, `dry_run: true`
+plans the move and refuses it exactly as the edit would (a
+stale revision, a locked footprint or a new short), then returns `revision`,
+`"dry_run": true`, `dragged_tracks` and `courtyard_overlaps` without the
+project inspection. The project, revision and Undo/Redo do not change.
+
+In an open editor, a move whose complete reply (the inspection with both
+reports) would exceed the 16 MiB live reply limit is refused with
 `cap_exceeded` before anything changes; retry it with `inspect: false`.
 Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
-report its dragged tracks yet, and neither does `pcb.move_items`.
+report its dragged tracks or courtyard overlaps yet; a set-pitch `dry_run`
+does report both. `pcb.move_items` and footprint placement commands
+(`pcb.place_footprint` and the assigned-footprint placements) report neither.
+
+## Placing a footprint next to a pad
+
+`pcb.place_near_pad` moves one footprint next to a pad of another footprint, so
+an agent can put a decoupling capacitor, series resistor or pull-up at the pin it
+serves without working out coordinates:
+
+```json
+{"footprint": "footprint-12", "anchor_footprint": "footprint-3", "anchor_pad": "8",
+ "direction": "auto", "gap_nm": 200000, "rotation": 90, "expected_revision": 41}
+```
+
+- The moved part's courtyard sits `gap_nm` (default 0, touching) beyond the
+  anchor footprint's courtyard on the `direction` side: `left`, `right`, `above`
+  or `below`, as seen from the top with Y pointing down. Parts without a
+  courtyard are measured by their effective pad copper: every land the pad has
+  on any copper layer, including per-layer overrides and pad-owned copper
+  artwork. A legacy center-only pad counts its center.
+- Across that direction, the moved part's first pad in the same net membership
+  as the anchor pad is level with the anchor pad. Membership is the board's net
+  identity, not its display name: two separate unwired terminals that both show
+  `Unconnected` do not match. When no pad shares the membership, the origin is
+  level with the anchor pad.
+- `rotation` and `side` (`front` or `back`) set the moved part's orientation;
+  omitted, it keeps its own. The position is computed at that orientation.
+- `auto` (the default) tries the four directions nearest first, by the distance
+  from the anchor pad to the aligned pad, and takes the first free one.
+
+A spot is free when the moved courtyard overlaps no other same-side courtyard
+(touching is allowed, as in DRC), enters no footprint rule area that forbids
+footprints, does not bring the part's own such rule areas over another
+courtyard, and stays inside a closed board outline when one exists. A rule
+area that cannot be resolved refuses every spot, and so does a board outline
+whose footprint cut-outs or outline paths cannot be resolved. A part without a courtyard is
+not checked for courtyard overlaps or for entering rule areas, since DRC does
+not check those either. It is still checked against the board outline, by the
+bounds of its effective pad copper, and still refused when its own rule areas would cover another
+courtyard or when a rule area cannot be resolved. A part with neither a
+courtyard nor pads is not checked against the board outline. When no
+tried spot is free, the command is refused as `unavailable` and nothing
+changes. The message names each direction and its reason, for example
+`No free spot next to U1 (footprint-3) pad 8. right: courtyard overlaps R4 (footprint-9).`
+
+The move uses the same transform as `pcb.set_footprint_transform`: a locked
+part is refused, track ends on its pads follow ([dragged tracks](#footprint-moves-and-dragged-tracks)),
+moves that would join two nets are refused, and Undo restores it in one step.
+The result adds `placement` with the chosen `x_nm`, `y_nm`, `rotation`, `side`,
+`direction`, `gap_nm`, `anchor` and `aligned_pad` (null when no pad shares the
+anchor pad's net membership), also with `inspect: false`. Like the other moves,
+it also reports `dragged_tracks` and `courtyard_overlaps`; the chosen spot is
+already free of same-side courtyard overlaps, so that list is normally empty.
+`pcb.place_near_pad` takes no `dry_run`.
+
+Not yet covered: choosing which pad faces the anchor, a distance limit, a list
+of anchor pads, a dry run that lists the candidates, and batch placement
+([#969](https://github.com/tangency-labs/pcbcraft/issues/969)).
 
 ## Route planning and connected drags
 

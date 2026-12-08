@@ -620,7 +620,7 @@ fn saving(ui: &mut Ui, data: &mut PageData<'_>) {
         });
         settings::hint(
             ui,
-            "Keeps a copy of unsaved work in a recovery folder outside the project, renewed at this interval and right after a slow change. Off keeps nothing. Copies left by earlier sessions are removed after 14 days. Restoring a copy after a crash is not available yet.",
+            "Keeps a copy of unsaved work in a recovery folder outside the project, renewed at this interval and right after a slow change. Off keeps nothing. Copies left by earlier sessions are removed after 14 days. Desktop startup offers abandoned recovery entries without changing saved projects.",
         );
     });
     settings::section(ui, "Project", |ui| {
@@ -1003,6 +1003,40 @@ mod tests {
             assert_eq!(follow.paper().fill(), t.schematic_paper);
             assert_eq!(Preferences { schematic_paper_background: PaperBackground::Uniform, ..custom }.paper().fill(), custom.paper().canvas);
         }
+    }
+
+    /// Switch the actual chrome theme without rendering a window or changing the project.
+    /// Neither print style may inherit view inks; the same style produces identical PDF bytes.
+    #[test]
+    fn schematic_pdf_print_ink_is_independent_of_app_theme() {
+        use pcbcraft_engine::{
+            Session,
+            schematic_pdf::{PrintStyle, export_project_with_style},
+        };
+        use serde_json::json;
+
+        let ctx = egui::Context::default();
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let sheet = session.project().unwrap().sheet_target().id();
+        let rev = session.revision();
+        session
+            .apply(
+                "schematic.place_net_label",
+                &json!({"sheet": sheet, "style": "global", "name": "PRINT_INK", "x_nm": 25_400_000, "y_nm": 25_400_000, "expected_revision": rev}),
+            )
+            .unwrap();
+        let project = session.project().unwrap();
+        let export = |theme| {
+            let prefs = Preferences { theme, ..Preferences::default() };
+            pcbcraft_chrome::theme::apply(&ctx, prefs.is_dark(None));
+            assert_eq!(ctx.global_style().visuals.dark_mode, theme == ThemeChoice::Dark);
+            [PrintStyle::Monochrome, PrintStyle::Color].map(|style| export_project_with_style(project, style).unwrap())
+        };
+        let dark = export(ThemeChoice::Dark);
+        let light = export(ThemeChoice::Light);
+        assert_ne!(dark[0], dark[1]);
+        assert_eq!(dark, light);
     }
 
     #[test]

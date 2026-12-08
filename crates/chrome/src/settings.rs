@@ -5,7 +5,7 @@
 //! A row is found by being drawn: nothing registers for search.
 
 use egui::{Align, FontId, Id, Key, Label, Layout, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use solidcraft_ui_kit::{self as kit, Container, Surface, Window};
+use solidcraft_ui_kit::{self as kit, Window};
 
 use crate::{Tokens, fonts, menu::MenuIcon};
 
@@ -110,7 +110,7 @@ pub fn paged_window<S>(
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let window = Window::new(id, "settings", title).fields().actions("OK", "Cancel", Some("Apply")).apply_enabled(footer.apply_enabled);
     let mut defaults = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         let width = (t.form_card_width * 10.0 / 3.0).min(ui.ctx().content_rect().width() - 2.0 * t.space_16).max(0.0);
         ui.set_width(width);
         let page_style = ui.style().clone();
