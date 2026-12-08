@@ -6,6 +6,8 @@ use egui_kittest::{Harness, kittest::Queryable};
 mod native;
 #[cfg(target_os = "linux")]
 mod native_detached;
+#[cfg(not(target_arch = "wasm32"))]
+mod reference_cold;
 mod screenshot;
 mod window_size;
 
@@ -1198,6 +1200,54 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
     }
 }
 
+/// A sheet pin moves through named input alone: a projected right click on its name opens its
+/// scoped menu, whose `Move` handle picks the pin up for a projected click to place; a projected
+/// drag from its name then moves it onto the top edge. Each move is one revision.
+#[test]
+fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
+    use crate::tests::hierarchy::{movable_sheet, wired_sheet_pin};
+    use pcbcraft_engine::schematic::{GRID_NM as G, Point, WireEndpoint};
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let end = WireEndpoint::SheetPin(pin);
+    let at = |h: &mut Harness<'_, PcbApp>, x_nm: i64, y_nm: i64| {
+        let projected = project(h, view, x_nm, y_nm).unwrap();
+        assert_eq!(projected["on_canvas"], true, "{projected}");
+        json!({"x":projected["x"],"y":projected["y"]})
+    };
+    let name = at(&mut h, 16 * G - 3 * G / 2, 4 * G);
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":name})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let scope = format!("canvas_menu:{view}:schematic:hierarchy:label-{pin}:");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
+    let handles = handles["handles"].as_array().unwrap();
+    assert!(handles.iter().any(|target| target["name"] == format!("{scope}Move") && target["enabled"] == true), "{handles:?}");
+    assert!(handles.iter().all(|target| target["name"] == format!("{scope}Move")), "a sheet pin offers Move only: {handles:?}");
+    let revision = h.state().session.revision();
+    click_handle(&mut h, &format!("{scope}Move"));
+    let to = at(&mut h, 16 * G, 8 * G);
+    command(&mut h, "ui.click", json!({"window":0,"target":to})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 16 * G, y_nm: 8 * G }));
+    assert_eq!(h.state().session.revision(), revision + 1);
+
+    let (from, to) = (at(&mut h, 16 * G - 3 * G / 2, 8 * G), at(&mut h, 6 * G, -2 * G));
+    command(&mut h, "ui.drag", json!({"window":0,"from":from,"to":to,"steps":8})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 0 }));
+    assert_eq!(project.sheet_symbols()[0].at, Point { x_nm: 0, y_nm: 0 }, "the sheet stays");
+    assert_eq!(h.state().session.revision(), revision + 2);
+}
+
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
 fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
@@ -1271,6 +1321,131 @@ fn named_drc_finding_selects_and_frames_its_track() {
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
     assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == false), "{handles}");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap_err().contains("disabled"));
+}
+
+/// Wait for the focused view's DRC card to finish its queued check through ordinary frames.
+fn finish_card_check(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..1000 {
+        h.step();
+        if !h.state().views.active.board.drc.pending() {
+            break;
+        }
+    }
+    h.run();
+    assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
+}
+
+/// The DRC card pages through more findings than one listing holds. Previous and Next page are
+/// live targets disabled at the ends; each page lists the same findings as `pcb.check_design`
+/// with that offset, with the engine's total. Row targets use the global finding position, so
+/// `finding:1000` on the second page focuses that finding. Enter on a focused page button pages
+/// like a click. An edit disables every paging and row target and a direct page request is
+/// refused, and nothing ever edits the project.
+#[test]
+fn named_drc_pages_list_every_finding_with_global_row_targets() {
+    use pcbcraft_engine::{board::drc::MAX_LISTED, schematic::Point};
+    let mut h = ready();
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+    h.state_mut().browser.open = false;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let top = {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id.to_string()
+    };
+    // Five zigzag routes of narrow segments: every segment is its own track width finding, so
+    // the board has more findings than one card page lists.
+    for row in 0..5i64 {
+        let points: Vec<Point> =
+            (0..256i64).map(|step| Point { x_nm: step * 200_000, y_nm: 20_000_000 + row * 2_000_000 + (step % 2) * 200_000 }).collect();
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let board = h.state().views.active.board.target.unwrap().board;
+    let engine = |h: &Harness<'_, PcbApp>, offset: usize| h.state().session.check_design(&json!({"board":board,"offset":offset})).unwrap();
+    let first = engine(&h, 0);
+    let second = engine(&h, MAX_LISTED);
+    let total = first["total"].as_u64().unwrap() as usize;
+    assert!(total > MAX_LISTED, "the fixture needs a second page: {total}");
+    let state = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (app.session.revision(), app.files.dirty(&app.session), app.session.available("edit.undo"), app.session.inspect())
+    };
+    let before = state(&h);
+
+    let prefix = format!("board_drc:{view}:");
+    let previous = format!("{prefix}page:previous");
+    let next = format!("{prefix}page:next");
+    let enabled = |h: &mut Harness<'_, PcbApp>, name: &str| {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().find(|target| target["name"] == name).map(|target| target["enabled"] == true)
+    };
+    let listed = |h: &Harness<'_, PcbApp>| {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        (report.offset, report.total, report.next_offset, json!(report.violations))
+    };
+    let range = |from: usize| format!("{}–{} of {total} findings", from + 1, (from + MAX_LISTED).min(total));
+
+    h.state_mut().run_drc();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h), (0, total, Some(MAX_LISTED), first["violations"].clone()));
+    assert!(h.query_by_label_contains(&range(0)).is_some(), "the card shows the first page's range");
+    assert_eq!(enabled(&mut h, &previous), Some(false), "the first page has no previous page");
+    assert_eq!(enabled(&mut h, &next), Some(true));
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:0")), Some(true));
+
+    click_handle(&mut h, &next);
+    finish_card_check(&mut h);
+    let after = second["next_offset"].as_u64().map(|offset| offset as usize);
+    assert_eq!(listed(&h), (MAX_LISTED, total, after, second["violations"].clone()));
+    assert!(h.query_by_label_contains(&range(MAX_LISTED)).is_some(), "the card shows the second page's range");
+    assert_eq!(enabled(&mut h, &previous), Some(true));
+    assert_eq!(enabled(&mut h, &next), Some(after.is_some()));
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:0")), None, "first-page rows are no longer listed");
+
+    // The global row target on the second page focuses the engine's finding at that position.
+    let finding = &second["violations"][0];
+    let tracks: std::collections::BTreeSet<_> =
+        finding["items"].as_array().unwrap().iter().filter_map(|item| uuid::Uuid::parse_str(item.as_str()?).ok()).collect();
+    assert!(!tracks.is_empty(), "{finding}");
+    click_handle(&mut h, &format!("{prefix}finding:{MAX_LISTED}"));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().views.active.board.tracks.selected, tracks);
+
+    click_handle(&mut h, &previous);
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h), (0, total, Some(MAX_LISTED), first["violations"].clone()));
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:0")), Some(true));
+
+    h.get_by_label("Next page").focus();
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED, "Enter on the focused Next page button pages");
+    assert_eq!(state(&h), before, "paging and focusing edit nothing");
+
+    let revision = h.state().session.revision();
+    let ends = [Point { x_nm: 0, y_nm: 60_000_000 }, Point { x_nm: 5_000_000, y_nm: 60_000_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":ends,"expected_revision":revision}));
+    h.run();
+    assert_eq!(enabled(&mut h, &previous), Some(false), "an out-of-date result cannot page");
+    assert_eq!(enabled(&mut h, &next), Some(false));
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:{MAX_LISTED}")), Some(false));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":previous})).unwrap_err().contains("disabled"));
+    let edited = state(&h);
+    h.state_mut().page_drc(Vec::new());
+    assert_eq!(h.state().message.as_deref(), Some(crate::board_drc::OUT_OF_DATE));
+    assert!(!h.state().views.active.board.drc.pending(), "a refused page queues no check");
+    assert_eq!(listed(&h).0, MAX_LISTED, "the displayed page stays");
+    assert_eq!(state(&h), edited);
 }
 
 /// A finding over two overlapping Board Outline drawings frames both and focuses its marker
@@ -1389,6 +1564,143 @@ fn named_browser_row_zooms_to_its_symbol() {
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.as_str()));
     assert!(h.state().views.active.camera.zoom() > fitted);
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// A selected straight track can be checked and located through named controls. Removing
+/// derived pours at the same revision disables the old finding and yields unavailable evidence.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
+    use pcbcraft_engine::{
+        ADD_TRACKS, REFILL_ZONES, UNFILL_ZONES,
+        board::{reference_check::CHECK, zones::SET_ZONE},
+        persistence::encode_documents,
+    };
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let inspected = h.state().session.inspect();
+    let board = inspected["project"]["boards"][0]["id"].clone();
+    let front = inspected["project"]["boards"][0]["zones"][0]["layer"].clone();
+    let net = inspected["project"]["boards"][0]["zones"][0]["net"].clone();
+    let setup = inspected["project"]["board"]["setup"].clone();
+    let back = setup["stackup"]["strata"].as_array().unwrap().last().unwrap()["layer"].clone();
+    let execute = |h: &mut Harness<'_, PcbApp>, id, mut params: Value| {
+        if !matches!(id, REFILL_ZONES | UNFILL_ZONES) {
+            params["expected_revision"] = json!(h.state().session.revision());
+        }
+        h.state_mut().session.execute(id, &params).unwrap()
+    };
+    // Shrink only the front zone; leave the back track clear of board edges and pads.
+    let zone = inspected["project"]["boards"][0]["zones"][0]["id"].clone();
+    let points = [[0, -4000000], [14000000, -4000000], [14000000, 6000000], [0, 6000000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    execute(&mut h, SET_ZONE, json!({"board":board,"zone":zone,"points":points}));
+    execute(
+        &mut h,
+        ADD_TRACKS,
+        json!({"board":board,"layer":back,"width_nm":250000,"points":[{"x_nm":-3000000,"y_nm":-2000000},{"x_nm":3000000,"y_nm":-2000000}]}),
+    );
+    execute(&mut h, REFILL_ZONES, json!({"board":board}));
+    let track: uuid::Uuid = serde_json::from_value(h.state().session.inspect()["project"]["boards"][0]["tracks"][0]["id"].clone()).unwrap();
+    let request = json!({"board":board,"track":track,"references":{"above":{"layer":front,"net":net}}});
+    let report = execute(&mut h, CHECK, request.clone());
+    assert!(report["reference_copper"].get("profile").is_none());
+    let geometry = &report["reference_copper"]["references"][0]["geometry"];
+    assert_eq!(geometry["state"], "uncovered", "{report}");
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().views.active.board.tracks.selected = [track].into();
+    h.state_mut().views.active.board.set_layer(front.as_str().unwrap(), false, Some(false));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:Reference copper");
+    click_handle(&mut h, "reference_copper:layer");
+    click_handle(&mut h, &format!("reference_copper:layer:{}", front.as_str().unwrap()));
+    click_handle(&mut h, "reference_copper:net");
+    click_handle(&mut h, &format!("reference_copper:net:{}", net.as_str().unwrap()));
+    click_handle(&mut h, "reference_copper:check");
+    let locate = format!("reference_copper:locate:{}:0", front.as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err() {
+        assert!(Instant::now() < deadline, "Reference result did not expose gap location");
+        tick(&mut h);
+        std::thread::yield_now();
+    }
+    click_handle(&mut h, &locate);
+    let state = h.state();
+    let target = state.views.active.board.target.unwrap();
+    let selection = Some(crate::board_reference_check::Selection::Track { id: track, layer: serde_json::from_value(back).unwrap() });
+    let region = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
+    assert_eq!(json!(region.layer), front);
+    assert!(!state.views.active.board.hidden_layers.contains(front.as_str().unwrap()));
+    assert!(region.bounds_nm[0] < region.bounds_nm[2]);
+    let camera = &state.views.active.camera;
+    assert!(camera.shows(crate::board_canvas::reference_range_rect(camera, egui::Rect::ZERO, region.bounds_nm)));
+    assert_eq!(state.views.active.board.tracks.selected, [track].into());
+
+    assert_eq!(json!(region.bounds_nm), geometry["findings"][0]["bounds_nm"]);
+    assert_eq!(state.session.revision(), revision);
+    assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before);
+    execute(&mut h, UNFILL_ZONES, json!({"board":board}));
+    let state = h.state();
+    assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    let unfilled = execute(&mut h, CHECK, request.clone());
+    assert_eq!(unfilled["reference_copper"]["references"][0]["status"], "unavailable");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Repair the authored zone, not the requirement or the track. The next named click
+    // reuses the visible layer/net selection instead of asking for input again.
+    let repaired =
+        [[-6000000, -4000000], [14000000, -4000000], [14000000, 6000000], [-6000000, 6000000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    execute(&mut h, SET_ZONE, json!({"board":board,"zone":zone,"points":repaired}));
+    execute(&mut h, REFILL_ZONES, json!({"board":board}));
+    h.run();
+    let result = execute(&mut h, CHECK, request);
+    assert_eq!(result["reference_copper"]["references"][0]["geometry"]["state"], "covered", "{result}");
+    click_handle(&mut h, "reference_copper:check");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().views.active.board.reference_check.pending() {
+        assert!(Instant::now() < deadline, "Reference repair check did not finish");
+        tick(&mut h);
+        std::thread::yield_now();
+    }
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    h.get_by_label("Manual comparison — no schematic rule checked.");
+    h.get_by_label("Zone fill only. Finished openings and return connections are not checked.");
+    h.get_by_label("Retained zone fill spans the whole projection.");
+    let group = &result["reference_copper"]["references"][0]["geometry"]["matching"][0];
+    let id = group["component"]["copper"].as_u64().unwrap_or_else(|| panic!("expected a copper group: {group}"));
+    let section = format!("reference_copper:matching:{}", front.as_str().unwrap());
+    let witness = format!("{section}:copper:{id}");
+    click_handle(&mut h, &section);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command(&mut h, "ui.at", json!({"window":0,"handle":witness})).is_err() {
+        assert!(Instant::now() < deadline, "Matching witness did not appear");
+        tick(&mut h);
+    }
+    h.get_by_label("Copper groups include modeled pad, track, via or arc copper.");
+    assert!(h.query_by_label("Zone-only groups have no modeled pad, track, via or arc copper.").is_none());
+    h.get_by_label("Finished connectivity is not verified.");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, &format!("Show copper group {id} overlap"));
+    click_handle(&mut h, &witness);
+    let state = h.state();
+    let marker = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
+    assert_eq!(marker.marker, crate::board_reference_check::Marker::MaterialWitness);
+    assert_eq!(json!(marker.bounds_nm), group["bounds_nm"]);
+    assert_eq!(json!(marker.zone), group["zone"]);
+    let board_view = state.session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(marker.frame_bounds_nm(board_view), marker.bounds_nm);
+    assert_eq!(state.views.active.board.tracks.selected, [track].into());
+    let before_unfill = encode_documents(state.session.snapshot().unwrap()).unwrap();
+    execute(&mut h, UNFILL_ZONES, json!({"board":board}));
+    let state = h.state();
+    assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
+    assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before_unfill);
 }
 
 /// Folding a Browser group only changes visibility, while its named child uses normal selection.
@@ -1725,6 +2037,69 @@ fn named_board_setup_stages_layers_and_materials_until_apply() {
         h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     }
+}
+
+/// Scroll the Board Setup page by its lowest visible stackup control until `handle` is published.
+fn reveal_stackup_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    for _ in 0..20 {
+        if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+            return;
+        }
+        let visible = command(h, "ui.handles", json!({"window":0,"prefix":"board_setup:stackup:"})).unwrap();
+        let lowest = visible["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by(|a, b| a["y"].as_f64().unwrap().total_cmp(&b["y"].as_f64().unwrap()))
+            .expect("a visible stackup control")["name"]
+            .clone();
+        command(h, "ui.scroll", json!({"window":0,"target":{"handle":lowest},"delta_x":0,"delta_y":-300})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+    }
+    panic!("{handle} was not published");
+}
+
+/// Solder mask fields stage both sides through named input, refuse a Dk of 1 before publication,
+/// apply as one Undo step and clear back to the original bytes.
+#[test]
+fn named_solder_mask_fields_apply_and_undo_one_setup_edit() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::setup::Side, persistence::encode_documents};
+
+    let mut h = ready_board();
+    h.set_size(egui::vec2(1600., 1050.));
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:stackup");
+    let scope = "board_setup:stackup:solder_mask";
+    for (field, text) in [("front:thickness", "0.02 mm"), ("front:dk", "1"), ("front:df", "0.02"), ("back:thickness", "0.015 mm"), ("back:dk", "3.5")]
+    {
+        let handle = format!("{scope}:{field}");
+        reveal_stackup_handle(&mut h, &handle);
+        replace_named_text(&mut h, &handle, text);
+    }
+    click_handle(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    reveal_stackup_handle(&mut h, &format!("{scope}:front:dk"));
+    replace_named_text(&mut h, &format!("{scope}:front:dk"), "3.8");
+    click_handle(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    let front = setup.solder_mask(Side::Front).unwrap();
+    assert_eq!((front.thickness_nm, front.dk_millionths, front.df_millionths), (20_000, 3_800_000, Some(20_000)));
+    let back = setup.solder_mask(Side::Back).unwrap();
+    assert_eq!((back.thickness_nm, back.dk_millionths, back.df_millionths), (15_000, 3_500_000, None));
+    assert_eq!(h.state().session.inspect()["project"]["board"]["setup"]["stackup"]["front_solder_mask"]["dk_millionths"], json!(3_800_000));
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Named board defaults respect the built-in lock and reject invalid input before publication.
@@ -2723,6 +3098,112 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// Home's recovery entry and the startup recovery modal expose stable targets for listing,
+/// confirmation, discard, pagination and recovery without duplicate row handles.
+#[test]
+fn named_recovery_controls_list_discard_paginate_and_recover() {
+    use pcbcraft_engine::{Session, persistence::encode_documents};
+    use pcbcraft_storage::recovery::{EditJournal, new_entry_id};
+
+    let store = tempfile::tempdir().unwrap();
+    let make_entry = |name: &str| {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name": name})).unwrap();
+        let project = session.snapshot().unwrap();
+        let id = new_entry_id(&project);
+        drop(EditJournal::create(store.path(), &id, encode_documents(project).unwrap()).unwrap());
+        id
+    };
+    let wait_recovery = |h: &mut Harness<'_, PcbApp>| {
+        while h.state().recovery.busy() {
+            h.state_mut().recovery.wait_for_job();
+            h.run();
+        }
+    };
+
+    let first_id = make_entry("First recovered");
+    let second_id = make_entry("Second recovered");
+
+    let mut h = ready();
+    h.state_mut().session.close_project();
+    h.state_mut().show_home();
+    h.state_mut().recovery.set_test_dir(store.path().to_owned());
+    h.run();
+
+    let home_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"home:recovery"})).unwrap();
+    let names: Vec<_> = home_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    assert_eq!(names, vec!["home:recovery"]);
+
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::Recovery));
+    assert_eq!(inspected_dialog(&h), json!({"kind": "recovery", "title": "Recover unsaved work", "window": 0, "dismiss": "startup_recovery:keep"}));
+
+    let dialog_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"startup_recovery:"})).unwrap();
+    let dialog_names: Vec<_> = dialog_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    for expected in [
+        format!("startup_recovery:entry:{first_id}:recover"),
+        format!("startup_recovery:entry:{first_id}:discard"),
+        format!("startup_recovery:entry:{second_id}:recover"),
+        format!("startup_recovery:entry:{second_id}:discard"),
+        "startup_recovery:refresh".into(),
+        "startup_recovery:keep".into(),
+    ] {
+        assert!(dialog_names.contains(&expected.as_str()), "missing {expected} in {dialog_names:?}");
+    }
+
+    click_handle(&mut h, &format!("startup_recovery:entry:{second_id}:discard"));
+    assert_eq!(
+        inspected_dialog(&h),
+        json!({"kind": "recovery", "title": "Recover unsaved work", "window": 0, "dismiss": "startup_recovery:confirm_back"})
+    );
+    let confirm_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"startup_recovery:confirm_"})).unwrap();
+    let confirm_names: Vec<_> = confirm_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    assert!(confirm_names.contains(&"startup_recovery:confirm_discard"));
+    assert!(confirm_names.contains(&"startup_recovery:confirm_back"));
+
+    click_handle(&mut h, "startup_recovery:confirm_back");
+    assert!(store.path().join(format!("{second_id}.pc")).is_file());
+
+    click_handle(&mut h, &format!("startup_recovery:entry:{second_id}:discard"));
+    click_handle(&mut h, "startup_recovery:confirm_discard");
+    wait_recovery(&mut h);
+    assert!(!store.path().join(format!("{second_id}.pc")).exists());
+    assert!(store.path().join(format!("{first_id}.pc")).is_file());
+
+    click_handle(&mut h, "startup_recovery:keep");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().home);
+
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    click_handle(&mut h, &format!("startup_recovery:entry:{first_id}:recover"));
+    wait_recovery(&mut h);
+    assert!(!h.state().home);
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().session.project().unwrap().name, "First recovered");
+    assert!(h.state().files.dirty(&h.state().session));
+    assert!(store.path().join(format!("{first_id}.pc")).is_file());
+
+    h.state_mut().session.close_project();
+    h.state_mut().show_home();
+    h.run();
+    for index in 0..6 {
+        make_entry(&format!("Extra {index}"));
+    }
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:previous"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:next");
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:next"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:previous");
+    click_handle(&mut h, "startup_recovery:refresh");
+    wait_recovery(&mut h);
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:previous"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:keep");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
 /// Each pane's navigation bar is reachable by name: Zoom in steps that view's camera through a
 /// named click, and Zoom to selection reports disabled until the view has a selection.
 #[test]
@@ -2882,4 +3363,82 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
     assert_eq!(h.state().library_editors.active, Some(document));
     assert_eq!(h.state().library_editors.notice(), Some("Switched to the open symbol; its edits were kept."));
     assert_eq!(h.state().message, None);
+}
+
+/// A package's 3D model row, the chooser's exact-revision rows and the alignment fields publish
+/// live targets distinct from the footprint row, so a model is chosen, aligned, marked as having
+/// no body and cleared by name through `ui.handles` and named input.
+#[test]
+fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{ModelBinding, Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let bodies = pcbcraft_engine::authoring::publishing::new_library("bodies", "Bodies", "CC0-1.0").unwrap();
+    let model = json!({"format":"pcbcraft-model/1","library":"bodies","id":"header-body","revision":1,"name":"Header body","license":"CC0-1.0",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
+        "geometry":{"kind":"step","sha256":"a".repeat(64),"size_bytes":2048}});
+    let documents =
+        pcbcraft_engine::library::sources::Documents::from([("library.json".into(), bodies), ("models/header-body.json".into(), model.to_string())]);
+    let source = pcbcraft_engine::library::sources::NativeSource::load(&documents).unwrap();
+    h.state_mut().session.install_library_source("bodies", std::sync::Arc::new(source)).unwrap();
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+    let binding = |h: &Harness<'_, PcbApp>| {
+        let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+        part.packages["header"].model.clone()
+    };
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let package = format!("part_document:{id}:package:header");
+    let model = format!("{package}:model");
+    click_handle(&mut h, &format!("{package}:details"));
+    let shown = names(&mut h, &format!("{package}:"));
+    for handle in [format!("{package}:footprint:browse"), format!("{model}:browse"), format!("{model}:no_body")] {
+        assert!(shown.contains(&handle), "missing {handle} in {shown:?}");
+    }
+    assert!(!shown.contains(&format!("{model}:clear")), "an unbound package has nothing to clear");
+
+    click_handle(&mut h, &format!("{model}:browse"));
+    let choice = "part_reference_picker:choice:bodies/header-body/r1";
+    assert_eq!(names(&mut h, "part_reference_picker:choice:"), [choice]);
+    click_handle(&mut h, choice);
+    click_handle(&mut h, "part_reference_picker:primary");
+    let body: Reference = serde_json::from_value(json!({"library":"bodies","id":"header-body","revision":1})).unwrap();
+    assert_eq!(binding(&h), Some(ModelBinding::Library { definition: body.clone(), alignment: None }));
+
+    click_handle(&mut h, &format!("{model}:rotation_z"));
+    command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.text", json!({"window":0,"text":"90"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    click_handle(&mut h, &format!("{model}:apply"));
+    let aligned = serde_json::to_value(binding(&h)).unwrap();
+    assert_eq!(aligned, json!({"kind":"library","definition":body,"alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}}));
+
+    click_handle(&mut h, &format!("{model}:no_body"));
+    assert_eq!(binding(&h), Some(ModelBinding::NoBody {}));
+    assert!(!names(&mut h, &format!("{model}:")).contains(&format!("{model}:rotation_z")));
+    click_handle(&mut h, &format!("{model}:clear"));
+    assert_eq!(binding(&h), None);
 }

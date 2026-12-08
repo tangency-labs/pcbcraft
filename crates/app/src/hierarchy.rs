@@ -95,8 +95,9 @@ pub(super) struct Drag {
 }
 
 impl Drag {
-    /// Snap pointer travel while retaining the initial offset. Resizing clamps at interface
-    /// clearance instead of flipping the rectangle through its opposite edges.
+    /// Snap pointer travel while retaining the initial offset. Resizing clamps at the engine's
+    /// resize minimum, which keeps moved pins off the corners, instead of flipping the rectangle
+    /// through its opposite edges.
     /// A pin gesture puts `at` on the nearest grid point of the outline, so the preview slides
     /// along an edge and jumps to another edge as the pointer crosses over.
     pub fn geometry(&self, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Geometry {
@@ -112,7 +113,7 @@ impl Drag {
                 size: self.size,
             };
         };
-        let min = project.sheet_symbol_min_size(&self.block);
+        let min = project.sheet_symbol_resize_min(&self.block);
         let right = self.block.at.x_nm + self.size.x_nm;
         let bottom = self.block.at.y_nm + self.size.y_nm;
         let x = if corner.left { point.x_nm.min(right - min.x_nm) } else { self.block.at.x_nm };
@@ -640,20 +641,36 @@ pub(super) fn input(
         }
     }
     let menu_id = response.id.with("hierarchy_target");
-    if response.secondary_clicked() {
-        let target = response.interact_pointer_pos().and_then(|p| hit(project, camera, ui.ctx(), rect, p, filters));
+    let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
+    if routed.is_some() || response.secondary_clicked() {
+        let target = routed.or_else(|| response.interact_pointer_pos()).and_then(|p| hit(project, camera, ui.ctx(), rect, p, filters));
         ui.data_mut(|data| match target {
             Some(value) => {
                 data.insert_temp(menu_id, value);
             }
             None => data.remove::<(Kind, u64, Point)>(menu_id),
         });
+    } else if !response.context_menu_opened() {
+        ui.data_mut(|data| data.remove::<(Kind, u64, Point)>(menu_id));
     }
-    if (enabled || response.context_menu_opened())
-        && let Some((kind, id, _)) = ui.data(|data| data.get_temp::<(Kind, u64, Point)>(menu_id))
+    let target = (enabled || response.context_menu_opened()).then(|| ui.data(|data| data.get_temp::<(Kind, u64, Point)>(menu_id))).flatten();
+    if let Some((kind, id, _)) = target
+        && (!kind.allowed(filters) || !kind.exists(project, id))
+    {
+        ui.data_mut(|data| data.remove::<(Kind, u64, Point)>(menu_id));
+        if response.context_menu_opened() {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
+            return Some(None);
+        }
+    }
+    if let Some((kind, id, _)) = target
         && kind.allowed(filters)
-        && let Some(menu) =
-            pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:hierarchy:{}", view.0, kind.object_id(id)), |ui| {
+        && kind.exists(project, id)
+        && let Some(menu) = pcbcraft_chrome::menu::named_context_with_click(
+            response,
+            format!("canvas_menu:{}:schematic:hierarchy:{}", view.0, kind.object_id(id)),
+            routed,
+            |ui| {
                 let rows = match kind {
                     Kind::Sheet => vec![
                         ("Enter Sheet", "", Action::Enter),
@@ -685,7 +702,8 @@ pub(super) fn input(
                 .find_map(|(label, key, action)| {
                     MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
                 })
-            })
+            },
+        )
     {
         return Some(menu.inner);
     }

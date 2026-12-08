@@ -1850,6 +1850,926 @@ fn secondary_press_cancels_group_drag_before_primary_release() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A source secondary press cancels only if it comes before the held drag's drop.
+#[test]
+fn group_drag_honors_source_secondary_press_and_primary_release_order() {
+    for secondary_first in [false, true] {
+        let (mut h, end) = pending_group_drag();
+        h.run();
+        let revision = h.state().session.revision();
+        let before = footprint_poses(&h);
+        let secondary = egui::Event::PointerButton { pos: end, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE };
+        let primary = egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        h.input_mut().events.extend(if secondary_first { [secondary, primary] } else { [primary, secondary] });
+        h.run();
+        assert_eq!(h.state().message, None);
+        assert!(!h.state().views.active.board.movement.active());
+        assert_eq!(h.state().session.revision(), revision + u64::from(!secondary_first), "secondary first: {secondary_first}");
+        let after = footprint_poses(&h);
+        for (id, at) in before {
+            let expected = if secondary_first { at } else { shifted(at, GROUP_DRAG_DELTA) };
+            assert!(after.contains(&(id, expected)), "secondary first: {secondary_first}");
+        }
+    }
+}
+
+/// A right press on the board canvas cancels a keyboard Move or a held drag of the group without
+/// an edit. A right press that lands off the canvas, here on the workspace chooser, belongs to
+/// whatever is there, so the group move keeps going and still places.
+#[test]
+fn right_press_off_the_board_canvas_keeps_the_group_move() {
+    for held in [false, true] {
+        for on_board in [true, false] {
+            let case = format!("held drag {held}, right press on the board {on_board}");
+            let (mut h, track, _, _) = group_drag_board();
+            let [(a, a_at), (b, _)] = footprint_pair(&h);
+            h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+                footprints: BTreeSet::from([a, b]),
+                tracks: BTreeSet::from([track]),
+                ..Default::default()
+            });
+            h.run();
+            let poses = footprint_poses(&h);
+            let revision = h.state().session.revision();
+            let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+            let end = if held {
+                hold_drag(&mut h, a_at, shifted(a_at, GROUP_DRAG_DELTA))
+            } else {
+                h.hover_at(at(&h, a_at));
+                h.run();
+                h.key_press(Key::M);
+                h.run();
+                let end = at(&h, shifted(a_at, GROUP_DRAG_DELTA));
+                h.hover_at(end);
+                h.run();
+                end
+            };
+            assert!(h.state().views.active.board.movement.active(), "{case}");
+            let canvas = h.get_by_label("PCB canvas").rect();
+            let press = if on_board { end } else { h.get_by_label("Choose workspace").rect().center() };
+            assert_eq!(canvas.contains(press), on_board, "{case}");
+            h.hover_at(press);
+            h.run();
+            h.event(egui::Event::PointerButton { pos: press, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
+            h.run();
+            if held {
+                assert_eq!(h.state().views.active.board.movement.held_source().is_some(), !on_board, "{case}");
+            } else {
+                assert_eq!(h.state().views.active.board.movement.active(), !on_board, "{case}");
+            }
+            h.event(egui::Event::PointerButton { pos: press, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
+            h.run();
+            assert!(!egui::Popup::is_any_open(&h.ctx), "{case}");
+            h.hover_at(end);
+            h.run();
+            if held {
+                h.drop_at(end);
+                h.run();
+            } else {
+                click_canvas_at(&mut h, end);
+            }
+            assert_eq!(h.state().message, None, "{case}");
+            assert!(!h.state().views.active.board.movement.active(), "{case}");
+            if on_board {
+                assert_eq!(h.state().session.revision(), revision, "a right press on the board cancels the group move ({case})");
+                assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "{case}");
+            } else {
+                assert_eq!(h.state().session.revision(), revision + 1, "a right press off the board keeps the group move ({case})");
+                let after = footprint_poses(&h);
+                for (id, position) in &poses {
+                    assert!(after.contains(&(id.clone(), shifted(*position, GROUP_DRAG_DELTA))), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A right-button pan in the other pane moves only that camera and leaves the held group drag
+/// with its original pane until Primary releases there.
+#[test]
+fn secondary_pan_in_the_other_pane_keeps_a_held_board_group_drag() {
+    for case in ["peer pan", "coalesced peer pan", "peer click", "coalesced peer click", "chooser hold"] {
+        split_group_secondary_case(case);
+    }
+}
+
+/// With both gestures in one frame, the peer click only cancels a drag that has not dropped yet.
+#[test]
+fn split_group_drag_honors_peer_click_and_primary_release_order() {
+    for case in ["drop before peer click", "peer click before drop", "peer click drop peer click", "chooser click drop peer click"] {
+        split_group_secondary_case(case);
+    }
+}
+
+/// A Secondary tap on a peer header neither ends a held move nor discards the drop it follows,
+/// whether right-drag pans (a click) or not (the press itself would focus). While the move is
+/// held, a tap on the peer's tab label opens no tab menu, whose popup would end the move.
+#[test]
+fn split_group_drag_peer_header_tap_waits_for_the_drop() {
+    for mixed in [false, true] {
+        for case in [
+            "peer header tap while held",
+            "drop peer header tap",
+            "peer header press while held",
+            "drop peer header press",
+            "peer tab tap while held",
+            "peer tab press while held",
+        ] {
+            split_group_secondary_case_in(case, mixed);
+        }
+    }
+}
+
+/// When right-drag pans, a Secondary press alone on an auxiliary peer's header is navigation-only,
+/// yet that pane could take focus from it. While a group move is held the press keeps the move and
+/// its focus; after the move's Primary release in the same frame, the peer takes focus only once
+/// the owner has committed its drop.
+#[test]
+fn split_group_drag_auxiliary_peer_header_press_waits_for_the_drop() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    for dropped in [false, true] {
+        let (mut h, track, _, _) = group_drag_board();
+        h.set_size(egui::vec2(1600., 1000.));
+        h.state_mut().preferences.navigation.right_drag_pan = true;
+        let ctx = h.ctx.clone();
+        let owner = h.state().views.active.id();
+        h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        let peer = h.state().views.active.id();
+        assert_ne!(peer, owner);
+        assert!(h.state().views.view(peer).unwrap().auxiliary(), "the peer is an auxiliary pane");
+        h.state_mut().activate_editor(&ctx, owner);
+        let [(a, a_at), (b, _)] = footprint_pair(&h);
+        h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+            footprints: BTreeSet::from([a, b]),
+            tracks: BTreeSet::from([track]),
+            ..Default::default()
+        });
+        h.run();
+        h.state_mut().fit_view(owner);
+        h.run();
+        assert_eq!(h.state().views.active.id(), owner);
+        let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
+        let screen = |h: &Harness<'_, PcbApp>, point| h.state().views.view(owner).unwrap().camera.screen(point, owner_rect);
+        let start = screen(&h, a_at);
+        let end = screen(&h, shifted(a_at, GROUP_DRAG_DELTA));
+        assert!(owner_rect.contains(start) && owner_rect.contains(end));
+        let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(id, _)| *id == peer).unwrap().1;
+        let header = egui::pos2(pane.right() - pane.width() / 4., pane.top() + pcbcraft_chrome::editor::header_height() / 2.);
+        assert!(pane.contains(header) && !owner_rect.contains(header), "the press lands in the peer header");
+        assert_eq!(h.state().split_pan_peer(&h.ctx, owner, header), None, "the header is not a peer canvas");
+        let before = footprint_poses(&h);
+        let revision = h.state().session.revision();
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(end);
+        h.run();
+        assert!(h.state().views.active.board.movement.active());
+
+        let press = [Event::PointerMoved(header), button(header, PointerButton::Secondary, true)];
+        if dropped {
+            h.input_mut().events.extend([Event::PointerMoved(end), button(end, PointerButton::Primary, false)].into_iter().chain(press));
+            h.run();
+            assert_eq!(h.state().views.active.id(), peer, "the auxiliary header takes focus after the drop");
+            h.event(button(header, PointerButton::Secondary, false));
+            h.run();
+            assert_eq!(h.state().views.active.id(), peer, "the later release keeps the peer focused");
+        } else {
+            h.input_mut().events.extend(press);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "a header press keeps focus while held");
+            assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "a header press keeps the drag held");
+            h.event(button(header, PointerButton::Secondary, false));
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "the header release keeps focus while held");
+            assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "the header release keeps the drag held");
+            h.hover_at(end);
+            h.run();
+            h.drop_at(end);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "final focus");
+        }
+        assert!(!egui::Popup::is_any_open(&h.ctx), "a header press opens no menu (dropped: {dropped})");
+        assert!(!h.state().views.view(owner).unwrap().board.movement.active(), "owner drag cleared (dropped: {dropped})");
+        assert_eq!(h.state().session.revision(), revision + 1, "Primary release commits once (dropped: {dropped})");
+        let after = footprint_poses(&h);
+        for (id, position) in before {
+            assert!(after.contains(&(id, shifted(position, GROUP_DRAG_DELTA))), "dropped: {dropped}");
+        }
+    }
+}
+
+/// Raw input order is part of the gesture contract. Repeat the peer cases for both workspace types.
+#[test]
+fn board_group_pointer_batch_matrix() {
+    group_drag_honors_source_secondary_press_and_primary_release_order();
+    for mixed in [false, true] {
+        for case in [
+            "peer pan",
+            "coalesced peer pan",
+            "peer click",
+            "coalesced peer click",
+            "chooser hold",
+            "drop before peer click",
+            "peer click before drop",
+            "peer click drop peer click",
+            "chooser click drop peer click",
+            "pan drop tap",
+            "primary releases over peer",
+            "open popup blocks batch",
+            "primary press takes peer focus",
+        ] {
+            split_group_secondary_case_in(case, mixed);
+        }
+    }
+}
+
+fn split_group_secondary_case(case: &str) {
+    split_group_secondary_case_in(case, false);
+}
+
+fn split_group_secondary_case_in(case: &str, mixed: bool) {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let (mut h, track, _, _) = group_drag_board();
+    h.set_size(egui::vec2(1600., 1000.));
+    // The "press" header cases keep the default preference, where a right press focuses at once.
+    h.state_mut().preferences.navigation.right_drag_pan =
+        !matches!(case, "peer header press while held" | "drop peer header press" | "peer tab press while held");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        h.state_mut().automation.observing = true;
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    let owner = h.state().views.active.id();
+    let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|id| *id != owner).unwrap();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(other, if mixed { crate::Workspace::Schematic } else { crate::Workspace::Board }, &app.session);
+    }
+    let [(a, a_at), (b, _)] = footprint_pair(&h);
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        footprints: BTreeSet::from([a, b]),
+        tracks: BTreeSet::from([track]),
+        ..Default::default()
+    });
+    h.run();
+    h.state_mut().fit_view(owner);
+    if !mixed {
+        h.state_mut().fit_view(other);
+    }
+    h.run();
+    let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
+    let other_label = if mixed { "Schematic canvas" } else { "PCB canvas" };
+    let other_rect = h.get_by_label(&format!("{other_label} {}", other.0 + 1)).rect();
+    let screen = |h: &Harness<'_, PcbApp>, id, point, rect| h.state().views.view(id).unwrap().camera.screen(point, rect);
+    let start = screen(&h, owner, a_at, owner_rect);
+    let end = screen(&h, owner, shifted(a_at, GROUP_DRAG_DELTA), owner_rect);
+    assert!(owner_rect.contains(start) && owner_rect.contains(end));
+    assert!(
+        !h.state().views.view(owner).unwrap().canvas_cards.iter().any(|card| card.contains(start) || card.contains(end)),
+        "board drag endpoints must be clear of floating cards"
+    );
+    let before = footprint_poses(&h);
+    let old_track = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+    let revision = h.state().session.revision();
+    if case == "primary press takes peer focus" {
+        let peer = other_rect.center();
+        h.hover_at(peer);
+        h.run();
+        h.input_mut().events.extend([
+            button(start, PointerButton::Secondary, true),
+            button(start, PointerButton::Secondary, false),
+            Event::PointerMoved(peer),
+            button(peer, PointerButton::Primary, true),
+            button(peer, PointerButton::Primary, false),
+        ]);
+        h.run();
+        assert_eq!(h.state().views.active.id(), other, "Primary press outranks source navigation");
+        assert_eq!(h.state().session.revision(), revision);
+        return;
+    }
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+
+    if matches!(case, "primary releases over peer" | "open popup blocks batch") {
+        let blocked = case == "open popup blocks batch";
+        let peer = other_rect.center();
+        if blocked {
+            egui::Popup::open_id(&h.ctx, egui::Id::unique("group_batch_modal_fixture"));
+            assert!(egui::Popup::is_any_open(&h.ctx));
+        }
+        let drop = if blocked { end } else { peer };
+        h.input_mut().events.extend([Event::PointerMoved(drop), button(drop, PointerButton::Primary, false)]);
+        if blocked {
+            h.input_mut().events.extend([
+                Event::PointerMoved(peer),
+                button(peer, PointerButton::Secondary, true),
+                button(peer, PointerButton::Secondary, false),
+            ]);
+        }
+        h.step();
+        assert_eq!(h.state().views.active.id(), owner, "no focus transfer ({case})");
+        assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_none(), "owner drag released ({case})");
+        assert_eq!(h.state().session.revision(), revision, "no edit ({case})");
+        assert_eq!(footprint_poses(&h), before);
+        return;
+    }
+
+    if matches!(
+        case,
+        "peer header tap while held"
+            | "drop peer header tap"
+            | "peer header press while held"
+            | "drop peer header press"
+            | "peer tab tap while held"
+            | "peer tab press while held"
+    ) {
+        let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(id, _)| *id == other).unwrap().1;
+        let strip = egui::Rect::from_min_max(pane.min, egui::pos2(pane.right(), pane.top() + pcbcraft_chrome::editor::header_height()));
+        let header = if matches!(case, "peer tab tap while held" | "peer tab press while held") {
+            // The tab label has its own context menu, unlike the blank part of the header.
+            let title = h.state().view_title(other);
+            let tab = h.get_all_by_label(&title).map(|node| node.rect()).find(|rect| strip.contains(rect.center())).expect("the peer tab");
+            tab.center()
+        } else {
+            egui::pos2(pane.right() - pane.width() / 4., strip.center().y)
+        };
+        assert!(pane.contains(header) && !other_rect.contains(header), "tap lands in the peer header ({case})");
+        assert_eq!(h.state().split_pan_peer(&h.ctx, owner, header), None, "the header is not a peer canvas ({case})");
+        let tap = [Event::PointerMoved(header), button(header, PointerButton::Secondary, true), button(header, PointerButton::Secondary, false)];
+        if matches!(case, "drop peer header tap" | "drop peer header press") {
+            h.input_mut().events.extend([Event::PointerMoved(end), button(end, PointerButton::Primary, false)].into_iter().chain(tap));
+            h.run();
+            assert_eq!(h.state().views.active.id(), other, "the header takes focus after the drop ({case})");
+        } else {
+            h.input_mut().events.extend(tap);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "a header tap keeps focus while held ({case})");
+            assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "a header tap keeps the drag held ({case})");
+            h.hover_at(end);
+            h.run();
+            h.drop_at(end);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "final focus ({case})");
+        }
+        assert!(!egui::Popup::is_any_open(&h.ctx), "a header tap opens no menu ({case})");
+        assert!(!h.state().views.view(owner).unwrap().board.movement.active(), "owner drag cleared ({case})");
+        assert_eq!(h.state().session.revision(), revision + 1, "Primary release commits once ({case})");
+        let after = footprint_poses(&h);
+        for (id, position) in before {
+            assert!(after.contains(&(id, shifted(position, GROUP_DRAG_DELTA))), "{case}");
+        }
+        return;
+    }
+
+    let other_before = screen(&h, other, a_at, other_rect);
+    let chooser = case == "chooser hold";
+    let pan_drop_tap = case == "pan drop tap";
+    let click_drop_click = case == "peer click drop peer click";
+    let chooser_drop_click = case == "chooser click drop peer click";
+    let drop_first = matches!(case, "drop before peer click" | "pan drop tap" | "chooser click drop peer click");
+    let batched_click = drop_first || matches!(case, "peer click before drop" | "peer click drop peer click");
+    let clicked = matches!(case, "peer click" | "coalesced peer click") || batched_click;
+    let coalesced = case == "coalesced peer pan";
+    // The route crosses the first symbol's body. Use the second symbol so this
+    // exercises menu routing without relying on symbol-vs-wire hit precedence.
+    let symbol = Point { x_nm: 10_000_000, y_nm: 0 };
+    let target = if clicked {
+        if mixed {
+            screen(&h, other, symbol, other_rect)
+        } else {
+            screen(&h, other, if drop_first { shifted(a_at, GROUP_DRAG_DELTA) } else { a_at }, other_rect)
+        }
+    } else {
+        other_rect.center()
+    };
+    let pan_start = if chooser { h.get_by_label("Choose workspace").rect().center() } else { target };
+    assert!(!owner_rect.contains(pan_start));
+    let pan_end = if chooser { end } else { pan_start + if clicked { egui::vec2(1., 0.) } else { egui::vec2(45., 32.) } };
+    h.hover_at(pan_start);
+    h.run();
+    let extra_pan = if pan_drop_tap { egui::vec2(45., 32.) } else { egui::Vec2::ZERO };
+    if batched_click {
+        let tap = target + extra_pan;
+        if pan_drop_tap {
+            h.event(button(pan_start, PointerButton::Secondary, true));
+            h.step();
+            h.hover_at(pan_start + egui::vec2(20., 12.));
+            h.run();
+            h.input_mut().events.extend([Event::PointerMoved(tap), button(tap, PointerButton::Secondary, false)]);
+        }
+        let click = [Event::PointerMoved(tap), button(tap, PointerButton::Secondary, true), button(tap, PointerButton::Secondary, false)];
+        let drop = [Event::PointerMoved(end), button(end, PointerButton::Primary, false)];
+        if click_drop_click || chooser_drop_click {
+            let first_tap = if chooser_drop_click {
+                h.get_by_label("Choose workspace").rect().center()
+            } else {
+                let peer_tap = tap + egui::vec2(80., 80.);
+                assert!(other_rect.contains(peer_tap));
+                assert!(!h.state().views.view(other).unwrap().canvas_cards.iter().any(|card| card.contains(peer_tap)));
+                peer_tap
+            };
+            let first_click = [
+                Event::PointerMoved(first_tap),
+                button(first_tap, PointerButton::Secondary, true),
+                button(first_tap, PointerButton::Secondary, false),
+            ];
+            h.input_mut().events.extend(first_click.into_iter().chain(drop).chain(click));
+        } else if drop_first {
+            h.input_mut().events.extend(drop.into_iter().chain(click));
+        } else {
+            h.input_mut().events.extend(click.into_iter().chain(drop));
+        }
+        h.run();
+    } else if case == "coalesced peer click" {
+        h.input_mut().events.extend([
+            button(pan_start, PointerButton::Secondary, true),
+            Event::PointerMoved(pan_end),
+            button(pan_end, PointerButton::Secondary, false),
+        ]);
+        h.run();
+    } else {
+        h.event(button(pan_start, PointerButton::Secondary, true));
+        h.step();
+        assert_eq!(h.state().views.active.id(), owner, "Secondary press alone keeps focus ({case})");
+        assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "Secondary press alone keeps the drag held ({case})");
+    }
+    if coalesced {
+        h.hover_at(pan_start + egui::vec2(20., 12.));
+        h.run();
+        h.input_mut().events.extend([
+            Event::PointerMoved(pan_end),
+            button(pan_end, PointerButton::Secondary, false),
+            Event::PointerMoved(end),
+            button(end, PointerButton::Primary, false),
+        ]);
+        h.run();
+    } else if !batched_click {
+        if case != "coalesced peer click" {
+            h.hover_at(pan_end);
+            h.step();
+            h.event(button(pan_end, PointerButton::Secondary, false));
+            h.run();
+        }
+        assert_eq!(h.state().session.revision(), revision, "Secondary never edits ({case})");
+        assert_eq!(h.state().views.active.id(), if clicked { other } else { owner }, "only a click transfers focus ({case})");
+        if !clicked {
+            assert!(h.state().views.active.board.movement.active(), "the group is still held ({case})");
+        }
+        h.hover_at(end);
+        h.run();
+        h.drop_at(end);
+        h.run();
+    }
+    assert_eq!(screen(&h, owner, a_at, owner_rect), start, "the source camera did not pan ({case})");
+    let expected_peer = other_before + if clicked || chooser { extra_pan } else { pan_end - pan_start };
+    if batched_click {
+        #[cfg(not(target_arch = "wasm32"))]
+        let targets = pcbcraft_chrome::automation::targets(&h.ctx);
+        if mixed {
+            assert!(h.query_by_label("Disconnect and Move").is_some(), "schematic symbol menu ({case})");
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let prefix = format!("canvas_menu:{}:schematic:symbol:", other.0);
+                assert!(
+                    targets.iter().any(|target| target.name.starts_with(&prefix) && target.name.ends_with(":Disconnect and Move")),
+                    "routed schematic symbol menu automation target ({case})"
+                );
+            }
+        } else {
+            assert!(
+                h.query_by_label("Footprint Properties…").is_some() || h.query_by_label("Pad Properties…").is_some(),
+                "board properties menu ({case})"
+            );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let prefix = format!("canvas_menu:{}:board:", other.0);
+                assert!(
+                    targets
+                        .iter()
+                        .any(|target| target.name == format!("{prefix}Footprint Properties…") || target.name == format!("{prefix}Pad Properties…")),
+                    "routed board properties menu automation target ({case})"
+                );
+            }
+        }
+    }
+    assert!(screen(&h, other, a_at, other_rect).distance(expected_peer) < 0.01, "unexpected peer camera offset ({case})");
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.view(owner).unwrap().board.movement.active(), "owner drag cleared ({case})");
+    assert_eq!(h.state().views.active.id(), if clicked { other } else { owner }, "final focus ({case})");
+    if clicked && !drop_first {
+        assert_eq!(h.state().session.revision(), revision, "ordinary focus transfer cancels the suspended edit ({case})");
+        assert_eq!(footprint_poses(&h), before);
+        let retained = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+        assert_eq!((retained.start, retained.end), (old_track.start, old_track.end));
+        return;
+    }
+    assert_eq!(h.state().session.revision(), revision + 1, "Primary release commits once ({case})");
+    let after = footprint_poses(&h);
+    for (id, position) in before {
+        assert!(after.contains(&(id, shifted(position, GROUP_DRAG_DELTA))));
+    }
+    let new_track = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+    assert_eq!((new_track.start, new_track.end), (shifted(old_track.start, GROUP_DRAG_DELTA), shifted(old_track.end, GROUP_DRAG_DELTA)));
+}
+
+struct SplitSchematicFixture<'a> {
+    h: Harness<'a, PcbApp>,
+    owner: crate::ViewId,
+    other: crate::ViewId,
+    other_rect: egui::Rect,
+    start: egui::Pos2,
+    end: egui::Pos2,
+    items: [(egui::Pos2, String, &'static str); 3],
+}
+
+/// Set up a split Board + Schematic harness with one net label, one sheet text note and one
+/// sheet symbol on the schematic pane so routed peer context menus can target each handler.
+fn split_board_and_schematic_items<'a>() -> SplitSchematicFixture<'a> {
+    let (mut h, track, _, _) = group_drag_board();
+    h.set_size(egui::vec2(1600., 1000.));
+    h.state_mut().preferences.navigation.right_drag_pan = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        h.state_mut().automation.observing = true;
+    }
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let rev = h.state().session.revision();
+    h.state_mut().run("schematic.place_net_label", &json!({"name":"SENSE","style":"local","x_nm":0,"y_nm":-6*grid,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheet_text::ADD, &json!({"text":"NOTE","x_nm":6*grid,"y_nm":-6*grid,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::hierarchy::CREATE_CHILD, &json!({"name":"Power","x_nm":-8*grid,"y_nm":4*grid,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    let owner = h.state().views.active.id();
+    let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|id| *id != owner).unwrap();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(other, crate::Workspace::Schematic, &app.session);
+    }
+    let [(a, a_at), (b, _)] = footprint_pair(&h);
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        footprints: BTreeSet::from([a, b]),
+        tracks: BTreeSet::from([track]),
+        ..Default::default()
+    });
+    h.run();
+    h.state_mut().fit_view(owner);
+    h.run();
+    let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
+    let other_rect = h.get_by_label(&format!("Schematic canvas {}", other.0 + 1)).rect();
+    let owner_cam = h.state().views.view(owner).unwrap().camera.clone();
+    let other_cam = h.state().views.view(other).unwrap().camera.clone();
+    let start = owner_cam.screen(a_at, owner_rect);
+    let end = owner_cam.screen(shifted(a_at, GROUP_DRAG_DELTA), owner_rect);
+    assert!(
+        !h.state().views.view(owner).unwrap().canvas_cards.iter().any(|card| card.contains(start) || card.contains(end)),
+        "board drag endpoints must be clear of floating cards"
+    );
+    let (label_pos, label_id, text_pos, text_id, block_pos, block_id) = {
+        let project = h.state().session.project().unwrap();
+        let label = project.net_labels().last().unwrap();
+        let label_pos = pcbcraft_chrome::net_label::bounds(
+            &h.ctx.debug_painter(),
+            other_cam.screen(label.at, other_rect),
+            &label.name,
+            pcbcraft_chrome::net_label::Style::Local,
+            label.rotation,
+            other_cam.unit_step(),
+        )
+        .center();
+        let text = project.texts().last().unwrap();
+        let text_pos = crate::sheet_text::bounds(&h.ctx, &other_cam, other_rect, text).center();
+        let block = project.sheet_symbols().last().unwrap();
+        let block_size = project.sheet_symbol_size(block);
+        let block_pos = other_cam.screen(Point { x_nm: block.at.x_nm + block_size.x_nm / 2, y_nm: block.at.y_nm + block_size.y_nm / 2 }, other_rect);
+        (label_pos, label.id, text_pos, text.id, block_pos, block.id)
+    };
+    assert!(other_rect.contains(label_pos) && other_rect.contains(text_pos) && other_rect.contains(block_pos));
+    let items = [
+        (label_pos, format!("canvas_menu:{}:schematic:net_label:{label_id}:Delete Net Label", other.0), "Delete Net Label"),
+        (text_pos, format!("canvas_menu:{}:schematic:text:{text_id}:Delete Text", other.0), "Delete Text"),
+        (block_pos, format!("canvas_menu:{}:schematic:hierarchy:sheet-symbol-{block_id}:Remove Sheet Symbol", other.0), "Remove Sheet Symbol"),
+    ];
+    SplitSchematicFixture { h, owner, other, other_rect, start, end, items }
+}
+
+/// Prior normal right-clicks on net labels, sheet text or hierarchy items must not leave stale
+/// temp menu targets that hijack a later routed split-peer symbol menu on subsequent frames.
+#[test]
+fn split_group_drag_routed_schematic_context_menus_do_not_hijack_stale_items() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    for index in 0..3 {
+        let SplitSchematicFixture { mut h, owner, other, other_rect, start, end, items } = split_board_and_schematic_items();
+        let (item_pos, item_target, item_label) = &items[index];
+        let _ = item_target;
+        let symbol_pos = h.state().views.view(other).unwrap().camera.screen(Point { x_nm: 10_000_000, y_nm: 0 }, other_rect);
+        assert!(other_rect.contains(symbol_pos));
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, other);
+        h.run();
+        h.hover_at(*item_pos);
+        h.run();
+        h.input_mut().events.extend([
+            Event::PointerMoved(*item_pos),
+            button(*item_pos, PointerButton::Secondary, true),
+            button(*item_pos, PointerButton::Secondary, false),
+        ]);
+        h.run();
+        assert!(h.query_by_label(item_label).is_some(), "normal right-click opens {item_label}");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|t| t.name == *item_target), "missing {item_target}");
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closes {item_label}");
+
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, owner);
+        h.run();
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(end);
+        h.run();
+        assert!(h.state().views.active.board.movement.active());
+        h.input_mut().events.extend([
+            Event::PointerMoved(end),
+            button(end, PointerButton::Primary, false),
+            Event::PointerMoved(symbol_pos),
+            button(symbol_pos, PointerButton::Secondary, true),
+            button(symbol_pos, PointerButton::Secondary, false),
+        ]);
+        // Step the delivery frame itself: focus transfers and the routed click opens the popup
+        // (egui runs its sizing pass on the opening frame, before widgets become visible).
+        h.step();
+        assert_eq!(h.state().views.active.id(), other, "routed click activates peer on delivery frame after {item_label}");
+        assert!(egui::Popup::is_any_open(&h.ctx), "routed click opens popup on delivery frame after {item_label}");
+        assert!(h.query_by_label(item_label).is_none(), "stale {item_label} appeared on delivery frame");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(
+            pcbcraft_chrome::automation::targets(&h.ctx).iter().all(|t| t.name != *item_target),
+            "stale target {item_target} appeared on delivery frame"
+        );
+        for frame in 1..=2 {
+            h.step();
+            assert!(h.query_by_label("Disconnect and Move").is_some(), "symbol menu persists on visible frame {frame} after {item_label}");
+            assert!(h.query_by_label(item_label).is_none(), "stale {item_label} hijacked symbol menu on visible frame {frame}");
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let prefix = format!("canvas_menu:{}:schematic:symbol:", other.0);
+                let targets = pcbcraft_chrome::automation::targets(&h.ctx);
+                assert!(
+                    targets.iter().any(|t| t.name.starts_with(&prefix) && t.name.ends_with(":Disconnect and Move")),
+                    "symbol target missing on visible frame {frame} after {item_label}"
+                );
+                assert!(targets.iter().all(|t| t.name != *item_target), "stale target {item_target} reappeared on visible frame {frame}");
+            }
+        }
+    }
+}
+
+/// A routed split-peer secondary click landing directly on a net label, sheet text or sheet
+/// symbol opens that handler's named context menu and keeps it open across subsequent frames.
+#[test]
+fn split_group_drag_routed_secondary_click_opens_schematic_item_menus() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    for index in 0..3 {
+        let SplitSchematicFixture { mut h, owner, other, start, end, items, .. } = split_board_and_schematic_items();
+        let (item_pos, item_target, item_label) = &items[index];
+        let _ = item_target;
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, owner);
+        h.run();
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(end);
+        h.run();
+        assert!(h.state().views.active.board.movement.active());
+        h.input_mut().events.extend([
+            Event::PointerMoved(end),
+            button(end, PointerButton::Primary, false),
+            Event::PointerMoved(*item_pos),
+            button(*item_pos, PointerButton::Secondary, true),
+            button(*item_pos, PointerButton::Secondary, false),
+        ]);
+        // Step the delivery frame itself: focus transfers and the routed click opens the popup
+        // (egui runs its sizing pass on the opening frame, before widgets become visible).
+        h.step();
+        assert_eq!(h.state().views.active.id(), other, "routed click activates peer on delivery frame for {item_label}");
+        assert!(egui::Popup::is_any_open(&h.ctx), "routed click opens popup on delivery frame for {item_label}");
+        for frame in 1..=2 {
+            h.step();
+            assert!(h.query_by_label(item_label).is_some(), "routed click opens {item_label} on visible frame {frame}");
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(
+                pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|t| t.name == *item_target),
+                "routed target {item_target} missing on visible frame {frame}"
+            );
+        }
+    }
+}
+
+/// A routed net-label menu closes when undo or delete removes its label, without falling
+/// through to the generic schematic menu; a later right-click opens a new menu normally.
+#[test]
+fn split_group_drag_routed_net_label_menu_closes_when_its_label_disappears() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let SplitSchematicFixture { mut h, owner, other, start, end, items, .. } = split_board_and_schematic_items();
+    let (label_pos, _, label_item) = &items[0];
+    let (text_pos, _, text_item) = &items[1];
+    let label = h.state().session.project().unwrap().net_labels().last().unwrap().object_id();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    h.input_mut().events.extend([
+        Event::PointerMoved(end),
+        button(end, PointerButton::Primary, false),
+        Event::PointerMoved(*label_pos),
+        button(*label_pos, PointerButton::Secondary, true),
+        button(*label_pos, PointerButton::Secondary, false),
+    ]);
+    h.step();
+    h.step();
+    assert_eq!(h.state().views.active.id(), other);
+    assert!(h.query_by_label(label_item).is_some(), "routed click opens the net-label menu");
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::net_labels::DELETE, &json!({"id":label,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    assert!(h.state().session.project().unwrap().net_labels().iter().all(|l| l.object_id() != label), "the label is gone");
+    for frame in 1..=2 {
+        h.step();
+        assert!(!egui::Popup::is_any_open(&h.ctx), "the orphaned menu closes on frame {frame}");
+        assert!(h.query_by_label(label_item).is_none(), "no stale net-label rows on frame {frame}");
+    }
+    h.hover_at(*text_pos);
+    h.run();
+    h.input_mut().events.extend([
+        Event::PointerMoved(*text_pos),
+        button(*text_pos, PointerButton::Secondary, true),
+        button(*text_pos, PointerButton::Secondary, false),
+    ]);
+    h.run();
+    assert!(h.query_by_label(text_item).is_some(), "a later right-click opens its menu normally");
+}
+
+/// An explicit routed peer pan clears any pending Fit request on that peer so the pan survives
+/// the peer's subsequent `navigate_board` pass.
+#[test]
+fn split_peer_pan_clears_pending_fit() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let (mut h, track, _, _) = group_drag_board();
+    h.set_size(egui::vec2(1600., 1000.));
+    h.state_mut().preferences.navigation.right_drag_pan = true;
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    let owner = h.state().views.active.id();
+    let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|id| *id != owner).unwrap();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(other, crate::Workspace::Board, &app.session);
+    }
+    let [(a, a_at), (b, _)] = footprint_pair(&h);
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        footprints: BTreeSet::from([a, b]),
+        tracks: BTreeSet::from([track]),
+        ..Default::default()
+    });
+    h.run();
+    h.state_mut().fit_view(owner);
+    h.state_mut().fit_view(other);
+    h.run();
+    let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
+    let other_rect = h.get_by_label(&format!("PCB canvas {}", other.0 + 1)).rect();
+    let screen = |h: &Harness<'_, PcbApp>, id, point, rect| h.state().views.view(id).unwrap().camera.screen(point, rect);
+    let start = screen(&h, owner, a_at, owner_rect);
+    let end = screen(&h, owner, shifted(a_at, GROUP_DRAG_DELTA), owner_rect);
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+
+    let other_before = screen(&h, other, a_at, other_rect);
+    let delta = egui::vec2(45., 32.);
+    let pan_start = other_rect.center();
+    let pan_end = pan_start + delta;
+    h.hover_at(pan_start);
+    h.run();
+    h.state_mut().fit_view(other);
+    h.input_mut().events.extend([
+        button(pan_start, PointerButton::Secondary, true),
+        Event::PointerMoved(pan_end),
+        button(pan_end, PointerButton::Secondary, false),
+    ]);
+    h.run();
+    assert!(screen(&h, other, a_at, other_rect).distance(other_before + delta) < 0.01, "pending Fit must not discard the routed peer pan");
+    assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some());
+}
+
+/// If Undo removes a sheet symbol while its hierarchy context menu is open, the popup closes
+/// instead of falling through to the schematic canvas context menu handler.
+#[test]
+fn hierarchy_context_menu_closes_when_target_is_removed_by_undo() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let SplitSchematicFixture { mut h, other, items, .. } = split_board_and_schematic_items();
+    let (block_pos, _, block_label) = &items[2];
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, other);
+    h.run();
+    h.hover_at(*block_pos);
+    h.run();
+    h.input_mut().events.extend([
+        Event::PointerMoved(*block_pos),
+        button(*block_pos, PointerButton::Secondary, true),
+        button(*block_pos, PointerButton::Secondary, false),
+    ]);
+    h.run();
+    assert!(h.query_by_label(block_label).is_some(), "hierarchy menu opened");
+    assert!(egui::Popup::is_any_open(&h.ctx));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    assert!(!egui::Popup::is_any_open(&h.ctx), "removing the target closes the hierarchy menu popup");
+    assert!(h.query_by_label(block_label).is_none());
+    assert!(h.query_by_label("Paste").is_none(), "must not fall through to the schematic canvas menu");
+    assert!(h.query_by_label("Disconnect and Move").is_none());
+}
+
+/// A routed secondary click cancels active `Tool::Text` placement in `sheet_text::input`,
+/// matching a local secondary click even when `response.secondary_clicked()` is false.
+#[test]
+fn routed_secondary_click_cancels_text_placement() {
+    let mut h = harness();
+    new_project(&mut h);
+    let project = h.state().session.snapshot().unwrap();
+    let view = h.state().views.active.id();
+    let camera = h.state().views.active.camera.clone();
+    let filters = h.state().views.active.filters;
+    let selection = pcbcraft_engine::selection::Selection::default();
+    let tool = crate::schematic_canvas::Tool::Text {
+        text: pcbcraft_engine::sheet_text::Text {
+            id: 0,
+            text: "Peer placement note".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            rotation: 0,
+            height_nm: pcbcraft_engine::sheet_text::DEFAULT_HEIGHT_NM,
+            align: pcbcraft_engine::schematic::TextAlign::Start,
+        },
+        revision: 0,
+    };
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+    let mut without_routed = None;
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let response = ui.allocate_rect(rect, egui::Sense::click());
+        without_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+    });
+    output.textures_delta.clear();
+    assert!(matches!(without_routed, Some(None)), "idle frame keeps text placement active");
+
+    let mut with_routed = None;
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let response = ui.allocate_rect(rect, egui::Sense::click());
+        assert!(!response.secondary_clicked());
+        let key = crate::editor_workspace::routed_click_key(ui.ctx());
+        ui.data_mut(|data| data.insert_temp(key, rect.center()));
+        with_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+    });
+    output.textures_delta.clear();
+    assert!(matches!(with_routed, Some(Some(crate::schematic_canvas::Click::TextCancel))), "routed secondary click cancels Tool::Text placement");
+}
+
 /// Properties shows a selected track's width in the display units (millimeters here); typing a
 /// new width and pressing Enter sets it through the shared command in one edit.
 #[test]
@@ -2930,6 +3850,97 @@ fn modify_menu_aligns_selected_footprints() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let ys: Vec<_> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.position.y_nm).collect();
     assert_eq!(ys[0], ys[1], "identical footprints aligned by their tops share a Y");
+}
+
+/// Modify › Tidy Reference Text moves a selected footprint's reference off a neighbour's pads
+/// through the shared `pcb.tidy_footprint_references` command; one Undo restores the board.
+#[test]
+fn modify_menu_tidies_reference_text_in_one_undo_step() {
+    let mut h = routable();
+    let reference_box = |h: &Harness<'_, PcbApp>, id: &str| {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.boards().next().unwrap().footprints().find(|f| f.id == id).unwrap();
+        let points: Vec<_> = footprint.graphics.iter().filter(|graphic| graphic.reference).flat_map(|graphic| graphic.points.clone()).collect();
+        let ys = points.iter().map(|p| p.y_nm);
+        let xs = points.iter().map(|p| p.x_nm);
+        [xs.clone().min().unwrap(), ys.clone().min().unwrap(), xs.max().unwrap(), ys.max().unwrap()]
+    };
+    let ids: Vec<String> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.id.clone()).collect();
+    let (first, second) = (ids[0].clone(), ids[1].clone());
+    let at = h.state().session.project().unwrap().boards().next().unwrap().footprints().find(|f| f.id == first).unwrap().position;
+    let text = reference_box(&h, &first);
+    // Stand the neighbour's pads across the first footprint's default reference.
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":second,"x_nm":(text[0] + text[2]) / 2,"y_nm":(text[1] + text[3]) / 2,"rotation":90,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    // Drive the ribbon as a live client does: discover named targets, then send named input.
+    // Named targets exist only for controls drawn on screen, so leave room for every Layout group.
+    h.set_size(egui::vec2(2000., 1000.));
+    h.run();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let input = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| {
+        command(h, id, params);
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut events = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut events);
+            *h.input_mut() = events;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                h.run();
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    const MENU: &str = "toolbar:Modify:menu";
+    const TIDY: &str = "toolbar:Modify:menu:Tidy Reference Text";
+    let enabled = |h: &mut Harness<'_, PcbApp>, handle: &str| -> Option<bool> {
+        let targets = command(h, "ui.handles", json!({"window":0,"prefix":"toolbar:Modify:"}));
+        targets["handles"].as_array().unwrap().iter().find(|target| target["name"] == handle).map(|target| target["enabled"] == true)
+    };
+    let published = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:"}));
+    assert_eq!(enabled(&mut h, MENU), Some(true), "{published}");
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
+    assert_eq!(enabled(&mut h, TIDY), Some(false), "tidying needs a selected footprint");
+    input(&mut h, "ui.key", json!({"window":0,"key":"Escape"}));
+    assert_eq!(enabled(&mut h, TIDY), None, "Escape closes the menu");
+    h.state_mut().views.active.board.selection = BTreeSet::from([first.clone()]);
+    h.run();
+    let revision = h.state().session.revision();
+    enabled(&mut h, MENU);
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
+    assert_eq!(enabled(&mut h, TIDY), Some(true));
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":TIDY}}));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit");
+    assert!(reference_box(&h, &first)[1] > at.y_nm, "the reference moved below the footprint");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Modify › Merge Tracks joins a selected straight run into one segment through the shared
