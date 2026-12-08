@@ -502,8 +502,10 @@ with `inspect: false`; see [Route length](pcb/route-length.md).
 to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
 `side` is seen looking from the segment's start point to its end point on
 screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
-that would break clearance are refused naming the object, its net, the gap and
-the clearance; a segment or range too short and a length outside the amplitude
+that would break clearance are refused naming the object, its net and the
+clearance, with the gap unless the copper overlaps; bumps too close to the
+meander's own net are refused with the spacing, and bumps past the board edge
+with the edge clearance alone. A segment or range too short and a length outside the amplitude
 limits are refused with a reason too. The reply reports the bumps, the
 length added and the error; see [Length tuning](pcb/length-tuning.md).
 
