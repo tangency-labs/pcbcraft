@@ -3,7 +3,7 @@ use crate::{
     Session,
     board::{
         drc::{
-            Kind,
+            Kind, Page,
             short_tests::{Bridge, bridged_split},
         },
         track::{
@@ -38,12 +38,15 @@ fn capture(session: &Session) -> ClearanceQuery {
 
 /// Compare the ordered findings and exact counts, not merely the total or a subset of the keys.
 fn assert_matches_full(check: &CopperCheck, session: &Session, context: &str) {
-    let mut expected = view(session).check_design_resolved(check.authority().rules().clone());
-    assert_eq!(expected.total, expected.violations.len(), "oracle fixture exceeds the full report's shared page");
-    let keep = |kind| matches!(kind, Kind::Clearance | Kind::Short);
-    expected.violations.retain(|finding| keep(finding.kind));
-    expected.counts.retain(|kind, _| keep(*kind));
-    expected.total = expected.violations.len();
+    let view = view(session);
+    let rules = check.authority().rules().clone();
+    let full = view.check_design_resolved(rules.clone(), Page::default());
+    assert_eq!(full.total, full.violations.len(), "oracle fixture exceeds the full report's shared page");
+    let mut expected = Findings::default();
+    for finding in full.violations.into_iter().filter(|finding| matches!(finding.kind, Kind::Clearance | Kind::Short)) {
+        expected.push(finding);
+    }
+    let expected = expected.finish(view, rules, full.class_rules);
     assert_eq!(check.report(), &expected, "{context}");
     assert!(check.authority().is_current(session), "{context}");
 }

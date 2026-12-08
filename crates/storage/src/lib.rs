@@ -13,6 +13,7 @@ use std::{
 mod bound;
 pub mod conversion;
 mod folder;
+pub mod in_place;
 pub mod kicad;
 pub mod layout;
 pub mod library;
@@ -285,6 +286,113 @@ mod tests {
         let redone = encode_documents(session.snapshot().unwrap()).unwrap();
         save(&root, Some(&undone), &redone, &mut |_| Ok(())).unwrap();
         assert_eq!(load(&root).unwrap(), authored);
+    }
+
+    /// Native folder Save/Open of a project with no board reads its registered variant
+    /// documents from `variants/`, and deleting the last variant removes the file and folder.
+    #[test]
+    fn assembly_variant_folder_save_reopen_and_delete() {
+        use pcbcraft_engine::{CREATE_VARIANT, DELETE_VARIANT};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("variant-board");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Variant board"})).unwrap();
+        let empty = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, None, &empty, &mut |_| Ok(())).unwrap();
+        let id = "00000000-0000-0000-0000-000000000084";
+        session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        let error = save(&root, Some(&empty), &authored, &mut |stage| {
+            if stage == "journal" { Err("interrupted first variant save".into()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        assert_eq!(error, "interrupted first variant save");
+        let reopened = open(&root.join(ENTRY_POINT)).unwrap();
+        assert_eq!(reopened.assembly_variants(), session.project().unwrap().assembly_variants());
+        assert_eq!(encode_documents(reopened).unwrap(), authored);
+
+        // A variant document the registry does not list is refused by name, on open and preview.
+        let listed = authored.keys().find(|path| path.starts_with("variants/")).unwrap();
+        let stray = listed.replace(id, "00000000-0000-0000-0000-000000000085");
+        fs::write(root.join(&stray), &authored[listed]).unwrap();
+        for error in [open(&root).unwrap_err(), preview(&root).unwrap_err()] {
+            assert!(error.contains(&stray), "{error}");
+        }
+        fs::remove_file(root.join(&stray)).unwrap();
+
+        session.apply(DELETE_VARIANT, &json!({"variant":id,"expected_revision":session.revision()})).unwrap();
+        let deleted = encode_documents(session.snapshot().unwrap()).unwrap();
+        let error = save(&root, Some(&authored), &deleted, &mut |stage| {
+            if stage == "published:project.json" { Err("interrupted last variant deletion".into()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        assert_eq!(error, "interrupted last variant deletion");
+        assert!(open(&root).unwrap().assembly_variants().is_empty());
+        let variant_files: Vec<_> = authored.keys().filter(|path| path.starts_with("variants/")).collect();
+        assert_eq!(variant_files.len(), 1);
+        assert!(!root.join(variant_files[0]).exists());
+        assert!(!root.join(variant_files[0]).parent().unwrap().exists());
+    }
+
+    /// Older entry points keep the variants namespace unowned. A first variant save may
+    /// claim it only if the folder and its document paths are available.
+    #[test]
+    fn first_variant_save_preserves_unmanaged_paths() {
+        use pcbcraft_engine::CREATE_VARIANT;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("legacy-project");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Legacy project"})).unwrap();
+        let empty = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, None, &empty, &mut |_| Ok(())).unwrap();
+        let id = "00000000-0000-0000-0000-000000000084";
+        session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+
+        let variants = root.join("variants");
+        let notes = b"Unmanaged variant notes";
+        let check_collision = |unmanaged: &Path| {
+            fs::write(unmanaged, notes).unwrap();
+            assert!(open(&root).unwrap().assembly_variants().is_empty());
+            assert!(preview(&root).is_ok());
+            let before = tree(&root);
+            let error = save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap_err();
+            assert!(error.contains("variants"), "{error}");
+            assert_eq!(tree(&root), before);
+            assert_eq!(fs::read(unmanaged).unwrap(), notes);
+        };
+        check_collision(&variants);
+        fs::remove_file(&variants).unwrap();
+        fs::create_dir(&variants).unwrap();
+        let unregistered = variants.join(format!("{id}.json"));
+        check_collision(&unregistered);
+
+        fs::rename(unregistered, variants.join("README.md")).unwrap();
+        save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), authored);
+        assert_eq!(fs::read(variants.join("README.md")).unwrap(), notes);
+    }
+
+    /// An older project whose layout root is named `variants` keeps unrelated files in it and
+    /// beside its board: only the variant documents directly in `variants/` are read.
+    #[test]
+    fn a_variants_layout_root_keeps_registry_only_reads() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rooted");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Rooted","create_board":true})).unwrap();
+        let project = std::sync::Arc::new(session.snapshot().unwrap().with_board_folders("variants").unwrap());
+        let documents = encode_documents(project).unwrap();
+        let board = documents.keys().find(|path| path.ends_with("board.json")).unwrap().clone();
+        assert!(board.starts_with("variants/boards/"), "{board}");
+        save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+        fs::write(root.join(&board).with_file_name("README.md"), "notes").unwrap();
+        fs::write(root.join("variants/README.md"), "notes").unwrap();
+        open(&root).unwrap();
+        preview(&root).unwrap();
     }
 
     /// Capture every name and file byte so previews cannot silently create locks or recover data.

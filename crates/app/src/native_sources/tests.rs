@@ -59,6 +59,7 @@ fn removed_and_disconnected_loads_cannot_restore_stale_catalog_entries() {
     manager.job = Some(Job {
         installing: false,
         picked: None,
+        empty: None,
         source: "loading".into(),
         previous_status: None,
         receive,
@@ -77,6 +78,7 @@ fn removed_and_disconnected_loads_cannot_restore_stale_catalog_entries() {
     manager.job = Some(Job {
         installing: false,
         picked: None,
+        empty: None,
         source: "loading".into(),
         previous_status: None,
         receive,
@@ -124,7 +126,7 @@ fn revision_history_limit_preserves_source_availability_on_refresh() {
         let generation = session.libraries().generation();
         let (send, receive) = mpsc::channel();
         let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
-        manager.job = Some(Job { installing: false, picked: None, source: "folder".into(), previous_status, generation, receive });
+        manager.job = Some(Job { installing: false, picked: None, empty: None, source: "folder".into(), previous_status, generation, receive });
         send.send(Ok(Some((refresh.clone(), None, false)))).unwrap();
         manager.poll(&mut session, &egui::Context::default());
 
@@ -149,6 +151,7 @@ fn newer_source_command_invalidates_an_inflight_folder_result() {
     manager.job = Some(Job {
         installing: false,
         picked: None,
+        empty: None,
         source: "loading".into(),
         previous_status: None,
         generation: session.libraries().generation(),
@@ -185,7 +188,7 @@ fn cancelled_picker_restores_the_previous_source_status() {
         let registrations = manager.storage_text();
         let (send, receive) = mpsc::channel();
         let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
-        manager.job = Some(Job { installing: false, picked: None, source: "folder".into(), previous_status, receive, generation });
+        manager.job = Some(Job { installing: false, picked: None, empty: None, source: "folder".into(), previous_status, receive, generation });
         send.send(Ok(None)).unwrap();
         manager.poll(&mut session, &egui::Context::default());
         assert!(manager.job.is_none());
@@ -457,6 +460,7 @@ fn failed_pick_keeps_the_folder_name_until_removed() {
     manager.job = Some(Job {
         installing: false,
         picked: Some(picked),
+        empty: None,
         source: "native-1".into(),
         previous_status: None,
         receive,
@@ -470,4 +474,133 @@ fn failed_pick_keeps_the_folder_name_until_removed() {
     manager.remove("native-1", &mut session);
     assert!(manager.failed_names.is_empty());
     assert_eq!(manager.display_name("native-1", None), "native-1");
+}
+
+/// Add library on an empty folder offers **Create a library here**: the picker completion opens
+/// New library aimed at that folder, registers nothing and leaves the folder empty (#728).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_library_empty_folder_offers_create_here_without_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let locator = folder.to_str().unwrap().to_owned();
+    let (picked, empty) = (std::sync::OnceLock::new(), std::sync::OnceLock::new());
+    let result = read_picked(&folder, true, &picked, &empty);
+    assert!(matches!(result, Ok(None)));
+    assert_eq!(empty.get(), Some(&locator));
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    let catalog = app.session.libraries().inspect();
+    let (send, receive) = mpsc::channel();
+    app.library_sources.statuses.insert("native-1".into(), "Loading…".into());
+    app.library_sources.job = Some(Job {
+        installing: false,
+        picked: Some(Arc::new(picked)),
+        empty: Some(Arc::new(empty)),
+        source: "native-1".into(),
+        previous_status: None,
+        receive,
+        generation: app.session.libraries().generation(),
+    });
+    send.send(result).unwrap();
+    app.poll_library_sources(&egui::Context::default());
+    let Dialog::NewLibrary(draft) = &app.dialog else { panic!("Create a library here was not offered") };
+    assert_eq!(draft.folder.as_deref(), Some(locator.as_str()));
+    assert!(app.library_sources.job.is_none());
+    assert!(app.library_sources.create_here.is_none());
+    assert!(!app.library_sources.statuses.contains_key("native-1"));
+    assert!(!app.library_sources.registered.iter().any(|r| r.path == locator));
+    assert_eq!(app.session.libraries().inspect(), catalog);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+}
+
+/// A folder with other files but no `library.json` keeps the ordinary load error, and Relocate
+/// does not offer creation for an empty folder; neither folder is changed (#728).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_library_non_library_folder_and_relocate_keep_the_load_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let occupied = temp.path().join("notes");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("readme.txt"), "not a library").unwrap();
+    let vacant = temp.path().join("vacant");
+    std::fs::create_dir(&vacant).unwrap();
+    for (folder, offer_create, files) in [(&occupied, true, 1), (&vacant, false, 0)] {
+        let (picked, empty) = (std::sync::OnceLock::new(), std::sync::OnceLock::new());
+        assert!(read_picked(folder, offer_create, &picked, &empty).is_err());
+        assert!(empty.get().is_none());
+        assert_eq!(picked.get().map(String::as_str), folder.file_name().and_then(|name| name.to_str()));
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), files);
+    }
+}
+
+/// With no count cap, the saved registration list is bounded by the bytes `restore` accepts:
+/// a registration that would push it past that bound is refused and the saved list stays loadable.
+#[test]
+fn registrations_stop_at_the_saved_list_byte_bound() {
+    let mut manager = Sources::default();
+    let path = format!("/libraries/{}", "x".repeat(240));
+    let entry =
+        |index: usize| Registration { source: format!("folder-{index}"), path: path.clone(), name: format!("Library {index}"), writable: true };
+    let mut index = 0;
+    while manager.fits(&entry(index)) {
+        manager.registered.push(entry(index));
+        index += 1;
+    }
+    assert!(index > 32, "{index}");
+    assert!(manager.fits(&entry(0)), "replacing a registration keeps the list size");
+    let restored = Sources::restore(Some(manager.storage_text()));
+    assert_eq!(restored.registered.len(), index);
+}
+
+/// A refresh or relocation of a registered source whose new registration would not fit the
+/// saved list is refused before installing: the loaded catalog, its history and the saved
+/// registration all stay as they were.
+#[test]
+fn a_refresh_that_would_overflow_the_saved_list_is_refused_before_installing() {
+    let mut session = Session::default();
+    session.install_library_source("folder", Arc::new(NativeSource::load(&documents()).unwrap())).unwrap();
+    let mut manager = Sources::default();
+    manager.registered.push(Registration { source: "folder".into(), path: "/libraries/folder".into(), name: "Workshop".into(), writable: true });
+    let filler = format!("/libraries/{}", "x".repeat(240));
+    for index in 0.. {
+        let registration = Registration { source: format!("filler-{index}"), path: filler.clone(), name: format!("Library {index}"), writable: true };
+        if !manager.fits(&registration) {
+            break;
+        }
+        manager.registered.push(registration);
+    }
+    let generation = session.libraries().generation();
+    let (send, receive) = mpsc::channel();
+    let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
+    manager.job = Some(Job { installing: false, picked: None, empty: None, source: "folder".into(), previous_status, generation, receive });
+    let mut moved = documents();
+    let mut symbol: serde_json::Value = serde_json::from_str(&moved["symbols/resistor.json"]).unwrap();
+    symbol["name"] = json!("Moved resistor");
+    moved.insert("symbols/resistor.json".into(), symbol.to_string());
+    let refresh = Arc::new(NativeSource::load(&moved).unwrap());
+    send.send(Ok(Some((refresh, Some(format!("/libraries/{}", "y".repeat(1000))), true)))).unwrap();
+    manager.poll(&mut session, &egui::Context::default());
+
+    assert_eq!(manager.statuses["folder"], LIST_FULL_MESSAGE);
+    assert_eq!(session.libraries().search("Workshop resistor", Some(Kind::Symbol)).len(), 1);
+    assert!(session.libraries().search("Moved resistor", Some(Kind::Symbol)).is_empty());
+    assert_eq!(manager.registered.iter().find(|r| r.source == "folder").unwrap().path, "/libraries/folder");
+    assert_eq!(Sources::restore(Some(manager.storage_text())).registered.len(), manager.registered.len());
+}
+
+/// A folder path longer than the 4096 bytes `Sources::restore` keeps is refused before it
+/// registers, even when it has at most 4096 characters, so one entry cannot drop every saved
+/// registration on the next start.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn folder_path_over_restore_byte_limit_is_refused_before_registration() {
+    let session = Session::default();
+    let mut manager = Sources::default();
+    let folder = std::path::PathBuf::from(format!("/{}", "庫".repeat(1500)));
+    assert!(folder.to_str().unwrap().chars().count() <= 4096 && folder.to_str().unwrap().len() > 4096);
+    manager.pick_folder("native-1".into(), &egui::Context::default(), session.libraries().generation(), false, Some(folder)).unwrap();
+    let result = manager.job.as_ref().unwrap().receive.recv().unwrap();
+    assert_eq!(result.err().as_deref(), Some(PATH_LIMIT_MESSAGE));
 }

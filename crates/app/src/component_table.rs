@@ -243,26 +243,25 @@ impl Table {
             })
             .collect()
     }
+}
 
-    /// Apply a row click: plain selects one row, Ctrl/Command toggles it, and Shift selects the
-    /// shown rows between the last clicked row and this one.
-    fn click(&mut self, shown: &[&ComponentRow], index: usize, modifiers: egui::Modifiers) {
-        let Some(row) = shown.get(index) else { return };
-        let key = row.component.clone();
-        let anchor = self.anchor.as_ref().and_then(|anchor| shown.iter().position(|row| &row.component == anchor));
-        if let (true, Some(anchor)) = (modifiers.shift, anchor) {
-            self.selected = shown[anchor.min(index)..=anchor.max(index)].iter().map(|row| row.component.clone()).collect();
-            return;
-        }
-        if modifiers.command {
-            if !self.selected.remove(&key) {
-                self.selected.insert(key.clone());
-            }
-        } else {
-            self.selected = BTreeSet::from([key.clone()]);
-        }
-        self.anchor = Some(key);
+/// Apply a row click to the shown rows' `keys`: plain selects one row, Ctrl/Command toggles it,
+/// and Shift selects the shown rows between the last clicked row and this one.
+pub(super) fn click(selected: &mut BTreeSet<String>, anchor: &mut Option<String>, keys: &[&str], index: usize, modifiers: egui::Modifiers) {
+    let Some(key) = keys.get(index).map(|key| (*key).to_owned()) else { return };
+    let from = anchor.as_ref().and_then(|anchor| keys.iter().position(|key| key == anchor));
+    if let (true, Some(from)) = (modifiers.shift, from) {
+        *selected = keys[from.min(index)..=from.max(index)].iter().map(|key| (*key).to_owned()).collect();
+        return;
     }
+    if modifiers.command {
+        if !selected.remove(&key) {
+            selected.insert(key.clone());
+        }
+    } else {
+        *selected = BTreeSet::from([key.clone()]);
+    }
+    *anchor = Some(key);
 }
 
 /// Name the component a refusal starts with by its reference; the engine names it by its id.
@@ -378,7 +377,8 @@ impl PcbApp {
             table.preview = None;
         }
         if let Some((index, modifiers)) = clicked {
-            table.click(&shown, index, modifiers);
+            let keys: Vec<&str> = shown.iter().map(|row| row.component.as_str()).collect();
+            click(&mut table.selected, &mut table.anchor, &keys, index, modifiers);
         }
         if preview {
             table.preview = None;

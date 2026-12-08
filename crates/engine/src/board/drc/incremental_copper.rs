@@ -25,7 +25,7 @@ impl CopperCheck {
     /// must use ordinary design DRC, whose fill may affect findings beyond the edited area.
     pub fn new(query: ClearanceQuery) -> Result<Self, CommandError> {
         let view = supported_view(&query)?;
-        let report = finish(&query, full(&query, view));
+        let report = finish(&query, view, full(&query, view));
         Ok(Self { query, report })
     }
 
@@ -39,7 +39,7 @@ impl CopperCheck {
         }
         let view = supported_view(&query)?;
         let found = recheck(self, &query, view).unwrap_or_else(|| full(&query, view));
-        self.report = finish(&query, found);
+        self.report = finish(&query, view, found);
         self.query = query;
         Ok(())
     }
@@ -67,12 +67,10 @@ fn supported_view(query: &ClearanceQuery) -> Result<BoardView<'_>, CommandError>
 }
 
 /// Preserve report rules and provenance from the snapshot actually checked.
-fn finish(query: &ClearanceQuery, found: Findings) -> Report {
+fn finish(query: &ClearanceQuery, view: BoardView<'_>, found: Findings) -> Report {
     let authority = query.authority();
-    let rules = authority.rules();
-    let mut report = found.finish(rules.values, rules.sources.clone());
-    report.class_rules = authority.class_rules().filter(|context| !context.policies.is_empty()).cloned();
-    report
+    let class_rules = authority.class_rules().filter(|context| !context.policies.is_empty()).cloned();
+    found.finish(view, authority.rules().clone(), class_rules)
 }
 
 /// Evaluate all clearance pairs and short islands with the ordinary DRC predicates.

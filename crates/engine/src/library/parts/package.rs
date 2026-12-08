@@ -1,5 +1,5 @@
 //! Physical package choices with logical-terminal maps when a symbol is present.
-use super::{Reference, codec::terminal_map};
+use super::{ModelBinding, Reference, codec::terminal_map, model::present};
 use crate::{board::definition::MAX_PADS, library::MAX_TERMINALS, schematic::SymbolDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,10 +13,14 @@ pub struct Package {
     pub mapping: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconnected_pads: Vec<String>,
+    /// The package's 3D body, or `None` while it is unbound. Requires `pcbcraft-part/7`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub model: Option<ModelBinding>,
 }
 impl Package {
     /// Check syntax and exclusive pad ownership even before its symbol/footprint is available.
     /// The terminal and pad limits are those of symbols and footprints; size errors name the field, limit and observed count.
+    /// A model binding is checked for its canonical form only; the bound record is not resolved.
     pub fn validate(&self) -> Result<(), String> {
         crate::library::check_text("package name", &self.name, 64)?;
         self.footprint.validate()?;
@@ -48,7 +52,7 @@ impl Package {
         if pads.len() > MAX_PADS {
             return Err(format!("A package has at most {MAX_PADS} pads, not {}.", pads.len()));
         }
-        Ok(())
+        self.model.as_ref().map_or(Ok(()), ModelBinding::validate)
     }
     /// Require the exact footprint, every logical terminal and every physical pad, without inference.
     /// A terminal or pad mismatch names the missing and unknown IDs, so callers can correct the map.

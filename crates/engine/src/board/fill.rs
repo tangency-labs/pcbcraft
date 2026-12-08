@@ -46,6 +46,10 @@ pub const REFILL_ZONES: &str = "pcb.refill_zones";
 pub const UNFILL_ZONES: &str = "pcb.unfill_zones";
 /// Inspect the current source's pending/ready/unavailable fill without scheduling work.
 pub const INSPECT_FILL: &str = "pcb.inspect_zone_fill";
+/// Spokes a thermal-relief pad needs to reach its zone's fill. With two, losing one
+/// spoke does not isolate the pad. A pad reached by at least one but fewer spokes is still
+/// joined by its copper, and is reported as a finding.
+pub const MIN_THERMAL_SPOKES: usize = 2;
 
 /// Typed fill diagnostics retain their meaning independently of human-readable messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -55,6 +59,11 @@ pub enum ProblemKind {
     Unavailable,
     Clearance,
     BoardEdge,
+    /// A thermal-relief pad reaches the fill with fewer than [`MIN_THERMAL_SPOKES`] spokes.
+    ThermalSpokes,
+    /// Retained fill that fabrication export cannot write as Gerber regions, such as edges
+    /// closer than the §4.14.2 processing tolerance allows; located at the offending feature.
+    Fabrication,
 }
 
 /// An explicit zone problem; unavailable copper is never an empty successful fill.
@@ -338,8 +347,12 @@ fn zone_fill(
     }
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
-    let scope = objects.iter().filter(|obstacle| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&zone.layer) && obstacle.pad);
-    for pad in scope {
+    let mut thermal_pads = Vec::new();
+    let scope = objects
+        .iter()
+        .enumerate()
+        .filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&zone.layer) && obstacle.pad);
+    for (index, pad) in scope {
         let (connection, thermal_gap, spoke_width) = pad.process.resolve(&zone.options, pad.through_hole);
         if connection == Connection::Solid {
             continue;
@@ -356,18 +369,25 @@ fn zone_fill(
         check_cancel(canceled)?;
         if connection == Connection::Thermal {
             thermals.push(Thermal::new(&pad.object, spoke_width, thermal_gap, angle_mdeg, memo)?);
+            thermal_pads.push(index);
         } else {
             cuts.push(Keepout::physical(&pad.object.contour, gap, memo)?);
         }
     }
+    let mut thermal_diagnostics = None;
     let cuts = if thermals.is_empty() {
         Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
     } else {
-        templates::thermal_cuts(&base, cuts, thermals, memo, canceled)?
+        let (cuts, spokes) = templates::thermal_cuts(&base, cuts, &thermals, memo, canceled)?;
+        // Only a removed island can lower a count, and only removal needs the prepared pads.
+        let thermals = (zone.options.min_island_area_nm2 > 0).then_some(thermals);
+        thermal_diagnostics = Some((thermal_pads, thermals, spokes));
+        cuts
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
         ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
+    let mut removed_pad_contacts = BTreeSet::new();
     for island in material.islands() {
         check_cancel(canceled)?;
         let mut contacts = Vec::new();
@@ -386,7 +406,16 @@ fn zone_fill(
         if area_nm2 < zone.options.min_island_area_nm2 as f64 {
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::MinimumArea, area_nm2, bounds_nm: bounds });
-            let items: Vec<_> = contacts.iter().filter_map(|i| objects.get(*i).filter(|o| o.pad).map(|o| o.object.name.clone())).collect();
+            let items: Vec<_> = contacts
+                .into_iter()
+                .filter_map(|index| {
+                    let object = objects.get(index).filter(|o| o.pad)?;
+                    if thermal_diagnostics.is_some() {
+                        removed_pad_contacts.insert(index);
+                    }
+                    Some(object.object.name.clone())
+                })
+                .collect();
             if !items.is_empty() {
                 fill.problems.push(Problem {
                     kind: ProblemKind::RemovedIslandPads,
@@ -405,7 +434,29 @@ fn zone_fill(
             result.islands.push(Island { region: island, mesh, contacts });
         }
     }
+    if let Some((pads, thermals, mut spokes)) = thermal_diagnostics {
+        if let Some(thermals) = thermals.filter(|_| !removed_pad_contacts.is_empty()) {
+            templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &result.islands, canceled)?;
+        }
+        starved_thermals(zone, pads.into_iter().map(|index| &objects[index]).zip(spokes), fill);
+    }
     Ok(result)
+}
+
+/// Report each pad that some but too few spokes reach. A pad that no spoke reaches gets no
+/// copper from this zone, so the ratsnest, not this check, shows whether it is connected.
+fn starved_thermals<'a>(zone: &Zone, pads: impl IntoIterator<Item = (&'a Obstacle, usize)>, fill: &mut Fill) {
+    for (pad, found) in pads {
+        if (1..MIN_THERMAL_SPOKES).contains(&found) {
+            fill.problems.push(Problem {
+                kind: ProblemKind::ThermalSpokes,
+                zone: zone.id,
+                message: format!("Pad {} reaches the zone with {found} of {MIN_THERMAL_SPOKES} required thermal spokes.", pad.object.name),
+                at: pad.object.at,
+                items: vec![pad.object.name.clone()],
+            });
+        }
+    }
 }
 
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;
@@ -570,7 +621,10 @@ fn tighter_zone_violation(a: &Regions, b: &Regions, clearance_nm: i64) -> Result
 }
 
 /// Keep analytic findings and the corresponding physical connectivity in one captured result.
-/// A failed fill yields an unavailable-zone finding and no conductive fallback material.
+/// A failed fill yields an unavailable-zone finding and no conductive fallback material. Each
+/// retained island also goes through fabrication's Gerber contour conversion in the placement
+/// origin's frame; an island export would refuse becomes a [`ProblemKind::Fabrication`]
+/// finding at the offending feature or the centre of the island's bounds.
 pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
@@ -597,6 +651,10 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
             .transpose()?;
+        // Fabrication writes pours in the placement origin's frame unless an output setup names
+        // another origin; rounding to the file's 1 nm grid differs between frames only at
+        // half-nanometre ties.
+        let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
         for (index, zone) in fill.zones.iter().enumerate() {
             let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
             for island in &zone.islands {
@@ -630,6 +688,20 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             });
                         }
                     }
+                }
+                // Check the same island conversion export uses in this frame.
+                if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
+                    problems.push(Problem {
+                        kind: ProblemKind::Fabrication,
+                        zone: zone.id,
+                        message: format!(
+                            "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
+                            refusal.location(),
+                            refusal.reason
+                        ),
+                        at: refusal.at,
+                        items: Vec::new(),
+                    });
                 }
                 let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
                 for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {

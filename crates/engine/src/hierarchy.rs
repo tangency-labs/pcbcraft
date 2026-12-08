@@ -13,6 +13,8 @@ pub const CREATE_CHILD: &str = "schematic.create_sheet";
 pub const MOVE_SHEET: &str = "schematic.move_sheet";
 /// Resize a sheet symbol, optionally moving its origin, as one revision-checked edit.
 pub const RESIZE_SHEET: &str = "schematic.resize_sheet";
+/// Move one parent sheet pin to another grid point on its sheet symbol's outline.
+pub const MOVE_SHEET_PIN: &str = "schematic.move_sheet_pin";
 /// Remove a sheet symbol and parent wires to its pins, retaining the child as a root sheet.
 pub const REMOVE_SHEET: &str = "schematic.remove_sheet";
 /// Add a named hierarchical label and automatically expose its pin on the parent symbol.
@@ -122,6 +124,28 @@ pub struct ParentPin {
 }
 
 impl ParentPin {
+    /// Describe an exact point on a rectangle's outline as an edge and offset, or `None` when
+    /// the point is off the outline. A corner belongs to the left or right edge.
+    pub(crate) fn from_border(at: Point, size: Point, pin: Point) -> Option<Self> {
+        let x = pin.x_nm.checked_sub(at.x_nm)?;
+        let y = pin.y_nm.checked_sub(at.y_nm)?;
+        if !(0..=size.x_nm).contains(&x) || !(0..=size.y_nm).contains(&y) {
+            return None;
+        }
+        let (edge, offset_nm) = if x == 0 {
+            (PinEdge::Left, y)
+        } else if x == size.x_nm {
+            (PinEdge::Right, y)
+        } else if y == 0 {
+            (PinEdge::Top, x)
+        } else if y == size.y_nm {
+            (PinEdge::Bottom, x)
+        } else {
+            return None;
+        };
+        Some(Self { edge, offset_nm })
+    }
+
     fn on_border(self, origin: Point, size: Point) -> Point {
         let (x, y) = match self.edge {
             PinEdge::Left => (0, self.offset_nm),
@@ -160,12 +184,12 @@ pub struct SheetPin<'a> {
 impl Project {
     /// Preview a complete sheet rectangle without publishing state. Pins keep their IDs and
     /// stable vertical slots; right-side pins follow the new width. Refuse extents smaller
-    /// than the interface clearance or outside schematic bounds.
+    /// than [`Self::sheet_symbol_resize_min`] or outside schematic bounds.
     pub fn resized_sheet_symbol(&self, object: &str, at: Point, size: Point) -> Result<Self, CommandError> {
         let id = schematic::wiring::parse_id(object, "sheet-symbol-").ok_or_else(|| CommandError::InvalidParams("invalid sheet symbol ID".into()))?;
         let index =
             self.subsheets.iter().position(|s| s.id == id).ok_or_else(|| CommandError::NotFound("unknown sheet symbol on this sheet".into()))?;
-        let minimum = self.sheet_symbol_min_size(&self.subsheets[index]);
+        let minimum = self.sheet_symbol_resize_min(&self.subsheets[index]);
         if size.x_nm < minimum.x_nm || size.y_nm < minimum.y_nm {
             return Err(CommandError::InvalidParams("sheet size must leave room for its pins".into()));
         }
@@ -195,6 +219,100 @@ impl Project {
             Arc::make_mut(&mut next.sheet_mut().labels)[index].at = at;
         } else {
             return Err(CommandError::NotFound("unknown hierarchy object ID".into()));
+        }
+        next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
+        Ok(next)
+    }
+
+    /// The grid point strictly inside one edge of `block`'s outline that lies nearest to `point`,
+    /// for a sheet pin moved there. Grid points are absolute, corners are never chosen, and a
+    /// tie goes to the left, right, top and bottom edge in that order. `None` only when no edge
+    /// is long enough to hold a grid point between its corners. A point more than `i64::MAX` nm
+    /// from every candidate can saturate their squared distances, and then gets the first edge's.
+    pub fn sheet_pin_target(&self, block: &SheetSymbol, point: Point) -> Option<Point> {
+        const G: i64 = schematic::GRID_NM;
+        let size = self.sheet_symbol_size(block);
+        let (left, top) = (block.at.x_nm, block.at.y_nm);
+        let (right, bottom) = (left.saturating_add(size.x_nm), top.saturating_add(size.y_nm));
+        // The grid point nearest `value` between the first one after `start` and the last one before `end`.
+        let along = |value: i64, start: i64, end: i64| {
+            let (first, last) = (start.div_euclid(G) * G + G, (end - 1).div_euclid(G) * G);
+            (first <= last).then(|| (value.clamp(first, last) + G / 2).div_euclid(G) * G)
+        };
+        let distance = |candidate: &Point| {
+            let (dx, dy) = (i128::from(candidate.x_nm) - i128::from(point.x_nm), i128::from(candidate.y_nm) - i128::from(point.y_nm));
+            // Saturates only for points far off any outline, which are refused anyway.
+            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+        };
+        [
+            along(point.y_nm, top, bottom).map(|y_nm| Point { x_nm: left, y_nm }),
+            along(point.y_nm, top, bottom).map(|y_nm| Point { x_nm: right, y_nm }),
+            along(point.x_nm, left, right).map(|x_nm| Point { x_nm, y_nm: top }),
+            along(point.x_nm, left, right).map(|x_nm| Point { x_nm, y_nm: bottom }),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(distance)
+    }
+
+    /// Preview a sheet pin moved to `at` without publishing history. The point snaps to the
+    /// nearest grid point on the outline ([`Self::sheet_pin_target`]) and must lie within half
+    /// a grid step of it. The pin becomes an explicit `parent_pin` of its child label; attached
+    /// wires keep the pin's endpoint identity and so follow it. If the moved pin was what grew
+    /// a box without a large enough authored size, that size is kept so no other pin moves.
+    /// A target at the pin's current position, other than a corner, returns this project with its
+    /// `sheets` shared.
+    ///
+    /// # Errors
+    /// `InvalidParams` for malformed IDs, a point off the outline or at a corner, a point held by
+    /// another pin of the symbol, or a result that fails hierarchy validation; `NotFound` for a
+    /// sheet symbol not on this sheet or a pin not on that symbol.
+    pub fn moved_sheet_pin(&self, object: &str, pin: &str, at: Point) -> Result<Self, CommandError> {
+        let id = schematic::wiring::parse_id(object, "sheet-symbol-").ok_or_else(|| CommandError::InvalidParams("invalid sheet symbol ID".into()))?;
+        let label = schematic::wiring::parse_id(pin, "label-").ok_or_else(|| CommandError::InvalidParams("invalid sheet pin ID".into()))?;
+        let index =
+            self.subsheets.iter().position(|s| s.id == id).ok_or_else(|| CommandError::NotFound("unknown sheet symbol on this sheet".into()))?;
+        let block = &self.subsheets[index];
+        let current = self
+            .sheet_pins(block)
+            .find(|candidate| candidate.label.id == label)
+            .ok_or_else(|| CommandError::NotFound("unknown pin on this sheet symbol".into()))?
+            .at;
+        // Checked on the raw point: on a sheet off the grid, a corner and the pin's own point each
+        // snap to some other outline grid point within half a step. A corner is refused even when
+        // an imported pin sits there.
+        let size = self.sheet_symbol_size(block);
+        let (right, bottom) = (block.at.x_nm.saturating_add(size.x_nm), block.at.y_nm.saturating_add(size.y_nm));
+        if [block.at.x_nm, right].contains(&at.x_nm) && [block.at.y_nm, bottom].contains(&at.y_nm) {
+            return Err(CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline, away from its corners".into()));
+        }
+        if at == current {
+            return Ok(self.clone());
+        }
+        let half = (schematic::GRID_NM / 2).unsigned_abs();
+        let target = self
+            .sheet_pin_target(block, at)
+            .filter(|t| t.x_nm.abs_diff(at.x_nm) <= half && t.y_nm.abs_diff(at.y_nm) <= half)
+            .ok_or_else(|| CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline, away from its corners".into()))?;
+        if target == current {
+            return Ok(self.clone());
+        }
+        if self.sheet_pins(block).any(|other| other.at == target) {
+            return Err(CommandError::InvalidParams("another sheet pin already occupies that position".into()));
+        }
+        let layout = ParentPin::from_border(block.at, size, target)
+            .ok_or_else(|| CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline".into()))?;
+        let child = self.sheets.iter().position(|s| s.sheet_id == block.child).ok_or_else(|| CommandError::NotFound("missing child sheet".into()))?;
+        let mut next = self.clone();
+        let labels = Arc::make_mut(&mut Arc::make_mut(&mut next.sheets)[child].labels);
+        if let Some(record) = labels.iter_mut().find(|l| l.id == label) {
+            record.parent_pin = Some(layout);
+        }
+        let shrunk = next.sheet_symbol_size(&next.subsheets[index]) != size;
+        // The pin's contacts on this sheet changed: `sheet_mut` drops the cached connectivity.
+        let sheet = next.sheet_mut();
+        if shrunk {
+            Arc::make_mut(&mut sheet.subsheets)[index].size = Some(size);
         }
         next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
         Ok(next)
@@ -244,7 +362,9 @@ impl Project {
         })
     }
 
-    /// Minimum editable extent with clearance below all occupied pin slots.
+    /// Minimum extent with clearance below all occupied automatic pin slots and up to each moved
+    /// pin; a box smaller than its authored size grows to it. Resizes also keep moved pins off the
+    /// corners: see [`Self::sheet_symbol_resize_min`].
     pub fn sheet_symbol_min_size(&self, block: &SheetSymbol) -> Point {
         let mut size = Point { x_nm: 8 * schematic::GRID_NM, y_nm: 6 * schematic::GRID_NM };
         if let Some(child) = self.sheets.iter().find(|s| s.sheet_id == block.child) {
@@ -257,6 +377,27 @@ impl Project {
             }
         }
         size
+    }
+
+    /// Smallest extent a resize may give `block`: [`Self::sheet_symbol_min_size`], and a grid
+    /// step beyond each explicit pin that sits strictly inside its edge now, so a resize never
+    /// pushes a moved pin onto a corner, which `schematic.move_sheet_pin` refuses. The step is
+    /// capped at the current extent: an off-grid imported pin less than a step from its corner
+    /// never forces the box to grow, and a pin already on a corner keeps its place.
+    pub fn sheet_symbol_resize_min(&self, block: &SheetSymbol) -> Point {
+        let mut minimum = self.sheet_symbol_min_size(block);
+        let size = self.sheet_symbol_size(block);
+        let pins = self.sheets.iter().find(|s| s.sheet_id == block.child).into_iter().flat_map(|s| s.labels.iter().filter_map(|l| l.parent_pin));
+        for pin in pins {
+            let (extent, bound) = match pin.edge {
+                PinEdge::Top | PinEdge::Bottom => (size.x_nm, &mut minimum.x_nm),
+                PinEdge::Left | PinEdge::Right => (size.y_nm, &mut minimum.y_nm),
+            };
+            if pin.offset_nm < extent {
+                *bound = (*bound).max(pin.offset_nm.saturating_add(schematic::GRID_NM).min(extent));
+            }
+        }
+        minimum
     }
 
     /// Authored size or legacy defaults, grown as needed when child pins are added.
@@ -409,6 +550,14 @@ impl Session {
                     return Ok(());
                 }
                 project = project.resized_sheet_symbol(address, point, size)?;
+            }
+            MOVE_SHEET_PIN => {
+                let next = project.moved_sheet_pin(params["id"].as_str().unwrap_or_default(), params["pin"].as_str().unwrap_or_default(), at()?)?;
+                // An unchanged position shares the sheet records: no revision, no history step.
+                if Arc::ptr_eq(&next.sheets, &project.sheets) {
+                    return Ok(());
+                }
+                project = next;
             }
             MOVE_SHEET | REMOVE_SHEET => {
                 let index = project

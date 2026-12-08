@@ -24,6 +24,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | ADD_VIA
             | MOVE_TRACKS
             | RESHAPE_TRACKS
+            | REPLACE_TRACK_PATH
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -44,8 +45,29 @@ fn reject_short(defer: bool, deferred: &mut Option<CommandError>, error: Command
 }
 
 /// Pitch changes pad locations as well as copper. Keep other alignment modes on their existing path.
+/// A pitch `dry_run` publishes nothing, so it takes the direct footprint-move path, which plans
+/// the same distribution and reports it.
 fn is_pitch_edit(command: &str, params: &Value) -> bool {
-    command == ALIGN_FOOTPRINTS && params.get("pitch_nm").is_some()
+    command == ALIGN_FOOTPRINTS && params.get("pitch_nm").is_some() && !crate::board::transform::is_dry_run(params)
+}
+
+/// Verified placed net-tie pads of the candidate, so every direct pad pass omits the same
+/// intentional tie edges as the short checks. Boards without placed ties get an empty policy.
+fn direct_pad_ties(candidate: &Project, target: BoardTarget) -> DirectPadTies {
+    candidate.board_view(target).map_or_else(DirectPadTies::default, DirectPadTies::capture)
+}
+
+/// Outer relation verification of a non-review copper edit needs final island contacts only
+/// when a relation row of either revision names a footprint still placed on the candidate: it
+/// checks only islands holding a land of a named footprint, so rows that name only removed
+/// footprints need no routed or pad contact walk. Shared candidate preparation still runs.
+fn relation_islands_needed(capturing_review: bool, stage: crate::board::relations::RelationStage, source: &Project, candidate: &Project) -> bool {
+    !capturing_review
+        && stage == crate::board::relations::RelationStage::Outer
+        && [&source.board.relations, &candidate.board.relations]
+            .into_iter()
+            .flatten()
+            .any(|relations| relations.names_a_footprint_on(&candidate.board))
 }
 
 /// Whether to capture an immutable copper-edit job for these command parameters.
@@ -91,16 +113,31 @@ pub struct PreparedCopperEdit {
     clearance_collisions: BTreeSet<String>,
     source: Source,
     candidate: Option<Arc<Project>>,
-    /// Highest ID allocated when worker preparation already validated and size-checked the
-    /// candidate (including any teardrop regeneration), so commit only publishes it.
+    /// Highest ID allocated when worker preparation already validated, relation-finalized and
+    /// size-checked `candidate` (including any teardrop regeneration), so commit only publishes it.
     prepared_highest: Option<u64>,
     command: &'static str,
     /// The parameters the edit was prepared with, reported with it once committed.
     params: Arc<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
+    /// Identities of tracks and vias a creating command adds when this edit is published.
+    created: Option<CreatedCopper>,
 }
 impl PreparedCopperEdit {
+    /// Reply fields naming the tracks and vias `pcb.add_tracks` or `pcb.add_via` adds once this
+    /// edit is published: `track_ids` in path order, `via_ids` and `replacement_track_ids` for a
+    /// route, or `via_id`.
+    /// `None` for other commands and for edits that publish nothing.
+    pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
+        self.candidate.as_ref().and(self.created.as_ref()).map(CreatedCopper::report)
+    }
+
+    /// Move the created identities out before publication consumes the edit.
+    pub(crate) fn take_created(&mut self) -> Option<CreatedCopper> {
+        self.candidate.as_ref().and(self.created.take())
+    }
+
     /// Position and dragged legs of a shove that stopped short of the requested cursor.
     pub fn shove_landing(&self) -> Option<&ShoveLanding> {
         self.shove_landing.as_ref()
@@ -175,6 +212,8 @@ pub struct CopperEditJob {
     stop: Option<Box<stop_cursor::Search>>,
     context: CopperPreparation,
     defer_net_reconciliation: bool,
+    relation_stage: crate::board::relations::RelationStage,
+    capturing_review: bool,
     command: &'static str,
     params: Arc<Value>,
     phase: u8,
@@ -186,10 +225,14 @@ pub struct CopperEditJob {
     pitch_lands: Vec<Land>,
     lands: Option<Arc<Vec<Land>>>,
     builder: Option<IslandBuilder>,
+    relation_only_contacts: bool,
+    relation_pad_contacts: bool,
+    relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
     merge_report_budget: usize,
     report: Option<Value>,
+    created: Option<CreatedCopper>,
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
@@ -205,6 +248,8 @@ pub struct CopperEditJob {
     /// Source obstacles highlighted by finished replacement validation, kept until publication.
     clearance_collisions: BTreeSet<String>,
     replacement_origins: Option<BTreeMap<Uuid, Uuid>>,
+    /// A path replacement's pending contact check, stepped before contact building.
+    contact_check: Option<super::replace_path::ContactCheck>,
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
     class_rules: Option<crate::board::class_rules::Context>,
@@ -255,7 +300,7 @@ impl Session {
         if target != context.source.target() || !context.source.is_current(self) {
             return Err(CommandError::InvalidParams("copper preparation source is stale or belongs to another board".into()));
         }
-        Ok(Self::copper_job(self.defer_net_reconciliation, context, command, Arc::new(params.clone())))
+        Ok(Self::copper_job(self.copper_job_policy(), context, command, Arc::new(params.clone())))
     }
 
     /// Prepare an interactive route with all its layer transitions checked against mechanical
@@ -328,8 +373,19 @@ impl Session {
         Ok((command, target))
     }
 
+    /// The session settings a copper job carries: deferred net reconciliation, the relation
+    /// stage and whether a relation preview is capturing this edit.
+    pub(super) fn copper_job_policy(&self) -> (bool, crate::board::relations::RelationStage, bool) {
+        (self.defer_net_reconciliation, self.relation_stage, self.relation_capture.is_some())
+    }
+
     /// Construct work only for a validated command with a current preparation context.
-    fn copper_job(defer_net_reconciliation: bool, context: &CopperPreparation, command: &'static str, params: Arc<Value>) -> CopperEditJob {
+    fn copper_job(
+        (defer_net_reconciliation, relation_stage, capturing_review): (bool, crate::board::relations::RelationStage, bool),
+        context: &CopperPreparation,
+        command: &'static str,
+        params: Arc<Value>,
+    ) -> CopperEditJob {
         let collect_collisions =
             command == RESHAPE_TRACKS && matches!(params.get("mode").and_then(Value::as_str), Some("highlight" | "shove" | "shove_vias"));
         CopperEditJob {
@@ -337,6 +393,8 @@ impl Session {
             stop: None,
             context: context.clone(),
             defer_net_reconciliation,
+            relation_stage,
+            capturing_review,
             command,
             params,
             phase: 0,
@@ -348,10 +406,14 @@ impl Session {
             pitch_lands: Vec::new(),
             lands: None,
             builder: None,
+            relation_only_contacts: false,
+            relation_pad_contacts: false,
+            relation_groups: None,
             unroute: None,
             merge: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
+            created: None,
             work: 0,
             result: None,
             class_islands: None,
@@ -366,6 +428,7 @@ impl Session {
             deferred_short: None,
             clearance_collisions: BTreeSet::new(),
             replacement_origins: None,
+            contact_check: None,
             replacement_geometry: None,
             replacement_validation: None,
             class_rules: None,
@@ -376,7 +439,7 @@ impl Session {
     /// Scope and a stale `expected_revision` are checked before resolving the board.
     pub fn prepare_copper_edit(&self, command: &str, params: &Value) -> Result<CopperEditJob, CommandError> {
         let (command, target) = self.admit_copper_edit(command, params)?;
-        Ok(Self::copper_job(self.defer_net_reconciliation, &self.copper_preparation(target)?, command, Arc::new(params.clone())))
+        Ok(Self::copper_job(self.copper_job_policy(), &self.copper_preparation(target)?, command, Arc::new(params.clone())))
     }
 
     /// Like [`Self::prepare_copper_edit`], taking ownership of `params` so large payloads such
@@ -384,7 +447,7 @@ impl Session {
     /// thread.
     pub fn prepare_copper_edit_owned(&self, command: &str, params: Value) -> Result<CopperEditJob, CommandError> {
         let (command, target) = self.admit_copper_edit(command, &params)?;
-        Ok(Self::copper_job(self.defer_net_reconciliation, &self.copper_preparation(target)?, command, Arc::new(params)))
+        Ok(Self::copper_job(self.copper_job_policy(), &self.copper_preparation(target)?, command, Arc::new(params)))
     }
 
     /// Prepare a track merge with an explicit report byte budget.
@@ -407,10 +470,26 @@ impl Session {
             return Err(CommandError::InvalidParams("prepared copper edit is stale".into()));
         }
         if let Some(candidate) = prepared.candidate {
-            if let Some(highest) = prepared.prepared_highest {
+            if self.relation_capture.is_none()
+                && let Some(highest) = prepared.prepared_highest
+            {
+                #[cfg(test)]
+                crate::board::relations::probes::hit(crate::board::relations::probes::Op::Publish(self.relation_stage));
                 self.adopt_change(candidate, highest);
             } else {
-                self.change((*candidate).clone())?;
+                // A captured pitch alignment discloses its whole validated selection, including the
+                // fixed anchor, as the native Align handler does; other copper edits name no poses.
+                let poses: Vec<u64> = if is_pitch_edit(prepared.command, &prepared.params) {
+                    prepared.params["footprints"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| id.as_str().and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.change_with_native_poses((*candidate).clone(), poses)?;
             }
             self.report_committed(prepared.command, &prepared.params);
         }
@@ -422,6 +501,23 @@ impl Session {
     }
 }
 impl CopperEditJob {
+    /// Whether this job is a `REPLACE_TRACK_PATH` dry run, whose validated candidate is dropped
+    /// before the result so committing it changes no board, revision or history.
+    fn is_replacement_dry_run(&self) -> bool {
+        self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true)
+    }
+
+    /// The session settings this job was made with, for a follow-up job of the same edit.
+    pub(super) fn policy(&self) -> (bool, crate::board::relations::RelationStage, bool) {
+        (self.defer_net_reconciliation, self.relation_stage, self.capturing_review)
+    }
+
+    /// Whether this copper edit needs final island contacts (including direct pad contacts) for
+    /// outer relation verification on the worker thread; see [`relation_islands_needed`].
+    fn needs_relation_islands(&self, candidate: &Project) -> bool {
+        relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate)
+    }
+
     /// Keep the unroute continuation private until the shared deletion checks finish.
     fn advance_unroute(&mut self, budget: usize) -> Result<bool, CommandError> {
         let source = &self.context.source;
@@ -431,20 +527,15 @@ impl CopperEditJob {
         let Some(prepared) = prepared else { return Ok(false) };
         self.unroute = None;
         let (candidate, report) = prepared?;
-        self.phase = PHASE_DONE;
-        self.result = Some(Ok(PreparedCopperEdit {
-            shove_landing: None,
-            stop_landing: None,
-            displacements: None,
-            clearance_collisions: BTreeSet::new(),
-            source: source.clone(),
-            candidate: candidate.map(Arc::new),
-            prepared_highest: None,
-            command: self.command,
-            params: self.params.clone(),
-            class_rules: None,
-            report: Some(report),
-        }));
+        self.candidate = candidate.map(Arc::new);
+        self.report = Some(report);
+        if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
+            self.relation_only_contacts = true;
+            self.phase = 1;
+            self.work = 0;
+            return Ok(false);
+        }
+        self.finish_prepared()?;
         Ok(true)
     }
 
@@ -464,7 +555,17 @@ impl CopperEditJob {
         self.candidate = candidate.map(Arc::new);
         self.added = added;
         self.report = Some(report);
-        if self.candidate.as_ref().is_none_or(|candidate| self.added.is_empty() && candidate.board.teardrops.is_empty()) {
+        if self.candidate.is_none() {
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        if self.added.is_empty() && self.candidate.as_ref().is_some_and(|candidate| candidate.board.teardrops.is_empty()) {
+            if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
+                self.relation_only_contacts = true;
+                self.phase = 1;
+                self.work = 0;
+                return Ok(false);
+            }
             self.finish_prepared()?;
             return Ok(true);
         }
@@ -482,7 +583,7 @@ impl CopperEditJob {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
         }
-        if self.command == unroute::UNROUTE_CONNECTION {
+        if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
             return Progress {
                 stage: if done { "Prepared" } else { "Planning connection unroute" },
@@ -639,22 +740,42 @@ impl CopperEditJob {
 
     /// Finish the existing path immediately after its own checks. Compound routes reach this
     /// only after replacement validation, avoiding an extra browser batch for ordinary edits.
-    /// For `MERGE_TRACKS`, run shared candidate validation and document-size checking here on
-    /// the worker so committing on the editor thread only publishes the prepared snapshot.
+    /// Run shared candidate validation, relation finalization (reusing the budgeted island build
+    /// when relations exist) and document-size checking here on the worker so committing on the
+    /// editor thread only publishes the prepared snapshot. A `REPLACE_TRACK_PATH` dry run keeps
+    /// its report and drops the candidate only after those checks pass, so it publishes nothing.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
         let mut prepared_highest = None;
-        if self.command == MERGE_TRACKS
+        let relation_groups = self.relation_groups.take();
+        if !self.capturing_review
             && let Some(project) = candidate.take()
         {
-            let (prepared, highest) = Session::prepare_change_from_snapshot(
+            let contacts = self
+                .lands
+                .as_deref()
+                .zip(relation_groups.as_deref())
+                .map(|(lands, groups)| crate::board::relations::islands::Contacts { lands, groups });
+            let is_merge = self.command == MERGE_TRACKS;
+            let (prepared, highest) = Session::prepare_change_from_snapshot_with_contacts(
                 Some(&self.context.source.snapshot),
+                self.context.source.revision(),
                 self.defer_net_reconciliation,
+                self.relation_stage,
                 (*project).clone(),
                 Project::reconcile_nets,
+                |disclosure| {
+                    if is_merge { disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED) } else { disclosure.require_no_decisions() }
+                },
+                contacts,
             )?;
             candidate = Some(Arc::new(prepared));
             prepared_highest = Some(highest);
+        }
+        // A dry run passes the same transaction checks as an applied replacement, then
+        // publishes nothing: no revision, history or observer change.
+        if self.is_replacement_dry_run() {
+            (candidate, prepared_highest) = (None, None);
         }
         let clearance_collisions = std::mem::take(&mut self.clearance_collisions);
         self.result = Some(Ok(PreparedCopperEdit {
@@ -669,6 +790,7 @@ impl CopperEditJob {
             params: self.params.clone(),
             class_rules: self.class_rules.take(),
             report: self.report.take(),
+            created: self.created.take(),
         }));
         self.phase = PHASE_DONE;
         self.work = 0;
@@ -702,7 +824,7 @@ impl CopperEditJob {
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
-        if self.command == unroute::UNROUTE_CONNECTION {
+        if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
             return self.advance_unroute(budget);
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {
@@ -719,7 +841,7 @@ impl CopperEditJob {
             0 if is_pitch_edit(self.command, &self.params) => {
                 if self.carry.is_none() {
                     let Some((candidate, moved)) = alignment_candidate(&self.context.source.snapshot, &self.params)? else {
-                        self.finish_pitch();
+                        self.finish_prepared()?;
                         return Ok(true);
                     };
                     if self.context.source.snapshot.board.tracks.is_empty() || moved.is_empty() {
@@ -745,12 +867,15 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements } =
+                let CandidateEdit { candidate, added, replacements, report, contact_check, created } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
+                self.created = created;
                 self.added = added;
+                self.report = report;
+                self.contact_check = contact_check;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
-                if matches!(self.command, ADD_TRACKS | ADD_VIA)
+                if matches!(self.command, ADD_TRACKS | ADD_VIA | REPLACE_TRACK_PATH)
                     && let Some(candidate) = &self.candidate
                 {
                     let view =
@@ -765,15 +890,23 @@ impl CopperEditJob {
                         candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
                     view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
                 }
-                if self
-                    .candidate
-                    .as_ref()
-                    .is_none_or(|candidate| self.added.is_empty() && candidate.board.teardrops.is_empty() && !has_placed_net_ties(candidate))
-                {
+                if self.candidate.is_none() {
                     // No-op and unchanged-copper results report no displacements, as on main.
                     self.displacements = None;
                     self.finish_prepared()?;
                     return Ok(true);
+                }
+                if self.added.is_empty()
+                    && self.candidate.as_ref().is_some_and(|candidate| candidate.board.teardrops.is_empty() && !has_placed_net_ties(candidate))
+                {
+                    // No-op and unchanged-copper results report no displacements, as on main.
+                    self.displacements = None;
+                    if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
+                        self.relation_only_contacts = true;
+                    } else {
+                        self.finish_prepared()?;
+                        return Ok(true);
+                    }
                 }
             }
             1 if !self.moved_footprints.is_empty() => {
@@ -816,6 +949,19 @@ impl CopperEditJob {
                     self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
                 }
             }
+            2 if self.contact_check.is_some() => {
+                // A path replacement first proves it keeps the run's contacts, within the budget.
+                let (Some(check), Some(lands)) = (self.contact_check.as_mut(), self.lands.as_deref()) else {
+                    return Err(CommandError::Unavailable("missing pad contacts".into()));
+                };
+                let source = &self.context.source;
+                let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+                if check.step(view, lands, budget)? {
+                    self.contact_check = None;
+                }
+                self.work = self.work.saturating_add(budget);
+                return Ok(false);
+            }
             2 => {
                 if !self.builder.as_mut().is_some_and(|b| b.step(budget)) {
                     self.work = self.work.saturating_add(budget);
@@ -825,7 +971,7 @@ impl CopperEditJob {
                     let (Some(builder), Some(lands), Some(candidate)) = (self.builder.take(), &self.lands, &self.candidate) else {
                         return Err(CommandError::Unavailable("missing pitch contacts".into()));
                     };
-                    let ties = candidate.board_view(self.context.source.target).map_or_else(DirectPadTies::default, DirectPadTies::capture);
+                    let ties = direct_pad_ties(candidate, self.context.source.target);
                     let builder = if has_placed_net_ties(candidate) {
                         let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
                         let (copper, members) = builder.finish(lands, tracks, vias);
@@ -842,18 +988,25 @@ impl CopperEditJob {
                     self.work = 0;
                     return Ok(false);
                 }
-                if let (Some(builder), Some(lands), Some(candidate)) = (self.builder.take(), &self.lands, &self.candidate) {
-                    let (copper, members) = builder.finish(lands, &candidate.board.tracks, &candidate.board.vias);
+                if self.relation_only_contacts {
+                    let (Some(builder), Some(lands), Some(candidate)) = (&mut self.builder, &self.lands, &self.candidate) else {
+                        return Err(CommandError::Unavailable("missing relation contacts".into()));
+                    };
+                    builder.begin_pad_contacts();
+                    builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
+                    self.relation_pad_contacts = true;
+                    self.phase = 3;
+                    self.work = 0;
+                    return Ok(false);
+                }
+                let needs_relations = self.candidate.as_ref().is_some_and(|candidate| {
+                    relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate)
+                });
+                if let (Some(builder), Some(lands), Some(candidate)) = (&mut self.builder, &self.lands, &self.candidate) {
+                    let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
+                    let members = builder.members();
                     if !allow_overlap
-                        && let Some((a, b)) = short_from_members(
-                            candidate,
-                            lands,
-                            &candidate.board.tracks,
-                            &candidate.board.vias,
-                            &members,
-                            &self.added,
-                            &BTreeSet::new(),
-                        )
+                        && let Some((a, b)) = short_from_members(candidate, lands, tracks, vias, &members, &self.added, &BTreeSet::new())
                     {
                         reject_short(
                             defer_short,
@@ -865,15 +1018,19 @@ impl CopperEditJob {
                         || self.replacement_origins.is_some()
                         || !candidate.board.teardrops.is_empty()
                         || candidate.has_dimensional_net_classes()
-                        || candidate.board.vias.iter().any(|v| v.net_assignment.is_some())
+                        || vias.iter().any(|v| v.net_assignment.is_some())
                         || has_placed_net_ties(candidate)
                     {
-                        let ties = candidate.board_view(self.context.source.target).map_or_else(DirectPadTies::default, DirectPadTies::capture);
-                        self.builder = Some(
-                            IslandBuilder::pad_contacts(lands, &candidate.board.tracks, &candidate.board.vias, &members)
-                                .with_direct_pad_ties(lands, &ties),
-                        );
+                        let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
+                        builder.begin_pad_contacts();
+                        builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
                         self.class_islands = Some((copper, members));
+                    } else if needs_relations {
+                        builder.begin_pad_contacts();
+                        builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
+                        self.relation_pad_contacts = true;
+                    } else {
+                        self.builder = None;
                     }
                 }
             }
@@ -885,20 +1042,56 @@ impl CopperEditJob {
                     self.work = self.work.saturating_add(budget);
                     return Ok(false);
                 }
+                let needs_relations = self.needs_relation_islands(candidate);
                 if let Some(builder) = self.builder.take() {
                     let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
-                    let (_, members) = builder.finish(lands, tracks, vias);
+                    #[cfg(test)]
+                    if needs_relations {
+                        crate::board::relations::probes::hit(crate::board::relations::probes::Op::FinalPadWork {
+                            pads: lands.len(),
+                            units: builder.walk_work.units,
+                            candidates: builder.walk_work.candidates,
+                            contacts: builder.walk_work.contacts,
+                        });
+                    }
+                    let mut members = builder.finish_members();
                     if let Some((a, b)) = short_from_members(candidate, lands, tracks, vias, &members, &self.added, &self.moved_footprints) {
                         return Err(CommandError::InvalidParams(format!("this move would connect nets {a} and {b}")));
                     }
                     if let Some((copper, routed)) = self.class_islands.take() {
                         let view =
                             candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-                        let geometry = crate::board::clearance::BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, routed, members);
+                        let merged = if needs_relations { members.clone() } else { std::mem::take(&mut members) };
+                        let geometry = crate::board::clearance::BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, routed, merged);
                         validate_tie_contacts(&self.context.source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints)?;
                     }
+                    if needs_relations {
+                        self.relation_groups = Some(members);
+                    }
                 }
-                self.finish_pitch();
+                self.finish_prepared()?;
+                return Ok(true);
+            }
+            3 if self.relation_pad_contacts => {
+                let (Some(builder), Some(lands)) = (&mut self.builder, &self.lands) else {
+                    return Err(CommandError::Unavailable("missing relation pad contacts".into()));
+                };
+                if !builder.step_pads(lands.len(), budget) {
+                    self.work = self.work.saturating_add(budget);
+                    return Ok(false);
+                }
+                if let Some(builder) = self.builder.take() {
+                    #[cfg(test)]
+                    crate::board::relations::probes::hit(crate::board::relations::probes::Op::FinalPadWork {
+                        pads: lands.len(),
+                        units: builder.walk_work.units,
+                        candidates: builder.walk_work.candidates,
+                        contacts: builder.walk_work.contacts,
+                    });
+                    self.relation_groups = Some(builder.finish_members());
+                }
+                self.relation_pad_contacts = false;
+                self.finish_prepared()?;
                 return Ok(true);
             }
             3 => {
@@ -930,13 +1123,26 @@ impl CopperEditJob {
                     return Ok(false);
                 }
                 let source = &self.context.source;
+                let needs_relations = self
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|candidate| relation_islands_needed(self.capturing_review, self.relation_stage, &source.snapshot, candidate));
                 let candidate = self.candidate.take();
                 let mut class_rules = None;
                 if let (Some(project), Some(lands), Some(builder), Some((copper, members))) =
                     (&candidate, &self.lands, self.builder.take(), self.class_islands.take())
                 {
                     let view = project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-                    let (_, merged) = builder.finish(lands, view.tracks(), view.vias());
+                    #[cfg(test)]
+                    if needs_relations {
+                        crate::board::relations::probes::hit(crate::board::relations::probes::Op::FinalPadWork {
+                            pads: lands.len(),
+                            units: builder.walk_work.units,
+                            candidates: builder.walk_work.candidates,
+                            contacts: builder.walk_work.contacts,
+                        });
+                    }
+                    let merged = builder.finish_members();
                     if !allow_overlap
                         && let Some((a, b)) = short_from_members(project, lands, view.tracks(), view.vias(), &merged, &self.added, &BTreeSet::new())
                     {
@@ -945,6 +1151,9 @@ impl CopperEditJob {
                             &mut self.deferred_short,
                             CommandError::InvalidParams(format!("This copper would connect nets {a} and {b}.")),
                         )?;
+                    }
+                    if needs_relations {
+                        self.relation_groups = Some(merged.clone());
                     }
                     if view.teardrops().is_empty() {
                         let geometry = BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
@@ -967,6 +1176,7 @@ impl CopperEditJob {
                         let (next, highest) = Session::prepare_change_before_regeneration(
                             Some(&source.snapshot),
                             self.context.defer_net_reconciliation,
+                            self.relation_stage,
                             (**project).clone(),
                             true,
                         )?;
@@ -1050,8 +1260,31 @@ impl CopperEditJob {
                 let Some(regeneration) = self.regeneration.take() else {
                     return Err(CommandError::Unavailable("teardrop regeneration state is unavailable".into()));
                 };
-                let next = regeneration.state.finish();
+                let mut next = regeneration.state.finish();
                 let source = &self.context.source;
+                if !self.capturing_review && self.relation_stage == crate::board::relations::RelationStage::Outer {
+                    let relation_groups = self.relation_groups.take();
+                    let contacts = self
+                        .lands
+                        .as_deref()
+                        .zip(relation_groups.as_deref())
+                        .map(|(lands, groups)| crate::board::relations::islands::Contacts { lands, groups });
+                    let previous = Some(source.snapshot.as_ref()).filter(|p| p.same_document(&next));
+                    let disclosure = Session::finalize_relations_with_contacts(
+                        previous,
+                        &mut next,
+                        (source.revision() + 1).max(regeneration.highest),
+                        &crate::board::relations::RelationInput::default(),
+                        contacts,
+                        false,
+                        true,
+                    )?;
+                    if self.command == MERGE_TRACKS {
+                        disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED)?;
+                    } else {
+                        disclosure.require_no_decisions()?;
+                    }
+                }
                 let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
                     // Regeneration already checked every surviving teardrop invariant and derivation.
                     FinalCheck::Size(Box::new(crate::persistence::BoardSizeCheck::new(false)))
@@ -1085,18 +1318,21 @@ impl CopperEditJob {
                     return Err(CommandError::Unavailable("board finalization state is unavailable".into()));
                 };
                 let source = &self.context.source;
+                // A replacement dry run that passed regeneration and the final checks publishes nothing.
+                let keep = !self.is_replacement_dry_run();
                 self.result = Some(Ok(PreparedCopperEdit {
                     shove_landing: None,
                     stop_landing: None,
                     displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
                     clearance_collisions: std::mem::take(&mut self.clearance_collisions),
                     source: source.clone(),
-                    candidate: Some(Arc::new(finalize.project)),
-                    prepared_highest: Some(finalize.highest),
+                    candidate: keep.then(|| Arc::new(finalize.project)),
+                    prepared_highest: keep.then_some(finalize.highest),
                     command: self.command,
                     params: self.params.clone(),
                     class_rules: finalize.class_rules,
                     report: self.report.take(),
+                    created: self.created.take(),
                 }));
                 self.phase = PHASE_DONE;
                 self.work = 0;
@@ -1107,24 +1343,6 @@ impl CopperEditJob {
         self.phase += 1;
         self.work = 0;
         Ok(self.phase == PHASE_DONE)
-    }
-
-    /// Make a fully checked candidate (or a no-op) available to the history transaction.
-    fn finish_pitch(&mut self) {
-        self.result = Some(Ok(PreparedCopperEdit {
-            shove_landing: None,
-            stop_landing: None,
-            displacements: None,
-            clearance_collisions: BTreeSet::new(),
-            source: self.context.source.clone(),
-            candidate: self.candidate.take(),
-            prepared_highest: None,
-            command: self.command,
-            params: self.params.clone(),
-            class_rules: None,
-            report: None,
-        }));
-        self.phase = PHASE_DONE;
     }
 }
 
@@ -1790,6 +2008,7 @@ mod tests {
                 at,
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
+                protection: None,
                 test_points: Default::default(),
             }];
             board_data.tracks = vec![Track {
