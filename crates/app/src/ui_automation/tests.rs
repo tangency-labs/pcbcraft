@@ -3154,7 +3154,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Light);
     let themed = pcbcraft_chrome::Tokens::get();
     assert_ne!(themed.panel, plain.panel);
-    assert_eq!(themed.canvas, pcbcraft_chrome::Tokens::light().canvas, "the schematic keeps PCBCraft's light canvas");
+    assert_eq!(themed.canvas, themed.backdrop, "the schematic canvas takes the theme's backdrop");
     assert_eq!(themed.board_front, pcbcraft_chrome::Tokens::light().board_front, "layer colours stay");
     click_handle(&mut h, "preferences:cancel");
     assert_eq!(h.state().preferences.theme_id(), "dark");

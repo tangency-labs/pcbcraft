@@ -790,7 +790,7 @@ impl Document {
             self.user_artwork_paths = Some((revision, paths));
         }
         let assembly_label = self.assembly_label_preview(&item);
-        let t = Tokens::plain();
+        let t = Tokens::drawing();
         // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
         // to selection, so the bar steps the zoom and fits.
         let cards = [&covered[..], &self.host_cards].concat();

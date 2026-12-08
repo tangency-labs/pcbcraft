@@ -1473,7 +1473,8 @@ mod tests {
         preferences.select_theme("nord").unwrap();
         let nord = apply(&preferences);
         assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
-        assert_eq!((nord.board_canvas, nord.canvas, nord.board_front), (plain.board_canvas, plain.canvas, plain.board_front), "canvas colours stay");
+        assert_eq!((nord.board_canvas, nord.board_front), (plain.board_canvas, plain.board_front), "board colours stay");
+        assert_ne!(nord.canvas, plain.canvas, "the schematic canvas follows the theme");
         preferences.import_theme(BENCH).unwrap();
         cancel(&window.kept, &mut preferences);
         assert_eq!((preferences.theme_id(), preferences.custom_themes.len()), ("dark", 1));

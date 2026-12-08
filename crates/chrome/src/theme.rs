@@ -519,6 +519,34 @@ impl Tokens {
         t.with_themed_drawing(theme)
     }
 
+    /// The theme file's icon palette, as the shared icon renderer draws with it, applied to
+    /// PCBcraft's own icon roles: `ink`, `line` and `passive-1..3` by role name, and the active
+    /// ramp from the palette's base (`solid`) ramp, else its `active-1..3` roles. A role the
+    /// palette leaves unset keeps PCBcraft's colour, as does a theme without an icon palette.
+    fn with_icon_palette(mut self, palette: Option<&solidcraft_ui_kit::icons::Palette>) -> Self {
+        let Some(palette) = palette else { return self };
+        let names = solidcraft_ui_kit::icons::installed().data().role_names;
+        let role = |name: &str| {
+            let index = names.iter().position(|n| *n == name)?;
+            palette.roles.get(index).copied().flatten().map(|[r, g, b]| Color32::from_rgb(r, g, b))
+        };
+        let set = |slot: &mut Color32, color: Option<Color32>| {
+            if let Some(color) = color {
+                *slot = color;
+            }
+        };
+        set(&mut self.icon_ink, role("ink"));
+        set(&mut self.icon_line, role("line"));
+        set(&mut self.icon_face_1, role("passive-1"));
+        set(&mut self.icon_face_2, role("passive-2"));
+        set(&mut self.icon_face_3, role("passive-3"));
+        let ramp = palette.accents[0].map(|ramp| ramp.map(|[r, g, b]| Color32::from_rgb(r, g, b)));
+        set(&mut self.icon_active_1, ramp.map(|r| r[0]).or_else(|| role("active-1")));
+        set(&mut self.icon_active_2, ramp.map(|r| r[1]).or_else(|| role("active-2")));
+        set(&mut self.icon_active_3, ramp.map(|r| r[2]).or_else(|| role("active-3")));
+        self
+    }
+
     /// The schematic and symbol drawing colours for a shared theme. The canvas is the theme's
     /// viewport, the same colour as the backdrop, and the optional shaded paper its field colour.
     /// Lines and marks read at 3:1 at least, as in PCBcraft's own palettes.
@@ -658,13 +686,17 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 /// Switch to `theme`'s palette, or to PCBcraft's own Dark or Light (`None`), and style the widgets
 /// to match. `dark` is the base: the theme file's own when there is one. The shared toolkit's
 /// controls take the theme's resolved tokens, and PCBcraft's chrome takes [`Tokens::themed`].
-/// Call it when the choice changes, not every frame: it asks for a repaint.
+/// The theme's icon palette, if it has one, recolours both the shared toolkit's icons and
+/// PCBcraft's own ribbon icons. Call it when the choice changes, not every frame: it asks for a repaint.
 pub fn apply_theme(ctx: &egui::Context, dark: bool, theme: Option<&ThemeFile>) {
     let resolved = theme.map(theme_files::resolve);
+    let icons = theme.and_then(|theme| theme_files::resolve_icon_palette(theme, &Default::default()));
     DARK.set(dark);
     solidcraft_theme::set_dark(dark);
     solidcraft_theme::set_custom(resolved.map(|tokens| solidcraft_theme::Custom { dark, tokens }));
-    let themed = resolved.map(|tokens| Tokens::themed(dark, &tokens));
+    // The shared renderer's icons and PCBcraft's own ribbon icons take the same palette.
+    solidcraft_ui_kit::icons::set_theme_palette(icons.map(|palette| (dark, palette)));
+    let themed = resolved.map(|tokens| Tokens::themed(dark, &tokens).with_icon_palette(icons.as_ref()));
     THEMED.set(themed.map(|tokens| (dark, tokens)));
     DRAWING.set(themed.map(|tokens| (dark, Tokens::drawing_palette(dark, &tokens))));
     let t = Tokens::get();
@@ -853,6 +885,25 @@ mod tests {
         }
         apply(&ctx, false);
         assert_eq!(Tokens::drawing(), Tokens::light());
+    }
+
+    /// A theme's icon palette reaches the shared icon renderer and PCBcraft's own icon roles,
+    /// and PCBcraft's palettes come back without a theme.
+    #[test]
+    fn icons_take_the_theme_icon_palette() {
+        install_themes();
+        let ctx = egui::Context::default();
+        let amber = theme_files::find("amber-phosphor", &[]).expect("Amber Phosphor is built in");
+        apply_theme(&ctx, true, Some(amber));
+        assert!(solidcraft_ui_kit::icons::theme_palette(true).is_some());
+        let t = Tokens::get();
+        assert_eq!(t.icon_line, Color32::from_rgb(0xf3, 0xca, 0x87));
+        assert_eq!(t.icon_face_1, Color32::from_rgb(0xd3, 0xbd, 0xa4));
+        assert_eq!(t.icon_active_2, Color32::from_rgb(0xfe, 0xc2, 0x5f));
+        assert_ne!(t.icon_active_2, Tokens::dark().icon_active_2);
+        apply(&ctx, false);
+        assert!(solidcraft_ui_kit::icons::theme_palette_state().is_none());
+        assert_eq!(Tokens::get().icon_line, Tokens::light().icon_line);
     }
 
     /// SolidCraft 95 selects rows in navy under black body text; a selected row's text switches
