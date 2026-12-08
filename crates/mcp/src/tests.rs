@@ -3,9 +3,11 @@ mod arcs;
 
 use std::io::Cursor;
 
+mod catalog_cache;
 mod command_api;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
+mod pin_contacts;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
@@ -575,6 +577,26 @@ fn server() -> Server {
     Server::new(Box::new(Headless::default()))
 }
 
+/// Headless model import preparation returns its record and asset identity with inspection
+/// disabled, leaves the project unchanged and never echoes the STEP bytes.
+#[test]
+fn model_import_preparation_mcp_returns_the_record_and_asset_identity() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut s = server();
+    let initial = body(&call(&mut s, "execute", json!({"command":"project.new","params":{}})));
+    let manifest = pcbcraft_engine::authoring::publishing::new_library("workshop", "Workshop", "MIT").unwrap();
+    let step = include_bytes!("../../geometry/tests/fixtures/step/box.step");
+    let metadata = json!({"id":"box","name":"Box","license":"CC0-1.0","redistribution":"allowed","source":{"kind":"original","reference":"pcbcraft","locator":"tests"}});
+    let params = json!({"documents":{"library.json":manifest},"metadata":metadata,"step_base64":STANDARD.encode(step)});
+    let result = body(&call(&mut s, "execute", json!({"command":"library.prepare_model_import","params":params,"inspect":false})));
+    assert_eq!(result["address"], json!({"library":"workshop","id":"box","revision":1}));
+    assert_eq!(result["asset"]["size_bytes"], step.len());
+    assert_eq!(result["saved"], false);
+    assert!(result["documents"]["models/box-r1.json"].is_string(), "{result}");
+    assert!(result.get("step_base64").is_none());
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
+}
+
 /// Native publication preparation returns transported documents even with inspection disabled;
 /// it never accepts a filesystem destination or reports a successful durable save.
 #[test]
@@ -1075,6 +1097,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.list_sources",
         "library.load_source",
         "library.parse_quantity",
+        "library.prepare_model_import",
         "library.prepare_part_publication",
         "library.prepare_publication",
         "library.preview_adoption",
@@ -1601,6 +1624,8 @@ fn failures_carry_published_codes_and_details() {
         code(&call(&mut s, "execute", json!({"command": "view.fit", "params": {"view": 0}})), "this MCP session has none"),
         "needs_live_editor"
     );
+    let import = json!({"command": "app.library_import_model", "params": {"source": "workshop", "path": "/tmp/box.step"}});
+    assert_eq!(code(&call(&mut s, "execute", import), "this MCP session has none"), "needs_live_editor");
     assert_eq!(code(&call(&mut s, "inspect_editor", json!({})), "this MCP session has none"), "needs_live_editor");
     assert_eq!(code(&call(&mut s, "cross_probe", json!({})), "provide either a terminal or a pad"), "invalid_params");
     assert_eq!(body(&call(&mut s, "inspect_project", json!({})))["revision"], revision);

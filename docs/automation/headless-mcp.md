@@ -136,6 +136,10 @@ resolvable name, its `name` is empty and the message stays "Unrouted connection"
 without terminals and names it in the message. When the via's net index cannot be resolved,
 the finding has no `nets` entry; when the index resolves but its name does not, the `nets`
 entry has an empty `name`. In both cases the message names no net.
+With a ready zone fill, `thermal_spokes` reports a thermal-relief pad that exactly
+one of the two required spokes reaches. Its message gives both counts, its `at` is
+the thermal-relief pad's position rather than the zone's first outline point, and its
+`items` end with the pad. A pad that no spoke reaches does not get this finding.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
 disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains
@@ -471,7 +475,10 @@ the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available, including
 `pcb.inspect_region` for one board rectangle
-([region inspection](board-commands.md#region-inspection)). Project edits,
+([region inspection](board-commands.md#region-inspection)). In a read-only
+session, `pcb.export_fabrication` pours a missing zone fill in memory, as
+`pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
+([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
 Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
 `out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;
