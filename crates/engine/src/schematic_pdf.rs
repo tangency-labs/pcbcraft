@@ -22,6 +22,19 @@ const STROKE_NM: i64 = 180_000;
 const LABEL_NM: i64 = GRID_NM;
 /// Vertical clearance between a turned body's centre line and its automatic Reference or Value.
 const FIELD_GAP_NM: i64 = GRID_NM / 10;
+const WIRE_INK: [u8; 3] = [17, 87, 54];
+const SYMBOL_INK: [u8; 3] = [26, 57, 123];
+const LABEL_INK: [u8; 3] = [114, 37, 91];
+
+/// Print colours chosen for paper, never taken from the editor theme.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrintStyle {
+    /// Black ink on white paper.
+    #[default]
+    Monochrome,
+    /// Black frames and a fixed dark colour for wires, symbols and named interfaces.
+    Color,
+}
 
 /// A complete schematic PDF could not be produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,10 +64,15 @@ impl std::error::Error for PdfError {}
 /// Encode exactly `target` from an immutable project, independently of the active editor sheet.
 /// The sheet's paper defines the PDF page and its clip. The stored frame, labels, wires and
 /// symbols are drawn as vectors. Text uses the bundled regular stroke face and a Unicode map.
-/// This function never writes files, changes project state, or traverses pages for export.
+/// This function never writes files or changes project state and defaults to monochrome.
 pub fn export(project: &Project, target: SheetTarget) -> Result<Vec<u8>, PdfError> {
+    export_with_style(project, target, PrintStyle::Monochrome)
+}
+
+/// Encode one sheet at its saved paper size with explicit print colours and no on-page links.
+pub fn export_with_style(project: &Project, target: SheetTarget, style: PrintStyle) -> Result<Vec<u8>, PdfError> {
     let sheet = project.for_sheet(target).ok_or(PdfError::UnknownSheet)?;
-    draw_page(&sheet, None, None)?.finish()
+    draw_page(&sheet, None, None, style)?.finish()
 }
 
 /// Export every project sheet occurrence, with a bookmark per page and nested child bookmarks.
@@ -62,13 +80,19 @@ pub fn export(project: &Project, target: SheetTarget) -> Result<Vec<u8>, PdfErro
 /// depth first. The same order numbers the pages in the title block. Separate occurrences of
 /// a definition always get separate pages. Sheet symbols link to their children and global
 /// labels and ports link to the next page on their net. The active editor sheet has no effect.
-/// If any page cannot be drawn, return no document.
+/// If any page cannot be drawn, return no document. This is the default monochrome project
+/// export.
 pub fn export_project(project: &Project) -> Result<Vec<u8>, PdfError> {
-    export_occurrences(project, &project.occurrence_instances().sheet_occurrences)
+    export_project_with_style(project, PrintStyle::Monochrome)
+}
+
+/// Export the same project hierarchy, bookmarks and links using an explicit print style.
+pub fn export_project_with_style(project: &Project, style: PrintStyle) -> Result<Vec<u8>, PdfError> {
+    export_occurrences(project, &project.occurrence_instances().sheet_occurrences, style)
 }
 
 /// Draw pages from the occurrence projection rather than from a set of unique definitions.
-fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccurrence]) -> Result<Vec<u8>, PdfError> {
+fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccurrence], style: PrintStyle) -> Result<Vec<u8>, PdfError> {
     let ordered = occurrences::ordered(project, records)?;
     let sheets = ordered.iter().map(|visit| project.for_sheet(visit.sheet.target).ok_or(PdfError::UnknownSheet)).collect::<Result<Vec<_>, _>>()?;
     let links = navigation::Navigation::new(project, &ordered, &sheets);
@@ -76,16 +100,21 @@ fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccur
     let pages = ordered.len();
     let mut bookmarks = Vec::with_capacity(pages);
     for (index, (visit, sheet)) in ordered.into_iter().zip(&sheets).enumerate() {
-        document.add_page(draw_page(sheet, Some((index + 1, pages)), Some((&links, index)))?);
+        document.add_page(draw_page(sheet, Some((index + 1, pages)), Some((&links, index)), style)?);
         bookmarks.push(pdf::Bookmark { title: visit.sheet.name, parent: visit.parent.map(|(parent, _)| parent) });
     }
     document.finish(&bookmarks)
 }
 
-/// Render the saved paper, frame and geometry. Project export supplies its occurrence's
-/// one-based page number and page count, and resolved link targets; addressed export keeps
-/// the editor frame values and draws no links.
-fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(&navigation::Navigation, usize)>) -> Result<pdf::Page, PdfError> {
+/// Render the saved paper, frame and geometry with print colours. Project export supplies its
+/// occurrence's one-based page number and page count, and resolved link targets; addressed
+/// export keeps the editor frame values and draws no links.
+fn draw_page(
+    sheet: &Project,
+    output_page: Option<(usize, usize)>,
+    nav: Option<(&navigation::Navigation, usize)>,
+    style: PrintStyle,
+) -> Result<pdf::Page, PdfError> {
     let paper = sheet.page().ok_or(PdfError::MissingPaper)?;
     let frame = match output_page {
         Some((page, pages)) => paper.frame(&|text| sheet.resolve_text_for_output_page(sheet.sheet_target(), text, page, pages)),
@@ -103,10 +132,19 @@ fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(
         };
         page.text(text.at, text.size_nm, 0, align, &text.text)?;
     }
+    if style == PrintStyle::Color {
+        page.pdf.set_ink(WIRE_INK);
+    }
     draw_wires(sheet, &mut page);
     draw_buses(sheet, &mut page);
+    if style == PrintStyle::Color {
+        page.pdf.set_ink(SYMBOL_INK);
+    }
     for symbol in sheet.symbols() {
         draw_symbol(sheet, &mut page, symbol)?;
+    }
+    if style == PrintStyle::Color {
+        page.pdf.set_ink(LABEL_INK);
     }
     draw_labels(sheet, &mut page, nav)?;
     draw_texts(sheet, &mut page)?;
@@ -168,7 +206,7 @@ impl Drawing {
     }
 
     /// Text as [`Self::text`], printed in paper white when `knockout` is set (lettering on a
-    /// Solid fill) and back in black ink afterwards. Without `knockout` the output is unchanged.
+    /// Solid fill) and back in the prior ink afterwards. Without `knockout` the output is unchanged.
     fn knockout_text(&mut self, knockout: bool, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
         if knockout {
             self.pdf.lettering_white(true);

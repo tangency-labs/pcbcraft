@@ -117,6 +117,7 @@ pub fn is_read_command(id: &str) -> bool {
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
+            | nets::FIND_CLASS_CANDIDATES
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
             | crate::net_labels::bus::INSPECT

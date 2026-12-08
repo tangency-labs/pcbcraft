@@ -273,6 +273,14 @@ explicitly addressed `board`. Both queries return their data with `inspect: fals
 See the [property, conflict and storage contract](../formats/net-classes.md) for examples
 and precedence. `nets.inspect_classes` discovers current typed targets without
 promotion; with a target it returns bindings, origins and conflicts.
+`nets.find_class_candidates` previews authored names matching a `*`/`?` pattern
+and returns typed targets and current classes in strictly bounded pages
+(`offset`, `name_offset`, `limit`, `max_bytes`, `expected_revision`) across
+`candidates` then `unregistered`, with a revision-pinned `next` continuation
+when more matches or split aliases remain. It returns data with `inspect: false`
+and does not edit the project. See
+[pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+for applying reviewed choices with `nets.set_properties`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
