@@ -19060,6 +19060,39 @@
         "type": "object"
       }
     },
+    "pcb.tidy_footprint_references": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprints": {
+            "items": {
+              "pattern": "^footprint-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "include_moved": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "footprints"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.transform_arc_tracks": {
       "params": {
         "additionalProperties": false,
@@ -23653,6 +23686,22 @@
       },
       "scope": "window"
     },
+    "app.library_document_browse": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.library_browse": {
       "params": {
         "additionalProperties": false,
@@ -24325,6 +24374,26 @@
               "delete",
               "export"
             ],
+            "type": "string"
+          },
+          "library_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "license": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
             "type": "string"
           },
           "source": {
