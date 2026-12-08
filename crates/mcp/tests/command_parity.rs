@@ -438,6 +438,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ),
             ("net_classes.inspect", Read, json!({})),
             ("net_classes.resolve", Read, json!({"classes":[]})),
+            ("nets.find_class_candidates", Payload("candidates"), json!({"pattern":"SIG*"})),
             ("parameter.list", Read, json!({"scope":"project"})),
             ("parameter.resolve", Read, json!({"sheet":sheet,"text":"@project.TITLE"})),
             ("parameter.set", ParameterEdit, json!({"scope":"project","name":"TITLE","value":"Parity","expected_revision":null})),
@@ -558,6 +559,7 @@ fn hierarchy_cases(coverage: &mut Coverage) {
         ("schematic.delete_hierarchical_label", CaptureEdit, json!({"sheet":child,"id":label,"expected_revision":null})),
         ("schematic.edit_hierarchical_label", Edit, json!({"sheet":child,"id":label,"name":"SENSE","direction":"input","x_nm":1_270_000,"y_nm":0,"expected_revision":null})),
         ("schematic.move_sheet", Edit, json!({"sheet":parent,"id":block,"x_nm":1_270_000,"y_nm":2_540_000,"expected_revision":null})),
+        ("schematic.move_sheet_pin", Edit, json!({"sheet":parent,"id":block,"pin":label,"x_nm":5_080_000,"y_nm":0,"expected_revision":null})),
         ("schematic.remove_sheet", CaptureEdit, json!({"sheet":parent,"id":block,"expected_revision":null})),
         ("schematic.resize_sheet", Edit, json!({"sheet":parent,"id":block,"x_nm":-1_270_000,"y_nm":-2_540_000,"width_nm":30_480_000,"height_nm":20_320_000,"expected_revision":null})),
         ("sheet.delete", CaptureEdit, json!({"sheet":child,"expected_revision":null})),
@@ -624,6 +626,16 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.prepare_coordinate_paste",
                 PreparedClipboard { board: true },
                 json!({"text":"0,0\n10,0\n10,5","units":"mm","closed":true,"expected_revision":null}),
+            ),
+            // An applied path edit allocates fresh track IDs that both replies and the UUID-sorted
+            // track list expose, so compare the dry runs: same validation and report, no edit.
+            (
+                "pcb.replace_track_path",
+                Payload("replace_track_path"),
+                json!({"tracks":[track],"points":[
+                    {"x_nm":4_000_000,"y_nm":3_000_000},{"x_nm":5_000_000,"y_nm":4_000_000},
+                    {"x_nm":8_000_000,"y_nm":4_000_000},{"x_nm":9_000_000,"y_nm":3_000_000}
+                ],"dry_run":true,"expected_revision":null}),
             ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
@@ -965,7 +977,6 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.erc_report",
             "schematic.inspect_bus_members",
             "schematic.join_wires",
-            "schematic.move_sheet_pin",
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
