@@ -587,6 +587,72 @@ fn cancelling_create_library_here_writes_nothing() {
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
 }
 
+/// With the saved registration list full, **Create library here** is refused before anything is
+/// written: the chosen folder stays empty, so a retry in the same folder still works.
+#[test]
+fn create_library_with_a_full_registration_list_leaves_the_folder_empty() {
+    use crate::native_sources::Registration;
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let locator = folder.to_str().unwrap().to_owned();
+    let mut h = create_here_harness(&folder);
+    {
+        let sources = &mut h.state_mut().library_sources;
+        // Large entries first, then tiny ones, so the slack left is smaller than any real registration.
+        let big = format!("/libraries/{}", "x".repeat(240));
+        for (prefix, path) in [("filler-", big.as_str()), ("t", "")] {
+            for index in 0.. {
+                let registration = Registration { source: format!("{prefix}{index}"), path: path.into(), name: String::new(), writable: true };
+                if !sources.fits(&registration) {
+                    break;
+                }
+                sources.registered.push(registration);
+            }
+        }
+    }
+    let before = h.state().library_sources.registered.len();
+    crate::tests::click(&mut h, "Create library here");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().library_editors.publisher.busy() && Instant::now() < deadline {
+        h.run();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!h.state().library_editors.publisher.busy(), "library creation did not complete");
+    h.run();
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "the chosen folder must stay empty");
+    let app = h.state();
+    assert_eq!(app.library_editors.notice(), Some(crate::native_sources::LIST_FULL_MESSAGE));
+    assert_eq!(app.library_sources.registered.len(), before);
+    assert!(!app.library_sources.registered.iter().any(|r| r.path == locator));
+    assert!(!app.session.libraries().inspect().as_array().unwrap().iter().any(|s| s["library"] == "bench-parts"));
+}
+
+/// With the catalog's total-data budget spent, **Create library here** is refused before anything
+/// is written: the chosen folder stays empty, so the library is not created and then orphaned by
+/// the registration check.
+#[test]
+fn create_library_over_the_catalog_budget_leaves_the_folder_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let mut h = create_here_harness(&folder);
+    h.state_mut().session.set_library_budget_for_tests(0);
+    crate::tests::click(&mut h, "Create library here");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().library_editors.publisher.busy() && Instant::now() < deadline {
+        h.run();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!h.state().library_editors.publisher.busy(), "library creation did not complete");
+    h.run();
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "the chosen folder must stay empty");
+    let app = h.state();
+    assert!(!app.session.libraries().inspect().as_array().unwrap().iter().any(|s| s["library"] == "bench-parts"));
+    let Dialog::NewLibrary(draft) = &app.dialog else { panic!("the New library form stays open with the refusal") };
+    assert!(draft.error.as_deref().is_some_and(|error| error.contains("total library data")), "{:?}", draft.error);
+}
+
 /// Edit on an item that is already open shows that document: one document, the same session,
 /// unsaved edit and revision kept, a notice instead of an error. The document limit does not
 /// apply, because nothing new is opened. Driven through the live `app.library_catalog_edit`
