@@ -17,6 +17,8 @@ thread_local! {
     /// The palette of a shared theme file in place of the built-in one of its base, keyed by that
     /// base. `None`: PCBcraft's own Dark and Light palettes.
     static THEMED: Cell<Option<(bool, Tokens)>> = const { Cell::new(None) };
+    /// The schematic and symbol drawing palette for that theme (see [`Tokens::drawing`]).
+    static DRAWING: Cell<Option<(bool, Tokens)>> = const { Cell::new(None) };
 }
 
 /// Unresolved parameter references on the paper, such as a misspelt `@sheet.Titel`, are drawn
@@ -102,6 +104,8 @@ pub struct Tokens {
     pub schematic_no_connect: Color32,
     /// Counterpart highlight from another editor, distinct from this view's edit selection.
     pub schematic_highlight: Color32,
+    /// Unresolved `@` references in frame text, readable on the paper.
+    pub schematic_unresolved: Color32,
     /// PCB canvas stays near-black with either chrome theme, following the FigCraft layout.
     pub board_canvas: Color32,
     pub board_ink: Color32,
@@ -247,6 +251,7 @@ impl Tokens {
             schematic_wire: Color32::from_rgb(20, 112, 75),
             schematic_no_connect: Color32::from_rgb(30, 90, 190),
             schematic_highlight: Color32::from_rgb(145, 88, 12),
+            schematic_unresolved: SCHEMATIC_UNRESOLVED,
             board_canvas: Color32::from_rgb(0, 16, 32),
             board_ink: Color32::from_rgb(213, 221, 221),
             board_silkscreen: Color32::from_rgb(245, 235, 145),
@@ -433,6 +438,45 @@ impl Tokens {
         if is_dark() { Self::dark() } else { Self::light() }
     }
 
+    /// The palette the schematic and symbol drawings use: [`Self::plain`] under PCBcraft's own
+    /// themes. Under a shared theme it takes that theme's drawing colours (canvas, paper, symbol
+    /// body and inks, see [`Self::themed`]) and an accent, text and error ink that read on its
+    /// canvas and paper, while board, material and icon colours stay plain.
+    pub fn drawing() -> Self {
+        let dark = is_dark();
+        match DRAWING.get() {
+            Some((base, tokens)) if base == dark => tokens,
+            _ => Self::plain(),
+        }
+    }
+
+    /// [`Self::drawing`] for a theme whose palette is `themed`, on the base `dark`.
+    fn drawing_palette(dark: bool, themed: &Tokens) -> Self {
+        let mut d = if dark { Self::dark() } else { Self::light() };
+        d.canvas = themed.canvas;
+        d.backdrop = themed.backdrop;
+        d.canvas_ink = themed.canvas_ink;
+        d.canvas_grid = themed.canvas_grid;
+        d.symbol_body = themed.symbol_body;
+        d.schematic_paper = themed.schematic_paper;
+        d.schematic_wire = themed.schematic_wire;
+        d.schematic_no_connect = themed.schematic_no_connect;
+        d.schematic_highlight = themed.schematic_highlight;
+        d.schematic_unresolved = themed.schematic_unresolved;
+        d.catalog_symbol = themed.catalog_symbol;
+        let surfaces = [themed.canvas, themed.schematic_paper];
+        d.accent = legible_on(themed.accent, &surfaces, 3.0);
+        // Body text sits on the paper; around it, on a saturated backdrop such as SolidCraft 95's
+        // teal, neither black nor white reaches 4.5:1, so the backdrop gets the 3:1 floor.
+        d.text = legible_on(themed.text, &[themed.schematic_paper], 4.5);
+        if solidcraft_theme::contrast_ratio(d.text, themed.canvas) < 3.0 {
+            d.text = legible_on(d.text, &surfaces, 3.0);
+        }
+        d.text_dim = legible_on(themed.text_dim, &surfaces, 3.0);
+        d.error = legible_on(themed.error, &surfaces, 3.0);
+        d
+    }
+
     /// PCBcraft's palette for `dark` with a shared theme's interface colours: panels, text,
     /// accents, fields, the Home page, paged windows and the workspace backdrop take the theme's tokens. The schematic,
     /// board, stackup material and icon colours stay PCBcraft's own for that base, so layer
@@ -472,8 +516,65 @@ impl Tokens {
         t.form_primary = theme.form_primary;
         t.form_dim = theme.form_dim;
         t.backdrop = mix(theme.viewport_top, theme.viewport_bottom, 0.5);
-        t
+        t.with_themed_drawing(theme)
     }
+
+    /// The schematic and symbol drawing colours for a shared theme. The canvas is the theme's
+    /// viewport, the same colour as the backdrop, and the optional shaded paper its field colour.
+    /// Lines and marks read at 3:1 at least, as in PCBcraft's own palettes.
+    /// Each ink keeps the meaning of PCBcraft's own (green wires, blue no-connects, a warm
+    /// highlight and symbol body) through the theme colour with that role, mixed toward black or
+    /// white until it reads on the canvas, the paper and, for symbol ink, the body fill.
+    fn with_themed_drawing(mut self, theme: &solidcraft_theme::Tokens) -> Self {
+        let canvas = self.backdrop;
+        // The optional shaded paper is the theme's field colour, nudged off the canvas when the
+        // two are the same.
+        let mut paper = theme.field;
+        if paper == canvas {
+            let [lighter, darker] = [Color32::WHITE, Color32::BLACK].map(|toward| mix(canvas, toward, 0.1));
+            paper = if color_distance(lighter, canvas) >= color_distance(darker, canvas) { lighter } else { darker };
+        }
+        let mut body = mix(paper, theme.warning, 0.2);
+        if color_distance(body, canvas) < 40.0 || color_distance(body, paper) < 40.0 {
+            body = mix(paper, theme.warning, 0.35);
+        }
+        let surfaces = [canvas, paper];
+        self.canvas = canvas;
+        self.schematic_paper = paper;
+        self.symbol_body = body;
+        self.canvas_ink = legible_on(theme.text_dim, &[canvas, paper, body], 3.0);
+        self.canvas_grid = legible_on(theme.grid_major, &[canvas], 1.6);
+        self.schematic_wire = legible_on(theme.axis_y, &surfaces, 3.0);
+        self.schematic_no_connect = legible_on(theme.axis_z, &surfaces, 3.0);
+        // A highlight is a mark, not text: 3:1, which SolidCraft 95's teal and white both allow.
+        self.schematic_highlight = legible_on(theme.warning, &surfaces, 3.0);
+        self.schematic_unresolved = legible_on(theme.error, &[paper], 3.0);
+        self.catalog_symbol = legible_on(theme.accent, &[theme.field, theme.panel], 3.0);
+        self
+    }
+}
+
+/// Straight-line distance of two colours in 8-bit RGB.
+fn color_distance(a: Color32, b: Color32) -> f32 {
+    [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())].iter().map(|(x, y)| (f32::from(*x) - f32::from(*y)).powi(2)).sum::<f32>().sqrt()
+}
+
+/// `color` where it reads at `ratio`:1 on every one of `surfaces`; otherwise the least mix of it
+/// toward black, then toward white, in 5% steps that does; otherwise whichever of black and white
+/// reads best on the worst surface.
+fn legible_on(color: Color32, surfaces: &[Color32], ratio: f64) -> Color32 {
+    let reads = |c: Color32| surfaces.iter().all(|s| solidcraft_theme::contrast_ratio(c, *s) >= ratio);
+    let worst = |c: Color32| surfaces.iter().map(|s| solidcraft_theme::contrast_ratio(c, *s)).fold(f64::INFINITY, f64::min);
+    let mut best = None;
+    for toward in [Color32::BLACK, Color32::WHITE] {
+        if let Some(step) = (0..=20).find(|step| reads(color.lerp_to_gamma(toward, *step as f32 * 0.05))) {
+            best = match best {
+                Some((s, _)) if s <= step => best,
+                _ => Some((step, color.lerp_to_gamma(toward, step as f32 * 0.05))),
+            };
+        }
+    }
+    best.map_or_else(|| if worst(Color32::BLACK) >= worst(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }, |(_, c)| c)
 }
 
 /// Move `from` the fraction `k` of the way to `to`, channel by channel in gamma space, like
@@ -563,7 +664,9 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool, theme: Option<&ThemeFile>) {
     DARK.set(dark);
     solidcraft_theme::set_dark(dark);
     solidcraft_theme::set_custom(resolved.map(|tokens| solidcraft_theme::Custom { dark, tokens }));
-    THEMED.set(resolved.map(|tokens| (dark, Tokens::themed(dark, &tokens))));
+    let themed = resolved.map(|tokens| Tokens::themed(dark, &tokens));
+    THEMED.set(themed.map(|tokens| (dark, tokens)));
+    DRAWING.set(themed.map(|tokens| (dark, Tokens::drawing_palette(dark, &tokens))));
     let t = Tokens::get();
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.set_visuals(visuals(t, dark));
@@ -654,27 +757,22 @@ mod tests {
         }
     }
 
-    /// Every built-in theme takes over the interface colours and keeps PCBcraft's canvas, layer,
-    /// material and icon colours for its base, and its text stays readable on the chrome.
+    /// Every built-in theme takes over the interface colours and the schematic and symbol
+    /// drawing colours, and keeps PCBcraft's board, material and icon colours for its base. Its
+    /// text reads on the chrome, and the drawing inks read on the canvas, the paper and the
+    /// symbol body.
     #[test]
-    fn built_in_themes_theme_the_chrome_and_keep_the_canvas() {
+    fn built_in_themes_theme_the_chrome_and_the_drawing() {
         install_themes();
         let themes = theme_files::builtin();
         assert!(themes.len() >= 20, "the toolkit's built-in themes are installed");
         for theme in themes {
             let dark = theme.base.is_dark();
-            let t = Tokens::themed(dark, &theme_files::resolve(theme));
+            let resolved = theme_files::resolve(theme);
+            let t = Tokens::themed(dark, &resolved);
             let base = if dark { Tokens::dark() } else { Tokens::light() };
-            let canvas = |t: &Tokens| {
+            let kept = |t: &Tokens| {
                 [
-                    t.canvas,
-                    t.canvas_ink,
-                    t.canvas_grid,
-                    t.symbol_body,
-                    t.schematic_paper,
-                    t.schematic_wire,
-                    t.schematic_no_connect,
-                    t.schematic_highlight,
                     t.board_canvas,
                     t.board_ink,
                     t.board_front,
@@ -687,11 +785,30 @@ mod tests {
                     t.icon_line,
                 ]
             };
-            assert_eq!(canvas(&t), canvas(&base), "{}", theme.id);
-            let resolved = theme_files::resolve(theme);
-            assert_eq!(t.backdrop, mix(resolved.viewport_top, resolved.viewport_bottom, 0.5), "{}: backdrop is the viewport", theme.id);
+            assert_eq!(kept(&t), kept(&base), "{}", theme.id);
+            let id = theme.id.as_str();
+            assert_eq!(t.canvas, t.backdrop, "{id}: the drawing canvas is the backdrop");
+            assert_eq!(t.backdrop, mix(resolved.viewport_top, resolved.viewport_bottom, 0.5), "{id}: backdrop is the viewport");
+            assert_ne!(t.schematic_paper, t.canvas, "{id}: shaded paper stays distinct");
             for surface in [t.panel, t.panel_header, t.field, t.app_bar, t.dialog_body] {
-                assert!(contrast(t.text, surface) >= 3.0, "{}: text {:?} on {surface:?}", theme.id, t.text);
+                assert!(contrast(t.text, surface) >= 3.0, "{id}: text {:?} on {surface:?}", t.text);
+            }
+            for surface in [t.canvas, t.schematic_paper] {
+                for (ink, name) in
+                    [(t.canvas_ink, "ink"), (t.schematic_wire, "wire"), (t.schematic_no_connect, "no-connect"), (t.schematic_highlight, "highlight")]
+                {
+                    assert!(contrast(ink, surface) >= 3.0, "{id}: {name} {ink:?} on {surface:?}");
+                }
+            }
+            assert!(contrast(t.canvas_ink, t.symbol_body) >= 3.0, "{id}: ink on the symbol body");
+            assert!(contrast(t.schematic_unresolved, t.schematic_paper) >= 3.0, "{id}: unresolved reference");
+            for surface in [t.canvas, t.schematic_paper] {
+                let distance = [(t.symbol_body.r(), surface.r()), (t.symbol_body.g(), surface.g()), (t.symbol_body.b(), surface.b())]
+                    .iter()
+                    .map(|(a, b)| (f32::from(*a) - f32::from(*b)).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(distance >= 40.0, "{id}: symbol body {:?} too close to {surface:?}", t.symbol_body);
             }
         }
     }
@@ -714,6 +831,28 @@ mod tests {
         apply(&ctx, true);
         assert_eq!(Tokens::get(), Tokens::dark());
         assert_eq!(solidcraft_theme::custom(), None);
+    }
+
+    /// Under every theme the drawing palette's accent, text and error inks read on its canvas
+    /// and paper (body text at 4.5:1 on the paper, 3:1 around it), its board colours stay PCBcraft's, and without a theme it is the plain palette.
+    #[test]
+    fn the_drawing_palette_reads_on_the_themed_canvas() {
+        install_themes();
+        let ctx = egui::Context::default();
+        for theme in theme_files::builtin() {
+            let dark = theme.base.is_dark();
+            apply_theme(&ctx, dark, Some(theme));
+            let d = Tokens::drawing();
+            for (surface, text_ratio) in [(d.canvas, 3.0), (d.schematic_paper, 4.5)] {
+                for (ink, ratio, name) in [(d.accent, 3.0, "accent"), (d.text, text_ratio, "text"), (d.error, 3.0, "error")] {
+                    assert!(contrast(ink, surface) >= ratio, "{}: {name} {ink:?} on {surface:?}", theme.id);
+                }
+            }
+            assert_eq!(d.canvas, Tokens::get().canvas, "{}", theme.id);
+            assert_eq!(d.board_canvas, Tokens::plain().board_canvas, "{}", theme.id);
+        }
+        apply(&ctx, false);
+        assert_eq!(Tokens::drawing(), Tokens::light());
     }
 
     /// SolidCraft 95 selects rows in navy under black body text; a selected row's text switches

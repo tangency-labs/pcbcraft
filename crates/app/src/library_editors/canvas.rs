@@ -99,8 +99,7 @@ pub(super) enum Tool {
 /// Grid colour for a definition kind: the PCB grid colour on a footprint's board canvas and the
 /// schematic grid colour on a symbol's canvas, matching the workspaces that use them.
 pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
-    let t = Tokens::plain();
-    if kind == Kind::Footprint { t.board_grid } else { t.canvas_grid }
+    if kind == Kind::Footprint { Tokens::plain().board_grid } else { Tokens::drawing().canvas_grid }
 }
 
 /// Use the existing drawing-tool glyphs in Browser rows, without deriving identity from labels.
@@ -1561,7 +1560,7 @@ fn pin_type_label_extent(ui: &Ui, primitive: &Primitive) -> Option<[Point; 2]> {
 /// numbers. Pins without a native lead have no direction to follow and are skipped, as are
 /// labels too small to read at the current zoom.
 fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
-    let color = Tokens::plain().accent;
+    let color = Tokens::drawing().accent;
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for (_, primitive, _) in shown {
         let Primitive::Pin { at, electrical_type, appearance: Some(appearance), .. } = primitive else { continue };
@@ -1589,7 +1588,7 @@ fn paint(
     selected: bool,
     fills: &LetteringFills<'_>,
 ) {
-    let t = Tokens::plain();
+    let t = Tokens::drawing();
     let at = |point| camera.screen(point, area);
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     let stroke = authoring::ink_stroke();

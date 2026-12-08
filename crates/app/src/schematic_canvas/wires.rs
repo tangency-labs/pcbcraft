@@ -29,7 +29,7 @@ fn active_outline_width(width: f32) -> f32 {
 
 /// Resolve the saved net ink independently of selection or cross-probe emphasis.
 fn wire_color(appearance: Option<&Appearance>) -> Color32 {
-    appearance.and_then(|appearance| appearance.color).map_or(Tokens::plain().schematic_wire, |rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+    appearance.and_then(|appearance| appearance.color).map_or(Tokens::drawing().schematic_wire, |rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
 }
 
 /// The derived wire appearance map for one snapshot, shared by `Rc` so a cache hit copies only a
@@ -339,7 +339,7 @@ pub(super) fn paint_handles(
     wire: &str,
     paper: pcbcraft_chrome::paper::Appearance,
 ) {
-    let tokens = Tokens::plain();
+    let tokens = Tokens::drawing();
     let Some(found) = project.wires().iter().find(|candidate| candidate.id() == wire) else {
         return;
     };
@@ -362,7 +362,7 @@ pub(super) fn paint_handles(
 /// order: a wider underlay, then the ink itself. A wire matching its background must use an
 /// underlay that differs from its ink, even when both match the theme's text color.
 fn emphasis_strokes(color: Color32, width: f32) -> [(f32, Color32); 2] {
-    let text = Tokens::plain().text;
+    let text = Tokens::drawing().text;
     let outline = if text == color { if egui::Rgba::from(color).intensity() < 0.18 { Color32::WHITE } else { Color32::BLACK } } else { text };
     [(width + 2.0 * EMPHASIS_HALO, outline), (width, color)]
 }
@@ -440,7 +440,7 @@ pub(super) fn paint(
     appearances: &Appearances,
     paper: pcbcraft_chrome::paper::Appearance,
 ) {
-    let tokens = Tokens::plain();
+    let tokens = Tokens::drawing();
     let preview =
         moved.map(|(symbol, point)| (symbol.terminals(), symbol.unit_definition().pin_positions(point, symbol.turns(), symbol.is_mirrored())));
     let position = |endpoint| {
@@ -559,7 +559,7 @@ pub(super) fn paint_selected_leg(
     let points =
         leg.route[leg.leg..=leg.leg + 1].iter().map(|point| Point { x_nm: point.x_nm + offset.x_nm, y_nm: point.y_nm + offset.y_nm }).collect();
     let appearance = appearances.get(&leg.wire);
-    paint_active(painter, rect, camera, points, Stroke::new(wire_width(camera, appearance), wire_color(appearance)), Tokens::plain().accent, paper);
+    paint_active(painter, rect, camera, points, Stroke::new(wire_width(camera, appearance), wire_color(appearance)), Tokens::drawing().accent, paper);
 }
 
 /// Find the wire leg nearest the pointer, within the wire hit radius, and the grid point on it
@@ -655,7 +655,7 @@ fn describe_join(report: &serde_json::Value) -> String {
 /// Preview a hovered Join at Crossing: both routes in the accent colour and the junction dot
 /// the edit will add.
 pub(super) fn paint_join_preview(painter: &Painter, rect: Rect, camera: &Camera, join: &JoinTarget) {
-    let tokens = Tokens::plain();
+    let tokens = Tokens::drawing();
     for route in &join.routes {
         paint_emphasized(painter, rect, camera, route.clone(), tokens.accent, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
     }
@@ -677,7 +677,7 @@ fn distance_sq(pointer: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// click is drawn in the accent colour. Previews use a heavier stroke and the same contrasting
 /// underlay as selection, so they stand out from a wire styled with that accent or error colour.
 pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, target: &LegTarget, hovered: Option<super::WireAction>) {
-    let tokens = Tokens::plain();
+    let tokens = Tokens::drawing();
     let paint_route = |painter: &Painter, rect: Rect, camera: &Camera, points: Vec<Point>, color: Color32| {
         paint_emphasized(painter, rect, camera, points, color, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
     };
@@ -756,7 +756,7 @@ pub(super) fn preview(
     auto_heal: bool,
     revision: u64,
 ) -> Option<Anchor> {
-    let tokens = Tokens::plain();
+    let tokens = Tokens::drawing();
     let mut cache = draft.target_cache.borrow_mut();
     let targets = cache.get(project, revision, camera, rect);
     let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
@@ -896,7 +896,7 @@ pub(super) fn node_at(project: &Project, camera: &Camera, rect: Rect, pointer: P
 /// Mark a validated attachment destination using the same pin ring as the wire drawing tool.
 pub(super) fn paint_attachment(painter: &Painter, rect: Rect, project: &Project, camera: &Camera, target: Anchor) {
     if let Some(point) = target.position(project) {
-        paint_pin(painter, camera.screen(point, rect), Tokens::plain().accent);
+        paint_pin(painter, camera.screen(point, rect), Tokens::drawing().accent);
     }
 }
 

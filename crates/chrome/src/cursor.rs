@@ -9,7 +9,7 @@ use egui::{Color32, Painter, Pos2, Stroke, vec2};
 /// the snapped free point, and it sits in the crosshair gap when the two coincide. The canvas
 /// color under-stroke keeps both readable over geometry in either theme.
 pub fn wire(painter: &Painter, pointer: Pos2, target: Pos2, connected: bool) {
-    let t = Tokens::plain();
+    let t = Tokens::drawing();
     drawing(painter, pointer, target, connected, t.schematic_wire, t.canvas);
 }
 
@@ -22,7 +22,7 @@ pub fn track(painter: &Painter, pointer: Pos2, target: Pos2, connected: bool) {
 /// Draw the no-connect cursor with the cross centered on the active placement point.
 /// The caller hides the system arrow; this geometry never creates an electrical connection.
 pub fn no_connect(painter: &Painter, center: Pos2) {
-    let t = Tokens::plain();
+    let t = Tokens::drawing();
     for stroke in [Stroke::new(4.5, t.canvas), Stroke::new(2., t.accent)] {
         for (from, to) in [(vec2(-16., -16.), vec2(16., 16.)), (vec2(-16., 16.), vec2(16., -16.))] {
             painter.line_segment([center + from, center + to], stroke);

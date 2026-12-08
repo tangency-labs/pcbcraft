@@ -110,9 +110,13 @@ read, and Preferences › Appearance composes the kit's theme browser parts
 interface colours (`Tokens::themed`), including the workspace backdrop behind
 the panels and around a schematic sheet, which takes the theme's viewport colour
 (`Tokens::backdrop`). Selected table rows draw their text in an ink that reads on
-the theme's selection (`theme::row_ink`). Schematic, board, stackup material and
-icon colours, and the drawing surfaces including the sheet itself, stay
-PCBcraft's own for the theme's dark or light base. Imported
+the theme's selection (`theme::row_ink`). The schematic and symbol drawing
+colours follow the theme too (`Tokens::with_themed_drawing`): the canvas is the
+viewport colour, the optional shaded paper the field colour, and wires,
+no-connects, highlights, symbol ink and body take the theme colours with those
+roles, mixed until they read at 3:1 on the canvas and paper. Board, stackup
+material and icon colours stay PCBcraft's own for the theme's dark or light
+base; the PCB canvas has its own theme-matched schemes. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
 their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
 SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the

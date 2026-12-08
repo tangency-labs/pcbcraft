@@ -237,11 +237,11 @@ pub(super) fn paint(
             label.rotation,
             camera.unit_step(),
             if selected.net_labels.contains(&label.object_id()) {
-                Tokens::plain().accent
+                Tokens::drawing().accent
             } else if net.is_some_and(|net| net.contains(&pcbcraft_engine::schematic::WireEndpoint::NetLabel(label.id))) {
-                Tokens::plain().schematic_highlight
+                Tokens::drawing().schematic_highlight
             } else {
-                Tokens::plain().text
+                Tokens::drawing().text
             },
             attached.contains(&label.id),
             appearance.as_ref(),
@@ -257,7 +257,7 @@ pub(super) fn paint(
             visual(label),
             rotation,
             camera.unit_step(),
-            Tokens::plain().accent,
+            Tokens::drawing().accent,
             attached.contains(&label.id),
             visual_text_at(label, camera.unit_step(), rotation).as_ref(),
         );

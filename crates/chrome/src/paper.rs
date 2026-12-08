@@ -154,7 +154,7 @@ fn runs(text: &FrameText, color: Color32) -> Vec<(&str, Color32)> {
     for range in &text.unknown {
         if let (Some(plain), Some(unknown)) = (text.text.get(from..range.start), text.text.get(range.clone())) {
             out.push((plain, color));
-            out.push((unknown, theme::SCHEMATIC_UNRESOLVED));
+            out.push((unknown, Tokens::get().schematic_unresolved));
             from = range.end;
         }
     }
