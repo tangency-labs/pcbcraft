@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 
 use crate::{
     Failure,
-    backend::{Backend, api_metadata, call_session, command_id, describe_engine_commands, execute_warnings, is_window_command, legacy_api_metadata},
+    backend::{
+        Backend, api_metadata, call_session, command_id, describe_engine_commands, execute_warnings, headless_only_refusal, is_window_command,
+        legacy_api_metadata,
+    },
 };
 
 /// Environment variable used by the desktop configuration and the MCP CLI.
@@ -318,21 +321,6 @@ pub fn success_reply(request: &Value, result: Value) -> Value {
         reply.insert("command_api".into(), api_metadata(COMMAND_API_VERSION));
     }
     Value::Object(reply)
-}
-
-/// Why an open editor refuses a headless-only command; the same answer whether the editor or
-/// the client in front of it refuses.
-fn headless_only_refusal(id: &str) -> Failure {
-    if id == pcbcraft_engine::library::check::CHECK {
-        return Failure::new(ErrorCode::Unavailable, "Run `library.check` in headless MCP, or use Check library in the desktop Parts Library");
-    }
-    if id == pcbcraft_engine::library::sources::PREPARE_MODEL_IMPORT {
-        return Failure::new(
-            ErrorCode::Unavailable,
-            "Import a STEP model in an open editor with `app.library_import_model`, which reads the file on a worker; `library.prepare_model_import` runs only in headless MCP",
-        );
-    }
-    Failure::new(ErrorCode::Unavailable, format!("`{id}` runs only in a headless MCP session or from the command line, not in an open editor"))
 }
 
 /// Unknown commands keep the window or UI handler's own refusal.
