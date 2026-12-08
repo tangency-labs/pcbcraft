@@ -212,7 +212,9 @@ symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
 plated slots. The envelope records definition identity,
-revision, provenance (including a forked footprint’s original source record)
+revision, provenance (including a forked footprint’s original source record and
+a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
+`pcbcraft-library-item/12`)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512
 primitives per symbol or 1,536 primitives per footprint (covering up to 1,024
@@ -232,6 +234,16 @@ the open document instead, with a status-bar notice; the file is not loaded, its
 edits, history and view are kept, and the document limit does not apply. A cancelled picker or failed write
 leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
+
+**Library › Browse** shows Parts Library beside the document (#619). When a loaded
+source holds the document's library identity, Parts Library selects that item. The
+document's publish source is searched first, then the other loaded sources: the first
+one holding the document's published revision wins, otherwise the first one holding
+the identity, with its latest revision. Conflicting revisions are not selected. A new
+draft opens Parts Library with nothing selected. A Parts Library pane already open in
+the same window is reused instead of opening another, and then shows the selected item
+in place of what it showed before. The document keeps its pane, history and unsaved
+edits. Live clients use `app.library_document_browse` with the editor pane's `view`.
 
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and

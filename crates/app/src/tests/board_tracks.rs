@@ -1938,7 +1938,7 @@ fn finish_drc(h: &mut Harness<'_, PcbApp>) {
 }
 
 /// Inspect › DRC checks the board without editing it and lists its findings; clicking one
-/// centers the view there. An edit marks the result out of date until it is run again.
+/// frames its objects. An edit marks the result out of date until it is run again.
 #[test]
 fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     let mut h = routable();
@@ -1958,6 +1958,8 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     let line = airwires(&h)[0].clone();
     let finding =
         Point { x_nm: line.from.position.x_nm / 2 + line.to.position.x_nm / 2, y_nm: line.from.position.y_nm / 2 + line.to.position.y_nm / 2 };
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 60_000_000, y_nm: 60_000_000 });
+    h.run();
     let camera_before = h.state().views.active.camera.screen(finding, rect);
     h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
     h.run();
@@ -1979,6 +1981,88 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     click(&mut h, "Close");
     assert!(h.query_by_label_contains("Unrouted connection").is_none());
     assert!(h.state().views.active.board.drc.markers(board).is_empty(), "closing the card clears its markers");
+}
+
+/// The model point at each placed footprint's origin, by footprint ID.
+fn footprint_origins(h: &Harness<'_, PcbApp>) -> Vec<(String, Point)> {
+    let project = h.state().session.project().unwrap();
+    project.boards().next().unwrap().footprints().map(|footprint| (footprint.id.to_owned(), footprint.position)).collect()
+}
+
+/// Whether a model point lies in the part of a view's canvas that floating cards leave clear.
+fn camera_shows(camera: &crate::canvas_camera::Camera, at: Point) -> bool {
+    camera.shows(egui::Rect::from_pos(camera.screen(at, egui::Rect::ZERO)))
+}
+
+/// Selecting a current finding selects its objects for editing and frames them in the view
+/// that owns the results card; a split peer of the same board keeps its camera. Once an edit
+/// makes the result out of date, the finding neither moves the camera nor changes the
+/// selection. Nothing changes the project bytes, revision, unsaved state or undo history.
+#[test]
+fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
+    let mut h = routable();
+    // Leave each split pane wide enough for the results card to float beside the canvas.
+    h.set_size(egui::vec2(2000., 1000.));
+    h.run();
+    let pcb = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let peer = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|&id| id != pcb).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    let footprints = footprint_origins(&h);
+    assert_eq!(footprints.len(), 2);
+    let far = Point { x_nm: 150_000_000, y_nm: 150_000_000 };
+    h.state_mut().views.active.camera.center_on(far);
+    h.run();
+    assert!(footprints.iter().all(|(_, at)| !camera_shows(&h.state().views.active.camera, *at)), "start away from the finding");
+    let peer_camera = |h: &Harness<'_, PcbApp>| {
+        let camera = &h.state().views.view(peer).unwrap().camera;
+        (camera.center(), camera.zoom())
+    };
+    let peer_before = peer_camera(&h);
+    let state = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (
+            app.session.revision(),
+            app.files.dirty(&app.session),
+            app.session.available("edit.undo"),
+            encode_documents(app.session.snapshot().unwrap()).unwrap(),
+        )
+    };
+    let before = state(&h);
+
+    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
+    h.run();
+    let app = h.state();
+    assert_eq!(app.views.active.id(), pcb);
+    let ids: BTreeSet<String> = footprints.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(app.views.active.board.selection, ids, "the finding's pad owners are selected for editing");
+    let camera = &app.views.active.camera;
+    assert!(footprints.iter().all(|(_, at)| camera_shows(camera, *at)), "both objects are framed");
+    assert!(camera.zoom() <= 8.0, "framing keeps Zoom to selection's limit: {}", camera.zoom());
+    assert_eq!(peer_camera(&h), peer_before, "the split peer keeps its own camera");
+    assert_eq!(state(&h), before, "selecting a finding edits nothing");
+
+    add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
+    assert!(h.query_by_label_contains("out of date").is_some());
+    h.state_mut().views.active.camera.center_on(far);
+    h.run();
+    let camera = |h: &Harness<'_, PcbApp>| (h.state().views.active.camera.center(), h.state().views.active.camera.zoom());
+    let (stale_camera, selection, stale_state) = (camera(&h), h.state().views.active.board.selection.clone(), state(&h));
+    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
+    h.run();
+    let board = h.state().views.active.board.target.unwrap();
+    h.state_mut().focus_drc_finding(footprints[0].1, board, 0);
+    h.run();
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("out of date")), "{:?}", h.state().message);
+    assert_eq!(camera(&h), stale_camera, "a stale finding does not navigate");
+    assert_eq!(h.state().views.active.board.selection, selection);
+    assert_eq!(state(&h), stale_state);
 }
 
 /// Keep a legal routed connection while accepting two independently named schematic nets.
@@ -2014,8 +2098,9 @@ fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
     h
 }
 
-/// A short's pad addresses reveal their owning footprints and schematic units without edit
-/// selection. A marker-only finding replaces that highlight without guessing a counterpart.
+/// A short's pad addresses select their owning footprints for editing and reveal their
+/// schematic units without selecting them there. A marker-only finding replaces that highlight
+/// and clears the selection without guessing a counterpart.
 #[test]
 fn drc_shows_and_focuses_an_existing_short() {
     let mut h = shorted_routable();
@@ -2050,13 +2135,14 @@ fn drc_shows_and_focuses_an_existing_short() {
     let project = app.session.project().unwrap();
     assert_eq!(app.views.board_highlight_for(pcb, &app.session), project.board_view(board).unwrap().footprint_ids().collect());
     assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, project.symbols().iter().map(|symbol| symbol.id()).collect());
-    assert!(app.views.active.board.selection.is_empty());
+    assert_eq!(app.views.active.board.selection, project.board_view(board).unwrap().footprint_ids().collect());
     assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
     h.get_all_by_label_contains("No outline · The board has no closed Board Outline").next().unwrap().click();
     h.run();
     let app = h.state();
     assert!(app.views.board_highlight_for(pcb, &app.session).is_empty());
     assert!(app.views.highlight_for(schematic, &app.session).is_empty());
+    assert!(app.views.active.board.selection.is_empty() && app.views.active.board.tracks.selected.is_empty());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
@@ -2844,6 +2930,97 @@ fn modify_menu_aligns_selected_footprints() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let ys: Vec<_> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.position.y_nm).collect();
     assert_eq!(ys[0], ys[1], "identical footprints aligned by their tops share a Y");
+}
+
+/// Modify › Tidy Reference Text moves a selected footprint's reference off a neighbour's pads
+/// through the shared `pcb.tidy_footprint_references` command; one Undo restores the board.
+#[test]
+fn modify_menu_tidies_reference_text_in_one_undo_step() {
+    let mut h = routable();
+    let reference_box = |h: &Harness<'_, PcbApp>, id: &str| {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.boards().next().unwrap().footprints().find(|f| f.id == id).unwrap();
+        let points: Vec<_> = footprint.graphics.iter().filter(|graphic| graphic.reference).flat_map(|graphic| graphic.points.clone()).collect();
+        let ys = points.iter().map(|p| p.y_nm);
+        let xs = points.iter().map(|p| p.x_nm);
+        [xs.clone().min().unwrap(), ys.clone().min().unwrap(), xs.max().unwrap(), ys.max().unwrap()]
+    };
+    let ids: Vec<String> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.id.clone()).collect();
+    let (first, second) = (ids[0].clone(), ids[1].clone());
+    let at = h.state().session.project().unwrap().boards().next().unwrap().footprints().find(|f| f.id == first).unwrap().position;
+    let text = reference_box(&h, &first);
+    // Stand the neighbour's pads across the first footprint's default reference.
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":second,"x_nm":(text[0] + text[2]) / 2,"y_nm":(text[1] + text[3]) / 2,"rotation":90,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    // Drive the ribbon as a live client does: discover named targets, then send named input.
+    // Named targets exist only for controls drawn on screen, so leave room for every Layout group.
+    h.set_size(egui::vec2(2000., 1000.));
+    h.run();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let input = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| {
+        command(h, id, params);
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut events = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut events);
+            *h.input_mut() = events;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                h.run();
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    const MENU: &str = "toolbar:Modify:menu";
+    const TIDY: &str = "toolbar:Modify:menu:Tidy Reference Text";
+    let enabled = |h: &mut Harness<'_, PcbApp>, handle: &str| -> Option<bool> {
+        let targets = command(h, "ui.handles", json!({"window":0,"prefix":"toolbar:Modify:"}));
+        targets["handles"].as_array().unwrap().iter().find(|target| target["name"] == handle).map(|target| target["enabled"] == true)
+    };
+    let published = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:"}));
+    assert_eq!(enabled(&mut h, MENU), Some(true), "{published}");
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
+    assert_eq!(enabled(&mut h, TIDY), Some(false), "tidying needs a selected footprint");
+    input(&mut h, "ui.key", json!({"window":0,"key":"Escape"}));
+    assert_eq!(enabled(&mut h, TIDY), None, "Escape closes the menu");
+    h.state_mut().views.active.board.selection = BTreeSet::from([first.clone()]);
+    h.run();
+    let revision = h.state().session.revision();
+    enabled(&mut h, MENU);
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
+    assert_eq!(enabled(&mut h, TIDY), Some(true));
+    input(&mut h, "ui.click", json!({"window":0,"target":{"handle":TIDY}}));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit");
+    assert!(reference_box(&h, &first)[1] > at.y_nm, "the reference moved below the footprint");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Modify › Merge Tracks joins a selected straight run into one segment through the shared

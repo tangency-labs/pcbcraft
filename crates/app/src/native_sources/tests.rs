@@ -589,3 +589,18 @@ fn a_refresh_that_would_overflow_the_saved_list_is_refused_before_installing() {
     assert_eq!(manager.registered.iter().find(|r| r.source == "folder").unwrap().path, "/libraries/folder");
     assert_eq!(Sources::restore(Some(manager.storage_text())).registered.len(), manager.registered.len());
 }
+
+/// A folder path longer than the 4096 bytes `Sources::restore` keeps is refused before it
+/// registers, even when it has at most 4096 characters, so one entry cannot drop every saved
+/// registration on the next start.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn folder_path_over_restore_byte_limit_is_refused_before_registration() {
+    let session = Session::default();
+    let mut manager = Sources::default();
+    let folder = std::path::PathBuf::from(format!("/{}", "庫".repeat(1500)));
+    assert!(folder.to_str().unwrap().chars().count() <= 4096 && folder.to_str().unwrap().len() > 4096);
+    manager.pick_folder("native-1".into(), &egui::Context::default(), session.libraries().generation(), false, Some(folder)).unwrap();
+    let result = manager.job.as_ref().unwrap().receive.recv().unwrap();
+    assert_eq!(result.err().as_deref(), Some(PATH_LIMIT_MESSAGE));
+}
