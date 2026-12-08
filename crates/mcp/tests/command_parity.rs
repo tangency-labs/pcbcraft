@@ -701,6 +701,24 @@ fn placement_cases(coverage: &mut Coverage) {
     let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| &footprint["id"]).collect();
     let align = json!({"footprints":footprints,"mode":"top","expected_revision":null});
     coverage.run(&s, &[("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align)]);
+
+    // Two footprints stacked at one point put each reference over the other's pads and
+    // reference, so tidying them moves at least one reference.
+    let mut stacked = Session::default();
+    stacked.execute("project.new", &json!({"create_board":true})).unwrap();
+    let a = seed(&mut stacked, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
+    let state = seed(&mut stacked, "schematic.place_resistor", json!({"x_nm":10_160_000,"y_nm":0}));
+    let components = [a["project"]["components"][0]["id"].clone(), state["project"]["components"][1]["id"].clone()];
+    let package = state["footprint_catalog"].as_array().unwrap().iter().find(|package| package["id"] == "resistor-0402").unwrap();
+    for component in &components {
+        let assignment = json!({"component":component,"library":package["library"],"definition":package["id"],"definition_revision":package["revision"],"mapping":{"1":"1","2":"2"}});
+        seed(&mut stacked, "pcb.assign_footprint", assignment);
+    }
+    seed(&mut stacked, "pcb.place_assigned_footprint", json!({"component":components[0],"x_nm":0,"y_nm":0}));
+    let state = seed(&mut stacked, "pcb.place_assigned_footprint", json!({"component":components[1],"x_nm":0,"y_nm":0}));
+    let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| footprint["id"].clone()).collect();
+    let tidy = json!({"footprints":footprints,"include_moved":true,"expected_revision":null});
+    coverage.run(&stacked, &[("pcb.tidy_footprint_references", Edit, tidy)]);
 }
 
 /// Compare variant edits and BOM payloads from a schematic without a board. Seed the first
