@@ -237,7 +237,8 @@ fn shared_and_retired_members() {
 fn matching_groups_and_via_protection_share_the_newest_header() {
     let (mut session, nets, _) = board_with_nets(2);
     apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
-    apply(&mut session, crate::board::via_protection::SET_VIA_PROTECTION, json!({"board_default":true,"protection":"filled"}));
+    let board = session.project().unwrap().board_target().unwrap().board;
+    apply(&mut session, crate::board::via_protection::SET_VIA_PROTECTION, json!({"board":board,"board_default":true,"protection":"filled"}));
     let protected = save(&session);
     assert!(board_text(&protected).contains("pcbcraft-board/68"));
 
