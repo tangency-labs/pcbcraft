@@ -271,16 +271,16 @@ fn assert_painted_width(h: &Harness<'_, PcbApp>, id: u64, route: &[Point], color
     );
 }
 
-/// Counterpart highlights use solid, slightly wider ink while local selection keeps its own color.
+/// Counterpart highlights outline the original ink while local selection uses its own outline.
 #[test]
-fn highlight_paints_a_solid_cue_with_its_own_ink() {
+fn highlight_outlines_the_original_wire_ink() {
     let mut h = split_harness(false);
     h.run();
     let route = routes(&h)[0].clone();
     right_click_in(&mut h, 0, grid(8, 3));
     let tokens = pcbcraft_chrome::Tokens::get();
     let camera = &view(&h, 1).camera;
-    let width = super::wire_width(camera, None) + super::ACTIVE_EXTRA_WIDTH;
+    let width = super::active_outline_width(super::wire_width(camera, None));
     assert_painted_width(&h, 1, &route, tokens.schematic_highlight, width);
     let points: Vec<_> = route.iter().map(|point| camera.screen(*point, canvas(&h, 1))).collect();
     assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
@@ -405,7 +405,9 @@ fn delayed_wire_actions_cannot_follow_focus_or_layout_changes() {
         let rect = canvas(&h, 1);
         let app = h.state();
         let camera = &app.views.active.camera;
-        let leg = super::leg_at(app.session.project().unwrap(), camera, rect, camera.screen(grid(8, 3), rect), app.session.revision()).unwrap();
+        let leg =
+            super::leg_at(app.session.project().unwrap(), camera, rect, camera.screen(grid(8, 3), rect), app.session.revision(), &Rc::default())
+                .unwrap();
         h.key_press(egui::Key::Escape);
         h.run();
         if collapse {
@@ -595,7 +597,7 @@ fn appearance_replay_shares_one_map_for_camera_and_drag_previews() {
 }
 
 /// The fallback for ink matching its background and route previews retains a contrasting
-/// underlay in either theme, independently of the solid selection/highlight styling.
+/// underlay in either theme, independently of the thin selection/highlight outlines.
 #[test]
 fn emphasis_cue_contrasts_with_paper_and_ink_in_both_themes() {
     let ctx = egui::Context::default();
@@ -618,10 +620,9 @@ fn emphasis_cue_contrasts_with_paper_and_ink_in_both_themes() {
     pcbcraft_chrome::theme::apply(&ctx, true);
 }
 
-/// Selection remains visibly wider even when the saved net color already equals the accent and
-/// its nominal width is the maximum. No bright text-colored border is added.
+/// Selection adds a thin border even at maximum nominal width, without a bright white band.
 #[test]
-fn selected_wire_paints_a_solid_width_cue_without_a_bright_border() {
+fn selected_wire_paints_a_thin_outline_without_a_bright_border() {
     let mut h = styled_harness();
     let wire = h.state().session.project().unwrap().wires()[0].id();
     let project = h.state().session.project().unwrap();
@@ -631,7 +632,7 @@ fn selected_wire_paints_a_solid_width_cue_without_a_bright_border() {
     h.run();
     let tokens = pcbcraft_chrome::Tokens::get();
     let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
-    assert!(painted_stroke(&h, &points, width + super::ACTIVE_EXTRA_WIDTH, tokens.accent));
+    assert!(painted_stroke(&h, &points, super::active_outline_width(width), tokens.accent));
     assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
 }
 
@@ -668,9 +669,10 @@ fn saved_wire_width_scales_with_zoom_and_selection_has_no_white_outline() {
             let project = h.state().session.project().unwrap();
             let points: Vec<_> = project.wire_path(&project.wires()[0]).iter().map(|point| screen(&h, *point)).collect();
             let tokens = pcbcraft_chrome::Tokens::get();
-            let ink = if selected { tokens.accent } else { egui::Color32::from_rgb(40, 180, 110) };
-            let width = f32::from(width_cp) / 100.0 * zoom + if selected { super::ACTIVE_EXTRA_WIDTH } else { 0.0 };
+            let ink = egui::Color32::from_rgb(40, 180, 110);
+            let width = f32::from(width_cp) / 100.0 * zoom;
             assert!(painted_stroke(&h, &points, width, ink), "selected={selected}, zoom={zoom}, width={width}");
+            assert_eq!(painted_stroke(&h, &points, super::active_outline_width(width), tokens.accent), selected);
             assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
         }
     }
@@ -783,4 +785,30 @@ fn shaded_and_custom_paper_matching_wires_keep_a_cue() {
     assert_eq!(custom_surface, egui::Color32::from_rgb(custom_rgb[0], custom_rgb[1], custom_rgb[2]), "the custom wire sits on paper");
     let h = styled_harness_with_paper(custom_surface, custom);
     assert_matching_wire_has_cue(&h, custom_surface, "custom paper");
+}
+
+/// A zoomed, wide wire can be selected and grabbed anywhere inside its visible ink. Empty space
+/// beyond both the stroke and minimum tolerance stays unselectable, as does an ordinary thin wire.
+#[test]
+fn zoomed_wire_picking_covers_saved_width_for_selection_and_drag() {
+    let mut h = styled_harness();
+    h.state_mut().views.active.camera.set_zoom(4.0);
+    h.run();
+    let app = h.state();
+    let project = app.session.project().unwrap();
+    let camera = &app.views.active.camera;
+    let rect = h.get_by_label("Schematic canvas").rect();
+    let wire = &project.wires()[0];
+    let path = project.wire_path(wire);
+    let a = camera.screen(path[0], rect);
+    let b = camera.screen(path[1], rect);
+    let midpoint = a + (b - a) * 0.5;
+    let normal = egui::vec2(-(b.y - a.y), b.x - a.x).normalized();
+    let appearances = Rc::new(project.wire_appearances().unwrap());
+    let pointer = midpoint + normal * 12.0;
+    assert_eq!(super::at(project, camera, rect, pointer, &appearances), Some(wire.id()));
+    assert_eq!(super::leg_at(project, camera, rect, pointer, app.session.revision(), &appearances).unwrap().wire, wire.id());
+    assert!(super::reshape_at(project, camera, rect, &wire.id(), pointer, camera.snap(pointer, rect), &appearances).is_some());
+    assert!(super::at(project, camera, rect, midpoint + normal * 18.0, &appearances).is_none());
+    assert!(super::at(project, camera, rect, pointer, &Rc::default()).is_none());
 }

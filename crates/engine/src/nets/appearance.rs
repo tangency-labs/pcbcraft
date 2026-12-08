@@ -265,7 +265,7 @@ impl Project {
     /// projects keep the existing paint cost. A single network-index-to-appearance map replaces a
     /// per-wire registry scan, and one electrical-to-logical network lookup is reused for every
     /// fallback wire instead of rescanning the graph. Wires without a supported current identity
-    /// are omitted; selection and highlight colors still take precedence when drawing.
+    /// are omitted; selection and highlight outlines are added separately when drawing.
     pub fn wire_appearances(&self) -> Result<BTreeMap<String, Appearance>, CommandError> {
         if !self.net_registry.has_appearance() {
             return Ok(BTreeMap::new());

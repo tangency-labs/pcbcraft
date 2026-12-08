@@ -368,9 +368,13 @@ to finish, or press **Enter** or double-click to finish on empty space. **Esc** 
 right-click → **Cancel** discards the draft and exits drawing. Completing a wire clears
 its corners and keeps the tool ready for a new start; **Esc** returns to selection.
 Click a completed wire segment in selection mode to select it;
-only that segment turns blue, and **Delete** removes it. Selection and net highlights
-use solid ink with a small width increase. Saved net widths scale with zoom;
-a contrasting outline is reserved for custom colors matching the background.
+only that segment receives a blue outline, and **Delete** removes it. Selected and
+highlighted wires keep their own ink inside a thin blue or amber outline. Saved
+net widths scale with zoom, and the picking area covers the visible stroke.
+In **Properties → Net appearance**, color and width overrides belong to the selected
+logical net. Unrelated nets keep their own appearance; deliberately selecting several
+nets allows a bulk edit. Press **Enter** in the width field or click **Apply changes**
+to save the draft as one undo step.
 Drag a segment perpendicular to its
 direction to adjust alignment, or hover it and press **G**, then click to finish. Attached pins
 and junctions stay fixed while the adjoining legs adjust. **Esc** cancels the preview.
