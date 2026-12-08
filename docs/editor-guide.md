@@ -1255,8 +1255,10 @@ with the pointer until the next click, and dragging a track or via moves it dire
 both snap to the grid, Esc or right-click cancels, and each completed move is one undo
 step. When an unselected track ends exactly at a moved via's centre, the move keeps it
 attached, as the arrow keys do: that end, and the ends of unselected tracks joined to moved
-tracks, follow, and a move that would detach copper or join two nets is refused, leaving the
-board unchanged. Otherwise the move is rigid, and a track touching a via off-centre stays
+tracks, follow, and a move that would detach a direct pad, track or via contact or join two
+nets is refused, leaving the board unchanged. Connections made only through zone fills are
+not checked; refill and DRC report them. A selected track whose end meets the middle of an
+unselected track keeps that end there and pivots. Otherwise the move is rigid, and a track touching a via off-centre stays
 where it is. Properties shows the selected tracks and vias, with editable **Width**, **Via
 pad** and **Via drill** fields in the display units; a value applies to every selected
 item when you release a drag or press Enter. Copper Properties stays read-only while
