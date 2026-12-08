@@ -14,13 +14,22 @@ gives the board nonnegative coordinates, set
 `{"kind":"outline_lower_left"}`; no export configuration is needed. A configured
 `origin` always takes precedence for that run. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
-holes also get a separate non-plated drill file. Export requires a board setup, a
+holes also get a separate non-plated drill file. When drill files are selected and a
+via has a stated [protection](../pcb/via-protection.md#fabrication-output), the set
+also contains `-Via-Protection.csv`, listing those vias with their IPC-4761 type; the
+mask files write a via's own opening only on the faces its protection leaves
+uncovered. Pad openings and authored mask artwork are written independently and
+can still expose a covered face. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
 profile includes the closed loops and omits open outline paths. Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
-file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Export does
-not pour copper: while the fill is pending, after `pcb.unfill_zones`, or when it failed,
-the export is refused; run `pcb.refill_zones` and export again. Boards with non-plated
+file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). In an edit
+session, export does not pour copper: while the fill is pending, after `pcb.unfill_zones`,
+or when it failed, the export is refused; run `pcb.refill_zones` and export again. A
+`--read-only` session cannot run `pcb.refill_zones`, so when no fill has been calculated
+for the current board the command pours it in memory first, the way `pcb.check_design`
+does. This changes no revision, Undo history or project file. After `pcb.unfill_zones`,
+or when the fill failed, a read-only export is refused with the failure's reason. Boards with non-plated
 holes whose diameters round to zero in the drill file are also refused before any
 output is returned.
 File names are deterministic and unique after portable-name sanitization,

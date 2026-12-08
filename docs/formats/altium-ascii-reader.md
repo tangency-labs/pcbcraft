@@ -106,3 +106,58 @@ the full MIT notice).
 This 5-line excerpt is the only Altium-written content in the repository;
 nothing was exported by us, and nothing else from that file was copied or
 imported.
+
+## Values
+
+Callers choose a decoder for a property's raw bytes; the reader does not infer
+units from the property name. The examples below illustrate the accepted value
+syntax, not additional supported file types. Lengths retain the exact source
+value in native units; angles round once after checking the exact input range.
+
+| Written as | Example | Decoded to |
+| --- | --- | --- |
+| Length in mil, exact to four decimal places | `5940.942mil` | whole internal units of 1/10,000 mil (2.54 nm) |
+| Raw internal units, exact to six decimal places | `37548426.765643` | millionths of an internal unit |
+| Angle in degrees, plain or with exponent | `2.70000000000000E+0002` | whole microdegrees, rounded once |
+| Flag | `TRUE`, `FALSE` | `bool`, ignoring ASCII case |
+| Word from a fixed list | `Manual` | the paired value, ignoring ASCII case |
+| Whole number, optional sign followed by digits | `72` | `i64` |
+| Text, or a list of character codes | `65,66` | UTF-8 text |
+
+For both length encodings, additional decimal places are accepted only when
+all excess digits are zero, and the entire number may contain at most 36 digits.
+Conversion to nanometres rounds once to the nearest nanometre, halves away from
+zero; a length that is a multiple of 0.005 mil converts exactly. The length
+limit is the largest representable native-unit value not beyond the engine's
+1 km limit on either side of zero. Angles must be within ±360° before rounding
+to the nearest microdegree, halves away from zero. Angle exponents may range
+from −64 to +64, including on zero. Whole numbers do not accept a decimal point
+or exponent. Decoding failures include malformed, overly precise and
+out-of-range numbers, unrecognized words, invalid UTF-8 and invalid character
+codes. Each error identifies the record's kind, byte offset and line, and the
+property name. It quotes up to 64 source bytes of the value, replacing invalid
+UTF-8 with the replacement character.
+
+## Inventory
+
+`inventory` classifies every record with a kind as read, known but not read,
+or unknown. `records_by_class` includes all such records, even if their kinds
+aren't listed; records without a kind are counted separately. On read kinds,
+read properties contribute to `properties_read`, and unread properties are
+listed by kind and name as known but not read or unknown.
+
+Names compare without regard to ASCII case. Kind rows keep the spelling from
+the first record of that kind; property rows keep both spellings from the first
+occurrence of the kind/property pair. In JSON, valid UTF-8 names are strings;
+other names are objects such as `{"bytes":[128]}` with the original bytes in
+order. This distinguishes invalid-UTF-8 names from each other and from all
+UTF-8 strings.
+
+Each name table lists at most 4,096 entries. Together the two tables retain at
+most 1 MiB of name bytes, including both folded keys and original spellings.
+If adding a name would exceed either limit, its occurrences contribute to
+`unlisted_records` or `unlisted_properties` instead of a named row. Existing
+rows continue to count normally. This budget is for retained names, not
+framing buffers or temporary lookup keys. The inventory serialises with serde
+for inclusion in an import report. A framing error returns that error instead
+of a partial inventory.

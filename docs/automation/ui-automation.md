@@ -163,7 +163,9 @@ menu with a right click on a projected point or the canvas. Contexts include
 menus include the object ID, and wire menus also include the segment index.
 Use `ui.handles` to discover the current menu actions and their availability.
 Net labels, text, and hierarchy objects expose the same view and object
-scoping. Split and detached view headers use `pane:VIEW_ID`, with
+scoping. Hierarchy menus use `canvas_menu:VIEW_ID:schematic:hierarchy:OBJECT`,
+where `OBJECT` is `sheet-symbol-N`, or `label-N` for a hierarchical label and
+for the parent sheet pin it exposes; a sheet pin's menu offers only `Move`. Split and detached view headers use `pane:VIEW_ID`, with
 `:close`, `:dock`, and context menu entries where available.
 
 In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
@@ -198,6 +200,15 @@ Use `menu:Library` in the definition editor to discover
 use `library_publish:DOCUMENT_ID`. Pin-table and pin-remap fields use
 `pin_table:DOCUMENT_ID` and `pin_remap:DOCUMENT_ID`. A pin table's
 mapping options use the table's zero-based source column index.
+
+Part documents use `part_document:DOCUMENT_ID`. Reference rows add
+`:symbol`, `:category` or `:generic_part`, then `:browse` or `:clear`.
+A package's controls use `:package:PACKAGE_ID`, with `:footprint:browse`
+and `:details`. Its 3D model row adds `:model` with `:browse`, `:clear`,
+`:no_body`, the alignment fields `:offset_x` to `:rotation_z`, `:apply`
+and `:reset`. The reference chooser publishes `part_reference_picker:search`,
+`:older`, `:primary` and `:cancel`, and each result row as
+`part_reference_picker:choice:LIBRARY/ID/rREVISION`.
 
 Open File with `menu:File`. Its actions include `file:project.rename`,
 `file:save_as`, and `file:close_project`. Open `file:layouts` to discover
@@ -241,9 +252,12 @@ Custom dimensions appear after choosing Custom. The pad modal also exposes
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
 key with `ui.handles` and keep it opaque. Fields include `width`,
-`via_pad`, `via_drill`, `via_net`, and `lock`. The lock choices use
-`lock:locked` and `lock:unlocked`. After changing the selection, discover
-its handles again.
+`via_pad`, `via_drill`, `via_net`, `via_protection` and `lock`. The lock
+choices use `lock:locked` and `lock:unlocked`. Open `via_protection` before
+clicking a choice: `via_protection:board_default` or
+`via_protection:VALUE` with a [via protection](../pcb/via-protection.md)
+value such as `via_protection:filled_capped`. After changing the selection,
+discover its handles again.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
 `toolbar:Checks:Voltage Drop`. The trial publishes named controls under

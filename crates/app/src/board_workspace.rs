@@ -34,6 +34,18 @@ impl PcbApp {
         self.run(pcbcraft_engine::ALIGN_FOOTPRINTS, &params);
     }
 
+    /// Move the focused view's selected footprints' default reference text clear of pads, other
+    /// references and the board edge through the shared `pcb.tidy_footprint_references` command,
+    /// as one undo step. References the user moved stay put; refusals appear in the status bar.
+    pub(super) fn tidy_reference_text(&mut self) {
+        let Some(target) = self.views.active.board.target else { return };
+        let params = serde_json::json!({
+            "board": target.board, "footprints": self.views.active.board.selection,
+            "expected_revision": self.session.revision(),
+        });
+        self.run(pcbcraft_engine::TIDY_FOOTPRINT_REFERENCES, &params);
+    }
+
     /// The focused view's selected track segments, without vias or stale ids, in board order.
     /// Lazy, so the ribbon's enable check can stop at the second match.
     fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
@@ -252,7 +264,16 @@ impl PcbApp {
                 menu_check: None,
             })
             .collect();
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).collect();
+        let tidy = RibbonTool {
+            icon: ToolIcon::Text,
+            label: "Tidy Reference Text",
+            description: "Move selected footprints' default reference text clear of pads, other references and the board edge",
+            shortcut: "",
+            enabled: enabled && !editing && count > 0,
+            active: false,
+            menu_check: None,
+        };
+        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([tidy]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -260,6 +281,7 @@ impl PcbApp {
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
             Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
+            Some(index) if index == 5 + ALIGNMENTS.len() => self.tidy_reference_text(),
             _ => {}
         }
     }
@@ -602,6 +624,12 @@ impl PcbApp {
         if workspace::ribbon_group(ui, "Cross-probe", &reveal).is_some() {
             self.views.reveal_highlight(self.views.active.id(), &self.session, self.preferences.selection_follow);
         }
+        workspace::ribbon_separator(ui);
+        match workspace::ribbon_group(ui, "Reports", &[self.bom_tool(), self.variants_tool()]) {
+            Some(0) => self.open_bom(),
+            Some(_) => self.open_variants(),
+            None => {}
+        }
     }
 
     /// Expose setup and package review from the PCB Layout workspace.
@@ -691,6 +719,16 @@ impl PcbApp {
         }
     }
 
+    /// List another page of the focused board view's displayed DRC result, the one after the
+    /// last cursor of `trail` (the first page when it is empty), by rerunning the same read-only
+    /// check job for that page. An out-of-date result is refused with a status message and its
+    /// page stays as it is.
+    pub(super) fn page_drc(&mut self, trail: Vec<pcbcraft_engine::board::drc::Cursor>) {
+        if let Some(target) = self.views.active.board.target {
+            self.message = self.views.active.board.drc.turn_page(&self.session, target, trail).err();
+        }
+    }
+
     /// Whether the focused board view's board has the two copper layers a through via needs.
     fn can_place_via(&self) -> bool {
         self.session
@@ -757,6 +795,7 @@ impl PcbApp {
         }
         let highlighted = self.views.board_paint_highlight(id, &self.session);
         let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
+        let navigation = self.group_pan_navigation();
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
@@ -799,7 +838,7 @@ impl PcbApp {
                         &self.board_appearance,
                         owner_enabled,
                         navigation_enabled,
-                        self.preferences.navigation,
+                        navigation,
                         self.preferences.grid_opacity(true),
                         self.preferences.board_grid_style,
                         &label,

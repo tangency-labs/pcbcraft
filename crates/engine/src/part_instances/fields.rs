@@ -21,7 +21,7 @@ const MAX_FIELDS: usize = 64;
 pub(crate) const COMMAND: Command = Command {
     id: SET_FIELDS,
     title: "Edit Component Fields",
-    summary: "Set reference, value, component fields and footprint assignments on several physical components in one undo step. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
+    summary: "Set reference, value, component fields and footprint assignments on several components in one undo step. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
     params: &[
         Param {
             name: "edits",
@@ -142,16 +142,15 @@ impl Session {
         let prepared = if changes.is_empty() {
             None
         } else {
-            let (candidate, highest) = self.prepare_change(candidate)?;
-            let candidate = self.retain_allocation_watermark(Arc::new(candidate));
-            crate::persistence::encode_documents(candidate.clone()).map_err(CommandError::InvalidParams)?;
-            (params["dry_run"].as_bool() != Some(true)).then_some((candidate, highest))
+            let prepared = self.prepare_change(candidate)?;
+            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+            (params["dry_run"].as_bool() != Some(true)).then_some(prepared)
         };
-        let revision = prepared.as_ref().map_or(self.revision, |(_, highest)| (self.revision + 1).max(*highest));
+        let revision = prepared.as_ref().map_or(self.revision, |prepared| (self.revision + 1).max(prepared.highest));
         let reply = json!({"revision": revision, "changes": changes});
         check_reply(&reply, prepared.is_some())?;
-        if let Some((candidate, highest)) = prepared {
-            self.publish_change(candidate, highest);
+        if let Some(prepared) = prepared {
+            self.publish(prepared);
             self.report_committed(SET_FIELDS, params);
         }
         Ok(reply)
@@ -223,6 +222,7 @@ impl Session {
             libraries: self.libraries.clone(),
             revision: self.revision,
             history_root_revision: self.history_root_revision,
+            relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
         for edit in edits {
@@ -247,7 +247,7 @@ impl Session {
 
 /// Drop layouts that refer to deleted fields on every placed unit, copying only sheets whose
 /// symbols actually need an edit. This runs on the candidate for both preview and apply.
-fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64, Vec<&str>>) {
+pub(super) fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64, Vec<&str>>) {
     if removed.is_empty() {
         return;
     }

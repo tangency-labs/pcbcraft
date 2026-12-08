@@ -159,7 +159,8 @@
 The engine can produce a [vector schematic PDF](../manufacturing/schematic-pdf.md) of one sheet
 or all project sheets in hierarchy order, with searchable text at each sheet's
 saved paper size. A project PDF includes hierarchy bookmarks and internal
-sheet and net navigation links. There is no export action in the UI or MCP yet.
+sheet and net navigation links. Monochrome and colour print styles are
+independent of the editor theme. There is no export action in the UI or MCP yet.
 
 [Intentional no-connect markers](../schematic/no-connect-markers.md) attach to logical part
 terminals and open wire ends through Q, Capture and context actions. They follow
@@ -170,7 +171,9 @@ read-only check with navigable missing, incompatible and connected-target
 findings, including unmarked dangling wire ends. Marker edits preserve the actual
 netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
-hover/start is suppressed throughout their magnetic target area. Full type-conflict/power-driver ERC and incremental scheduling remain
+hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
+(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry whose
+only rule so far is this no-connect check; type-conflict/power-driver rules and incremental scheduling remain
 with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
