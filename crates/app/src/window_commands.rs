@@ -630,7 +630,7 @@ mod live {
         WindowCommand {
             id: "app.set_fabrication_layer",
             title: "Show Fabrication Layer",
-            summary: "Set the visibility of one verified fabrication ZIP member in the addressed Manufacturing pane.",
+            summary: "Show or hide one verified fabrication ZIP member in the addressed Manufacturing pane.",
             params: &[
                 VIEW,
                 Param { name: "filename", summary: "Exact ZIP member name from inspect_editor", required: true, kind: Kind::ZipMember },
@@ -820,7 +820,7 @@ mod live {
         WindowCommand {
             id: "app.part_edit",
             title: "Edit Part Document",
-            summary: "Replace a captured native part draft through the shared revision-checked engine session; publication validates complete mappings.",
+            summary: "Replace a captured native part draft through the revision-checked engine session; publication validates complete mappings.",
             params: &[
                 Param { name: "document", summary: "Part document ID from inspection", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Current part document revision", required: true, kind: Kind::LibraryRevision },
@@ -830,7 +830,7 @@ mod live {
         WindowCommand {
             id: "app.part_reference",
             title: "Choose Part Reference",
-            summary: "Choose an exact loaded definition for a captured part association, clearing only values owned by the changed field.",
+            summary: "Choose an exact loaded definition for a captured part association, clearing only values the changed field owns.",
             params: &[
                 Param { name: "document", summary: "Part document ID", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Captured document revision", required: true, kind: Kind::LibraryRevision },
@@ -873,7 +873,7 @@ mod live {
         WindowCommand {
             id: "app.library_catalog_edit",
             title: "Open Published Library Item",
-            summary: "Edit the exact selected symbol or footprint in a Parts Library pane; copy explicitly creates a derivative identity.",
+            summary: "Edit the selected symbol or footprint in a Parts Library pane; copy creates a derivative identity.",
             params: &[
                 VIEW,
                 Param { name: "copy", summary: "Create a copy instead of retaining the published address", required: false, kind: Kind::Bool },
@@ -910,13 +910,13 @@ mod live {
         WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
-            summary: "Fork the actual focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
             id: "app.library_edit",
             title: "Edit Library Item",
-            summary: "Apply or dry-run one revision-checked authoring transaction on a library document, using its separate undo history.",
+            summary: "Apply or dry-run one revision-checked authoring transaction on a library document, with its own undo history.",
             params: &[
                 Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
                 Param {
@@ -937,7 +937,7 @@ mod live {
         WindowCommand {
             id: "app.library_pin_remap",
             title: "Review Symbol Pin Remap",
-            summary: "Preview current placed nets, then apply an effective remap in one library-only undo step using the captured token; an unchanged map is a no-op and cancel changes neither document.",
+            summary: "Preview placed nets, then apply a remap with the captured token in one library-only undo step; an unchanged map is a no-op, cancel changes nothing.",
             params: &[
                 Param { name: "document", summary: "Canonical decimal runtime symbol document ID string", required: true, kind: Kind::RemapRuntime },
                 Param {
@@ -969,7 +969,7 @@ mod live {
         WindowCommand {
             id: "app.library_focus",
             title: "Focus Library Workspace",
-            summary: "Focus an open library document; omit document to return to the project with library edits retained.",
+            summary: "Focus an open library document; omit document to return to the project, keeping library edits.",
             params: &[Param {
                 name: "document",
                 summary: "Runtime library document ID; omit for project",
@@ -980,7 +980,7 @@ mod live {
         WindowCommand {
             id: "app.library_view",
             title: "Library View",
-            summary: "Select a library primitive or definition metadata and navigate its canvas without changing authored data or history.",
+            summary: "Select a library primitive or definition metadata and navigate its canvas without changing data or history.",
             params: &[
                 Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
                 Param { name: "view", summary: "Definition pane ID; defaults to its current presentation", required: false, kind: Kind::View },
@@ -1023,7 +1023,7 @@ mod live {
         WindowCommand {
             id: "app.library_open",
             title: "Open Library Item",
-            summary: "Open the library item picker in the editor; bounded input opens a new document and never replaces unsaved work.",
+            summary: "Open the library item picker; bounded input opens a new document and never replaces unsaved work.",
             params: &[],
         },
         WindowCommand {
@@ -1056,7 +1056,7 @@ mod live {
         WindowCommand {
             id: "view.reorder",
             title: "Move Pane",
-            summary: "Move a pane into another pane's position in the same window, shifting intervening panes and retaining dividers and cameras.",
+            summary: "Move a pane to another pane's position in its window, shifting the panes between and keeping dividers and cameras.",
             params: &[
                 VIEW,
                 Param { name: "target", summary: "View ID of the destination pane in the same window", required: true, kind: Kind::View },
@@ -1076,7 +1076,7 @@ mod live {
         WindowCommand {
             id: "view.open_window",
             title: "New Window",
-            summary: "Open a new editor window that starts with the same panes, split and cameras as the view's window, focused on `view`'s pane or on the window's focused pane when `view` is a cached document. Each pane is an independent view of its document.",
+            summary: "Open a new window with the view's window panes, split and cameras, focused on `view`'s pane, or the focused pane when `view` is a cached document. Each pane is an independent view of its document.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1154,7 +1154,7 @@ mod live {
         WindowCommand {
             id: "view.zoom_to_selection",
             title: "Zoom to Selection",
-            summary: "Zoom and pan so the view's selected schematic or board objects fill it, clear of the visible panels. Fails when nothing in the view is selected.",
+            summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. Fails when nothing in the view is selected.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1200,7 +1200,7 @@ mod live {
         WindowCommand {
             id: "view.navigate_layer",
             title: "Navigate Layers",
-            summary: "Choose the next/previous layer in picker order, or front/back copper, as the PCB keyboard shortcuts do. Wraps across technical/hidden layers without changing visibility or document history.",
+            summary: "Choose the next/previous layer in picker order, or front/back copper, as the PCB shortcuts do. Wraps across technical/hidden layers without changing visibility or document history.",
             params: &[
                 VIEW,
                 Param {
@@ -1225,7 +1225,7 @@ mod live {
         WindowCommand {
             id: "view.set_ratsnest_visibility",
             title: "Ratsnest Visibility",
-            summary: "Show or hide accepted logical connections in this PCB view, without changing project data or undo history.",
+            summary: "Show or hide accepted logical connections in this PCB view, without changing project data or undo.",
             params: &[VIEW, Param { name: "visible", summary: "Show accepted connections", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
@@ -1243,7 +1243,7 @@ mod live {
         WindowCommand {
             id: "view.set_net_color",
             title: "Net Color",
-            summary: "Set or reset a personal color shared by a board's zones and connected copper on an active persistent net.",
+            summary: "Set or reset a personal color for an active persistent net's zones and connected copper on a board.",
             params: &[
                 VIEW,
                 Param { name: "net", summary: "Active persistent net UUID on the view's board", required: true, kind: Kind::Object },
@@ -1283,7 +1283,7 @@ mod live {
         WindowCommand {
             id: "view.set_panel_position",
             title: "Panel Position",
-            summary: "Float or dock Layers, Properties or Selection filters in this view, without editing the project.",
+            summary: "Float or dock Layers, Properties or Selection filters in this view.",
             params: &[
                 VIEW,
                 Param {
@@ -1324,7 +1324,7 @@ mod live {
         WindowCommand {
             id: "view.select_inspection",
             title: "Inspect Pins or Pads",
-            summary: "Select qualified pins or pads for view-only inspection; no owner editing authority or counterpart selection is granted.",
+            summary: "Select qualified pins or pads for view-only inspection, without owner editing authority or counterpart selection.",
             params: &[
                 VIEW,
                 Param { name: "targets", summary: "Qualified addresses from project inspection", required: true, kind: Kind::Inspection },
@@ -1389,13 +1389,13 @@ mod live {
         WindowCommand {
             id: "view.select",
             title: "Select",
-            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking or box selection does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
+            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
             params: &[VIEW, Param { name: "items", summary: "IDs from inspect_project", required: true, kind: Kind::Selection }],
         },
         WindowCommand {
             id: "view.select_footprints",
             title: "Select Footprints",
-            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text using element=reference. An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting.",
+            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text (element=reference). An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting.",
             params: &[
                 VIEW,
                 Param {
@@ -1415,7 +1415,7 @@ mod live {
         WindowCommand {
             id: "view.set_workspace",
             title: "Workspace",
-            summary: "Show the schematic or the PCB layout, as the workspace picker does: here (a tab in this view's pane, reusing one that already shows it), in a new view beside it, or in a new window. Inspect the editor for the view that shows it.",
+            summary: "Show the schematic or PCB layout as the workspace picker does: here (a tab in this pane, reusing one showing it), beside it, or in a new window. Inspect the editor for the view that shows it.",
             params: &[
                 VIEW,
                 Param { name: "workspace", summary: "What to show", required: true, kind: Kind::Choice(WORKSPACES) },
@@ -1457,13 +1457,13 @@ mod live {
         WindowCommand {
             id: "arrangement.select",
             title: "Show Arrangement",
-            summary: "Switch to a named arrangement, as clicking its tab does: its saved views and windows replace the current ones, which the current arrangement keeps.",
+            summary: "Switch to a named arrangement as clicking its tab does, replacing the current views and windows, which the current arrangement keeps.",
             params: &[ARRANGEMENT],
         },
         WindowCommand {
             id: "arrangement.create",
             title: "New Arrangement",
-            summary: "Add a named arrangement and switch to it, as the tabs' plus and Duplicate do: from the current views, from just the focused view, or as a copy of another arrangement. Up to 32.",
+            summary: "Add a named arrangement and switch to it, as the tabs' plus and Duplicate do: from the current views, just the focused view, or a copy of another. Up to 32.",
             params: &[
                 Param { name: "name", summary: "Its name, unique ignoring case", required: true, kind: Kind::Name },
                 Param { name: "single_view", summary: "Start with only the focused view", required: false, kind: Kind::Bool },
@@ -1568,7 +1568,7 @@ mod live {
         WindowCommand {
             id: "file.archive_folder",
             title: "Archive Project Folder",
-            summary: "Save the open project folder as a compressed .pc at a new path outside the folder and switch to it. The original folder stays by default. Set trash_source to true to request system Trash after verification. Check file.last for the outcome.",
+            summary: "Save the open project folder as a compressed .pc at a new path outside it and switch to it. The original folder stays by default. Set trash_source to true to request system Trash after verification. Check file.last for the outcome.",
             params: &[
                 Param { name: "path", summary: "Absolute path of the new .pc archive", required: true, kind: Kind::Path },
                 Param {
@@ -1582,7 +1582,7 @@ mod live {
         WindowCommand {
             id: "file.open",
             title: "Open",
-            summary: "Open a project folder, its entry point or a .pc archive in place of the current project, as File › Open does without the picker. Refused while the current project has unsaved changes. Keep the reply's file.operation.id and poll inspect_editor: read file.last.status only when file.last.id equals it; a greater file.last.id means a later job replaced the result, which is then unavailable.",
+            summary: "Open a project folder, entry point or .pc archive in place of the current project, as File › Open does without the picker. Refused while the current project has unsaved changes. Keep the reply's file.operation.id and poll inspect_editor: read file.last.status only when file.last.id equals it; a greater file.last.id means a later job replaced the result, which is then unavailable.",
             params: &[Param {
                 name: "path",
                 summary: "Absolute path of the project folder, entry point or archive",
@@ -1593,7 +1593,7 @@ mod live {
         WindowCommand {
             id: "file.open_example",
             title: "Open Example",
-            summary: "Open a fresh, unsaved copy of a bundled example project in place of the current project, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            summary: "Open an unsaved copy of a bundled example project in place of the current one, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
             params: &[Param {
                 name: "example",
                 summary: "The example's stable ID: sensor-node or dual-led",
@@ -1618,7 +1618,7 @@ mod live {
         WindowCommand {
             id: "file.abandon",
             title: "Stop waiting",
-            summary: "Stop waiting for a running open or KiCad import, such as one stalled on an unresponsive disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
+            summary: "Stop waiting for a running open or KiCad import, such as one stalled on a slow disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
             params: &[Param {
                 name: "operation",
                 summary: "The file.operation.id inspect_editor reported for the open or import; a different running job is left alone",
