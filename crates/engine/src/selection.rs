@@ -341,7 +341,8 @@ impl Selection {
     /// exact. A reflected group's doubled center lies as far past the pivot as the original lay
     /// before it, so a tie on one side is a tie on the other and both round to the same even
     /// step: a repeated mirror reuses the pivot even for half-grid positions. A lone note
-    /// mirrors about its exact anchor, so the lettering flips sides and the anchor stays put.
+    /// mirrors about its exact anchor, so the lettering flips sides and the anchor stays put, and
+    /// a lone drawing mirrors about its exact center, so it flips in place even off the grid.
     fn doubled_pivot(&self, project: &Project, axis: MirrorAxis) -> Result<i64, CommandError> {
         let coordinate = |point: Point| match axis {
             MirrorAxis::Horizontal => point.x_nm,
@@ -369,6 +370,9 @@ impl Selection {
             .fold(None, |span: Option<(i64, i64)>, value| Some(span.map_or((value, value), |(low, high)| (low.min(value), high.max(value)))))
             .ok_or_else(|| CommandError::InvalidParams("mirror needs a selected symbol, wire, named-net anchor, text or drawing".to_owned()))?;
         let sum = low.checked_add(high).ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()))?;
+        if self.single_graphic().is_some() {
+            return Ok(sum);
+        }
         let (steps, rest) = (sum.div_euclid(GRID_NM), sum.rem_euclid(GRID_NM));
         let steps = if 2 * rest > GRID_NM || (2 * rest == GRID_NM && steps % 2 != 0) { steps + 1 } else { steps };
         steps.checked_mul(GRID_NM).ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()))

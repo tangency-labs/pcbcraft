@@ -168,6 +168,27 @@ fn group_move_mirror_and_delete_include_selected_drawings() {
     assert!(s.apply("schematic.move_items", &stale).is_err());
 }
 
+/// A lone drawing mirrors about its exact center on either axis, also when that center is off
+/// the grid, so a rectangle one millimetre wide flips in place instead of shifting to a
+/// grid-snapped pivot; a group with it keeps the grid-snapped pivot.
+#[test]
+fn mirroring_one_drawing_keeps_its_exact_center() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let shape = json!({"kind":"rectangle","start":{"x_nm":0,"y_nm":0},"end":{"x_nm":1_000_000,"y_nm":1_000_000}});
+    let rectangle = draw(&mut s, sheet, shape.clone());
+    for axis in ["horizontal", "vertical"] {
+        apply(&mut s, "schematic.mirror_items", json!({"items":{"symbols":[],"wires":[],"graphics":[rectangle.clone()]},"axis":axis}));
+        assert_eq!(graphics(&s, sheet)[0]["shape"], shape, "{axis}");
+    }
+    let line = draw(&mut s, sheet, json!({"kind":"line","points":[at(0, 2), at(1, 2)]}));
+    apply(&mut s, "schematic.mirror_items", json!({"items":{"symbols":[],"wires":[],"graphics":[rectangle, line]},"axis":"horizontal"}));
+    // The group spans x 0..1 grid step and mirrors about its grid-based pivot, so the line's
+    // ends swap and the rectangle, narrower than the group, moves to the group's right edge.
+    assert_eq!(graphics(&s, sheet)[1]["shape"]["points"], json!([at(1, 2), at(0, 2)]));
+    assert_eq!(graphics(&s, sheet)[0]["shape"]["start"], json!({"x_nm":G - 1_000_000,"y_nm":0}));
+}
+
 /// Copy and paste carry drawings to another sheet with new IDs, the paste rotation turning
 /// them; the paste preview shows them where the paste commits them, and cut removes them.
 #[test]
