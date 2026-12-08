@@ -309,6 +309,22 @@ zoom slots and leaves out the customisable bar and its context menu. The
 plus, a minus or a filled square. The toolkit and look revision was already a
 dependency, so this adds no package.
 
+The theme picker in `crates/chrome/src/theme_picker.rs` (#1035) follows the
+host composition of SolidCraft's Appearance theme browser in
+`crates/ui-egui/src/prefs/theme_picker.rs` and its import handling in
+`crates/ui-egui/src/prefs.rs` (`import_theme`, `remove_theme`) at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
+2026 SolidCraft contributors). Kept: cards drawn from each theme's resolved
+tokens, the 20:1 high-contrast mark, revealing the theme in use when the picker
+comes back into view, importing through `theme_files::parse` and `add`, and an
+imported theme's removal handing over to its base. PCBcraft offers System, Dark
+and Light as cards, leaves out the Day/Night slots, filters, carousel, export,
+paste, drop, follow and theme options, and keeps its own canvas and layer
+colours. The built-in theme files and the picker parts come from the pinned
+`solidcraft-look` and `solidcraft-ui-kit`, already dependencies under the
+licence recorded in [the shared UI migration notes](docs/design/shared-ui-migration.md#source-and-licence-record),
+so this adds no package.
+
 `crates/craft-agents/` recreates SolidCraft's agent chat core from
 `crates/ui-egui/src/agent_chat/` at `c553365a2197a689e749389a6fbf707a38df9b61`
 (MIT OR Apache-2.0, copyright (c) 2026 SolidCraft contributors) until SolidCraft
@@ -446,11 +462,13 @@ the drawing glyph from `assets/icons/ui/design/svg/workspace/ws_drawing.svg`
 at that same revision, rendered with theme colors in `crates/chrome/src/workspace.rs`.
 
 The application bar follows the brand, quick actions and document title in
-PCBcraft Next's `src/desktop/mod.rs` at the revision above. The mark in
-`crates/chrome/src/shell.rs` adapts its original `assets/original/pcbcraft.svg`.
-The desktop icon `crates/app/assets/icon/io.tangencylabs.pcbcraft.svg` and its
-256 px PNG render that same title-bar mark, using its coordinates and the light
-theme's colors.
+PCBcraft Next's `src/desktop/mod.rs` at the revision above. The former title-bar
+mark adapted its original `assets/original/pcbcraft.svg`. The current logo in
+`assets/branding/pcbcraft.svg` is original PCBcraft vector artwork selected by
+@travle1 on December 7, 2026, under MIT OR Apache-2.0. It depicts three rounded
+green/gold boards without traces. The title bar embeds that master; the desktop
+SVG, 256 px PNG and macOS ICNS are generated from it. No external artwork or
+SolidCraft brand mark is included. See [the asset guide](assets/branding/README.md).
 The right-side utilities follow SolidCraft's `toolbar.rs::app_bar`. The File
 popup follows PCBcraft Next's `src/desktop/controls.rs` and `src/desktop/mod.rs`.
 The glyphs in `crates/chrome/src/menu/icons.rs` are simplified,

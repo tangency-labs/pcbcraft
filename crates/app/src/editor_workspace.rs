@@ -15,6 +15,28 @@ use pcbcraft_engine::{
     selection::Selection,
 };
 
+/// A physical click whose widget ownership cannot be inferred from egui's shared drag.
+#[derive(Clone, Copy)]
+pub(super) struct RoutedClick {
+    owner: ViewId,
+    target: ViewId,
+    /// The canvas click to deliver; `None` only moves focus, as for a peer header.
+    at: Option<egui::Pos2>,
+    after_drop: bool,
+}
+
+/// Scope a pending click to the viewport currently painting its target pane.
+pub(super) fn routed_click_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("routed_split_secondary", ctx.viewport_id()))
+}
+
+/// Return the physical click in the target canvas's coordinates, only inside that canvas.
+pub(super) fn routed_secondary(ui: &Ui, canvas: Rect) -> Option<egui::Pos2> {
+    ui.data(|d| d.get_temp::<egui::Pos2>(routed_click_key(ui.ctx())))
+        .map(|at| ui.ctx().layer_transform_from_global(ui.layer_id()).map_or(at, |transform| transform * at))
+        .filter(|at| canvas.contains(*at))
+}
+
 use crate::{
     Dialog, EditorView, PcbApp, ViewId, ViewInput,
     editor_layout::{HostId, Layout, ViewHost},
@@ -1363,7 +1385,7 @@ impl PcbApp {
     /// only within `text_area`.
     fn view_background_shapes(&self, painter: &egui::Painter, id: ViewId, area: Rect, text_area: Rect) -> Vec<egui::Shape> {
         let t = pcbcraft_chrome::Tokens::get();
-        let plain = || vec![egui::Shape::rect_filled(area, 0, t.canvas)];
+        let plain = || vec![egui::Shape::rect_filled(area, 0, t.backdrop)];
         let Some(view) = self.views.view(id) else { return plain() };
         if view.manufacturing.is_some() || view.render.is_some() {
             return vec![egui::Shape::rect_filled(area, 0, t.board_canvas)];
@@ -1514,19 +1536,38 @@ impl PcbApp {
         ctx.request_repaint();
     }
 
+    /// Resolve which pane in the current host a pointer event at `pointer` may focus.
+    fn pointer_focus_target(&self, ctx: &egui::Context, pointer: egui::Pos2, navigating: bool) -> Option<ViewId> {
+        let host = self.views.hosts.get(&self.views.host)?;
+        let (id, _) = host.rects.iter().find(|(_, rect)| rect.contains(pointer))?;
+        let target = *id;
+        let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
+        let workspace_card = foreground && host.workspace_cards.iter().chain(&host.navigation_bars).any(|rect| rect.contains(pointer));
+        if workspace_card || (foreground || navigating) && !self.views.view(target).is_some_and(|view| view.auxiliary()) {
+            return None;
+        }
+        Some(target)
+    }
+
     /// Resolve a new pointer press before consuming keyboard input. A held drag crossing the
     /// divider keeps its original owner; popups and modals do not transfer editor focus.
     /// A middle press alone only navigates, so it pans or zooms a project pane without focusing it.
     /// When right-drag pans, a right press waits for its click: the click focuses the pane and
     /// opens its menu, while a drag pans it without taking focus.
-    pub(super) fn editor_pointer_focus(&mut self, ctx: &egui::Context) {
+    /// Route a held-drag peer click during workspace paint, before its input would expire.
+    pub(super) fn editor_pointer_focus(&mut self, ctx: &egui::Context) -> Option<RoutedClick> {
         if self.parts.is_modal() || !self.views.is_split() || self.home || !matches!(self.dialog, Dialog::None) || egui::Popup::is_any_open(ctx) {
-            return;
+            self.views.active.board.movement.clear_split_pan();
+            return None;
         }
+        let owner = self.views.active.id();
+        let held_group = self.views.active.board.movement.held_source().is_some_and(|source| self.views.active.accepts(source, &self.session));
+        let peer_pan_releases = self.split_group_secondary_pan(ctx);
         let right_pans = self.preferences.navigation.right_drag_pan;
+        let max_click_dist = ctx.options(|options| options.input_options.max_click_dist);
         // Each button event carries its own position; the frame's last pointer position may
         // already lie in another pane.
-        let pressed = ctx.input(|input| {
+        let (actionable_press, clicks, fallback_press) = ctx.input(|input| {
             let right_click = right_pans && input.pointer.button_clicked(egui::PointerButton::Secondary);
             // A primary press decides focus whenever there is one, then another press that can
             // focus (right when right-drag does not pan), even when a navigation-only press
@@ -1534,35 +1575,115 @@ impl PcbApp {
             let navigates =
                 |button: egui::PointerButton| button == egui::PointerButton::Middle || (right_pans && button == egui::PointerButton::Secondary);
             let press_of = |wanted: &dyn Fn(egui::PointerButton) -> bool| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton { pos, button, pressed: true, .. } if wanted(*button) => Some(*pos),
+                input.events.iter().enumerate().find_map(|(index, event)| match event {
+                    egui::Event::PointerButton { pos, button, pressed: true, .. } if wanted(*button) => Some((index, *pos, *button)),
                     _ => None,
                 })
             };
-            let press = press_of(&|button| button == egui::PointerButton::Primary)
-                .or_else(|| press_of(&|button| !navigates(button)))
-                .or_else(|| press_of(&|_| true));
-            let click = input.events.iter().rev().find_map(|event| match event {
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, .. } => Some(*pos),
-                _ => None,
-            });
-            press.or(click.filter(|_| right_click))
-        });
-        let navigating = ctx.input(|input| {
-            let right = input.pointer.secondary_pressed();
-            (input.pointer.button_pressed(egui::PointerButton::Middle) || right) && !input.pointer.primary_pressed() && (right_pans || !right)
-        });
-        if let Some(pointer) = pressed
-            && let Some(host) = self.views.hosts.get(&self.views.host)
-            && let Some((id, _)) = host.rects.iter().find(|(_, rect)| rect.contains(pointer))
-        {
-            let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
-            let workspace_card = foreground && host.workspace_cards.iter().chain(&host.navigation_bars).any(|rect| rect.contains(pointer));
-            if workspace_card || (foreground || navigating) && !self.views.view(*id).is_some_and(|view| view.auxiliary()) {
-                return;
+            // Note whether a held move's Primary release came before the press in this frame.
+            let first_press = press_of(&|button| button == egui::PointerButton::Primary).or_else(|| press_of(&|button| !navigates(button)));
+            let release =
+                |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
+            let actionable_press = first_press.map(|(index, pos, button)| (pos, button, held_group && input.events[..index].iter().any(release)));
+            let mut press: Option<egui::Pos2> = None;
+            let mut moved = false;
+            let mut follows_drop = false;
+            let mut clicks = Vec::new();
+            if right_click {
+                for (index, event) in input.events.iter().enumerate() {
+                    match *event {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. } => {
+                            press = Some(pos);
+                            moved = false;
+                        }
+                        egui::Event::PointerMoved(pos) => moved |= press.is_some_and(|at| at.distance(pos) > max_click_dist),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, .. } => {
+                            if !peer_pan_releases.contains(&index) && !moved && press.is_none_or(|at| at.distance(pos) <= max_click_dist) {
+                                clicks.push((pos, follows_drop));
+                            }
+                            press = None;
+                            moved = false;
+                        }
+                        egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => follows_drop = held_group,
+                        _ => {}
+                    }
+                }
             }
-            self.activate_editor(ctx, *id);
+            // A completed click wins over a navigation-only press, even its own press in
+            // the same frame. Only the fallback is navigation-only, not the whole frame.
+            let fallback_press = press_of(&|_| true).map(|(index, pos, _)| (pos, held_group && input.events[..index].iter().any(release)));
+            (actionable_press, clicks, fallback_press)
+        });
+        if let Some((pointer, button, after_drop)) = actionable_press {
+            if let Some(target) = self.pointer_focus_target(ctx, pointer, false) {
+                if held_group && button != egui::PointerButton::Primary && target != owner {
+                    if after_drop {
+                        // The peer takes focus only after the owner paints its drop, and then
+                        // reads its own press; no canvas click is routed.
+                        return Some(RoutedClick { owner, target, at: None, after_drop: true });
+                    }
+                    if self.split_pan_peer(ctx, owner, pointer) != Some(target) {
+                        // Before the release, a press on a peer header or a card over the
+                        // peer canvas keeps the held move and its focus.
+                        return None;
+                    }
+                }
+                self.activate_editor(ctx, target);
+            }
+            return None;
         }
+        if !clicks.is_empty() {
+            // Preserve any qualifying pre-drop focus transition separately from later menu
+            // delivery so a post-drop click cannot defer an earlier cancel of the held move.
+            let mut pre_drop_focus = None;
+            let mut delivery = None;
+            for (pointer, after_drop) in clicks {
+                let Some(target) = self.pointer_focus_target(ctx, pointer, false) else {
+                    continue;
+                };
+                let peer_canvas = held_group && self.split_pan_peer(ctx, owner, pointer) == Some(target);
+                if held_group && !after_drop && target != owner {
+                    // Before the release, only a click on an uncovered peer canvas leaves the
+                    // held move; a peer header or a card over the canvas keeps it.
+                    if !peer_canvas {
+                        continue;
+                    }
+                    pre_drop_focus.get_or_insert(target);
+                }
+                delivery = Some((pointer, target, after_drop, peer_canvas));
+            }
+            if let Some(target) = pre_drop_focus {
+                self.activate_editor(ctx, target);
+            }
+            if let Some((pointer, target, after_drop, peer_canvas)) = delivery {
+                let defer = after_drop && pre_drop_focus.is_none();
+                if peer_canvas {
+                    if !defer {
+                        self.activate_editor(ctx, target);
+                    }
+                    return Some(RoutedClick { owner, target, at: Some(pointer), after_drop: defer });
+                }
+                if defer && target != owner {
+                    // A peer header takes focus only after the owner paints its drop, and gets
+                    // no canvas click.
+                    return Some(RoutedClick { owner, target, at: None, after_drop: true });
+                }
+                self.activate_editor(ctx, target);
+            }
+            return None;
+        }
+        if let Some((pointer, after_drop)) = fallback_press
+            && let Some(target) = self.pointer_focus_target(ctx, pointer, true)
+        {
+            if held_group && target != owner {
+                // A navigation-only press can focus only an auxiliary pane, never a held move's
+                // peer canvas: before the release it keeps the held move and its focus, and
+                // after the release the peer takes focus once the owner paints its drop.
+                return after_drop.then_some(RoutedClick { owner, target, at: None, after_drop: true });
+            }
+            self.activate_editor(ctx, target);
+        }
+        None
     }
 
     /// Render split and detached panes with one document header each. A single main canvas
@@ -1570,6 +1691,11 @@ impl PcbApp {
     /// that owns its context and scroll area. Shared project panels address the focused view.
     /// Their anchors follow the panel placement preference. Each definition pane owns its Browser and Properties.
     pub(super) fn editor_workspace(&mut self, ui: &mut Ui, workspace: Rect) {
+        self.editor_workspace_with_click(ui, workspace, None);
+    }
+
+    /// Paint the source before delivering a same-frame click that followed its drop.
+    pub(super) fn editor_workspace_with_click(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
         let has_auxiliary = self
             .views
             .hosts
@@ -1582,7 +1708,7 @@ impl PcbApp {
         let project_focus = !self.views.active.auxiliary();
         let board = project_focus && self.views.active.workspace == Workspace::Board;
         let area = ui.available_rect_before_wrap();
-        let panes = if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
+        let mut panes = if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
             let panes = host.layout.panes(ui);
             host.rects = panes.clone();
             panes
@@ -1658,6 +1784,8 @@ impl PcbApp {
         } else {
             Rect::NOTHING
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut reference_focus = None;
         if board && let Some((panels, _)) = board_panel {
             use crate::workspace_panels::{FILTERS, ROUTER, follow, on_side};
             use pcbcraft_chrome::workspace::panels::Position;
@@ -1669,15 +1797,40 @@ impl PcbApp {
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let revision = self.session.revision();
             let view = self.views.active.id();
+            if self.views.active.board.drc.refresh_hidden_layers_hint(
+                &self.session,
+                self.views.active.board.target,
+                &self.views.active.board.hidden_layers,
+            ) {
+                ui.ctx().request_repaint();
+            }
             match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units, view) {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
-                crate::board_drc::Action::None => {}
+                crate::board_drc::Action::Page { trail } => self.page_drc(trail),
+                crate::board_drc::Action::Cancel { cancel_deferred_frame: true }
+                | crate::board_drc::Action::Close { cancel_deferred_frame: true } => self.views.active.cancel_board_pending_frame(),
+                crate::board_drc::Action::Cancel { cancel_deferred_frame: false }
+                | crate::board_drc::Action::Close { cancel_deferred_frame: false }
+                | crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.views.active.board.reference_check.open
+                && let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target))
+            {
+                let selection = Self::reference_check_selection(&self.views.active, board);
+                if let Some(location) = self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection) {
+                    self.views.active.board.set_layer(&location.layer.to_string(), true, Some(true));
+                    reference_focus = Some((self.views.active.id(), location.frame_bounds_nm(board)));
+                    self.repaint_editors(ui.ctx());
+                }
+                covered.push(self.views.active.board.reference_check.rect);
+            }
+
             if self.views.active.board.voltage_drop.open {
                 // Keep the trial next to the board without covering Width, Layers or DRC.
                 let trial_area = workspace::catalog::uncovered(area, &covered);
@@ -1701,7 +1854,20 @@ impl PcbApp {
         {
             covered.extend(cards.into_iter().filter(Rect::is_positive));
         }
+        if let Some(click) = click.filter(|click| click.after_drop) {
+            // Keep the authority and actual canvas rectangle for the ordinary release path.
+            // Paint the peer once afterwards with normal edit authority and its own click.
+            panes.sort_by_key(|(id, _)| *id != click.owner);
+        }
         for (id, rect) in panes {
+            let pane_click = click.filter(|click| click.target == id);
+            if let Some(click) = pane_click.filter(|click| click.after_drop && self.views.active.id() == click.owner && !self.parts.is_modal()) {
+                self.activate_editor(ui.ctx(), click.target);
+            }
+            let click_key = routed_click_key(ui.ctx());
+            if let Some(at) = pane_click.filter(|click| self.views.active.id() == click.target).and_then(|click| click.at) {
+                ui.data_mut(|data| data.insert_temp(click_key, at));
+            }
             let tab_ids = self.views.hosts.get(&self.views.host).and_then(|host| host.layout.group(id)).map(Layout::views).unwrap_or_default();
             let pane_id = tab_ids.first().copied().unwrap_or(id);
             let path = self.view_title(id);
@@ -1716,7 +1882,11 @@ impl PcbApp {
                 let active = self.views.active.id() == id;
                 if headers {
                     let scope = format!("pane:{}", id.0);
-                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, !crate::IN_BROWSER, self.views.host != self.views.main);
+                    // A peer tab's menu would end a held group move before its Primary release.
+                    let held_elsewhere = !active
+                        && self.views.active.board.movement.held_source().is_some_and(|source| self.views.active.accepts(source, &self.session));
+                    let detached = self.views.host != self.views.main;
+                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, !crate::IN_BROWSER, detached, !held_elsewhere);
                     if clicked {
                         self.activate_editor(ui.ctx(), id);
                     }
@@ -1783,13 +1953,27 @@ impl PcbApp {
                 }
                 pcbcraft_chrome::automation::region(ui, format!("canvas:{}", id.0), uncovered, matches!(self.dialog, Dialog::None));
                 if self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board) {
-                    if let Some(view) = self.views.view_mut(id)
-                        && view.camera.set_uncovered(canvas, uncovered)
-                    {
-                        ui.ctx().request_repaint();
+                    if let Some(view) = self.views.view_mut(id) {
+                        let invalidated = view.board.drc.invalidate_stale_deferred_frame(&self.session, view.board.target);
+                        if invalidated {
+                            view.cancel_board_pending_frame();
+                        }
+                        let settled = view.camera.set_uncovered(canvas, uncovered);
+                        let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
+                        if invalidated || settled || cleared {
+                            ui.ctx().request_repaint();
+                        }
                     }
                     if matches!(self.dialog, Dialog::None) {
                         self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((owner, bounds_nm)) = reference_focus
+                        && owner == id
+                        && let Some(view) = self.views.view_mut(id)
+                    {
+                        let bounds = crate::board_canvas::reference_range_rect(&view.camera, Rect::ZERO, bounds_nm);
+                        view.camera.frame_bounds(bounds);
                     }
                     self.board_pane(ui, id);
                 } else if self.views.active.id() == id {
@@ -1830,6 +2014,7 @@ impl PcbApp {
                     let highlight = self.views.schematic_paint_highlight(id, &self.session);
                     let net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.schematic.clone());
                     let label = format!("Schematic canvas {}", id.0 + 1);
+                    let navigation = self.group_pan_navigation();
                     let Some(view) = self.views.view_mut(id) else {
                         return;
                     };
@@ -1858,7 +2043,7 @@ impl PcbApp {
                                     view.filters,
                                     false,
                                     navigation_enabled,
-                                    self.preferences.navigation,
+                                    navigation,
                                     self.preferences.schematic_display(),
                                     self.preferences.auto_heal_wires,
                                     self.parts.repeats(),
@@ -1919,6 +2104,9 @@ impl PcbApp {
                     }
                 }
             });
+            if pane_click.is_some() {
+                ui.data_mut(|data| data.remove::<egui::Pos2>(click_key));
+            }
             if let Some((area, painter, slot)) = header {
                 let text_area = Rect::from_x_y_ranges(area.x_range(), f32::NEG_INFINITY..=f32::INFINITY);
                 painter.set(slot, egui::Shape::Vec(self.view_background_shapes(&painter, id, area, text_area)));
@@ -1961,7 +2149,7 @@ impl PcbApp {
         if let Some(pick) = self.parts.show(ui, area, self.browser.rect(), source, self.session.libraries(), self.session.project()) {
             match pick {
                 crate::parts_browser::Pick::Filters => {
-                    self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences));
+                    self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences.clone()));
                 }
                 crate::parts_browser::Pick::Place(placement) => self.begin_template(placement),
                 crate::parts_browser::Pick::Unit { definition, component, unit, value } => {

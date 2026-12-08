@@ -54,6 +54,11 @@ impl State {
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()
     }
+    /// Collapse Preview as its panel header does, so tests can start from a collapsed pane.
+    #[cfg(test)]
+    pub(crate) fn collapse_preview(&mut self) {
+        self.preview_collapsed = true;
+    }
     /// Whether `item`, listed under `source` in the Browser tree, is the selected identity of a
     /// source view (not a project pin view), whatever revision is previewed.
     fn tree_selects(&self, source: &str, item: &Key) -> bool {
@@ -64,6 +69,30 @@ impl State {
     /// Source capability belongs to the selected registration, independently of its display name.
     pub(crate) fn source_id(&self) -> Option<&str> {
         self.source.as_deref()
+    }
+    /// Show `key` from `source` in Browse, as choosing it in the item list does: the list shows
+    /// its kind with no search and a narrow pane shows Preview, expanded if it was collapsed.
+    /// Without a key, nothing is selected and a collapsed Preview stays collapsed; without a
+    /// source, the current source stays. A project-pin view and an open Updates review give way
+    /// to the sources, so the result is visible at once.
+    pub(crate) fn show_item(&mut self, source: Option<String>, key: Option<Key>) {
+        self.project = None;
+        self.project_library = None;
+        self.part_document = None;
+        self.adoption = None;
+        if source.is_some() {
+            self.source = source;
+        }
+        if let Some(key) = &key {
+            self.kind = kind_index(key.kind);
+            self.query.clear();
+            self.compact = 2;
+            self.preview_collapsed = false;
+        } else {
+            self.compact = 1;
+        }
+        self.selected = key;
+        self.sync_preview();
     }
     /// Selection changes clear usage results and reset both independent cameras exactly once,
     /// including when a command selects an item and configures its camera in the same request.
@@ -167,13 +196,20 @@ impl PcbApp {
     }
     /// Open Library through the normal pane/window ownership path without requiring a project.
     pub(super) fn place_library_workspace(&mut self, ctx: &egui::Context, placement: Placement) -> Result<(), String> {
+        self.place_library_view(ctx, self.views.active.id(), placement).map(|_| ())
+    }
+    /// Show Parts Library in `source`, beside it or in a new window, as the workspace picker
+    /// does, and return the pane that shows it. The pane becomes active when it is in the bound
+    /// window; documents shown in other panes stay open and unchanged.
+    pub(crate) fn place_library_view(&mut self, ctx: &egui::Context, source: ViewId, placement: Placement) -> Result<ViewId, String> {
         if placement == Placement::Window && crate::IN_BROWSER {
             return Err("Native windows are unavailable in the browser.".into());
         }
-        let source = self.views.active.id();
+        // The pane stays in the window that shows `source`, which is not always the bound one.
+        let owner = self.views.owner(source).ok_or("Unknown view ID")?;
         let (view, host) = match placement {
-            Placement::Here => (source, self.views.host),
-            Placement::Beside => (self.views.open_beside(source).ok_or("Could not create a Library pane")?, self.views.host),
+            Placement::Here => (source, owner),
+            Placement::Beside => (self.views.open_beside(source).ok_or("Could not create a Library pane")?, owner),
             Placement::Window => {
                 let host = self.views.open_window(source).ok_or("Could not create a Library window")?;
                 (self.views.hosts[&host].focused, host)
@@ -193,7 +229,7 @@ impl PcbApp {
         }
         ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
         self.repaint_editors(ctx);
-        Ok(())
+        Ok(view)
     }
     /// Share the project File menu and title while the catalog retains its own canvas input.
     /// Opening Home or a dialog in another window asks that window to take focus.
@@ -286,6 +322,9 @@ impl PcbApp {
         let source = self.views.active.library.as_ref().and_then(|s| s.source.as_deref());
         let project = self.views.active.library.as_ref().and_then(|s| s.project);
         let idle = !self.library_sources.busy() && !self.library_mutation_busy();
+        let can_import_model = idle && !crate::IN_BROWSER && !self.writable_libraries().is_empty();
+        // An unconfirmed import turns the tool into its explicit verify action.
+        let verify_model = self.library_editors.publisher.unconfirmed() == Some(0);
         // A source tool that cannot act names why in its tooltip and accessible name.
         let [refresh, relocate, remove, delete] =
             [Action::Refresh, Action::Relocate, Action::Remove, Action::Delete].map(|action| self.source_action_refusal(action, source));
@@ -297,7 +336,7 @@ impl PcbApp {
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Add),
                 "Add library",
                 "Add library",
-                idle && self.library_sources.can_add(&self.session),
+                idle && self.library_sources.can_add(),
             ),
             (
                 Action::Refresh,
@@ -412,6 +451,12 @@ impl PcbApp {
                                 ("Symbol", ToolIcon::Symbol, "New symbol", true),
                                 ("Footprint", ToolIcon::Footprint, "New footprint", true),
                                 ("Generic part", ToolIcon::Bom, "New generic part", true),
+                                (
+                                    "3D model",
+                                    ToolIcon::Shared("box"),
+                                    if verify_model { "Verify unconfirmed 3D model import" } else { "Import 3D model…" },
+                                    can_import_model,
+                                ),
                             ],
                         ),
                         (
@@ -489,7 +534,7 @@ impl PcbApp {
             self.library_editors.notice = None;
         }
         if let Some(folder) = acquisition {
-            self.message = self.acquire_library(ui.ctx(), None, folder).err();
+            self.message = self.acquire_library(ui.ctx(), None, folder, None).err();
         }
         // Tools are addressed by (group, index within the group) as listed above.
         if authoring_action == Some((2, 0)) {
@@ -497,13 +542,17 @@ impl PcbApp {
         }
         if let Some(action) = authoring_action {
             match action {
-                (0, 0) => self.message = self.library_source_action(ui.ctx(), Action::NewLibrary, None).err(),
+                (0, 0) => self.message = self.library_source_action(ui.ctx(), Action::NewLibrary, None, None).err(),
                 (0, kind @ (1 | 2)) => self.new_library_item(if kind == 1 {
                     pcbcraft_engine::authoring::Kind::Symbol
                 } else {
                     pcbcraft_engine::authoring::Kind::Footprint
                 }),
                 (0, 3) => self.message = self.new_part_document(ui.ctx(), None).map(|_| ()).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                (0, 4) if self.library_editors.publisher.unconfirmed() == Some(0) => self.message = self.verify_model_import(ui.ctx()).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                (0, 4) => self.message = self.pick_model_import(ui.ctx()).err(),
                 (1, copy @ (0 | 1)) => self.message = self.edit_catalog_selection(ui.ctx(), copy == 1).err(),
                 (1, tool @ (2..=4)) => {
                     // Each tool deletes only its own kind, even if its enabled state were wrong.
@@ -536,7 +585,7 @@ impl PcbApp {
         }
         if let Some(action) = action {
             let source = self.views.active.library.as_ref().and_then(|s| s.source.clone());
-            self.message = self.library_source_action(ui.ctx(), action, source).err();
+            self.message = self.library_source_action(ui.ctx(), action, source, None).err();
         }
     }
     /// Why a Sources tool cannot act on the selected source, or `None` when it can. The ribbon
@@ -672,7 +721,14 @@ impl PcbApp {
     }
 
     /// Execute a source action after the presentation pass, with availability checked again.
-    fn library_source_action(&mut self, ctx: &egui::Context, action: Action, source: Option<String>) -> Result<(), String> {
+    /// `path` names the folder for Add and Relocate instead of opening the picker.
+    fn library_source_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: Action,
+        source: Option<String>,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
         use crate::editor_windows::ViewAction;
         if matches!(action, Action::Add | Action::Refresh | Action::Relocate | Action::Remove | Action::Delete) {
             if self.library_mutation_busy() || self.library_sources.installing() {
@@ -704,6 +760,7 @@ impl PcbApp {
                 self.dialog = Dialog::NewLibrary(Default::default());
                 Ok(())
             }
+            Action::Add if path.is_some() => self.acquire_library(ctx, None, true, path),
             Action::Add => {
                 self.dialog = Dialog::AddLibrary(None);
                 Ok(())
@@ -747,7 +804,7 @@ impl PcbApp {
                     #[cfg(target_arch = "wasm32")]
                     let _ = registration;
                     // Relocate looks for the existing library, so an empty folder is not offered for creation.
-                    self.library_sources.pick_folder(source, ctx, self.session.libraries().generation(), false)
+                    self.library_sources.pick_folder(source, ctx, self.session.libraries().generation(), false, path)
                 } else {
                     Ok(())
                 }
@@ -828,9 +885,21 @@ impl PcbApp {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| self.views.view(view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.clone()));
+            let path = params["path"].as_str().map(std::path::PathBuf::from);
+            if path.is_some() && !matches!(action, Action::NewLibrary | Action::Add | Action::Relocate) {
+                return Err("path applies only to new, add and relocate".into());
+            }
+            if ["name", "library_id", "license"].iter().any(|field| params.get(*field).is_some())
+                && !(path.is_some() && matches!(action, Action::NewLibrary))
+            {
+                return Err("name, library_id and license apply only to new with a path".into());
+            }
             self.bind_editor_host(host);
             self.activate_editor(ctx, view);
-            let result = self.library_source_action(ctx, action, source);
+            let result = match path {
+                Some(path) if matches!(action, Action::NewLibrary) => self.create_native_library_at(ctx, path, params),
+                path => self.library_source_action(ctx, action, source, path),
+            };
             self.bind_editor_host(self.views.main);
             return result;
         }
@@ -1051,7 +1120,7 @@ impl PcbApp {
                         state.part_document = None;
                     }
                     if open {
-                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts")] {
+                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts"), (5, "3D models")] {
                             if counts[kind] == 0 {
                                 continue;
                             }
@@ -1541,7 +1610,8 @@ fn kind_slug(kind: usize) -> (&'static str, ToolIcon) {
         1 => ("symbol", ToolIcon::Symbol),
         2 => ("footprint", ToolIcon::Footprint),
         3 => ("part", ToolIcon::Bom),
-        _ => ("orderable", ToolIcon::Shared("library")),
+        4 => ("orderable", ToolIcon::Shared("library")),
+        _ => ("model", ToolIcon::Shared("box")),
     }
 }
 
@@ -1552,7 +1622,8 @@ fn kind_index(kind: Kind) -> usize {
         Kind::Footprint => 2,
         Kind::Part => 3,
         Kind::ManufacturerPart => 4,
-        Kind::Category | Kind::Model => 0,
+        Kind::Model => 5,
+        Kind::Category => 0,
     }
 }
 /// User-facing names follow #315 without renaming persisted records or commands.
@@ -1580,7 +1651,7 @@ struct TreeRow {
 #[derive(Clone, Debug, Default)]
 struct TreeCache {
     identity: Option<Arc<()>>,
-    counts: BTreeMap<String, [usize; 5]>,
+    counts: BTreeMap<String, [usize; 6]>,
     rows: BTreeMap<(String, usize), Arc<[TreeRow]>>,
 }
 impl TreeCache {
@@ -1592,7 +1663,7 @@ impl TreeCache {
         }
     }
     /// Identity counts per kind for `source`, as [`latest_counts`] computes them.
-    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 5] {
+    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 6] {
         self.sync(catalog);
         *self.counts.entry(source.to_owned()).or_insert_with(|| latest_counts(catalog.source_items(source)))
     }
@@ -1619,9 +1690,9 @@ impl TreeCache {
 const TREE_ITEM_LIMIT: usize = 500;
 
 /// How many identities of each kind `items` holds, counting each identity once whatever its
-/// revisions, indexed like [`kind_index`] (index 0 collects categories and models).
-fn latest_counts(items: &[Item]) -> [usize; 5] {
-    let mut counts = [0; 5];
+/// revisions, indexed like [`kind_index`] (index 0 collects categories).
+fn latest_counts(items: &[Item]) -> [usize; 6] {
+    let mut counts = [0; 6];
     for item in latest_items(items) {
         counts[kind_index(item.key.kind)] += 1;
     }
