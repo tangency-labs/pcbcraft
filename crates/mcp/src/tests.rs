@@ -1546,6 +1546,7 @@ fn library_check_is_read_only_and_matches_engine_report() {
         part.packages.insert(
             "header".into(),
             Package {
+                model: None,
                 name: "Header".into(),
                 footprint: reference("header-1x02-254", 3),
                 mapping: [("1".into(), vec!["1".into()])].into(),
@@ -4172,4 +4173,214 @@ fn land_pattern_deviation_check_is_shared_by_headless_read_only_and_live_mcp() {
     // Invalid parameters are refused cleanly over MCP.
     let bad = call(&mut reader_server, "execute", json!({"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": {"input": chip_input}}));
     assert_eq!(bad["isError"], true);
+}
+
+/// `describe_commands` returns descriptors in the requested order with the same metadata as
+/// `list_commands`, handles duplicates and missing/window IDs per entry without failing valid
+/// entries, and matches `describe_command` for every entry.
+#[test]
+fn describe_commands_batches_headless_descriptors_errors_and_metadata() {
+    use pcbcraft_engine::{kicad_import::IMPORT, library::check::CHECK};
+
+    let mut s = server();
+    let init = rpc(&mut s, "initialize", json!({"protocolVersion": crate::PROTOCOL_VERSION}));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("describe_commands"), "{init}");
+    let tool = tool_definitions().into_iter().find(|tool| tool["name"] == "describe_commands").unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["inputSchema"]["required"], json!(["commands"]));
+    assert_eq!(tool["inputSchema"]["properties"]["commands"]["minItems"], 1);
+    assert_eq!(tool["inputSchema"]["properties"]["commands"]["maxItems"], crate::MAX_DESCRIBE_COMMANDS);
+
+    let listed = call(&mut s, "list_commands", json!({}));
+    let mut expected_meta = listed["structuredContent"].clone();
+    expected_meta.as_object_mut().unwrap().remove("commands");
+
+    let ids = ["edit.redo", "project.new", IMPORT, CHECK, "edit.redo", "view.fit", "schematic.nothing", "", "schematic.nothing"];
+    let batched = call(&mut s, "describe_commands", json!({"commands": ids}));
+    assert_ne!(batched["isError"], true, "{batched}");
+    let entries = body(&batched);
+    assert_eq!(batched["structuredContent"]["commands"], entries);
+    let about: Value = serde_json::from_str(batched["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(about, expected_meta);
+    let mut structured_meta = batched["structuredContent"].clone();
+    structured_meta.as_object_mut().unwrap().remove("commands");
+    assert_eq!(structured_meta, expected_meta);
+
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), ids.len());
+    for (id, entry) in ids.iter().zip(entries) {
+        let single = call(&mut s, "describe_command", json!({"command": id}));
+        if single["isError"] == true {
+            assert_eq!(entry, &json!({"id": id, "error": single["structuredContent"]["error"]}), "id {id}");
+        } else {
+            assert_eq!(entry, &body(&single), "id {id}");
+        }
+    }
+    assert_eq!(entries[5]["error"]["code"], "needs_live_editor");
+    assert_eq!(entries[6]["error"]["code"], "unknown_command");
+    assert_eq!(entries[7]["error"]["code"], "unknown_command");
+    assert_eq!(entries[0], entries[4], "duplicates preserve the full descriptor in order");
+    assert_eq!(entries[6], entries[8], "duplicate errors stay aligned in order");
+}
+
+/// `describe_commands` enforces its non-empty bounded string-array input at both JSON-RPC and
+/// direct `call_tool` boundaries, fetches the catalog exactly once per call, and classifies
+/// headless-only vs unknown IDs cleanly on a live backend without adding a session scope.
+#[test]
+fn describe_commands_validates_bounds_and_fetches_catalog_once() {
+    use pcbcraft_engine::{kicad_import::IMPORT, library::check::CHECK};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingLiveBackend {
+        fetches: Arc<AtomicUsize>,
+        fail: bool,
+    }
+    impl crate::Backend for CountingLiveBackend {
+        fn call(&mut self, method: &str, _: Value) -> Result<Value, crate::Failure> {
+            assert_eq!(method, "engine.commands");
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(crate::Failure::new(pcbcraft_engine::error_codes::ErrorCode::NoReply, "lost connection"));
+            }
+            Ok(json!([
+                {"id": "project.new", "title": "New Project", "summary": "Create a project.", "params": {"type": "object"}},
+                {"id": "view.fit", "title": "Fit", "summary": "Fit the active view.", "params": {"type": "object"}, "scope": "window"},
+            ]))
+        }
+        fn has_live_editor(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "a counting live fixture".into()
+        }
+    }
+
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let mut s = Server::new(Box::new(CountingLiveBackend { fetches: Arc::clone(&fetches), fail: false }));
+
+    let too_many: Vec<&str> = vec!["project.new"; crate::MAX_DESCRIBE_COMMANDS + 1];
+    for bad in [
+        json!({}),
+        json!({"commands": ["project.new"], "extra": true}),
+        json!({"commands": "project.new"}),
+        json!({"commands": Value::Null}),
+        json!({"commands": []}),
+        json!({"commands": ["project.new", 7]}),
+        json!({"commands": [Value::Null]}),
+        json!({"commands": too_many}),
+    ] {
+        let reply = rpc(&mut s, "tools/call", json!({"name": "describe_commands", "arguments": bad}));
+        assert_eq!(reply["error"]["code"], -32602, "{bad} -> {reply}");
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 0, "invalid arguments never fetch the catalog");
+
+    let mut direct = CountingLiveBackend { fetches: Arc::clone(&fetches), fail: false };
+    for bad in [json!({}), json!({"commands": []}), json!({"commands": [1]}), json!({"commands": too_many})] {
+        let refused = crate::call_tool(&mut direct, "describe_commands", &bad);
+        assert_eq!(refused["isError"], true, "{bad} -> {refused}");
+        assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params", "{bad} -> {refused}");
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 0, "direct call_tool validation runs before catalog fetch");
+
+    let ids = ["view.fit", "project.new", "view.fit", IMPORT, CHECK, "view.no_such_command"];
+    let batched = call(&mut s, "describe_commands", json!({"commands": ids}));
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "catalog must be fetched exactly once per describe_commands call");
+    assert_ne!(batched["isError"], true, "{batched}");
+    let entries = body(&batched);
+    assert_eq!(batched["structuredContent"]["commands"], entries);
+    let about: Value = serde_json::from_str(batched["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert!(about.get("scope").is_none(), "unscoped live backend omits scope: {about}");
+    assert!(batched["structuredContent"].get("scope").is_none());
+    assert_eq!(about["command_api_version"], 1);
+    assert!(about["catalog_revision"].as_str().is_some_and(|rev| rev.len() == 64), "{about}");
+
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), ids.len());
+    assert_eq!(entries[0]["id"], "view.fit");
+    assert_eq!(entries[1]["id"], "project.new");
+    assert_eq!(entries[2], entries[0]);
+    assert_eq!(entries[3]["id"], IMPORT);
+    assert_eq!(entries[3]["error"]["code"], "unavailable");
+    assert!(entries[3]["error"]["message"].as_str().unwrap().contains("headless"), "{entries:?}");
+    assert_eq!(entries[4]["id"], CHECK);
+    assert_eq!(entries[4]["error"]["code"], "unavailable");
+    assert!(entries[4]["error"]["message"].as_str().unwrap().contains("Parts Library"), "{entries:?}");
+    assert_eq!(entries[5]["id"], "view.no_such_command");
+    assert_eq!(entries[5]["error"]["code"], "unknown_command");
+
+    for (id, entry) in ids.iter().zip(entries) {
+        let single = call(&mut s, "describe_command", json!({"command": id}));
+        if single["isError"] == true {
+            assert_eq!(entry, &json!({"id": id, "error": single["structuredContent"]["error"]}), "id {id}");
+        } else {
+            assert_eq!(entry, &body(&single), "id {id}");
+        }
+    }
+
+    let at_limit: Vec<&str> = vec!["project.new"; crate::MAX_DESCRIBE_COMMANDS];
+    let before_limit = fetches.load(Ordering::SeqCst);
+    let max_ok = call(&mut s, "describe_commands", json!({"commands": at_limit}));
+    assert_ne!(max_ok["isError"], true, "{max_ok}");
+    assert_eq!(body(&max_ok).as_array().unwrap().len(), crate::MAX_DESCRIBE_COMMANDS);
+    assert_eq!(fetches.load(Ordering::SeqCst), before_limit + 1);
+
+    let mut failing = Server::new(Box::new(CountingLiveBackend { fetches: Arc::new(AtomicUsize::new(0)), fail: true }));
+    let failed = call(&mut failing, "describe_commands", json!({"commands": ["project.new"]}));
+    assert_eq!(failed["isError"], true);
+    assert_eq!(failed["structuredContent"]["error"]["code"], "no_reply");
+}
+
+/// Read-only sessions mark refused commands with `"allowed": false` in `describe_commands`,
+/// leave admitted commands unmarked, include host-offered `file.save`/`file.save_as`, and keep
+/// exact parity with `describe_command` and `list_commands`.
+#[test]
+fn describe_commands_marks_read_only_refusals_and_matches_describe_command() {
+    use pcbcraft_engine::{REFILL_ZONES, SessionScope, persistence::Encoding};
+
+    let read = "project.export_netlist";
+    for scope in [SessionScope::ReadOnly, SessionScope::Edit] {
+        let mut editor = Session::default();
+        editor.apply("project.new", &json!({"name": "Batch scope fixture"})).unwrap();
+        let snapshot = editor.snapshot();
+        let save = crate::Save::new(|project| {
+            Ok(crate::SavedProject { snapshot: project, path: std::env::temp_dir().join("saved.pc"), encoding: Encoding::Zip })
+        });
+        let save_as = crate::SaveAs::new(|_, _, _| Ok(()));
+        let mut s = Server::new(Box::new(Headless::with_scope(scope, snapshot).with_save(save).with_save_as(save_as)));
+        let refused = scope == SessionScope::ReadOnly;
+
+        let ids = [REFILL_ZONES, read, crate::SAVE, crate::SAVE_AS, "view.fit", "schematic.nothing", REFILL_ZONES];
+        let batched = call(&mut s, "describe_commands", json!({"commands": ids}));
+        assert_ne!(batched["isError"], true, "{batched}");
+        assert_eq!(batched["structuredContent"]["scope"], scope.as_str());
+        let about: Value = serde_json::from_str(batched["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(about["scope"], scope.as_str());
+
+        let listed = call(&mut s, "list_commands", json!({"detail": false}));
+        assert_eq!(about["catalog_revision"], listed["structuredContent"]["catalog_revision"]);
+
+        let entries = body(&batched);
+        assert_eq!(batched["structuredContent"]["commands"], entries);
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), ids.len());
+        assert_eq!(entries[0].get("allowed"), refused.then_some(&json!(false)));
+        assert!(entries[1].get("allowed").is_none());
+        assert_eq!(entries[2].get("allowed"), refused.then_some(&json!(false)));
+        assert_eq!(entries[3].get("allowed"), refused.then_some(&json!(false)));
+        assert_eq!(entries[4]["error"]["code"], "needs_live_editor");
+        assert_eq!(entries[5]["error"]["code"], "unknown_command");
+        assert_eq!(entries[6], entries[0]);
+
+        for (id, entry) in ids.iter().zip(entries) {
+            let single = call(&mut s, "describe_command", json!({"command": id}));
+            if single["isError"] == true {
+                assert_eq!(entry, &json!({"id": id, "error": single["structuredContent"]["error"]}), "scope {scope:?} id {id}");
+            } else {
+                assert_eq!(entry, &body(&single), "scope {scope:?} id {id}");
+            }
+        }
+    }
 }

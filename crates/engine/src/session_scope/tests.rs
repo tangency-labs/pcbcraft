@@ -57,6 +57,7 @@ fn publication_requests() -> (Value, Value) {
         part.packages.insert(
             "header".into(),
             Package {
+                model: None,
                 name: "Header".into(),
                 footprint: reference("header-1x02-254", 3),
                 mapping: [("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])].into(),
