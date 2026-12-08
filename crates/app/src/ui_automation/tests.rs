@@ -6,6 +6,8 @@ use egui_kittest::{Harness, kittest::Queryable};
 mod native;
 #[cfg(target_os = "linux")]
 mod native_detached;
+#[cfg(not(target_arch = "wasm32"))]
+mod reference_cold;
 mod screenshot;
 mod window_size;
 
@@ -1564,6 +1566,143 @@ fn named_browser_row_zooms_to_its_symbol() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// A selected straight track can be checked and located through named controls. Removing
+/// derived pours at the same revision disables the old finding and yields unavailable evidence.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
+    use pcbcraft_engine::{
+        ADD_TRACKS, REFILL_ZONES, UNFILL_ZONES,
+        board::{reference_check::CHECK, zones::SET_ZONE},
+        persistence::encode_documents,
+    };
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let inspected = h.state().session.inspect();
+    let board = inspected["project"]["boards"][0]["id"].clone();
+    let front = inspected["project"]["boards"][0]["zones"][0]["layer"].clone();
+    let net = inspected["project"]["boards"][0]["zones"][0]["net"].clone();
+    let setup = inspected["project"]["board"]["setup"].clone();
+    let back = setup["stackup"]["strata"].as_array().unwrap().last().unwrap()["layer"].clone();
+    let execute = |h: &mut Harness<'_, PcbApp>, id, mut params: Value| {
+        if !matches!(id, REFILL_ZONES | UNFILL_ZONES) {
+            params["expected_revision"] = json!(h.state().session.revision());
+        }
+        h.state_mut().session.execute(id, &params).unwrap()
+    };
+    // Shrink only the front zone; leave the back track clear of board edges and pads.
+    let zone = inspected["project"]["boards"][0]["zones"][0]["id"].clone();
+    let points = [[0, -4000000], [14000000, -4000000], [14000000, 6000000], [0, 6000000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    execute(&mut h, SET_ZONE, json!({"board":board,"zone":zone,"points":points}));
+    execute(
+        &mut h,
+        ADD_TRACKS,
+        json!({"board":board,"layer":back,"width_nm":250000,"points":[{"x_nm":-3000000,"y_nm":-2000000},{"x_nm":3000000,"y_nm":-2000000}]}),
+    );
+    execute(&mut h, REFILL_ZONES, json!({"board":board}));
+    let track: uuid::Uuid = serde_json::from_value(h.state().session.inspect()["project"]["boards"][0]["tracks"][0]["id"].clone()).unwrap();
+    let request = json!({"board":board,"track":track,"references":{"above":{"layer":front,"net":net}}});
+    let report = execute(&mut h, CHECK, request.clone());
+    assert!(report["reference_copper"].get("profile").is_none());
+    let geometry = &report["reference_copper"]["references"][0]["geometry"];
+    assert_eq!(geometry["state"], "uncovered", "{report}");
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().views.active.board.tracks.selected = [track].into();
+    h.state_mut().views.active.board.set_layer(front.as_str().unwrap(), false, Some(false));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:Reference copper");
+    click_handle(&mut h, "reference_copper:layer");
+    click_handle(&mut h, &format!("reference_copper:layer:{}", front.as_str().unwrap()));
+    click_handle(&mut h, "reference_copper:net");
+    click_handle(&mut h, &format!("reference_copper:net:{}", net.as_str().unwrap()));
+    click_handle(&mut h, "reference_copper:check");
+    let locate = format!("reference_copper:locate:{}:0", front.as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err() {
+        assert!(Instant::now() < deadline, "Reference result did not expose gap location");
+        tick(&mut h);
+        std::thread::yield_now();
+    }
+    click_handle(&mut h, &locate);
+    let state = h.state();
+    let target = state.views.active.board.target.unwrap();
+    let selection = Some(crate::board_reference_check::Selection::Track { id: track, layer: serde_json::from_value(back).unwrap() });
+    let region = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
+    assert_eq!(json!(region.layer), front);
+    assert!(!state.views.active.board.hidden_layers.contains(front.as_str().unwrap()));
+    assert!(region.bounds_nm[0] < region.bounds_nm[2]);
+    let camera = &state.views.active.camera;
+    assert!(camera.shows(crate::board_canvas::reference_range_rect(camera, egui::Rect::ZERO, region.bounds_nm)));
+    assert_eq!(state.views.active.board.tracks.selected, [track].into());
+
+    assert_eq!(json!(region.bounds_nm), geometry["findings"][0]["bounds_nm"]);
+    assert_eq!(state.session.revision(), revision);
+    assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before);
+    execute(&mut h, UNFILL_ZONES, json!({"board":board}));
+    let state = h.state();
+    assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    let unfilled = execute(&mut h, CHECK, request.clone());
+    assert_eq!(unfilled["reference_copper"]["references"][0]["status"], "unavailable");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Repair the authored zone, not the requirement or the track. The next named click
+    // reuses the visible layer/net selection instead of asking for input again.
+    let repaired =
+        [[-6000000, -4000000], [14000000, -4000000], [14000000, 6000000], [-6000000, 6000000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    execute(&mut h, SET_ZONE, json!({"board":board,"zone":zone,"points":repaired}));
+    execute(&mut h, REFILL_ZONES, json!({"board":board}));
+    h.run();
+    let result = execute(&mut h, CHECK, request);
+    assert_eq!(result["reference_copper"]["references"][0]["geometry"]["state"], "covered", "{result}");
+    click_handle(&mut h, "reference_copper:check");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().views.active.board.reference_check.pending() {
+        assert!(Instant::now() < deadline, "Reference repair check did not finish");
+        tick(&mut h);
+        std::thread::yield_now();
+    }
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    h.get_by_label("Manual comparison — no schematic rule checked.");
+    h.get_by_label("Zone fill only. Finished openings and return connections are not checked.");
+    h.get_by_label("Retained zone fill spans the whole projection.");
+    let group = &result["reference_copper"]["references"][0]["geometry"]["matching"][0];
+    let id = group["component"]["copper"].as_u64().unwrap_or_else(|| panic!("expected a copper group: {group}"));
+    let section = format!("reference_copper:matching:{}", front.as_str().unwrap());
+    let witness = format!("{section}:copper:{id}");
+    click_handle(&mut h, &section);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command(&mut h, "ui.at", json!({"window":0,"handle":witness})).is_err() {
+        assert!(Instant::now() < deadline, "Matching witness did not appear");
+        tick(&mut h);
+    }
+    h.get_by_label("Copper groups include modeled pad, track, via or arc copper.");
+    assert!(h.query_by_label("Zone-only groups have no modeled pad, track, via or arc copper.").is_none());
+    h.get_by_label("Finished connectivity is not verified.");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, &format!("Show copper group {id} overlap"));
+    click_handle(&mut h, &witness);
+    let state = h.state();
+    let marker = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
+    assert_eq!(marker.marker, crate::board_reference_check::Marker::MaterialWitness);
+    assert_eq!(json!(marker.bounds_nm), group["bounds_nm"]);
+    assert_eq!(json!(marker.zone), group["zone"]);
+    let board_view = state.session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(marker.frame_bounds_nm(board_view), marker.bounds_nm);
+    assert_eq!(state.views.active.board.tracks.selected, [track].into());
+    let before_unfill = encode_documents(state.session.snapshot().unwrap()).unwrap();
+    execute(&mut h, UNFILL_ZONES, json!({"board":board}));
+    let state = h.state();
+    assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
+    assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before_unfill);
+}
+
 /// Folding a Browser group only changes visibility, while its named child uses normal selection.
 #[test]
 fn named_browser_rows_follow_folding_and_select_the_same_symbol() {
@@ -3007,6 +3146,112 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     assert!(h.state().automation.job.is_none());
     click_handle(&mut h, "catalog:cancel");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Home's recovery entry and the startup recovery modal expose stable targets for listing,
+/// confirmation, discard, pagination and recovery without duplicate row handles.
+#[test]
+fn named_recovery_controls_list_discard_paginate_and_recover() {
+    use pcbcraft_engine::{Session, persistence::encode_documents};
+    use pcbcraft_storage::recovery::{EditJournal, new_entry_id};
+
+    let store = tempfile::tempdir().unwrap();
+    let make_entry = |name: &str| {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name": name})).unwrap();
+        let project = session.snapshot().unwrap();
+        let id = new_entry_id(&project);
+        drop(EditJournal::create(store.path(), &id, encode_documents(project).unwrap()).unwrap());
+        id
+    };
+    let wait_recovery = |h: &mut Harness<'_, PcbApp>| {
+        while h.state().recovery.busy() {
+            h.state_mut().recovery.wait_for_job();
+            h.run();
+        }
+    };
+
+    let first_id = make_entry("First recovered");
+    let second_id = make_entry("Second recovered");
+
+    let mut h = ready();
+    h.state_mut().session.close_project();
+    h.state_mut().show_home();
+    h.state_mut().recovery.set_test_dir(store.path().to_owned());
+    h.run();
+
+    let home_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"home:recovery"})).unwrap();
+    let names: Vec<_> = home_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    assert_eq!(names, vec!["home:recovery"]);
+
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::Recovery));
+    assert_eq!(inspected_dialog(&h), json!({"kind": "recovery", "title": "Recover unsaved work", "window": 0, "dismiss": "startup_recovery:keep"}));
+
+    let dialog_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"startup_recovery:"})).unwrap();
+    let dialog_names: Vec<_> = dialog_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    for expected in [
+        format!("startup_recovery:entry:{first_id}:recover"),
+        format!("startup_recovery:entry:{first_id}:discard"),
+        format!("startup_recovery:entry:{second_id}:recover"),
+        format!("startup_recovery:entry:{second_id}:discard"),
+        "startup_recovery:refresh".into(),
+        "startup_recovery:keep".into(),
+    ] {
+        assert!(dialog_names.contains(&expected.as_str()), "missing {expected} in {dialog_names:?}");
+    }
+
+    click_handle(&mut h, &format!("startup_recovery:entry:{second_id}:discard"));
+    assert_eq!(
+        inspected_dialog(&h),
+        json!({"kind": "recovery", "title": "Recover unsaved work", "window": 0, "dismiss": "startup_recovery:confirm_back"})
+    );
+    let confirm_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"startup_recovery:confirm_"})).unwrap();
+    let confirm_names: Vec<_> = confirm_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    assert!(confirm_names.contains(&"startup_recovery:confirm_discard"));
+    assert!(confirm_names.contains(&"startup_recovery:confirm_back"));
+
+    click_handle(&mut h, "startup_recovery:confirm_back");
+    assert!(store.path().join(format!("{second_id}.pc")).is_file());
+
+    click_handle(&mut h, &format!("startup_recovery:entry:{second_id}:discard"));
+    click_handle(&mut h, "startup_recovery:confirm_discard");
+    wait_recovery(&mut h);
+    assert!(!store.path().join(format!("{second_id}.pc")).exists());
+    assert!(store.path().join(format!("{first_id}.pc")).is_file());
+
+    click_handle(&mut h, "startup_recovery:keep");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().home);
+
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    click_handle(&mut h, &format!("startup_recovery:entry:{first_id}:recover"));
+    wait_recovery(&mut h);
+    assert!(!h.state().home);
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().session.project().unwrap().name, "First recovered");
+    assert!(h.state().files.dirty(&h.state().session));
+    assert!(store.path().join(format!("{first_id}.pc")).is_file());
+
+    h.state_mut().session.close_project();
+    h.state_mut().show_home();
+    h.run();
+    for index in 0..6 {
+        make_entry(&format!("Extra {index}"));
+    }
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:previous"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:next");
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:next"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:previous");
+    click_handle(&mut h, "startup_recovery:refresh");
+    wait_recovery(&mut h);
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:previous"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:keep");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
 /// Each pane's navigation bar is reachable by name: Zoom in steps that view's camera through a
