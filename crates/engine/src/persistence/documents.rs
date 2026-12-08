@@ -1689,6 +1689,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    if !has_island_policy && setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
+        return Err(format!("board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later"));
+    }
     let relations = board
         .relations
         .as_deref()
@@ -3772,6 +3775,11 @@ impl BoardHeaderSteps {
                     ] {
                         if let Some(value) = value {
                             write!(bytes, ",\n      \"{field}\": {value}").map_err(io)?;
+                        }
+                    }
+                    for (field, mask) in [("front_solder_mask", &stackup.front_solder_mask), ("back_solder_mask", &stackup.back_solder_mask)] {
+                        if let Some(mask) = mask {
+                            write!(bytes, ",\n      \"{field}\": {}", serde_json::to_string(mask).map_err(|e| e.to_string())?).map_err(io)?;
                         }
                     }
                     bytes.write_all(b"\n    }\n  },\n").map_err(io)?;
