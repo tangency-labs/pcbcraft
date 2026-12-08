@@ -119,13 +119,30 @@ pub fn is_rtl_code(code: &str) -> bool {
 
 /// Resolve the preference to a catalog that the current font stack can display.
 pub fn resolve_preference(choice: LanguageChoice) -> &'static str {
+    resolve_choice(choice, resolve_system_language(), hebrew_font_available())
+}
+
+/// Resolve one preference against the detected system catalog and the Hebrew font availability.
+/// The font gate applies only to the Hebrew catalog: applying it before the detection discards a
+/// French system locale, and French is Latin script that the default stack already draws.
+fn resolve_choice(choice: LanguageChoice, detected: &'static str, hebrew_available: bool) -> &'static str {
     match choice {
         LanguageChoice::English => ENGLISH,
-        // French is Latin script, so it never depends on the Hebrew font fallback.
         LanguageChoice::French => FRENCH,
-        _ if !hebrew_font_available() => ENGLISH,
-        LanguageChoice::Hebrew => HEBREW,
-        LanguageChoice::System => resolve_system_language(),
+        LanguageChoice::Hebrew => {
+            if hebrew_available {
+                HEBREW
+            } else {
+                ENGLISH
+            }
+        }
+        LanguageChoice::System => {
+            if detected == HEBREW && !hebrew_available {
+                ENGLISH
+            } else {
+                detected
+            }
+        }
     }
 }
 
@@ -375,5 +392,19 @@ mod tests {
             assert_eq!(formatted, "Afficher les 12");
         }
         assert!(!is_rtl());
+    }
+
+    /// The Hebrew font gate belongs to the Hebrew catalog only. Applying it before the system
+    /// detection turned a French locale into English whenever the Hebrew font was unavailable.
+    #[test]
+    fn french_system_locale_survives_a_missing_hebrew_font() {
+        assert_eq!(resolve_choice(LanguageChoice::System, FRENCH, false), FRENCH);
+        assert_eq!(resolve_choice(LanguageChoice::System, FRENCH, true), FRENCH);
+        assert_eq!(resolve_choice(LanguageChoice::System, HEBREW, false), ENGLISH);
+        assert_eq!(resolve_choice(LanguageChoice::System, HEBREW, true), HEBREW);
+        assert_eq!(resolve_choice(LanguageChoice::System, ENGLISH, false), ENGLISH);
+        assert_eq!(resolve_choice(LanguageChoice::Hebrew, HEBREW, false), ENGLISH);
+        assert_eq!(resolve_choice(LanguageChoice::Hebrew, HEBREW, true), HEBREW);
+        assert_eq!(resolve_choice(LanguageChoice::French, FRENCH, false), FRENCH);
     }
 }
