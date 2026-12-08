@@ -222,6 +222,9 @@ pub(super) struct BoardState {
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
     pub(super) drc: crate::board_drc::Drc,
+    /// View-scoped, disposable geometry report and native worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) reference_check: crate::board_reference_check::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
@@ -893,6 +896,8 @@ impl EditorView {
         if self.board.drc.cancel() {
             self.cancel_board_pending_frame();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.board.reference_check.cancel();
         self.schematic.clipboard = crate::clipboard::State::default();
         self.board.clipboard = crate::board_clipboard::State::default();
         self.board.movement.cancel();
@@ -1052,11 +1057,15 @@ impl EditorView {
                 self.schematic.selection = Selection::default();
                 self.schematic.selected_hierarchy = None;
             }
-            let placed: std::collections::BTreeSet<_> =
-                self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
-            self.board.selection.retain(|id| placed.contains(id));
-            if self.board.reference.selected.as_ref().is_some_and(|id| !placed.contains(id)) {
-                self.board.reference = Default::default();
+            // A freshly bound view has neither selection. Do not enumerate the whole PCB
+            // just to prune an empty selection and reference.
+            if !self.board.selection.is_empty() || self.board.reference.selected.is_some() {
+                let placed: std::collections::BTreeSet<_> =
+                    self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
+                self.board.selection.retain(|id| placed.contains(id));
+                if self.board.reference.selected.as_ref().is_some_and(|id| !placed.contains(id)) {
+                    self.board.reference = Default::default();
+                }
             }
             let board = self.board.target.and_then(|target| project.board_view(target));
             if snapshot_changed

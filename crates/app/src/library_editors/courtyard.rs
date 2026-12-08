@@ -177,7 +177,7 @@ pub(super) fn paint_handles(
     area: Rect,
     can_insert: bool,
 ) {
-    let t = Tokens::get();
+    let t = Tokens::plain();
     if can_insert {
         for edge in 0..points.len() {
             let Some(mid) = courtyard::edge_midpoint(points, edge) else { continue };
@@ -202,7 +202,7 @@ pub(super) fn paint_handles(
 
 /// Paint a live preview while drawing a new closed courtyard outline point-by-point.
 pub(super) fn paint_draw_preview(painter: &Painter, points: &[Point], cursor: Point, camera: &crate::canvas_camera::Camera, area: Rect) {
-    let t = Tokens::get();
+    let t = Tokens::plain();
     let stroke = Stroke::new(1.5, t.icon_active_2);
     let mut screen_pts: Vec<Pos2> = points.iter().map(|p| camera.screen(*p, area)).collect();
     let cursor_pos = camera.screen(cursor, area);

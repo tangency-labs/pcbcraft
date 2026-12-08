@@ -1,7 +1,7 @@
 //! Craft catalog and property forms share the source manager's header, body and footer rhythm.
 use crate::{Tokens, fonts};
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use solidcraft_ui_kit::{self as kit, Container, Surface, Window};
+use solidcraft_ui_kit::{self as kit, Window};
 
 /// A shared explicit placement choice keeps compact and expanded catalogs in agreement.
 pub fn repeat_placement(ui: &mut Ui, repeat: &mut bool) -> egui::Response {
@@ -30,7 +30,7 @@ pub fn parts_form(ctx: &egui::Context, enabled: bool, active: bool, repeat: &mut
     let mut closed = false;
     let mut compact = false;
     let mut libraries = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         if !active {
             ui.disable();
         }
@@ -135,7 +135,7 @@ pub fn property_form_enabled(
     let id = egui::Id::unique(id);
     let window = Window::new(id, "settings", title).fields().actions(primary, "Cancel", None);
     let frame = kit::navigation_popup_frame().inner_margin(0);
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         ui.set_width(width.min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0)));
         let field_style = ui.style().clone();
         let result = window.content(
@@ -164,7 +164,7 @@ pub fn footprint_form(ctx: &egui::Context, enabled: bool, place: Option<bool>, a
     let id = egui::Id::unique("footprint_assignment");
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let mut closed = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         let width = 1160.0_f32.min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
         ui.set_width(width);
         let field_style = ui.style().clone();
@@ -229,6 +229,12 @@ pub(crate) fn form_header(ui: &mut Ui, title: &str) -> (Rect, bool) {
     (header, closed)
 }
 
+/// The modal identity of the settings form for `scope`. Each scope keeps its own remembered
+/// placement, so moving one settings dialog never moves another.
+fn settings_form_id(scope: &str) -> egui::Id {
+    egui::Id::unique("board_setup_form").with(scope)
+}
+
 /// Keep shared window actions fixed around a bounded page editor. Navigation, validation
 /// and page scrolling fit inside the body while the caller controls primary action availability.
 /// The footer buttons are live targets `{scope}:primary` and `{scope}:cancel`, beside their
@@ -250,7 +256,7 @@ pub fn settings_form_width(
     add: impl FnOnce(&mut Ui),
 ) -> FormAction {
     let t = Tokens::get();
-    let id = egui::Id::unique("board_setup_form");
+    let id = settings_form_id(scope);
     // The backing Area positions using its previous size. Schedule one settling frame when
     // viewport bounds or requested form width change, keeping transitions between forms centered.
     let width = width.max(0.);
@@ -266,7 +272,7 @@ pub fn settings_form_width(
     }
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let mut closed = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         let width = width.max(0.).min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
         ui.set_width(width);
         let field_style = ui.style().clone();
@@ -515,7 +521,7 @@ pub fn part_row(
                         ui.max_rect(),
                         text,
                         egui::FontId::proportional(t.font_body),
-                        if primary { t.text } else { t.text_dim },
+                        crate::theme::row_ink(selected, if primary { t.text } else { t.text_dim }),
                         false,
                     );
                 });
@@ -550,9 +556,11 @@ mod tests {
         let output = frame(vec2(760., 640.));
         assert_eq!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay, std::time::Duration::ZERO);
         let _ = frame(vec2(760., 640.));
-        let rect = egui::AreaState::load(&ctx, egui::Id::unique("board_setup_form")).unwrap().rect();
+        let rect = crate::movable_modal::card_rect(&ctx, settings_form_id("dialog:rules")).unwrap();
         assert!(rect.left() >= 0. && rect.right() <= 760., "{rect:?}");
         assert!((rect.center().x - 380.).abs() < 2., "{rect:?}");
+        // Placement belongs to the scope: another settings dialog has none of its own yet.
+        assert!(crate::movable_modal::card_rect(&ctx, settings_form_id("dialog:board_setup")).is_none());
     }
 
     /// Twenty thousand results still prepare only visible, single-line table rows.

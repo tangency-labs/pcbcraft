@@ -222,6 +222,8 @@ mod live {
         RemapRuntime,
         RemapToken,
         PartRecord,
+        /// Model record metadata, as `library.prepare_model_import` takes it.
+        ModelMetadata,
         PlacementFilter,
         PartReference,
         PartReferenceField,
@@ -239,11 +241,17 @@ mod live {
         Arrangement,
         /// An arrangement name: 1 to 80 characters on one line.
         Name,
+        /// Text of 1 to the given number of characters, such as a library manifest field.
+        Text(usize),
         /// Library search text may be empty to clear a filter.
         Query,
         Bool,
         /// Opaque sRGB #RRGGBB, or null to restore a physical-role default.
         Color,
+        /// A built-in or imported theme ID from inspection, or null for the plain palette.
+        ThemeId,
+        /// The text of a `solidcraft-theme/1` file within the toolkit's import size cap.
+        ThemeText,
         Choice(&'static [&'static str]),
         Integer {
             min: i64,
@@ -265,8 +273,10 @@ mod live {
         Object,
         /// A flat filename of up to 65,535 bytes, as allowed in a ZIP directory entry.
         ZipMember,
-        /// An absolute file system path of at most 4096 characters, the unit schema `maxLength` uses.
+        /// An absolute file system path of at most 4096 characters, as in the published schema.
         Path,
+        /// An absolute library folder path within the UTF-8 byte limit of saved registrations.
+        LibraryFolderPath,
     }
 
     impl Kind {
@@ -293,6 +303,7 @@ mod live {
                 Self::PartRecord => {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
                 }
+                Self::ModelMetadata => pcbcraft_engine::library::model_import::metadata_schema(),
                 Self::LibraryAction => {
                     let pad_groups = json!({
                         "type": "array",
@@ -315,6 +326,7 @@ mod live {
                                     "insert",
                                     "replace",
                                     "replace_many",
+                                    "resize_rectangle",
                                     "edit_pins",
                                     "delete",
                                     "transform",
@@ -374,7 +386,7 @@ mod live {
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -383,10 +395,14 @@ mod live {
                 Self::Object => json!({"type":"string","format":"uuid"}),
                 Self::ZipMember => json!({"type":"string","minLength":1,"maxLength":65_535}),
                 Self::Path => json!({"type":"string","minLength":1,"maxLength":4096}),
+                Self::LibraryFolderPath => json!({"type":"string","minLength":1,"maxLength":crate::native_sources::MAX_PATH_BYTES}),
                 Self::Query => json!({"type":"string","maxLength":512}),
                 Self::Name => json!({"type": "string", "minLength": 1, "maxLength": 80}),
+                Self::Text(max) => json!({"type": "string", "minLength": 1, "maxLength": max}),
                 Self::Bool => json!({"type": "boolean"}),
                 Self::Color => json!({"oneOf":[{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},{"type":"null"}]}),
+                Self::ThemeId => json!({"oneOf":[{"type":"string","minLength":1,"maxLength":128},{"type":"null"}]}),
+                Self::ThemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::theme::theme_files::MAX_BYTES}),
                 Self::Choice(values) => json!({"type": "string", "enum": values}),
                 Self::Integer { min, max, step } => json!({"type": "integer", "minimum": min, "maximum": max, "multipleOf": step}),
                 Self::Minutes => json!({"type": "integer", "enum": crate::preferences::INTERVAL_MINUTES}),
@@ -410,6 +426,7 @@ mod live {
         fn validate(self, value: &Value) -> Result<(), String> {
             let fits = match self {
                 Self::PlacementFilter => return crate::placement_filters::filter_from_value(value).map(|_| ()),
+                Self::ModelMetadata => return pcbcraft_engine::library::model_import::Metadata::parse(value).map(|_| ()),
                 Self::PinRemaps => return pcbcraft_engine::authoring::remap::decode(value).map(|_| ()),
                 Self::RemapRuntime => return pcbcraft_engine::authoring::remap::Scalar::Runtime.parse(value).map(|_| ()),
                 Self::RemapToken => return pcbcraft_engine::authoring::remap::Scalar::Token.parse(value).map(|_| ()),
@@ -418,9 +435,12 @@ mod live {
                         && items.iter().all(|item| item.as_u64().is_some_and(|id| id > 0))
                         && items.iter().filter_map(Value::as_u64).collect::<std::collections::BTreeSet<_>>().len() == items.len()
                 }),
+                // A package model is chosen in the form or set through `app.part_edit`; adding it to
+                // this field's published `oneOf` would be a breaking contract change.
                 Self::PartReferenceField => {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= 256)
-                        && serde_json::from_value::<pcbcraft_engine::part_authoring::ReferenceField>(value.clone()).is_ok()
+                        && serde_json::from_value::<pcbcraft_engine::part_authoring::ReferenceField>(value.clone())
+                            .is_ok_and(|field| !matches!(field, pcbcraft_engine::part_authoring::ReferenceField::Model { .. }))
                 }
                 Self::PartReference => {
                     serde_json::from_value::<pcbcraft_engine::library::parts::Reference>(value.clone()).is_ok_and(|r| r.validate().is_ok())
@@ -438,8 +458,11 @@ mod live {
                 }
                 Self::Query => value.as_str().is_some_and(|s| s.len() <= 512),
                 Self::Name => value.as_str().is_some(),
+                Self::Text(max) => value.as_str().is_some_and(|text| (1..=max).contains(&text.chars().count())),
                 Self::Bool => value.is_boolean(),
                 Self::Color => value.is_null() || value.as_str().is_some_and(|text| crate::board_appearance::parse_color(text).is_ok()),
+                Self::ThemeId => value.is_null() || value.as_str().is_some_and(|id| (1..=128).contains(&id.len())),
+                Self::ThemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::theme::theme_files::MAX_BYTES).contains(&text.len())),
                 Self::Choice(values) => value.as_str().is_some_and(|value| values.contains(&value)),
                 Self::Integer { min, max, step } => value.as_i64().is_some_and(|n| (min..=max).contains(&n) && n % step == 0),
                 Self::Minutes => interval_minutes(value).is_some(),
@@ -447,6 +470,9 @@ mod live {
                 Self::Object => value.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 64),
                 Self::ZipMember => value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 65_535),
                 Self::Path => value.as_str().is_some_and(|path| path.chars().count() <= 4096 && std::path::Path::new(path).is_absolute()),
+                Self::LibraryFolderPath => {
+                    value.as_str().is_some_and(|path| path.len() <= crate::native_sources::MAX_PATH_BYTES && std::path::Path::new(path).is_absolute())
+                }
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
                 Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
                 Self::Selection => Selection::parse(value).is_some(),
@@ -463,6 +489,7 @@ mod live {
                 Self::PartReference => "must contain an exact native library reference".into(),
                 Self::PartRecord => "must contain a bounded native part or manufacturer record".into(),
                 Self::PlacementFilter => "must contain valid bounded placement criteria".into(),
+                Self::ModelMetadata => "must contain valid model record metadata".into(),
                 Self::LibraryAction => "must be a bounded native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
@@ -473,10 +500,16 @@ mod live {
                 Self::Object => "must be an object UUID from project inspection".to_owned(),
                 Self::ZipMember => "must be the exact ZIP member name".to_owned(),
                 Self::Path => "must be an absolute path of at most 4096 characters".to_owned(),
+                Self::LibraryFolderPath => {
+                    format!("must be an absolute folder path of at most {} UTF-8 bytes", crate::native_sources::MAX_PATH_BYTES)
+                }
                 Self::Query => "must be library search text of at most 512 bytes".into(),
                 Self::Name => "must be a name".to_owned(),
+                Self::Text(max) => format!("must be 1 to {max} characters"),
                 Self::Bool => "must be true or false".to_owned(),
                 Self::Color => "must be #RRGGBB or null to restore the default".to_owned(),
+                Self::ThemeId => "must be a theme ID from inspect_editor preferences.themes, or null".to_owned(),
+                Self::ThemeText => "must be the text of a theme file of at most 256 KiB".to_owned(),
                 Self::Choice(values) => format!("must be one of {}", values.join(", ")),
                 Self::Integer { min, max, step: 1 } => format!("must be a whole number from {min} to {max}"),
                 Self::Integer { min, max, step } => format!("must be a multiple of {step} from {min} to {max}"),
@@ -627,7 +660,7 @@ mod live {
         WindowCommand {
             id: "app.set_fabrication_layer",
             title: "Show Fabrication Layer",
-            summary: "Set the visibility of one verified fabrication ZIP member in the addressed Manufacturing pane.",
+            summary: "Show or hide one verified fabrication ZIP member in the addressed Manufacturing pane.",
             params: &[
                 VIEW,
                 Param { name: "filename", summary: "Exact ZIP member name from inspect_editor", required: true, kind: Kind::ZipMember },
@@ -667,7 +700,7 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. Add/relocate/export use native pickers; Delete requires the same folder/count confirmation as the GUI. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
             params: &[
                 VIEW,
                 Param {
@@ -677,6 +710,25 @@ mod live {
                     kind: Kind::Choice(&["new", "add", "refresh", "relocate", "remove", "delete", "export"]),
                 },
                 Param { name: "source", summary: "Registration ID, defaults to selected source", required: false, kind: Kind::Name },
+                Param {
+                    name: "path",
+                    summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker; at most 4096 UTF-8 bytes. New, as the folder picker, makes an empty folder the library and refuses an occupied one",
+                    required: false,
+                    kind: Kind::LibraryFolderPath,
+                },
+                Param { name: "name", summary: "New with path: library name; defaults to the folder name", required: false, kind: Kind::Text(64) },
+                Param {
+                    name: "library_id",
+                    summary: "New with path: library ID; defaults to one derived from the name as the form does",
+                    required: false,
+                    kind: Kind::Text(64),
+                },
+                Param {
+                    name: "license",
+                    summary: "New with path: SPDX license; defaults to the form's MIT OR Apache-2.0",
+                    required: false,
+                    kind: Kind::Text(128),
+                },
             ],
         },
         WindowCommand {
@@ -738,6 +790,12 @@ mod live {
                     kind: Kind::Query,
                 },
             ],
+        },
+        WindowCommand {
+            id: "app.library_document_browse",
+            title: "Browse Library Beside Document",
+            summary: "Show Parts Library beside the symbol or footprint document in a pane and select that document's item when a loaded source holds it. Reuses a Parts Library pane in the same window; the document and its edits stay in place.",
+            params: &[VIEW],
         },
         WindowCommand {
             id: "app.library_browse",
@@ -817,7 +875,7 @@ mod live {
         WindowCommand {
             id: "app.part_edit",
             title: "Edit Part Document",
-            summary: "Replace a captured native part draft through the shared revision-checked engine session; publication validates complete mappings.",
+            summary: "Replace a captured native part draft through the revision-checked engine session; publication validates complete mappings.",
             params: &[
                 Param { name: "document", summary: "Part document ID from inspection", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Current part document revision", required: true, kind: Kind::LibraryRevision },
@@ -827,7 +885,7 @@ mod live {
         WindowCommand {
             id: "app.part_reference",
             title: "Choose Part Reference",
-            summary: "Choose an exact loaded definition for a captured part association, clearing only values owned by the changed field.",
+            summary: "Choose an exact loaded definition for a captured part association, clearing only values the changed field owns.",
             params: &[
                 Param { name: "document", summary: "Part document ID", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Captured document revision", required: true, kind: Kind::LibraryRevision },
@@ -870,7 +928,7 @@ mod live {
         WindowCommand {
             id: "app.library_catalog_edit",
             title: "Open Published Library Item",
-            summary: "Edit the exact selected symbol or footprint in a Parts Library pane; copy explicitly creates a derivative identity.",
+            summary: "Edit the selected symbol or footprint in a Parts Library pane; copy creates a derivative identity.",
             params: &[
                 VIEW,
                 Param { name: "copy", summary: "Create a copy instead of retaining the published address", required: false, kind: Kind::Bool },
@@ -899,6 +957,29 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_import_model",
+            title: "Import 3D Model",
+            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop; the result arrives in library_editors.notice and publication.",
+            params: &[
+                Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
+                Param { name: "path", summary: "Absolute path of a .step or .stp file of at most 64 MiB", required: true, kind: Kind::Path },
+                Param { name: "metadata", summary: "Model record metadata", required: true, kind: Kind::ModelMetadata },
+                Param {
+                    name: "base_revision",
+                    summary: "Latest revision of this model ID the import is based on",
+                    required: false,
+                    kind: Kind::Integer { min: 1, max: u32::MAX as i64, step: 1 },
+                },
+                Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "app.library_verify_model_import",
+            title: "Verify 3D Model Import",
+            summary: "Verify the unconfirmed 3D model import in library_editors.publication: write or confirm that same captured revision, never another. Other imports are refused until it is verified.",
+            params: &[],
+        },
+        WindowCommand {
             id: "app.library_copy",
             title: "Copy Library Draft",
             summary: "Create a derivative draft under a fresh item identity using the same editor Edit copy action.",
@@ -907,13 +988,13 @@ mod live {
         WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
-            summary: "Fork the actual focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
             id: "app.library_edit",
             title: "Edit Library Item",
-            summary: "Apply or dry-run one revision-checked authoring transaction on a library document, using its separate undo history.",
+            summary: "Apply or dry-run one revision-checked authoring transaction on a library document, with its own undo history.",
             params: &[
                 Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
                 Param {
@@ -934,7 +1015,7 @@ mod live {
         WindowCommand {
             id: "app.library_pin_remap",
             title: "Review Symbol Pin Remap",
-            summary: "Preview current placed nets, then apply an effective remap in one library-only undo step using the captured token; an unchanged map is a no-op and cancel changes neither document.",
+            summary: "Preview placed nets, then apply a remap with the captured token in one library-only undo step; an unchanged map is a no-op, cancel changes nothing.",
             params: &[
                 Param { name: "document", summary: "Canonical decimal runtime symbol document ID string", required: true, kind: Kind::RemapRuntime },
                 Param {
@@ -966,7 +1047,7 @@ mod live {
         WindowCommand {
             id: "app.library_focus",
             title: "Focus Library Workspace",
-            summary: "Focus an open library document; omit document to return to the project with library edits retained.",
+            summary: "Focus an open library document; omit document to return to the project, keeping library edits.",
             params: &[Param {
                 name: "document",
                 summary: "Runtime library document ID; omit for project",
@@ -977,7 +1058,7 @@ mod live {
         WindowCommand {
             id: "app.library_view",
             title: "Library View",
-            summary: "Select a library primitive or definition metadata and navigate its canvas without changing authored data or history.",
+            summary: "Select a library primitive or definition metadata and navigate its canvas without changing data or history.",
             params: &[
                 Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
                 Param { name: "view", summary: "Definition pane ID; defaults to its current presentation", required: false, kind: Kind::View },
@@ -1020,7 +1101,7 @@ mod live {
         WindowCommand {
             id: "app.library_open",
             title: "Open Library Item",
-            summary: "Open the library item picker in the editor; bounded input opens a new document and never replaces unsaved work.",
+            summary: "Open the library item picker; bounded input opens a new document and never replaces unsaved work.",
             params: &[],
         },
         WindowCommand {
@@ -1053,7 +1134,7 @@ mod live {
         WindowCommand {
             id: "view.reorder",
             title: "Move Pane",
-            summary: "Move a pane into another pane's position in the same window, shifting intervening panes and retaining dividers and cameras.",
+            summary: "Move a pane to another pane's position in its window, shifting the panes between and keeping dividers and cameras.",
             params: &[
                 VIEW,
                 Param { name: "target", summary: "View ID of the destination pane in the same window", required: true, kind: Kind::View },
@@ -1073,7 +1154,7 @@ mod live {
         WindowCommand {
             id: "view.open_window",
             title: "New Window",
-            summary: "Open a new editor window that starts with the same panes, split and cameras as the view's window, focused on `view`'s pane or on the window's focused pane when `view` is a cached document. Each pane is an independent view of its document.",
+            summary: "Open a new window with the view's window panes, split and cameras, focused on `view`'s pane, or the focused pane when `view` is a cached document. Each pane is an independent view of its document.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1151,7 +1232,7 @@ mod live {
         WindowCommand {
             id: "view.zoom_to_selection",
             title: "Zoom to Selection",
-            summary: "Zoom and pan so the view's selected schematic or board objects fill it, clear of the visible panels. Fails when nothing in the view is selected.",
+            summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. Fails when nothing in the view is selected.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1197,7 +1278,7 @@ mod live {
         WindowCommand {
             id: "view.navigate_layer",
             title: "Navigate Layers",
-            summary: "Choose the next/previous layer in picker order, or front/back copper, as the PCB keyboard shortcuts do. Wraps across technical/hidden layers without changing visibility or document history.",
+            summary: "Choose the next/previous layer in picker order, or front/back copper, as the PCB shortcuts do. Wraps across technical/hidden layers without changing visibility or document history.",
             params: &[
                 VIEW,
                 Param {
@@ -1222,7 +1303,7 @@ mod live {
         WindowCommand {
             id: "view.set_ratsnest_visibility",
             title: "Ratsnest Visibility",
-            summary: "Show or hide accepted logical connections in this PCB view, without changing project data or undo history.",
+            summary: "Show or hide accepted logical connections in this PCB view, without changing project data or undo.",
             params: &[VIEW, Param { name: "visible", summary: "Show accepted connections", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
@@ -1240,7 +1321,7 @@ mod live {
         WindowCommand {
             id: "view.set_net_color",
             title: "Net Color",
-            summary: "Set or reset a personal color shared by a board's zones and connected copper on an active persistent net.",
+            summary: "Set or reset a personal color for an active persistent net's zones and connected copper on a board.",
             params: &[
                 VIEW,
                 Param { name: "net", summary: "Active persistent net UUID on the view's board", required: true, kind: Kind::Object },
@@ -1280,7 +1361,7 @@ mod live {
         WindowCommand {
             id: "view.set_panel_position",
             title: "Panel Position",
-            summary: "Float or dock Layers, Properties or Selection filters in this view, without editing the project.",
+            summary: "Float or dock Layers, Properties or Selection filters in this view.",
             params: &[
                 VIEW,
                 Param {
@@ -1321,7 +1402,7 @@ mod live {
         WindowCommand {
             id: "view.select_inspection",
             title: "Inspect Pins or Pads",
-            summary: "Select qualified pins or pads for view-only inspection; no owner editing authority or counterpart selection is granted.",
+            summary: "Select qualified pins or pads for view-only inspection, without owner editing authority or counterpart selection.",
             params: &[
                 VIEW,
                 Param { name: "targets", summary: "Qualified addresses from project inspection", required: true, kind: Kind::Inspection },
@@ -1386,13 +1467,13 @@ mod live {
         WindowCommand {
             id: "view.select",
             title: "Select",
-            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking or box selection does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
+            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
             params: &[VIEW, Param { name: "items", summary: "IDs from inspect_project", required: true, kind: Kind::Selection }],
         },
         WindowCommand {
             id: "view.select_footprints",
             title: "Select Footprints",
-            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text using element=reference. An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting.",
+            summary: "Replace a PCB view's selection with these footprints, or select one footprint's reference text (element=reference). An empty footprint list clears selection. Other views highlight the counterpart symbols under the Follow selection setting.",
             params: &[
                 VIEW,
                 Param {
@@ -1412,7 +1493,7 @@ mod live {
         WindowCommand {
             id: "view.set_workspace",
             title: "Workspace",
-            summary: "Show the schematic or the PCB layout, as the workspace picker does: here (a tab in this view's pane, reusing one that already shows it), in a new view beside it, or in a new window. Inspect the editor for the view that shows it.",
+            summary: "Show the schematic or PCB layout as the workspace picker does: here (a tab in this pane, reusing one showing it), beside it, or in a new window. Inspect the editor for the view that shows it.",
             params: &[
                 VIEW,
                 Param { name: "workspace", summary: "What to show", required: true, kind: Kind::Choice(WORKSPACES) },
@@ -1454,13 +1535,13 @@ mod live {
         WindowCommand {
             id: "arrangement.select",
             title: "Show Arrangement",
-            summary: "Switch to a named arrangement, as clicking its tab does: its saved views and windows replace the current ones, which the current arrangement keeps.",
+            summary: "Switch to a named arrangement as clicking its tab does, replacing the current views and windows, which the current arrangement keeps.",
             params: &[ARRANGEMENT],
         },
         WindowCommand {
             id: "arrangement.create",
             title: "New Arrangement",
-            summary: "Add a named arrangement and switch to it, as the tabs' plus and Duplicate do: from the current views, from just the focused view, or as a copy of another arrangement. Up to 32.",
+            summary: "Add a named arrangement and switch to it, as the tabs' plus and Duplicate do: from the current views, just the focused view, or a copy of another. Up to 32.",
             params: &[
                 Param { name: "name", summary: "Its name, unique ignoring case", required: true, kind: Kind::Name },
                 Param { name: "single_view", summary: "Start with only the focused view", required: false, kind: Kind::Bool },
@@ -1492,6 +1573,12 @@ mod live {
                     Kind::PlacementFilter,
                 ),
                 setting("theme", "The palette; system follows the desktop", Kind::Choice(THEMES)),
+                setting(
+                    "theme_file",
+                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Canvas and layer colours keep PCBCraft's own",
+                    Kind::ThemeId,
+                ),
+                setting("theme_import", "Import a solidcraft-theme/1 file's text and use it, as Import theme file… does", Kind::ThemeText),
                 setting("scale_percent", "The interface scale", Kind::Integer { min: 75, max: 200, step: 5 }),
                 setting("units", "The unit lengths and coordinates are shown in", Kind::Choice(UNITS)),
                 setting("grid_opacity_percent", "How strongly the grid shows; 0 hides it", Kind::Integer { min: 0, max: 100, step: 5 }),
@@ -1565,7 +1652,7 @@ mod live {
         WindowCommand {
             id: "file.archive_folder",
             title: "Archive Project Folder",
-            summary: "Save the open project folder as a compressed .pc at a new path outside the folder and switch to it. The original folder stays by default. Set trash_source to true to request system Trash after verification. Check file.last for the outcome.",
+            summary: "Save the open project folder as a compressed .pc at a new path outside it and switch to it. The original folder stays by default. Set trash_source to true to request system Trash after verification. Check file.last for the outcome.",
             params: &[
                 Param { name: "path", summary: "Absolute path of the new .pc archive", required: true, kind: Kind::Path },
                 Param {
@@ -1579,7 +1666,7 @@ mod live {
         WindowCommand {
             id: "file.open",
             title: "Open",
-            summary: "Open a project folder, its entry point or a .pc archive in place of the current project, as File › Open does without the picker. Refused while the current project has unsaved changes. Keep the reply's file.operation.id and poll inspect_editor: read file.last.status only when file.last.id equals it; a greater file.last.id means a later job replaced the result, which is then unavailable.",
+            summary: "Open a project folder, entry point or .pc archive in place of the current project, as File › Open does without the picker. Refused while the current project has unsaved changes. Keep the reply's file.operation.id and poll inspect_editor: read file.last.status only when file.last.id equals it; a greater file.last.id means a later job replaced the result, which is then unavailable.",
             params: &[Param {
                 name: "path",
                 summary: "Absolute path of the project folder, entry point or archive",
@@ -1590,7 +1677,7 @@ mod live {
         WindowCommand {
             id: "file.open_example",
             title: "Open Example",
-            summary: "Open a fresh, unsaved copy of a bundled example project in place of the current project, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            summary: "Open an unsaved copy of a bundled example project in place of the current one, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
             params: &[Param {
                 name: "example",
                 summary: "The example's stable ID: sensor-node or dual-led",
@@ -1615,7 +1702,7 @@ mod live {
         WindowCommand {
             id: "file.abandon",
             title: "Stop waiting",
-            summary: "Stop waiting for a running open or KiCad import, such as one stalled on an unresponsive disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
+            summary: "Stop waiting for a running open or KiCad import, such as one stalled on a slow disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
             params: &[Param {
                 name: "operation",
                 summary: "The file.operation.id inspect_editor reported for the open or import; a different running job is left alone",
@@ -1664,6 +1751,12 @@ mod live {
     fn inspect_preferences(preferences: &Preferences) -> Value {
         json!({
             "theme": theme_name(preferences.theme),
+            "theme_file": preferences.active_theme_file().map(|file| file.id.as_str()),
+            "themes": pcbcraft_chrome::theme_picker::choices(&preferences.custom_themes, true)
+                .into_iter()
+                .filter(|choice| choice.source != pcbcraft_chrome::theme_picker::Source::Mode)
+                .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "imported": choice.source == pcbcraft_chrome::theme_picker::Source::Imported}))
+                .collect::<Vec<_>>(),
             "scale_percent": preferences.scale_percent,
             "units": preferences.units.symbol(),
             "grid_opacity_percent": preferences.grid_opacity_percent,
@@ -1697,7 +1790,9 @@ mod live {
     /// Apply validated settings, then explicit visibility requests. Visibility wins over an
     /// accompanying Off style or zero opacity, restoring dots/default opacity when needed.
     /// Without a visibility request, explicit style and opacity remain unchanged.
-    fn updated_preferences(mut preferences: Preferences, params: &Value) -> Preferences {
+    /// A theme: `theme` first, then a `theme_import`ed file, then `theme_file` by ID, which takes
+    /// its base. An unknown ID or a file that does not read refuses the whole change.
+    fn updated_preferences(mut preferences: Preferences, params: &Value) -> Result<Preferences, String> {
         let text = |key: &str| params.get(key).and_then(Value::as_str);
         let number = |key: &str| params.get(key).and_then(Value::as_u64);
         if let Some(theme) = text("theme") {
@@ -1706,6 +1801,15 @@ mod live {
                 "light" => ThemeChoice::Light,
                 _ => ThemeChoice::Dark,
             };
+            preferences.theme_file = None;
+        }
+        if let Some(file) = text("theme_import") {
+            preferences.import_theme(file)?;
+        }
+        match params.get("theme_file") {
+            Some(Value::String(id)) => preferences.select_theme(id)?,
+            Some(Value::Null) => preferences.theme_file = None,
+            _ => {}
         }
         if let Some(scale) = number("scale_percent").and_then(|n| u16::try_from(n).ok()) {
             preferences.scale_percent = scale;
@@ -1787,7 +1891,7 @@ mod live {
         if let Some(minutes) = params.get("save_to_project_minutes").and_then(interval_minutes) {
             preferences.save_to_project_minutes = minutes;
         }
-        preferences
+        Ok(preferences)
     }
 
     /// Name the view's unfinished gesture, if any.
@@ -2518,9 +2622,12 @@ mod live {
                 }
                 ("app.set_preferences", _, _) => {
                     let libraries = self.library_preferences.updated(params)?;
-                    self.preferences = updated_preferences(self.preferences, params);
+                    self.preferences = updated_preferences(self.preferences.clone(), params)?;
                     self.library_preferences = libraries;
                     self.sync_library_preferences();
+                    // Live MCP runs after this frame's style sync, so apply a theme change now
+                    // rather than on the next frame.
+                    self.sync_style(ctx);
                 }
                 ("app.set_home", _, _) => {
                     self.library_editors.focus(None)?;
@@ -2642,6 +2749,42 @@ mod live {
                     "{}\nin docs/schemas/command-contracts.json set \"command_api_version\": {api_version} and the \"window_commands\" section to:\n  \"window_commands\": {section}",
                     changes.join("\n")
                 ),
+            }
+        }
+
+        /// A library folder path is admitted by its UTF-8 byte length, the 4096-byte limit the library
+        /// folder worker (`folder_locator`) and saved registrations enforce, so a non-ASCII path
+        /// of at most 4096 characters but more bytes is refused at admission, not in the worker.
+        /// `app.library_source` states the byte rule in its `path` description.
+        #[test]
+        fn library_folder_paths_use_utf8_bytes_and_file_paths_keep_character_limits() {
+            let root = if cfg!(windows) { "C:\\" } else { "/" };
+            let long = format!("{root}{}", "庫".repeat(1500));
+            assert!(long.chars().count() <= 4096 && long.len() > 4096);
+            assert!(Kind::LibraryFolderPath.validate(&json!(long)).is_err());
+            assert!(Kind::Path.validate(&json!(long)).is_ok());
+            let path_with_len = |length: usize| json!(format!("{root}{}", "a".repeat(length - root.len())));
+            assert!(Kind::LibraryFolderPath.validate(&path_with_len(4096)).is_ok());
+            assert!(Kind::LibraryFolderPath.validate(&path_with_len(4097)).is_err());
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let path = &described["params"]["properties"]["path"];
+            assert_eq!(path["maxLength"], 4096);
+            assert!(path["description"].as_str().unwrap().contains("4096 UTF-8 bytes"), "{path}");
+        }
+
+        /// `app.library_source` advertises the library manifest's own limits for `new` + `path`
+        /// metadata, so a schema-valid name, ID or license is not refused later by the manifest
+        /// check, and admission refuses a longer value before any folder work starts.
+        #[test]
+        fn library_source_metadata_schema_matches_manifest_limits() {
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let properties = &described["params"]["properties"];
+            for (param, limit) in [("name", 64), ("library_id", 64), ("license", 128)] {
+                assert_eq!(properties[param]["maxLength"], limit, "{param}");
+                let command = CATALOG.iter().find(|command| command.id == "app.library_source").unwrap();
+                let kind = command.params.iter().find(|p| p.name == param).unwrap().kind;
+                assert!(kind.validate(&json!("x".repeat(limit))).is_ok(), "{param}");
+                assert!(kind.validate(&json!("x".repeat(limit + 1))).is_err(), "{param}");
             }
         }
 
@@ -2907,9 +3050,20 @@ mod live {
                 let edit_pins = json!({"operation": "edit_pins", "changes": [{"change": "delete", "unit": "A", "object": 1}]});
                 assert!(schema_accepts(schema, &edit_pins), "{source}: edit_pins with changes must not require clearance_nm");
                 assert!(!schema_accepts(schema, &json!({"operation": "edit_pins"})), "{source}: edit_pins without changes must be rejected");
-                for operation in
-                    ["insert", "replace", "replace_many", "delete", "transform", "duplicate", "paste", "array", "metadata", "undo", "redo"]
-                {
+                for operation in [
+                    "insert",
+                    "replace",
+                    "replace_many",
+                    "resize_rectangle",
+                    "delete",
+                    "transform",
+                    "duplicate",
+                    "paste",
+                    "array",
+                    "metadata",
+                    "undo",
+                    "redo",
+                ] {
                     assert!(
                         schema_accepts(schema, &json!({"operation": operation})),
                         "{source}: operation `{operation}` must not require clearance_nm"
@@ -3277,8 +3431,9 @@ mod live {
         /// The names inspection reports are the names the command takes, and unnamed settings stay.
         #[test]
         fn preferences_round_trip_through_their_command_names() {
-            let changed = updated_preferences(
-                Preferences::default(),
+            let update = |preferences: &Preferences, params: &Value| updated_preferences(preferences.clone(), params).unwrap();
+            let changed = update(
+                &Preferences::default(),
                 &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
@@ -3293,16 +3448,38 @@ mod live {
             assert_eq!(inspected["schematic_paper_background"], "custom");
             assert_eq!(inspected["schematic_canvas_color_dark"], "#202832");
             assert_eq!(inspected["schematic_paper_color_light"], "#FFFDF0");
-            let reset = updated_preferences(changed, &json!({"schematic_canvas_color_dark":null,"schematic_paper_color_light":null}));
+            let reset = update(&changed, &json!({"schematic_canvas_color_dark":null,"schematic_paper_color_light":null}));
             assert!(reset.schematic_canvas_color_dark.is_none() && reset.schematic_paper_color_light.is_none());
             assert_eq!(reset.schematic_paper_color_dark, changed.schematic_paper_color_dark);
 
-            assert_eq!(updated_preferences(Preferences::default(), &inspected), changed);
-            assert_eq!(updated_preferences(changed, &json!({})), changed);
+            assert_eq!(update(&Preferences::default(), &inspected), changed);
+            assert_eq!(update(&changed, &json!({})), changed);
             assert_eq!(changed.scale_percent, Preferences::default().scale_percent);
-            let hidden = updated_preferences(changed, &json!({"schematic_grid_visible":false,"board_grid_visible":false,"grid_opacity_percent":0}));
+            let hidden = update(&changed, &json!({"schematic_grid_visible":false,"board_grid_visible":false,"grid_opacity_percent":0}));
             assert!(!hidden.grid_visible(false) && !hidden.grid_visible(true));
-            assert_eq!(updated_preferences(Preferences::default(), &inspect_preferences(&hidden)), hidden);
+            assert_eq!(update(&Preferences::default(), &inspect_preferences(&hidden)), hidden);
+        }
+
+        /// Themes by ID: a built-in theme takes its base, an import is read and used, and an
+        /// unknown ID or a malformed file changes nothing.
+        #[test]
+        fn preferences_choose_and_import_themes_by_id() {
+            pcbcraft_chrome::theme::install_themes();
+            let defaults = Preferences::default();
+            let nord = updated_preferences(defaults.clone(), &json!({"theme_file": "nord"})).unwrap();
+            assert_eq!((nord.theme, nord.theme_id()), (ThemeChoice::Dark, "nord"));
+            let inspected = inspect_preferences(&nord);
+            assert_eq!(inspected["theme_file"], "nord");
+            assert!(inspected["themes"].as_array().unwrap().iter().any(|t| t["id"] == "solarized-light" && t["dark"] == false));
+            let light = updated_preferences(nord.clone(), &json!({"theme_file": "solarized-light"})).unwrap();
+            assert_eq!((light.theme, light.theme_id()), (ThemeChoice::Light, "solarized-light"));
+            let plain = updated_preferences(light, &json!({"theme": "dark"})).unwrap();
+            assert_eq!((plain.theme_file.as_deref(), plain.theme_id()), (None, "dark"));
+            assert!(updated_preferences(defaults.clone(), &json!({"theme_file": "no-such-theme"})).is_err());
+            let file = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2"}}"##;
+            let imported = updated_preferences(defaults.clone(), &json!({"theme_import": file})).unwrap();
+            assert_eq!((imported.theme, imported.theme_id(), imported.custom_themes.len()), (ThemeChoice::Light, "bench", 1));
+            assert!(updated_preferences(defaults, &json!({"theme_import": "{\"format\":\"solidcraft-theme/1\"}"})).is_err());
         }
     }
 }

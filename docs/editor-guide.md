@@ -160,6 +160,33 @@ in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames 
 
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
+**Appearance → Theme** shows a card for each theme: **System**, **Dark** and
+**Light**, then the shared Craft themes (such as Nord, Gruvbox, Solarized, High
+Contrast and the phosphor themes), then any theme files you imported. Click a
+card to use it; the window changes at once, **Cancel** goes back to the theme you
+had and **Apply** or **OK** keeps it. A theme colours the interface and the
+workspace behind the panels and around the schematic sheet; the sheet, symbol and
+footprint drawing surfaces and the layer colours keep PCBcraft's own. **System** follows your desktop or browser
+with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON file
+(at most 256 KiB) and uses it; a file that does not read is refused with the
+reason and changes nothing. Imported themes are kept with your
+preferences, so they also work in the browser, and stay imported when you
+cancel. A file whose picker finishes after you close that Preferences window is
+kept but not used, even if you have opened Preferences again; one that would
+replace the theme in use, or the one **Cancel** in the open window would put
+back, is refused instead. While a theme file picker is open, **Import theme
+file…** asks you to finish it first. Right-click an imported card and choose **Remove** to drop it; if it was
+in use, its light or dark base takes over. Removing is not undone by **Cancel**:
+to use that theme again, import its file again.
+
+A theme changes the interface: panels, text, accents, fields, the Home page and
+dialogs. The schematic, PCB, layer and stackup material colours keep PCBCraft's
+own, picked by the theme's light or dark base, so layer colours mean the same
+under every theme. Theming the canvas and layer colours is not offered yet.
+Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
+`inspect_editor` `preferences.themes`), import one with `theme_import`, or click
+the live targets `preferences:theme:<id>` and `preferences:theme_import`.
+
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 **Off**, **Dots** or **Lines** for all PCB views and windows. This choice is remembered
 between sessions and leaves snapping unchanged. **Grid opacity** fades visible grids
@@ -231,8 +258,8 @@ placement and hierarchical labels together. Analyze contains checks, annotation
 and reports; Libraries contains editors and source management; View contains
 panels, navigation and editor layout. Unavailable tools are disabled and appear
 in caption menus on compact windows. **Fit** and **Net Inspector** also have
-quick actions beside the tabs. **Analyze → Annotate** reviews and applies
-numbers for placeholder references such as `R?`; see
+quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders or
+unlocked parts (excluding duplicate references, which are left unchanged), following Browser page order for sheets with selectable within-sheet traversal, anchor and per-sheet numbering; see
 [schematic annotation](schematic/annotation.md#review-in-the-editor).
 
 Choose **Capture → Symbol** or press **A** to open the **Parts Catalog** and
@@ -367,8 +394,18 @@ elbow, and **Backspace** to remove the last corner. Click a destination pin or e
 to finish, or press **Enter** or double-click to finish on empty space. **Esc** or
 right-click → **Cancel** discards the draft and exits drawing. Completing a wire clears
 its corners and keeps the tool ready for a new start; **Esc** returns to selection.
-Click a completed wire segment in selection mode to select it;
-only that segment turns blue, and **Delete** removes it. Drag a segment perpendicular to its
+Click a completed wire segment in selection mode to select it, including where it
+passes through a symbol’s broad selection area;
+only that segment receives a blue outline, and **Delete** removes it. Selected and
+highlighted wires keep their own ink inside a thin blue or amber outline. Saved
+net widths scale with zoom, and the picking area covers the visible stroke. The
+default width matches a standard 120 µm pin lead; selection outlines stay proportional
+to the wire thickness as you zoom in.
+In **Properties → Net appearance**, color and width overrides belong to the selected
+logical net. Unrelated nets keep their own appearance; deliberately selecting several
+nets allows a bulk edit. Press **Enter** in the width field or click **Apply changes**
+to save the draft as one undo step.
+Drag a segment perpendicular to its
 direction to adjust alignment, or hover it and press **G**, then click to finish. Attached pins
 and junctions stay fixed while the adjoining legs adjust. **Esc** cancels the preview.
 Free endpoints, shared junctions and interior corners can be dragged without selecting
@@ -431,7 +468,18 @@ every wire at that junction to the target, using its exact position even on a di
 A segment target creates a branch automatically. Ambiguous contacts are refused.
 Moving or placing a part onto a wire connects its touching pins; placing a two-pin part
 across one straight run removes the span between its pins, inserting it without a short.
+Drawing a wire through a placed pin connects that pin too, splitting the new wire there, so
+the result does not depend on which came first. A straight wire drawn through both pins of a
+two-pin part is cut between them, as placing the part on the wire does, so the part is not
+shorted. This holds when one of its pins is already joined to another part's pin at the same
+point: that join stays, and the wire connects through it. Drawing through two unjoined pins
+stacked at one point is refused, as dropping a wire end there is. A pin under a power symbol or a named label
+already connects through that name, so the drawn wire is not split there. Pin ends that merely touch stay apart until
+joined; a zero-length wire joins them, as KiCad import does, and moving a part away with
+**disconnect** removes that contact.
 Moving a whole wire onto a part also connects an exactly touching endpoint to its pin.
+`schematic.draw_wire` with both ends at one point and no bends joins two touching pins, or a
+pin and the wire end or wire point under it, and reports when they are already connected.
 Drags move by the grid's snapped travel, so an off-grid wire retains its offset until attached. Release to commit one undoable edit;
 **Esc**, releasing outside the sheet, or an edit made meanwhile cancels it. Multi-item
 selections and explicit **Select Wire** selections still move whole routes. Agents use `schematic.move_wire_segment`,
@@ -900,7 +948,10 @@ renames the shared component in the schematic and outputs. **Reset silkscreen**
 removes local appearance and position overrides. A footprint body's **Edit
 silkscreen text** button opens these controls even when its text is hidden.
 To author the default for future placements, edit the definition's reference
-offset in the Footprint Editor.
+offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
+the selected footprints' default references that cover pads, other references
+or the board edge to the first clear side of the footprint, in one undo step;
+see [Tidy reference text](pcb/tidy-reference-text.md).
 
 **Layout → Board → Setup** and **Layers → Board setup…** share a revision-bound
 Craft settings form, including on a board with no saved stackup. The first opening
