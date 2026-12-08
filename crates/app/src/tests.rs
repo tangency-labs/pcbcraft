@@ -11,6 +11,8 @@ use super::*;
 
 mod annotation_review;
 #[cfg(not(target_arch = "wasm32"))]
+mod assembly_export;
+#[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,7 +47,7 @@ mod footprint_assignment;
 mod grab;
 mod grid_snap;
 mod grid_spacing;
-mod hierarchy;
+pub(super) mod hierarchy;
 mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1829,7 +1831,9 @@ fn dragging_a_symbol_preserves_connectivity_and_is_one_undo_step() {
 #[cfg(not(target_arch = "wasm32"))]
 mod live_mcp {
     mod coordinate_properties;
+    mod describe_commands;
     mod file_commands;
+    mod sheet_pins;
 
     use std::{
         thread,

@@ -145,10 +145,13 @@ promise a maximum duration for an individual native kernel operation.
 
 **Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` write the
 current fill, the same material DRC checks, into the copper Gerber file of each
-zone's layer. Export never pours copper itself. While the fill for the current
-board is still being calculated, or after **Remove pours**, it is refused with a
-message naming **Pour copper**; it is also refused when the fill failed or a
-zone has no fill because its net is not active. A zone whose fill completed
+zone's layer. Export never pours copper itself in an edit session: while the fill for the
+current board is still being calculated it is refused with a message naming
+**Pour copper**. A `--read-only` MCP session, which cannot pour copper, has
+`pcb.export_fabrication` pour a fill that has not been calculated in memory
+first, like `pcb.check_design`, without changing the revision, Undo history or
+project files. Both refuse after **Remove pours**, when the
+fill failed, or when a zone has no fill because its net is not active. A zone whose fill completed
 without keeping any island, for example because **Remove unconnected islands**
 removed them all, writes no copper and does not block the export.
 
@@ -203,7 +206,8 @@ pour regions; it flattens arcs to within 1 µm for display only.
 structured `target`. A target uses the same scoped persistent/derived address as
 net-class assignments: a derived target is `{"kind":"derived","anchor":...}`,
 using an exact anchor from net-registry inspection. Promotion and zone creation
-publish together. Names shown in the picker do not identify a net.
+publish together. Names shown in the picker do not identify a net. The result
+names the new zone as `zone_id`.
 
 `pcb.set_zone` takes `zone` and any changed `layer`, `points`, `net`/`target`, or
 `options`. `options` replaces the complete settings object; omitting it retains

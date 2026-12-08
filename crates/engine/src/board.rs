@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod arc;
+pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub mod class_rules;
@@ -41,8 +42,10 @@ std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod matching_groups;
 pub mod materials;
 pub mod movement;
+pub mod near;
 pub mod orientation;
 pub mod origin;
 pub mod outline;
@@ -51,14 +54,17 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod placement_report;
 pub mod post_machining;
 pub mod power;
+pub mod projection;
 pub mod ratsnest;
 pub mod reference;
 pub mod region;
 pub(crate) mod relations;
 pub mod route;
 pub mod route_length;
+pub mod route_quality;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
@@ -532,6 +538,8 @@ pub(crate) struct Board {
     pub(crate) arcs: Vec<arc::ArcTrack>,
     /// Board-owned straight via intent, never generated polygon coordinates.
     pub(crate) teardrops: Vec<teardrop::Record>,
+    /// Authored length-matching groups in UUID order, shared across history snapshots.
+    pub(crate) matching_groups: Arc<Vec<matching_groups::MatchingGroup>>,
     pub(crate) definitions: BTreeMap<definition::Key, Arc<definition::FootprintDefinition>>,
     footprints: Vec<Footprint>,
     by_component: BTreeMap<u64, usize>,
@@ -561,6 +569,7 @@ impl Board {
             via_protection,
             arcs,
             teardrops,
+            matching_groups,
             definitions,
             footprints,
             by_component,
@@ -584,6 +593,7 @@ impl Board {
             && via_protection == &other.via_protection
             && arcs == &other.arcs
             && teardrops == &other.teardrops
+            && matching_groups == &other.matching_groups
             && definitions == &other.definitions
             && footprints == &other.footprints
             && by_component == &other.by_component

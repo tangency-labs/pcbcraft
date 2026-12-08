@@ -57,6 +57,7 @@ fn publication_requests() -> (Value, Value) {
         part.packages.insert(
             "header".into(),
             Package {
+                model: None,
                 name: "Header".into(),
                 footprint: reference("header-1x02-254", 3),
                 mapping: [("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])].into(),
@@ -180,7 +181,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | sources::lifecycle::INSPECT
             | board::relations::commands::LIST
             | board::relations::commands::FEATURES
-            | EXPORT_FABRICATION => json!({}),
+            | EXPORT_FABRICATION
+            | EXPORT_ASSEMBLY
+            | crate::INSPECT_VARIANTS
+            | crate::BOM => json!({}),
+            crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
             clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
@@ -260,8 +265,22 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
+            board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
+            board::placement_report::PLACEMENT_REPORT => {
+                // A read: both hosts give the same report or the same refusal, never a scope
+                // refusal. The reported figures are checked in board::placement_report::tests.
+                let params = json!({"board":board,"limit":5});
+                let outcome = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
+                let expected = outcome(control.execute(id, &params));
+                assert!(expected.as_ref().err().is_none_or(|(code, _)| *code != ErrorCode::OutOfScope), "{id}: {expected:?}");
+                assert_eq!(outcome(reader.execute(id, &params)), expected, "{id}");
+                assert_eq!(outcome(reader.apply(id, &params).map(|revision| json!(revision))).err(), expected.err(), "{id}");
+                continue;
+            }
             net_classes::RESOLVE => json!({"classes":[]}),
+            board::matching_groups::INSPECT => json!({"board":board}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
+            nets::FIND_CLASS_CANDIDATES => json!({"pattern":"REV*"}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
@@ -323,6 +342,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["revision"], expected["revision"], "{id}");
         } else {
             assert_eq!(actual, expected, "{id}");
+        }
+        if id == nets::FIND_CLASS_CANDIDATES {
+            assert_eq!(actual["candidates"][0]["names"], json!(["REVIEW"]));
         }
         if id == annotation::PREVIEW {
             assert_eq!(actual["annotation_preview"]["rows"].as_array().map(Vec::len), Some(1));
