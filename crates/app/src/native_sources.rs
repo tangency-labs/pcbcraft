@@ -12,7 +12,7 @@ use std::sync::{
 
 pub(super) const STORAGE_KEY: &str = "pcbcraft.native-library-sources.v1";
 /// Largest saved folder path in UTF-8 bytes; `Sources::restore` drops a list holding a longer one.
-const MAX_PATH_BYTES: usize = 4096;
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
 pub(crate) const PATH_LIMIT_MESSAGE: &str = "Choose a UTF-8 folder path of at most 4096 bytes.";
 
 /// The saved form of a library folder. Refuses a path that is not UTF-8 or longer than
