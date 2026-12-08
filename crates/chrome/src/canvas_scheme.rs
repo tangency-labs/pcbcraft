@@ -101,14 +101,10 @@ pub struct CanvasScheme {
     pub route_preview: Color32,
     /// Copper that blocks the route being placed, and rule areas.
     pub collision: Color32,
-    /// The tint of locked items. Not drawn yet: the canvas marks no item as locked.
-    pub locked: Color32,
     /// Ratsnest lines (airwires), drawn see-through.
     pub ratsnest: Color32,
     /// Design rule check markers.
     pub drc_error: Color32,
-    /// Design rule warning markers. Not drawn yet: design rule findings carry no severity.
-    pub drc_warning: Color32,
 }
 
 /// How one item is read from and written to a scheme.
@@ -162,10 +158,8 @@ pub const ITEMS: &[Item] = &[
     item!("hover", "Interaction", "Hover", hover),
     item!("route_preview", "Interaction", "Route preview", route_preview),
     item!("collision", "Interaction", "Blocking copper", collision),
-    item!("locked", "Interaction", "Locked-item tint", locked),
     item!("ratsnest", "Connectivity", "Ratsnest", ratsnest),
-    item!("drc.error", "Checks", "Design rule error marker", drc_error),
-    item!("drc.warning", "Checks", "Design rule warning marker", drc_warning),
+    item!("drc.error", "Checks", "Design rule marker", drc_error),
 ];
 
 /// The file key of the inner copper list.
@@ -279,10 +273,8 @@ fn build_classic() -> CanvasScheme {
         hover: accent,
         route_preview: accent,
         collision: rgb(83, 234, 153),
-        locked: rgb(150, 110, 230),
         ratsnest: text,
         drc_error: rgb(240, 110, 110),
-        drc_warning: rgb(250, 170, 50),
     }
 }
 
@@ -345,10 +337,8 @@ fn build_light() -> CanvasScheme {
         hover: accent,
         route_preview: accent,
         collision: rgb(0, 150, 85),
-        locked: rgb(120, 70, 190),
         ratsnest: rgb(60, 64, 72),
         drc_error: rgb(190, 40, 40),
-        drc_warning: rgb(190, 110, 0),
     }
 }
 
@@ -408,10 +398,8 @@ fn build_colour_blind() -> CanvasScheme {
         hover: rgb(255, 255, 255),
         route_preview: rgb(255, 255, 255),
         collision: rgb(213, 94, 0),
-        locked: rgb(204, 121, 167),
         ratsnest: rgb(200, 200, 200),
         drc_error: rgb(255, 80, 80),
-        drc_warning: rgb(240, 228, 66),
         ..build_classic()
     }
 }
@@ -720,7 +708,7 @@ mod tests {
             assert!(contrast(s.grid, s.background) >= 3.0, "{} grid", s.id);
             assert!(contrast(s.courtyard.front, s.background) >= 3.0, "{} courtyard", s.id);
             assert!(contrast(s.text, s.background) >= 4.5, "{} text", s.id);
-            for (mark, name) in [(s.origin, "origin"), (s.hover, "hover"), (s.locked, "locked"), (s.drc_warning, "drc warning")] {
+            for (mark, name) in [(s.origin, "origin"), (s.hover, "hover")] {
                 assert!(contrast(mark, s.background) >= 3.0, "{} {name}", s.id);
             }
         }
@@ -790,12 +778,12 @@ mod tests {
         assert_eq!(read_list(&save_list(&kept)), (kept, Vec::new()), "the saved ID survives a rename");
     }
 
-    /// The origin, hover, locked-item and design rule warning items are written by export and
-    /// read back with the colours they were given.
+    /// The origin and hover items are written by export and read back with the colours they were
+    /// given.
     #[test]
     fn new_items_round_trip_through_a_file() {
         let mut scheme = classic().renamed("Marks").unwrap();
-        let keys = ["origin", "hover", "locked", "drc.warning"];
+        let keys = ["origin", "hover"];
         for (n, key) in (1u8..).zip(keys) {
             assert!(scheme.set(key, rgb(n, 2 * n, 3 * n)), "{key}");
         }
@@ -805,7 +793,7 @@ mod tests {
         }
         let read = parse(&text).unwrap();
         assert_eq!(read, scheme);
-        assert_eq!((read.origin, read.hover, read.locked, read.drc_warning), (rgb(1, 2, 3), rgb(2, 4, 6), rgb(3, 6, 9), rgb(4, 8, 12)));
+        assert_eq!((read.origin, read.hover), (rgb(1, 2, 3), rgb(2, 4, 6)));
     }
 
     /// A partial file takes the rest from its base; inner copper may be shorter than the base's.

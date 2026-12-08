@@ -254,8 +254,7 @@ Appearance**, chooses the colour scheme of the PCB canvas, the footprint editor
 and board thumbnails: background, grid, copper on each layer, silkscreen, solder
 mask, paste, fabrication, courtyard, board outline, user layers, pads, vias,
 holes, airwires, the footprint origin, selection, hover, route clearance markers
-and design rule markers. Schemes also hold a locked-item tint and a design rule
-warning colour, which the canvas does not draw yet. Each card pictures a
+and design rule markers. Each card pictures a
 small board in its colours. The first card, **Follow interface theme**, uses the
 scheme made for the interface theme in use, or **Classic** with a dark interface
 and **Light** with a light one when the theme has none. The built-in schemes are

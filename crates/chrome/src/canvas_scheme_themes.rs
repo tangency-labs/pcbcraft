@@ -66,10 +66,8 @@ struct Recipe {
     hover: &'static str,
     route_preview: &'static str,
     collision: &'static str,
-    locked: &'static str,
     ratsnest: &'static str,
     drc_error: &'static str,
-    drc_warning: &'static str,
     /// Whether marks are mixed toward legibility on the canvas. A hand-picked recipe is used as
     /// written.
     adjust: bool,
@@ -101,10 +99,8 @@ const GENERIC: Recipe = Recipe {
     hover: "accent",
     route_preview: "accent",
     collision: "sketch_accent",
-    locked: "construction_geom",
     ratsnest: "text_dim",
     drc_error: "error",
-    drc_warning: "warning",
     adjust: true,
 };
 
@@ -136,10 +132,8 @@ const SOLIDCRAFT_95: Recipe = Recipe {
     hover: "accent",                  // navy
     route_preview: "form_error_fill", // pale yellow
     collision: "app_bar_icon.2",      // cyan
-    locked: "text",                   // black
     ratsnest: "accent_soft",
     drc_error: "form_error", // maroon
-    drc_warning: "warning",  // yellow
     adjust: false,
 };
 
@@ -216,10 +210,8 @@ fn derive(id: &str, text: &str) -> Option<CanvasScheme> {
         hover: mark(recipe.hover, 3.0)?,
         route_preview: mark(recipe.route_preview, 3.0)?,
         collision: mark(recipe.collision, 3.0)?,
-        locked: mark(recipe.locked, 3.0)?,
         ratsnest: mark(recipe.ratsnest, 3.0)?,
         drc_error: mark(recipe.drc_error, 3.0)?,
-        drc_warning: mark(recipe.drc_warning, 3.0)?,
     })
 }
 
