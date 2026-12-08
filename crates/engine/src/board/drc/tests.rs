@@ -601,3 +601,130 @@ fn copper_starting_on_the_outline_is_marked_off_the_board() {
         assert_eq!(found[0].at, Point { x_nm: 28_000_000, y_nm: 30_000_000 });
     }
 }
+
+/// Pages of the shared command partition the canonical order: walking `next_offset` or the
+/// `next` cursor with limits 1 and 2 lists every finding of the default report once, in order, with the full
+/// total on each page. The resumable job lists the same page, and an offset past the end
+/// lists nothing while still counting every finding.
+#[test]
+fn paged_reports_list_every_counted_finding_once_in_canonical_order() {
+    let mut s = routed_fixture();
+    let full = s.check_design(&json!({})).unwrap();
+    let total = full["total"].as_u64().unwrap() as usize;
+    assert!(total >= 3, "the fixture needs several findings to page: {full:#}");
+    assert_eq!(full["violations"].as_array().unwrap().len(), total);
+    assert_eq!((full["offset"].clone(), full["limit"].clone(), full["next_offset"].clone()), (json!(0), json!(MAX_LISTED), Value::Null));
+    for limit in [1usize, 2] {
+        let mut listed = Vec::new();
+        let mut offset = Some(0usize);
+        while let Some(at) = offset {
+            let reply = s.execute(CHECK_DESIGN, &json!({"offset":at,"limit":limit})).unwrap();
+            let page = &reply["design_check"];
+            assert_eq!(page["total"], full["total"]);
+            assert_eq!(page["counts"], full["counts"]);
+            assert_eq!((page["offset"].clone(), page["limit"].clone()), (json!(at), json!(limit)));
+            let violations = page["violations"].as_array().unwrap();
+            assert_eq!(violations.len(), limit.min(total - at), "offset={at} limit={limit}");
+            listed.extend(violations.iter().cloned());
+            offset = page["next_offset"].as_u64().map(|next| next as usize);
+            assert_eq!(offset, (at + limit < total).then_some(at + limit));
+        }
+        assert_eq!(&listed, full["violations"].as_array().unwrap(), "limit={limit}");
+
+        let mut listed = Vec::new();
+        let mut params = json!({"limit":limit});
+        loop {
+            let page = s.check_design(&params).unwrap();
+            assert_eq!((page["total"].clone(), page["offset"].clone()), (full["total"].clone(), json!(listed.len())));
+            listed.extend(page["violations"].as_array().unwrap().iter().cloned());
+            let Some(next) = page["next"].as_str() else { break };
+            params = json!({"limit":limit,"after":next});
+        }
+        assert_eq!(&listed, full["violations"].as_array().unwrap(), "cursor limit={limit}");
+    }
+
+    let params = json!({"offset":1,"limit":2});
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), s.check_design(&params).unwrap());
+
+    for offset in [total, total + 5, MAX_PAGE_OFFSET as usize] {
+        let page = s.check_design(&json!({"offset":offset,"limit":3})).unwrap();
+        assert_eq!(page["violations"], json!([]), "offset={offset}");
+        assert_eq!(page["total"], full["total"]);
+        assert_eq!(page["next_offset"], Value::Null);
+    }
+}
+
+/// Removing the pours between page requests keeps the revision but changes the findings. The
+/// report's fingerprint changes with them, so a later page that names the first page's
+/// fingerprint is marked stale, through `execute` and the resumable job alike; refilling
+/// restores the fingerprint and the page continues the first one again.
+#[test]
+fn a_page_read_after_the_fill_changed_is_marked_stale() {
+    use crate::board::{
+        fill::{REFILL_ZONES, UNFILL_ZONES, tests::fixture},
+        zones::Connection,
+    };
+    let mut s = fixture(Connection::Solid, 0);
+    let board = view(&s).target.board;
+    let first = s.execute(CHECK_DESIGN, &json!({"board":board,"limit":1})).unwrap()["design_check"].clone();
+    let fingerprint = first["fingerprint"].as_str().unwrap().to_owned();
+    assert_eq!(fingerprint.len(), 32);
+    assert!(first.get("stale").is_none(), "a request without a fingerprint has no stale flag");
+    let next = json!({"board":board,"offset":1,"limit":1,"fingerprint":fingerprint});
+    let page = |s: &Session| s.check_design(&next).unwrap();
+    let job = |s: &Session| {
+        let mut job = s.design_check_job(&next).unwrap();
+        while !job.step(7) {}
+        json!(job.take_report().unwrap())
+    };
+    for report in [page(&s), job(&s)] {
+        assert_eq!((report["fingerprint"].as_str(), report["stale"].clone()), (Some(fingerprint.as_str()), json!(false)), "{report}");
+    }
+
+    let revision = s.revision();
+    s.execute(UNFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(s.revision(), revision, "removing pours keeps the revision");
+    for report in [page(&s), job(&s)] {
+        assert_ne!(report["fingerprint"].as_str(), Some(fingerprint.as_str()), "{report}");
+        assert_eq!(report["stale"], true, "{report}");
+    }
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(page(&s)["stale"], false, "the refilled pours give the first page's findings again");
+    assert!(matches!(s.check_design(&json!({"fingerprint":"XYZ"})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(CHECK_DESIGN, &json!({"fingerprint":7})), Err(CommandError::InvalidParams(_))));
+}
+
+/// Page fields outside their integer ranges, malformed cursors and an offset given with a
+/// cursor are refused by the shared command path and by a
+/// direct check, before any checking work; rule overrides still combine with a valid page.
+#[test]
+fn invalid_report_pages_are_refused_as_invalid_params() {
+    let mut s = routed_fixture();
+    let next = s.check_design(&json!({"limit":1})).unwrap()["next"].clone();
+    assert!(next.is_string(), "the fixture needs a second page");
+    for params in [
+        json!({"limit":0}),
+        json!({"limit":MAX_LISTED + 1}),
+        json!({"limit":1.5}),
+        json!({"limit":"2"}),
+        json!({"limit":null}),
+        json!({"offset":-1}),
+        json!({"offset":0.5}),
+        json!({"offset":MAX_PAGE_OFFSET + 1}),
+        json!({"offset":"1"}),
+        json!({"after":"!!"}),
+        json!({"after":""}),
+        json!({"after":7}),
+        json!({"after":"W10"}),
+        json!({"offset":0,"after":next}),
+    ] {
+        assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))), "{params}");
+        assert!(matches!(s.check_design(&params), Err(CommandError::InvalidParams(_))), "{params}");
+        assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))), "{params}");
+    }
+    let page = s.check_design(&json!({"clearance_nm":300_000,"offset":0,"limit":1})).unwrap();
+    assert_eq!(page["rules"]["clearance_nm"], 300_000);
+    assert_eq!(page["violations"].as_array().unwrap().len(), 1);
+}
