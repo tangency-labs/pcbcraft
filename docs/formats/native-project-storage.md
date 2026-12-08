@@ -1197,10 +1197,12 @@ or null arrays, unknown fields/types and invalid text or geometry before adoptio
 ### Net wire appearance
 
 An optional `appearance` object on a logical net registry record overrides the
-screen-space color and stroke width of that net's schematic wires. `color` is an
+drawing color and nominal stroke width of that net's schematic wires. `color` is an
 RGB triple of integers from 0 to 255. `width_cp` is an integer from 50 to 800
-hundredths of a point. The object must specify at least one channel. Missing
-channels use the theme default.
+hundredths of a point at 100% drawing zoom. The renderer scales the width with
+zoom, with a minimum visible stroke when zoomed out. The object must specify at least one channel. Missing
+channels use the theme default. The default width is 96 hundredths of a point
+(0.96 pt), matching a standard 120 µm pin lead at the nominal drawing scale.
 
 Schematic-only projects store the registry in `project.json`. Registered boards
 store it in `instances.json`. The current project/68 and instances/12 envelopes

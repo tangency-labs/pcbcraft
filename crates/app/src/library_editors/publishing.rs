@@ -843,11 +843,18 @@ impl PcbApp {
             if self.session.libraries().inspect().as_array().into_iter().flatten().any(|source| source["library"] == library) {
                 return Err("This library ID already exists. Choose a new ID, or add another copy of the existing library.".into());
             }
-            if self.library_editors.busy() || self.library_mutation_busy() || !self.library_sources.can_add(&self.session) {
+            if self.library_editors.busy() || self.library_mutation_busy() || !self.library_sources.can_add() {
                 return Err("Finish the current library operation first.".into());
             }
             let source = self.library_sources.next_source(&self.session);
+            // The new source retains just its manifest, so a catalog already at its data budget
+            // refuses here, before the folder is written; registration rechecks changes meanwhile.
+            self.session.libraries().check_budget(&source, manifest.len()).map_err(|e| e.to_string())?;
             let generation = self.session.libraries().generation();
+            // `destination` above validated the manifest, so its name is the one `create` will parse.
+            let name =
+                serde_json::from_str::<serde_json::Value>(&manifest).ok().and_then(|m| m["name"].as_str().map(str::to_owned)).unwrap_or_default();
+            let registered = self.library_sources.registered.clone();
             let result = self.library_editors.publisher.start(ctx, move |_| {
                 // A folder picker, so an empty folder the person picks becomes the library itself
                 // and a new one can be made in the picker (#728); `create` refuses occupied folders.
@@ -859,6 +866,12 @@ impl PcbApp {
                     },
                 };
                 let locator = crate::native_sources::folder_locator(&path)?;
+                // Preflight before writing, so a full list leaves the chosen folder empty; the
+                // adoption check still covers list changes while this worker runs.
+                let registration = crate::native_sources::Registration { source: source.clone(), path: locator.clone(), name, writable: true };
+                if !crate::native_sources::fits(&registered, &registration) {
+                    return Err(crate::native_sources::LIST_FULL_MESSAGE.into());
+                }
                 let parsed = pcbcraft_storage::library::publishing::create(&path, &manifest)?;
                 Ok(Completion::Created { source, path: locator, parsed: Arc::new(parsed), generation, return_to })
             });
@@ -1045,18 +1058,15 @@ impl PcbApp {
             return Err("Library sources changed while publishing.".into());
         }
         let parsed = refresh?;
+        let registration =
+            crate::native_sources::Registration { source: source.into(), path: path.into(), name: parsed.name().to_owned(), writable: true };
+        // Refused before installing, so the saved list stays loadable and the loaded source is untouched.
+        if !self.library_sources.fits(&registration) {
+            return Err(crate::native_sources::LIST_FULL_MESSAGE.into());
+        }
         self.session.install_library_source(source, parsed).map_err(|e| e.to_string())?;
-        let data = self.session.libraries().inspect();
-        let name = data
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|entry| entry["source"] == source)
-            .and_then(|entry| entry["name"].as_str())
-            .unwrap_or(source)
-            .to_owned();
         self.library_sources.registered.retain(|registration| registration.source != source);
-        self.library_sources.registered.push(crate::native_sources::Registration { source: source.into(), path: path.into(), name, writable: true });
+        self.library_sources.registered.push(registration);
         self.library_sources.statuses.insert(source.into(), "Available".into());
         Ok(())
     }
