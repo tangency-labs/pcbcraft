@@ -129,14 +129,12 @@ registry's UUID order.
 
 ## Storage
 
-Groups are stored as the optional `matching_groups` array in the board's
-`board.json`, one group per line in UUID order. A board without groups writes
-no field, so its bytes are unchanged, and removing the last group removes the
-field. There is no new board format number: the array is accepted under every
-current board header (`pcbcraft-board/59` to `/68`) and refused, with a message
-naming the field and format, under older headers. Builds from before this
-change refuse a board that has the field as an unknown field rather than
-dropping it. The reader applies the same rules as the commands, apart from
+A board with groups saves as `pcbcraft-board/71` and stores a nonempty
+`matching_groups` array in `board.json`, one group per line in UUID order.
+Boards without groups keep their earlier format and bytes. Removing the last
+group restores the format required by the board’s other records. Older builds
+identify a board saved with groups as a newer board format. The reader applies
+the same rules as the commands, apart from
 `inactive_net`, and also requires canonical member and group order. See
 [native project storage](native-project-storage.md#matching-groups).
 

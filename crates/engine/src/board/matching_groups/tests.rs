@@ -91,7 +91,7 @@ fn matching_group_round_trips_through_save_reopen_inspect_and_history() {
     let saved = save(&session);
     let text = board_text(&saved);
     assert!(text.contains("\"matching_groups\": [\n"), "{text}");
-    assert!(text.starts_with("{\n  \"format\": \"pcbcraft-board/59\""), "groups keep the board header");
+    assert!(text.starts_with("{\n  \"format\": \"pcbcraft-board/71\""), "groups require the new board header");
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(reopened.execute(INSPECT, &json!({})).unwrap()["matching_groups"], json!([created.clone()]));
@@ -231,24 +231,48 @@ fn shared_and_retired_members() {
     assert_eq!(error.details()["reason"], json!("inactive_net"));
 }
 
-/// Groups need a current board header, and the reader refuses malformed saved records.
+/// The matching-group header also carries via protection. Removing the last group returns
+/// the board to its via-protection format and preserves the protected board's bytes.
+#[test]
+fn matching_groups_and_via_protection_share_the_newest_header() {
+    let (mut session, nets, _) = board_with_nets(2);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    apply(&mut session, crate::board::via_protection::SET_VIA_PROTECTION, json!({"board_default":true,"protection":"filled"}));
+    let protected = save(&session);
+    assert!(board_text(&protected).contains("pcbcraft-board/68"));
+
+    let created = session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let saved = save(&session);
+    let board: Value = serde_json::from_str(&board_text(&saved)).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/71");
+    assert_eq!(board["via_protection"], "filled");
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    let id = &created["matching_group"]["id"];
+    apply(&mut session, REMOVE, json!({"group":id}));
+    assert_eq!(save(&session), protected);
+}
+
+/// Groups require their introduced board header, and the reader refuses malformed saved records.
 #[test]
 fn reader_refuses_groups_under_older_headers_and_malformed_records() {
     let (mut session, nets, _) = board_with_nets(2);
     let plain = save(&session);
     let path = test_board_path(&plain);
-    let with_header = |documents: &Documents, header: &str| {
+    let with_header = |documents: &Documents, old: &str, header: &str| {
         let mut documents = documents.clone();
-        let text = String::from_utf8(documents[&path].clone()).unwrap().replacen("pcbcraft-board/59", header, 1);
+        let text = String::from_utf8(documents[&path].clone()).unwrap().replacen(old, header, 1);
         documents.insert(path.clone(), text.into_bytes());
         documents
     };
-    decode_documents(&with_header(&plain, "pcbcraft-board/43")).unwrap();
+    decode_documents(&with_header(&plain, "pcbcraft-board/59", "pcbcraft-board/43")).unwrap();
+    let missing = with_header(&plain, "pcbcraft-board/59", "pcbcraft-board/71");
+    assert!(decode_documents(&missing).err().unwrap().contains("format 71 requires matching_groups"));
     session.execute(CREATE, &group(&session, &nets)).unwrap();
     let grouped = save(&session);
-    for header in ["pcbcraft-board/43", "pcbcraft-board/42"] {
-        let error = decode_documents(&with_header(&grouped, header)).err().unwrap();
-        assert!(error.contains("matching_groups require board format pcbcraft-board/59"), "{header}: {error}");
+    for header in ["pcbcraft-board/43", "pcbcraft-board/59", "pcbcraft-board/68"] {
+        let error = decode_documents(&with_header(&grouped, "pcbcraft-board/71", header)).err().unwrap();
+        assert!(error.contains("matching_groups require board format 71"), "{header}: {error}");
     }
     let edit = |find: &str, replace: &str| {
         let mut documents = grouped.clone();
