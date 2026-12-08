@@ -3170,7 +3170,8 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Dark);
     let nord = pcbcraft_chrome::Tokens::get();
     assert_ne!(nord.panel, plain.panel);
-    assert_eq!((nord.canvas, nord.board_canvas), (plain.canvas, plain.board_canvas));
+    assert_eq!(nord.board_canvas, plain.board_canvas);
+    assert_ne!(nord.canvas, plain.canvas, "the schematic canvas follows the theme");
     assert_eq!(h.state().session.revision(), before, "a theme is not a project edit");
 }
 
