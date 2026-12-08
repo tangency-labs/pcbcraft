@@ -267,8 +267,8 @@ Night, drawn from that theme's colours and named and identified like it. The
 phosphor schemes use shades of their one hue, and the 1-bit schemes tell layers
 apart by grey level between their ink and paper. Net
 colours and colours you set on one layer in the board's Appearance panel take
-precedence over the scheme; the 3D view and the fabrication review keep their
-own colours.
+precedence over the scheme. The fabrication review in the Manufacturing
+workspace draws with the same scheme; the 3D view keeps its own colours.
 
 To make your own scheme, choose the closest one, then under **PCB colors** in
 the same section type a name in **Save as** and press **Save**. A saved scheme
