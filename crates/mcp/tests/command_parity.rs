@@ -661,15 +661,6 @@ fn board_cases(coverage: &mut Coverage) {
             ),
         ],
     );
-    // A second part stacked on the first covers its default reference, so tidying must move it.
-    let state = seed(&mut s, "schematic.place_resistor", json!({"x_nm":12_700_000,"y_nm":0}));
-    let stacked = &state["project"]["schematic"]["symbols"][1]["id"];
-    seed(
-        &mut s,
-        "pcb.place_footprint",
-        json!({"symbol":stacked,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":6_000_000,"y_nm":8_000_000}),
-    );
-    coverage.run(&s, &[("pcb.tidy_footprint_references", Edit, json!({"board":board,"footprints":[footprint],"expected_revision":null}))]);
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.
@@ -737,6 +728,30 @@ fn assembly_cases(coverage: &mut Coverage) {
             ("project.export_bom", Payload("file"), json!({"variant":variant,"format":"csv"})),
         ],
     );
+}
+
+/// Stack two parts so the second covers the first one's default reference, which tidying must move.
+fn reference_tidy_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let board = &state["project"]["boards"][0]["id"];
+    let state = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
+    let symbol = &state["project"]["schematic"]["symbols"][0]["id"];
+    let state = seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":6_000_000,"y_nm":8_000_000}),
+    );
+    let footprint = &state["project"]["board"]["footprints"][0]["id"];
+    let state = seed(&mut s, "schematic.place_resistor", json!({"x_nm":12_700_000,"y_nm":0}));
+    let stacked = &state["project"]["schematic"]["symbols"][1]["id"];
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":stacked,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":6_000_000,"y_nm":8_000_000}),
+    );
+    coverage.run(&s, &[("pcb.tidy_footprint_references", Edit, json!({"board":board,"footprints":[footprint],"expected_revision":null}))]);
 }
 
 /// Match one wired two-resistor source block against an identical accepted copy on the board.
@@ -1011,6 +1026,7 @@ fn command_parity_catalog_and_successful_cases() {
     placement_cases(&mut coverage);
     assembly_cases(&mut coverage);
     replication_cases(&mut coverage);
+    reference_tidy_cases(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }
