@@ -5166,6 +5166,11 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "after": {
+            "maxLength": 16384,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -5180,6 +5185,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "fingerprint": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
           "hole_to_copper_nm": {
             "maximum": 987300000,
             "minimum": 0,
@@ -5188,6 +5197,11 @@
           "hole_to_hole_nm": {
             "maximum": 987300000,
             "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "maximum": 1000,
+            "minimum": 1,
             "type": "integer"
           },
           "max_via_diameter_nm": {
@@ -5217,6 +5231,11 @@
           },
           "min_via_drill_nm": {
             "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "maximum": 9000,
             "minimum": 0,
             "type": "integer"
           }

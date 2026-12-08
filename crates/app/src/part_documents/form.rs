@@ -1,8 +1,9 @@
 //! Native part relationships are edited here; geometry remains in the drawing editors.
 use super::*;
+use crate::units;
 use pcbcraft_engine::library::parts::{
-    Category, FieldType, MAX_DESCRIPTION_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_LINK_LABEL_CHARS, MAX_LINKS, PartDefinition, PartLink,
-    Value as TypedValue,
+    Alignment, Category, FieldType, MAX_DESCRIPTION_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_LINK_LABEL_CHARS, MAX_LINKS, ModelBinding, Package,
+    PartDefinition, PartLink, PointNm, RotationMdeg, Value as TypedValue, format_rotation_degrees, parse_rotation_degrees,
 };
 
 impl Document {
@@ -40,6 +41,7 @@ impl PcbApp {
         let mut browse = None;
         let mut clear_field = None;
         let mut applied = Vec::new();
+        let scope = format!("part_document:{id}");
         pcbcraft_chrome::part_form::document(ui, |ui, footer| {
             if footer {
                 let valid = record.validate(catalog);
@@ -85,6 +87,7 @@ impl PcbApp {
                             "Symbol",
                             &reference_name(catalog, part.symbol.as_ref(), Kind::Symbol),
                             part.symbol.is_some(),
+                            &format!("{scope}:symbol"),
                         ) {
                             pcbcraft_chrome::part_form::ReferenceAction::Browse => browse = Some(ReferenceField::Symbol),
                             pcbcraft_chrome::part_form::ReferenceAction::Clear => clear_field = Some(ReferenceField::Symbol),
@@ -102,6 +105,7 @@ impl PcbApp {
                             "Category",
                             &reference_name(catalog, part.category.as_ref().map(|c| &c.definition), Kind::Category),
                             part.category.is_some(),
+                            &format!("{scope}:category"),
                         ) {
                             pcbcraft_chrome::part_form::ReferenceAction::Browse => browse = Some(ReferenceField::Category),
                             pcbcraft_chrome::part_form::ReferenceAction::Clear => clear_field = Some(ReferenceField::Category),
@@ -111,7 +115,7 @@ impl PcbApp {
                         if let Some(category) = part.category.as_ref().and_then(|binding| catalog.category(&binding.definition).ok()) {
                             typed_fields(ui, &category, &mut part.fixed_parameters, &mut doc.pending, &mut doc.error, "Fixed parameters");
                         }
-                        package_form(ui, part, &mut doc, catalog, &mut browse);
+                        package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied);
                         properties::section(ui, "Orderable parts");
                         for orderable in catalog.manufacturers_for(&part.reference()) {
                             if controls::button(ui, format!("{} · {} · r{}", orderable.manufacturer, orderable.mpn, orderable.revision)).clicked() {
@@ -126,8 +130,13 @@ impl PcbApp {
                         properties::text(ui, "Name", &mut part.name);
                         properties::text(ui, "Manufacturer", &mut part.manufacturer);
                         properties::text(ui, "Part number", &mut part.mpn);
-                        if pcbcraft_chrome::part_form::reference(ui, "Generic part", &reference_name(catalog, Some(&part.part), Kind::Part), false)
-                            == pcbcraft_chrome::part_form::ReferenceAction::Browse
+                        if pcbcraft_chrome::part_form::reference(
+                            ui,
+                            "Generic part",
+                            &reference_name(catalog, Some(&part.part), Kind::Part),
+                            false,
+                            &format!("{scope}:generic_part"),
+                        ) == pcbcraft_chrome::part_form::ReferenceAction::Browse
                         {
                             browse = Some(ReferenceField::Part);
                         }
@@ -751,8 +760,17 @@ fn typed_fields(
 }
 /// Choose physical packages independently of schematic symbols. When a symbol is present,
 /// each pad is explicitly assigned or marked unconnected; geometry never infers a mapping.
+/// Unapplied 3D model alignment text of any other package is discarded.
 /// Retained assignments to removed pads remain visible until explicitly removed during review.
-fn package_form(ui: &mut egui::Ui, part: &mut PartDefinition, doc: &mut Document, catalog: &Catalog, browse: &mut Option<ReferenceField>) {
+fn package_form(
+    ui: &mut egui::Ui,
+    scope: &str,
+    part: &mut PartDefinition,
+    doc: &mut Document,
+    catalog: &Catalog,
+    browse: &mut Option<ReferenceField>,
+    applied: &mut Vec<String>,
+) {
     properties::section(ui, "Footprints");
     ui.horizontal(|ui| {
         if controls::enabled_button(ui, part.packages.len() < 64, "Add footprint…").clicked()
@@ -781,20 +799,26 @@ fn package_form(ui: &mut egui::Ui, part: &mut PartDefinition, doc: &mut Document
         doc.footprint_camera = Default::default();
     }
     doc.package = (!chosen.is_empty()).then_some(chosen.clone());
+    // Unapplied alignment text survives switching packages. It is dropped only when its package
+    // is removed or no longer binds a library model, so nothing is left that cannot be applied.
+    doc.pending.retain(|key, _| {
+        let Some((package, _)) = key.strip_prefix("model/").and_then(|rest| rest.rsplit_once('/')) else { return true };
+        part.packages.get(package).is_some_and(|package| matches!(package.model, Some(ModelBinding::Library { .. })))
+    });
     let Some(package) = part.packages.get_mut(&chosen) else { return };
-    if pcbcraft_chrome::part_form::reference(ui, "Footprint", &reference_name(catalog, Some(&package.footprint), Kind::Footprint), false)
+    let scope = format!("{scope}:package:{chosen}");
+    let footprint = reference_name(catalog, Some(&package.footprint), Kind::Footprint);
+    if pcbcraft_chrome::part_form::reference(ui, "Footprint", &footprint, false, &format!("{scope}:footprint"))
         == pcbcraft_chrome::part_form::ReferenceAction::Browse
     {
         *browse = Some(ReferenceField::Footprint { package: chosen.clone() });
     }
     let mut name_edited = false;
-    controls::collapsing(ui, "package_details", "Package details", false, None, |ui| {
+    controls::named_collapsing(ui, "package_details", "Package details", false, None, format!("{scope}:details"), |ui| {
         if properties::text(ui, "Name", &mut package.name).changed() {
             name_edited = true;
         }
-        properties::field(ui, "3D model", |ui| {
-            ui.add_enabled(false, egui::Label::new("None"));
-        });
+        model_form(ui, &scope, &chosen, package, catalog, browse, &mut doc.pending, applied, &mut doc.error);
     });
     let Some(footprint) = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision) else { return };
     let Some(symbol) = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision)) else { return };
@@ -876,4 +900,108 @@ fn package_form(ui: &mut egui::Ui, part: &mut PartDefinition, doc: &mut Document
     if !edited {
         doc.package_map_cache = Some(cache);
     }
+}
+
+/// Text fields of a package's model alignment, in display order: label and pending-key suffix.
+const ALIGNMENT_FIELDS: [(&str, &str); 6] = [
+    ("Offset X", "offset_x"),
+    ("Offset Y", "offset_y"),
+    ("Offset Z", "offset_z"),
+    ("Rotation X", "rotation_x"),
+    ("Rotation Y", "rotation_y"),
+    ("Rotation Z", "rotation_z"),
+];
+
+/// Bind a package to an exact model record, mark it as having no body, or leave it unbound.
+/// Alignment text stays pending until it parses within the record limits, like supply ranges;
+/// pending text for a package without a library binding is dropped, since there is nothing to align.
+#[allow(clippy::too_many_arguments)]
+fn model_form(
+    ui: &mut egui::Ui,
+    scope: &str,
+    id: &str,
+    package: &mut Package,
+    catalog: &Catalog,
+    browse: &mut Option<ReferenceField>,
+    pending: &mut BTreeMap<String, String>,
+    applied: &mut Vec<String>,
+    error: &mut Option<String>,
+) {
+    let prefix = format!("model/{id}/");
+    let scope = format!("{scope}:model");
+    let value = match &package.model {
+        Some(ModelBinding::Library { definition, .. }) => reference_name(catalog, Some(definition), Kind::Model),
+        Some(ModelBinding::NoBody {}) => "No body".into(),
+        None => "Unbound".into(),
+    };
+    match pcbcraft_chrome::part_form::reference(ui, "3D model", &value, package.model.is_some(), &scope) {
+        pcbcraft_chrome::part_form::ReferenceAction::Browse => *browse = Some(ReferenceField::Model { package: id.into() }),
+        pcbcraft_chrome::part_form::ReferenceAction::Clear => package.model = None,
+        _ => {}
+    }
+    if package.model != Some(ModelBinding::NoBody {}) {
+        let response = controls::named_button(ui, true, "No body", format!("{scope}:no_body"));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Mark the package as having no 3D body"));
+        if response.clicked() {
+            package.model = Some(ModelBinding::NoBody {});
+        }
+    }
+    let Some(ModelBinding::Library { alignment, .. }) = &mut package.model else {
+        pending.retain(|key, _| !key.starts_with(&prefix));
+        return;
+    };
+    let offset = alignment.and_then(|a| a.offset).unwrap_or(PointNm { x_nm: 0, y_nm: 0, z_nm: 0 });
+    let rotation = alignment.and_then(|a| a.rotation_mdeg).unwrap_or_default();
+    let stored = [
+        units::edit_label(offset.x_nm, units::Unit::Mm),
+        units::edit_label(offset.y_nm, units::Unit::Mm),
+        units::edit_label(offset.z_nm, units::Unit::Mm),
+        format_rotation_degrees(rotation.x),
+        format_rotation_degrees(rotation.y),
+        format_rotation_degrees(rotation.z),
+    ];
+    ui.label("Alignment: offsets in mm, rotations in degrees, turned about X, then Y, then Z.");
+    let mut texts = Vec::with_capacity(ALIGNMENT_FIELDS.len());
+    for ((label, field), current) in ALIGNMENT_FIELDS.iter().zip(stored) {
+        let key = format!("{prefix}{field}");
+        let mut text = pending.get(&key).cloned().unwrap_or_else(|| current.clone());
+        if properties::named_text(ui, label, &mut text, format!("{scope}:{field}")).changed() {
+            if text == current {
+                pending.remove(&key);
+            } else {
+                pending.insert(key.clone(), text.clone());
+            }
+        }
+        texts.push((key, text));
+    }
+    if !texts.iter().any(|(key, _)| pending.contains_key(key)) {
+        return;
+    }
+    ui.horizontal(|ui| {
+        if controls::named_button(ui, true, "Apply alignment", format!("{scope}:apply")).clicked() {
+            match parse_alignment(&texts) {
+                Ok(parsed) => {
+                    *alignment = parsed;
+                    applied.extend(texts.iter().map(|(key, _)| key.clone()));
+                    *error = None;
+                }
+                Err(reason) => *error = Some(format!("3D model alignment: {reason}")),
+            }
+        }
+        if controls::named_button(ui, true, "Reset alignment", format!("{scope}:reset")).clicked() {
+            pending.retain(|key, _| !key.starts_with(&prefix));
+            *error = None;
+        }
+    });
+}
+
+/// Parse the six alignment texts in [`ALIGNMENT_FIELDS`] order into the canonical alignment.
+/// Bare lengths are millimetres; angles are reduced into one turn. Nothing is clamped.
+fn parse_alignment(texts: &[(String, String)]) -> Result<Option<Alignment>, String> {
+    let length = |index: usize| -> Result<i64, String> {
+        let text = texts[index].1.trim();
+        if text.is_empty() { Ok(0) } else { units::parse_length(text, units::Unit::Mm).map_err(|error| error.to_string()) }
+    };
+    let angle = |index: usize| parse_rotation_degrees(&texts[index].1);
+    Alignment::new(PointNm { x_nm: length(0)?, y_nm: length(1)?, z_nm: length(2)? }, RotationMdeg { x: angle(3)?, y: angle(4)?, z: angle(5)? })
 }
