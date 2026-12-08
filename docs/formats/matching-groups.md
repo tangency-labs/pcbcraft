@@ -129,7 +129,8 @@ registry's UUID order.
 
 ## Storage
 
-A board with groups saves as `pcbcraft-board/71` and stores a nonempty
+A board with groups saves as `pcbcraft-board/71`, or a newer header when
+another record needs one, and stores a nonempty
 `matching_groups` array in `board.json`, one group per line in UUID order.
 Boards without groups keep their earlier format and bytes. Removing the last
 group restores the format required by the board’s other records. Older builds

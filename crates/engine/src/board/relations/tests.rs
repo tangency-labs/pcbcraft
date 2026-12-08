@@ -1852,7 +1852,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
 /// contracts to be optional ECO, dry-run, design-check paging and drill-spacing inputs,
-/// optional solder-mask stackup entries and circular arc selection lists, and the ignored
+/// optional solder-mask stackup entries, the zone unconnected-island area limit and circular
+/// arc selection lists, and the ignored
 /// inspection-only arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
@@ -1919,6 +1920,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            // Optional unconnected-island area limit in the shared zone options (#1108).
+            board::zones::ADD_ZONE | board::zones::SET_ZONE => {
+                let options = props["options"]["properties"].as_object_mut().unwrap();
+                let limit = json!({"type": "integer", "minimum": 0, "maximum": board::zones::MAX_ISLAND_AREA_NM2});
+                assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
             }
             // Optional global label shape (#876): one of five strings, or null to clear it.
             crate::net_labels::ADD | crate::net_labels::SET => {

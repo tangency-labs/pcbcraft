@@ -222,7 +222,7 @@ use the open board geometry, including edits before Save.
 | 2. Board rules (implemented) | board/59 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59 | Zone outlines and connection-removal settings; fills are not stored |
+| 4. Zones | board/59; board/73 with an unconnected-island area limit | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
 | Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |

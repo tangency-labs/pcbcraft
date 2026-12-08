@@ -69,6 +69,16 @@ pub struct Options {
     /// Remove filled islands that touch no pad, via or track of the zone's net.
     #[serde(default)]
     pub remove_unconnected_islands: bool,
+    /// Remove only those unconnected islands whose area is below this many nm². Connected
+    /// islands are kept whatever their size. Zero turns the limit off and is omitted when saved.
+    /// [`Options::validate`] refuses a nonzero limit together with `remove_unconnected_islands`,
+    /// which already removes every unconnected island.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_unconnected_island_area_nm2: u64,
+}
+/// Omit an unset area limit so zones without it keep their saved bytes.
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 /// Omission inherits board clearance; explicit stored null is refused.
 fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
@@ -84,11 +94,14 @@ impl Default for Options {
             connection: Connection::Thermal,
             min_island_area_nm2: 0,
             remove_unconnected_islands: false,
+            min_unconnected_island_area_nm2: 0,
         }
     }
 }
 impl Options {
-    /// Refuse unbounded/unsupported fill intent before a transaction can publish it.
+    /// Refuse unbounded/unsupported fill intent before a transaction can publish it. Both island
+    /// area limits are bounded by [`MAX_ISLAND_AREA_NM2`], and the unconnected-island area limit
+    /// must be zero while `remove_unconnected_islands` removes every unconnected island.
     pub fn validate(&self) -> Result<(), String> {
         let dimension = |n: i64| (super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&n);
         if self.priority > 1000
@@ -96,8 +109,12 @@ impl Options {
             || !dimension(self.thermal_gap_nm)
             || !dimension(self.spoke_width_nm)
             || self.min_island_area_nm2 > MAX_ISLAND_AREA_NM2
+            || self.min_unconnected_island_area_nm2 > MAX_ISLAND_AREA_NM2
         {
             return Err("Zone settings need priority 0–1000, dimensions 10000–10000000 nm, and island area at most 1 m².".into());
+        }
+        if self.remove_unconnected_islands && self.min_unconnected_island_area_nm2 > 0 {
+            return Err("Zone settings remove every unconnected island, so the unconnected island area limit must be 0.".into());
         }
         Ok(())
     }
@@ -638,7 +655,7 @@ impl Session {
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
-    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"}}})
+    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_unconnected_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2}}})
 }
 
 #[cfg(test)]

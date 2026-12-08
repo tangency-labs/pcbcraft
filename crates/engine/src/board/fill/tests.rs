@@ -1178,6 +1178,123 @@ fn island_policy_storage_round_trips_and_is_refused_in_other_formats() {
     assert!(decode_documents(&incomplete).unwrap_err().contains("required in pcbcraft-board/59"));
 }
 
+/// Set the first zone's options through the zone command, as the zone panel does.
+fn set_zone_options(s: &mut Session, options: Options) -> Result<u64, crate::CommandError> {
+    let zone = view(s).zones()[0].id;
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"options":options,"expected_revision":s.revision()}))
+}
+
+/// The unconnected-island area limit removes only an unconnected island smaller than the limit.
+/// A connected island below the same limit is kept, and an unconnected island at or above it
+/// stays too.
+#[test]
+fn unconnected_island_area_limit_removes_only_small_unconnected_islands() {
+    let unfiltered = compute(view(&two_islands(false))).unwrap();
+    let area = |connected: bool| {
+        let island = unfiltered.zones[0].islands.iter().find(|island| island.contacts.is_empty() != connected).unwrap();
+        island.region.area().unwrap().value_nm2
+    };
+    let (connected, unconnected) = (area(true), area(false));
+
+    // Above both islands: only the unconnected one goes, however small the connected one is.
+    let mut s = two_islands(false);
+    let limit = connected.max(unconnected).ceil() as u64 + 1;
+    let options = view(&s).zones()[0].options.clone();
+    set_zone_options(&mut s, Options { min_unconnected_island_area_nm2: limit, ..options.clone() }).unwrap();
+    let filled = compute(view(&s)).unwrap();
+    let zone = &filled.zones[0];
+    let [kept] = zone.islands.as_slice() else { panic!("{} islands", zone.islands.len()) };
+    assert!(!kept.contacts.is_empty(), "the connected island stays");
+    assert!(kept.region.area().unwrap().value_nm2 < limit as f64, "the kept island is below the limit");
+    assert_eq!(zone.dropped, 1);
+    let [removed] = zone.removed.as_slice() else { panic!("{:?}", zone.removed) };
+    assert_eq!(removed.reason, RemovalReason::Unconnected);
+    assert!((removed.area_nm2 - unconnected).abs() < 1.0, "{removed:?} vs {unconnected}");
+    assert!(filled.problems.is_empty(), "{:?}", filled.problems);
+
+    // At the unconnected island's own area (rounded down) nothing is below the limit.
+    set_zone_options(&mut s, Options { min_unconnected_island_area_nm2: unconnected.floor() as u64, ..options.clone() }).unwrap();
+    let filled = compute(view(&s)).unwrap();
+    assert_eq!(filled.zones[0].islands.len(), 2);
+    assert!(filled.zones[0].removed.is_empty());
+
+    // The removal policy and the limit cannot be combined; out-of-range limits are refused.
+    for refused in [
+        Options { remove_unconnected_islands: true, min_unconnected_island_area_nm2: 1, ..options.clone() },
+        Options { min_unconnected_island_area_nm2: super::super::zones::MAX_ISLAND_AREA_NM2 + 1, ..options.clone() },
+    ] {
+        let revision = s.revision();
+        assert!(set_zone_options(&mut s, refused).is_err());
+        assert_eq!(s.revision(), revision);
+    }
+    set_zone_options(&mut s, Options { min_unconnected_island_area_nm2: super::super::zones::MAX_ISLAND_AREA_NM2, ..options }).unwrap();
+}
+
+/// Only a zone with the unconnected-island area limit needs board format 73. Clearing the limit
+/// or undoing it restores the earlier bytes. Earlier headers refuse the field, format 73
+/// requires it, and a later format is refused as newer.
+#[test]
+fn unconnected_island_area_limit_selects_its_board_format() {
+    use crate::persistence::{decode_documents, encode_documents, has_current_write_formats};
+    let mut s = two_islands(false);
+    let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&plain);
+    let text = |documents: &crate::persistence::Documents| String::from_utf8(documents[&path].clone()).unwrap();
+    assert!(text(&plain).starts_with("{\n  \"format\": \"pcbcraft-board/59\""), "{}", text(&plain));
+    assert!(!text(&plain).contains("min_unconnected_island_area_nm2"));
+
+    let options = view(&s).zones()[0].options.clone();
+    set_zone_options(&mut s, Options { min_unconnected_island_area_nm2: 2_000_000_000_000, ..options.clone() }).unwrap();
+    let limited = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&limited[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/73");
+    assert_eq!(board["zones"][0]["options"]["min_unconnected_island_area_nm2"], 2_000_000_000_000u64);
+    assert_eq!(board["zones"][0]["options"]["remove_unconnected_islands"], false);
+    let reopened = decode_documents(&limited).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_unconnected_island_area_nm2, 2_000_000_000_000);
+    assert!(has_current_write_formats(&limited, &reopened));
+    assert!(!has_current_write_formats(&plain, &reopened), "a board with the limit needs the newer header");
+    assert_eq!(encode_documents(reopened).unwrap(), limited);
+
+    let with_header = |documents: &crate::persistence::Documents, from: &str, to: &str| {
+        let mut documents = documents.clone();
+        let edited = text(&documents).replacen(&format!("\"format\": \"{from}\""), &format!("\"format\": \"{to}\""), 1);
+        documents.insert(path.clone(), edited.into_bytes());
+        documents
+    };
+    for header in ["pcbcraft-board/59", "pcbcraft-board/61"] {
+        let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", header)).err().unwrap();
+        assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73"), "{header}: {error}");
+    }
+    // These headers fail their own record requirements first; none may accept the field.
+    for header in ["pcbcraft-board/43", "pcbcraft-board/68", "pcbcraft-board/71"] {
+        assert!(decode_documents(&with_header(&limited, "pcbcraft-board/73", header)).is_err(), "{header}");
+    }
+    let error = decode_documents(&with_header(&plain, "pcbcraft-board/59", "pcbcraft-board/73")).err().unwrap();
+    assert!(error.contains("board format 73 requires a zone with min_unconnected_island_area_nm2"), "{error}");
+    let mut zero = limited.clone();
+    zero.insert(
+        path.clone(),
+        text(&limited).replacen("\"min_unconnected_island_area_nm2\":2000000000000", "\"min_unconnected_island_area_nm2\":0", 1).into_bytes(),
+    );
+    assert_ne!(zero, limited);
+    assert!(decode_documents(&zero).err().unwrap().contains("must be omitted when 0"));
+    let mut combined = limited.clone();
+    combined
+        .insert(path.clone(), text(&limited).replacen("\"remove_unconnected_islands\":false", "\"remove_unconnected_islands\":true", 1).into_bytes());
+    assert_ne!(combined, limited);
+    assert!(decode_documents(&combined).err().unwrap().contains("unconnected island area limit must be 0"));
+    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/74")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/74"), "{error}");
+
+    s.apply("edit.undo", &json!(null)).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
+    s.apply("edit.redo", &json!(null)).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), limited);
+    set_zone_options(&mut s, options).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
+}
+
 /// A pour clears unknown arcs on its layer and keeps same-net arc membership through the worker.
 #[test]
 fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {

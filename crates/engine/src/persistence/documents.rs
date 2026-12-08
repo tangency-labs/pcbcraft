@@ -137,6 +137,9 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// Format 68 vocabulary plus authored length-matching groups.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
+/// Format 71 vocabulary plus a zone's unconnected-island area limit. Written only when a zone
+/// sets the limit, so boards without one keep their earlier format.
+pub(crate) const UNCONNECTED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/73";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1245,12 +1248,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
+    let island_area_format = board.format == UNCONNECTED_ISLAND_AREA_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
-    if matching_group_format != board.matching_groups.is_some() {
-        return Err("board.json: matching_groups require board format 71, and format 71 requires matching_groups".into());
+    let supports_matching_groups = island_area_format || matching_group_format;
+    if (matching_group_format && board.matching_groups.is_none()) || (!supports_matching_groups && board.matching_groups.is_some()) {
+        return Err("board.json: matching_groups require board format 71 or later, and format 71 requires matching_groups".into());
     }
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = matching_group_format || via_protection_format;
+    let supports_via_protection = supports_matching_groups || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1610,7 +1615,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            MATCHING_GROUP_BOARD_FORMAT
+            UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1627,7 +1633,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            MATCHING_GROUP_BOARD_FORMAT
+            UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -2010,8 +2017,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .zones
         .unwrap_or_default()
         .iter()
-        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes))
+        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes, island_area_format))
         .collect::<Result<Vec<_>, _>>()?;
+    if island_area_format && zones.iter().all(|zone| zone.options.min_unconnected_island_area_nm2 == 0) {
+        return Err("board.json: board format 73 requires a zone with min_unconnected_island_area_nm2".into());
+    }
     if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
         return Err("board.json: board format 63 requires an authored zone hole".into());
     }
@@ -2033,7 +2043,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, supports_zone_holes: bool) -> Result<crate::board::zones::Zone, String> {
+/// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73)
+/// and must be nonzero when stored, since zero is written by omission.
+fn decode_zone(
+    raw: &serde_json::value::RawValue,
+    has_island_policy: bool,
+    supports_zone_holes: bool,
+    supports_island_area: bool,
+) -> Result<crate::board::zones::Zone, String> {
     #[derive(Deserialize)]
     struct ZonePolicy {
         #[serde(default, deserialize_with = "present")]
@@ -2044,6 +2061,8 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, suppo
     struct Policy {
         #[serde(default, deserialize_with = "present")]
         remove_unconnected_islands: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
+        min_unconnected_island_area_nm2: Option<u64>,
     }
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
     if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
@@ -2053,6 +2072,11 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, suppo
         return Err(format!(
             "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
+    }
+    if let Some(limit) = policy.options.min_unconnected_island_area_nm2
+        && (!supports_island_area || limit == 0)
+    {
+        return Err("board.json: min_unconnected_island_area_nm2 requires board format 73 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2163,7 +2187,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = MATCHING_GROUP_BOARD_FORMAT;
+    const NEWEST: &'static str = UNCONNECTED_ISLAND_AREA_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3948,7 +3972,9 @@ impl BoardPlacementFormat {
 /// facts from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if !board.matching_groups.is_empty() {
+    if board.zones.iter().any(|zone| zone.options.min_unconnected_island_area_nm2 > 0) {
+        UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+    } else if !board.matching_groups.is_empty() {
         MATCHING_GROUP_BOARD_FORMAT
     } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT

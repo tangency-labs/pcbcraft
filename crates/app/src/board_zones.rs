@@ -204,6 +204,23 @@ pub(super) fn properties(
     let remove_islands = controls::checkbox(ui, &mut options.remove_unconnected_islands, "Remove unconnected islands");
     automation::publish(ui, &remove_islands, format!("{handle}:remove_unconnected_islands"));
     changed |= remove_islands.changed();
+    if options.remove_unconnected_islands {
+        // Every unconnected island is removed, so the area limit has nothing left to decide.
+        changed |= std::mem::take(&mut options.min_unconnected_island_area_nm2) != 0;
+    } else {
+        ui.label("Unconnected island area limit (mm²)");
+        if let Some(value) = scalar(
+            ui,
+            ("Unconnected island area limit", zone.id, &format!("{handle}:unconnected_island_area_limit")),
+            options.min_unconnected_island_area_nm2,
+            1_000_000_000_000,
+            pcbcraft_engine::board::zones::MAX_ISLAND_AREA_NM2,
+            revision,
+        ) {
+            options.min_unconnected_island_area_nm2 = value;
+            changed = true;
+        }
+    }
     changed.then(|| {
         let mut params = json!({"zone":zone.id,"layer":layer,"options":options});
         if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {
