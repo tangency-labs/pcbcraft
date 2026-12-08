@@ -539,7 +539,8 @@ fn layer_groups(
 /// Under the copper row that raised it, show the pending offer to hide the rest of that side
 /// or to show back what an earlier offer hid. Accepting applies exactly the offered set;
 /// dismissing leaves every layer as it is. Nothing is shown for other rows or when there is
-/// no offer. Both buttons publish stable live targets.
+/// no offer. A newly raised offer scrolls its buttons into view once, so a short Layers card
+/// doesn't clip them. Both buttons publish stable live targets.
 fn side_offer_row(ui: &mut Ui, layer: &Layer, layers: &[Layer], state: &mut BoardState, view: ViewId) {
     let id = layer.id.to_string();
     let Some(offer) = state.side_offer.as_ref().filter(|offer| offer.copper == id) else { return };
@@ -554,6 +555,7 @@ fn side_offer_row(ui: &mut Ui, layer: &Layer, layers: &[Layer], state: &mut Boar
     } else {
         (format!("{name} shown. Also show the {side} layers hidden with it ({count})?"), format!("Show {count}"))
     };
+    let reveal = offer.reveal;
     let (mut accepted, mut dismissed) = (false, false);
     ui.push_id((&id, "side_offer"), |ui| {
         ui.label(message);
@@ -562,10 +564,16 @@ fn side_offer_row(ui: &mut Ui, layer: &Layer, layers: &[Layer], state: &mut Boar
             let no = pcbcraft_chrome::controls::small_button(ui, "Keep as is");
             pcbcraft_chrome::automation::publish(ui, &yes, format!("board_layer:{}:{id}:side_offer:accept", view.0));
             pcbcraft_chrome::automation::publish(ui, &no, format!("board_layer:{}:{id}:side_offer:dismiss", view.0));
+            if reveal {
+                yes.union(no.clone()).scroll_to_me(None);
+            }
             accepted = yes.clicked();
             dismissed = no.clicked();
         });
     });
+    if let Some(offer) = state.side_offer.as_mut() {
+        offer.reveal = false;
+    }
     if accepted {
         state.accept_side_offer();
     } else if dismissed {

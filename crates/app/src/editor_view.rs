@@ -217,6 +217,8 @@ pub(super) struct SideOffer {
     /// True to hide `layers`, false to show them again.
     pub(super) hide: bool,
     pub(super) layers: std::collections::BTreeSet<String>,
+    /// Set when the offer is raised; the panel scrolls it into view once, then clears it.
+    pub(super) reveal: bool,
 }
 
 /// The other layers on `copper`'s side that a "hide this side" action covers: same side, not
@@ -424,7 +426,7 @@ impl BoardState {
             hid.into_iter().filter(|layer| candidates.contains(layer) && self.hidden_layers.contains(layer)).collect()
         };
         if !offered.is_empty() {
-            self.side_offer = Some(SideOffer { copper: id, side, hide, layers: offered });
+            self.side_offer = Some(SideOffer { copper: id, side, hide, layers: offered, reveal: true });
         }
     }
 
