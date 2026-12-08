@@ -9,6 +9,7 @@ pub(crate) mod profile_io;
 mod profiles;
 #[cfg(not(target_arch = "wasm32"))]
 mod reference;
+mod solder_mask;
 use pcbcraft_chrome::{properties, units};
 use pcbcraft_engine::board::{
     setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, groups::UserLayerGroup},
@@ -71,6 +72,8 @@ struct Candidate {
     tolerance: Vec<Length>,
     materials: Vec<Material>,
     plies: std::collections::BTreeMap<String, PlyFields>,
+    /// Front and back solder mask drafts, in that order.
+    masks: [solder_mask::Fields; 2],
 }
 impl Candidate {
     /// Seed fields in the current display unit without adopting any project changes.
@@ -110,7 +113,8 @@ impl Candidate {
             .collect();
         let roles = setup.stackup().strata.iter().map(|s| if let Stratum::Copper { role, .. } = s { *role } else { None }).collect();
         let groups = setup.stackup().layer_groups.clone();
-        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, tolerance, materials, plies }
+        let masks = [Side::Front, Side::Back].map(|side| solder_mask::Fields::new(setup.solder_mask(side), unit));
+        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, tolerance, materials, plies, masks }
     }
     /// Build and validate the complete candidate, preserving layer identities, pinned materials,
     /// construction, tolerances and fields not edited by this first graphical form.
@@ -128,6 +132,13 @@ impl Candidate {
         });
         value["materials"] = json!(self.materials);
         value["stackup"]["layer_groups"] = json!(self.groups);
+        for (fields, side) in self.masks.iter().zip(["front", "back"]) {
+            let stackup = value["stackup"].as_object_mut().ok_or("Invalid stackup draft")?;
+            match fields.value(side, unit)? {
+                Some(mask) => stackup.insert(format!("{side}_solder_mask"), json!(mask)),
+                None => stackup.remove(&format!("{side}_solder_mask")),
+            };
+        }
         for (i, length) in self.thickness.iter().enumerate() {
             let entry = value["stackup"]["strata"][i].as_object_mut().ok_or("Invalid stackup draft")?;
             match length.value(unit)? {

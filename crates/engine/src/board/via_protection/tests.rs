@@ -169,11 +169,13 @@ fn native_reader_refuses_malformed_protection() {
         .is_ok()
     );
     // Reference intent took format 69, so a protection-only 69 header is refused by the
-    // vocabulary rule rather than the newer-format rule; 71 is still from a newer release.
+    // vocabulary rule rather than the newer-format rule; matching groups took 71, so an empty
+    // 71 is refused the same way and only 72 is from a newer release.
     assert!(
         edit(&protected, &|board| board["format"] = json!("pcbcraft-board/69")).unwrap_err().contains("reference_intent requires board format 69")
     );
-    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/71")).unwrap_err().contains("newer"));
+    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/71")).unwrap_err().contains("matching_groups require board format 71"));
+    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/72")).unwrap_err().contains("newer"));
     assert_eq!(persistence::CURRENT_BOARD_FORMAT, plain_format, "unprotected boards keep the current write format");
 }
 

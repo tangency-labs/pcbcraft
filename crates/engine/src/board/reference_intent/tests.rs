@@ -459,7 +459,7 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     check(&invalid, "requires board format 69");
     invalid = valid.clone();
     invalid.as_object_mut().unwrap().remove("reference_intent");
-    check(&invalid, "both formats require it");
+    check(&invalid, "those formats require it");
     invalid = valid.clone();
     invalid["reference_intent"] = json!({});
     check(&invalid, "must be nonempty");

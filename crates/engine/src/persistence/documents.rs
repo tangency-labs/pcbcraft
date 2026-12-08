@@ -141,6 +141,8 @@ pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/69";
 /// Branch-specific review authority must not be accepted by a count-only reader.
 pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/70";
+/// Format 70 vocabulary plus authored length-matching groups.
+pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -507,6 +509,9 @@ struct BoardDocument {
     vias: Option<Vec<crate::board::track::Via>>,
     #[serde(default, deserialize_with = "super::present")]
     test_points: Option<Vec<crate::board::test_points::Record>>,
+    /// Authored matching groups, written only under the matching-group board header.
+    #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
+    matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     footprints: Vec<Footprint>,
 }
 
@@ -1242,6 +1247,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             vias: None,
             arcs: None,
             test_points: None,
+            matching_groups: None,
             teardrops: None,
             baseline: None,
             footprints: vec![],
@@ -1250,18 +1256,28 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
+    let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
+    if matching_group_format != board.matching_groups.is_some() {
+        return Err("board.json: matching_groups require board format 71, and format 71 requires matching_groups".into());
+    }
     let exact_reference_review = board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
-    let supports_reference_intent = exact_reference_review || board.format == REFERENCE_INTENT_BOARD_FORMAT;
-    if supports_reference_intent != board.reference_intent.is_some() || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty()) {
-        return Err("board.json: reference_intent requires board format 69 or 70 and must be nonempty; both formats require it".into());
+    let intent_format = board.format == REFERENCE_INTENT_BOARD_FORMAT;
+    // Formats 69 and 70 require a nonempty reference intent; format 71 carries the same
+    // vocabulary for boards whose matching groups need the newest header, with the intent
+    // itself optional there.
+    if (exact_reference_review || intent_format) != board.reference_intent.is_some()
+        || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
+    {
+        return Err("board.json: reference_intent requires board format 69 or 70 and must be nonempty; those formats require it, and format 71 carries it optionally".into());
     }
     if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
         return Err("board.json: exact reference review requires board format 70; format 70 requires at least one exact review".into());
     }
-    let supports_via_protection = supports_reference_intent || board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let supports_via_protection = exact_reference_review || intent_format || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
-    if (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) || (has_via_protection && !supports_via_protection) {
+    if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
         return Err("board.json: via protection requires board format 68 or later, and format 68 requires a via protection or board default".into());
     }
     let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
@@ -1620,6 +1636,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1638,6 +1655,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1712,6 +1730,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    if !has_island_policy && setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
+        return Err(format!("board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later"));
+    }
     let relations = board
         .relations
         .as_deref()
@@ -2030,6 +2051,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    if let Some(groups) = board.matching_groups {
+        Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
+        crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    }
     if let Some(intent) = board.reference_intent {
         intent.validate(project_data.board.setup.as_ref(), &project_data.net_registry).map_err(|e| format!("board.json: {e}"))?;
         Arc::make_mut(&mut project_data.board).reference_intent = Arc::new(intent);
@@ -2170,7 +2195,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
+    const NEWEST: &'static str = MATCHING_GROUP_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2387,6 +2412,7 @@ pub struct DocumentsEncoder {
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
+    matching_groups: MatchingGroupSteps,
 }
 
 /// Identical shared pins are reusable, but one immutable address cannot discard a different body.
@@ -2440,6 +2466,7 @@ impl DocumentsEncoder {
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
+            matching_groups: MatchingGroupSteps::default(),
         }
     }
 
@@ -3076,9 +3103,16 @@ impl DocumentsEncoder {
                             self.bytes.write_all(b",\n").map_err(|error| error.to_string())?;
                         }
                         board_metadata_tail(&mut self.bytes, &self.project)?;
-                        self.phase = 30;
+                        // Boards without groups keep their Save step count.
+                        self.matching_groups = MatchingGroupSteps::default();
+                        self.phase = if self.project.board.matching_groups.is_empty() { 30 } else { BOARD_MATCHING_GROUPS };
                     }
                     // The embedded bytes count against the board limit even before the baseline is complete.
+                }
+                BOARD_MATCHING_GROUPS => {
+                    if self.matching_groups.step(&mut self.bytes, &self.project)? {
+                        self.phase = 30;
+                    }
                 }
                 30 => {
                     if self.board_rows.step(&mut self.bytes, &self.project.board)? {
@@ -3381,6 +3415,7 @@ impl DocumentsEncoder {
 const SHEET_TEXTS: u8 = 41;
 const ASSET_PAYLOADS: u8 = 42;
 const BOARD_RELATIONS: u8 = 43;
+const BOARD_MATCHING_GROUPS: u8 = 44;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 
@@ -3421,10 +3456,11 @@ const SIZE_HEADER: u8 = 2;
 const SIZE_RELATIONS: u8 = 3;
 const SIZE_BASELINE: u8 = 4;
 const SIZE_TAIL: u8 = 5;
-const SIZE_ROWS: u8 = 6;
-const SIZE_ASSIGNMENTS: u8 = 7;
-const SIZE_FOOTPRINTS: u8 = 8;
-const SIZE_DONE: u8 = 9;
+const SIZE_GROUPS: u8 = 6;
+const SIZE_ROWS: u8 = 7;
+const SIZE_ASSIGNMENTS: u8 = 8;
+const SIZE_FOOTPRINTS: u8 = 9;
+const SIZE_DONE: u8 = 10;
 
 /// Resumable native board document size check matching the Save writer byte-for-byte.
 ///
@@ -3432,9 +3468,9 @@ const SIZE_DONE: u8 = 9;
 /// ([`crate::board::zones::ZoneValidationSteps`]), one [`BoardChecks`] step, one
 /// [`BoardHeaderSteps`] step (the opening, one setup material, layer, stratum or layer group, or
 /// the setup closer), one board relation record or its closing framing, one
-/// [`crate::board::update::BaselineEncoding`] step, the metadata tail, one [`BoardRows`] step, or
-/// one assignment or footprint record. No unit serializes more than one board record. Dropping the
-/// check at any point cancels it cleanly.
+/// [`crate::board::update::BaselineEncoding`] step, the metadata tail, one matching group or the
+/// groups' closing framing, one [`BoardRows`] step, or one assignment or footprint record. No unit
+/// serializes more than one board record. Dropping the check at any point cancels it cleanly.
 pub(crate) struct BoardSizeCheck {
     bytes: BoardByteCounter,
     phase: u8,
@@ -3445,6 +3481,7 @@ pub(crate) struct BoardSizeCheck {
     format: Option<&'static str>,
     baseline: crate::board::update::BaselineEncoding,
     baseline_steps: usize,
+    groups: MatchingGroupSteps,
     rows: BoardRows,
     rows_steps: usize,
     cursor: usize,
@@ -3471,6 +3508,7 @@ impl BoardSizeCheck {
             format: None,
             baseline: crate::board::update::BaselineEncoding::default(),
             baseline_steps: 0,
+            groups: MatchingGroupSteps::default(),
             rows: BoardRows::default(),
             rows_steps: 0,
             cursor: 0,
@@ -3517,6 +3555,7 @@ impl BoardSizeCheck {
             .saturating_add(relations)
             .saturating_add(baseline)
             .saturating_add(1)
+            .saturating_add(MatchingGroupSteps::steps(board))
             .saturating_add(rows)
             .saturating_add(board.assignments.len())
             .saturating_add(board.footprints().len());
@@ -3604,7 +3643,18 @@ impl BoardSizeCheck {
                     }
                     board_metadata_tail(&mut self.bytes, project)?;
                     self.unit(&mut budget);
-                    self.phase = SIZE_ROWS;
+                    self.phase = SIZE_GROUPS;
+                }
+                SIZE_GROUPS => {
+                    if board.matching_groups.is_empty() {
+                        self.phase = SIZE_ROWS;
+                        continue;
+                    }
+                    let done = self.groups.step(&mut self.bytes, project)?;
+                    self.unit(&mut budget);
+                    if done {
+                        self.phase = SIZE_ROWS;
+                    }
                 }
                 SIZE_ROWS => {
                     let done = self.rows.step(&mut self.bytes, board)?;
@@ -3801,6 +3851,11 @@ impl BoardHeaderSteps {
                             write!(bytes, ",\n      \"{field}\": {value}").map_err(io)?;
                         }
                     }
+                    for (field, mask) in [("front_solder_mask", &stackup.front_solder_mask), ("back_solder_mask", &stackup.back_solder_mask)] {
+                        if let Some(mask) = mask {
+                            write!(bytes, ",\n      \"{field}\": {}", serde_json::to_string(mask).map_err(|e| e.to_string())?).map_err(io)?;
+                        }
+                    }
                     bytes.write_all(b"\n    }\n  },\n").map_err(io)?;
                     self.enter(HEADER_DONE);
                     return Ok(true);
@@ -3811,7 +3866,8 @@ impl BoardHeaderSteps {
     }
 }
 
-/// Emit the optional board fields after accepted history and before the streamed arrays.
+/// Emit the optional board fields after accepted history and before matching groups and the
+/// streamed arrays.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
     let board = &project.board;
     if let Some(rules) = &board.rules {
@@ -3835,6 +3891,50 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
         writeln!(bytes, "  \"via_protection\": \"{}\",", protection.as_str()).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Resumable writer for the optional `matching_groups` array, shared by Save and
+/// [`BoardSizeCheck`] so both produce the same bytes. Boards without groups write nothing,
+/// so they keep their bytes.
+#[derive(Default)]
+struct MatchingGroupSteps {
+    /// Index of the next group to write.
+    index: usize,
+    /// Whether the array has been opened.
+    opened: bool,
+    /// Record separator state for [`record`].
+    first: bool,
+}
+
+impl MatchingGroupSteps {
+    /// Units a board's groups take: one per group plus the closing framing, or none without groups.
+    fn steps(board: &crate::board::Board) -> usize {
+        if board.matching_groups.is_empty() { 0 } else { board.matching_groups.len().saturating_add(1) }
+    }
+
+    /// Write at most one group record and return `Ok(true)` once the array is closed, or at
+    /// once when the board has no groups. The first call validates every group against the net
+    /// registry and opens the array; the last call writes the closing framing. Errors leave the
+    /// writer where it stopped; the caller abandons the whole document.
+    fn step(&mut self, bytes: &mut impl Write, project: &Project) -> Result<bool, String> {
+        let groups = &project.board.matching_groups;
+        if groups.is_empty() {
+            return Ok(true);
+        }
+        if !self.opened {
+            crate::board::matching_groups::validate(project)?;
+            bytes.write_all(b"  \"matching_groups\": [\n").map_err(|error| error.to_string())?;
+            self.opened = true;
+            self.first = true;
+        }
+        if let Some(group) = groups.get(self.index) {
+            record(bytes, &mut self.first, group)?;
+            self.index += 1;
+            return Ok(false);
+        }
+        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+        Ok(true)
+    }
 }
 
 /// Check zone, arc, teardrop, pad-stack and write-format facts before the header without visiting
@@ -3876,12 +3976,15 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Exact lineage needs the newest header,
-/// reference intent the one below it and via protection the one below that, so placement
-/// facts are always read; metered writers supply them from their existing footprint pass.
+/// header needs keeps its earlier format and bytes. Matching groups need the newest header,
+/// exact lineage the one below it, reference intent the one below that and via protection the
+/// one below that, so placement facts are always read; metered writers supply them from their
+/// existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if board.reference_intent.has_exact_lineage() {
+    if !board.matching_groups.is_empty() {
+        MATCHING_GROUP_BOARD_FORMAT
+    } else if board.reference_intent.has_exact_lineage() {
         EXACT_REFERENCE_REVIEW_BOARD_FORMAT
     } else if !board.reference_intent.is_empty() {
         REFERENCE_INTENT_BOARD_FORMAT

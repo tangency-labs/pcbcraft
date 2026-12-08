@@ -24,6 +24,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | ADD_VIA
             | MOVE_TRACKS
             | RESHAPE_TRACKS
+            | REPLACE_TRACK_PATH
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -247,6 +248,8 @@ pub struct CopperEditJob {
     /// Source obstacles highlighted by finished replacement validation, kept until publication.
     clearance_collisions: BTreeSet<String>,
     replacement_origins: Option<BTreeMap<Uuid, Uuid>>,
+    /// A path replacement's pending contact check, stepped before contact building.
+    contact_check: Option<super::replace_path::ContactCheck>,
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
     class_rules: Option<crate::board::class_rules::Context>,
@@ -425,6 +428,7 @@ impl Session {
             deferred_short: None,
             clearance_collisions: BTreeSet::new(),
             replacement_origins: None,
+            contact_check: None,
             replacement_geometry: None,
             replacement_validation: None,
             class_rules: None,
@@ -497,6 +501,12 @@ impl Session {
     }
 }
 impl CopperEditJob {
+    /// Whether this job is a `REPLACE_TRACK_PATH` dry run, whose validated candidate is dropped
+    /// before the result so committing it changes no board, revision or history.
+    fn is_replacement_dry_run(&self) -> bool {
+        self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true)
+    }
+
     /// The session settings this job was made with, for a follow-up job of the same edit.
     pub(super) fn policy(&self) -> (bool, crate::board::relations::RelationStage, bool) {
         (self.defer_net_reconciliation, self.relation_stage, self.capturing_review)
@@ -732,7 +742,8 @@ impl CopperEditJob {
     /// only after replacement validation, avoiding an extra browser batch for ordinary edits.
     /// Run shared candidate validation, relation finalization (reusing the budgeted island build
     /// when relations exist) and document-size checking here on the worker so committing on the
-    /// editor thread only publishes the prepared snapshot.
+    /// editor thread only publishes the prepared snapshot. A `REPLACE_TRACK_PATH` dry run keeps
+    /// its report and drops the candidate only after those checks pass, so it publishes nothing.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
         let mut prepared_highest = None;
@@ -760,6 +771,11 @@ impl CopperEditJob {
             )?;
             candidate = Some(Arc::new(prepared));
             prepared_highest = Some(highest);
+        }
+        // A dry run passes the same transaction checks as an applied replacement, then
+        // publishes nothing: no revision, history or observer change.
+        if self.is_replacement_dry_run() {
+            (candidate, prepared_highest) = (None, None);
         }
         let clearance_collisions = std::mem::take(&mut self.clearance_collisions);
         self.result = Some(Ok(PreparedCopperEdit {
@@ -851,13 +867,15 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements, created } =
+                let CandidateEdit { candidate, added, replacements, report, contact_check, created } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.created = created;
                 self.added = added;
+                self.report = report;
+                self.contact_check = contact_check;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
-                if matches!(self.command, ADD_TRACKS | ADD_VIA)
+                if matches!(self.command, ADD_TRACKS | ADD_VIA | REPLACE_TRACK_PATH)
                     && let Some(candidate) = &self.candidate
                 {
                     let view =
@@ -930,6 +948,19 @@ impl CopperEditJob {
                 if let (Some(lands), Some(candidate)) = (&self.lands, &self.candidate) {
                     self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
                 }
+            }
+            2 if self.contact_check.is_some() => {
+                // A path replacement first proves it keeps the run's contacts, within the budget.
+                let (Some(check), Some(lands)) = (self.contact_check.as_mut(), self.lands.as_deref()) else {
+                    return Err(CommandError::Unavailable("missing pad contacts".into()));
+                };
+                let source = &self.context.source;
+                let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+                if check.step(view, lands, budget)? {
+                    self.contact_check = None;
+                }
+                self.work = self.work.saturating_add(budget);
+                return Ok(false);
             }
             2 => {
                 if !self.builder.as_mut().is_some_and(|b| b.step(budget)) {
@@ -1245,6 +1276,7 @@ impl CopperEditJob {
                         (source.revision() + 1).max(regeneration.highest),
                         &crate::board::relations::RelationInput::default(),
                         contacts,
+                        false,
                         true,
                     )?;
                     if self.command == MERGE_TRACKS {
@@ -1286,14 +1318,16 @@ impl CopperEditJob {
                     return Err(CommandError::Unavailable("board finalization state is unavailable".into()));
                 };
                 let source = &self.context.source;
+                // A replacement dry run that passed regeneration and the final checks publishes nothing.
+                let keep = !self.is_replacement_dry_run();
                 self.result = Some(Ok(PreparedCopperEdit {
                     shove_landing: None,
                     stop_landing: None,
                     displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
                     clearance_collisions: std::mem::take(&mut self.clearance_collisions),
                     source: source.clone(),
-                    candidate: Some(Arc::new(finalize.project)),
-                    prepared_highest: Some(finalize.highest),
+                    candidate: keep.then(|| Arc::new(finalize.project)),
+                    prepared_highest: keep.then_some(finalize.highest),
                     command: self.command,
                     params: self.params.clone(),
                     class_rules: finalize.class_rules,
