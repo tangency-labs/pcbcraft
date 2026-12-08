@@ -321,6 +321,7 @@ impl Edit {
         if let Some(error) = Self::stratum_details(ui, candidate, self.selected_stratum, self.unit) {
             self.error = Some(error);
         }
+        Self::solder_masks(ui, candidate, self.unit);
         Self::layer_groups(ui, candidate);
         properties::section(ui, "Adjust dielectric thickness");
         form::card(ui, |ui| {
