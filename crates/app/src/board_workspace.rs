@@ -602,6 +602,12 @@ impl PcbApp {
         if workspace::ribbon_group(ui, "Cross-probe", &reveal).is_some() {
             self.views.reveal_highlight(self.views.active.id(), &self.session, self.preferences.selection_follow);
         }
+        workspace::ribbon_separator(ui);
+        match workspace::ribbon_group(ui, "Reports", &[self.bom_tool(), self.variants_tool()]) {
+            Some(0) => self.open_bom(),
+            Some(_) => self.open_variants(),
+            None => {}
+        }
     }
 
     /// Expose setup and package review from the PCB Layout workspace.
@@ -692,6 +698,16 @@ impl PcbApp {
             if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
                 self.views.active.cancel_board_pending_frame();
             }
+        }
+    }
+
+    /// List another page of the focused board view's displayed DRC result, the one after the
+    /// last cursor of `trail` (the first page when it is empty), by rerunning the same read-only
+    /// check job for that page. An out-of-date result is refused with a status message and its
+    /// page stays as it is.
+    pub(super) fn page_drc(&mut self, trail: Vec<pcbcraft_engine::board::drc::Cursor>) {
+        if let Some(target) = self.views.active.board.target {
+            self.message = self.views.active.board.drc.turn_page(&self.session, target, trail).err();
         }
     }
 

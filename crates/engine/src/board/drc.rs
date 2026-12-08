@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{CommandError, Session, schematic::Point};
 use pcbcraft_geometry::planar::Regions;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -34,8 +34,170 @@ pub const DEFAULT_MIN_TRACK_WIDTH_NM: i64 = 150_000;
 pub const DEFAULT_EDGE_CLEARANCE_NM: i64 = 300_000;
 /// Smallest via annular ring allowed when none is given, 0.1 mm.
 pub const DEFAULT_MIN_ANNULAR_RING_NM: i64 = 100_000;
-/// Violations listed per report; the counts still cover every finding.
-const MAX_LISTED: usize = 1000;
+/// Most violations one report page lists, and the default page size; the counts and `total`
+/// still cover every finding.
+pub const MAX_LISTED: usize = 1000;
+/// Most findings one check retains for listing, whatever the board's finding count or the
+/// requested page: an offset page keeps `offset + limit`, a cursor page keeps `limit`.
+pub const MAX_RETAINED: usize = 10 * MAX_LISTED;
+/// Largest accepted page `offset`, so an offset page retains at most [`MAX_RETAINED`]
+/// findings. Later findings are read with the `after` cursor. An offset at or past `total`
+/// lists an empty page.
+pub const MAX_PAGE_OFFSET: u64 = (MAX_RETAINED - MAX_LISTED) as u64;
+/// Longest accepted `after` cursor text, bounding what one request can make the check compare.
+pub const MAX_CURSOR_LEN: usize = 16 * 1024;
+
+/// Which window of the canonical finding order (kind, position, items, discovery order) one
+/// report lists: `limit` findings from canonical position `offset`, or the `limit` findings
+/// after an earlier report's `next` cursor. The same board, rules, copper pour state and page
+/// always list the same findings, so consecutive pages neither overlap nor skip. Removing or
+/// refilling pours keeps the revision but can change the findings, so every report carries a
+/// [`Fingerprint`] of its complete finding set; a page request that names the first page's
+/// fingerprint learns through [`Report::stale`] whether its findings still partition the same set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// Findings skipped from the start of the canonical order; 0 when `after` is given.
+    pub offset: usize,
+    /// List only findings after this canonical key, retaining at most `limit` while checking.
+    pub after: Option<Cursor>,
+    /// Most findings listed, from 1 to [`MAX_LISTED`].
+    pub limit: usize,
+    /// The fingerprint of the report this page continues, when the caller names one.
+    pub fingerprint: Option<Fingerprint>,
+}
+
+impl Default for Page {
+    /// The first [`MAX_LISTED`] findings, the report's historical listing.
+    fn default() -> Self {
+        Self { offset: 0, after: None, limit: MAX_LISTED, fingerprint: None }
+    }
+}
+
+/// An opaque position in the canonical finding order: the key of the last finding a page
+/// listed. Serialized as unpadded URL-safe base64 of the key's JSON, so clients pass it back
+/// unchanged; a cursor stays meaningful as a position even when the findings changed, and
+/// [`Report::stale`] tells the caller whether they did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor(Key);
+
+impl Cursor {
+    /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
+    /// base64, or a payload that is not a canonical key is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        use base64::Engine as _;
+        if text.is_empty() || text.len() > MAX_CURSOR_LEN {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()?;
+        serde_json::from_slice(&bytes).ok().map(Self)
+    }
+}
+
+impl Serialize for Cursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        let json = serde_json::to_vec(&self.0).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+    }
+}
+
+/// An order-independent digest of every finding of one check, listed or not: the wrapping sum
+/// of each finding's SHA-256 prefix. Two checks with the same findings have the same
+/// fingerprint whatever page they list, and a changed, added or removed finding changes it
+/// except with negligible probability. Serialized as 32 lowercase hex digits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fingerprint([u64; 2]);
+
+impl Fingerprint {
+    /// Add one finding's digest; the result does not depend on the order findings arrive in.
+    fn add(&mut self, violation: &Violation) {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(serde_json::to_vec(violation).unwrap_or_default());
+        for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
+            *lane = lane.wrapping_add(u64::from_be_bytes(*chunk));
+        }
+    }
+
+    /// Read 32 lowercase hex digits, as [`Self`] serializes; anything else is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return None;
+        }
+        Some(Self([u64::from_str_radix(&text[..16], 16).ok()?, u64::from_str_radix(&text[16..], 16).ok()?]))
+    }
+}
+
+impl std::fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}{:016x}", self.0[0], self.0[1])
+    }
+}
+
+impl Serialize for Fingerprint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl Page {
+    /// Read the optional `offset` (0 to [`MAX_PAGE_OFFSET`], default 0), `after` (an earlier
+    /// report's `next` cursor), `limit` (1 to [`MAX_LISTED`], default [`MAX_LISTED`]) and
+    /// `fingerprint` (an earlier report's 32 hex digits) request fields. Null, negative,
+    /// fractional, string or out-of-range numbers, a malformed cursor or fingerprint, and
+    /// `offset` together with `after` are `invalid_params`; other fields are ignored here.
+    pub fn from_params(params: &Value) -> Result<Self, CommandError> {
+        let read = |name: &str, min: u64, max: u64| -> Result<Option<usize>, CommandError> {
+            let Some(value) = params.get(name) else {
+                return Ok(None);
+            };
+            value
+                .as_u64()
+                .filter(|n| (min..=max).contains(n))
+                .and_then(|n| usize::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be an integer from {min} to {max}")))
+        };
+        let defaults = Self::default();
+        let fingerprint = params
+            .get("fingerprint")
+            .map(|value| {
+                value.as_str().and_then(Fingerprint::parse).ok_or_else(|| {
+                    CommandError::InvalidParams("fingerprint must be the 32 lowercase hex digits of an earlier report's fingerprint".into())
+                })
+            })
+            .transpose()?;
+        let after = params
+            .get("after")
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(Cursor::parse)
+                    .ok_or_else(|| CommandError::InvalidParams("after must be the next cursor of an earlier report".into()))
+            })
+            .transpose()?;
+        if after.is_some() && params.get("offset").is_some() {
+            return Err(CommandError::InvalidParams("give either offset or after, not both".into()));
+        }
+        // An offset page retains its whole prefix, so later findings are read by cursor.
+        let offset = read("offset", 0, MAX_PAGE_OFFSET).map_err(|_| {
+            CommandError::InvalidParams(format!(
+                "offset must be an integer from 0 to {MAX_PAGE_OFFSET}; read later findings with after set to the report's next cursor"
+            ))
+        })?;
+        Ok(Self {
+            offset: offset.unwrap_or(defaults.offset),
+            after,
+            limit: read("limit", 1, MAX_LISTED as u64)?.unwrap_or(defaults.limit),
+            fingerprint,
+        })
+    }
+
+    /// Findings retained while streaming: `limit` after a cursor, otherwise every canonical
+    /// position before this page's end. Either way at most [`MAX_RETAINED`].
+    fn retained(&self) -> usize {
+        if self.after.is_some() { self.limit } else { self.offset.saturating_add(self.limit) }
+    }
+}
 
 pub use super::relations::advisory::RelationAdvisory;
 
@@ -43,7 +205,7 @@ pub use super::relations::advisory::RelationAdvisory;
 pub use super::rules::Values as Rules;
 
 /// What a violation is about. The serialized names are stable for MCP clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// An authored zone refers to a retired or unresolved persistent net.
@@ -122,7 +284,8 @@ pub struct Violation {
     pub nets: Vec<ShortNet>,
 }
 
-/// The result of one check. `violations` is capped; `counts` covers every finding.
+/// The result of one check. `violations` lists one page of the canonical finding order;
+/// `counts` and `total` cover every finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub rules: Rules,
@@ -134,26 +297,61 @@ pub struct Report {
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class_rules: Option<super::class_rules::Context>,
+    /// At most `limit` findings starting at canonical position `offset`.
     pub violations: Vec<Violation>,
     pub counts: BTreeMap<Kind, usize>,
+    /// Every finding, listed or not.
     pub total: usize,
+    /// Canonical position of the first listed violation: the requested `offset`, or the number
+    /// of findings at or before the requested `after` cursor.
+    pub offset: usize,
+    /// Most violations this page could list, as requested.
+    pub limit: usize,
+    /// Offset of the next page, or null when this page reaches the last finding. Offsets past
+    /// [`MAX_PAGE_OFFSET`] are refused; `next` reads any page with bounded memory.
+    pub next_offset: Option<usize>,
+    /// Cursor naming this page's last listed finding, for the next request's `after`, or null
+    /// when this page reaches the last finding.
+    pub next: Option<Cursor>,
+    /// Digest of every finding of this check; equal on every page of the same finding set.
+    pub fingerprint: Fingerprint,
+    /// Present when the request named a `fingerprint`: true when this check's findings differ
+    /// from that report's (after removing or refilling pours, say), so this page does not
+    /// continue it and the caller should read again from the first page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
     /// Read-only results from the same checked snapshot. Never included in native counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relations: Option<RelationAdvisory>,
 }
 
-/// Count every finding while retaining only the first canonical report page. The sequence
-/// breaks equal-key ties in discovery order, matching the synchronous stable sort.
+/// Canonical finding order: kind, position, items, then discovery order, which makes every key
+/// unique and matches the synchronous stable sort.
+type Key = (Kind, i64, i64, Vec<String>, usize);
+
+/// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
+/// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
+/// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
 #[derive(Default)]
 struct Findings {
-    listed: BTreeMap<(Kind, i64, i64, Vec<String>, usize), Violation>,
+    listed: BTreeMap<Key, Violation>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
+    /// Findings at or before the page's `after` cursor; zero in offset mode.
+    before: usize,
+    fingerprint: Fingerprint,
+    page: Page,
 }
 
 impl Findings {
-    /// Retain bounded detail without losing totals; board-level outline findings are reported once.
+    /// Collect findings for one page of the canonical order.
+    fn new(page: Page) -> Self {
+        Self { page, ..Self::default() }
+    }
+
+    /// Retain bounded detail without losing totals; board-level outline findings are reported
+    /// once. A finding at or before the page's cursor is counted but never retained.
     fn push(&mut self, violation: Violation) {
         if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
             return;
@@ -162,27 +360,50 @@ impl Findings {
             return;
         }
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), self.total);
+        self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
-        if self.listed.len() < MAX_LISTED || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
+        if self.page.after.as_ref().is_some_and(|after| key <= after.0) {
+            self.before += 1;
+            return;
+        }
+        let retained = self.page.retained();
+        if self.listed.len() < retained || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
             self.listed.insert(key, violation);
-            if self.listed.len() > MAX_LISTED {
+            if self.listed.len() > retained {
                 self.listed.pop_last();
             }
         }
     }
+
     /// Finish either checker with the advisory from its exact board snapshot. Both sections
     /// are bounded independently; the advisory cannot change native findings or authored state.
     /// The effective drill-spacing rules are reported beside the board defaults.
+    /// The page lists at most `limit` retained findings, after skipping `offset` of them in
+    /// offset mode, and names the next page's offset and cursor while findings remain. A page
+    /// at or past the end lists nothing and has no next page. A page that names a fingerprint
+    /// is marked stale when this check's fingerprint differs.
     fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        let Page { offset, after, limit, fingerprint: requested } = self.page;
+        let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
+        let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
+        let end = offset.saturating_add(listed.len());
+        let more = end < self.total;
+        let next = listed.last().filter(|_| more).map(|(key, _)| Cursor(key.clone()));
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
             sources: effective.sources,
             class_rules,
-            violations: self.listed.into_values().collect(),
+            violations: listed.into_iter().map(|(_, violation)| violation).collect(),
             counts: self.counts,
             total: self.total,
+            offset,
+            limit,
+            next_offset: more.then_some(end),
+            next,
+            fingerprint: self.fingerprint,
+            stale: requested.map(|requested| requested != self.fingerprint),
             relations: RelationAdvisory::capture(view.project()),
         }
     }
@@ -348,7 +569,8 @@ impl BoardView<'_> {
         }
     }
 
-    /// Check this board against `rules` and return every finding, sorted by kind and position.
+    /// Check this board against `rules`, counting every finding and listing the first
+    /// [`MAX_LISTED`] in canonical order (kind, position, items).
     /// The board's saved hole-spacing rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
@@ -360,12 +582,13 @@ impl BoardView<'_> {
             }
         }
         effective.values = rules;
-        self.check_design_resolved(effective)
+        self.check_design_resolved(effective, Page::default())
     }
 
-    /// Report an unavailable check without publishing partial findings.
-    fn unsupported_geometry(self, effective: &super::rules::Effective, message: String) -> Report {
-        let mut found = Findings::default();
+    /// Report an unavailable check without publishing partial findings; its single finding is
+    /// listed only when `page` covers canonical position 0.
+    fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {
+        let mut found = Findings::new(page);
         found.push(Violation {
             kind: Kind::UnsupportedGeometry,
             message,
@@ -382,9 +605,10 @@ impl BoardView<'_> {
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
-    fn check_design_resolved(self, effective: super::rules::Effective) -> Report {
+    /// Every finding is computed and counted; only `page` of the canonical order is listed.
+    fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         let rules = effective.values;
-        let mut found = Findings::default();
+        let mut found = Findings::new(page.clone());
         let geometry = match self
             .require_post_machining_support()
             .and_then(|()| self.require_pad_group_drc_support())
@@ -392,7 +616,7 @@ impl BoardView<'_> {
             .and_then(|()| BoardGeometry::try_with_arcs(self))
         {
             Ok(geometry) => geometry,
-            Err(message) => return self.unsupported_geometry(&effective, message),
+            Err(message) => return self.unsupported_geometry(&effective, page, message),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self, &effective.hole_spacing);
@@ -552,8 +776,8 @@ impl BoardView<'_> {
     /// Detect physical copper shorts across pads, straight tracks, vias and circular arcs.
     /// Reports one [`Kind::Short`] violation per copper island that joins distinct intended nets,
     /// including direct pad contacts and arcs touching foreign copper. Listed violations are
-    /// capped at [`MAX_LISTED`] (1,000); `report.total > report.violations.len()` indicates
-    /// truncation. The report carries the board's effective defaults and their sources, but
+    /// capped at [`MAX_LISTED`] (1,000); `report.next_offset` is set when findings were not
+    /// listed. The report carries the board's effective defaults and their sources, but
     /// physical shorts do not consult class-specific rules, so `class_rules` is absent. Does not
     /// run clearance, dimension, outline or courtyard DRC checks; refuses teardrop boards.
     /// Requires a complete unbroken conductor projection.
@@ -811,6 +1035,117 @@ impl BoardView<'_> {
                 }
             }
         }
+    }
+
+    /// The `courtyard_overlap` findings of [`Self::check_courtyards`] for pairs that include at
+    /// least one `moved` placement, without footprint rule areas. Each pair keeps the earlier
+    /// placement first, so items, message and point equal the design check's finding for that
+    /// pair. Only moved courtyards are resolved up front;
+    /// a neighbour is resolved when the square from [`courtyard::reach_nm`] around its center
+    /// overlaps a moved courtyard on its side, so pair work scales with the moved set rather than
+    /// the board, and pairs of two stationary neighbours are never enumerated. Every pair with a
+    /// moved placement is checked so the total stays exact, but only the
+    /// [`MAX_REPORTED_COURTYARD_OVERLAPS`] findings first in the design check's report order
+    /// (see [`CourtyardOverlaps::push`]) are retained. Unknown IDs and footprints
+    /// without courtyards are ignored; nothing is filled or edited.
+    pub(crate) fn courtyard_overlaps_involving(self, moved: &std::collections::BTreeSet<String>) -> CourtyardOverlaps {
+        let mut found = CourtyardOverlaps { board: Some(self.target.board), ..CourtyardOverlaps::default() };
+        let ordinal = |id: &str| crate::schematic::wiring::parse_id(id, "footprint-").unwrap_or_default();
+        let moved: Vec<(u64, courtyard::Courtyard)> = self
+            .footprints_for_ids(moved)
+            .filter_map(|footprint| Some((ordinal(&footprint.id), courtyard::Courtyard::capture(&footprint)?)))
+            .collect();
+        if moved.is_empty() {
+            return found;
+        }
+        let board = &self.project().board;
+        let mut reaches = std::collections::HashMap::new();
+        let near = |placement: &super::Footprint| {
+            if moved.iter().any(|(id, _)| *id == placement.id) {
+                return false;
+            }
+            let Some(definition) = board.definition_for(placement) else { return false };
+            let Some(reach) = *reaches.entry(std::ptr::from_ref(definition)).or_insert_with(|| courtyard::reach_nm(definition)) else {
+                return false;
+            };
+            let square = [
+                placement.x_nm.saturating_sub(reach),
+                placement.y_nm.saturating_sub(reach),
+                placement.x_nm.saturating_add(reach),
+                placement.y_nm.saturating_add(reach),
+            ];
+            moved.iter().any(|(_, courtyard)| courtyard.bottom() == placement.bottom && courtyard::bounds_overlap(courtyard.bounds(), square))
+        };
+        let neighbours: Vec<(u64, courtyard::Courtyard)> =
+            self.footprints_where(near).filter_map(|footprint| Some((ordinal(&footprint.id), courtyard::Courtyard::capture(&footprint)?))).collect();
+        let mut all: Vec<(u64, bool, courtyard::Courtyard)> = moved
+            .into_iter()
+            .map(|(id, courtyard)| (id, true, courtyard))
+            .chain(neighbours.into_iter().map(|(id, courtyard)| (id, false, courtyard)))
+            .collect();
+        all.sort_by_key(|(id, _, _)| *id);
+        // Positions of moved entries in `all`, ascending, so a stationary entry is paired only
+        // with later moved entries and stationary pairs are never enumerated.
+        let moved_at: Vec<usize> = all.iter().enumerate().filter(|(_, (_, moved, _))| *moved).map(|(index, _)| index).collect();
+        for (i, (_, a_moved, a)) in all.iter().enumerate() {
+            let later: Box<dyn Iterator<Item = usize>> = if *a_moved {
+                Box::new(i + 1..all.len())
+            } else {
+                Box::new(moved_at[moved_at.partition_point(|&index| index <= i)..].iter().copied())
+            };
+            for j in later {
+                if let Some(violation) = a.overlap(&all[j].2) {
+                    found.push(violation);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Courtyard overlaps listed in one footprint-move result; `count` still covers every overlap.
+pub const MAX_REPORTED_COURTYARD_OVERLAPS: usize = 256;
+
+/// The `courtyard_overlap` findings that involve a moved footprint, as a footprint move reports
+/// them beside its dragged tracks. They are warnings: the move is not refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CourtyardOverlaps {
+    /// The board that was checked, or `None` when the project has no board.
+    pub board: Option<Uuid>,
+    /// At most [`MAX_REPORTED_COURTYARD_OVERLAPS`] overlaps, the first in the design check's
+    /// report order: kind, then marker position, then items, with ties in pair discovery order.
+    pub overlaps: Vec<Violation>,
+    /// Every overlap found, including those not retained.
+    pub count: usize,
+}
+
+impl CourtyardOverlaps {
+    /// Count one more overlap and retain it in the design check's report order (kind, marker
+    /// `x_nm`, `y_nm`, items; an equal key goes after those already held, as discovery order
+    /// breaks ties there). Once [`MAX_REPORTED_COURTYARD_OVERLAPS`] are held, an overlap that
+    /// sorts after all of them is only counted, and an earlier one displaces the last held.
+    pub fn push(&mut self, overlap: Violation) {
+        fn key(v: &Violation) -> (Kind, i64, i64, &[String]) {
+            (v.kind, v.at.x_nm, v.at.y_nm, &v.items)
+        }
+        self.count += 1;
+        let at = self.overlaps.partition_point(|held| key(held) <= key(&overlap));
+        if at < MAX_REPORTED_COURTYARD_OVERLAPS {
+            self.overlaps.insert(at, overlap);
+            self.overlaps.truncate(MAX_REPORTED_COURTYARD_OVERLAPS);
+        }
+    }
+
+    /// The command-result form: `board`, the total `count`, whether the list was `truncated`,
+    /// and at most [`MAX_REPORTED_COURTYARD_OVERLAPS`] `overlaps` in the design check's
+    /// violation shape (`kind`, `message`, `at`, `items`).
+    pub fn report(&self) -> Value {
+        json!({
+            "board": self.board,
+            "count": self.count,
+            "truncated": self.count > self.overlaps.len(),
+            "overlaps": self.overlaps.iter().take(MAX_REPORTED_COURTYARD_OVERLAPS).collect::<Vec<_>>(),
+        })
     }
 }
 
@@ -1139,10 +1474,11 @@ impl BoardView<'_> {
 }
 
 impl Session {
-    /// Validate the board address and rules, then report findings without editing anything.
+    /// Validate the board address, rules and optional `offset`/`limit` page, then report every
+    /// finding's count and the requested page of the canonical order without editing anything.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
-        let (view, effective) = self.design_check_inputs(params)?;
-        Ok(json!(view.check_design_resolved(effective)))
+        let (view, effective, page) = self.design_check_inputs(params)?;
+        Ok(json!(view.check_design_resolved(effective, page)))
     }
 
     /// Refuse a design check's bad board address or rules without running the check, so the
@@ -1151,8 +1487,9 @@ impl Session {
         self.design_check_inputs(params).map(drop)
     }
 
-    /// The board view and rule overrides a design check reads, with the check's errors.
-    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective), CommandError> {
+    /// The board view, rule overrides and listed page a design check reads, with the check's
+    /// errors. The page fields are not rule overrides and are removed before rules resolve.
+    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
@@ -1164,9 +1501,12 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            fields.remove("board");
+            for name in ["board", "offset", "after", "limit", "fingerprint"] {
+                fields.remove(name);
+            }
         }
-        Ok((view, view.resolve_rules(&overrides)?))
+        let page = Page::from_params(params)?;
+        Ok((view, view.resolve_rules(&overrides)?, page))
     }
 }
 
@@ -1184,6 +1524,7 @@ mod hole_tests;
 
 mod courtyard;
 mod holes;
+pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {

@@ -79,6 +79,25 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// #1030: the View ribbon's Preferences button is a stable live target that opens the
+/// Preferences dialog at the view options, without changing the project.
+#[test]
+fn named_view_preferences_opens_preferences_at_the_view_options() {
+    let mut h = ready();
+    let before = h.state().session.inspect();
+    crate::tests::click(&mut h, "View");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Editors:"})).unwrap();
+    let names = handles["handles"].as_array().unwrap();
+    assert!(names.iter().any(|t| t["name"] == "toolbar:Editors:Preferences" && t["enabled"] == true), "{handles}");
+    assert!(!names.iter().any(|t| t["name"] == "toolbar:Editors:Settings"), "{handles}");
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Editors:Preferences"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(matches!(h.state().dialog, crate::Dialog::Preferences(_)));
+    h.run();
+    h.get_by_label("Follow selection mode");
+    assert_eq!(h.state().session.inspect(), before);
+}
+
 /// The named Home action starts the open job directly.
 #[test]
 fn named_home_open_starts_the_project_picker() {
@@ -269,6 +288,8 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
+    ("variants", |h| h.state_mut().open_variants()),
+    ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
     ("sheet", |h| {
         let app = h.state_mut();
@@ -1250,6 +1271,131 @@ fn named_drc_finding_selects_and_frames_its_track() {
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
     assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == false), "{handles}");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap_err().contains("disabled"));
+}
+
+/// Wait for the focused view's DRC card to finish its queued check through ordinary frames.
+fn finish_card_check(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..1000 {
+        h.step();
+        if !h.state().views.active.board.drc.pending() {
+            break;
+        }
+    }
+    h.run();
+    assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
+}
+
+/// The DRC card pages through more findings than one listing holds. Previous and Next page are
+/// live targets disabled at the ends; each page lists the same findings as `pcb.check_design`
+/// with that offset, with the engine's total. Row targets use the global finding position, so
+/// `finding:1000` on the second page focuses that finding. Enter on a focused page button pages
+/// like a click. An edit disables every paging and row target and a direct page request is
+/// refused, and nothing ever edits the project.
+#[test]
+fn named_drc_pages_list_every_finding_with_global_row_targets() {
+    use pcbcraft_engine::{board::drc::MAX_LISTED, schematic::Point};
+    let mut h = ready();
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+    h.state_mut().browser.open = false;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let top = {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id.to_string()
+    };
+    // Five zigzag routes of narrow segments: every segment is its own track width finding, so
+    // the board has more findings than one card page lists.
+    for row in 0..5i64 {
+        let points: Vec<Point> =
+            (0..256i64).map(|step| Point { x_nm: step * 200_000, y_nm: 20_000_000 + row * 2_000_000 + (step % 2) * 200_000 }).collect();
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let board = h.state().views.active.board.target.unwrap().board;
+    let engine = |h: &Harness<'_, PcbApp>, offset: usize| h.state().session.check_design(&json!({"board":board,"offset":offset})).unwrap();
+    let first = engine(&h, 0);
+    let second = engine(&h, MAX_LISTED);
+    let total = first["total"].as_u64().unwrap() as usize;
+    assert!(total > MAX_LISTED, "the fixture needs a second page: {total}");
+    let state = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (app.session.revision(), app.files.dirty(&app.session), app.session.available("edit.undo"), app.session.inspect())
+    };
+    let before = state(&h);
+
+    let prefix = format!("board_drc:{view}:");
+    let previous = format!("{prefix}page:previous");
+    let next = format!("{prefix}page:next");
+    let enabled = |h: &mut Harness<'_, PcbApp>, name: &str| {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().find(|target| target["name"] == name).map(|target| target["enabled"] == true)
+    };
+    let listed = |h: &Harness<'_, PcbApp>| {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        (report.offset, report.total, report.next_offset, json!(report.violations))
+    };
+    let range = |from: usize| format!("{}–{} of {total} findings", from + 1, (from + MAX_LISTED).min(total));
+
+    h.state_mut().run_drc();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h), (0, total, Some(MAX_LISTED), first["violations"].clone()));
+    assert!(h.query_by_label_contains(&range(0)).is_some(), "the card shows the first page's range");
+    assert_eq!(enabled(&mut h, &previous), Some(false), "the first page has no previous page");
+    assert_eq!(enabled(&mut h, &next), Some(true));
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:0")), Some(true));
+
+    click_handle(&mut h, &next);
+    finish_card_check(&mut h);
+    let after = second["next_offset"].as_u64().map(|offset| offset as usize);
+    assert_eq!(listed(&h), (MAX_LISTED, total, after, second["violations"].clone()));
+    assert!(h.query_by_label_contains(&range(MAX_LISTED)).is_some(), "the card shows the second page's range");
+    assert_eq!(enabled(&mut h, &previous), Some(true));
+    assert_eq!(enabled(&mut h, &next), Some(after.is_some()));
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:0")), None, "first-page rows are no longer listed");
+
+    // The global row target on the second page focuses the engine's finding at that position.
+    let finding = &second["violations"][0];
+    let tracks: std::collections::BTreeSet<_> =
+        finding["items"].as_array().unwrap().iter().filter_map(|item| uuid::Uuid::parse_str(item.as_str()?).ok()).collect();
+    assert!(!tracks.is_empty(), "{finding}");
+    click_handle(&mut h, &format!("{prefix}finding:{MAX_LISTED}"));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().views.active.board.tracks.selected, tracks);
+
+    click_handle(&mut h, &previous);
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h), (0, total, Some(MAX_LISTED), first["violations"].clone()));
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:0")), Some(true));
+
+    h.get_by_label("Next page").focus();
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED, "Enter on the focused Next page button pages");
+    assert_eq!(state(&h), before, "paging and focusing edit nothing");
+
+    let revision = h.state().session.revision();
+    let ends = [Point { x_nm: 0, y_nm: 60_000_000 }, Point { x_nm: 5_000_000, y_nm: 60_000_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":ends,"expected_revision":revision}));
+    h.run();
+    assert_eq!(enabled(&mut h, &previous), Some(false), "an out-of-date result cannot page");
+    assert_eq!(enabled(&mut h, &next), Some(false));
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:{MAX_LISTED}")), Some(false));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":previous})).unwrap_err().contains("disabled"));
+    let edited = state(&h);
+    h.state_mut().page_drc(Vec::new());
+    assert_eq!(h.state().message.as_deref(), Some(crate::board_drc::OUT_OF_DATE));
+    assert!(!h.state().views.active.board.drc.pending(), "a refused page queues no check");
+    assert_eq!(listed(&h).0, MAX_LISTED, "the displayed page stays");
+    assert_eq!(state(&h), edited);
 }
 
 /// A finding over two overlapping Board Outline drawings frames both and focuses its marker

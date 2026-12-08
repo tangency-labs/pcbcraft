@@ -21,7 +21,9 @@ for scope and version details. There are no new editor controls in this slice.
 [zone outlines](../pcb/copper-zone-outlines.md#shared-commands) through the same revision-checked
 transactions as PCB Layout. A derived typed net target is promoted in the same
 undo step as creation; inspection reports authored zone records and current net
-identity state. These commands do not create conductive fill.
+identity state. These commands do not create conductive fill. `pcb.add_zone`
+adds the new zone's UUID to its result as `zone_id`; `pcb.set_zone` and
+`pcb.delete_zones` take that ID.
 
 `pcb.inspect_zone_fill` reports the current fill without starting a pour. With
 `geometry: true` it also returns each zone's filled copper as outer loops and
@@ -45,7 +47,8 @@ zones and operate on a subset.
 transactions as canvas Board Outline editing. Each takes `board` and
 `expected_revision`; creation also takes a `layer` UUID, ordered `points`
 (`x_nm`, `y_nm` integers) and `closed`. Updating takes `drawing`, `points` and
-`closed`; deleting takes `drawing`. Inspection exposes layer metadata and drawing
+`closed`; deleting takes `drawing`. Creation adds the new drawing's UUID to its
+result as `drawing_id`, the ID updating and deleting take. Inspection exposes layer metadata and drawing
 identities at `project.boards[].layers` and `.drawings`. Paths contain 2–256
 vertices (at least three when closed), without a repeated closing vertex. Only
 Board Outline layers accept these graphics in this slice. Open paths are allowed,
@@ -62,6 +65,16 @@ starts on `layer`, so no change may sit at vertex 0; a refusal names the change,
 its vertex and the vertices it could use. Omitted
 width, via diameter and drill use the board routing preferences, including layer
 changes; explicit drills must be smaller than their pads.
+The result adds `track_ids`, the new segments' UUIDs in path order, and
+`via_ids`, the layer-change vias' UUIDs in vertex order (empty without layer
+changes), to the inspection or, with `inspect: false`, to `revision`. They are the
+IDs `project.boards[].tracks` and `.vias` list and `pcb.delete_tracks` accepts.
+`track_ids` name only the route itself. When the request also submits a shove
+plan's `replacements`, each replaced track keeps its own ID on one leg, and
+`replacement_track_ids` lists the new IDs of its other legs, in `replacements`
+order and then leg order (empty when no replacement splits a track); `via_moves`
+keep their vias' IDs. Those are board track IDs too, accepted by
+`pcb.delete_tracks`.
 
 `pcb.unroute_connection` takes `board`, `expected_revision`, and `from` and `to`
 addresses such as `{"footprint":"footprint-7","pad":"2"}`. Pick `from` on the
@@ -79,8 +92,26 @@ behavior and other refusal cases.
 
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
-representative `at` point and `items`), `counts` per kind and the `total`, listing at
-most 1000 findings. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
+representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
+`total` always cover every finding, while `violations` lists one page of them in a
+deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
+sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
+or `null` once the page reaches the last finding. Repeat the request with `after` set to
+`next` to read every finding; each such request keeps at most `limit` findings in memory
+however late the page is. `offset` (0–9000, default 0) is also accepted and the report
+echoes `offset`, the position of its first listed finding, and `limit`, and gives
+`next_offset`. An offset page keeps its whole prefix in memory, so offsets above 9000 are
+refused and point to `after`; `offset` and `after` cannot be combined. Pages of the same
+revision and rules never overlap or skip while the copper pours stay as they are. Each
+report also gives `fingerprint`, 32 hex digits that digest every finding, listed or not,
+so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
+the revision but can change the findings: pass the first page's `fingerprint` with each
+later page request, and the report adds `stale`, which is `true` when this check's
+findings differ from that page's. Read again from the first page then. A `fingerprint`
+that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
+`next`, is refused as `invalid_params`. A page at or past `total` is empty. A
+non-integer, negative or out-of-range `offset` or `limit` is
+refused as `invalid_params`. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
 middle of the gap between the nearest copper of its two objects, an `outside_board`
 finding's is a point of the copper that is off the board, and an `edge_clearance`
 finding's is the middle of the gap to the nearest board edge, or where the copper crosses
@@ -153,8 +184,9 @@ it with what the open project exports now, the project netlist or, for a board
 file, that board's accepted netlist, without editing anything. `execute` returns
 `comparison`: `matches`, `identical`, the counts on both sides, `differences`
 such as a terminal on another net (named with its net in the design and the
-file's net it is on), and `notes` for renamed nets and other changes that leave connectivity
-alone. Terminals are matched by part and terminal, never by net name or
+file's net it is on), `notes` for renamed nets and other changes that leave connectivity
+alone, and `net_changes`, the terminals each existing net gained or lost, including
+those of added or removed parts. Terminals are matched by part and terminal, never by net name or
 position; see [comparing a file with the design](../formats/netlist-format.md#comparing-a-file-with-the-design).
 
 `pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
@@ -201,7 +233,7 @@ lost reference would be refused with `remap_required` or `would_lose` and
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
-that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
+that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,

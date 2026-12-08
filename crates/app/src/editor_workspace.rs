@@ -1682,6 +1682,7 @@ impl PcbApp {
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
+                crate::board_drc::Action::Page { trail } => self.page_drc(trail),
                 crate::board_drc::Action::Cancel { cancel_deferred_frame: true }
                 | crate::board_drc::Action::Close { cancel_deferred_frame: true } => self.views.active.cancel_board_pending_frame(),
                 crate::board_drc::Action::Cancel { cancel_deferred_frame: false }
