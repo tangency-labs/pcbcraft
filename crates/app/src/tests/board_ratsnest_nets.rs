@@ -13,6 +13,12 @@ use uuid::Uuid;
 /// separate rows and named by local labels, open in PCB Layout: two persistent nets with one
 /// airwire each. Returns the symbol IDs in order.
 pub(crate) fn two_nets<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
+    two_nets_with(true)
+}
+
+/// [`two_nets`], optionally without the board copper setup, so the pads resolve no copper layers
+/// and have no copper lands while the accepted nets and their airwires remain.
+fn two_nets_with<'a>(copper_setup: bool) -> (Harness<'a, PcbApp>, Vec<String>) {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -49,9 +55,11 @@ pub(crate) fn two_nets<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
         h.state_mut().run(pcbcraft_engine::nets::PROMOTE, &json!({"anchor":{"symbol":symbol,"terminal":"1"},"expected_revision":revision}));
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
     }
-    let revision = h.state().session.revision();
-    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
-    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    if copper_setup {
+        let revision = h.state().session.revision();
+        h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    }
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
@@ -363,4 +371,14 @@ fn nets_needs_a_board_in_pcb_layout() {
     assert_eq!(h.state().views.active.workspace, Workspace::Board);
     click(&mut h, "View");
     assert!(h.get_by_label("Toggle Net Inspector").accesskit_node().is_disabled());
+}
+
+/// Pads without copper lands (no board copper setup) still carry their accepted nets, so the
+/// Net Inspector lists both nets and every airwire resolves to its persistent net.
+#[test]
+fn nets_without_copper_setup_still_list_and_resolve() {
+    let (mut h, _) = two_nets_with(false);
+    assert_eq!(board_net_count(&mut h), 2);
+    let names: std::collections::BTreeSet<_> = ratsnest_nets(&mut h).into_iter().map(|(_, name, _)| name).collect();
+    assert_eq!(names, ["NA".to_owned(), "NB".to_owned()].into());
 }

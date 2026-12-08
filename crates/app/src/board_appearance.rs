@@ -83,12 +83,14 @@ impl Connectivity {
     }
 
     /// Every persistent net with pads on this board, with its accepted membership and pad count.
-    /// Each pad resolves through [`Self::pad_identity`], so a net whose pads all sit on shorted
-    /// copper is still listed; pads that resolve to no net are skipped, and a net split over
-    /// several islands is listed once.
+    /// Pads come from both the logical pad nets and the copper islands, each counted once, and
+    /// resolve through [`Self::pad_identity`]. A net whose pads sit on shorted copper, or on a
+    /// board without copper setup, is still listed; pads that resolve to no net are skipped, and
+    /// a net split over several islands is listed once.
     pub(super) fn board_nets(&self) -> BTreeMap<Uuid, (usize, usize)> {
         let mut nets = BTreeMap::<Uuid, (usize, usize)>::new();
-        for (footprint, number) in self.copper.pads.keys() {
+        let pads: std::collections::BTreeSet<_> = self.pad_nets.keys().chain(self.copper.pads.keys()).collect();
+        for (footprint, number) in pads {
             if let Some((net, membership)) = self.pad_identity(footprint, number) {
                 nets.entry(net).or_insert((membership, 0)).1 += 1;
             }

@@ -511,7 +511,7 @@ impl<'a> BoardView<'a> {
     /// when one exists, otherwise from routed copper and pads.
     fn presentation(self, include_ids: bool, use_fill: bool) -> Result<CopperPresentation, String> {
         self.require_no_teardrops()?;
-        let lands = lands(self);
+        let (lands, pad_memberships) = lands_and_pad_memberships(self, include_ids);
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let items = CopperItems { lands: &lands, tracks, vias, arcs };
         let (copper, members) = match self.filled_zones().filter(|_| use_fill) {
@@ -556,14 +556,9 @@ impl<'a> BoardView<'a> {
         let (net_ids, pad_nets) = if include_ids {
             let ids: BTreeMap<_, _> = intent.ids.iter().map(|(&id, &member)| (member, id)).collect();
             let net_ids = net_memberships.iter().map(|member| member.and_then(|index| ids.get(&index).copied())).collect();
-            // A pad's logical net does not depend on contact, so a shorted island cannot hide it.
-            let pad_nets = lands
-                .iter()
-                .filter_map(|land| {
-                    let member = land.role_membership?;
-                    Some((land.key.clone(), (*ids.get(&member)?, member)))
-                })
-                .collect();
+            // A pad's logical net depends on neither contact nor copper layers, so neither a shorted
+            // island nor a board without copper setup can hide it.
+            let pad_nets = pad_memberships.into_iter().filter_map(|(key, member)| Some((key, (*ids.get(&member)?, member)))).collect();
             (net_ids, pad_nets)
         } else {
             (Vec::new(), BTreeMap::new())
@@ -640,6 +635,28 @@ fn routed_ids<'a>(nodes: &'a [usize], items: CopperItems<'a>) -> impl Iterator<I
 /// physical copper and pads on an unconfigured board are omitted.
 pub(super) fn lands(view: BoardView<'_>) -> Vec<Land> {
     lands_from_footprints(view.footprints())
+}
+
+/// A projected pad's footprint ID and number with its accepted membership.
+type PadMembership = ((String, String), usize);
+
+/// Project the footprints once into copper lands and, when `with_memberships` is set, each
+/// projected pad's accepted membership keyed by footprint ID and pad number. Memberships come
+/// from the pads themselves, so a pad without copper lands (no resolved copper layers) is still
+/// listed; pads without a membership are absent. Without `with_memberships` the list is empty.
+fn lands_and_pad_memberships(view: BoardView<'_>, with_memberships: bool) -> (Vec<Land>, Vec<PadMembership>) {
+    let mut memberships = Vec::new();
+    let mut lands = Vec::new();
+    for footprint in view.footprints() {
+        let id = footprint.id.clone();
+        for pad in footprint.pads {
+            if with_memberships && let Some(member) = pad.net_membership {
+                memberships.push(((id.clone(), pad.number.clone()), member));
+            }
+            lands.extend(split_lands(&id, pad));
+        }
+    }
+    (lands, memberships)
 }
 
 /// Reuse already projected footprints, including bounded checker preparation batches.
