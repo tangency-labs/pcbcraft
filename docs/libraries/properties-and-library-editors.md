@@ -318,12 +318,40 @@ coordinates in millimetres. The header shows the pin count, the number range and
 numbers that repeat within one unit; a number shown in several units is one shared
 terminal, not a duplicate. A click on a value edits it in place with the field or
 dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
-**Add pin** row adds a pin that continues the unit's last pin, and each row's bin
-deletes it. An added pin whose number another unit already shows joins that terminal
+**Add pin** row adds a pin that continues the unit's last pin and edits its first
+cell, and each row's bin deletes it. An added pin whose number another unit already shows joins that terminal
 and takes its name and type. A sorted table stays sorted when a pin is added or an
 edit in the sorted column ends. A pin without a native lead shows an empty length
 and keeps no lead unless a length is entered; its style and orientation are
 read-only until then.
+
+While a cell is being edited, the table can be filled from the keyboard. Opening a
+text cell selects its value, so typing replaces it. **Tab** and **Shift+Tab** move
+to the next or previous editable cell, continuing on the next or previous row and
+skipping read-only cells such as an existing pin's unit or the style of a pin
+without a lead.
+**Enter** moves to the first editable cell of the next row; on the last row it adds
+a pin to that row's unit, as **Add pin** does, and edits its first cell. With one
+unit, editing starts at **Number**. With several units, a pin added in the table
+starts at **Unit**, a dropdown of the symbol's units; an existing pin's unit is
+read-only, so its row starts at **Number**. When **Unit** narrows the table to one
+unit and an added pin picks another, the filter switches to the picked unit so the
+pin stays in view. **Escape** restores only the cell being edited and leaves the
+table open.
+A dropdown cell opens its list as it is entered; typing the first letters of an
+option picks it, **Up** and **Down** step through the options, and **Tab** or
+**Enter** keep the picked option and move on. These keys stay in the table: they do
+not move to the dialog's other controls or press **OK** or **Cancel**.
+
+Right-click a row for **Insert pin above**, **Insert pin below** and **Delete
+pin**. An inserted pin takes the row's unit, the next free number and its lead
+(X, style, orientation and length), one pin pitch above or below its pin, and its
+first cell (Number, or Unit with several units) opens for editing. It appears next to the row; in a sorted table it
+moves to its sorted place once an edit in the sorted column ends. While a cell is
+being edited, **Ctrl+Shift+=** (or **Ctrl+Plus**) inserts above the edited row,
+**Ctrl+=** inserts below it and **Ctrl+-** deletes it, moving the edit to the next
+row. While a cell is edited these keys do not change the interface zoom. With the
+row menu open, **Escape** closes the menu and leaves the cell edit as it is.
 
 **OK** applies all changed, added and deleted pins as one library transaction, so
 one Undo reverts the table. Name and electrical type stay the same in every unit

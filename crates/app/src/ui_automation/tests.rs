@@ -2656,6 +2656,35 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
 }
 
+/// The pin table's row menu opens from a named secondary click on a cell, and its named items
+/// insert a pin below and above the row and delete one, through named input only.
+#[test]
+fn named_pin_table_row_menu_inserts_and_deletes_pins() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_list");
+    let count = |h: &Harness<'_, PcbApp>| (0..8).find(|n| h.query_by_label(&format!("Pins: {n}")).is_some());
+    assert_eq!(count(&h), Some(2));
+    for (item, pins) in [("insert_below", 3), ("insert_above", 4), ("delete", 3)] {
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("library_pin_list:pin-0:menu:{item}")})).is_err(), "closed menu");
+        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"library_pin_list:pin-0:name"},"button":"right"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, &format!("library_pin_list:pin-0:menu:{item}"));
+        assert_eq!(count(&h), Some(pins), "after {item}");
+        if item != "delete" {
+            // An inserted pin's Number is being edited; Escape ends that edit only.
+            command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+            assert!(matches!(h.state().dialog, crate::Dialog::LibraryPinList(_)), "Escape ended the cell edit, not the dialog");
+        }
+    }
+}
+
 /// The pin table can be edited through named input only: a name cell, a type option, an added
 /// pin, a deleted pin and OK, applied as one library edit.
 #[test]
