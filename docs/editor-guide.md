@@ -1047,9 +1047,11 @@ project reopening discards obsolete completions, and stale findings stop drawing
 canvas markers. Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
-request expires. A headless command still returns its report directly. Both the
-card and headless report list at most 1,000 violations, while `counts` and `total`
-cover every finding.
+request expires. A headless command still returns its report directly. The card
+lists the first 1,000 findings and notes how many of the total it shows when there
+are more; `counts` and `total` always cover every finding. `pcb.check_design`
+reads any further findings in pages with `limit` and the `after` cursor (see
+[Headless MCP](automation/headless-mcp.md)).
 These rule values are fixed defaults until net classes and board rules arrive (#77);
 zones, hole spacing, silkscreen and solder mask are not checked, so a clean result is
 not a manufacturing sign-off.

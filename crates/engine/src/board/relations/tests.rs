@@ -1752,9 +1752,10 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained base and require the only changes to existing engine
-/// contracts to be optional ECO, dry-run, drill-spacing and global-label-shape inputs and
-/// the ignored inspection-only arc record fields. The fixture is the `076617f63e8d`
-/// pre-relations snapshot updated for `command_api_version: 2` and `annotate.preview.options`.
+/// contracts to be optional ECO, dry-run, design-check paging, drill-spacing and
+/// global-label-shape inputs and the ignored inspection-only arc record fields. The fixture is
+/// the `076617f63e8d` pre-relations snapshot updated for `command_api_version: 2` and
+/// `annotate.preview.options`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1792,9 +1793,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
             }
-            // Optional drill-spacing inputs (#906); every other rule field is unchanged.
+            // Optional report paging (#276) and drill-spacing (#906) inputs; every other check
+            // field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
-                for field in ["hole_to_hole_nm", "hole_to_copper_nm"] {
+                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
             }
