@@ -3,6 +3,7 @@ mod arcs;
 
 use std::io::Cursor;
 
+mod catalog_cache;
 mod command_api;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
