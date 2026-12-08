@@ -37,13 +37,16 @@ pub(crate) fn two_nets<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
         );
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
     }
-    // Name each net with a local label on its first pin, which gives it a persistent net record.
+    // Name each net with a local label on its first pin and promote it to a persistent net record.
     for (symbol, name) in [(&symbols[0], "NA"), (&symbols[2], "NB")] {
         let terminal = pcbcraft_engine::schematic::Terminal::parse(&json!({"symbol":symbol,"terminal":"1"})).unwrap();
         let at = h.state().session.project().unwrap().terminal_position(terminal).unwrap();
         let revision = h.state().session.revision();
         h.state_mut()
             .run(pcbcraft_engine::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::nets::PROMOTE, &json!({"anchor":{"symbol":symbol,"terminal":"1"},"expected_revision":revision}));
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
     }
     let revision = h.state().session.revision();
