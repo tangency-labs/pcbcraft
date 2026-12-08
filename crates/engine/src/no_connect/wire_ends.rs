@@ -95,6 +95,11 @@ impl Project {
             + self.sheets.iter().map(|sheet| sheet.no_connect_ends.len()).sum::<usize>()
     }
 
+    /// Whether a bus entry's wire end sits on this sheet point, which connects a wire ending there.
+    fn on_bus_entry(&self, at: Point) -> bool {
+        self.bus_entry_wire_ends().any(|end| end == at)
+    }
+
     /// Count explicit incident edges; geometric crossings alone never create an endpoint.
     pub fn wire_end_degree(&self, id: u64) -> usize {
         self.wires().iter().filter(|wire| wire.endpoints().contains(&WireEndpoint::Junction(id))).count()
@@ -139,7 +144,7 @@ impl Project {
         let degree = if self.no_connect_ends.is_empty() { BTreeMap::new() } else { self.wire_end_degrees() };
         self.no_connect_ends.iter().filter_map(move |&id| {
             let at = *self.junctions.get(&id)?;
-            Some((WireTarget { junction: format!("junction-{id}") }, at, degree.get(&id) != Some(&1)))
+            Some((WireTarget { junction: format!("junction-{id}") }, at, degree.get(&id) != Some(&1) || self.on_bus_entry(at)))
         })
     }
 
@@ -222,7 +227,8 @@ impl Project {
                 let Some(wire) = owners.get(&id) else { continue };
                 let target = WireTarget { junction: format!("junction-{id}") };
                 let appearance = WireAppearance { sheet: sheet.target, wire: wire.clone(), at };
-                let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+                // A bus entry connects the end it touches, so a mark there conflicts.
+                let rule = if marked { (!free || view.on_bus_entry(at)).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
                 if marked {
                     report.total_markers += 1;
                     if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
@@ -268,7 +274,8 @@ impl Session {
         }
         let mut next = original.clone();
         next.sheet_index = index;
-        if marked && next.wire_end_degree(id) != 1 {
+        let touches_entry = next.junctions.get(&id).is_some_and(|&at| next.on_bus_entry(at));
+        if marked && (next.wire_end_degree(id) != 1 || touches_entry) {
             return Err(CommandError::InvalidParams("A wire no-connect mark requires a dangling wire end.".into()));
         }
         if marked && next.no_connect_count() >= MAX_MARKERS {

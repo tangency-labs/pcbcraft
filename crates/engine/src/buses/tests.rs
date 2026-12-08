@@ -295,6 +295,12 @@ fn dangling_points_and_wire_ends() {
     let report = s.project().unwrap().check_no_connects(s.revision());
     let dangling: Vec<_> = report.wire_findings.iter().map(|f| f.appearance.at).collect();
     assert_eq!(dangling, [Point { x_nm: 6 * G, y_nm: -8 * G }], "only the far end dangles");
+    // The entry connects the wire end on it, so that end cannot be marked no-connect.
+    let on_entry = Point { x_nm: 6 * G, y_nm: -2 * G };
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == on_entry).unwrap().0;
+    let revision = s.revision();
+    assert!(s.execute(no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":revision})).is_err());
+    assert_eq!(s.revision(), revision, "the refused mark changes nothing");
 }
 
 /// Healing and cleaning up wires leave buses and entries untouched, and never join a bus to a
