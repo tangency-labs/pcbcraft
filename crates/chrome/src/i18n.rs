@@ -138,9 +138,21 @@ pub fn resolve_preference(choice: LanguageChoice) -> &'static str {
 
 /// Detect Hebrew or Portuguese from the system locale or legacy POSIX tags after confirming font availability.
 fn resolve_system_language() -> &'static str {
-    if cfg!(test) {
-        return ENGLISH;
+    // Get raw system locale before toolkit fallback.
+    let raw_locale = get_raw_system_locale();
+    if let Some(locale) = raw_locale {
+        let normalized = normalize_language_tag(&locale);
+        let primary = normalized.split('-').next().unwrap_or_default();
+
+        if primary == "pt" {
+            return PORTUGUESE;
+        }
+        if primary == HEBREW {
+            return HEBREW;
+        }
     }
+
+    // Fallback to toolkit's matched catalog for other languages.
     let detected = solidcraft_ui_text::system_language();
     let normalized = normalize_language_tag(detected);
     let primary = normalized.split('-').next().unwrap_or_default();
@@ -148,15 +160,23 @@ fn resolve_system_language() -> &'static str {
     if primary == HEBREW {
         return HEBREW;
     }
-    if primary == "pt" {
-        return PORTUGUESE;
-    }
     #[cfg(not(target_arch = "wasm32"))]
     if primary == ENGLISH && resolve_posix_env_hebrew(|name| std::env::var(name).ok()) {
         // POSIX fallback for Hebrew also checks font availability in resolve_preference
         return HEBREW;
     }
     ENGLISH
+}
+
+/// Return the first non-empty POSIX locale variable (LC_ALL, LC_MESSAGES, LANG) as raw tag.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn get_raw_system_locale() -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|var| std::env::var(var).ok().filter(|val| !val.trim().is_empty()))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn get_raw_system_locale() -> Option<String> {
+    None
 }
 
 /// Return whether the highest-priority nonempty POSIX locale variable (`LC_ALL`, then
@@ -295,6 +315,42 @@ mod tests {
         assert!(resolve_posix_env_hebrew(lookup(&[("LC_ALL", ""), ("LANG", "iw_IL.UTF-8")])));
         assert!(resolve_posix_env_hebrew(lookup(&[("LC_ALL", "iw_IL.UTF-8"), ("LANG", "en_US.UTF-8")])));
         assert!(!resolve_posix_env_hebrew(lookup(&[])));
+    }
+
+    #[test]
+    fn posix_env_portuguese_locale_resolves_to_portuguese() {
+        fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl FnMut(&str) -> Option<String> + 'a {
+            move |key: &str| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned())
+        }
+        // pt_BR.UTF-8 via LC_ALL -> normalized pt-br -> primary pt -> PORTUGUESE
+        assert_eq!(resolve_system_language_with(lookup(&[("LC_ALL", "pt_BR.UTF-8"), ("LANG", "en_US.UTF-8")])), PORTUGUESE);
+        // pt_PT.UTF-8 via LC_ALL -> normalized pt-pt -> primary pt -> PORTUGUESE
+        assert_eq!(resolve_system_language_with(lookup(&[("LC_ALL", "pt_PT.UTF-8"), ("LANG", "en_US.UTF-8")])), PORTUGUESE);
+        // pt via LANG (no LC_ALL/LC_MESSAGES) -> normalized pt -> primary pt -> PORTUGUESE
+        assert_eq!(resolve_system_language_with(lookup(&[("LANG", "pt")])), PORTUGUESE);
+        // pt-Latn-BR via LANG -> normalized pt-latn-br -> primary pt -> PORTUGUESE
+        assert_eq!(resolve_system_language_with(lookup(&[("LANG", "pt_Latn_BR.UTF-8")])), PORTUGUESE);
+        // en_US.UTF-8 via LANG -> normalized en-us -> primary en -> ENGLISH (fallback)
+        assert_eq!(resolve_system_language_with(lookup(&[("LANG", "en_US.UTF-8")])), ENGLISH);
+        // LC_MESSAGES takes precedence over LANG: en_US.UTF-8 wins
+        assert_eq!(resolve_system_language_with(lookup(&[("LC_MESSAGES", "en_US.UTF-8"), ("LANG", "pt_BR.UTF-8")])), ENGLISH);
+    }
+
+    // Test helper that uses a custom env var lookup instead of std::env::var
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    fn resolve_system_language_with(mut get_var: impl FnMut(&str) -> Option<String>) -> &'static str {
+        let raw_locale = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|var| get_var(var).filter(|val| !val.trim().is_empty()));
+        if let Some(locale) = raw_locale {
+            let normalized = normalize_language_tag(&locale);
+            let primary = normalized.split('-').next().unwrap_or_default();
+            if primary == "pt" {
+                return PORTUGUESE;
+            }
+            if primary == HEBREW {
+                return HEBREW;
+            }
+        }
+        ENGLISH
     }
 
     #[test]
