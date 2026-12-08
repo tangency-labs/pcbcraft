@@ -74,7 +74,8 @@ fn outside_strips(bounds: Rect, card: Rect) -> impl Iterator<Item = Rect> {
 ///
 /// The card is positioned from its size in the previous pass. When the measured size changes,
 /// such as on first open or after the window or content resizes, the pass is discarded and a
-/// repaint is requested so the card is redrawn at its settled position.
+/// repaint is requested so the card is redrawn at its settled position. Subpixel differences
+/// from measuring the card at its new position do not trigger another layout pass.
 ///
 /// The host still draws the backdrop and owns focus, Escape and input shielding. A click outside
 /// the card is reported as `backdrop_response`, so callers that dismiss on backdrop clicks behave
@@ -129,8 +130,11 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
             }
         }
         placement.card = Some(card);
-        if placement.size != Some(card.size()) {
-            placement.size = Some(card.size());
+        let measured = card.size();
+        // At fractional zoom, subtracting the card's edges can vary with its snapped position.
+        // Re-centering for that measurement noise can move it back and keep repainting.
+        if placement.size.is_none_or(|previous| ((measured - previous).abs() * pixels).max_elem() >= 0.5) {
+            placement.size = Some(measured);
             ctx.request_discard("movable dialog size changed");
             ctx.request_repaint();
         }

@@ -425,7 +425,7 @@ pub(super) fn default_color(view: BoardView<'_>, layer: &Layer) -> egui::Color32
             LayerPurpose::Fabrication => board::graphic_color(board::GraphicStyle::Fabrication),
             LayerPurpose::Courtyard => board::graphic_color(board::GraphicStyle::Courtyard),
             LayerPurpose::Outline | LayerPurpose::Mechanical | LayerPurpose::User => pcbcraft_chrome::Tokens::get().board_ink,
-            _ => pcbcraft_chrome::Tokens::get().text_dim,
+            _ => pcbcraft_chrome::Tokens::plain().text_dim,
         };
     }
     match layer.side {

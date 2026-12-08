@@ -248,6 +248,10 @@ mod live {
         Bool,
         /// Opaque sRGB #RRGGBB, or null to restore a physical-role default.
         Color,
+        /// A built-in or imported theme ID from inspection, or null for the plain palette.
+        ThemeId,
+        /// The text of a `solidcraft-theme/1` file within the toolkit's import size cap.
+        ThemeText,
         Choice(&'static [&'static str]),
         Integer {
             min: i64,
@@ -397,6 +401,8 @@ mod live {
                 Self::Text(max) => json!({"type": "string", "minLength": 1, "maxLength": max}),
                 Self::Bool => json!({"type": "boolean"}),
                 Self::Color => json!({"oneOf":[{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},{"type":"null"}]}),
+                Self::ThemeId => json!({"oneOf":[{"type":"string","minLength":1,"maxLength":128},{"type":"null"}]}),
+                Self::ThemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::theme::theme_files::MAX_BYTES}),
                 Self::Choice(values) => json!({"type": "string", "enum": values}),
                 Self::Integer { min, max, step } => json!({"type": "integer", "minimum": min, "maximum": max, "multipleOf": step}),
                 Self::Minutes => json!({"type": "integer", "enum": crate::preferences::INTERVAL_MINUTES}),
@@ -455,6 +461,8 @@ mod live {
                 Self::Text(max) => value.as_str().is_some_and(|text| (1..=max).contains(&text.chars().count())),
                 Self::Bool => value.is_boolean(),
                 Self::Color => value.is_null() || value.as_str().is_some_and(|text| crate::board_appearance::parse_color(text).is_ok()),
+                Self::ThemeId => value.is_null() || value.as_str().is_some_and(|id| (1..=128).contains(&id.len())),
+                Self::ThemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::theme::theme_files::MAX_BYTES).contains(&text.len())),
                 Self::Choice(values) => value.as_str().is_some_and(|value| values.contains(&value)),
                 Self::Integer { min, max, step } => value.as_i64().is_some_and(|n| (min..=max).contains(&n) && n % step == 0),
                 Self::Minutes => interval_minutes(value).is_some(),
@@ -500,6 +508,8 @@ mod live {
                 Self::Text(max) => format!("must be 1 to {max} characters"),
                 Self::Bool => "must be true or false".to_owned(),
                 Self::Color => "must be #RRGGBB or null to restore the default".to_owned(),
+                Self::ThemeId => "must be a theme ID from inspect_editor preferences.themes, or null".to_owned(),
+                Self::ThemeText => "must be the text of a theme file of at most 256 KiB".to_owned(),
                 Self::Choice(values) => format!("must be one of {}", values.join(", ")),
                 Self::Integer { min, max, step: 1 } => format!("must be a whole number from {min} to {max}"),
                 Self::Integer { min, max, step } => format!("must be a multiple of {step} from {min} to {max}"),
@@ -1563,6 +1573,12 @@ mod live {
                     Kind::PlacementFilter,
                 ),
                 setting("theme", "The palette; system follows the desktop", Kind::Choice(THEMES)),
+                setting(
+                    "theme_file",
+                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Canvas and layer colours keep PCBCraft's own",
+                    Kind::ThemeId,
+                ),
+                setting("theme_import", "Import a solidcraft-theme/1 file's text and use it, as Import theme file… does", Kind::ThemeText),
                 setting("scale_percent", "The interface scale", Kind::Integer { min: 75, max: 200, step: 5 }),
                 setting("units", "The unit lengths and coordinates are shown in", Kind::Choice(UNITS)),
                 setting("grid_opacity_percent", "How strongly the grid shows; 0 hides it", Kind::Integer { min: 0, max: 100, step: 5 }),
@@ -1735,6 +1751,12 @@ mod live {
     fn inspect_preferences(preferences: &Preferences) -> Value {
         json!({
             "theme": theme_name(preferences.theme),
+            "theme_file": preferences.active_theme_file().map(|file| file.id.as_str()),
+            "themes": pcbcraft_chrome::theme_picker::choices(&preferences.custom_themes, true)
+                .into_iter()
+                .filter(|choice| choice.source != pcbcraft_chrome::theme_picker::Source::Mode)
+                .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "imported": choice.source == pcbcraft_chrome::theme_picker::Source::Imported}))
+                .collect::<Vec<_>>(),
             "scale_percent": preferences.scale_percent,
             "units": preferences.units.symbol(),
             "grid_opacity_percent": preferences.grid_opacity_percent,
@@ -1768,7 +1790,9 @@ mod live {
     /// Apply validated settings, then explicit visibility requests. Visibility wins over an
     /// accompanying Off style or zero opacity, restoring dots/default opacity when needed.
     /// Without a visibility request, explicit style and opacity remain unchanged.
-    fn updated_preferences(mut preferences: Preferences, params: &Value) -> Preferences {
+    /// A theme: `theme` first, then a `theme_import`ed file, then `theme_file` by ID, which takes
+    /// its base. An unknown ID or a file that does not read refuses the whole change.
+    fn updated_preferences(mut preferences: Preferences, params: &Value) -> Result<Preferences, String> {
         let text = |key: &str| params.get(key).and_then(Value::as_str);
         let number = |key: &str| params.get(key).and_then(Value::as_u64);
         if let Some(theme) = text("theme") {
@@ -1777,6 +1801,15 @@ mod live {
                 "light" => ThemeChoice::Light,
                 _ => ThemeChoice::Dark,
             };
+            preferences.theme_file = None;
+        }
+        if let Some(file) = text("theme_import") {
+            preferences.import_theme(file)?;
+        }
+        match params.get("theme_file") {
+            Some(Value::String(id)) => preferences.select_theme(id)?,
+            Some(Value::Null) => preferences.theme_file = None,
+            _ => {}
         }
         if let Some(scale) = number("scale_percent").and_then(|n| u16::try_from(n).ok()) {
             preferences.scale_percent = scale;
@@ -1858,7 +1891,7 @@ mod live {
         if let Some(minutes) = params.get("save_to_project_minutes").and_then(interval_minutes) {
             preferences.save_to_project_minutes = minutes;
         }
-        preferences
+        Ok(preferences)
     }
 
     /// Name the view's unfinished gesture, if any.
@@ -2589,9 +2622,12 @@ mod live {
                 }
                 ("app.set_preferences", _, _) => {
                     let libraries = self.library_preferences.updated(params)?;
-                    self.preferences = updated_preferences(self.preferences, params);
+                    self.preferences = updated_preferences(self.preferences.clone(), params)?;
                     self.library_preferences = libraries;
                     self.sync_library_preferences();
+                    // Live MCP runs after this frame's style sync, so apply a theme change now
+                    // rather than on the next frame.
+                    self.sync_style(ctx);
                 }
                 ("app.set_home", _, _) => {
                     self.library_editors.focus(None)?;
@@ -3395,8 +3431,9 @@ mod live {
         /// The names inspection reports are the names the command takes, and unnamed settings stay.
         #[test]
         fn preferences_round_trip_through_their_command_names() {
-            let changed = updated_preferences(
-                Preferences::default(),
+            let update = |preferences: &Preferences, params: &Value| updated_preferences(preferences.clone(), params).unwrap();
+            let changed = update(
+                &Preferences::default(),
                 &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
@@ -3411,16 +3448,38 @@ mod live {
             assert_eq!(inspected["schematic_paper_background"], "custom");
             assert_eq!(inspected["schematic_canvas_color_dark"], "#202832");
             assert_eq!(inspected["schematic_paper_color_light"], "#FFFDF0");
-            let reset = updated_preferences(changed, &json!({"schematic_canvas_color_dark":null,"schematic_paper_color_light":null}));
+            let reset = update(&changed, &json!({"schematic_canvas_color_dark":null,"schematic_paper_color_light":null}));
             assert!(reset.schematic_canvas_color_dark.is_none() && reset.schematic_paper_color_light.is_none());
             assert_eq!(reset.schematic_paper_color_dark, changed.schematic_paper_color_dark);
 
-            assert_eq!(updated_preferences(Preferences::default(), &inspected), changed);
-            assert_eq!(updated_preferences(changed, &json!({})), changed);
+            assert_eq!(update(&Preferences::default(), &inspected), changed);
+            assert_eq!(update(&changed, &json!({})), changed);
             assert_eq!(changed.scale_percent, Preferences::default().scale_percent);
-            let hidden = updated_preferences(changed, &json!({"schematic_grid_visible":false,"board_grid_visible":false,"grid_opacity_percent":0}));
+            let hidden = update(&changed, &json!({"schematic_grid_visible":false,"board_grid_visible":false,"grid_opacity_percent":0}));
             assert!(!hidden.grid_visible(false) && !hidden.grid_visible(true));
-            assert_eq!(updated_preferences(Preferences::default(), &inspect_preferences(&hidden)), hidden);
+            assert_eq!(update(&Preferences::default(), &inspect_preferences(&hidden)), hidden);
+        }
+
+        /// Themes by ID: a built-in theme takes its base, an import is read and used, and an
+        /// unknown ID or a malformed file changes nothing.
+        #[test]
+        fn preferences_choose_and_import_themes_by_id() {
+            pcbcraft_chrome::theme::install_themes();
+            let defaults = Preferences::default();
+            let nord = updated_preferences(defaults.clone(), &json!({"theme_file": "nord"})).unwrap();
+            assert_eq!((nord.theme, nord.theme_id()), (ThemeChoice::Dark, "nord"));
+            let inspected = inspect_preferences(&nord);
+            assert_eq!(inspected["theme_file"], "nord");
+            assert!(inspected["themes"].as_array().unwrap().iter().any(|t| t["id"] == "solarized-light" && t["dark"] == false));
+            let light = updated_preferences(nord.clone(), &json!({"theme_file": "solarized-light"})).unwrap();
+            assert_eq!((light.theme, light.theme_id()), (ThemeChoice::Light, "solarized-light"));
+            let plain = updated_preferences(light, &json!({"theme": "dark"})).unwrap();
+            assert_eq!((plain.theme_file.as_deref(), plain.theme_id()), (None, "dark"));
+            assert!(updated_preferences(defaults.clone(), &json!({"theme_file": "no-such-theme"})).is_err());
+            let file = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2"}}"##;
+            let imported = updated_preferences(defaults.clone(), &json!({"theme_import": file})).unwrap();
+            assert_eq!((imported.theme, imported.theme_id(), imported.custom_themes.len()), (ThemeChoice::Light, "bench", 1));
+            assert!(updated_preferences(defaults, &json!({"theme_import": "{\"format\":\"solidcraft-theme/1\"}"})).is_err());
         }
     }
 }

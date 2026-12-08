@@ -521,7 +521,7 @@ pub fn part_row(
                         ui.max_rect(),
                         text,
                         egui::FontId::proportional(t.font_body),
-                        if primary { t.text } else { t.text_dim },
+                        crate::theme::row_ink(selected, if primary { t.text } else { t.text_dim }),
                         false,
                     );
                 });
