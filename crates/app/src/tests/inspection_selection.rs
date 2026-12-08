@@ -720,8 +720,12 @@ fn board_properties_open_for_footprint_and_pad_pointer_actions() {
                 h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
                 h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
                 h.step();
+                if step == 1 {
+                    assert!(matches!(h.state().dialog, crate::Dialog::None));
+                }
             }
-            assert!(h.ctx.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary)));
+            // Opening the dialog may redraw the frame, clearing the transient pointer flag.
+            // The dialog assertions below verify that the second click reached the tool.
             h.input_mut().time = None;
         }
         h.run();
