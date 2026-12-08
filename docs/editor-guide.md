@@ -392,8 +392,18 @@ elbow, and **Backspace** to remove the last corner. Click a destination pin or e
 to finish, or press **Enter** or double-click to finish on empty space. **Esc** or
 right-click → **Cancel** discards the draft and exits drawing. Completing a wire clears
 its corners and keeps the tool ready for a new start; **Esc** returns to selection.
-Click a completed wire segment in selection mode to select it;
-only that segment turns blue, and **Delete** removes it. Drag a segment perpendicular to its
+Click a completed wire segment in selection mode to select it, including where it
+passes through a symbol’s broad selection area;
+only that segment receives a blue outline, and **Delete** removes it. Selected and
+highlighted wires keep their own ink inside a thin blue or amber outline. Saved
+net widths scale with zoom, and the picking area covers the visible stroke. The
+default width matches a standard 120 µm pin lead; selection outlines stay proportional
+to the wire thickness as you zoom in.
+In **Properties → Net appearance**, color and width overrides belong to the selected
+logical net. Unrelated nets keep their own appearance; deliberately selecting several
+nets allows a bulk edit. Press **Enter** in the width field or click **Apply changes**
+to save the draft as one undo step.
+Drag a segment perpendicular to its
 direction to adjust alignment, or hover it and press **G**, then click to finish. Attached pins
 and junctions stay fixed while the adjoining legs adjust. **Esc** cancels the preview.
 Free endpoints, shared junctions and interior corners can be dragged without selecting
@@ -925,7 +935,10 @@ renames the shared component in the schematic and outputs. **Reset silkscreen**
 removes local appearance and position overrides. A footprint body's **Edit
 silkscreen text** button opens these controls even when its text is hidden.
 To author the default for future placements, edit the definition's reference
-offset in the Footprint Editor.
+offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
+the selected footprints' default references that cover pads, other references
+or the board edge to the first clear side of the footprint, in one undo step;
+see [Tidy reference text](pcb/tidy-reference-text.md).
 
 **Layout → Board → Setup** and **Layers → Board setup…** share a revision-bound
 Craft settings form, including on a board with no saved stackup. The first opening
