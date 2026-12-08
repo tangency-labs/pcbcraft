@@ -3569,7 +3569,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::route_length::MEASURE_SIGNAL_PATH,
         title: "Measure Signal Path",
-        summary: "Report the routed length of one signal path from a pad to a pad through two-terminal series parts on different nets, without editing: each net's segment with its layers, vias and stubs, each series part's pad-centre span, and the total. Without through, the only shortest chain of two-pad parts is used. Ambiguous, branching or unrouted paths are statuses with reasons naming the segment.",
+        summary: "Report the routed length of one pad-to-pad signal path through series parts, without editing. The path crosses two-terminal series parts on different nets; the reply gives each net's segment with its layers, vias and stubs, each series part's pad-centre span, and the total. Without through, the only shortest chain of two-pad parts is used. Ambiguous, branching or unrouted paths are statuses with reasons naming the segment.",
         params: &[
             BOARD,
             Param { name: "from", required: true, summary: "Pad the signal path starts at", kind: ParamKind::PadAddress },
