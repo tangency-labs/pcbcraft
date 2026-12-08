@@ -525,20 +525,21 @@ mod tests {
     }
 
     /// An editable session opened with `--project` writes its edits back with `file.save`; the
-    /// project reopens with them, and a second edit saves against the advanced baseline.
+    /// reply names the normalized storage path, and a second edit saves against the advanced baseline.
     #[test]
     fn headless_save_writes_edits_back_to_the_opened_project() {
         for encoding in [Encoding::Json, Encoding::Zip] {
             let dir = tempfile::tempdir().unwrap();
             let root = std::fs::canonicalize(dir.path()).unwrap();
             let path = current_project(&root, encoding);
+            let (expected_path, _) = pcbcraft_storage::canonical_path(&path).unwrap();
             let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
 
             for name in ["Saved in place", "Saved twice"] {
                 rename(&mut session, name);
                 let written = save(&mut session);
                 let written: serde_json::Value = serde_json::from_str(written["content"][0]["text"].as_str().unwrap()).unwrap();
-                assert_eq!(written["path"], path.display().to_string());
+                assert_eq!(written["path"], expected_path.display().to_string());
                 assert_eq!(written["format"], if encoding == Encoding::Zip { "archive" } else { "folder" });
                 assert!(written["revision"].is_u64(), "{written}");
                 assert_eq!(pcbcraft_storage::open(&path).unwrap().name, name, "{encoding:?}");
