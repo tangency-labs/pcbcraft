@@ -54,8 +54,24 @@ These are three separate things:
   of full descriptors regardless of `filter` or `detail`. A live editor
   (project, window and `ui.` commands) and a headless session (project commands)
   describe different catalogs, and
-  builds differ, so each reports its own revision; it is computed when asked,
-  not stored.
+  builds differ, so each reports its own revision.
+  Pass a revision you already hold as `if_none_match` to `list_commands`:
+  while it is still the current revision the reply is only
+  `{"unchanged": true, "catalog_revision": "..."}` (plus `scope` in a
+  headless session, so you can confirm your cached list, with its
+  `"allowed": false` marks, was read under the same scope), as its one text
+  part and `structuredContent`, whatever `filter`, `detail` or `allowed_only`
+  say. Any other value returns the same full or compact list as a call
+  without it.
+  The live MCP bridge keeps the editor's catalog for the connection, keyed by
+  this revision: `list_commands`, `describe_command` and `describe_commands`
+  ask the editor whether its revision is unchanged (raw live clients do the
+  same with `{"method":"engine.commands","params":{"if_none_match":"..."}}`,
+  answered by `{"result":{"unchanged":true,"catalog_revision":"..."}}`)
+  and reuse the cached descriptors while it is. A new revision replaces the
+  cache; a change of session scope, or a failed or lost request, drops it,
+  so the next call discovers the whole catalog again. An older editor ignores `if_none_match` and always
+  sends the whole catalog.
 - `capabilities` names the optional protocol features this build offers; a
   feature added later is appended and none is removed. Command schemas from
   `list_commands`, `describe_command` and `describe_commands` say which commands
@@ -223,7 +239,7 @@ a malformed reply from another editor may omit the facts it describes.
 | Code | Meaning |
 | --- | --- |
 | `unknown_command` | No command has the requested id. |
-| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. |
+| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals); other refusals have empty details. |
 | `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar; also a headless-only command sent to an open editor. When the refusal is because the open editor is held, `details.blocker` is `dialog`, `file_operation` or `project_action`, and a dialog adds `details.dialog` (`kind`, `title`, `window`, `dismiss`, as `inspect_editor` reports it). A refusal for an earlier reason, such as an inline text edit in progress, has no `details.blocker`. |
 | `stale_revision` | The request was prepared against an earlier revision. `details.current_revision` gives the current one. For annotation, `details.part_instances` names affected parts; preview again instead of retrying a stale token. |
 | `not_found` | An ID names nothing in the project, such as a deleted wire, symbol, net label, sheet or footprint. Some commands report an ID that is not of the expected form the same way, others as `invalid_params`. |
@@ -259,8 +275,9 @@ parameter values reaching that validation are `invalid_params`. At the outer
 MCP `execute` boundary, omit `arguments.params` to use the same empty-map
 behavior; a supplied `arguments.params: null` is a JSON-RPC `invalid params`
 error. Deferred work can be cancelled or refused by capacity or live host policy
-before engine validation. Once admitted, deferred copper checks stale revision,
-then catalog parameters, then board identity like headless execution.
+before engine validation. Once admitted, deferred copper and matching-group
+edits check stale revision, then catalog parameters, then board identity like
+headless execution.
 After live host policy permits a window request, its catalog reports
 `unknown_command` for an unknown id and `invalid_params` for unknown keys,
 missing required keys or invalid value types. A host-policy refusal remains
