@@ -33,7 +33,7 @@ use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attribute
 use crate::{
     board::{
         clearance::BoardGeometry,
-        fill::{ProblemKind, fabrication_copper, trim_disconnects},
+        fill::{ProblemKind, fabrication_copper, other_trimmed_zones, trim_disconnects},
         origin::Frame,
         view::BoardView,
     },
@@ -246,7 +246,8 @@ impl Pours {
     /// that wide is left out and listed in [`Pours::trimmed`]. The stored fill is unchanged.
     /// A trim that separates a pad, via or track from contacts it was connected to through its
     /// net's pours on any layer, so the files would leave it unconnected, is refused naming the
-    /// first such contact and its location: the same contacts DRC reports as
+    /// first such contact, its location and the zone whose trim cuts it (with any other zones
+    /// whose trims contribute): the same contacts and zones DRC reports as
     /// `fabrication_trim_disconnects`.
     pub(super) fn new(view: BoardView<'_>, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
         if view.zones().is_empty() {
@@ -330,10 +331,13 @@ impl Pours {
             // The contacts' physical roots, as the design check groups them.
             let geometry = BoardGeometry::try_with_arcs(view)?;
             if let Some(first) = trim_disconnects(&fill, &trimmed, &geometry)?.first() {
-                let zone = &fill.zones[first.zone];
+                let index = first.zones.first().copied().ok_or("A trim disconnect blames no zone.")?;
+                let zone = fill.zones.get(index).ok_or("Missing fill zone")?;
                 let width_nm = view.zones().iter().find(|authored| authored.id == zone.id).map_or(0, |authored| authored.options.min_width_nm);
+                let others = other_trimmed_zones(&fill, &first.zones, index)?;
+                let also = if others.is_empty() { String::new() } else { format!(", together with the trims of zones {others},") };
                 return Err(format!(
-                    "Cannot write the {} (zone {}) to Gerber at {} in board coordinates: Trimming it to its minimum width of {} mm cuts the copper joining {} {} to the rest of its net's pours, so the files would leave it unconnected. Lower the zone's minimum width or widen the copper there. No fabrication files were generated.",
+                    "Cannot write the {} (zone {}) to Gerber at {} in board coordinates: Trimming it to its minimum width of {} mm{also} cuts the copper joining {} {} to the rest of its net's pours, so the files would leave it unconnected. Lower the zone's minimum width or widen the copper there. No fabrication files were generated.",
                     name(zone.net, zone.layer),
                     zone.id,
                     super::board_location(first.at),

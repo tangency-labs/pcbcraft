@@ -1576,14 +1576,12 @@ fn a_trim_keeps_direct_pad_contact_but_not_a_net_tie() {
     let lost = trim_away_from_the_second_pad(true);
     let [contact] = lost.as_slice() else { panic!("{lost:?}") };
     assert_eq!(contact.name, geometry.items[q].name);
-    assert_eq!(contact.zone, 0);
+    assert_eq!(contact.zones, [0]);
 }
 
-/// Review of #855: zones 0 and 1 each touch one `ACCEPTED` pad and join only through zone 2,
-/// a pour that touches no contact. Trimming zone 2 away disconnects the pads, and zone 2,
-/// the only trimmed zone, is blamed rather than the untrimmed zone the pad touches.
-#[test]
-fn a_contactless_trimmed_pour_that_bridged_two_others_is_blamed() {
+/// The two leftmost `ACCEPTED` pads of the routed fixture, which no routed copper joins: the
+/// session, its prepared copper, a copper layer, and each pad's name, centre and node.
+fn two_accepted_pads() -> (Session, crate::board::clearance::BoardGeometry, Uuid, [(String, Point, usize); 2]) {
     let s = routed_fixture();
     let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view(&s)).unwrap();
     let mut pads: Vec<_> = view(&s)
@@ -1604,16 +1602,54 @@ fn a_contactless_trimmed_pour_that_bridged_two_others_is_blamed() {
     let group = |node: usize| geometry.members.iter().position(|nodes| nodes.contains(&node));
     assert_ne!(group(pa), group(pb), "no routed copper joins the pads");
     let layer = copper_layers(&s)[0];
+    let pads = [(a_name.clone(), *a, pa), (b_name.clone(), *b, pb)];
+    (s, geometry, layer, pads)
+}
+
+/// A 1 mm high bar from the centre of `a` to the X of `b`.
+fn bar_between(a: Point, b: Point) -> Regions {
+    Regions::polygon(&[[a.x_nm, a.y_nm - 500_000], [b.x_nm, a.y_nm - 500_000], [b.x_nm, a.y_nm + 500_000], [a.x_nm, a.y_nm + 500_000]]).unwrap()
+}
+
+/// Review of #855: zones 0 and 1 each touch one `ACCEPTED` pad and join only through zone 2,
+/// a pour that touches no contact. Trimming zone 2 away disconnects the pads, and zone 2,
+/// the only trimmed zone, is blamed rather than the untrimmed zone the pad touches.
+#[test]
+fn a_contactless_trimmed_pour_that_bridged_two_others_is_blamed() {
+    let (s, geometry, layer, [(_, a, pa), (b_name, b, pb)]) = two_accepted_pads();
     let around = |at: &Point| box_around([at], 1_500_000);
-    let bar =
-        Regions::polygon(&[[a.x_nm, a.y_nm - 500_000], [b.x_nm, a.y_nm - 500_000], [b.x_nm, a.y_nm + 500_000], [a.x_nm, a.y_nm + 500_000]]).unwrap();
-    let fill = synthetic_fill(&s, layer, vec![(around(a), vec![pa]), (around(b), vec![pb]), (bar, Vec::new())]);
+    let fill = synthetic_fill(&s, layer, vec![(around(&a), vec![pa]), (around(&b), vec![pb]), (bar_between(a, b), Vec::new())]);
 
     assert_eq!(trim_disconnects(&fill, &[vec![None], vec![None], vec![None]], &geometry).unwrap(), [], "nothing trimmed");
     let lost = trim_disconnects(&fill, &[vec![None], vec![None], vec![Some(Vec::new())]], &geometry).unwrap();
     let [contact] = lost.as_slice() else { panic!("{lost:?}") };
-    assert_eq!(contact.name, *b_name);
-    assert_eq!(contact.zone, 2, "the bridging pour is blamed");
+    assert_eq!(contact.name, b_name);
+    assert_eq!(contact.zones, [2], "the bridging pour is blamed");
+}
+
+/// Review of #855: every zone is trimmed. Zones 0 and 1 keep their copper and their pad, and
+/// the bar of zone 2, which joined them, is trimmed away. The lost pad is blamed on zone 2,
+/// whose trim alone cuts it, not on zone 1, the first trimmed zone that touches it. With two
+/// such bars, neither trim alone cuts the pad, so both bars are blamed and the kept zones are not.
+#[test]
+fn a_lost_contact_is_blamed_on_the_trim_that_cut_it() {
+    let (s, geometry, layer, [(a_name, a, pa), (_, b, pb)]) = two_accepted_pads();
+    let (around_a, around_b) = (box_around([&a], 1_500_000), box_around([&b], 1_500_000));
+    let kept = |region: &Regions| Some(vec![region.clone()]);
+
+    let fill = synthetic_fill(&s, layer, vec![(around_b.clone(), vec![pb]), (around_a.clone(), vec![pa]), (bar_between(a, b), Vec::new())]);
+    let lost = trim_disconnects(&fill, &[vec![kept(&around_b)], vec![kept(&around_a)], vec![Some(Vec::new())]], &geometry).unwrap();
+    let [contact] = lost.as_slice() else { panic!("{lost:?}") };
+    assert_eq!(contact.name, a_name);
+    assert_eq!(contact.zones, [2], "the zone whose trim cut the pad is blamed");
+
+    let zones = vec![(around_b.clone(), vec![pb]), (around_a.clone(), vec![pa]), (bar_between(a, b), Vec::new()), (bar_between(a, b), Vec::new())];
+    let fill = synthetic_fill(&s, layer, zones);
+    let trimmed = [vec![kept(&around_b)], vec![kept(&around_a)], vec![Some(Vec::new())], vec![Some(Vec::new())]];
+    let lost = trim_disconnects(&fill, &trimmed, &geometry).unwrap();
+    let [contact] = lost.as_slice() else { panic!("{lost:?}") };
+    assert_eq!(contact.name, a_name);
+    assert_eq!(contact.zones, [2, 3], "both bars, whose trims cut the pad together, are blamed");
 }
 
 /// Track segments that block the north and south spokes of the first same-net pad.

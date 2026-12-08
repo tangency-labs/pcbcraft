@@ -965,10 +965,12 @@ fn fabrication_island(
 }
 
 /// One [`ProblemKind::FabricationTrimDisconnects`] finding for each contact
-/// [`trim_disconnects`] reports, naming the zone's layer and minimum width.
+/// [`trim_disconnects`] reports and each zone it blames, naming that zone's layer and minimum
+/// width. When several zones are blamed for one contact, each of their findings also names the
+/// other zones by UUID.
 ///
 /// # Errors
-/// Returns the errors of [`trim_disconnects`].
+/// Returns the errors of [`trim_disconnects`], or a blamed zone index outside `fill`.
 fn disconnect_problems(
     view: BoardView<'_>,
     geometry: &BoardGeometry,
@@ -980,36 +982,57 @@ fn disconnect_problems(
         return Ok(Vec::new());
     }
     let layers = view.layers();
-    lost.into_iter()
-        .map(|contact| {
-            let zone = fill.zones.get(contact.zone).ok_or("Missing fill zone")?;
+    let mut problems = Vec::new();
+    for contact in lost {
+        for &index in &contact.zones {
+            let zone = fill.zones.get(index).ok_or("Missing fill zone")?;
             let width_nm = view.zones().iter().find(|z| z.id == zone.id).map_or(0, |z| z.options.min_width_nm);
             let layer = layers.iter().find(|layer| layer.id == zone.layer).map_or_else(|| zone.layer.to_string(), |layer| layer.name.clone());
-            Ok(Problem {
+            let width = super::fabrication::mm(width_nm, 4);
+            let others = other_trimmed_zones(fill, &contact.zones, index)?;
+            let cut = if others.is_empty() {
+                format!("Trimming the zone on {layer} to its minimum width of {width} mm cuts")
+            } else {
+                format!("Trimming the zone on {layer} to its minimum width of {width} mm, together with the trims of zones {others}, cuts")
+            };
+            problems.push(Problem {
                 kind: ProblemKind::FabricationTrimDisconnects,
                 zone: zone.id,
                 message: format!(
-                    "Trimming the zone on {layer} to its minimum width of {} mm cuts the copper joining {} {} at {} to the rest of its net's pours, so the fabricated copper leaves it unconnected. Fabrication export refuses this zone until the width or the copper changes.",
-                    super::fabrication::mm(width_nm, 4),
+                    "{cut} the copper joining {} {} at {} to the rest of its net's pours, so the fabricated copper leaves it unconnected. Fabrication export refuses this zone until the width or the copper changes.",
                     contact.kind,
                     contact.name,
                     super::fabrication::board_location(contact.at),
                 ),
                 at: contact.at,
-                items: vec![contact.name],
-            })
-        })
-        .collect()
+                items: vec![contact.name.clone()],
+            });
+        }
+    }
+    Ok(problems)
+}
+
+/// The UUIDs of the zones in `zones` (indices into `fill`) other than `except`, joined with
+/// `, `; empty when `except` is the only one.
+///
+/// # Errors
+/// Returns an error for an index outside `fill`.
+pub(super) fn other_trimmed_zones(fill: &Fill, zones: &[usize], except: usize) -> Result<String, String> {
+    let ids = zones
+        .iter()
+        .filter(|&&index| index != except)
+        .map(|&index| fill.zones.get(index).map(|zone| zone.id.to_string()).ok_or("Missing fill zone"))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids.join(", "))
 }
 
 /// A contact of a zone net's pours that the fabrication trim separates from contacts it was
 /// connected to: copper the editor counts as connected through the pours but the files do not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TrimDisconnect {
-    /// Index in the fill's zones of the zone to blame: the first trimmed zone whose island
-    /// touches the contact, or else the first trimmed zone whose pour joined the contact's
-    /// group before the trim, such as a contactless pour bridging two others.
-    pub(super) zone: usize,
+    /// Indices in the fill's zones of the zones to blame, ascending and never empty. See
+    /// [`trim_disconnects`] for how they are chosen.
+    pub(super) zones: Vec<usize>,
     /// The contact's copper address, as design-check findings name it: a pad's
     /// `footprint:number`, or a via's or track's UUID.
     pub(super) name: String,
@@ -1024,6 +1047,12 @@ pub(super) struct TrimDisconnect {
 /// cross-net ties, or the contact alone when no member group lists it.
 type ContactRoot = (bool, usize);
 
+/// The pieces export writes for island `island` of zone `zone`, or `None` when it writes the
+/// island as stored (or the indices are outside `trimmed`).
+fn written_pieces(trimmed: &[Vec<Option<Vec<Regions>>>], zone: usize, island: usize) -> Option<&[Regions]> {
+    trimmed.get(zone).and_then(|islands| islands.get(island)).and_then(Option::as_deref)
+}
+
 /// The contacts the fabrication trim disconnects, decided per net over the pours of every
 /// zone of that net on every layer together. `trimmed[zone][island]` holds the pieces export
 /// writes for that island, or `None` when it writes the island as stored.
@@ -1035,7 +1064,14 @@ type ContactRoot = (bool, usize);
 /// different zones on one layer join where they overlap, as the fill's connectivity does. A
 /// contact is reported when it leaves the largest part (the first contact's, on a tie) of the
 /// group it was in before the trim, so a split already in the stored fill is not reported.
-/// Results are in zone, island and contact order.
+///
+/// The zones blamed for a lost contact are chosen among the trimmed zones with a pour in its
+/// group before the trim. With one such zone, it is blamed. Otherwise the groups are rebuilt
+/// with one zone's trim at a time: the zones whose trim alone separates the contact from the
+/// largest part are blamed. When none does, the cut needs several trims together, and the
+/// zones whose untrimmed copper alone would rejoin the contact are blamed; when no single zone
+/// does that either, every trimmed zone of the group is. Results are in order of the first
+/// blamed zone, then island and contact order.
 ///
 /// # Errors
 /// Returns a kernel refusal from a contact or overlap test, or a contact missing from
@@ -1054,15 +1090,15 @@ pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>
         item(node)?;
         Ok(logical[node].map_or((false, node), |group| (true, group)))
     };
-    let is_trimmed = |zone: usize, island: usize| trimmed.get(zone).and_then(|islands| islands.get(island)).is_some_and(Option::is_some);
+    let is_trimmed = |zone: usize, island: usize| written_pieces(trimmed, zone, island).is_some();
     let nets: BTreeSet<Uuid> =
         fill.zones.iter().enumerate().filter(|(z, zone)| (0..zone.islands.len()).any(|i| is_trimmed(*z, i))).map(|(_, zone)| zone.net).collect();
     let mut lost = Vec::new();
     for net in nets {
         let zones: Vec<usize> = (0..fill.zones.len()).filter(|&z| fill.zones[z].net == net).collect();
-        // Each contact once, with the first trimmed island that touches it, else the first
-        // island; `true` marks a trimmed island.
-        let mut contacts = BTreeMap::<usize, (usize, bool)>::new();
+        // Each contact once, with the first trimmed island's zone that touches it, else the
+        // first island's zone.
+        let mut contacts = BTreeMap::<usize, usize>::new();
         let mut order = Vec::new();
         for pass_trimmed in [true, false] {
             for &z in &zones {
@@ -1072,7 +1108,7 @@ pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>
                     }
                     for &node in &island.contacts {
                         if let std::collections::btree_map::Entry::Vacant(entry) = contacts.entry(node) {
-                            entry.insert((z, pass_trimmed));
+                            entry.insert(z);
                             order.push(node);
                         }
                     }
@@ -1080,34 +1116,70 @@ pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>
             }
         }
         let (before, before_pours) = net_groups(fill, &zones, geometry, &root, |_, _| None)?;
-        let (after, _) =
-            net_groups(fill, &zones, geometry, &root, |z, i| trimmed.get(z).and_then(|islands| islands.get(i)).and_then(Option::as_deref))?;
-        // The first trimmed zone whose stored pour is in each group before the trim.
-        let mut trimmed_zone_of = BTreeMap::<usize, usize>::new();
-        for &(z, i, group) in &before_pours {
-            if is_trimmed(z, i) {
-                trimmed_zone_of.entry(group).and_modify(|zone| *zone = (*zone).min(z)).or_insert(z);
-            }
-        }
+        // The contact groups with the islands of the zones `keep` accepts written trimmed.
+        let trimming = |keep: &dyn Fn(usize) -> bool| -> Result<BTreeMap<ContactRoot, usize>, String> {
+            Ok(net_groups(fill, &zones, geometry, &root, |z, i| if keep(z) { written_pieces(trimmed, z, i) } else { None })?.0)
+        };
+        let after = trimming(&|_: usize| true)?;
         let mut by_before = BTreeMap::<usize, Vec<(usize, usize)>>::new();
         for &node in &order {
             let key = root(node)?;
             by_before.entry(before[&key]).or_default().push((node, after[&key]));
         }
+        // Groups with only one zone trimmed (`true`) or every zone but one (`false`).
+        let mut cached = BTreeMap::<(usize, bool), BTreeMap<ContactRoot, usize>>::new();
         for (group, members) in &by_before {
             let mut sizes = BTreeMap::<usize, usize>::new();
             for (_, after_group) in members {
                 *sizes.entry(*after_group).or_default() += 1;
             }
             let largest = sizes.values().copied().max().unwrap_or_default();
-            let Some(kept) = members.iter().map(|(_, after_group)| *after_group).find(|after_group| sizes[after_group] == largest) else {
+            let Some(&(kept_node, kept)) = members.iter().find(|(_, after_group)| sizes[after_group] == largest) else {
                 continue;
             };
+            let suspects: Vec<usize> = before_pours
+                .iter()
+                .filter(|&&(z, i, g)| g == *group && is_trimmed(z, i))
+                .map(|&(z, _, _)| z)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let kept_root = root(kept_node)?;
             for &(node, _) in members.iter().filter(|(_, after_group)| *after_group != kept) {
                 let object = item(node)?;
-                let (touching, direct) = contacts[&node];
+                let lost_root = root(node)?;
+                // Whether the contact is apart from the largest part with only zone `z`
+                // trimmed (`alone`), or with every zone but `z` trimmed.
+                let mut split = |z: usize, alone: bool| -> Result<bool, String> {
+                    let groups = match cached.entry((z, alone)) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => entry.insert(trimming(&|zone: usize| (zone == z) == alone)?),
+                    };
+                    Ok(groups[&lost_root] != groups[&kept_root])
+                };
+                let mut blamed = Vec::new();
+                if suspects.len() > 1 {
+                    for &z in &suspects {
+                        if split(z, true)? {
+                            blamed.push(z);
+                        }
+                    }
+                    if blamed.is_empty() {
+                        for &z in &suspects {
+                            if !split(z, false)? {
+                                blamed.push(z);
+                            }
+                        }
+                    }
+                }
+                if blamed.is_empty() {
+                    blamed.clone_from(&suspects);
+                }
+                if blamed.is_empty() {
+                    blamed.push(contacts[&node]);
+                }
                 lost.push(TrimDisconnect {
-                    zone: if direct { touching } else { trimmed_zone_of.get(group).copied().unwrap_or(touching) },
+                    zones: blamed,
                     name: object.name.clone(),
                     kind: match object.kind {
                         ObjectKind::Pad => "pad",
@@ -1120,7 +1192,7 @@ pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>
             }
         }
     }
-    lost.sort_by_key(|contact| contact.zone);
+    lost.sort_by_key(|contact| contact.zones.first().copied());
     Ok(lost)
 }
 

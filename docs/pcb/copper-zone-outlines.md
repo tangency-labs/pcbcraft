@@ -123,7 +123,10 @@ copper. When a cut neck separates a pad, via or track from copper it was
 connected to through its net's pours, DRC reports it as
 `fabrication_trim_disconnects` at that contact, naming the zone, layer and
 contact, and export refuses the zone with the same contact and location rather
-than write an open circuit. Connectivity is decided over every pour of the net
+than write an open circuit. The finding is on the zone whose trim cuts the
+contact off, not merely the first trimmed zone touching it. When the trims of
+several zones each cut it, or cut it only together, each of those zones gets a
+finding that names the others, and the export error names them too. Connectivity is decided over every pour of the net
 on every layer together: tracks, vias and through-hole pads keep their joins, so
 a pad cut off on one layer but still reached through another layer's pour is
 not reported. A split already present in the shown fill is not reported. The

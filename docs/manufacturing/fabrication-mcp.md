@@ -53,8 +53,10 @@ island left out because no part of it is that wide: its `zone`, `net`, `layer`,
 `at` (middle of its bounds, board nanometres), `area_nm2` and a `message`. Only
 islands on copper layers the export writes are listed. The key is omitted when
 nothing is left out. Export is refused when the trim cuts a
-pad, via or track off from copper it reached through its net's pours on any layer; the message names the zone,
-net, layer, contact and location, as DRC's `fabrication_trim_disconnects` does.
+pad, via or track off from copper it reached through its net's pours on any layer. The error
+message names the zone, net, layer, contact and location, and any other zones whose trims
+contribute. DRC's `fabrication_trim_disconnects` finding reports the same zone, layer, contact
+and location, but not the net: its message does not name it and it has no `nets` entry.
 Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
 
