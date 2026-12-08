@@ -854,6 +854,11 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ),
     ("no synthetic ambiguous net lineage prepared", &["nets.resolve_ambiguity"]),
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
+    (
+        "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
+        &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],
+    ),
+    ("no authored matching group in the board fixture", &["matching_groups.inspect"]),
     ("no authored assembly profile in the board fixture", &["pcb.set_assembly_profile"]),
     (
         "no editable dangling junction, routed segment, corner or explicit healing scenario in the wire fixture",
