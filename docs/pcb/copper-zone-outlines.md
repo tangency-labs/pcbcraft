@@ -93,11 +93,16 @@ class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
 Thermal connections use up to four board-axis spokes, retaining only spokes that
 reach the remaining material. Solid connects pads directly; None leaves gaps.
-Minimum-area removal reports affected pad islands in DRC. **Remove unconnected
-islands** in zone Properties also removes any island that touches no pad, via or
-track of the zone's net, whatever its size; it is off by default. Fill inspection
-lists every removed island with its reason (`minimum_area`, `unconnected` or
-`minimum_width`), area and bounds. Retired or ambiguous
+A spoke counts toward its pad only when one unbroken piece of it touches the pad
+and reaches past the thermal gap into copper that survives minimum-area removal.
+A pad that one spoke reaches still joins the zone, and DRC reports it as
+`thermal_spokes` with the found and required counts. A pad that no spoke reaches
+gets no copper from the zone, and its airwire stays. Minimum-area removal reports
+affected pad islands in DRC. **Remove unconnected islands** in zone Properties
+also removes any island that touches no pad, via or track of the zone's net,
+whatever its size; it is off by default. Fill inspection lists every removed
+island with its reason (`minimum_area`, `unconnected` or `minimum_width`), area
+and bounds. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
 **Minimum width** in zone Properties (`min_width_nm`, 0 by default) removes
