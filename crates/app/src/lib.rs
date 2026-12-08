@@ -1905,6 +1905,10 @@ impl PcbApp {
         };
         let mut cancel_pour = false;
         let mut reset_filters = false;
+        let mut place_next_section = false;
+        let mut next_section_hovered = false;
+        let route_action_view = (!self.home && self.views.active.workspace == Workspace::Board && self.views.active.board.tracks.routing())
+            .then_some((self.views.active.id(), !self.views.active.board.tracks.committing()));
         let grid_view = (!self.home && self.session.project().is_some()).then(|| self.views.active.id());
         let mut spacing = self.views.active.camera.snap_nm();
         let mut snap = self.views.active.camera.snap_enabled();
@@ -2005,6 +2009,13 @@ impl PcbApp {
                     if self.views.active.board.measure.tool {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
                     }
+                    if self.views.active.board.tracks.tool {
+                        ui.label(dim(if self.views.active.board.tracks.routing() {
+                            "Route · Shift+Click next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
+                        } else {
+                            "Route · Click a start point · Esc cancel"
+                        }));
+                    }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
                     }
@@ -2104,8 +2115,9 @@ impl PcbApp {
                         ui.add(egui::Label::new(shell::error(notice)).truncate()).on_hover_text(notice);
                     });
                 }
-                // Right to left: units, then grid, then the pointer's coordinates. With no
-                // schematic showing there is nothing to measure, so none of them appear.
+                // Right to left: units, then grid, then stable routing actions, then the pointer's
+                // coordinates. Putting Place next section before the pointer readout keeps it from
+                // shifting sideways when the pointer leaves the canvas to click it.
                 if grid_view.is_some() {
                     units::toggle(ui, &mut unit, &units_shortcut);
                     grid_changed = grid::spacing_menu(
@@ -2118,6 +2130,17 @@ impl PcbApp {
                         unit,
                         grid_style,
                     );
+                }
+                if let Some((view_id, can_place)) = route_action_view {
+                    let response = ui
+                        .add_enabled_ui(can_place, |ui| {
+                            pcbcraft_chrome::controls::small_button(ui, "Place next section")
+                                .on_hover_text("Place only the first previewed section (Shift+Click)")
+                        })
+                        .inner;
+                    pcbcraft_chrome::automation::publish_enabled(ui, &response, format!("route:{}:place_next_section", view_id.0), can_place);
+                    place_next_section = response.clicked();
+                    next_section_hovered = can_place && response.hovered();
                 }
                 if let Some(point) = pointer {
                     let text = format!("X {}  Y {}", units::readout(point.x_nm, unit), units::readout(point.y_nm, unit));
@@ -2141,6 +2164,14 @@ impl PcbApp {
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
             self.cancel_copper_pour(ui.ctx(), target);
+        }
+        if self.views.active.board.tracks.next_section_hovered != next_section_hovered {
+            self.views.active.board.tracks.next_section_hovered = next_section_hovered;
+            self.repaint_editors(ui.ctx());
+        }
+        if place_next_section {
+            self.views.active.board.tracks.next_section_requested = true;
+            self.repaint_editors(ui.ctx());
         }
         if reset_filters {
             if let Err(error) = self.reset_selection_filters(self.views.active.id()) {
@@ -3867,6 +3898,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("PCB Layout", "Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()));
     list.push(("PCB Layout", "Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()));
     list.push(("PCB Layout", "Flip track posture", "/".to_owned()));
+    list.push(("PCB Layout", "Place next section", "Shift+Click".to_owned()));
     list.push(("PCB Layout", "Place via and switch layer while routing", "V".to_owned()));
     list.push(("PCB Layout", "Via to front or back copper while routing", "PgUp / PgDn".to_owned()));
     list.push(("PCB Layout", "Finish track", "Click a pad, double-click or Enter".to_owned()));
