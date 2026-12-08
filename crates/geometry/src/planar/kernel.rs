@@ -554,6 +554,8 @@ mod tests {
             .is_err()
         );
         assert_eq!(result.boolean(&region, Operation::Intersection).unwrap_err().code(), crate::ErrorCode::KernelInternal);
+        // The direct display mesher needs no kernel body, but it must refuse the operand too.
+        assert_eq!(result.display_mesh(5_000).unwrap_err().code(), crate::ErrorCode::KernelInternal);
         let independent = Regions { regions: result.regions.clone(), assembled: result.assembled, ..Regions::default() };
         let expected = profile_boolean(&independent, &region, Operation::Intersection).unwrap();
         assert!(!expected.is_empty());
@@ -565,5 +567,6 @@ mod tests {
         assert_eq!(again, expected);
         assert_eq!(memo, std::ptr::from_ref(profile.get().unwrap().as_ref()));
         assert_eq!(result.boolean(&region, Operation::Intersection).unwrap_err().code(), crate::ErrorCode::KernelInternal);
+        assert!(!independent.display_mesh(5_000).unwrap().triangles.is_empty());
     }
 }
