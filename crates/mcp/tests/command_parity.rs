@@ -89,10 +89,12 @@ enum Mode {
     Payload(&'static str),
     /// Request a full result for an authored edit.
     Edit,
-    /// Request a full result for an authored edit that attaches a named report field to inspection.
-    EditWith(&'static str),
+    /// Request a full result for an authored edit that attaches named report fields to inspection.
+    EditWith(&'static [&'static str]),
     /// A project parameter edit whose stored values are only visible through `parameter.list`.
     ParameterEdit,
+    /// A variant edit whose authored choices are visible through `project.inspect_variants`.
+    VariantEdit,
     /// Compare a topology deletion, matching only fresh capture UUIDs in inspection.
     CaptureEdit,
     /// The same comparison, with the edit itself returning only the revision.
@@ -110,7 +112,9 @@ enum Mode {
     /// first allocated identity under the named field.
     AllocateWith(&'static str, &'static [&'static [&'static str]]),
 }
-use Mode::{Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision};
+use Mode::{
+    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision, VariantEdit,
+};
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
 fn match_allocations(state: &mut Value, before: &Value, groups: &[&[&str]]) {
@@ -291,8 +295,11 @@ impl Coverage {
             let list_parameters = |pair: &mut Pair| {
                 pair.same_reply("engine.execute", json!({"command":"parameter.list","params":{"scope":"project"}}))["parameters"].clone()
             };
+            let list_variants =
+                |pair: &mut Pair| pair.same_reply("engine.execute", json!({"command":"project.inspect_variants","params":{}}))["variants"].clone();
+            let variants_before = matches!(mode, VariantEdit).then(|| list_variants(&mut pair));
             let parameters_before = matches!(mode, ParameterEdit).then(|| list_parameters(&mut pair));
-            let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | CaptureEdit | PreparedClipboard { .. });
+            let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. });
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
                 PreparedClipboard { board } => {
@@ -342,7 +349,16 @@ impl Coverage {
                 Read | Payload(_) | PreparedClipboard { .. } => {
                     assert_eq!(before, after, "read-only command {id} changed the project or history");
                 }
-                Edit | EditWith(_) | ParameterEdit | CaptureEdit | CaptureRevision | Revision | Cut | Allocate(_) | AllocateWith(_, _) => {
+                Edit
+                | EditWith(_)
+                | ParameterEdit
+                | VariantEdit
+                | CaptureEdit
+                | CaptureRevision
+                | Revision
+                | Cut
+                | Allocate(_)
+                | AllocateWith(_, _) => {
                     assert!(after["revision"].as_u64().unwrap() > revision, "{id} did not advance the revision");
                     assert_eq!(after["can_undo"], true, "{id} did not enter history");
                     if let Some(before) = &parameters_before {
@@ -350,22 +366,29 @@ impl Coverage {
                         expected.as_object_mut().unwrap().insert(params["name"].as_str().unwrap().to_owned(), params["value"].clone());
                         assert_ne!(*before, expected, "{id} needs a fixture with a different value");
                         assert_eq!(list_parameters(&mut pair), expected, "{id} did not store the requested value");
+                    } else if let Some(before) = &variants_before {
+                        assert_ne!(*before, list_variants(&mut pair), "{id} did not change variants");
                     } else {
                         assert_ne!(before["project"], after["project"], "{id} did not change the project");
                     }
                     let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
                     assert_eq!(undone["project"], before["project"], "{id} was not undone in one step");
                     assert_eq!(undone["can_undo"], false, "{id} added extra history");
+                    if let Some(before) = variants_before {
+                        assert_eq!(list_variants(&mut pair), before, "{id} variant change was not undone in one step");
+                    }
                     if let Some(before) = parameters_before {
                         assert_eq!(list_parameters(&mut pair), before, "{id} parameter change was not undone in one step");
                     }
                 }
             }
             match mode {
-                Edit | ParameterEdit | CaptureEdit => assert_eq!(reply, after, "{id} did not return project inspection"),
-                EditWith(field) => {
-                    let extra = reply.as_object_mut().and_then(|object| object.remove(field));
-                    assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
+                Edit | ParameterEdit | VariantEdit | CaptureEdit => assert_eq!(reply, after, "{id} did not return project inspection"),
+                EditWith(fields) => {
+                    for field in fields {
+                        let extra = reply.as_object_mut().and_then(|object| object.remove(*field));
+                        assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
+                    }
                     assert_eq!(reply, after, "{id} did not return project inspection");
                 }
                 Revision | CaptureRevision | Allocate(_) => {
@@ -624,7 +647,7 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.set_footprint_reference_text", Edit, json!({"footprint":footprint,"appearance":{"visible":false},"expected_revision":null})),
             (
                 "pcb.set_footprint_transform",
-                EditWith("dragged_tracks"),
+                EditWith(&["dragged_tracks", "courtyard_overlaps"]),
                 json!({"footprint":footprint,"x_nm":8_000_000,"y_nm":10_000_000,"rotation":90,"expected_revision":null}),
             ),
             (
@@ -679,7 +702,90 @@ fn placement_cases(coverage: &mut Coverage) {
     let state = seed(&mut s, "pcb.place_assigned_footprint", json!({"component":other,"x_nm":5_000_000,"y_nm":3_000_000}));
     let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| &footprint["id"]).collect();
     let align = json!({"footprints":footprints,"mode":"top","expected_revision":null});
-    coverage.run(&s, &[("pcb.align_footprints", EditWith("dragged_tracks"), align)]);
+    coverage.run(&s, &[("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align)]);
+}
+
+/// Compare variant edits and BOM payloads from a schematic without a board. Seed the first
+/// variant before pairing so layout migration identities already belong to the shared fixture.
+fn assembly_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    let state = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
+    let component = &state["project"]["components"][0]["id"];
+    let variant = "11110000-0000-4000-8000-000000000001";
+    seed(&mut s, "project.create_variant", json!({"variant":variant,"name":"Lite"}));
+    coverage.run(
+        &s,
+        &[
+            ("project.create_variant", VariantEdit, json!({"variant":"22220000-0000-4000-8000-000000000002","name":"Full","expected_revision":null})),
+            ("project.rename_variant", VariantEdit, json!({"variant":variant,"name":"Lite build","expected_revision":null})),
+            (
+                "project.set_variant_population",
+                VariantEdit,
+                json!({"variant":variant,"population":{component.as_str().unwrap():false},"expected_revision":null}),
+            ),
+            ("project.delete_variant", VariantEdit, json!({"variant":variant,"expected_revision":null})),
+            ("project.inspect_variants", Payload("variants"), json!({})),
+            ("project.bom", Payload("rows"), json!({"variant":variant})),
+            ("project.export_bom", Payload("file"), json!({"variant":variant,"format":"csv"})),
+        ],
+    );
+}
+
+/// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
+fn arc_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let board = &state["project"]["boards"][0]["id"];
+    let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
+    let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
+    let arc_id = "00000000-0000-0000-0000-000000000001";
+    let arc = json!({
+        "id":arc_id,
+        "layer":copper,
+        "width_nm":250_000,
+        "center":{"x_nm":0,"y_nm":0},
+        "start":{"x_nm":5_000_000,"y_nm":0},
+        "end":{"x_nm":0,"y_nm":5_000_000},
+        "direction":"clockwise"
+    });
+    seed(&mut s, "pcb.set_arc_tracks", json!({"board":board,"arcs":[arc]}));
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let revision = before["revision"].as_u64().unwrap();
+    let mut params = json!({
+        "board":board,
+        "expected_revision":revision,
+        "arcs":[arc_id],
+        "anchor":{"x_nm":1_000_000,"y_nm":-500_000},
+        "rotation":90,
+        "mirror":"horizontal",
+        "dx_nm":250_000,
+        "dy_nm":-250_000,
+        "dry_run":true
+    });
+    let dry = pair.same_reply("engine.execute", json!({"command":"pcb.transform_arc_tracks","params":params}));
+    assert_eq!(dry["revision"], revision);
+    assert_eq!(dry["arc_tracks"]["changed"], true);
+    assert_eq!(dry["arc_tracks"]["dry_run"], true);
+    assert_eq!(pair.inspect(), before);
+    params["dry_run"] = json!(false);
+    let reply = pair.same_reply("engine.execute", json!({"command":"pcb.transform_arc_tracks","params":params}));
+    let after = pair.inspect();
+    assert_eq!(reply["revision"], after["revision"]);
+    assert_eq!(after["revision"], revision + 1);
+    assert_eq!(after["can_undo"], true);
+    assert_eq!(reply["arc_tracks"]["changed"], true);
+    assert_eq!(reply["arc_tracks"]["dry_run"], false);
+    assert_eq!(reply["arc_tracks"]["after"][0]["direction"], "counterclockwise");
+    assert_ne!(before["project"], after["project"]);
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone, pair.inspect());
+    assert_eq!(undone["revision"], revision + 2);
+    assert_eq!(undone["project"], before["project"]);
+    assert_eq!(undone["can_undo"], false);
+    assert!(coverage.0.insert("pcb.transform_arc_tracks"));
 }
 
 // These commands remain outside the paired cases of this partial slice, not necessarily
@@ -859,7 +965,9 @@ fn command_parity_catalog_and_successful_cases() {
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);
+    arc_cases(&mut coverage);
     placement_cases(&mut coverage);
+    assembly_cases(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }

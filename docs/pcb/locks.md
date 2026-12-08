@@ -51,7 +51,8 @@ Copy, duplicate and paste preserve lock flags while assigning new identities
 and the requested new positions to copies. Existing source objects remain
 protected. Cut refuses a selection containing locked copper. Native folder and
 archive saves preserve copper locks in the current board format. Board-kind clipboard
-format 3, or format 4 with explicit via assignments, also carries them.
+format 3, or a later envelope required by other content (such as format 4 with
+explicit via assignments or format 14 with circular copper arcs), also carries them.
 Clearing the last copper lock keeps the board format current. Inspection exposes
 an explicit `locked` boolean for every track and via, and typed board snapshots
 carry it for later walkaround/shove consumers. No routing solver is added here.
