@@ -22,6 +22,8 @@ use pcbcraft_engine::authoring::publishing::Publication;
 pub(crate) enum Capture {
     Drawing(engine::Prepared),
     Part(Arc<pcbcraft_engine::part_authoring::Prepared>),
+    /// A model import, owned by no editor document; its request uses document 0.
+    Model(Arc<pcbcraft_engine::library::model_import::Prepared>),
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Publication for Capture {
@@ -29,30 +31,42 @@ impl Publication for Capture {
         match self {
             Self::Drawing(p) => p.documents(),
             Self::Part(p) => p.documents(),
+            Self::Model(p) => p.documents(),
         }
     }
     fn manifest(&self) -> &str {
         match self {
             Self::Drawing(p) => p.manifest(),
             Self::Part(p) => p.manifest(),
+            Self::Model(p) => p.manifest(),
         }
     }
     fn latest(&self) -> u32 {
         match self {
             Self::Drawing(p) => p.latest(),
             Self::Part(p) => p.latest(),
+            Self::Model(p) => p.latest(),
         }
     }
     fn reference(&self) -> pcbcraft_engine::library::parts::Reference {
         match self {
             Self::Drawing(p) => p.reference(),
             Self::Part(p) => p.reference(),
+            Self::Model(p) => p.reference(),
         }
     }
     fn kind(&self) -> sources::Kind {
         match self {
             Self::Drawing(p) => p.kind(),
             Self::Part(p) => p.kind(),
+            Self::Model(p) => p.kind(),
+        }
+    }
+    fn asset(&self) -> Option<(&str, &[u8])> {
+        match self {
+            Self::Drawing(p) => p.asset(),
+            Self::Part(p) => p.asset(),
+            Self::Model(p) => p.asset(),
         }
     }
 }
@@ -125,8 +139,31 @@ pub(crate) enum Completion {
     NotWritten(String),
     Published(Request, Result<Arc<sources::NativeSource>, String>),
     Unconfirmed(Request, String),
-    Created { source: String, path: String, parsed: Arc<sources::NativeSource>, generation: u64, return_to: Option<Box<Draft>> },
+    Created {
+        source: String,
+        path: String,
+        parsed: Arc<sources::NativeSource>,
+        generation: u64,
+        return_to: Option<Box<Draft>>,
+    },
     Cancelled(Option<Box<Draft>>),
+    /// The person picked a STEP file to import; the form asks for its library and metadata.
+    ModelPicked(std::path::PathBuf),
+}
+
+/// The Import 3D model form: a picked STEP file, its destination and the record metadata that
+/// `app.library_import_model` needs. The record stores only the file name, never the path.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct ModelImport {
+    path: std::path::PathBuf,
+    source: String,
+    name: String,
+    license: String,
+    /// Empty until the person chooses: redistribution records a decision and has no default.
+    redistribution: String,
+    origin: String,
+    error: Option<String>,
 }
 
 /// Progress captures retry authority before any write; a final result releases the worker slot.
@@ -146,6 +183,9 @@ pub(crate) struct Publisher {
     pub(crate) recovery: Option<Request>,
     #[cfg(not(target_arch = "wasm32"))]
     resume: Option<Box<Draft>>,
+    /// A model form whose file was picked while another dialog was open.
+    #[cfg(not(target_arch = "wasm32"))]
+    resume_model: Option<Box<ModelImport>>,
 }
 impl Publisher {
     /// Live inspection exposes retry ownership and portable addresses, never host filesystem paths.
@@ -603,6 +643,184 @@ impl PcbApp {
         }
     }
 
+    /// Import a STEP file from `params["path"]` into the registered writable source
+    /// `params["source"]` (`app.library_import_model`). Cheap checks run here; the bounded read,
+    /// the shared engine preparation (which parses the STEP) and the asset-then-record write run
+    /// on the publication worker. While a model import is unconfirmed, only a retry of that
+    /// capture (same destination, metadata and file digest) runs, and it verifies the capture;
+    /// any other import or uncertain publication refuses until it is verified.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn import_library_model(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
+        use pcbcraft_engine::library::model_import;
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        if let Some(recovery) = self.library_editors.publisher.recovery.clone() {
+            let Capture::Model(captured) = &recovery.prepared else {
+                return Err("Verify the previous uncertain publication before importing a model.".into());
+            };
+            let refusal = format!(
+                "The import of {} r{} to {} is unconfirmed. Verify it first with app.library_verify_model_import (Parts Library › New › 3D model), or retry it with the same file and metadata, then import this model.",
+                captured.record().name,
+                captured.record().revision,
+                recovery.source
+            );
+            let retry = params["source"] == recovery.source.as_str()
+                && model_import::Metadata::parse(&params["metadata"]).is_ok_and(|metadata| captured.matches(&metadata));
+            let file = params["path"].as_str().filter(|_| retry).ok_or(refusal.clone())?;
+            let (file, digest) = (std::path::PathBuf::from(file), captured.record().geometry.sha256.clone());
+            return self.start_model_verify(ctx, move || {
+                use sha2::{Digest, Sha256};
+                if format!("{:x}", Sha256::digest(read_model(&file)?)) != digest {
+                    return Err(refusal);
+                }
+                verify_publication(recovery)
+            });
+        }
+        let source = params["source"].as_str().ok_or("A destination source is required.")?.to_owned();
+        if !self.writable_libraries().iter().any(|(id, _)| *id == source) {
+            return Err("Choose an available writable native folder library.".into());
+        }
+        let file = std::path::PathBuf::from(params["path"].as_str().ok_or("A STEP file path is required.")?);
+        let extension = file.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        if !matches!(extension.as_deref(), Some("step" | "stp")) {
+            return Err("Choose a .step or .stp file.".into());
+        }
+        let metadata = model_import::Metadata::parse(&params["metadata"])?;
+        let loaded = self.session.libraries().inspect();
+        let entry = loaded.as_array().into_iter().flatten().find(|entry| entry["source"] == source).ok_or("Library is unavailable.")?;
+        let library = entry["library"].as_str().ok_or("Missing library identity.")?.to_owned();
+        let known = self.session.libraries().highest_revision(&library, sources::Kind::Model, &metadata.item_id());
+        let base = params["base_revision"].as_u64().and_then(|revision| u32::try_from(revision).ok());
+        let allow_older = params["allow_older"] == true;
+        let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
+        let generation = self.session.libraries().generation();
+        let result = self.library_editors.publisher.start(ctx, move |send| {
+            let bytes = read_model(&file)?;
+            let root = std::path::Path::new(&path);
+            let manifest = pcbcraft_storage::library::publishing::read_manifest(root)?;
+            if engine::destination(&manifest)? != library {
+                return Err("Destination library changed; refresh before importing.".into());
+            }
+            let destination = pcbcraft_storage::library::load(root)?;
+            let latest = model_import::latest_revision(&destination, known, &metadata);
+            let prepared = model_import::prepare(&bytes, &metadata, &destination, &manifest, latest, base, allow_older)?;
+            drop((bytes, destination));
+            let request = Request { document: 0, source, path, generation, prepared: Capture::Model(Arc::new(prepared)) };
+            // Retain retry identity on the UI side before the asset or record can become visible.
+            send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;
+            match pcbcraft_storage::library::publishing::publish(std::path::Path::new(&request.path), &request.prepared) {
+                Ok(()) => Ok(refresh_publication(request)),
+                Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::NotWritten(error)),
+                Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
+            }
+        });
+        if result.is_ok() {
+            self.message = None;
+            self.library_editors.notice = Some("Importing 3D model…".into());
+        }
+        result
+    }
+
+    /// Verify the unconfirmed model import without preparing another
+    /// (`app.library_verify_model_import`, Parts Library › New › 3D model, Review edits).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn verify_model_import(&mut self, ctx: &Context) -> Result<(), String> {
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        let recovery = self.library_editors.publisher.recovery.clone();
+        let recovery = recovery.filter(|recovery| matches!(recovery.prepared, Capture::Model(_))).ok_or("No 3D model import is unconfirmed.")?;
+        self.start_model_verify(ctx, move || verify_publication(recovery))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_model_verify(&mut self, ctx: &Context, verify: impl FnOnce() -> Result<Completion, String> + Send + 'static) -> Result<(), String> {
+        let result = self.library_editors.publisher.start(ctx, move |_| verify());
+        if result.is_ok() {
+            self.message = None;
+            self.library_editors.notice = Some("Verifying imported model…".into());
+        }
+        result
+    }
+
+    /// Import 3D model…: pick a STEP file on the publication worker, then open the import form.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_model_import(&mut self, ctx: &Context) -> Result<(), String> {
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        self.library_editors.publisher.start(ctx, |_| {
+            Ok(match rfd::FileDialog::new().set_title("Import 3D model").add_filter("STEP model", &["step", "stp", "STEP", "STP"]).pick_file() {
+                Some(path) => Completion::ModelPicked(path),
+                None => Completion::Cancelled(None),
+            })
+        })
+    }
+
+    /// The import form; Import runs `app.library_import_model` with the form's values, so the
+    /// GUI and MCP share one path. A refusal before the worker starts stays in the form.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn model_import_dialog(&mut self, ctx: &Context, mut draft: Box<ModelImport>) {
+        let destinations = self.writable_libraries();
+        let ready = destinations.iter().any(|(id, _)| *id == draft.source)
+            && [&draft.name, &draft.license, &draft.redistribution, &draft.origin].iter().all(|value| !value.trim().is_empty());
+        let file = draft.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let action = pcbcraft_chrome::catalog::property_form_enabled(ctx, "model_import", "Import 3D model", 452., "Import", ready, |ui| {
+            properties::field(ui, "File", |ui| {
+                ui.add(egui::Label::new(&file).truncate());
+            });
+            let choices: Vec<_> = destinations.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
+            properties::named_choice(ui, "Library", egui::Id::unique("model_import_library"), &mut draft.source, &choices, "model_import:library");
+            properties::named_text(ui, "Name", &mut draft.name, "model_import:name");
+            properties::named_text(ui, "License", &mut draft.license, "model_import:license");
+            properties::named_choice(
+                ui,
+                "Redistribution",
+                egui::Id::unique("model_import_redistribution"),
+                &mut draft.redistribution,
+                &[("allowed", "Allowed".into()), ("not_allowed", "Not allowed".into()), ("unknown", "Unknown".into())],
+                "model_import:redistribution",
+            );
+            properties::named_text(ui, "Source", &mut draft.origin, "model_import:source")
+                .on_hover_text("Where the file came from, such as a vendor page. It is recorded, never fetched.");
+            if let Some(error) = &draft.error {
+                ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
+            }
+        });
+        if action.primary && draft.path.to_str().is_none() {
+            draft.error = Some("Rename the file so its path is valid UTF-8, then pick it again.".into());
+            self.dialog = Dialog::ModelImport(draft);
+        } else if action.primary {
+            let params = json!({"source":draft.source,"path":draft.path,"metadata":{
+                "name":draft.name.trim(),"license":draft.license.trim(),"redistribution":draft.redistribution,
+                "source":{"kind":"file","reference":file,"locator":draft.origin.trim()}}});
+            if let Err(error) = self.import_library_model(ctx, &params) {
+                draft.error = Some(error);
+                self.dialog = Dialog::ModelImport(draft);
+            }
+        } else if !action.close {
+            self.dialog = Dialog::ModelImport(draft);
+        }
+    }
+
+    /// Create a library in the absolute folder `path` without a picker, exactly as if it had been
+    /// chosen in the New library folder picker: an empty folder becomes the library, an occupied
+    /// one is refused with nothing written. `name` defaults to the folder name, `library_id`
+    /// follows the name as the form does, and `license` defaults to the form's license.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn create_native_library_at(&mut self, ctx: &Context, path: std::path::PathBuf, params: &Value) -> Result<(), String> {
+        let name = match params["name"].as_str() {
+            Some(name) => name.to_owned(),
+            None => path.file_name().and_then(|name| name.to_str()).ok_or("Name the library or choose a folder with a UTF-8 name.")?.to_owned(),
+        };
+        let id = params["library_id"].as_str().map_or_else(|| collection_id(&name), str::to_owned);
+        let license = params["license"].as_str().map_or_else(|| NewLibrary::default().license, str::to_owned);
+        let manifest = engine::new_library(&id, &name, &license)?;
+        let folder = crate::native_sources::folder_locator(&path)?;
+        self.create_native_library(ctx, manifest, Some(folder), None)
+    }
+
     /// Start one create worker after validating capacity. Without a `folder` the worker asks for
     /// one; with a folder already chosen through Add library it writes there directly. An empty
     /// folder becomes the library, an occupied one is refused with nothing written, and
@@ -640,7 +858,7 @@ impl PcbApp {
                         None => return Ok(Completion::Cancelled(return_to)),
                     },
                 };
-                let locator = path.to_str().filter(|s| s.len() <= 4096).ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();
+                let locator = crate::native_sources::folder_locator(&path)?;
                 let parsed = pcbcraft_storage::library::publishing::create(&path, &manifest)?;
                 Ok(Completion::Created { source, path: locator, parsed: Arc::new(parsed), generation, return_to })
             });
@@ -672,6 +890,11 @@ impl PcbApp {
             {
                 self.resume_library_publish(draft);
             }
+            if matches!(self.dialog, Dialog::None)
+                && let Some(draft) = self.library_editors.publisher.resume_model.take()
+            {
+                self.dialog = Dialog::ModelImport(draft);
+            }
             let Some(receive) = self.library_editors.publisher.pending.as_ref() else { return };
             let result = match receive.try_recv() {
                 Ok(Event::Prepared(request)) => {
@@ -697,6 +920,29 @@ impl PcbApp {
             // (see `adopt_opened_library`); a cancelled publication writes no notice and keeps it.
             self.library_editors.notice_written = true;
             self.library_editors.notice = Some(match result {
+                Ok(Completion::ModelPicked(path)) => {
+                    self.library_editors.notice_written = false;
+                    self.library_editors.notice = None;
+                    let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    let name = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+                    let source = self.preferred_library_source().or_else(|| self.writable_libraries().into_iter().next().map(|(id, _)| id));
+                    let draft = Box::new(ModelImport {
+                        path,
+                        source: source.unwrap_or_default(),
+                        name,
+                        license: String::new(),
+                        redistribution: String::new(),
+                        origin: file,
+                        error: None,
+                    });
+                    if matches!(self.dialog, Dialog::None) {
+                        self.dialog = Dialog::ModelImport(draft);
+                    } else {
+                        self.library_editors.publisher.resume_model = Some(draft);
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
                 Ok(Completion::Cancelled(return_to)) => {
                     self.library_editors.notice_written = false;
                     self.library_editors.notice = None;
@@ -712,8 +958,13 @@ impl PcbApp {
                 }
                 Err(error) => error,
                 Ok(Completion::Unconfirmed(request, error)) => {
+                    let again = if matches!(request.prepared, Capture::Model(_)) {
+                        "Use New › 3D model (app.library_verify_model_import) or import the same model again"
+                    } else {
+                        "Publish again"
+                    };
                     self.library_editors.publisher.recovery = Some(request);
-                    format!("{error}. Publish again to verify this same revision without writing another.")
+                    format!("{error}. {again} to verify this same revision without writing another.")
                 }
                 Ok(Completion::Published(request, refresh)) => {
                     if let Some(doc) = self.library_editors.documents.get_mut(&request.document)
@@ -729,6 +980,7 @@ impl PcbApp {
                         match &request.prepared {
                             Capture::Part(prepared) => prepared.record().name(),
                             Capture::Drawing(prepared) => prepared.item().name.as_str(),
+                            Capture::Model(prepared) => prepared.record().name.as_str(),
                         }
                     );
                     match self.adopt_published_source(&request.source, &request.path, request.generation, refresh) {
@@ -979,4 +1231,35 @@ pub(crate) fn verify_publication(request: Request) -> Result<Completion, String>
         Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
         Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::Unconfirmed(request, error)),
     }
+}
+
+/// Read one byte past the limit so an oversized file is refused without reading it all.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_model(file: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    open_model_file(file)
+        .and_then(|opened| {
+            opened.take(pcbcraft_engine::library::parts::MAX_MODEL_BYTES + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())
+        })
+        .map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+    Ok(bytes)
+}
+
+/// Check the opened descriptor before reading. On Unix, a picked path that is (or was replaced
+/// with) a FIFO cannot block the publication worker while it opens the descriptor.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_model_file(path: &std::path::Path) -> Result<std::fs::File, String> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(std::fs::File::from)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path);
+    let file = file.map_err(|error| error.to_string())?;
+    if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    Ok(file)
 }

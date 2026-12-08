@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 
 use crate::{
     Failure,
-    backend::{Backend, api_metadata, call_session, command_id, describe_engine_commands, execute_warnings, is_window_command, legacy_api_metadata},
+    backend::{
+        Backend, api_metadata, call_session, command_id, describe_engine_commands, execute_warnings, headless_only_refusal, is_window_command,
+        legacy_api_metadata,
+    },
 };
 
 /// Environment variable used by the desktop configuration and the MCP CLI.
@@ -320,15 +323,6 @@ pub fn success_reply(request: &Value, result: Value) -> Value {
     Value::Object(reply)
 }
 
-/// Why an open editor refuses a headless-only command; the same answer whether the editor or
-/// the client in front of it refuses.
-fn headless_only_refusal(id: &str) -> Failure {
-    if id == pcbcraft_engine::library::check::CHECK {
-        return Failure::new(ErrorCode::Unavailable, "Run `library.check` in headless MCP, or use Check library in the desktop Parts Library");
-    }
-    Failure::new(ErrorCode::Unavailable, format!("`{id}` runs only in a headless MCP session or from the command line, not in an open editor"))
-}
-
 /// Unknown commands keep the window or UI handler's own refusal.
 fn check_window_version(editor: &dyn Editor, id: &str, stated: &Value) -> Result<(), Failure> {
     if !stated.is_null() && editor.window_commands().iter().any(|command| command["id"] == id) {
@@ -592,6 +586,20 @@ mod reply_size_tests {
         assert!(error.message().contains("headless MCP"));
         assert!(Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
         assert_eq!(editor.0.inspect(), before);
+    }
+
+    /// An open editor neither offers nor runs the inline model import, which reads STEP
+    /// synchronously; the refusal names the live command that imports on a worker.
+    #[test]
+    fn model_import_preparation_points_the_live_editor_to_its_worker_command() {
+        let mut editor = TestEditor(Session::default());
+        let command = pcbcraft_engine::library::sources::PREPARE_MODEL_IMPORT;
+        let list = call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap();
+        assert!(!list.as_array().unwrap().iter().any(|entry| entry["id"] == command));
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":{}}});
+        let error = call_editor(&mut editor, &request).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unavailable.as_str());
+        assert!(error.message().contains("app.library_import_model"), "{}", error.message());
     }
 
     /// The live editor offers the symbol definition read and answers it with the definition,
