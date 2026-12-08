@@ -21,9 +21,10 @@ mod tests;
 /// screen-space, the outline stays visible at every zoom level.
 const EMPHASIS_HALO: f32 = 2.0;
 
-/// Keep the active border proportional to the ink, with bounded screen-space visibility.
+/// Keep the active border proportional to the ink, with at least two screen points per side
+/// so the inner stroke's antialiasing does not consume the visible selection cue.
 fn active_outline_width(width: f32) -> f32 {
-    width + 2.0 * (width * 0.08).clamp(0.5, 1.5)
+    width + 2.0 * (width * 0.12).clamp(2.0, 4.0)
 }
 
 /// Resolve the saved net ink independently of selection or cross-probe emphasis.
