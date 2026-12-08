@@ -829,3 +829,66 @@ fn default_wire_matches_pin_stroke_and_outline_scales_at_close_zoom() {
         }
     }
 }
+
+/// A visible wire inside a symbol's broad body-selection box remains selectable; disabling
+/// wire selection intentionally falls back to the symbol. Selection never edits the document.
+#[test]
+fn wire_click_takes_precedence_over_a_symbol_body_box() {
+    let mut h = harness();
+    h.state_mut().parts.open = false;
+    h.state_mut().browser.open = false;
+    h.state_mut().properties_open = false;
+    h.state_mut().views.active.camera.set_zoom(4.0);
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":GRID_NM,"expected_revision":revision})).unwrap();
+    h.run();
+    let point = screen(&h, grid(0, 0));
+    let app = h.state();
+    let project = app.session.project().unwrap();
+    assert!(super::super::symbol_at(project, &app.views.active.camera, h.get_by_label("Schematic canvas").rect(), point).is_some());
+    assert!(
+        crate::no_connect::pin_at(
+            project,
+            &app.views.active.camera,
+            h.get_by_label("Schematic canvas").rect(),
+            point,
+            &app.views.active.schematic.selection
+        )
+        .is_none(),
+        "the fixture clicks wire ink away from pin inspection"
+    );
+    let wire = project.wires()[0].id();
+    assert_eq!(
+        super::at(project, &app.views.active.camera, h.get_by_label("Schematic canvas").rect(), point, &Rc::new(project.wire_appearances().unwrap())),
+        Some(wire.clone()),
+        "the fixture has visible wire ink inside the broad body box"
+    );
+    let before = app.session.inspect()["project"].clone();
+    h.hover_at(point);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+    assert_eq!(
+        h.state().views.active.schematic.selection.single_wire(),
+        Some(wire.as_str()),
+        "selection={:?}, tool={:?}",
+        h.state().views.active.schematic.selection,
+        h.state().views.active.schematic.tool
+    );
+    assert!(h.state().views.active.schematic.selection.symbols.is_empty());
+    assert_eq!(h.state().views.active.schematic.selected_leg.as_ref().unwrap().wire, wire);
+    right_click(&mut h, grid(0, 0), vec2(0.0, 0.0));
+    h.get_by_label("Delete Wire");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    h.state_mut().views.active.filters.wires = false;
+    h.run_steps(30);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+    assert!(h.state().views.active.schematic.selection.single_symbol().is_some());
+    assert_eq!(h.state().session.inspect()["project"], before);
+}

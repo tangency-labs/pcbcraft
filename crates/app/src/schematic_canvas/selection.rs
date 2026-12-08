@@ -13,7 +13,8 @@ pub(crate) struct BoxDrag {
     pub button: PointerButton,
 }
 
-/// Pick enabled named-anchor ink, note lettering, symbol bodies or the closest wire in that order.
+/// Pick enabled named-anchor ink, note lettering, the closest wire, then symbol bodies.
+/// A broad symbol body box must not hide a wire that is visibly under the pointer.
 /// Disabled types are ignored before applying precedence.
 pub(super) fn at(
     ui: &egui::Ui,
@@ -37,10 +38,10 @@ pub(super) fn at(
         project.texts().iter().rev().find(|text| filters.text && crate::sheet_text::bounds(ui.ctx(), camera, canvas, text).contains(point))
     {
         Selection::one_text(text.id)
-    } else if let Some((symbol, _)) = filters.symbols.then(|| super::symbol_at(project, camera, canvas, point)).flatten() {
-        Selection::one_symbol(symbol.id())
     } else if let Some(wire) = filters.wires.then(|| super::wires::at(project, camera, canvas, point, appearances)).flatten() {
         Selection::one_wire(wire)
+    } else if let Some((symbol, _)) = filters.symbols.then(|| super::symbol_at(project, camera, canvas, point)).flatten() {
+        Selection::one_symbol(symbol.id())
     } else {
         Selection::default()
     }

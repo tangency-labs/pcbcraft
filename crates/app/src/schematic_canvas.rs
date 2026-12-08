@@ -905,11 +905,15 @@ pub(crate) fn show(
                         }
                     }
             });
+        // Use ordinary selection precedence here too: a wire must not become a symbol menu
+        // just because its visible stroke crosses a generous body-selection box.
+        let picked = pressed.map(|pointer| selection::at(ui, project, camera, rect, pointer, filters, &appearances));
+        let wire_picked = picked.as_ref().is_some_and(|hit| hit.single_wire().is_some());
         let mut target = match pressed {
-            Some(pointer) => filters.symbols.then(|| symbol_at(project, camera, rect, pointer)).flatten().map(|(symbol, _)| symbol.id()),
+            Some(_) => picked.as_ref().and_then(Selection::single_symbol).map(str::to_owned),
             None => selected.single_symbol().filter(|_| filters.symbols).map(str::to_owned),
         };
-        if let Some(current) = selected.single_symbol().filter(|current| choices.iter().any(|(id, _)| id == current)) {
+        if !wire_picked && let Some(current) = selected.single_symbol().filter(|current| choices.iter().any(|(id, _)| id == current)) {
             target = Some(current.to_owned());
         }
         let mut group = selected.len() > 1
@@ -979,7 +983,7 @@ pub(crate) fn show(
                 }
                 menu::separator(ui);
             }
-            if choices.len() > 1 {
+            if target.is_some() && choices.len() > 1 {
                 if let Some(chosen) = MenuItem::new("Select symbol")
                     .submenu(ui, |ui| {
                         let tokens = Tokens::get();
@@ -1177,7 +1181,9 @@ pub(crate) fn show(
         if let Some(field) = fields::at(ui, project, camera, rect, pointer) {
             return Some(Click::EditField(field));
         }
-        if let Some((symbol, _)) = symbol_at(project, camera, rect, pointer) {
+        if (!filters.wires || wires::at(project, camera, rect, pointer, &appearances).is_none())
+            && let Some((symbol, _)) = symbol_at(project, camera, rect, pointer)
+        {
             return Some(Click::Edit(SymbolAction::EditFields, symbol.id()));
         }
     }
