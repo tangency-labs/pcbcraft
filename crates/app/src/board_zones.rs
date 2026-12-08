@@ -222,8 +222,6 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
     pending || waiting
 }
 
-/// Clear transient input when the generator first opens or chooses a different layer.
-#[cfg(not(target_arch = "wasm32"))]
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.
 #[derive(Clone)]
 struct Scalar {

@@ -5727,6 +5727,11 @@ impl Session {
             }
             return Ok(result);
         }
+        // The headless reference check returns its own report; running it through apply as
+        // well would repeat the coverage geometry and discard the first report.
+        if id == board::reference_check::CHECK {
+            return self.check_reference_copper(params);
+        }
         self.apply(id, params)?;
         if id == board::identity::CREATE_BOARD {
             let mut result = self.inspect();
@@ -5743,9 +5748,6 @@ impl Session {
         }
         if id == schematic::overlaps::CHECK {
             return self.symbol_overlap_report();
-        }
-        if id == board::reference_check::CHECK {
-            return self.check_reference_copper(params);
         }
         if id == PREVIEW_UPDATE {
             return Ok(json!({"revision":self.revision,"board_update_preview":self.board_update_report()}));

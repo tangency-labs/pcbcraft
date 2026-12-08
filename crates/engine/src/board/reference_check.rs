@@ -246,7 +246,12 @@ impl Session {
         self.refuse_stale(CHECK, params)?;
         self.validate_project_command(CHECK, params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
-        let target = snapshot.resolve_board(params["board"].as_str())?;
+        // Resolve by UUID value, not spelling: an equivalent uppercase form names the same board.
+        let board = params["board"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .ok_or_else(|| CommandError::InvalidParams("`board` must identify a board by UUID".into()))?;
+        let target = snapshot.resolve_board(Some(&board.to_string()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?;
         let track_id = uuid(params, "track")?;
         let tracks = view.tracks();

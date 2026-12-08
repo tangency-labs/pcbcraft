@@ -478,3 +478,23 @@ fn manual_conformance_and_straight_track_selection() {
     assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
+
+/// The board is resolved by UUID value, so an equivalent uppercase spelling names the same
+/// board while a different UUID is still rejected.
+#[test]
+fn board_is_resolved_by_uuid_value_not_spelling() {
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    add_zone(&mut s, layers[3], nets[0]);
+    let target = view(&s).target;
+    let refs = json!({"below":{"layer":layers[3],"net":nets[0]}});
+    let mut params = manual(&s, refs);
+    let track = params["track"].as_str().unwrap().to_owned();
+    let board = target.board.to_string().to_uppercase();
+    params["board"] = json!(board);
+    let report = s.execute(CHECK, &params).unwrap();
+    assert_eq!(report["reference_copper"]["board"]["board"], json!(target.board.to_string()));
+    params["track"] = json!(track);
+    params["board"] = json!(uuid::Uuid::from_u128(0x1149));
+    assert!(matches!(s.execute(CHECK, &params), Err(CommandError::NotFound(_))));
+}

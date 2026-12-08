@@ -214,8 +214,14 @@ impl ReferencePicker {
     /// search field and navigation as the Via chooser, with the shared action-menu rows.
     pub(super) fn show(&mut self, ui: &mut Ui, rows: &[(Uuid, String)], selected: Option<Uuid>, label: &str) -> Option<Uuid> {
         const HANDLE: &str = "reference_copper:net";
-        let trigger = controls::bounded_button(ui, HANDLE, label, ui.available_width(), !rows.is_empty()).on_hover_text(label);
+        let trigger = controls::bounded_button(ui, HANDLE, label, ui.available_width(), !rows.is_empty());
+        trigger.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Expected net");
+            info.current_text_value = Some(label.to_owned());
+            info
+        });
         automation::publish_enabled(ui, &trigger, HANDLE, !rows.is_empty());
+        let trigger = trigger.on_hover_text(label);
         let popup = egui::Popup::menu(&trigger);
         let popup_id = popup.get_id();
         if trigger.clicked() && !egui::Popup::is_id_open(ui.ctx(), popup_id) {
