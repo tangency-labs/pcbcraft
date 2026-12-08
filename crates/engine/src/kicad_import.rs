@@ -232,7 +232,7 @@ pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
     let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-schematic", name.as_bytes(), text.as_bytes()]);
     let schematic =
         pcbcraft_kicad::read_schematic(text).map_err(|e| CommandError::InvalidParams(format!("The KiCad schematic can't be read: {e}")))?;
-    import_sheet(schematic, name, None, &mut PlacementState::default()).map(|(imported, _)| imported)
+    import_sheet(schematic, name, None, &[], &mut PlacementState::default()).map(|(imported, _)| imported)
 }
 
 type SheetNets = BTreeSet<BTreeSet<hierarchy::Contact>>;
@@ -241,6 +241,7 @@ fn import_sheet(
     mut schematic: Schematic,
     name: &str,
     scope: Option<(Arc<Project>, SheetTarget)>,
+    moved: &[hierarchy::MovedPin],
     placement: &mut PlacementState,
 ) -> Result<(Imported, SheetNets), CommandError> {
     let mut interface_labels = Vec::new();
@@ -401,6 +402,7 @@ fn import_sheet(
 
     let mut builder = Builder::new(name, &converted, scope)?;
     let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report)?;
+    hierarchy::check_stubs(&schematic, moved, &placed, &interface_pins, &interface_labels)?;
     builder.wire(&schematic, &segments, &placed, &converted, &pins, &mut report)?;
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
@@ -410,7 +412,17 @@ fn import_sheet(
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
     let groups = if hierarchical {
         let sheet = builder.project()?;
-        hierarchy::source_nets(&schematic, &segments, &placed, &converted, &sheet, &interface_labels)?
+        // The expected nets come from the authored wiring, without the stubs of moved pins.
+        let without_stubs;
+        let authored = if moved.is_empty() {
+            &segments
+        } else {
+            let wires = &schematic.wires[..schematic.wires.len().saturating_sub(moved.len())];
+            without_stubs = wiring::segments(&wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>())
+                .map_err(|_| CommandError::InvalidParams("a source wire is diagonal".into()))?;
+            &without_stubs
+        };
+        hierarchy::source_nets(&schematic, authored, &placed, &converted, &sheet, &interface_labels, moved)?
     } else {
         check_nets(&schematic, &segments, &placed, &converted, &project)?;
         BTreeSet::new()
