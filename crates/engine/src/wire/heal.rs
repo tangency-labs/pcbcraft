@@ -47,9 +47,41 @@ pub(super) struct Edit {
     /// geometry-only moves have no preferred path and retain their length-based policy.
     preferred: BTreeSet<u64>,
     pub touched: BTreeSet<u64>,
+    /// Which wires each wire of the candidate descends from, through splits and healing merges.
+    pub lineage: Lineage,
     /// Wires visited by endpoint rewrites in `merge` and `merge_within`, so tests can bound
     /// that work independently of the comparison budget.
     rewrites: usize,
+}
+
+/// Which wires of the project before an edit each wire of its candidate descends from. A wire
+/// without a record descends only from itself, so a newly drawn wire descends from no older
+/// wire. A piece cut from a wire inherits that wire's sources; a wire that healing merges
+/// with another (a duplicate run or a straight-through junction) adds the removed wire's
+/// sources to its own. Removing a wire without merging it into a survivor records nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lineage(BTreeMap<u64, BTreeSet<u64>>);
+
+impl Lineage {
+    /// The wires `wire` descends from: only itself unless a split or merge recorded more.
+    pub fn sources(&self, wire: u64) -> BTreeSet<u64> {
+        self.0.get(&wire).cloned().unwrap_or_else(|| BTreeSet::from([wire]))
+    }
+
+    /// Record that `piece` was cut from `wire`, so it descends from exactly what `wire` does.
+    fn split(&mut self, wire: u64, piece: u64) {
+        let sources = self.sources(wire);
+        self.0.insert(piece, sources);
+    }
+
+    /// Record that `kept` now also draws the route of `removed`, which is gone: `kept` keeps
+    /// its own sources and gains those of `removed`.
+    fn absorb(&mut self, kept: u64, removed: u64) {
+        let mut sources = self.sources(kept);
+        sources.extend(self.sources(removed));
+        self.0.remove(&removed);
+        self.0.insert(kept, sources);
+    }
 }
 
 /// Remove repeated, redundant collinear and doubled-back points without changing the endpoints.
@@ -135,9 +167,15 @@ impl Edit {
     /// Finish a candidate with optional normalization. With cleanup disabled, retain authored
     /// paths but reject graph shapes the native format cannot represent; never save invalid
     /// parallel edges or a wire whose endpoints have become the same identity.
-    pub fn finish(mut self, auto_heal: bool) -> Result<Project, CommandError> {
+    pub fn finish(self, auto_heal: bool) -> Result<Project, CommandError> {
+        self.finish_with_lineage(auto_heal).map(|(project, _)| project)
+    }
+
+    /// [`Self::finish`], also returning which wires each candidate wire descends from (see
+    /// [`Lineage`]), so a caller can report the edit's wire identities.
+    pub fn finish_with_lineage(mut self, auto_heal: bool) -> Result<(Project, Lineage), CommandError> {
         if auto_heal {
-            return self.heal();
+            return self.heal_with_lineage();
         }
         let mut pairs = BTreeSet::new();
         for wire in self.project.wires.iter() {
@@ -148,7 +186,7 @@ impl Edit {
         }
         self.project.prune_junctions();
         self.project.sheet_mut().connectivity = Arc::default();
-        Ok(self.project)
+        Ok((self.project, self.lineage))
     }
     /// Find one unambiguous electrical identity or interior route at a contact point, excluding
     /// routes already attached to the moving symbol. A crossing has no preferred branch.
@@ -554,6 +592,7 @@ impl Edit {
             protected,
             preferred: BTreeSet::new(),
             touched: BTreeSet::new(),
+            lineage: Lineage::default(),
             rewrites: 0,
         }
     }
@@ -648,8 +687,8 @@ impl Edit {
     }
 
     /// Split at an unambiguous route point, preserving the first piece's ID and active-draw
-    /// preference on both pieces. Endpoints reuse their identities; a new interior junction
-    /// and second wire are allocated atomically.
+    /// preference and lineage on both pieces. Endpoints reuse their identities; a new interior
+    /// junction and second wire are allocated atomically.
     pub fn split(&mut self, id: u64, at: Point) -> Result<WireEndpoint, CommandError> {
         let index = self.project.wires.iter().position(|w| w.ordinal == id).ok_or_else(|| CommandError::NotFound("wire does not exist".into()))?;
         self.split_index(index, at)
@@ -676,6 +715,7 @@ impl Edit {
         wires[index].bends = Some(super::interior(&left)?);
         wires.push(Wire { ordinal, endpoints: [node, wire.endpoints[1]], bends: Some(super::interior(&right)?) });
         self.touched.extend([id, ordinal]);
+        self.lineage.split(id, ordinal);
         if self.preferred.contains(&id) {
             self.preferred.insert(ordinal);
         }
@@ -785,12 +825,14 @@ impl Edit {
         Ok(None)
     }
 
-    /// Remove identical runs, preserving the earlier ID. Other parallel edges reject the
-    /// candidate without dropping paths. Tail cleanup waits until all overlaps are resolved,
+    /// Remove identical runs, preserving the earlier ID, which takes over the removed run's
+    /// lineage (see [`Lineage`]). Other parallel edges reject the candidate without dropping
+    /// paths. Tail cleanup waits until all overlaps are resolved,
     /// so another participating endpoint can still protect a merged transit identity.
     fn deduplicate(&mut self) -> Result<(), CommandError> {
         let mut seen = BTreeMap::new();
         let mut remove = BTreeSet::new();
+        let mut absorbed = Vec::new();
         for wire in self.project.wires.iter() {
             let [a, b] = wire.endpoints;
             let mut path = self.project.wire_path(wire);
@@ -813,18 +855,22 @@ impl Edit {
                 if self.preferred.contains(&wire.ordinal) {
                     self.preferred.insert(*kept);
                 }
+                absorbed.push((*kept, wire.ordinal));
                 remove.insert(wire.ordinal);
             } else {
                 seen.insert(key, (path, wire.ordinal));
             }
+        }
+        for (kept, removed) in absorbed {
+            self.lineage.absorb(kept, removed);
         }
         Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| !remove.contains(&w.ordinal));
         Ok(())
     }
 
     /// Remove redundant straight-through degree-two junctions touched by the edit, retaining
-    /// active-draw preference on the joined wire. Intentional corners and branch points
-    /// remain; untouched routes and their authored/automatic state stay.
+    /// active-draw preference and both wires' lineage on the joined wire. Intentional corners
+    /// and branch points remain; untouched routes and their authored/automatic state stay.
     fn collapse(&mut self) -> Result<(), CommandError> {
         for _ in 0..128 {
             let mut joined = None;
@@ -890,6 +936,7 @@ impl Edit {
                 }
             }
             Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| w.ordinal != b);
+            self.lineage.absorb(a, b);
             self.project.prune_junctions();
             self.touched.insert(a);
         }
@@ -979,7 +1026,13 @@ impl Edit {
     /// Normalize touched routes and their positive overlaps in a bounded, deterministic candidate.
     /// A route that shrinks to a point merges its ends, except a wire between two touching
     /// fixed pins, which stays as a zero-length contact.
-    pub fn heal(mut self) -> Result<Project, CommandError> {
+    pub fn heal(self) -> Result<Project, CommandError> {
+        self.heal_with_lineage().map(|(project, _)| project)
+    }
+
+    /// [`Self::heal`], also returning which wires each healed wire descends from (see
+    /// [`Lineage`]). Errors discard the candidate, as in `heal`.
+    fn heal_with_lineage(mut self) -> Result<(Project, Lineage), CommandError> {
         let ids: Vec<_> = self.touched.iter().copied().collect();
         for id in ids {
             let Some(index) = self.project.wires.iter().position(|w| w.ordinal == id) else {
@@ -1020,7 +1073,7 @@ impl Edit {
                 self.deduplicate()?;
                 self.project.prune_junctions();
                 self.project.sheet_mut().connectivity = Arc::default();
-                return Ok(self.project);
+                return Ok((self.project, self.lineage));
             };
             let (ap, aq) = self.cut_pair(a, p, q)?;
             let (bp, bq) = self.cut_pair(b, p, q)?;

@@ -15,7 +15,7 @@ one round trip) when inspecting multiple commands, or `describe_command` for an
 individual command's full descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
-`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+`{"command_api_version": 2, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
@@ -34,7 +34,10 @@ These are three separate things:
 - `command_api_version` is one number for the whole public command contract,
   `COMMAND_API_VERSION` in `crates/engine/src/command_api.rs`. It rises only
   when a published change breaks existing callers, by an explicit decision, and
-  never falls. There is no version per command.
+  never falls. Version 2 raised the version for the semantic changes to
+  `annotate.preview` (Browser page order, 1.27 mm grid-band sorting, lowest-unit-ID
+  multi-unit representative selection) and `annotate.apply` (preserving internal
+  reference numbers when writing display names). There is no version per command.
 - `catalog_revision` is the SHA-256 of every command this session describes,
   sorted by id, with object keys sorted and titles, summaries and descriptions
   included. It changes whenever a command is added or removed or a description
@@ -164,10 +167,10 @@ The MCP bridge and raw live clients that need a guarantee across editor versions
 use `engine.execute_versioned` with a required non-null `params.version` beside
 `params.command`. Use the `command_api_version` reported by the serving
 editor's command discovery (`list_commands` over MCP, `engine.commands` on the
-raw live endpoint). For example, if the editor reports version 1:
+raw live endpoint). For example, if the editor reports version 2:
 
 ```json
-{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":1}}
+{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":2}}
 ```
 
 A missing or null pin on that method is `invalid_request`; an older editor

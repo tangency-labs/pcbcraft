@@ -36,6 +36,9 @@ type, colors, spacing and interaction states define the visual treatment.
 5. The model is listed in the library with the type **3D model**, under the
    library's **3D models** branch in the Browser, and with **Type › 3D model**.
 
+If a picked filename contains non-UTF-8 bytes, the form shows escaped bytes
+(such as `\xff`) and asks you to rename the file and pick it again on Import.
+
 A model cannot be attached to a part or footprint yet, and no 3D view shows it;
 binding is slice 4 of the [3D model records contract](../design/3d-model-records.md#delivery-order).
 The form runs the same `app.library_import_model` command an agent uses; see
