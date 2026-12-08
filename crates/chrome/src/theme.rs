@@ -486,6 +486,18 @@ const fn mix(from: Color32, to: Color32, k: f32) -> Color32 {
     Color32::from_rgb(channel(from.r(), to.r(), k), channel(from.g(), to.g(), k), channel(from.b(), to.b(), k))
 }
 
+/// The ink egui draws selected labels and the selection outline in: the accent where it reads at
+/// 3:1 on the soft accent fill behind a selected label, else the accent moved the fewest steps
+/// toward the body text, black or white until it does, as some themes' accent and soft accent
+/// are too close (Gruvbox Dark) or their body text is too (CGA's white on magenta).
+fn selection_ink(t: Tokens) -> Color32 {
+    let reads = |c: Color32| solidcraft_theme::contrast_ratio(c, t.accent_soft) >= 3.0;
+    (0..=10)
+        .flat_map(|step| [t.text, Color32::BLACK, Color32::WHITE].map(|toward| mix(t.accent, toward, step as f32 * 0.1)))
+        .find(|c| reads(*c))
+        .unwrap_or_else(|| if solidcraft_theme::contrast_ratio(Color32::BLACK, t.accent_soft) >= 4.5 { Color32::BLACK } else { Color32::WHITE })
+}
+
 /// The ink for text in a selected table row. The shared table fills a selected row with the
 /// theme's `selected_bg`; `preferred` is kept where it reads there (4.5:1), otherwise the theme's
 /// selected or form ink is used, as in SolidCraft 95 where the selection is navy and body text
@@ -498,12 +510,21 @@ pub fn row_ink(selected: bool, preferred: Color32) -> Color32 {
     solidcraft_ui_kit::ink_on(&theme, theme.selected_bg, preferred, 4.5)
 }
 
-/// Draw the labels added to `ui` in [`row_ink`] when their row is selected.
+/// Draw the labels added to `ui` in [`row_ink`] when their row is selected, plain and strong
+/// text alike.
 pub fn selected_row_text(ui: &mut egui::Ui, selected: bool) {
     if selected {
-        let text = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().text_color());
-        ui.visuals_mut().override_text_color = Some(row_ink(true, text));
+        selected_row_visuals(ui.visuals_mut());
     }
+}
+
+/// Recolour `visuals`' body text and its strong text, which egui draws in the active widget
+/// colour rather than the override, with [`row_ink`] for a selected row.
+fn selected_row_visuals(visuals: &mut egui::Visuals) {
+    let text = visuals.override_text_color.unwrap_or_else(|| visuals.text_color());
+    let strong = visuals.strong_text_color();
+    visuals.override_text_color = Some(row_ink(true, text));
+    visuals.widgets.active.fg_stroke.color = row_ink(true, strong);
 }
 
 pub fn is_dark() -> bool {
@@ -524,7 +545,7 @@ fn visuals(t: Tokens, dark: bool) -> egui::Visuals {
     v.widgets.inactive.bg_fill = t.panel_header;
     v.widgets.active.weak_bg_fill = t.accent_soft;
     v.selection.bg_fill = t.accent_soft;
-    v.selection.stroke = Stroke::new(1.0, t.accent);
+    v.selection.stroke = Stroke::new(1.0, selection_ink(t));
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.text);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, t.text);
@@ -729,6 +750,21 @@ mod tests {
             for ink in [t.text, t.text_dim] {
                 let ink = row_ink(true, ink);
                 assert!(contrast(ink, fill) >= 4.5, "{}: {ink:?} on {fill:?}", theme.id);
+            }
+            // egui's selectable labels draw selected text in the selection stroke colour.
+            let selection = ctx.global_style().visuals.selection;
+            assert!(
+                contrast(selection.stroke.color, selection.bg_fill) >= 3.0,
+                "{}: selected label {:?} on {:?}",
+                theme.id,
+                selection.stroke.color,
+                selection.bg_fill
+            );
+            // A selected row's bold name is drawn in the strong text colour.
+            let mut visuals = ctx.global_style().visuals.clone();
+            selected_row_visuals(&mut visuals);
+            for ink in [visuals.strong_text_color(), visuals.override_text_color.expect("set")] {
+                assert!(contrast(ink, fill) >= 4.5, "{}: strong {ink:?} on {fill:?}", theme.id);
             }
         }
         let classic = theme_files::find("solidcraft-95", &[]).expect("SolidCraft 95 is built in");
