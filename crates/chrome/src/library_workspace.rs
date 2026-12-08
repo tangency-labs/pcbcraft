@@ -376,7 +376,17 @@ pub fn sortable_table(
     empty: &str,
     height: f32,
 ) -> Option<usize> {
-    let columns: Vec<_> = headers.iter().map(|label| kit::Column::new(label, 1.0).flex().min_content_width(90.0)).collect();
+    // Each column keeps room for its heading and sort chevron, so a wide table fits by eliding
+    // cells instead of pushing its last columns past the frame.
+    let t = solidcraft_theme::Tokens::get();
+    let font = kit::type_face::semibold(t.font_small);
+    let columns: Vec<_> = headers
+        .iter()
+        .map(|label| {
+            let heading = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), t.form_dim).size().x.ceil();
+            kit::Column::new(label, 1.0).flex().min_content_width(heading + t.space_4 + t.space_14)
+        })
+        .collect();
     let mut clicked = None;
     egui::ScrollArea::vertical().id_salt((id, "vertical")).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
         kit::table_custom(ui, id, &columns, empty, |ui, table| {

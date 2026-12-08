@@ -44,8 +44,10 @@ fn reject_short(defer: bool, deferred: &mut Option<CommandError>, error: Command
 }
 
 /// Pitch changes pad locations as well as copper. Keep other alignment modes on their existing path.
+/// A pitch `dry_run` publishes nothing, so it takes the direct footprint-move path, which plans
+/// the same distribution and reports it.
 fn is_pitch_edit(command: &str, params: &Value) -> bool {
-    command == ALIGN_FOOTPRINTS && params.get("pitch_nm").is_some()
+    command == ALIGN_FOOTPRINTS && params.get("pitch_nm").is_some() && !crate::board::transform::is_dry_run(params)
 }
 
 /// Verified placed net-tie pads of the candidate, so every direct pad pass omits the same
@@ -1243,6 +1245,7 @@ impl CopperEditJob {
                         (source.revision() + 1).max(regeneration.highest),
                         &crate::board::relations::RelationInput::default(),
                         contacts,
+                        false,
                         true,
                     )?;
                     if self.command == MERGE_TRACKS {

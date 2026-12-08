@@ -841,8 +841,11 @@ that fixed requirement. Each package selects an exact footprint revision. When a
 explicitly assign every physical pad to a symbol terminal or to Unconnected.
 Several pads can belong to one terminal. Selecting a mapping row highlights its
 pad and corresponding terminal, including a terminal on another symbol unit.
-Units are read-only here and remain editable in the Symbol Editor. The model
-slot is reserved for future package-bound 3D support.
+Units are read-only here and remain editable in the Symbol Editor. Package
+details bind the package to an exact 3D model revision, mark it as having no
+body, or leave it unbound, and a bound model takes an alignment; see the
+[library workspace](library-workspace.md) for the form and the
+[model record contract](../design/3d-model-records.md) for the binding.
 
 The part document also carries **Description**, **Keywords** and **Links**
 fields: a one-line summary, a list of search tags and a list of label/URL
@@ -856,7 +859,9 @@ declared envelope and resolves the exact dependencies.
 
 The editor prepares new generic part revisions in `pcbcraft-part/6`, whether
 or not they carry device ratings or descriptive metadata. Clearing an optional
-field keeps the format current. An edited definition has a different dependency
+field keeps the format current. A package with a 3D model binding makes the
+revision `pcbcraft-part/7`, and publication requires its exact model record to
+be loaded. An edited definition has a different dependency
 digest, so placement captured against the earlier content must be refreshed.
 Schematic placement still requires an exact symbol.
 
@@ -902,7 +907,10 @@ filesystem paths and never confirms a save.
 `app.part_reference` chooses a typed association field at the captured document
 revision. A `new_package` field includes a new stable package ID and creates it
 only when an exact footprint is confirmed. A footprint field includes its stable package ID; changing it clears
-that package's old map before explicit remapping. Category and generic-part
+that package's old map before explicit remapping. A package's 3D model binding,
+including `no_body` and its alignment, is set through `app.part_edit`; the part
+form's model chooser keeps the alignment when another revision of the same model
+is chosen. Category and generic-part
 changes clear only their dependent values. Re-selecting the same exact address
 is a no-op. `library.search` accepts `include_older: true` to browse the same
 available, unambiguous exact revisions through MCP; default search stays latest-only.
