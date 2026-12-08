@@ -166,6 +166,19 @@ pub(crate) struct ModelImport {
     error: Option<String>,
 }
 
+/// Preserve Unicode path components and escape non-UTF-8 bytes for display in
+/// the import form, without relying on a font's replacement-character glyph.
+/// This text never replaces the original path used for validation or file I/O.
+#[cfg(not(target_arch = "wasm32"))]
+fn model_path_text(component: Option<&std::ffi::OsStr>) -> String {
+    component
+        .map(|value| match value.to_str() {
+            Some(text) => text.to_owned(),
+            None => value.as_encoded_bytes().escape_ascii().to_string(),
+        })
+        .unwrap_or_default()
+}
+
 /// Progress captures retry authority before any write; a final result releases the worker slot.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
@@ -765,7 +778,7 @@ impl PcbApp {
         let destinations = self.writable_libraries();
         let ready = destinations.iter().any(|(id, _)| *id == draft.source)
             && [&draft.name, &draft.license, &draft.redistribution, &draft.origin].iter().all(|value| !value.trim().is_empty());
-        let file = draft.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let file = model_path_text(draft.path.file_name());
         let action = pcbcraft_chrome::catalog::property_form_enabled(ctx, "model_import", "Import 3D model", 452., "Import", ready, |ui| {
             properties::field(ui, "File", |ui| {
                 ui.add(egui::Label::new(&file).truncate());
@@ -936,8 +949,8 @@ impl PcbApp {
                 Ok(Completion::ModelPicked(path)) => {
                     self.library_editors.notice_written = false;
                     self.library_editors.notice = None;
-                    let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                    let name = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+                    let file = model_path_text(path.file_name());
+                    let name = model_path_text(path.file_stem());
                     let source = self.preferred_library_source().or_else(|| self.writable_libraries().into_iter().next().map(|(id, _)| id));
                     let draft = Box::new(ModelImport {
                         path,

@@ -12,8 +12,11 @@ use crate::{
     },
 };
 
+mod changes;
+pub use changes::{WireChanges, WirePiece, WireSplit};
 pub mod cleanup;
 mod heal;
+pub(crate) use heal::Lineage;
 pub use heal::normalized_path;
 mod join;
 pub use join::WireJoin;
@@ -399,6 +402,8 @@ impl Session {
     /// Stationary pins lying on the new route connect to it, as a part placed on a wire does.
     /// Two targets at one point without bends join directly (see `join_coincident`).
     /// All geometry and endpoint checks precede adoption, so a rejected draft changes nothing.
+    /// A committed draw leaves the candidate's wire lineage for
+    /// [`Self::draw_wire_with_changes`] to take within the same command.
     pub(crate) fn draw_wire(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -437,8 +442,9 @@ impl Session {
         };
         edit.draw(endpoints, &path)?;
         edit.connect_drawn_pins()?;
-        let candidate = edit.finish(auto_heal(params))?;
+        let (candidate, lineage) = edit.finish_with_lineage(auto_heal(params))?;
         self.change(candidate)?;
+        self.wire_lineage = Some(lineage);
         Ok(())
     }
 
