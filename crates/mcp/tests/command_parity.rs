@@ -649,6 +649,15 @@ fn board_cases(coverage: &mut Coverage) {
             ),
         ],
     );
+    // A second part stacked on the first covers its default reference, so tidying must move it.
+    let state = seed(&mut s, "schematic.place_resistor", json!({"x_nm":12_700_000,"y_nm":0}));
+    let stacked = &state["project"]["schematic"]["symbols"][1]["id"];
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":stacked,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":6_000_000,"y_nm":8_000_000}),
+    );
+    coverage.run(&s, &[("pcb.tidy_footprint_references", Edit, json!({"board":board,"footprints":[footprint],"expected_revision":null}))]);
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.
