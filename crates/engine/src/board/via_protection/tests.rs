@@ -168,14 +168,16 @@ fn native_reader_refuses_malformed_protection() {
         })
         .is_ok()
     );
-    // Reference intent took format 69, so a protection-only 69 header is refused by the
+    // Reference intent took format 72, so a protection-only 72 header is refused by the
     // vocabulary rule rather than the newer-format rule; matching groups took 71, so an empty
-    // 71 is refused the same way and only 72 is from a newer release.
+    // 71 is refused the same way and only 74 is from a newer release.
     assert!(
-        edit(&protected, &|board| board["format"] = json!("pcbcraft-board/69")).unwrap_err().contains("reference_intent requires board format 69")
+        edit(&protected, &|board| board["format"] = json!("pcbcraft-board/72")).unwrap_err().contains("reference_intent requires board format 72")
     );
-    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/71")).unwrap_err().contains("matching_groups require board format 71"));
-    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/72")).unwrap_err().contains("newer"));
+    assert!(
+        edit(&protected, &|board| board["format"] = json!("pcbcraft-board/71")).unwrap_err().contains("board format 71 requires matching_groups")
+    );
+    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/74")).unwrap_err().contains("newer"));
     assert_eq!(persistence::CURRENT_BOARD_FORMAT, plain_format, "unprotected boards keep the current write format");
 }
 
@@ -338,7 +340,7 @@ fn reference_intent_rides_above_via_protection_in_the_format_ladder() {
         .unwrap();
     let both = save(&session);
     let shared: Value = serde_json::from_str(&board_text(&both)).unwrap();
-    assert_eq!(shared["format"], "pcbcraft-board/69");
+    assert_eq!(shared["format"], "pcbcraft-board/72");
     assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
 
     // Clearing only the intent restores the exact protection-only bytes and format.
@@ -359,12 +361,12 @@ fn reference_intent_rides_above_via_protection_in_the_format_ladder() {
         decode_documents(&documents)
     };
     assert!(
-        edit(&both, &|board| board["format"] = json!("pcbcraft-board/68")).unwrap_err().contains("reference_intent requires board format 69"),
+        edit(&both, &|board| board["format"] = json!("pcbcraft-board/68")).unwrap_err().contains("reference_intent requires board format 72"),
         "an old experimental 68 with intent names the collision"
     );
-    // A format 70 header without an exact review is refused from below.
+    // A format 73 header without an exact review is refused from below.
     assert!(
-        edit(&both, &|board| board["format"] = json!("pcbcraft-board/70")).unwrap_err().contains("format 70 requires at least one exact review"),
-        "format 70 requires lineage"
+        edit(&both, &|board| board["format"] = json!("pcbcraft-board/73")).unwrap_err().contains("format 73 requires at least one exact review"),
+        "format 73 requires lineage"
     );
 }

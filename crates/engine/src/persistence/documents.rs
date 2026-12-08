@@ -135,13 +135,14 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
-/// Format 68 vocabulary plus whole-layer defaults or named reference profiles, which require
-/// an intent-aware reader. Written only when intent is present, so protection-only boards
-/// keep format 68.
-pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/69";
+/// Format 71 vocabulary plus whole-layer defaults or named reference profiles, which require
+/// an intent-aware reader. Written only when intent is present, so boards without reference
+/// records keep the format their other features require. Format 71 stays exactly as #978
+/// shipped it and carries no reference records.
+pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/72";
 /// Branch-specific review authority must not be accepted by a count-only reader.
-pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/70";
-/// Format 70 vocabulary plus authored length-matching groups.
+pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/73";
+/// Format 68 vocabulary plus authored length-matching groups.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
@@ -1257,21 +1258,27 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
-    if matching_group_format != board.matching_groups.is_some() {
-        return Err("board.json: matching_groups require board format 71, and format 71 requires matching_groups".into());
+    // Format 71 exists for matching groups and requires them; the reference formats 72 and 73
+    // carry the group vocabulary with the groups themselves optional.
+    let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
+    if board.matching_groups.is_some() && !(matching_group_format || reference_format) {
+        return Err("board.json: matching_groups require board format 71, 72 or 73".into());
+    }
+    if matching_group_format && board.matching_groups.is_none() {
+        return Err("board.json: board format 71 requires matching_groups".into());
     }
     let exact_reference_review = board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     let intent_format = board.format == REFERENCE_INTENT_BOARD_FORMAT;
-    // Formats 69 and 70 require a nonempty reference intent; format 71 carries the same
-    // vocabulary for boards whose matching groups need the newest header, with the intent
-    // itself optional there.
+    // Formats 72 and 73 require a nonempty reference intent and carry the whole ladder below
+    // them, matching groups included, so a board with both feature kinds reopens on one
+    // header. Format 71 stays exactly as #978 shipped it: it accepts no reference records.
     if (exact_reference_review || intent_format) != board.reference_intent.is_some()
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
-        return Err("board.json: reference_intent requires board format 69 or 70 and must be nonempty; those formats require it, and format 71 carries it optionally".into());
+        return Err("board.json: reference_intent requires board format 72 or 73 and must be nonempty; those formats require it, and they carry matching groups".into());
     }
     if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
-        return Err("board.json: exact reference review requires board format 70; format 70 requires at least one exact review".into());
+        return Err("board.json: exact reference review requires board format 73; format 73 requires at least one exact review".into());
     }
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
     let supports_via_protection = exact_reference_review || intent_format || matching_group_format || via_protection_format;
@@ -2195,7 +2202,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = MATCHING_GROUP_BOARD_FORMAT;
+    const NEWEST: &'static str = EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3982,12 +3989,12 @@ impl BoardPlacementFormat {
 /// existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if !board.matching_groups.is_empty() {
-        MATCHING_GROUP_BOARD_FORMAT
-    } else if board.reference_intent.has_exact_lineage() {
+    if board.reference_intent.has_exact_lineage() {
         EXACT_REFERENCE_REVIEW_BOARD_FORMAT
     } else if !board.reference_intent.is_empty() {
         REFERENCE_INTENT_BOARD_FORMAT
+    } else if !board.matching_groups.is_empty() {
+        MATCHING_GROUP_BOARD_FORMAT
     } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT
     } else if placements.has_windowed_overrides {

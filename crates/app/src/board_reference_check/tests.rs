@@ -164,10 +164,7 @@ fn collapsed_unselected_card_retires_manual_choice_when_redo_restores_a_branch()
 #[test]
 fn same_revision_fill_removal_revokes_pending_result_and_published_locator() {
     let (mut h, target, [a, b], submitted) = two_tracks();
-    let (layer, net) = match submitted.choice {
-        Choice::Manual { layer, net, .. } => (layer, net),
-        Choice::Profile(_) => unreachable!(),
-    };
+    let Choice::Manual { layer, net, .. } = submitted.choice else { panic!("the submitted choice is manual") };
     let app = h.state_mut();
     let card = &mut app.views.active.board.reference_check;
     let revision = app.session.revision();
@@ -249,7 +246,7 @@ fn reference_component_summary_requires_complete_comparable_witnesses() {
     assert_eq!(shared_zone_component(&[above(IslandComponent::Copper(1)), below(IslandComponent::Copper(1))]), Some(true));
     assert_eq!(shared_zone_component(&[above(IslandComponent::Copper(1)), below(IslandComponent::Floating(1))]), Some(false));
     let mut rows = [above(IslandComponent::Copper(1)), below(IslandComponent::Copper(1))];
-    let Evidence::Evaluated { geometry } = &mut rows[1].evidence else { unreachable!() };
+    let Evidence::Evaluated { geometry } = &mut rows[1].evidence else { panic!("the second row is evaluated") };
     geometry.evidence_truncated = true;
     assert_eq!(shared_zone_component(&rows), None);
     rows[1] = below(IslandComponent::Copper(1));
