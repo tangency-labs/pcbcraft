@@ -212,6 +212,7 @@ use the open board geometry, including edits before Save.
 - <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
   <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
+- [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
 
 ## Format changes at a glance
 
