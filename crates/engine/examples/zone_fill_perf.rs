@@ -1,6 +1,7 @@
 //! Bounded fill-only diagnostic using a saved native archive, separate from editor timing.
 use pcbcraft_engine::{
     Session,
+    board::fill::ProblemKind,
     persistence::{decode_packed, encode_documents},
 };
 use serde_json::json;
@@ -76,7 +77,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
         assert_eq!(view.ratsnest()?.lines.len(), lines);
         let repeat_ratsnest_ms = start.elapsed().as_secs_f64() * 1e3;
-        assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+        // A pad with too few thermal spokes is a design finding, not a failed fill.
+        let failures = fill.problems.iter().filter(|p| !matches!(p.kind, ProblemKind::ThermalSpokes)).collect::<Vec<_>>();
+        assert!(failures.is_empty(), "{failures:?}");
         samples.push(json!({"transport":transport,"contacts":fill.zones.iter().flat_map(|z|&z.islands).map(|i|i.contacts.len()).sum::<usize>(),"capture_ms":capture_ms,"compute_ms":compute_ms,"first_ratsnest_ms":first_ratsnest_ms,"repeat_ratsnest_ms":repeat_ratsnest_ms,"zones":fill.zones.len(),"islands":fill.zones.iter().map(|z|z.islands.len()).sum::<usize>(),"triangles":fill.zones.iter().flat_map(|z|&z.islands).map(|i|i.mesh.triangles.len()).sum::<usize>(),"airwires":lines}));
     }
     assert_eq!(session.revision(), revision);

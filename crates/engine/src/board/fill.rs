@@ -46,6 +46,10 @@ pub const REFILL_ZONES: &str = "pcb.refill_zones";
 pub const UNFILL_ZONES: &str = "pcb.unfill_zones";
 /// Inspect the current source's pending/ready/unavailable fill without scheduling work.
 pub const INSPECT_FILL: &str = "pcb.inspect_zone_fill";
+/// Spokes a thermal-relief pad needs to reach its zone's fill. With two, losing one
+/// spoke does not isolate the pad. A pad reached by at least one but fewer spokes is still
+/// joined by its copper, and is reported as a finding.
+pub const MIN_THERMAL_SPOKES: usize = 2;
 
 /// Typed fill diagnostics retain their meaning independently of human-readable messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -55,6 +59,8 @@ pub enum ProblemKind {
     Unavailable,
     Clearance,
     BoardEdge,
+    /// A thermal-relief pad reaches the fill with fewer than [`MIN_THERMAL_SPOKES`] spokes.
+    ThermalSpokes,
     /// Retained fill that fabrication export cannot write as Gerber regions, such as edges
     /// closer than the §4.14.2 processing tolerance allows; located at the offending feature.
     Fabrication,
@@ -348,8 +354,12 @@ fn zone_fill(
     }
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
-    let scope = objects.iter().filter(|obstacle| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&zone.layer) && obstacle.pad);
-    for pad in scope {
+    let mut thermal_pads = Vec::new();
+    let scope = objects
+        .iter()
+        .enumerate()
+        .filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&zone.layer) && obstacle.pad);
+    for (index, pad) in scope {
         let (connection, thermal_gap, spoke_width) = pad.process.resolve(&zone.options, pad.through_hole);
         if connection == Connection::Solid {
             continue;
@@ -366,14 +376,20 @@ fn zone_fill(
         check_cancel(canceled)?;
         if connection == Connection::Thermal {
             thermals.push(Thermal::new(&pad.object, spoke_width, thermal_gap, angle_mdeg, memo)?);
+            thermal_pads.push(index);
         } else {
             cuts.push(Keepout::physical(&pad.object.contour, gap, memo)?);
         }
     }
+    let mut thermal_diagnostics = None;
     let cuts = if thermals.is_empty() {
         Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
     } else {
-        templates::thermal_cuts(&base, cuts, thermals, memo, canceled)?
+        let (cuts, spokes) = templates::thermal_cuts(&base, cuts, &thermals, memo, canceled)?;
+        // Only a removed island can lower a count, and only removal needs the prepared pads.
+        let thermals = (zone.options.min_island_area_nm2 > 0).then_some(thermals);
+        thermal_diagnostics = Some((thermal_pads, thermals, spokes));
+        cuts
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
@@ -381,6 +397,7 @@ fn zone_fill(
     // The zone's minimum width is not applied here: interactive refill keeps the fill as
     // computed, and fabrication output and its design-check preflight trim each island with
     // [`open_to_width`] on the geometry they write or check.
+    let mut removed_pad_contacts = BTreeSet::new();
     for island in material.islands() {
         check_cancel(canceled)?;
         let mut contacts = Vec::new();
@@ -399,7 +416,16 @@ fn zone_fill(
         if area_nm2 < zone.options.min_island_area_nm2 as f64 {
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::MinimumArea, area_nm2, bounds_nm: bounds });
-            let items: Vec<_> = contacts.iter().filter_map(|i| objects.get(*i).filter(|o| o.pad).map(|o| o.object.name.clone())).collect();
+            let items: Vec<_> = contacts
+                .into_iter()
+                .filter_map(|index| {
+                    let object = objects.get(index).filter(|o| o.pad)?;
+                    if thermal_diagnostics.is_some() {
+                        removed_pad_contacts.insert(index);
+                    }
+                    Some(object.object.name.clone())
+                })
+                .collect();
             if !items.is_empty() {
                 fill.problems.push(Problem {
                     kind: ProblemKind::RemovedIslandPads,
@@ -417,6 +443,12 @@ fn zone_fill(
             let mesh = island.display_mesh(5_000).map_err(|e| e.to_string())?;
             result.islands.push(Island { region: island, mesh, contacts });
         }
+    }
+    if let Some((pads, thermals, mut spokes)) = thermal_diagnostics {
+        if let Some(thermals) = thermals.filter(|_| !removed_pad_contacts.is_empty()) {
+            templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &result.islands, canceled)?;
+        }
+        starved_thermals(zone, pads.into_iter().map(|index| &objects[index]).zip(spokes), fill);
     }
     Ok(result)
 }
@@ -515,6 +547,22 @@ fn open_island(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> 
     check_cancel(canceled).map_err(cancel)?;
     let grown = core.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
     clip(&grown, island, Operation::Intersection).map_err(kernel)
+}
+
+/// Report each pad that some but too few spokes reach. A pad that no spoke reaches gets no
+/// copper from this zone, so the ratsnest, not this check, shows whether it is connected.
+fn starved_thermals<'a>(zone: &Zone, pads: impl IntoIterator<Item = (&'a Obstacle, usize)>, fill: &mut Fill) {
+    for (pad, found) in pads {
+        if (1..MIN_THERMAL_SPOKES).contains(&found) {
+            fill.problems.push(Problem {
+                kind: ProblemKind::ThermalSpokes,
+                zone: zone.id,
+                message: format!("Pad {} reaches the zone with {found} of {MIN_THERMAL_SPOKES} required thermal spokes.", pad.object.name),
+                at: pad.object.at,
+                items: vec![pad.object.name.clone()],
+            });
+        }
+    }
 }
 
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;
