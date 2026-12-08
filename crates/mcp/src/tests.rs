@@ -1245,8 +1245,8 @@ fn list_commands_filters() {
 }
 
 /// `list_commands` search shares the engine's ranked keyword and EDA-synonym core, returns full
-/// summaries and parameter schemas for at most `TOP_SEARCH_DETAIL_LIMIT` top hits even when
-/// `detail` is false, keeps further hits compact, and lets a caller execute in one round trip.
+/// summaries and parameter schemas for at most `TOP_SEARCH_DETAIL_LIMIT` top hits when `detail`
+/// is true or omitted, keeps further hits compact, and lets a caller execute in one round trip.
 #[test]
 fn list_commands_search_ranks_synonyms_and_expands_top_k_schemas() {
     use pcbcraft_engine::command_search::{TOP_SEARCH_DETAIL_LIMIT, search_descriptors};
@@ -1276,9 +1276,11 @@ fn list_commands_search_ranks_synonyms_and_expands_top_k_schemas() {
         assert_eq!(reply["structuredContent"]["commands"], body(&reply));
     }
 
-    // Broad search bounds parameter-schema expansion to TOP_SEARCH_DETAIL_LIMIT for both detail settings.
-    for detail in [true, false] {
-        let reply = call(&mut s, "list_commands", json!({"filter": "trace", "detail": detail}));
+    // Broad search bounds parameter-schema expansion to TOP_SEARCH_DETAIL_LIMIT whether detail is
+    // set to true or omitted.
+    for args in [json!({"filter": "trace", "detail": true}), json!({"filter": "trace"})] {
+        let detail = &args["detail"];
+        let reply = call(&mut s, "list_commands", args.clone());
         let hits = body(&reply);
         let hits = hits.as_array().unwrap();
         assert!(hits.len() > TOP_SEARCH_DETAIL_LIMIT, "expected >{TOP_SEARCH_DETAIL_LIMIT} trace hits, got {}", hits.len());
@@ -1296,9 +1298,9 @@ fn list_commands_search_ranks_synonyms_and_expands_top_k_schemas() {
         }
     }
 
-    // One-round-trip discovery-to-execute: discover with detail=false, read required param schema, execute.
+    // One-round-trip discovery-to-execute: discover with the default detail, read required param schema, execute.
     body(&call(&mut s, "execute", json!({"command": "project.new"})));
-    let discovered = body(&call(&mut s, "list_commands", json!({"filter": "rename project", "detail": false})));
+    let discovered = body(&call(&mut s, "list_commands", json!({"filter": "rename project"})));
     let top = &discovered[0];
     assert_eq!(top["id"], "project.rename");
     let required: Vec<&str> = top["params"]["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
@@ -1319,7 +1321,7 @@ fn list_commands_search_preserves_scope_annotations_and_allowed_only() {
     let baseline_revision = call(&mut s, "list_commands", json!({}))["structuredContent"]["catalog_revision"].clone();
 
     // Without allowed_only, refused edit hits stay ranked and carry `"allowed": false`.
-    let pour = call(&mut s, "list_commands", json!({"filter": "copper pour", "detail": false}));
+    let pour = call(&mut s, "list_commands", json!({"filter": "copper pour"}));
     assert_eq!(pour["structuredContent"]["catalog_revision"], baseline_revision);
     let pour_hits = body(&pour);
     let pour_hits = pour_hits.as_array().unwrap();
@@ -1330,7 +1332,7 @@ fn list_commands_search_preserves_scope_annotations_and_allowed_only() {
     assert!(inspect_fill.get("allowed").is_none());
 
     // With allowed_only, refused hits are dropped before the top-K schema cap so allowed hits get full schemas.
-    let pour_allowed = call(&mut s, "list_commands", json!({"filter": "copper pour", "detail": false, "allowed_only": true}));
+    let pour_allowed = call(&mut s, "list_commands", json!({"filter": "copper pour", "allowed_only": true}));
     assert_eq!(pour_allowed["structuredContent"]["catalog_revision"], baseline_revision);
     let pour_allowed_hits = body(&pour_allowed);
     let pour_allowed_hits = pour_allowed_hits.as_array().unwrap();
@@ -1347,6 +1349,53 @@ fn list_commands_search_preserves_scope_annotations_and_allowed_only() {
     let with_params = pcb_allowed.iter().filter(|c| c.get("params").is_some()).count();
     assert_eq!(with_params, TOP_SEARCH_DETAIL_LIMIT);
     assert!(pcb_allowed.iter().all(|c| c.get("allowed").is_none() && SessionScope::ReadOnly.admits(c["id"].as_str().unwrap())));
+
+    // The compact option keeps the scope marks and allowed_only on ranked hits.
+    let compact_pour = body(&call(&mut s, "list_commands", json!({"filter": "copper pour", "detail": false})));
+    let compact_pour = compact_pour.as_array().unwrap();
+    assert_eq!(compact_pour[0]["id"], REFILL_ZONES);
+    assert_eq!(compact_pour[0]["allowed"], json!(false));
+    assert!(compact_pour.iter().all(|c| c.get("params").is_none()));
+    let compact_allowed = body(&call(&mut s, "list_commands", json!({"filter": "pcb", "detail": false, "allowed_only": true})));
+    let compact_allowed = compact_allowed.as_array().unwrap();
+    let allowed_ids: Vec<&Value> = pcb_allowed.iter().map(|c| &c["id"]).collect();
+    assert_eq!(compact_allowed.iter().map(|c| &c["id"]).collect::<Vec<_>>(), allowed_ids);
+    assert!(compact_allowed.iter().all(|c| c.get("params").is_none() && c.get("allowed").is_none()));
+}
+
+/// A filtered `list_commands` with `detail: false` keeps the compact response contract: every
+/// ranked hit is a compact descriptor (ID, opening summary sentence, no title or parameter schema),
+/// in the same ranked order as the detailed response, so clients keep within their size budget.
+#[test]
+fn list_commands_filtered_compact_detail_keeps_ranked_compact_entries() {
+    use pcbcraft_engine::command_search::TOP_SEARCH_DETAIL_LIMIT;
+
+    let mut s = server();
+    for query in ["trace", "copper pour", "rename project", "EDIT.UNDO"] {
+        let detailed = body(&call(&mut s, "list_commands", json!({"filter": query})));
+        let detailed = detailed.as_array().unwrap();
+        let reply = call(&mut s, "list_commands", json!({"filter": query, "detail": false}));
+        let compact = body(&reply);
+        let compact = compact.as_array().unwrap();
+        assert_eq!(reply["structuredContent"]["commands"], body(&reply));
+        assert!(!compact.is_empty(), "`{query}` found nothing");
+        assert_eq!(
+            compact.iter().map(|c| &c["id"]).collect::<Vec<_>>(),
+            detailed.iter().map(|c| &c["id"]).collect::<Vec<_>>(),
+            "compact and detailed ranking differ for `{query}`"
+        );
+        for (rank, (hit, full)) in compact.iter().zip(detailed).enumerate() {
+            assert!(hit.get("params").is_none(), "`{query}` rank {rank} carries params with detail false");
+            assert!(hit.get("title").is_none(), "`{query}` rank {rank} carries a title with detail false");
+            let full = body(&call(&mut s, "describe_command", json!({"command": full["id"]})));
+            let summary = hit["summary"].as_str().unwrap();
+            let full_summary = full["summary"].as_str().unwrap();
+            let opening = full_summary.find(". ").map_or(full_summary, |end| &full_summary[..=end]);
+            assert_eq!(summary, opening, "`{query}` rank {rank} summary is not the opening sentence");
+        }
+    }
+    let broad = body(&call(&mut s, "list_commands", json!({"filter": "trace", "detail": false})));
+    assert!(broad.as_array().unwrap().len() > TOP_SEARCH_DETAIL_LIMIT);
 }
 
 /// `list_commands` reports the command API version, the revision of the whole catalog (the same

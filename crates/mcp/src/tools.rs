@@ -45,7 +45,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false when browsing without a filter for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns full summaries and parameter schemas for the top 5 hits (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences, with or without a filter. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
             json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}}),
             &[],
             Effect::ReadOnly,
@@ -320,9 +320,10 @@ fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
 
 /// Build the listed commands for `list_commands`. Unfiltered calls preserve catalog order and
 /// honor `detail`; non-empty `filter` queries use the shared ranked keyword/synonym search core
-/// and expand at most [`TOP_SEARCH_DETAIL_LIMIT`] top hits (after `allowed_only` filtering) with
-/// full summaries and parameter schemas so callers can invoke a discovered command in one round
-/// trip.
+/// and keep its ranked order in both modes. With `detail` true or omitted they expand at most
+/// [`TOP_SEARCH_DETAIL_LIMIT`] top hits (after `allowed_only` filtering) with full summaries and
+/// parameter schemas so callers can invoke a discovered command in one round trip; with `detail`
+/// false every hit stays compact, as an unfiltered compact list does.
 fn list_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> Vec<Value> {
     let query = args["filter"].as_str().map(str::trim).filter(|q| !q.is_empty());
     let detail = args["detail"].as_bool().unwrap_or(true);
@@ -336,7 +337,7 @@ fn list_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> Ve
             .filter(|command| admitted(command))
             .enumerate()
             .map(|(rank, command)| {
-                let mut command = if rank < TOP_SEARCH_DETAIL_LIMIT { command.clone() } else { brief(command) };
+                let mut command = if detail && rank < TOP_SEARCH_DETAIL_LIMIT { command.clone() } else { brief(command) };
                 mark_refused(&mut command, scope);
                 command
             })

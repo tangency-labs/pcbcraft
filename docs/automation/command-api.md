@@ -3,15 +3,16 @@
 ## Command API version
 
 `list_commands` returns full command descriptors, including titles, summaries
-and parameter schemas, as its first text part. When browsing without `filter`,
-use `detail: false` for a compact list of command IDs, opening summary sentences
-and window scopes. Passing a `filter` that is non-empty after trimming runs the
+and parameter schemas, as its first text part. Use `detail: false` for a
+compact list of command IDs, opening summary sentences and window scopes, with
+or without `filter`. Passing a `filter` that is non-empty after trimming runs the
 shared ranked keyword and EDA-synonym search across command IDs, titles and
-summaries. A filtered search ignores `detail`: it returns full summaries and
-parameter schemas for at most the top 5 matches and compact descriptors without
-a parameter schema for any further matches, so a caller can invoke one of the
-top 5 in one round trip but needs `describe_command` for a later match's
-parameter schema before invoking it. A whitespace-only `filter` counts as
+summaries and returns the matches in ranked order in both modes. With `detail`
+true or omitted, a filtered search returns full summaries and parameter schemas
+for at most the top 5 matches and compact descriptors without a parameter
+schema for any further matches, so a caller can invoke one of the top 5 in one
+round trip but needs `describe_command` for a later match's parameter schema
+before invoking it. With `detail: false` every match is compact. A whitespace-only `filter` counts as
 absent: the full unfiltered catalog comes back, honoring `detail` (full
 descriptors by default), without the top-5 cap.
 In a headless session, a command its scope refuses also carries
@@ -29,7 +30,7 @@ second text part reads
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
-honor `filter` and `allowed_only`, and `detail` when there is no filter. The
+honor `filter`, `allowed_only` and `detail`. The
 `catalog_revision` covers the unfiltered catalog. `describe_commands` uses the same two-part text and
 `structuredContent` envelope: `commands` holds the requested descriptors in
 order, with the same `"allowed": false` marks when out of scope, and per-entry
