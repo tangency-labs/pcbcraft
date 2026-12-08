@@ -204,7 +204,11 @@ impl<'a> Tables<'a> {
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
-        let parts: Vec<_> = parts.into_iter().map(|part| variant.map_or(Cow::Borrowed(part), |variant| variant.effective(part))).collect();
+        let parts = parts
+            .into_iter()
+            .map(|part| variant.map_or(Ok(Cow::Borrowed(part)), |variant| variant.effective(part)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CommandError::Unavailable)?;
         let substituted = variant.is_some_and(|variant| {
             parts.iter().any(|part| !part.metadata.attributes.exclude_from_bom && variant.substitutions.contains_key(&part.ordinal))
         });

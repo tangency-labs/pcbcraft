@@ -122,20 +122,23 @@ impl Variant {
     /// The part as this build lists it: Base, then the substitute's library fields and primary
     /// value, then the explicit overrides, which take precedence. Reference, attributes and
     /// footprint assignment stay those of Base. A part with neither is borrowed unchanged.
-    pub(crate) fn effective<'p>(&self, part: &'p PartInstance) -> Cow<'p, PartInstance> {
+    ///
+    /// :raises: when the part cannot hold one of the substitute's library fields, which the
+    /// build would otherwise list without it.
+    pub(crate) fn effective<'p>(&self, part: &'p PartInstance) -> Result<Cow<'p, PartInstance>, String> {
         let overrides = self.overrides.get(&part.ordinal);
         let substitute = self.substitutions.get(&part.ordinal);
         if overrides.is_none() && substitute.is_none() {
-            return Cow::Borrowed(part);
+            return Ok(Cow::Borrowed(part));
         }
         let mut effective = part.clone();
         if let Some(substitute) = substitute {
-            substitute_into(&mut effective, substitute);
+            substitute_into(&mut effective, substitute)?;
         }
         for (key, value) in overrides.into_iter().flatten() {
             override_into(&mut effective, part, key, value);
         }
-        Cow::Owned(effective)
+        Ok(Cow::Owned(effective))
     }
 
     /// The native document: the header, then one choice per line in component order, so a
@@ -201,7 +204,11 @@ impl Variant {
 /// edited, so the row never orders the Base part. New custom fields get fixed identities that
 /// skip every identity the part already holds, so the same variant always lists the same cells
 /// and never replaces a Base field.
-fn substitute_into(part: &mut PartInstance, substitute: &Selection) {
+///
+/// :raises: when one of the substitute's library fields cannot be stored on the part (for
+/// example a new custom field past the 64-field limit, or a value field validation refuses),
+/// so the substitution is refused rather than listed without that field.
+fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
     let previous = part.part.take();
     let taken: BTreeSet<String> = part.metadata.fields.keys().cloned().collect();
     let mut next = 0u128;
@@ -214,8 +221,10 @@ fn substitute_into(part: &mut PartInstance, substitute: &Selection) {
             }
         }
     };
-    // Only a field identity can fail, and the fixed ones above cannot.
-    let _ = library_fields::fill_with(&mut part.metadata, previous.as_ref(), Some(substitute), &mut new_id);
+    let filled = library_fields::fill_with(&mut part.metadata, previous.as_ref(), Some(substitute), &mut new_id)?;
+    if let Some((name, error)) = filled.skipped.first() {
+        return Err(format!("the part cannot also hold the substitute's library field {name}: {error}"));
+    }
     let record = substitute.manufacturer.as_ref();
     for (id, value) in [("manufacturer", record.map(|record| &record.manufacturer)), ("manufacturer_part_number", record.map(|record| &record.mpn))] {
         match value.filter(|value| !value.is_empty()) {
@@ -233,6 +242,7 @@ fn substitute_into(part: &mut PartInstance, substitute: &Selection) {
         part.value = value;
     }
     part.part = Some(substitute.clone());
+    Ok(())
 }
 
 /// Check a stored value override of `part` against the part this variant lists before its
@@ -240,7 +250,7 @@ fn substitute_into(part: &mut PartInstance, substitute: &Selection) {
 fn value_fits(part: &PartInstance, substitute: Option<&Selection>, value: &str) -> Result<(), String> {
     let mut listed = part.clone();
     if let Some(substitute) = substitute {
-        substitute_into(&mut listed, substitute);
+        substitute_into(&mut listed, substitute)?;
     }
     typed_override(&mut listed, value)
 }
@@ -249,7 +259,7 @@ fn value_fits(part: &PartInstance, substitute: Option<&Selection>, value: &str) 
 /// rules of a Base edit, so its BOM row never holds more than 64 component fields or two fields
 /// with one name.
 fn effective_fits(variant: &Variant, part: &PartInstance) -> Result<(), String> {
-    variant.effective(part).metadata.validate()
+    variant.effective(part)?.metadata.validate()
 }
 
 /// The override keys of `part` that name neither `value`, a standard field nor a field the Base
@@ -465,6 +475,14 @@ impl Project {
                         component_id(*ordinal)
                     )));
                 }
+                if let Err(message) = substitute_into(&mut part.clone(), substitute) {
+                    return Err(CommandError::Unavailable(format!(
+                        "Variant {} substitutes {} ({}), which the part can no longer list in full: {message}. Clear it with {SET_VARIANT_SUBSTITUTION} (null) or remove Base fields, then export again.",
+                        variant.name,
+                        part.reference(),
+                        component_id(*ordinal)
+                    )));
+                }
             }
         }
         for (ordinal, fields) in &variant.overrides {
@@ -662,6 +680,9 @@ impl Session {
                 part.reference()
             )));
         }
+        substitute_into(&mut part.clone(), &substitute).map_err(|message| {
+            CommandError::InvalidParams(format!("{component} ({}): {message}. The project is unchanged.", part.reference()))
+        })?;
         if let Some(value) = variant.overrides.get(&ordinal).and_then(|fields| fields.get("value")) {
             value_fits(part, Some(&substitute), value).map_err(|message| {
                 CommandError::InvalidParams(format!("{component}: the variant's value override {value:?} does not fit the substitute: {message}"))
@@ -787,7 +808,7 @@ fn set_part_overrides(variant: &mut Variant, part: &PartInstance, fields: &Map<S
     let listed = match variant.substitutions.get(&ordinal) {
         Some(substitute) => {
             let mut listed = part.clone();
-            substitute_into(&mut listed, substitute);
+            substitute_into(&mut listed, substitute)?;
             Cow::Owned(listed)
         }
         None => Cow::Borrowed(part),

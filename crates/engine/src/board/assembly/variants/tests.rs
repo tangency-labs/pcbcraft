@@ -1010,7 +1010,7 @@ mod substitution {
         assert_eq!(row["Technology"], "thick-film", "{row:?}");
         let variant = &s.project().unwrap().assembly_variants[0];
         let part = s.project().unwrap().components().next().unwrap();
-        let effective = variant.effective(part);
+        let effective = variant.effective(part).unwrap();
         assert_eq!(effective.metadata.fields[first].name, "Supplier SKU");
         assert!(effective.metadata.fields.values().any(|field| field.name == "Technology"));
         // An override keyed to the Base field writes into the Base field only.
@@ -1081,7 +1081,7 @@ mod substitution {
         let alternative = request(&s, "resistor", Some("test-resistor-alt"));
         let count = |s: &Session| {
             let part = s.project().unwrap().components().next().unwrap();
-            (part.metadata.fields.len(), s.project().unwrap().assembly_variants[0].effective(part).metadata.fields.len())
+            (part.metadata.fields.len(), s.project().unwrap().assembly_variants[0].effective(part).unwrap().metadata.fields.len())
         };
         substitute(&mut s, &component, alternative.clone()).unwrap();
         let (base, merged) = count(&s);
@@ -1123,7 +1123,7 @@ mod substitution {
         substitute(&mut s, &component, without).unwrap();
         let count = |s: &Session| {
             let part = s.project().unwrap().components().next().unwrap();
-            (part.metadata.fields.len(), s.project().unwrap().assembly_variants[0].effective(part).metadata.fields.len())
+            (part.metadata.fields.len(), s.project().unwrap().assembly_variants[0].effective(part).unwrap().metadata.fields.len())
         };
         let (base, listed) = count(&s);
         assert!(listed < base, "the substitute without a record drops Base's manufacturer and MPN: {base} -> {listed}");
@@ -1145,6 +1145,58 @@ mod substitution {
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): null}}));
         substitute(&mut s, &component, Value::Null).unwrap();
         assert_eq!(inspect(&mut s)[0]["substitutions"], json!([]));
+    }
+
+    /// A substitute whose own library field (Technology) the part cannot also hold under the
+    /// 64-field limit is refused, also as a dry run, without any change, rather than listed
+    /// without that field; a Base edit that later leaves no room for it refuses the variant's
+    /// exports, naming the field.
+    #[test]
+    fn a_substitute_field_past_the_field_limit_is_never_dropped() {
+        let (mut s, component) = fixture();
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        let count = |s: &Session| s.project().unwrap().components().next().unwrap().metadata.fields.len();
+        let base = count(&s);
+        substitute(&mut s, &component, alternative.clone()).unwrap();
+        let part = s.project().unwrap().components().next().unwrap();
+        let effective = s.project().unwrap().assembly_variants[0].effective(part).unwrap();
+        assert!(effective.metadata.fields.values().any(|field| field.name == "Technology"), "{:?}", effective.metadata.fields);
+        let added = effective.metadata.fields.len() - base;
+        substitute(&mut s, &component, Value::Null).unwrap();
+        // Fill Base so the substitute's standard fields reach 64 and Technology would be the 65th.
+        let extra: serde_json::Map<String, Value> = (0..65 - added - base)
+            .map(|n| (format!("aaaaaaaa-0000-4000-8000-{:012x}", n + 1), json!({"name":format!("Field {n}"),"value":"x"})))
+            .collect();
+        set_base_fields(&mut s, &component, Value::Object(extra));
+        assert_eq!(count(&s) + added, 65);
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+        let error = substitute(&mut s, &component, alternative.clone()).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("Technology") && message.contains("at most 64") && message.contains("unchanged"), "{message}");
+        let dry = json!({"variant":LITE,"component":component,"substitute":alternative,"dry_run":true,"expected_revision":revision});
+        assert_eq!(s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string(), message);
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        assert_eq!(inspect(&mut s)[0]["substitutions"], json!([]));
+        // With room for every field the substitution is accepted; a Base field added later
+        // refuses the exports instead of listing the substitute without Technology.
+        set_base_fields(&mut s, &component, json!({"aaaaaaaa-0000-4000-8000-000000000001": null}));
+        substitute(&mut s, &component, alternative).unwrap();
+        assert_eq!(rows(&mut s)[0]["Technology"], "thick-film");
+        set_base_fields(&mut s, &component, json!({"aaaaaaaa-0000-4000-8000-0000000000ff": {"name":"Late","value":"x"}}));
+        let refusals = [
+            s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err(),
+            s.execute(crate::EXPORT_BOM, &json!({"variant":LITE,"format":"csv"})).unwrap_err(),
+            export(&mut s, json!(LITE)).unwrap_err(),
+        ];
+        for error in refusals {
+            assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("Technology") && message.contains(SET_VARIANT_SUBSTITUTION), "{message}");
+        }
+        assert!(s.execute(crate::BOM, &json!({})).is_ok(), "Base still exports");
     }
 
     /// Selecting the Base part itself (the same library part and manufacturer record) is

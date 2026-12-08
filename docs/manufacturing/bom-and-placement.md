@@ -161,7 +161,10 @@ fields; the manufacturer and MPN are always the substitute's (empty when it name
 manufacturer record), even where the part's own were edited. Explicit overrides take
 precedence over them. A substitution, or an override, is refused when the part the
 build lists would break the rules of editing the part's fields, for example more than
-64 component fields. A variant with
+64 component fields, including when the part has no room for one of the substitute's
+library fields; such a field is never left out of the BOM. If a later edit of the part
+leaves no room for it, the variant's exports are refused until you clear the
+substitution or remove fields. A variant with
 substituted parts adds two columns before **DNP**: **Substitution**, which says
 `mapping-compatible`, and **Electrical suitability**, which says `not verified`.
 The check covers the package and pin mapping only; whether the substitute is
