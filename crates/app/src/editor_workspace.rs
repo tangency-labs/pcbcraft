@@ -1363,7 +1363,7 @@ impl PcbApp {
     /// only within `text_area`.
     fn view_background_shapes(&self, painter: &egui::Painter, id: ViewId, area: Rect, text_area: Rect) -> Vec<egui::Shape> {
         let t = pcbcraft_chrome::Tokens::get();
-        let plain = || vec![egui::Shape::rect_filled(area, 0, t.canvas)];
+        let plain = || vec![egui::Shape::rect_filled(area, 0, t.backdrop)];
         let Some(view) = self.views.view(id) else { return plain() };
         if view.manufacturing.is_some() || view.render.is_some() {
             return vec![egui::Shape::rect_filled(area, 0, t.board_canvas)];

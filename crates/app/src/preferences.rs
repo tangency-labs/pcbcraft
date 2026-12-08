@@ -301,7 +301,10 @@ impl Preferences {
         let t = pcbcraft_chrome::Tokens::get();
         let dark = pcbcraft_chrome::theme::is_dark();
         let color = |rgb: Option<[u8; 3]>| rgb.map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
-        let canvas = color(if dark { self.schematic_canvas_color_dark } else { self.schematic_canvas_color_light }).unwrap_or(t.canvas);
+        let custom = color(if dark { self.schematic_canvas_color_dark } else { self.schematic_canvas_color_light });
+        let canvas = custom.unwrap_or(t.canvas);
+        // A personal canvas colour covers the surround too; otherwise the theme's backdrop does.
+        let surround = custom.unwrap_or(t.backdrop);
         let paper = match self.schematic_paper_background {
             PaperBackground::Uniform => None,
             PaperBackground::Shaded => Some(t.schematic_paper),
@@ -309,7 +312,7 @@ impl Preferences {
                 Some(color(if dark { self.schematic_paper_color_dark } else { self.schematic_paper_color_light }).unwrap_or(t.schematic_paper))
             }
         };
-        pcbcraft_chrome::paper::Appearance { canvas, paper }
+        pcbcraft_chrome::paper::Appearance { canvas, surround, paper }
     }
 
     /// Whether the workspace currently draws a grid, including legacy opacity-zero and PCB-Off settings.
@@ -1188,7 +1191,7 @@ mod tests {
         for dark in [true, false] {
             pcbcraft_chrome::theme::apply(&ctx, dark);
             let t = pcbcraft_chrome::Tokens::get();
-            assert_eq!(defaults.paper(), pcbcraft_chrome::paper::Appearance { canvas: t.canvas, paper: None });
+            assert_eq!(defaults.paper(), pcbcraft_chrome::paper::Appearance { canvas: t.canvas, surround: t.backdrop, paper: None });
             let rgb = |rgb: [u8; 3]| egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
             assert_eq!(custom.paper().canvas, rgb(if dark { [25, 30, 40] } else { [240, 242, 245] }));
             assert_eq!(custom.paper().fill(), rgb(if dark { [35, 45, 55] } else { [250, 245, 230] }));

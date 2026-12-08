@@ -107,8 +107,12 @@ read, and Preferences › Appearance composes the kit's theme browser parts
 `crates/chrome/src/theme_picker.rs`. A chosen theme file is resolved by
 `solidcraft_ui_kit::theme_files` and set as the shared toolkit's custom palette
 (`solidcraft_theme::set_custom`), and PCBcraft's chrome tokens take its
-interface colours (`Tokens::themed`). Schematic, board, stackup material and
-icon colours stay PCBcraft's own for the theme's dark or light base. Imported
+interface colours (`Tokens::themed`), including the workspace backdrop behind
+the panels and around a schematic sheet, which takes the theme's viewport colour
+(`Tokens::backdrop`). Selected table rows draw their text in an ink that reads on
+the theme's selection (`theme::row_ink`). Schematic, board, stackup material and
+icon colours, and the drawing surfaces including the sheet itself, stay
+PCBcraft's own for the theme's dark or light base. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
 their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
 SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the

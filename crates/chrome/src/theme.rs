@@ -84,6 +84,10 @@ pub struct Tokens {
     pub field: Color32,
     pub error: Color32,
     pub canvas: Color32,
+    /// The workspace behind the panels and around a schematic sheet, where nothing is drawn: the
+    /// canvas colour in PCBcraft's own palettes and the 3D viewport colour of a shared theme,
+    /// as in SolidCraft. Drawing surfaces, including the sheet itself, keep [`Self::canvas`].
+    pub backdrop: Color32,
     pub canvas_ink: Color32,
     pub canvas_grid: Color32,
     /// Fill of symbol bodies drawn with Background fill, in the Symbol Editor and the schematic:
@@ -235,6 +239,7 @@ impl Tokens {
             field: Color32::WHITE,
             error: Color32::from_rgb(190, 40, 40),
             canvas: Color32::from_rgb(240, 243, 247),
+            backdrop: Color32::from_rgb(240, 243, 247),
             canvas_ink: Color32::from_rgb(110, 116, 128),
             canvas_grid: Color32::from_rgb(135, 148, 166),
             symbol_body: Color32::from_rgb(255, 250, 208),
@@ -351,6 +356,7 @@ impl Tokens {
         t.field = Color32::from_rgb(30, 34, 41);
         t.error = Color32::from_rgb(240, 110, 110);
         t.canvas = Color32::from_rgb(46, 52, 64);
+        t.backdrop = t.canvas;
         t.canvas_ink = Color32::from_rgb(148, 155, 168);
         t.canvas_grid = Color32::from_rgb(85, 93, 108);
         t.symbol_body = Color32::from_rgb(80, 74, 52);
@@ -428,7 +434,7 @@ impl Tokens {
     }
 
     /// PCBcraft's palette for `dark` with a shared theme's interface colours: panels, text,
-    /// accents, fields, the Home page and paged windows take the theme's tokens. The schematic,
+    /// accents, fields, the Home page, paged windows and the workspace backdrop take the theme's tokens. The schematic,
     /// board, stackup material and icon colours stay PCBcraft's own for that base, so layer
     /// colours keep their meaning under any theme. The title bar keeps the theme's colour only
     /// when the theme's text reads on it; otherwise it uses the panel header.
@@ -465,6 +471,7 @@ impl Tokens {
         t.selected_bg = theme.selected_bg;
         t.form_primary = theme.form_primary;
         t.form_dim = theme.form_dim;
+        t.backdrop = mix(theme.viewport_top, theme.viewport_bottom, 0.5);
         t
     }
 }
@@ -477,6 +484,26 @@ const fn mix(from: Color32, to: Color32, k: f32) -> Color32 {
         (value + 0.5) as u8
     }
     Color32::from_rgb(channel(from.r(), to.r(), k), channel(from.g(), to.g(), k), channel(from.b(), to.b(), k))
+}
+
+/// The ink for text in a selected table row. The shared table fills a selected row with the
+/// theme's `selected_bg`; `preferred` is kept where it reads there (4.5:1), otherwise the theme's
+/// selected or form ink is used, as in SolidCraft 95 where the selection is navy and body text
+/// is black. Unselected rows keep `preferred`.
+pub fn row_ink(selected: bool, preferred: Color32) -> Color32 {
+    if !selected {
+        return preferred;
+    }
+    let theme = solidcraft_theme::Tokens::get();
+    solidcraft_ui_kit::ink_on(&theme, theme.selected_bg, preferred, 4.5)
+}
+
+/// Draw the labels added to `ui` in [`row_ink`] when their row is selected.
+pub fn selected_row_text(ui: &mut egui::Ui, selected: bool) {
+    if selected {
+        let text = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().text_color());
+        ui.visuals_mut().override_text_color = Some(row_ink(true, text));
+    }
 }
 
 pub fn is_dark() -> bool {
@@ -661,6 +688,8 @@ mod tests {
                 ]
             };
             assert_eq!(canvas(&t), canvas(&base), "{}", theme.id);
+            let resolved = theme_files::resolve(theme);
+            assert_eq!(t.backdrop, mix(resolved.viewport_top, resolved.viewport_bottom, 0.5), "{}: backdrop is the viewport", theme.id);
             for surface in [t.panel, t.panel_header, t.field, t.app_bar, t.dialog_body] {
                 assert!(contrast(t.text, surface) >= 3.0, "{}: text {:?} on {surface:?}", theme.id, t.text);
             }
@@ -680,10 +709,32 @@ mod tests {
         assert_eq!(solidcraft_theme::Tokens::get().panel, resolved.panel);
         assert_eq!(ctx.global_style().visuals.panel_fill, resolved.panel);
         assert_eq!(Tokens::plain(), Tokens::dark(), "the canvas keeps the plain palette of the base");
+        assert_eq!(row_ink(false, Color32::BLACK), Color32::BLACK, "an unselected row keeps its ink");
         assert_ne!(Tokens::get().panel, Tokens::plain().panel);
         apply(&ctx, true);
         assert_eq!(Tokens::get(), Tokens::dark());
         assert_eq!(solidcraft_theme::custom(), None);
+    }
+
+    /// SolidCraft 95 selects rows in navy under black body text; a selected row's text switches
+    /// to an ink that reads on the selection, and every built-in theme's selected text reads.
+    #[test]
+    fn selected_rows_keep_their_text_readable_under_every_theme() {
+        install_themes();
+        let ctx = egui::Context::default();
+        for theme in theme_files::builtin() {
+            apply_theme(&ctx, theme.base.is_dark(), Some(theme));
+            let t = Tokens::get();
+            let fill = solidcraft_theme::Tokens::get().selected_bg;
+            for ink in [t.text, t.text_dim] {
+                let ink = row_ink(true, ink);
+                assert!(contrast(ink, fill) >= 4.5, "{}: {ink:?} on {fill:?}", theme.id);
+            }
+        }
+        let classic = theme_files::find("solidcraft-95", &[]).expect("SolidCraft 95 is built in");
+        apply_theme(&ctx, false, Some(classic));
+        assert_ne!(row_ink(true, Tokens::get().text), Tokens::get().text, "black on navy is replaced");
+        apply(&ctx, false);
     }
 
     /// A theme's accent colours the interface only: a selected board drawing and the board

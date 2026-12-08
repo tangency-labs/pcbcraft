@@ -164,7 +164,9 @@ in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames 
 **Light**, then the shared Craft themes (such as Nord, Gruvbox, Solarized, High
 Contrast and the phosphor themes), then any theme files you imported. Click a
 card to use it; the window changes at once, **Cancel** goes back to the theme you
-had and **Apply** or **OK** keeps it. **System** follows your desktop or browser
+had and **Apply** or **OK** keeps it. A theme colours the interface and the
+workspace behind the panels and around the schematic sheet; the sheet, symbol and
+footprint drawing surfaces and the layer colours keep PCBcraft's own. **System** follows your desktop or browser
 with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON file
 (at most 256 KiB) and uses it; a file that does not read is refused with the
 reason and changes nothing. Imported themes are kept with your
