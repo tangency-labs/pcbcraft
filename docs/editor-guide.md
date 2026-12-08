@@ -370,7 +370,9 @@ its corners and keeps the tool ready for a new start; **Esc** returns to selecti
 Click a completed wire segment in selection mode to select it;
 only that segment receives a blue outline, and **Delete** removes it. Selected and
 highlighted wires keep their own ink inside a thin blue or amber outline. Saved
-net widths scale with zoom, and the picking area covers the visible stroke.
+net widths scale with zoom, and the picking area covers the visible stroke. The
+default width matches a standard 120 µm pin lead; selection outlines stay proportional
+to the wire thickness as you zoom in.
 In **Properties → Net appearance**, color and width overrides belong to the selected
 logical net. Unrelated nets keep their own appearance; deliberately selecting several
 nets allows a bulk edit. Press **Enter** in the width field or click **Apply changes**

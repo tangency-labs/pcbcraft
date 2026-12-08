@@ -812,3 +812,20 @@ fn zoomed_wire_picking_covers_saved_width_for_selection_and_drag() {
     assert!(super::at(project, camera, rect, midpoint + normal * 18.0, &appearances).is_none());
     assert!(super::at(project, camera, rect, pointer, &Rc::default()).is_none());
 }
+
+/// Default wires meet standard native pin leads at the same drawn width, while the selected
+/// outline retains its proportion at close-up zoom rather than shrinking to a fixed pixel cap.
+#[test]
+fn default_wire_matches_pin_stroke_and_outline_scales_at_close_zoom() {
+    let mut camera = super::Camera::default();
+    let pin = pcbcraft_engine::schematic::PinAppearance::default().graphics(grid(0, 0), "1", None).remove(0);
+    for zoom in [1.0, 4.0, 64.0] {
+        camera.set_zoom(zoom);
+        let pin_width = pin.stroke_nm as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        let wire_width = super::wire_width(&camera, None);
+        assert!((wire_width - pin_width).abs() < 0.001, "zoom={zoom}: wire={wire_width}, pin={pin_width}");
+        if zoom >= 4.0 {
+            assert!(super::active_outline_width(wire_width) >= wire_width * 1.5, "outline must remain proportional at zoom={zoom}");
+        }
+    }
+}

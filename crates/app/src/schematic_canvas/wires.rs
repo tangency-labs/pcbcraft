@@ -21,10 +21,10 @@ mod tests;
 /// screen-space, the outline stays visible at every zoom level.
 const EMPHASIS_HALO: f32 = 2.0;
 
-/// Keep the active border proportional to the ink, with at least two screen points per side
-/// so the inner stroke's antialiasing does not consume the visible selection cue.
+/// Keep a quarter-width active border on each side at every zoom, with a screen-space
+/// visibility floor so antialiasing cannot consume the selection cue at overview scale.
 fn active_outline_width(width: f32) -> f32 {
-    width + 2.0 * (width * 0.12).clamp(2.0, 4.0)
+    width + 2.0 * (width * 0.25).max(2.0)
 }
 
 /// Resolve the saved net ink independently of selection or cross-probe emphasis.
@@ -384,7 +384,9 @@ fn paint_emphasized(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<
 /// Scale nominal net width with the drawing, retaining a subpixel visibility floor at overview
 /// zoom. A saved width is in hundredths of a point at the camera's 100% drawing scale.
 fn wire_width(camera: &Camera, appearance: Option<&Appearance>) -> f32 {
-    let nominal = appearance.and_then(|appearance| appearance.width_cp).map_or(theme::SCHEMATIC_SYMBOL_STROKE, |cp| f32::from(cp) / 100.0);
+    let nominal = appearance
+        .and_then(|appearance| appearance.width_cp)
+        .map_or(f32::from(pcbcraft_engine::nets::DEFAULT_WIDTH_CP) / 100.0, |cp| f32::from(cp) / 100.0);
     (nominal * camera.zoom()).max(0.75)
 }
 

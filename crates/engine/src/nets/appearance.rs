@@ -19,8 +19,9 @@ pub const INSPECT_APPEARANCE: &str = "nets.inspect_appearance";
 pub const MIN_WIDTH_CP: u16 = 50;
 /// Largest nominal drawn stroke at 100% zoom, in hundredths of a point (8 pt).
 pub const MAX_WIDTH_CP: u16 = 800;
-/// Default schematic wire stroke, in hundredths of a point. Matches the shared canvas token.
-pub const DEFAULT_WIDTH_CP: u16 = 160;
+/// Default wire stroke in hundredths of a point at 100% drawing zoom (0.96 pt), matching
+/// a standard 120 µm pin lead on the nominal 10.16-point / 1.27 mm schematic grid.
+pub const DEFAULT_WIDTH_CP: u16 = 96;
 
 /// A saved, sparse override. Missing fields mean "use the theme default".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
