@@ -1477,6 +1477,8 @@ pub const SET_FOOTPRINT_TRANSFORM: &str = "pcb.set_footprint_transform";
 pub const SET_FOOTPRINT_REFERENCE_OFFSET: &str = "pcb.set_footprint_reference_offset";
 /// Edit a placement's printed text and appearance independently of its component reference.
 pub const SET_FOOTPRINT_REFERENCE_TEXT: &str = board::reference::SET_REFERENCE_TEXT;
+/// Move default references of the addressed footprints clear of pads, other references and the board edge.
+pub const TIDY_FOOTPRINT_REFERENCES: &str = board::reference::placement::TIDY_REFERENCES;
 /// Remove board placements while retaining components and physical package assignments.
 pub const DELETE_FOOTPRINTS: &str = "pcb.delete_footprints";
 /// Initialize stable layers and a rigid stackup, explicitly opting in to existing pad resolution.
@@ -2666,6 +2668,27 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Point,
             },
             EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: TIDY_FOOTPRINT_REFERENCES,
+        title: "Tidy Reference Text",
+        summary: "Tidy footprint reference text. Moves each addressed reference that covers a pad, another reference or the board edge to the first clear side of the footprint body seen on the board: above, below, left, then right, at the automatic reference gap. Clear references, hidden ones and, unless include_moved is true, ones with a saved offset stay put; a reference with no clear side stays put. Footprints are handled in ID order. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                required: true,
+                name: "footprints",
+                summary: "Unique placed footprint IDs from board inspection; none may be locked",
+                kind: ParamKind::FootprintIds,
+            },
+            Param {
+                required: false,
+                name: "include_moved",
+                summary: "Also re-place references that already have a saved offset. Defaults to false",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -5011,6 +5034,7 @@ impl Session {
             | PLACE_NEAR_PAD
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
+            | TIDY_FOOTPRINT_REFERENCES
             | DELETE_FOOTPRINTS
             | SET_RULES
             | SET_PLACEMENT_ORIGIN
@@ -5840,6 +5864,7 @@ impl Session {
                 | PLACE_NEAR_PAD
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
+                | TIDY_FOOTPRINT_REFERENCES
                 | DELETE_FOOTPRINTS
                 | INITIALIZE_BOARD_SETUP
                 | SET_BOARD_SETUP
@@ -5985,6 +6010,7 @@ impl Session {
                 | PLACE_NEAR_PAD
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
+                | TIDY_FOOTPRINT_REFERENCES
                 | DELETE_FOOTPRINTS
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
@@ -6248,6 +6274,7 @@ impl Session {
             }
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
+            TIDY_FOOTPRINT_REFERENCES => self.tidy_footprint_references(params)?,
             DELETE_FOOTPRINTS => self.delete_footprints(params)?,
             INITIALIZE_BOARD_SETUP => self.initialize_board_setup(params)?,
             INSPECT_LAYER_GROUPS => {

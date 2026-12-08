@@ -209,6 +209,7 @@ use the open board geometry, including edits before Save.
 - <a name="set-pitch-distribution"></a>[Set-pitch distribution](pcb/set-pitch-distribution.md)
 - <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
 - <a name="match-repeated-blocks"></a>[Match repeated blocks](pcb/match-repeated-blocks.md)
+- <a name="tidy-reference-text"></a>[Tidy reference text](pcb/tidy-reference-text.md)
 - <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
   <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
