@@ -395,6 +395,10 @@ fn hiding_copper_offers_its_side_and_showing_it_restores_only_that_offer() {
     let front = side(&h, "Front ");
     let default_hidden: std::collections::BTreeSet<String> =
         back.iter().filter(|id| h.state().views.active.board.hidden_layers.contains(*id)).cloned().collect();
+    let front_hidden = |h: &Harness<'_, PcbApp>| -> std::collections::BTreeSet<String> {
+        front.iter().filter(|id| h.state().views.active.board.hidden_layers.contains(*id)).cloned().collect()
+    };
+    let front_before = front_hidden(&h);
     let visible_back: std::collections::BTreeSet<String> = back.difference(&default_hidden).cloned().collect();
     assert_eq!((back.len(), visible_back.len()), (5, 3), "two-layer setup: five back layers, fabrication and courtyard hidden by default");
 
@@ -406,7 +410,7 @@ fn hiding_copper_offers_its_side_and_showing_it_restores_only_that_offer() {
     click(&mut h, "Hide 3");
     let hidden = &h.state().views.active.board.hidden_layers;
     assert!(back.iter().all(|id| hidden.contains(id)));
-    assert!(front.iter().all(|id| !default_hidden.contains(id) || hidden.contains(id)));
+    assert_eq!(front_hidden(&h), front_before, "the front side is untouched");
     assert!(!hidden.contains(&edge));
     assert!(h.state().views.active.board.side_offer.is_none());
 
@@ -425,6 +429,7 @@ fn hiding_copper_offers_its_side_and_showing_it_restores_only_that_offer() {
     assert!(!hidden.contains(&bottom));
     assert!(visible_back.iter().all(|id| !hidden.contains(id)));
     assert!(default_hidden.iter().all(|id| hidden.contains(id)), "default-hidden layers stay hidden");
+    assert_eq!(front_hidden(&h), front_before, "the front side is untouched");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
