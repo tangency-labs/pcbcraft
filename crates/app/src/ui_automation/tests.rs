@@ -1900,6 +1900,69 @@ fn named_board_setup_stages_layers_and_materials_until_apply() {
     }
 }
 
+/// Scroll the Board Setup page by its lowest visible stackup control until `handle` is published.
+fn reveal_stackup_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    for _ in 0..20 {
+        if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+            return;
+        }
+        let visible = command(h, "ui.handles", json!({"window":0,"prefix":"board_setup:stackup:"})).unwrap();
+        let lowest = visible["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by(|a, b| a["y"].as_f64().unwrap().total_cmp(&b["y"].as_f64().unwrap()))
+            .expect("a visible stackup control")["name"]
+            .clone();
+        command(h, "ui.scroll", json!({"window":0,"target":{"handle":lowest},"delta_x":0,"delta_y":-300})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+    }
+    panic!("{handle} was not published");
+}
+
+/// Solder mask fields stage both sides through named input, refuse a Dk of 1 before publication,
+/// apply as one Undo step and clear back to the original bytes.
+#[test]
+fn named_solder_mask_fields_apply_and_undo_one_setup_edit() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::setup::Side, persistence::encode_documents};
+
+    let mut h = ready_board();
+    h.set_size(egui::vec2(1600., 1050.));
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:stackup");
+    let scope = "board_setup:stackup:solder_mask";
+    for (field, text) in [("front:thickness", "0.02 mm"), ("front:dk", "1"), ("front:df", "0.02"), ("back:thickness", "0.015 mm"), ("back:dk", "3.5")]
+    {
+        let handle = format!("{scope}:{field}");
+        reveal_stackup_handle(&mut h, &handle);
+        replace_named_text(&mut h, &handle, text);
+    }
+    click_handle(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    reveal_stackup_handle(&mut h, &format!("{scope}:front:dk"));
+    replace_named_text(&mut h, &format!("{scope}:front:dk"), "3.8");
+    click_handle(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    let front = setup.solder_mask(Side::Front).unwrap();
+    assert_eq!((front.thickness_nm, front.dk_millionths, front.df_millionths), (20_000, 3_800_000, Some(20_000)));
+    let back = setup.solder_mask(Side::Back).unwrap();
+    assert_eq!((back.thickness_nm, back.dk_millionths, back.df_millionths), (15_000, 3_500_000, None));
+    assert_eq!(h.state().session.inspect()["project"]["board"]["setup"]["stackup"]["front_solder_mask"]["dk_millionths"], json!(3_800_000));
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Named board defaults respect the built-in lock and reject invalid input before publication.
 #[test]
 fn named_board_defaults_use_their_existing_validation() {

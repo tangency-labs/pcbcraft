@@ -1263,6 +1263,47 @@
         "type": "object"
       }
     },
+    "nets.find_class_candidates": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_bytes": {
+            "maximum": 1000000,
+            "minimum": 16000,
+            "type": "integer"
+          },
+          "name_offset": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pattern": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
     "nets.inspect_appearance": {
       "params": {
         "additionalProperties": false,
@@ -5992,6 +6033,60 @@
               "stackup": {
                 "additionalProperties": false,
                 "properties": {
+                  "back_solder_mask": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "df_millionths": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "dk_millionths": {
+                        "exclusiveMinimum": 1000000,
+                        "maximum": 1000000000,
+                        "type": "integer"
+                      },
+                      "material": {
+                        "maxLength": 80,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "source": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "locator": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "revision": {
+                            "maxLength": 80,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "document"
+                        ],
+                        "type": "object"
+                      },
+                      "thickness_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "thickness_nm",
+                      "dk_millionths"
+                    ],
+                    "type": "object"
+                  },
                   "declared_minimum_thickness_nm": {
                     "maximum": 100000000,
                     "minimum": 1,
@@ -6006,6 +6101,60 @@
                     "maximum": 100000000,
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "front_solder_mask": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "df_millionths": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "dk_millionths": {
+                        "exclusiveMinimum": 1000000,
+                        "maximum": 1000000000,
+                        "type": "integer"
+                      },
+                      "material": {
+                        "maxLength": 80,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "source": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "locator": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "revision": {
+                            "maxLength": 80,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "document"
+                        ],
+                        "type": "object"
+                      },
+                      "thickness_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "thickness_nm",
+                      "dk_millionths"
+                    ],
+                    "type": "object"
                   },
                   "id": {
                     "format": "uuid",
@@ -8148,6 +8297,60 @@
               "stackup": {
                 "additionalProperties": false,
                 "properties": {
+                  "back_solder_mask": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "df_millionths": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "dk_millionths": {
+                        "exclusiveMinimum": 1000000,
+                        "maximum": 1000000000,
+                        "type": "integer"
+                      },
+                      "material": {
+                        "maxLength": 80,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "source": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "locator": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "revision": {
+                            "maxLength": 80,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "document"
+                        ],
+                        "type": "object"
+                      },
+                      "thickness_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "thickness_nm",
+                      "dk_millionths"
+                    ],
+                    "type": "object"
+                  },
                   "declared_minimum_thickness_nm": {
                     "maximum": 100000000,
                     "minimum": 1,
@@ -8162,6 +8365,60 @@
                     "maximum": 100000000,
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "front_solder_mask": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "df_millionths": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "dk_millionths": {
+                        "exclusiveMinimum": 1000000,
+                        "maximum": 1000000000,
+                        "type": "integer"
+                      },
+                      "material": {
+                        "maxLength": 80,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "source": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "locator": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "revision": {
+                            "maxLength": 80,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "document"
+                        ],
+                        "type": "object"
+                      },
+                      "thickness_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "thickness_nm",
+                      "dk_millionths"
+                    ],
+                    "type": "object"
                   },
                   "id": {
                     "format": "uuid",
@@ -10301,6 +10558,60 @@
               "stackup": {
                 "additionalProperties": false,
                 "properties": {
+                  "back_solder_mask": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "df_millionths": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "dk_millionths": {
+                        "exclusiveMinimum": 1000000,
+                        "maximum": 1000000000,
+                        "type": "integer"
+                      },
+                      "material": {
+                        "maxLength": 80,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "source": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "locator": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "revision": {
+                            "maxLength": 80,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "document"
+                        ],
+                        "type": "object"
+                      },
+                      "thickness_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "thickness_nm",
+                      "dk_millionths"
+                    ],
+                    "type": "object"
+                  },
                   "declared_minimum_thickness_nm": {
                     "maximum": 100000000,
                     "minimum": 1,
@@ -10315,6 +10626,60 @@
                     "maximum": 100000000,
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "front_solder_mask": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "df_millionths": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "dk_millionths": {
+                        "exclusiveMinimum": 1000000,
+                        "maximum": 1000000000,
+                        "type": "integer"
+                      },
+                      "material": {
+                        "maxLength": 80,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "source": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "locator": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "revision": {
+                            "maxLength": 80,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "document"
+                        ],
+                        "type": "object"
+                      },
+                      "thickness_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "thickness_nm",
+                      "dk_millionths"
+                    ],
+                    "type": "object"
                   },
                   "id": {
                     "format": "uuid",
@@ -14374,6 +14739,60 @@
               "stackup": {
                 "additionalProperties": false,
                 "properties": {
+                  "back_solder_mask": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "df_millionths": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "dk_millionths": {
+                        "exclusiveMinimum": 1000000,
+                        "maximum": 1000000000,
+                        "type": "integer"
+                      },
+                      "material": {
+                        "maxLength": 80,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "source": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "locator": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "revision": {
+                            "maxLength": 80,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "document"
+                        ],
+                        "type": "object"
+                      },
+                      "thickness_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "thickness_nm",
+                      "dk_millionths"
+                    ],
+                    "type": "object"
+                  },
                   "declared_minimum_thickness_nm": {
                     "maximum": 100000000,
                     "minimum": 1,
@@ -14388,6 +14807,60 @@
                     "maximum": 100000000,
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "front_solder_mask": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "df_millionths": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "dk_millionths": {
+                        "exclusiveMinimum": 1000000,
+                        "maximum": 1000000000,
+                        "type": "integer"
+                      },
+                      "material": {
+                        "maxLength": 80,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "source": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "locator": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "revision": {
+                            "maxLength": 80,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "document"
+                        ],
+                        "type": "object"
+                      },
+                      "thickness_nm": {
+                        "maximum": 100000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "thickness_nm",
+                      "dk_millionths"
+                    ],
+                    "type": "object"
                   },
                   "id": {
                     "format": "uuid",

@@ -515,7 +515,7 @@ impl Session {
         let routed = prepared.via_inspection.take().ok_or_else(|| CommandError::Unavailable("via inspection was not prepared".into()))?;
         let target = prepared.source.target();
         self.commit_copper_edit(prepared)?;
-        Ok(self.inspect_with_prepared_vias(Some((target, routed))))
+        Ok(self.inspect_with_prepared_vias(crate::board::projection::BoardProjection::default(), Some((target, routed))))
     }
 }
 impl CopperEditJob {

@@ -15,7 +15,8 @@
 - [class-aware routing, queries and DRC](../formats/net-class-consumers.md) use effective dimensions with
   per-object provenance. The [shared editor form](../pcb/net-class-editor.md) creates/edits classes,
   assigns supported current nets and inspects effective values and conflicts without requiring a
-  board.
+  board. [Net-name pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+  preview matches for an explicit bulk assignment.
 ### Remaining scope
 
 - Advanced electrical and manufacturing analyses remain under #77.
@@ -157,6 +158,9 @@
   core/prepreg construction and sourced Tg/Dk/Df material revisions.
 - Copper-layer roles, base copper and finished copper tolerance/basis, and declared finished board
   thickness with tolerance and minimum through `pcb.set_board_setup` (at least board format 23).
+- Front and back [solder mask entries](../pcb/board-materials.md#solder-mask-entries) with
+  thickness, Dk, optional loss tangent, material label and source, edited on the Physical stackup
+  page or through `pcb.set_board_setup` (board format 59 or later, setup profile 6).
 - Sourced thermal conductivity, thermal expansion, dielectric strength and CTI material reports with
   read-only technical details and at least board format 25/setup profile 3 persistence.
 - Validated layer catalog and uniform rigid stackup, custom materials, sourced Tg/Dk/Df reports,
