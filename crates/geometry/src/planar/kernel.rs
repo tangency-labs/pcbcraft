@@ -516,7 +516,7 @@ mod tests {
     fn profile_preparation_is_shared_when_both_bases_build_the_same_body() {
         let stock = Regions::polygon(&[[0, 0], [3_000_000, 0], [3_000_000, 3_000_000], [0, 3_000_000]]).unwrap();
         let hole = Regions::circle([1_500_000, 1_500_000], 500_000).unwrap();
-        let assembled = stock.subtract_enclosed(&[hole.clone()]).unwrap().unwrap();
+        let assembled = stock.subtract_enclosed(std::slice::from_ref(&hole)).unwrap().unwrap();
         let cold_assembled = Regions { regions: assembled.regions.clone(), assembled: true, ..Regions::default() };
         let canonical = |input: &Regions| {
             let Prepared::Profile(body) = input.prepared.get().unwrap().as_ref().unwrap().as_ref().unwrap() else {
