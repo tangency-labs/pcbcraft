@@ -259,10 +259,13 @@ small board in its colours. The first card, **Follow interface theme**, uses the
 scheme made for the interface theme in use, or **Classic** with a dark interface
 and **Light** with a light one when the theme has none. The built-in schemes are
 Classic, Dark, Light, Realistic and Colour-blind safe, then one for each of the
-interface themes Akari, Blueprint, Catppuccin Mocha, CGA, Clay, Clay Dark,
-Cupertino, Graphite, Gruvbox Dark, Gruvbox Light, Nord, Nosferatu, Okibi, One
-Dark, Onyx, Platinum 9, Solarized Dark, Solarized Light, SolidCraft 95 and Tokyo
-Night, drawn from that theme's colours and named and identified like it. Net
+interface themes 1-bit, 1-bit Dark, Akari, Amber Phosphor, Blueprint,
+Catppuccin Mocha, CGA, Clay, Clay Dark, Cupertino, Graphite, Green Phosphor,
+Gruvbox Dark, Gruvbox Light, High Contrast, Nord, Nosferatu, Okibi, One Dark,
+Onyx, Platinum 9, Solarized Dark, Solarized Light, SolidCraft 95 and Tokyo
+Night, drawn from that theme's colours and named and identified like it. The
+phosphor schemes use shades of their one hue, and the 1-bit schemes tell layers
+apart by grey level between their ink and paper. Net
 colours and colours you set on one layer in the board's Appearance panel take
 precedence over the scheme; the 3D view and the fabrication review keep their
 own colours.

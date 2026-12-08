@@ -8,7 +8,9 @@
 //! X (red) and Z (blue) axis colours, and selection its accent. Faint theme grids and other marks
 //! are then mixed toward white or black until they read on the canvas (see [`legible`]).
 //! SolidCraft 95 has its own hand-picked [`SOLIDCRAFT_95`] recipe from its 16-colour palette, used
-//! as written.
+//! as written. The single-hue phosphor themes take the generic recipe, whose colours are then
+//! shades of the one hue. The 1-bit themes have only their ink and paper, so their layers are told
+//! apart by greys mixed between the two (see [`one_bit`]).
 
 use egui::Color32;
 use serde_json::Value;
@@ -17,7 +19,10 @@ use crate::canvas_scheme::{CanvasScheme, Sided};
 
 /// The interface themes that have a matching canvas scheme, by theme ID.
 pub const THEMES: &[&str] = &[
+    "1-bit",
+    "1-bit-dark",
     "akari",
+    "amber-phosphor",
     "blueprint",
     "catppuccin-mocha",
     "cga",
@@ -25,8 +30,10 @@ pub const THEMES: &[&str] = &[
     "clay-dark",
     "cupertino",
     "graphite",
+    "green-phosphor",
     "gruvbox-dark",
     "gruvbox-light",
+    "high-contrast",
     "nord",
     "nosferatu",
     "okibi",
@@ -215,12 +222,43 @@ fn derive(id: &str, text: &str) -> Option<CanvasScheme> {
     })
 }
 
+/// The 1-bit themes: every theme colour is the ink or the paper.
+const ONE_BIT: &[&str] = &["1-bit", "1-bit-dark"];
+
+/// Give a two-colour theme's scheme layers told apart by grey level: `ink` mixed toward the
+/// `background` by a fraction that keeps each mark at 3:1 or more, or less for the translucent
+/// mask and paste. Text, cursor, origin, silkscreen, outline, selection and errors stay full ink.
+fn one_bit(mut scheme: CanvasScheme) -> CanvasScheme {
+    let ink = scheme.text;
+    let background = scheme.background;
+    let grey = |k: f32| ink.lerp_to_gamma(background, k);
+    scheme.copper_front = ink;
+    scheme.copper_back = grey(0.5);
+    scheme.copper_inner = vec![grey(0.2), grey(0.35), grey(0.45)];
+    scheme.mask = Sided::both(grey(0.7));
+    scheme.paste = Sided::both(grey(0.8));
+    scheme.adhesive = Sided::both(grey(0.8));
+    scheme.fabrication = Sided::both(grey(0.4));
+    scheme.courtyard = Sided::both(grey(0.3));
+    scheme.mechanical = grey(0.4);
+    scheme.user = grey(0.4);
+    scheme.via = grey(0.25);
+    scheme.through_hole_pad = grey(0.25);
+    scheme.grid = grey(0.5);
+    scheme.ratsnest = grey(0.4);
+    scheme.hover = grey(0.3);
+    scheme.route_preview = grey(0.3);
+    scheme.collision = grey(0.15);
+    scheme
+}
+
 /// The theme-matched schemes in [`THEMES`] that the pinned toolkit ships, sorted by name. A theme
 /// the toolkit lacks, or whose file lacks a colour, is left out.
 pub fn schemes() -> Vec<CanvasScheme> {
     let mut schemes: Vec<_> = THEMES
         .iter()
         .filter_map(|id| solidcraft_look::themes::BUILTIN.iter().find(|(theme, _)| theme == id).and_then(|(id, text)| derive(id, text)))
+        .map(|scheme| if ONE_BIT.contains(&scheme.id.as_str()) { one_bit(scheme) } else { scheme })
         .collect();
     schemes.sort_by(|a, b| a.name.cmp(&b.name));
     schemes

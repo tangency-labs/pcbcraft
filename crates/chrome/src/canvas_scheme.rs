@@ -737,7 +737,10 @@ mod tests {
         assert_eq!(follow_theme(Some("solarized-light"), false).id, "solarized-light");
         assert!(!follow_theme(Some("solarized-light"), false).dark);
         assert_eq!(follow_theme(Some("nord"), true).id, "nord");
-        assert_eq!(follow_theme(Some("high-contrast"), true), classic(), "no scheme matches that theme");
+        assert_eq!(follow_theme(Some("unknown-theme"), true), classic(), "no scheme matches that theme");
+        for id in ["amber-phosphor", "green-phosphor", "high-contrast", "1-bit", "1-bit-dark"] {
+            assert_eq!(follow_theme(Some(id), true).id, id, "{id} has its own scheme");
+        }
         assert_eq!(follow_theme(None, false), light());
     }
 
