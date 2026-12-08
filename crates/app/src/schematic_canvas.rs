@@ -513,7 +513,7 @@ pub(crate) fn show(
             }
             _ => Point { x_nm: 0, y_nm: 0 },
         };
-        wires::paint_selected_leg(&painter, rect, camera, leg, offset);
+        wires::paint_selected_leg(&painter, rect, camera, leg, offset, &appearances, display.appearance);
     }
     let visible = rect.expand((unit_step * 5.0).max(theme::SCHEMATIC_FIT_MARGIN));
     for symbol in project

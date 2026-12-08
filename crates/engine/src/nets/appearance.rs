@@ -15,9 +15,9 @@ pub const SET_APPEARANCE: &str = "nets.set_appearance";
 /// Inspect the effective drawing appearance of one logical net without promoting it.
 pub const INSPECT_APPEARANCE: &str = "nets.inspect_appearance";
 
-/// Smallest supported drawn stroke, in hundredths of a point (0.5 pt).
+/// Smallest nominal drawn stroke at 100% zoom, in hundredths of a point (0.5 pt).
 pub const MIN_WIDTH_CP: u16 = 50;
-/// Largest supported drawn stroke, in hundredths of a point (8 pt).
+/// Largest nominal drawn stroke at 100% zoom, in hundredths of a point (8 pt).
 pub const MAX_WIDTH_CP: u16 = 800;
 /// Default schematic wire stroke, in hundredths of a point. Matches the shared canvas token.
 pub const DEFAULT_WIDTH_CP: u16 = 160;
@@ -29,7 +29,7 @@ pub struct Appearance {
     /// Opaque RGB channels for a schematic wire, from 0 through 255.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_color")]
     pub color: Option<[u8; 3]>,
-    /// Drawn stroke width in hundredths of a point, kept in whole numbers for stable saves.
+    /// Nominal stroke width at 100% zoom, in hundredths of a point, kept as an integer for stable saves.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_width")]
     pub width_cp: Option<u16>,
 }

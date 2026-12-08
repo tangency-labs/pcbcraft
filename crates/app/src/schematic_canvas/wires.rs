@@ -21,6 +21,9 @@ mod tests;
 /// screen-space, the outline stays visible at every zoom level.
 const EMPHASIS_HALO: f32 = 2.0;
 
+/// A modest screen-space width increase distinguishes active ink without a contrasting border.
+const ACTIVE_EXTRA_WIDTH: f32 = 1.5;
+
 /// The derived wire appearance map for one snapshot, shared by `Rc` so a cache hit copies only a
 /// reference, never the project-wide map.
 pub(crate) type Appearances = Rc<std::collections::BTreeMap<String, Appearance>>;
@@ -362,6 +365,32 @@ fn paint_emphasized(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<
     paint_stroke(painter, rect, camera, points, Stroke::new(ink_width, ink_color));
 }
 
+/// Scale nominal net width with the drawing, retaining a subpixel visibility floor at overview
+/// zoom. A saved width is in hundredths of a point at the camera's 100% drawing scale.
+fn wire_width(camera: &Camera, appearance: Option<&Appearance>) -> f32 {
+    let nominal = appearance.and_then(|appearance| appearance.width_cp).map_or(theme::SCHEMATIC_SYMBOL_STROKE, |cp| f32::from(cp) / 100.0);
+    (nominal * camera.zoom()).max(0.75)
+}
+
+/// Paint active ink as one slightly wider solid stroke. Only a color matching a resolved
+/// background needs the contrasting visibility fallback used for ordinary custom-colored wires.
+fn paint_active(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    points: Vec<Point>,
+    color: Color32,
+    width: f32,
+    paper: pcbcraft_chrome::paper::Appearance,
+) {
+    let width = width + ACTIVE_EXTRA_WIDTH;
+    if matches_any_surface(color, paper) {
+        paint_emphasized(painter, rect, camera, points, color, width);
+    } else {
+        paint_stroked_route(painter, rect, camera, points, color, width);
+    }
+}
+
 /// Count the wire ends on each junction. One end is a free point, two read as one continuous
 /// route and three or more are drawn as a junction dot.
 pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, usize> {
@@ -379,10 +408,9 @@ pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64
 /// wire ends meet the route reads as continuous, so nothing is drawn; three or more get a filled
 /// junction dot.
 /// Local selection takes precedence over a counterpart highlight for the ink color; neither changes
-/// connectivity. A selected or highlighted wire gets the contrasting underlay from
-/// [`emphasis_strokes`] beneath its ink, so it stays distinguishable even when a net color matches
-/// the theme's selection accent and its drawn width is already the maximum. A plain wire whose saved
-/// color matches either resolved surface gets the same underlay, including when its route crosses
+/// connectivity. A selected or highlighted wire uses a slightly wider solid stroke, so even a
+/// maximum-width wire matching the active color retains a width cue without a bright outline.
+/// Ink matching either resolved surface gets a contrasting underlay, including when its route crosses
 /// the canvas/paper boundary (see [`matches_any_surface`]), so no portion disappears into the
 /// background in any paper mode.
 #[allow(clippy::too_many_arguments)]
@@ -427,14 +455,14 @@ pub(super) fn paint(
         } else {
             tokens.schematic_wire
         };
-        // A drawn width is a screen-space stroke, so it stays readable at every zoom level.
-        let width =
-            override_.and_then(|appearance| appearance.width_cp).map_or(theme::SCHEMATIC_SYMBOL_STROKE, |width_cp| f32::from(width_cp) / 100.0);
+        let width = wire_width(camera, override_);
         let route = pcbcraft_engine::wire::wire_path(wire, from, to);
         // A routed wire can cross the canvas/paper boundary; match against both resolved surfaces
         // so no portion can vanish into a same-coloured background.
         let matches_surface = matches_any_surface(color, paper);
-        if is_selected || is_highlighted || matches_surface {
+        if is_selected || is_highlighted {
+            paint_active(painter, rect, camera, route, color, width, paper);
+        } else if matches_surface {
             paint_emphasized(painter, rect, camera, route, color, width);
         } else {
             paint_stroked_route(painter, rect, camera, route, color, width);
@@ -504,12 +532,19 @@ impl LegTarget {
 
 /// Paint only the selected leg at its validated movement offset, including both axes for
 /// a detached piece. The rest keeps ordinary ink so Delete's scope is visible before use. The
-/// accent leg is a narrower stroke of the same color as a selected wire, so it gets the same
-/// contrasting underlay to stay visible when the wire's net color is also the accent.
-pub(super) fn paint_selected_leg(painter: &Painter, rect: Rect, camera: &Camera, leg: &LegTarget, offset: Point) {
+/// accent leg uses the wire's saved width plus the same solid selection cue as a whole wire.
+pub(super) fn paint_selected_leg(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    leg: &LegTarget,
+    offset: Point,
+    appearances: &Appearances,
+    paper: pcbcraft_chrome::paper::Appearance,
+) {
     let points =
         leg.route[leg.leg..=leg.leg + 1].iter().map(|point| Point { x_nm: point.x_nm + offset.x_nm, y_nm: point.y_nm + offset.y_nm }).collect();
-    paint_emphasized(painter, rect, camera, points, Tokens::get().accent, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
+    paint_active(painter, rect, camera, points, Tokens::get().accent, wire_width(camera, appearances.get(&leg.wire)), paper);
 }
 
 /// Find the wire leg nearest the pointer, within the wire hit radius, and the grid point on it

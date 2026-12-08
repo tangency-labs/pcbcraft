@@ -368,7 +368,10 @@ to finish, or press **Enter** or double-click to finish on empty space. **Esc** 
 right-click → **Cancel** discards the draft and exits drawing. Completing a wire clears
 its corners and keeps the tool ready for a new start; **Esc** returns to selection.
 Click a completed wire segment in selection mode to select it;
-only that segment turns blue, and **Delete** removes it. Drag a segment perpendicular to its
+only that segment turns blue, and **Delete** removes it. Selection and net highlights
+use solid ink with a small width increase. Saved net widths scale with zoom;
+a contrasting outline is reserved for custom colors matching the background.
+Drag a segment perpendicular to its
 direction to adjust alignment, or hover it and press **G**, then click to finish. Attached pins
 and junctions stay fixed while the adjoining legs adjust. **Esc** cancels the preview.
 Free endpoints, shared junctions and interior corners can be dragged without selecting

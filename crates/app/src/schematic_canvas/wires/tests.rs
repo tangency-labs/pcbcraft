@@ -271,20 +271,19 @@ fn assert_painted_width(h: &Harness<'_, PcbApp>, id: u64, route: &[Point], color
     );
 }
 
-/// A counterpart highlight gets the same contrasting underlay as a local selection. The ink keeps
-/// the highlight colour while the other pane keeps its accent-selected ink, so local selection
-/// still decides the colour when both states could apply to the same wire.
+/// Counterpart highlights use solid, slightly wider ink while local selection keeps its own color.
 #[test]
-fn highlight_paints_the_contrasting_cue_with_its_own_ink() {
+fn highlight_paints_a_solid_cue_with_its_own_ink() {
     let mut h = split_harness(false);
     h.run();
     let route = routes(&h)[0].clone();
     right_click_in(&mut h, 0, grid(8, 3));
     let tokens = pcbcraft_chrome::Tokens::get();
-    let [(halo_width, halo_color), (ink_width, ink_color)] =
-        super::emphasis_strokes(tokens.schematic_highlight, pcbcraft_chrome::theme::SCHEMATIC_SYMBOL_STROKE);
-    assert_painted_width(&h, 1, &route, ink_color, ink_width);
-    assert_painted_width(&h, 1, &route, halo_color, halo_width);
+    let camera = &view(&h, 1).camera;
+    let width = super::wire_width(camera, None) + super::ACTIVE_EXTRA_WIDTH;
+    assert_painted_width(&h, 1, &route, tokens.schematic_highlight, width);
+    let points: Vec<_> = route.iter().map(|point| camera.screen(*point, canvas(&h, 1))).collect();
+    assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
     assert_painted(&h, 0, &route[1..], tokens.accent);
 }
 
@@ -595,9 +594,8 @@ fn appearance_replay_shares_one_map_for_camera_and_drag_previews() {
     assert!(!Rc::ptr_eq(&changed, &committed));
 }
 
-/// The emphasis cue is a contrasting underlay wider than the ink, distinct from both the accent
-/// and the paper in either theme. It covers selected, hover/error and ordinary ink at the narrow
-/// and maximum screen-space widths.
+/// The fallback for ink matching its background and route previews retains a contrasting
+/// underlay in either theme, independently of the solid selection/highlight styling.
 #[test]
 fn emphasis_cue_contrasts_with_paper_and_ink_in_both_themes() {
     let ctx = egui::Context::default();
@@ -620,11 +618,10 @@ fn emphasis_cue_contrasts_with_paper_and_ink_in_both_themes() {
     pcbcraft_chrome::theme::apply(&ctx, true);
 }
 
-/// A whole-wire selection paints both the accent ink and its wider contrasting underlay on the
-/// wire's route. The net color equals the accent and the drawn width is the maximum, so this is the
-/// pathological case where color and width alone cannot show that the wire is selected.
+/// Selection remains visibly wider even when the saved net color already equals the accent and
+/// its nominal width is the maximum. No bright text-colored border is added.
 #[test]
-fn selected_wire_paints_the_contrasting_cue_under_its_ink() {
+fn selected_wire_paints_a_solid_width_cue_without_a_bright_border() {
     let mut h = styled_harness();
     let wire = h.state().session.project().unwrap().wires()[0].id();
     let project = h.state().session.project().unwrap();
@@ -633,10 +630,51 @@ fn selected_wire_paints_the_contrasting_cue_under_its_ink() {
     h.state_mut().select(pcbcraft_engine::selection::Selection::one_wire(wire));
     h.run();
     let tokens = pcbcraft_chrome::Tokens::get();
-    let [(halo_width, halo_color), (ink_width, ink_color)] =
-        super::emphasis_strokes(tokens.accent, pcbcraft_engine::nets::MAX_WIDTH_CP as f32 / 100.0);
-    assert!(painted_stroke(&h, &points, ink_width, ink_color), "accent ink on the styled selected wire");
-    assert!(painted_stroke(&h, &points, halo_width, halo_color), "selection cue under the styled selected wire");
+    let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
+    assert!(painted_stroke(&h, &points, width + super::ACTIVE_EXTRA_WIDTH, tokens.accent));
+    assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
+}
+
+/// A 300% net width grows with the drawing in selected and ordinary states, rather than staying
+/// a fixed number of screen pixels. Navigation and selection leave saved project data unchanged.
+#[test]
+fn saved_wire_width_scales_with_zoom_and_selection_has_no_white_outline() {
+    let mut h = styled_harness_with(egui::Color32::from_rgb(40, 180, 110));
+    let project = h.state().session.project().unwrap();
+    let wire = project.wires()[0].id();
+    let target = project.net_class_target_for_endpoint(project.sheet_target(), project.wires()[0].endpoints()[0]).unwrap().unwrap();
+    let revision = h.state().session.revision();
+    let width_cp = 3 * pcbcraft_engine::nets::DEFAULT_WIDTH_CP;
+    h.state_mut()
+        .run(pcbcraft_engine::nets::SET_APPEARANCE, &json!({"target":target,"appearance":{"width_cp":width_cp},"expected_revision":revision}));
+    let before = h.state().session.inspect()["project"].clone();
+    for mode in ["plain", "whole wire", "one segment"] {
+        let selected = mode != "plain";
+        h.state_mut().select(if selected {
+            pcbcraft_engine::selection::Selection::one_wire(wire.clone())
+        } else {
+            pcbcraft_engine::selection::Selection::default()
+        });
+        if mode == "one segment" {
+            let project = h.state().session.project().unwrap();
+            let route = project.wire_path(&project.wires()[0]);
+            let at = Point { x_nm: (route[0].x_nm + route[1].x_nm) / 2, y_nm: (route[0].y_nm + route[1].y_nm) / 2 };
+            let leg = super::LegTarget::at_model(project, &wire, at, h.state().session.revision()).unwrap();
+            h.state_mut().views.active.schematic.selected_leg = Some(leg);
+        }
+        for zoom in [0.5, 1.0, 2.0] {
+            h.state_mut().views.active.camera.set_zoom(zoom);
+            h.run();
+            let project = h.state().session.project().unwrap();
+            let points: Vec<_> = project.wire_path(&project.wires()[0]).iter().map(|point| screen(&h, *point)).collect();
+            let tokens = pcbcraft_chrome::Tokens::get();
+            let ink = if selected { tokens.accent } else { egui::Color32::from_rgb(40, 180, 110) };
+            let width = f32::from(width_cp) / 100.0 * zoom + if selected { super::ACTIVE_EXTRA_WIDTH } else { 0.0 };
+            assert!(painted_stroke(&h, &points, width, ink), "selected={selected}, zoom={zoom}, width={width}");
+            assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
+        }
+    }
+    assert_eq!(h.state().session.inspect()["project"], before);
 }
 
 /// Assert both the saved ink and its wider contrasting underlay were painted on the unselected
@@ -645,7 +683,8 @@ fn assert_matching_wire_has_cue(h: &Harness<'_, PcbApp>, color: egui::Color32, m
     let project = h.state().session.project().unwrap();
     let route = project.wire_path(&project.wires()[0]);
     let points: Vec<_> = route.iter().map(|point| screen(h, *point)).collect();
-    let [(halo_width, halo_color), (ink_width, ink_color)] = super::emphasis_strokes(color, pcbcraft_engine::nets::MAX_WIDTH_CP as f32 / 100.0);
+    let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
+    let [(halo_width, halo_color), (ink_width, ink_color)] = super::emphasis_strokes(color, width);
     assert!(painted_stroke(h, &points, ink_width, ink_color), "{mode}: matching ink on the unselected wire");
     assert!(painted_stroke(h, &points, halo_width, halo_color), "{mode}: contrasting cue under the unselected wire");
 }
@@ -700,7 +739,7 @@ fn wire_crossing_canvas_and_matching_custom_paper_keeps_a_cue() {
     assert_eq!(super::super::surface_at(project, midpoint, paper), paper.canvas);
     assert_eq!(super::super::surface_at(project, *to, paper), color);
     let points: Vec<_> = route.iter().map(|point| screen(&h, *point)).collect();
-    let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0;
+    let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
     assert!(painted_stroke(&h, &points, width, color));
     assert!(painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, egui::Color32::WHITE));
 }
