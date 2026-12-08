@@ -197,6 +197,10 @@ pub struct Preferences {
     /// Check for stable releases at startup and periodically in official desktop packages.
     #[cfg(not(target_arch = "wasm32"))]
     pub check_updates_automatically: bool,
+    /// Show the smoothed frame-rate overlay in the bottom-right corner of the main workspace.
+    pub show_frame_rate: bool,
+    /// Expand the frame-time graph, histogram and renderer info above the frame-rate readout.
+    pub frame_rate_details: bool,
 }
 
 impl Default for Preferences {
@@ -231,6 +235,8 @@ impl Default for Preferences {
             save_to_project_minutes: 0,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: true,
+            show_frame_rate: false,
+            frame_rate_details: false,
         }
     }
 }
@@ -766,6 +772,8 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
             preferences.panel_placement = defaults.panel_placement;
+            preferences.show_frame_rate = defaults.show_frame_rate;
+            preferences.frame_rate_details = defaults.frame_rate_details;
         }
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
@@ -958,6 +966,20 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
         });
         settings::hint(ui, "System follows your desktop or browser language.");
     });
+    settings::section(ui, "Performance", |ui| {
+        settings::row_with_keywords(ui, "Show frame rate", &["fps", "frame rate", "performance", "counter"], |ui| {
+            let response = settings::checkbox(ui, "Enabled", "Show frame rate", &mut preferences.show_frame_rate);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:show_frame_rate");
+        });
+        settings::hint(ui, "Shows frames per second in the bottom-right corner.");
+        settings::row_with_keywords(ui, "Frame rate details", &["fps", "frame rate", "performance", "counter"], |ui| {
+            ui.add_enabled_ui(preferences.show_frame_rate, |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Frame rate details", &mut preferences.frame_rate_details);
+                pcbcraft_chrome::automation::publish(ui, &response, "prefs:frame_rate_details");
+            });
+        });
+        settings::hint(ui, "Adds a frame-time graph, histogram and renderer info. Click the frame rate readout to show or hide it.");
+    });
 }
 
 /// Preview the percentage in the slider during a pointer drag and apply it on release.
@@ -1144,6 +1166,8 @@ mod tests {
             save_to_project_minutes: 1,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: false,
+            show_frame_rate: true,
+            frame_rate_details: true,
         };
         for style in [grid::Style::Off, grid::Style::Dots, grid::Style::Lines] {
             let preferences = Preferences { board_grid_style: style, ..preferences.clone() };
@@ -1530,6 +1554,8 @@ mod tests {
             save_to_project_minutes: 10,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: false,
+            show_frame_rate: true,
+            frame_rate_details: true,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let (expected_autosave, expected_save_to_project) = {
@@ -1592,5 +1618,22 @@ mod tests {
         assert_eq!(Preferences::parse(r#"{"language":"x-he"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"language":"unknown-lang"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"theme":"Light","language":123}"#), Preferences::default());
+    }
+
+    /// Older settings default both frame-rate toggles off, round trips preserve enabled flags,
+    /// and Appearance Defaults resets both without touching other pages.
+    #[test]
+    fn frame_rate_preferences_default_off_round_trip_and_reset_with_appearance() {
+        let legacy = Preferences::parse(r#"{"theme":"Light"}"#);
+        assert!(!legacy.show_frame_rate && !legacy.frame_rate_details);
+
+        let enabled = Preferences { show_frame_rate: true, frame_rate_details: true, ..Preferences::default() };
+        let restored = Preferences::parse(&enabled.to_text());
+        assert!(restored.show_frame_rate && restored.frame_rate_details);
+
+        let mut reset = Preferences { auto_heal_wires: false, ..enabled };
+        restore_page_defaults(&mut reset, APPEARANCE);
+        assert!(!reset.show_frame_rate && !reset.frame_rate_details);
+        assert!(!reset.auto_heal_wires);
     }
 }
