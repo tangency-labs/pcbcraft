@@ -90,7 +90,14 @@ pub fn tool_definitions() -> Vec<Value> {
             &["source", "expected_revision"],
             Effect::ReadOnly,
         ),
-        tool("inspect_project", "Inspect the project", "The open project and whether undo and redo can run.", json!({}), &[], Effect::ReadOnly),
+        tool(
+            "inspect_project",
+            "Inspect the project",
+            "The open project and whether undo and redo can run. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`.",
+            json!({"board_view": {"type": "string", "enum": pcbcraft_engine::board::projection::BoardProjection::NAMES, "default": "compatibility"}}),
+            &[],
+            Effect::ReadOnly,
+        ),
         tool(
             "inspect_editor",
             "Inspect the editor",
@@ -448,7 +455,7 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut record
             let (method, params) = match name {
                 "cross_probe" => ("project.cross_probe", args.clone()),
                 "resolve_counterparts" => ("project.resolve_counterparts", args.clone()),
-                "inspect_project" => ("project.inspect", json!({})),
+                "inspect_project" => ("project.inspect", args.clone()),
                 _ => ("editor.inspect", json!({})),
             };
             let result = on_backend(backend, recorder, |backend| backend.call(method, params));
