@@ -161,10 +161,13 @@ emitting incomplete or shorted labels. Pads and poured copper zones keep their
 authored intended `.N` attributes, and outer-layer pads keep their `.P` pin
 attributes.
 
-Copper export with poured zones requires current arc-aware zone fills: stale,
-removed, pending or failed pours refuse before writing files, while recipes
-that omit copper layers still export their selected outputs. Boards with saved
-teardrop intents remain refused for copper export. Export does not run DRC.
+Copper export with poured zones requires current arc-aware zone fills. If a
+fill is pending, `pcb.export_fabrication` calculates it in memory in a
+read-only session. Edit sessions and archive export require the fill to be
+ready before exporting. Removed or failed fills prevent copper export, and
+recipes without copper layers can still export their selected outputs. Boards
+with saved teardrop intents remain refused for copper export. Export does not
+run DRC.
 
 Manufacturing review reads the same native Gerber arcs and approximates each
 arc with display chords only, charging every chord against the viewer's shared
