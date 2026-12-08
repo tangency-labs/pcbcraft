@@ -136,6 +136,8 @@ enum ParamKind {
     PlacementDirection,
     Relation(board::relations::commands::Parameter),
     PartTerminal,
+    /// A bounded list of pin or wire-end no-connect targets for one bulk edit.
+    NoConnectTargets,
     LogicalPartTerminal,
     PinFunction,
     Flag,
@@ -399,6 +401,7 @@ impl ParamKind {
                 json!({"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false})
             }
             Self::PinFunction => json!({"type":["string","null"],"minLength":1,"maxLength":pin_functions::MAX_NAME}),
+            Self::NoConnectTargets => json!({"type":"array","minItems":1,"maxItems":no_connect::MAX_MARKERS,"items":Self::PartTerminal.schema()}),
             Self::PartTerminal => {
                 json!({"oneOf":[{"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false},{"type":"object","properties":{"junction":{"type":"string","pattern":"^junction-[1-9][0-9]*$"}},"required":["junction"],"additionalProperties":false}]})
             }
@@ -744,6 +747,16 @@ impl ParamKind {
                     Ok(())
                 } else {
                     Err("must be a boolean")
+                }
+            }
+            // Each item is parsed by the command, so a refusal can name the offending index.
+            Self::NoConnectTargets => {
+                if value.as_array().is_some_and(|targets| (1..=no_connect::MAX_MARKERS).contains(&targets.len())) {
+                    Ok(())
+                } else {
+                    // The count is no_connect::MAX_MARKERS; the assertion below keeps the text in step.
+                    const _: () = assert!(no_connect::MAX_MARKERS == 4096);
+                    Err("must list 1 to 4096 pin or wire-end targets")
                 }
             }
             Self::PartTerminal => {
@@ -1402,14 +1415,16 @@ pub struct Command {
 impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
+    /// `schematic.set_no_connect` publishes a top-level `oneOf` so exactly one of `target` and
+    /// `targets` is given, the same rule its handler enforces.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
     }
 
     /// Build a closed parameter schema directly from typed entries. Nested review
     /// intents omit the outer revision, but use the same native parameter declarations.
-    /// A few commands add cross-parameter rules: `schematic.split_sheet` pairs its coordinates,
-    /// `pcb.reshape_tracks` ties its override flags to highlight mode, and
+    /// Cross-parameter rules that a `Param` list cannot express (`dependentRequired`, `allOf`,
+    /// `if`/`then`, a top-level `oneOf` of exclusive forms) are added here by command ID.
     /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
     /// `target` (and optional `from`/`to`).
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
@@ -1433,6 +1448,9 @@ impl Command {
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
+        }
+        if self.id == no_connect::SET {
+            schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
         }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
@@ -1670,14 +1688,20 @@ const CATALOG: &[Command] = &[
     Command {
         id: no_connect::SET,
         title: "Set No Connect",
-        summary: "Set/remove intentional disconnection on a logical pin or dangling wire end. Wiring remains unchanged; placed marks block new wires, while existing incompatible connections remain checkable conflicts. Undoable.",
+        summary: "Set/remove intentional disconnection on logical pins or dangling wire ends. Give exactly one of target or targets; a targets list is all or nothing, one revision and one undo step, and a refusal names the offending targets[index]. Targets already in the requested state, including repeats and marked pins whose appearance or type has since changed, are left unchanged. Wiring remains unchanged; placed marks block new wires, while existing incompatible connections remain checkable conflicts. Undoable.",
         params: &[
             EXPECTED_REVISION,
             Param {
                 name: "target",
                 kind: ParamKind::PartTerminal,
-                required: true,
-                summary: "Logical {part, terminal} address or {junction} wire-end identity",
+                required: false,
+                summary: "Logical {part, terminal} address or {junction} wire-end identity; omit when giving targets",
+            },
+            Param {
+                name: "targets",
+                kind: ParamKind::NoConnectTargets,
+                required: false,
+                summary: "List of {part, terminal} or {junction} targets, all set to the same marked state in one undo step; omit when giving target",
             },
             Param {
                 name: "marked",
@@ -2234,7 +2258,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: DRAW_WIRE,
         title: "Draw Wire",
-        summary: "Draw an orthogonal wire with explicit endpoint identities and bends. One undoable edit.",
+        summary: "Draw an orthogonal wire with explicit endpoint identities and bends. One undoable edit. The reply's wire_changes lists created wire IDs, split wires with the IDs that replaced them, and changed or removed wire IDs on that sheet.",
         params: &[
             Param {
                 required: true,
@@ -4983,6 +5007,9 @@ pub struct Session {
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
     observer: Option<Arc<dyn edits::EditObserver>>,
+    /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
+    /// the same command; never part of a document or history snapshot.
+    wire_lineage: Option<wire::Lineage>,
 }
 
 impl Default for Session {
@@ -5008,6 +5035,7 @@ impl Default for Session {
             erc: None,
             defer_net_reconciliation: false,
             observer: None,
+            wire_lineage: None,
         }
     }
 }
@@ -5511,8 +5539,8 @@ impl Session {
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
     /// add bounded `dragged_tracks` and `courtyard_overlaps` reports to it, and their dry runs
-    /// answer the revision and those reports alone; creating board commands add the IDs they
-    /// created. Circular
+    /// answer the revision and those reports alone. Wire drawing adds `wire_changes` (see
+    /// [`wire::WireChanges`]), and creating board commands add the IDs they created. Circular
     /// record replacement and track merging return their full authored diff. `pcb.transform_arc_tracks`
     /// returns `arc_tracks.before` and `arc_tracks.after`; a dry run returns that diff without publishing an edit.
     /// Library queries return catalog data and board-update preview returns its bounded
@@ -5790,6 +5818,9 @@ impl Session {
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()));
         }
+        if id == DRAW_WIRE {
+            return self.draw_wire_with_changes(params, true);
+        }
         if returns_created_ids(id) {
             let created = self.create_with_ids(id, params)?;
             let mut result = self.inspect();
@@ -5828,10 +5859,14 @@ impl Session {
     /// clients that asked for none. Creating a differential pair returns the stored record in
     /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks` and
     /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`, and a footprint-move
-    /// dry run adds `"dry_run": true`. Creating board commands include the identities they
-    /// created (see [`Self::create_with_ids`]). Every other command returns the revision from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Creating board
+    /// commands include the identities they created (see [`Self::create_with_ids`]). Every other
+    /// command returns the revision from [`Self::apply`]. Scope and stale-revision refusals come
+    /// first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == DRAW_WIRE {
+            return self.draw_wire_with_changes(params, false);
+        }
         if id == nets::CREATE_PAIR && params["dry_run"].as_bool() != Some(true) {
             let revision = self.apply(id, params)?;
             return Ok(json!({"revision":revision,"pair":self.created_pair_reply(params)?}));
