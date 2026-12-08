@@ -45,6 +45,9 @@ pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_DOCUMENTS: usize = 4096;
 /// The sole project entry-point version emitted by the native writer.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/68";
+/// The current vocabulary plus registered project assembly variants. Written only when a variant
+/// exists, so projects without variants keep project/68 and their bytes.
+pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -174,7 +177,7 @@ pub fn document_format(bytes: &[u8]) -> Option<String> {
 /// are the caller's responsibility.
 pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
-    has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
+    has_format(ENTRY_POINT, project_write_format(snapshot))
         && snapshot.board_document_path().is_none_or(|path| {
             let format = board_write_format(&snapshot.board, || {
                 let mut placements = BoardPlacementFormat::default();
@@ -190,6 +193,16 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
             let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()));
             has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
         })
+}
+
+/// Select the entry-point writer generation: project/69 only while a variant exists.
+fn project_write_format(project: &Project) -> &'static str {
+    if project.assembly_variants().is_empty() { CURRENT_PROJECT_FORMAT } else { VARIANT_PROJECT_FORMAT }
+}
+
+/// The registered document of one variant, in the project's `variants` folder.
+fn variant_path(id: Uuid) -> String {
+    format!("variants/{id}.json")
 }
 
 /// Select the sheet writer generation from the presence of an authored parent-pin position.
@@ -231,6 +244,8 @@ struct ProjectDocument {
     assembly_profiles: Option<crate::board::assembly_profile::Catalog>,
     #[serde(default, deserialize_with = "crate::board::output_recipe::stored_recipes")]
     output_recipes: Option<Vec<crate::board::output_recipe::Recipe>>,
+    #[serde(default, deserialize_with = "present")]
+    assembly_variants: Option<Vec<Uuid>>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
 }
@@ -276,7 +291,8 @@ impl ProjectDocument {
             | PRE_APPEARANCE_PROJECT_FORMAT
             | LEGACY_APPEARANCE_PROJECT_FORMAT
             | PRE_INTENT_PROJECT_FORMAT
-            | CURRENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CURRENT_PROJECT_FORMAT
+            | VARIANT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -491,6 +507,7 @@ pub fn is_document_path(path: &str) -> bool {
     if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH)
         || layout::is_board_path(path)
         || layout::is_instances_path(path)
+        || layout::is_variant_path(path)
         || super::assets::is_asset_path(path)
     {
         return true;
@@ -552,6 +569,26 @@ pub fn is_document_path(path: &str) -> bool {
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
+    // Project/69 is the current vocabulary plus a required, nonempty variant registry.
+    let variant_ids = match (project.format == VARIANT_PROJECT_FORMAT, project.assembly_variants.take()) {
+        (true, Some(ids)) if !ids.is_empty() => {
+            // Bound the registry before any variant document is decoded for it.
+            if ids.len() > crate::board::assembly::variants::MAX_VARIANTS || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(format!(
+                    "{ENTRY_POINT}: assembly_variants lists at most {} distinct IDs in ascending order.",
+                    crate::board::assembly::variants::MAX_VARIANTS
+                ));
+            }
+            project.format = CURRENT_PROJECT_FORMAT.into();
+            ids
+        }
+        (false, None) => Vec::new(),
+        _ => {
+            return Err(format!(
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+            ));
+        }
+    };
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
@@ -815,6 +852,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !lifecycle.is_empty() {
         used.insert(LIFECYCLE_PATH.to_owned());
     }
+    let mut assembly_variants = Vec::with_capacity(variant_ids.len());
+    for id in variant_ids {
+        let path = variant_path(id);
+        let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing assembly variant document"))?;
+        refuse_newer_tag(&path, bytes, crate::board::assembly::variants::FORMAT)?;
+        let variant = crate::board::assembly::variants::Variant::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
+        if variant.id != id {
+            return Err(format!("{path}: variant identity does not match {ENTRY_POINT}"));
+        }
+        assembly_variants.push(variant);
+        used.insert(path);
+    }
+    crate::board::assembly::variants::validate(&assembly_variants).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     let instance_records = if occurrences {
         match (project_instances_path(&documents[ENTRY_POINT])?, project.schematic_instances.clone()) {
             (Some(path), None) => {
@@ -1086,6 +1136,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
         prefer_compact_part_groups: compact_part_groups,
@@ -1927,6 +1978,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.parameters = Arc::new(project_parameters);
     project_data.assembly_profiles = Arc::new(profile_catalog);
     project_data.output_recipes = Arc::new(output_recipes);
+    project_data.assembly_variants = Arc::new(assembly_variants);
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
     }
@@ -2070,7 +2122,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = CURRENT_PROJECT_FORMAT;
+    const NEWEST: &'static str = VARIANT_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2563,7 +2615,12 @@ impl DocumentsEncoder {
                     if !p.lifecycle.is_empty() {
                         self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
                     }
-                    write!(self.bytes, "{{\n  \"format\": \"{CURRENT_PROJECT_FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
+                    crate::board::assembly::variants::validate(p.assembly_variants())?;
+                    for variant in p.assembly_variants() {
+                        self.documents.insert(variant_path(variant.id), variant.encode()?);
+                    }
+                    let format = project_write_format(p);
+                    write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
                     writeln!(self.bytes, "  \"numeric_id_high_water\": {high_water},").map_err(|e| e.to_string())?;
@@ -2620,6 +2677,10 @@ impl DocumentsEncoder {
                             record(&mut self.bytes, &mut first, recipe)?;
                         }
                         self.bytes.extend_from_slice(b"\n  ],\n");
+                    }
+                    if !p.assembly_variants().is_empty() {
+                        let ids: Vec<_> = p.assembly_variants().iter().map(|variant| variant.id).collect();
+                        writeln!(self.bytes, "  \"assembly_variants\": {},", json(&ids)?).map_err(|e| e.to_string())?;
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;

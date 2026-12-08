@@ -3,8 +3,9 @@
 **Status: proposed contract, partly implemented.** The engine reads, validates
 and canonically writes `pcbcraft-model/1` records, and native library folders and
 bundles load them from `models/*.json` as their own item kind (`model` in
-`library.search`). Nothing reads geometry bytes yet, and no part binding, project
-pin, panel or saved project uses a model record. This page settles the
+`library.search`). Part packages bind them in `pcbcraft-part/7`, set in the
+part form with an alignment or as no body. Nothing reads geometry bytes yet, and
+no project pin, panel or saved project uses a model record. This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge
@@ -105,8 +106,8 @@ A model binds to a **package variant** of a part definition, not to the part as 
 whole and not to a footprint: one footprint serves many parts with different
 bodies, and one part can have several packages. The proposed `pcbcraft-part/7`
 adds an optional `model` field to each `packages.<variant>` record in
-[format 6](../libraries/part-schema.md#formats-and-implementation). The new
-part schema and codec arrive with the implementation slice.
+[format 6](../libraries/part-schema.md#formats-and-implementation). Its schema is
+[part-v7.schema.json](../schemas/part-v7.schema.json).
 
 Format 7 preserves format 6's descriptive metadata, optional terminal ratings,
 and [optional drawings](../libraries/part-schema.md#optional-drawings-and-compatibility).
@@ -114,6 +115,9 @@ A footprint-only part can carry a model binding with no `symbol` and an empty
 `mapping` on each package. When `terminal_ratings` is present, it must be
 nonempty and refer to terminals on the exact symbol under the existing rules.
 
+- **Writers today.** Format 6 is still current. A draft uses format 7 while a
+  package has a binding, including `no_body`, and returns to format 6 when the
+  last binding is removed. The rules below apply once format 7 becomes current.
 - **Writers.** Once format 7 is current, new generic part drafts and published
   revisions use it whether or not they contain a model binding, supply ranges,
   or descriptive metadata. Removing the last binding omits its `model` field.
@@ -128,7 +132,6 @@ nonempty and refer to terminals on the exact symbol under the existing rules.
   "kind": "library",
   "definition": { "library": "basic-components", "id": "sot-23", "revision": 1 },
   "alignment": {
-    "offset": { "x_nm": 0, "y_nm": 0, "z_nm": 0 },
     "rotation_mdeg": { "x": 0, "y": 0, "z": 90000 }
   }
 }
@@ -151,7 +154,9 @@ nonempty and refer to terminals on the exact symbol under the existing rules.
   Projects adopt it explicitly, as for any part revision.
 - **Part form.** The binding fills the model slot that
   [#309](https://github.com/tangency-labs/pcbcraft/issues/309) reserves on each
-  package row.
+  package row, under Package details. Publication requires the bound record to
+  be loaded. A binding whose record later goes missing is kept as authored, for
+  the `record_missing` state to report.
 
 A per-manufacturer-part override (the same footprint with a different body for
 each MPN) and models for symbol-only instances with a directly assigned footprint
@@ -365,7 +370,7 @@ height stands in for a missing model in a mechanical output.
 3. Project pinning, link and embed, `pcbcraft-container/4` manifest assets and hash checks.
 4. Binding authoring end to end: the `pcbcraft-part/7` codec and the package
    model control, so a binding can be set, saved and reopened. Parts without a
-   binding keep saving as format 6.
+   binding keep saving as format 6 (implemented).
 5. Model import through a shared command.
 
 The 3D view, STEP export and `board/1` follow from these.

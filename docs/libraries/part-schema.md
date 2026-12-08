@@ -27,6 +27,7 @@ while **Edit copy** authors a separate library definition.
 
 | Record | Format | Machine-readable schema |
 | --- | --- | --- |
+| Generic part definition with a package 3D model binding | `pcbcraft-part/7` | [part-v7.schema.json](../schemas/part-v7.schema.json) |
 | Current generic part definition | `pcbcraft-part/6` | [part-v6.schema.json](../schemas/part-v6.schema.json) |
 | Historical part definition with descriptive metadata, with or without device supply ranges | `pcbcraft-part/5` | [part-v5.schema.json](../schemas/part-v5.schema.json) |
 | Historical part definition with device supply ranges only | `pcbcraft-part/4` | [part-v4.schema.json](../schemas/part-v4.schema.json) |
@@ -85,7 +86,11 @@ command does not provide that path. Library validity does not imply availability
 in every placement surface.
 
 New generic part drafts and published revisions use `pcbcraft-part/6`, including
-after a symbol, rating or descriptive field is removed. Historical definitions
+after a symbol, rating or descriptive field is removed. While a package has a
+[3D model binding](../design/3d-model-records.md#binding-to-a-package-variant),
+including an explicit `no_body`, the draft uses `pcbcraft-part/7` instead;
+removing the last binding returns it to format 6. Older formats refuse a
+`model` field rather than dropping it. Historical definitions
 remain readable, and existing published and project-pinned revisions retain
 their original format and exact dependency addresses. Manufacturer parts have
 their own schema.
@@ -411,6 +416,39 @@ and report incompatibility; they never silently pick an alternate. The part
 properties form exposes both requirements and manufacturer specifications.
 Editing the ordinary Value of a categorized native instance normalizes its
 explicit primary quantity, while symbol-only instances retain free text.
+
+### Library data in instance fields
+
+Placement and manufacturer changes copy the pinned records into the instance's
+[component fields](../formats/native-project-storage.md#component-fields-and-text-appearance),
+in the same transaction and undo step:
+
+| Instance field | Source |
+| --- | --- |
+| Manufacturer | the orderable's `manufacturer` |
+| Manufacturer part number | its `mpn` |
+| Datasheet | its `datasheet`, when present |
+| Description | the `text` specification whose category field is named "Description" (any case) and whose specification ID sorts first as text, else the generic part's `description` |
+| Custom field named after the category field | each other `text` or `choice` specification |
+
+A generic placement without an orderable fills only Description. Quantity,
+integer and Boolean specifications stay requirements and are not copied. A
+custom field with the same name, ignoring case, is reused and keeps its saved
+sheet appearance. A newly created field has none, so it stays hidden on the
+sheet until shown.
+
+`part.set_selection` fills fields only when the orderable changes, so package
+and requirement edits never bring back a removed field. A field follows the new
+record only while it is absent, empty or still holds the value the previous
+record supplied; the previous value is computed from the previously pinned
+records, with no extra saved state. Text that differs from the previous
+record's value stays, so a typed value equal to it still follows the record. A field the new
+record no longer supplies is removed, with its sheet appearance, only while it
+still holds the previous value; clearing the orderable works the same way.
+Fields are removed before new ones are added, so a swap fits the 64-field limit
+when the net count does. A value or name that would break field validation (length, control characters, a
+duplicate name or the 64-field limit) is skipped without refusing the edit.
+Projects saved before this behaviour are not changed when opened.
 
 ## Source organization and versioning
 

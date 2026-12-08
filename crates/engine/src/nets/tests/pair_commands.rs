@@ -831,3 +831,35 @@ fn pair_on_provisional_branch_flags_needs_review_on_resolve_ambiguity() {
     apply(&mut session, "edit.redo", json!({}));
     assert!(matches!(&session.project().unwrap().differential_pairs()[0].state, PairState::NeedsReview { reason } if reason.contains("resolved")));
 }
+
+/// Creating a pair answers with the stored record in the inspection shape, including when the
+/// caller asked for no project inspection, through the synchronous and prepared/live paths.
+#[test]
+fn create_pair_replies_with_the_stored_record_without_inspection() {
+    for board in [false, true] {
+        let (mut session, [p, n, _]) = pair_fixture(board);
+        let pair = new_pair_id().unwrap();
+        let params = json!({"pair":pair,"name":"Data","positive":p,"negative":n,"expected_revision":session.revision()});
+        let reply = session.execute_without_inspection(CREATE_PAIR, &params).unwrap();
+        assert_created_record(&session, &reply, pair, p, n);
+        apply(&mut session, "edit.undo", json!({}));
+
+        let params = json!({"pair":pair,"name":"Data","positive":p,"negative":n,"expected_revision":session.revision()});
+        let mut job = session.prepare_pair_edit(CREATE_PAIR, &params).unwrap();
+        while !job.step(256) {}
+        let prepared = job.take_result().unwrap().expect("prepared pair");
+        let reply = session.complete_pair_edit(prepared, false).unwrap();
+        assert_created_record(&session, &reply, pair, p, n);
+    }
+}
+
+/// The reply's `pair` equals the record inspection reports, with no extra review state.
+fn assert_created_record(session: &Session, reply: &Value, pair: Uuid, positive: Uuid, negative: Uuid) {
+    assert_eq!(reply["revision"], json!(session.revision()));
+    let inspected = session.project().unwrap().inspect_net_registry().unwrap();
+    assert_eq!(reply["pair"], inspected["pairs"][0], "the reply uses the inspection shape");
+    assert_eq!(reply["pair"]["id"], json!(pair));
+    assert_eq!(reply["pair"]["name"], json!("Data"));
+    assert_eq!((reply["pair"]["positive"].clone(), reply["pair"]["negative"].clone()), (json!(positive), json!(negative)));
+    assert!(reply["pair"].get("state").is_none(), "an active pair omits review state");
+}

@@ -5,6 +5,7 @@ use crate::{
     CommandError, Project,
     board::{
         self,
+        arc::ArcTrack,
         geometry::Contour,
         pair_index::{PairIndex, Search},
         track::{self, Track, Via},
@@ -24,6 +25,7 @@ pub(crate) enum Key {
     Land(String, String),
     Track(Uuid),
     Via(Uuid),
+    Arc(Uuid),
 }
 
 /// Precomputed final copper contacts (including direct pad-to-pad contacts) from a budgeted
@@ -117,6 +119,7 @@ struct Copper<'a> {
     lands: Cow<'a, [track::Land]>,
     tracks: &'a [Track],
     vias: &'a [Via],
+    arcs: &'a [ArcTrack],
     local: &'a board::local_nets::LocalNets,
     land_nodes: Vec<LandNode>,
     via_nodes: Vec<ViaNode<'a>>,
@@ -136,7 +139,7 @@ impl<'a> Copper<'a> {
             Some(lands) => Cow::Borrowed(lands),
             None => Cow::Owned(track::lands(view)),
         };
-        let (tracks, vias) = (view.tracks(), view.vias());
+        let (tracks, vias, arcs) = (view.tracks(), view.vias(), view.arc_tracks());
         let memberships = project.board_intent_memberships();
         // Only lands and vias are allocated here; a track's board-local net is read by ID on demand.
         let net = board::via_nets::node_membership(project, &lands, &[], vias, &memberships);
@@ -182,27 +185,33 @@ impl<'a> Copper<'a> {
                 binding: Binding::Via { state, target: (state == "active").then_some(via.net_assignment).flatten() },
             });
         }
-        Some(Self { lands, tracks, vias, local: &project.board.local_nets, land_nodes, via_nodes, land_index, via_index, memberships })
+        Some(Self { lands, tracks, vias, arcs, local: &project.board.local_nets, land_nodes, via_nodes, land_index, via_index, memberships })
     }
 
     /// Return the intrinsic net membership for a graph index, matching native copper checks:
-    /// pad or via intent, and for tracks only a board-local net assigned to the track ID.
+    /// pad or via intent, and for tracks or circular arcs only a board-local net assigned to the ID.
     fn node_net(&self, index: usize) -> Option<usize> {
-        if index < self.lands.len() {
+        let n_lands = self.lands.len();
+        let n_tracks = self.tracks.len();
+        let n_vias = self.vias.len();
+        if index < n_lands {
             self.land_nodes[index].net
-        } else if index < self.lands.len() + self.tracks.len() {
-            self.local.copper(self.tracks[index - self.lands.len()].id)
+        } else if index < n_lands + n_tracks {
+            self.local.copper(self.tracks[index - n_lands].id)
+        } else if index < n_lands + n_tracks + n_vias {
+            self.via_nodes[index - n_lands - n_tracks].net
         } else {
-            self.via_nodes[index - self.lands.len() - self.tracks.len()].net
+            self.local.copper(self.arcs[index - n_lands - n_tracks - n_vias].id)
         }
     }
 
     /// Compare the partition on the same local land/via nodes, not net names, ordinal changes or
-    /// remote peers. Tracks have a fixed binding, and a board-local track net stays with the track
-    /// ID; new tracks are already marked physically changed before this check runs.
+    /// remote peers. Tracks and arcs have a fixed binding, and board-local copper nets stay with
+    /// their ID; new tracks and arcs are already marked physically changed before this check runs.
     fn electrical_changed(&self, before: &Self, group: &[usize]) -> bool {
         let n_lands = self.lands.len();
         let n_tracks = self.tracks.len();
+        let n_vias = self.vias.len();
         let mut old_to_new = BTreeMap::new();
         let mut new_to_old = BTreeMap::new();
         group.iter().any(|&i| {
@@ -212,10 +221,12 @@ impl<'a> Copper<'a> {
                 (&old.binding, old.net, &after.binding, after.net)
             } else if i < n_lands + n_tracks {
                 return false;
-            } else {
+            } else if i < n_lands + n_tracks + n_vias {
                 let after = &self.via_nodes[i - n_lands - n_tracks];
                 let Some(old) = before.via_index.get(&after.via.id).map(|&j| &before.via_nodes[j]) else { return true };
                 (&old.binding, old.net, &after.binding, after.net)
+            } else {
+                return false;
             };
             old_binding != after_binding
                 || match (old_net, after_net) {
@@ -306,6 +317,84 @@ fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, boo
     (changed, vanished, any_changed)
 }
 
+/// Return whether two revisions of the same circular arc occupy identical copper geometry and layer.
+/// Reversed endpoints with a flipped sweep direction match only when both endpoints lie on the exact
+/// same circle (equal nonzero squared radii from `center`), because `ArcGeometry::from_track` derives
+/// the circle radius strictly from `(center, start)`.
+fn same_arc_geometry(a: &ArcTrack, b: &ArcTrack) -> bool {
+    a.layer == b.layer
+        && a.width_nm == b.width_nm
+        && a.center == b.center
+        && ((a.start == b.start && a.end == b.end && a.direction == b.direction)
+            || (a.start == b.end
+                && a.end == b.start
+                && a.direction == b.direction.flipped()
+                && matches!((a.radius_squared_nm2(), b.radius_squared_nm2()), (Ok(ra), Ok(rb)) if ra > 0 && ra == rb)))
+}
+
+/// Diff two circular-arc tables by `ArcTrack::id` in linear time when sorted, with a HashMap fallback.
+fn diff_arcs(before: &[ArcTrack], after: &[ArcTrack]) -> (Vec<bool>, Vec<usize>, bool) {
+    let mut changed = vec![false; after.len()];
+    let mut vanished = Vec::new();
+    let mut any_changed = false;
+    let sorted = |arcs: &[ArcTrack]| arcs.windows(2).all(|pair| pair[0].id < pair[1].id);
+    if sorted(before) && sorted(after) {
+        let (mut bi, mut ai) = (0, 0);
+        while bi < before.len() && ai < after.len() {
+            match before[bi].id.cmp(&after[ai].id) {
+                std::cmp::Ordering::Equal => {
+                    if !same_arc_geometry(&before[bi], &after[ai]) {
+                        changed[ai] = true;
+                        any_changed = true;
+                        vanished.push(bi);
+                    }
+                    bi += 1;
+                    ai += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    vanished.push(bi);
+                    bi += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    changed[ai] = true;
+                    any_changed = true;
+                    ai += 1;
+                }
+            }
+        }
+        vanished.extend(bi..before.len());
+        for flag in &mut changed[ai..] {
+            *flag = true;
+            any_changed = true;
+        }
+    } else {
+        let before_index: HashMap<Uuid, usize> = before.iter().enumerate().map(|(i, arc)| (arc.id, i)).collect();
+        let mut seen = vec![false; before.len()];
+        for (ai, arc) in after.iter().enumerate() {
+            match before_index.get(&arc.id) {
+                Some(&bi) => {
+                    seen[bi] = true;
+                    if !same_arc_geometry(&before[bi], arc) {
+                        changed[ai] = true;
+                        any_changed = true;
+                        vanished.push(bi);
+                    }
+                }
+                None => {
+                    changed[ai] = true;
+                    any_changed = true;
+                }
+            }
+        }
+        for (bi, present) in seen.into_iter().enumerate() {
+            if !present {
+                vanished.push(bi);
+            }
+        }
+    }
+    (changed, vanished, any_changed)
+}
+
 /// Refuse a short only on a final changed island containing the land of a relation-named body.
 /// Reuses precomputed final contacts (including direct pad contacts) from a budgeted
 /// `CopperEditJob` when supplied so neither the worker nor commit rebuilds full-board islands.
@@ -342,6 +431,7 @@ pub(super) fn check_with(
         })
         .collect();
     let (track_changed, vanished_tracks, any_track_changed) = diff_tracks(before.tracks, after.tracks);
+    let (arc_changed, vanished_arcs, any_arc_changed) = diff_arcs(before.arcs, after.arcs);
     let via_origins: Vec<Option<usize>> = after.via_nodes.iter().map(|node| before.via_index.get(&node.via.id).copied()).collect();
     let via_changed: Vec<bool> =
         after.via_nodes.iter().zip(&via_origins).map(|(node, old)| old.is_none_or(|i| !same_via_geometry(&before.via_nodes[i], node))).collect();
@@ -365,11 +455,16 @@ pub(super) fn check_with(
             vanished.push(Vanished { is_land: false, contour: node.contour.clone(), layers: VanishedLayers::Many(node.layers.clone()) });
         }
     }
+    for bi in vanished_arcs {
+        let arc = &before.arcs[bi];
+        vanished.push(Vanished { is_land: false, contour: Contour::circular(arc)?, layers: VanishedLayers::Single(arc.layer) });
+    }
 
     // Identical bindings AND identical per-node net ordinals are sufficient to prove
     // unchanged local partitions. Unequal ordinals still take the island-local bijection.
     if vanished.is_empty()
         && !any_track_changed
+        && !any_arc_changed
         && !land_changed.iter().any(|&c| c)
         && !via_changed.iter().any(|&c| c)
         && after
@@ -392,14 +487,22 @@ pub(super) fn check_with(
     let (mut queries, mut candidates) = (0, 0);
 
     let owned_groups;
-    let groups: &[Vec<usize>] = if let Some(contacts) = precomputed {
+    let groups: &[Vec<usize>] = if let Some(contacts) = precomputed.filter(|_| after.arcs.is_empty()) {
         contacts.groups
     } else {
         let ties = candidate
             .board_target()
             .and_then(|target| candidate.board_view(target))
             .map_or_else(Default::default, board::pad_groups::DirectPadTies::capture);
-        let contacts = track::IslandBuilder::complete(&after.lands, after.tracks, after.vias, Some(&ties));
+        let contacts = if after.arcs.is_empty() {
+            track::IslandBuilder::complete(&after.lands, after.tracks, after.vias, Some(&ties))
+        } else {
+            track::IslandBuilder::complete_with_arcs(
+                track::CopperItems { lands: &after.lands, tracks: after.tracks, vias: after.vias, arcs: after.arcs },
+                Some(&ties),
+            )
+            .map_err(CommandError::InvalidParams)?
+        };
         #[cfg(test)]
         super::probes::hit(super::probes::Op::FinalPadWork {
             pads: after.lands.len(),
@@ -413,6 +516,7 @@ pub(super) fn check_with(
 
     let n_lands = after.lands.len();
     let n_tracks = after.tracks.len();
+    let n_vias = after.vias.len();
     for group in groups {
         if !group.iter().any(|&i| i < n_lands && bodies.contains(&after.lands[i].key.0)) {
             continue;
@@ -424,8 +528,10 @@ pub(super) fn check_with(
                 land_changed[i]
             } else if i < n_lands + n_tracks {
                 track_changed[i - n_lands]
-            } else {
+            } else if i < n_lands + n_tracks + n_vias {
                 via_changed[i - n_lands - n_tracks]
+            } else {
+                arc_changed[i - n_lands - n_tracks - n_vias]
             }
         });
         let physical = any_changed
@@ -462,7 +568,7 @@ pub(super) fn check_with(
                             }
                             vanished[j].touches(false, &contour, &layer)
                         })
-                    } else {
+                    } else if i < n_lands + n_tracks + n_vias {
                         via_origins[i - n_lands - n_tracks].is_some_and(|bi| {
                             let old = &before.via_nodes[bi];
                             #[cfg(test)]
@@ -476,6 +582,22 @@ pub(super) fn check_with(
                                 }
                                 vanished[j].touches(false, &old.contour, &old.layers)
                             })
+                        })
+                    } else {
+                        // Since `any_changed` is false, surviving arc `a` has the same geometry and layer as in `before`.
+                        let arc = &after.arcs[i - n_lands - n_tracks - n_vias];
+                        let Ok(contour) = Contour::circular(arc) else { return true };
+                        let layer = [arc.layer];
+                        #[cfg(test)]
+                        {
+                            queries += 1;
+                        }
+                        index.any_overlapping(&contour, &mut search, |j| {
+                            #[cfg(test)]
+                            {
+                                candidates += 1;
+                            }
+                            vanished[j].touches(false, &contour, &layer)
                         })
                     }
                 })
@@ -493,8 +615,10 @@ pub(super) fn check_with(
                     Key::Land(land.key.0.clone(), land.key.1.clone())
                 } else if i < n_lands + n_tracks {
                     Key::Track(after.tracks[i - n_lands].id)
-                } else {
+                } else if i < n_lands + n_tracks + n_vias {
                     Key::Via(after.vias[i - n_lands - n_tracks].id)
+                } else {
+                    Key::Arc(after.arcs[i - n_lands - n_tracks - n_vias].id)
                 };
                 if !matches!(key, Key::Land(..)) || !nodes.contains(&key) {
                     nodes.push(key);
@@ -545,5 +669,55 @@ mod tests {
         ] {
             assert!(!same_track_geometry(&track, &changed), "{changed:?}");
         }
+    }
+
+    /// Reversing an arc's endpoints with a flipped sweep keeps its copper only when both endpoints
+    /// have the same squared radius from `center`; a 1 nm off-circle arc changes derived radius and
+    /// `circular_end` when reversed, so it must be reported as changed copper.
+    #[test]
+    fn reversed_arc_endpoints_require_equal_squared_radii() {
+        use crate::board::arc::Direction;
+
+        let at = |x_nm, y_nm| Point { x_nm, y_nm };
+        let exact = ArcTrack {
+            id: Uuid::from_u128(10),
+            layer: Uuid::from_u128(2),
+            width_nm: 200_000,
+            center: at(0, 0),
+            start: at(1_000_000, 0),
+            end: at(0, 1_000_000),
+            direction: Direction::Clockwise,
+        };
+        let exact_reversed = ArcTrack { start: exact.end, end: exact.start, direction: exact.direction.flipped(), ..exact.clone() };
+        assert!(same_arc_geometry(&exact, &exact));
+        assert!(same_arc_geometry(&exact, &exact_reversed));
+        assert!(same_arc_geometry(&exact_reversed, &exact));
+        for changed in [
+            ArcTrack { direction: exact.direction, ..exact_reversed.clone() },
+            ArcTrack { width_nm: 250_000, ..exact_reversed.clone() },
+            ArcTrack { layer: Uuid::from_u128(3), ..exact_reversed.clone() },
+            ArcTrack { center: at(1, 0), ..exact_reversed.clone() },
+        ] {
+            assert!(!same_arc_geometry(&exact, &changed), "{changed:?}");
+        }
+
+        // Valid 1 nm off-circle arc: reversing start/end changes the radius derived from `start`.
+        let off_circle = ArcTrack { end: at(0, 1_000_001), ..exact.clone() };
+        let off_circle_reversed =
+            ArcTrack { start: off_circle.end, end: off_circle.start, direction: off_circle.direction.flipped(), ..off_circle.clone() };
+        assert!(off_circle.validate().is_ok());
+        assert!(off_circle_reversed.validate().is_ok());
+        assert!(same_arc_geometry(&off_circle, &off_circle));
+        assert!(!same_arc_geometry(&off_circle, &off_circle_reversed));
+        assert!(!same_arc_geometry(&off_circle_reversed, &off_circle));
+        let (changed, vanished, any_changed) = diff_arcs(&[off_circle], &[off_circle_reversed]);
+        assert_eq!(changed, vec![true]);
+        assert_eq!(vanished, vec![0]);
+        assert!(any_changed);
+
+        // Out-of-range coordinates fail closed when reversed.
+        let oob = ArcTrack { start: at(2_000_000_000, 0), end: at(0, 2_000_000_000), ..exact };
+        let oob_reversed = ArcTrack { start: oob.end, end: oob.start, direction: oob.direction.flipped(), ..oob.clone() };
+        assert!(!same_arc_geometry(&oob, &oob_reversed));
     }
 }

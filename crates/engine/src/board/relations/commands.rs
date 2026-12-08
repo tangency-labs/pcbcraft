@@ -75,7 +75,7 @@ pub(crate) const LIST_COMMAND: Command = Command {
 pub(crate) const FEATURES_COMMAND: Command = Command {
     id: FEATURES,
     title: "List Reference Features",
-    summary: "List currently offered native features for a placement, or the native board datum when omitted.",
+    summary: "List native features offered for a placement, or the native board datum when omitted.",
     params: &[crate::BOARD, Param { name: "fp", kind: ParamKind::FootprintId, required: false, summary: "Native placed footprint ID." }],
 };
 
@@ -174,6 +174,11 @@ const SOURCES: &[Source] = &[
 ];
 
 impl Source {
+    /// Whether this preview intent supports boards containing circular copper arcs.
+    fn supports_arcs(self) -> bool {
+        matches!(self, Self::BoardCut | Self::BoardDelete | Self::Move)
+    }
+
     /// Map only enumerated commands to their native handlers; never execute arbitrary requests.
     fn id(self) -> &'static str {
         match self {
@@ -279,10 +284,13 @@ impl Parameter {
                     .iter()
                     .filter_map(|source| crate::command(source.id()))
                     .map(|native| {
-                        object(
-                            json!({"command":{"const":native.id},"params":native.parameter_schema(Some("expected_revision"))}),
-                            &["command", "params"],
-                        )
+                        // A previewed intent always publishes into the capture, so a native
+                        // `dry_run` (footprint moves) is not part of the nested contract.
+                        let mut params = native.parameter_schema(Some("expected_revision"));
+                        if let Some(properties) = params["properties"].as_object_mut() {
+                            properties.remove("dry_run");
+                        }
+                        object(json!({"command":{"const":native.id},"params":params}), &["command", "params"])
                     })
                     .collect();
                 json!({"oneOf":items})
@@ -295,7 +303,8 @@ impl Parameter {
         if matches!(self, Self::Remaps | Self::RemapIds) { 2 * super::MAX_RELATIONS } else { super::MAX_RELATIONS }
     }
 
-    /// Validate actual typed envelopes, not merely an outer object check.
+    /// Validate actual typed envelopes, not merely an outer object check. An intent may carry
+    /// neither the outer `expected_revision` nor a native `dry_run`.
     pub(crate) fn validate(self, value: &Value) -> Result<(), &'static str> {
         let valid = match self {
             Self::Id => id(value).is_ok(),
@@ -306,7 +315,8 @@ impl Parameter {
             Self::Draft => super::wire::object::<_, Draft>(value.clone()).is_ok_and(|draft| draft.refs.iter().all(Reference::valid)),
             Self::Edit => super::wire::object::<_, Changes>(value.clone())
                 .is_ok_and(|edit| edit.repick.is_none_or(|draft| draft.refs.iter().all(Reference::valid))),
-            Self::Intent => super::wire::object::<_, Intent>(value.clone()).is_ok_and(|i| !i.params.contains_key("expected_revision")),
+            Self::Intent => super::wire::object::<_, Intent>(value.clone())
+                .is_ok_and(|i| !i.params.contains_key("expected_revision") && !i.params.contains_key("dry_run")),
         };
         valid.then_some(()).ok_or("must be a bounded typed relation input")
     }
@@ -404,8 +414,8 @@ impl Session {
                 && match command {
                     LIST | FEATURES => true,
                     ADD | EDIT | DELETE => p.board.arcs.is_empty() && p.board.teardrops.is_empty(),
-                    PREVIEW => p.board.arcs.is_empty(),
-                    APPLY => p.board.arcs.is_empty() && self.current_relation_preview().is_some(),
+                    PREVIEW => true,
+                    APPLY => self.current_relation_preview().is_some(),
                     _ => false,
                 }
         })
@@ -482,8 +492,8 @@ impl Session {
     /// intent before resolving or defaulting addresses so required targets cannot be inferred.
     fn preview_relation(&mut self, params: &Value, limit: usize) -> Result<Value, CommandError> {
         self.check_revision(params)?;
-        let Intent { command, params: args } = super::wire::object(params["intent"].clone()).map_err(invalid)?;
-        let command = command.id();
+        let Intent { command: source, params: args } = super::wire::object(params["intent"].clone()).map_err(invalid)?;
+        let command = source.id();
         let native = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?;
         let mut args = Value::Object(args);
         args["expected_revision"] = json!(self.revision);
@@ -493,7 +503,7 @@ impl Session {
         args.remove("expected_revision");
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(args.get("board").and_then(Value::as_str))?;
-        if !snapshot.board.arcs.is_empty() {
+        if !snapshot.board.arcs.is_empty() && !source.supports_arcs() {
             return Err(transaction::reason("arc_board", crate::board::arc::UNSUPPORTED, Value::Null));
         }
         if native.params.iter().any(|p| p.name == "board") && args.get("board").is_none_or(Value::is_string) {
