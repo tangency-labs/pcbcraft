@@ -23,9 +23,13 @@ can still expose a covered face. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
 profile includes the closed loops and omits open outline paths. Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
-file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Export does
-not pour copper: while the fill is pending, after `pcb.unfill_zones`, or when it failed,
-the export is refused; run `pcb.refill_zones` and export again. Boards with non-plated
+file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). In an edit
+session, export does not pour copper: while the fill is pending, after `pcb.unfill_zones`,
+or when it failed, the export is refused; run `pcb.refill_zones` and export again. A
+`--read-only` session cannot run `pcb.refill_zones`, so when no fill has been calculated
+for the current board the command pours it in memory first, the way `pcb.check_design`
+does. This changes no revision, Undo history or project file. After `pcb.unfill_zones`,
+or when the fill failed, a read-only export is refused with the failure's reason. Boards with non-plated
 holes whose diameters round to zero in the drill file are also refused before any
 output is returned.
 File names are deterministic and unique after portable-name sanitization,
@@ -85,7 +89,8 @@ with Gerber layers or assembly layers requires an RFC 4122 version 1 or 4
 project UUID, while drill-only recipes without assembly layers do not have this
 requirement. When `assembly_layers` is true, the saved recipe package is read
 back through the Manufacturing reader the same way as an inline configuration
-before anything is returned. See
+before anything is returned. In a `--read-only` session a missing zone fill is
+poured in memory before the capture, as for an inline configuration. See
 [captured recipe runs](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs).
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
 same capture: `generator_version` and ordered `files` records with `name`,
