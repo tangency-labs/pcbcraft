@@ -1,10 +1,12 @@
 //! The parts of the window around the canvas: app bar, status bar, dialogs.
 
-use egui::{Align, Frame, Label, Layout, Margin, RichText, Sense, Shape, Stroke, Ui, UiBuilder, vec2};
+use egui::{Align, Frame, Label, Layout, Margin, RichText, Sense, Ui, UiBuilder, vec2};
 
 use crate::{fonts, theme::Tokens, titlebar};
 
 pub use crate::titlebar::resize_window_edges;
+
+const BRAND_SVG: &[u8] = include_bytes!("../../../assets/branding/pcbcraft.svg");
 
 /// Lay out the brand, Home button, file and history actions, project title, and right-side utilities.
 /// Pass the project name and whether it has unsaved edits, or `None` for the empty workspace.
@@ -103,23 +105,14 @@ pub fn app_bar(
         });
 }
 
-/// Draw the prototype's routed P mark and product name using the current theme.
+/// Draw the approved PCBcraft logo and the product name using the current theme.
 /// Return its drag rectangle, including the name when visible. Fall back to the default UI
 /// font on the first frame, before egui loads the bundled face.
 fn brand(ui: &mut Ui, t: Tokens, show_name: bool) -> egui::Rect {
     let size = t.space_16 + t.space_4;
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let at = |x, y| rect.min + vec2(x, y) * (size / 64.0);
-    let painter = ui.painter();
-    painter.add(Shape::convex_polygon(vec![at(8.0, 15.0), at(32.0, 4.0), at(56.0, 15.0), at(32.0, 26.0)], t.accent, Stroke::NONE));
-    painter.add(Shape::convex_polygon(vec![at(8.0, 15.0), at(32.0, 26.0), at(32.0, 60.0), at(8.0, 49.0)], t.accent, Stroke::NONE));
-    painter.add(Shape::convex_polygon(vec![at(32.0, 26.0), at(56.0, 15.0), at(56.0, 49.0), at(32.0, 60.0)], t.accent_soft, Stroke::NONE));
-    let trace = Stroke::new(1.35, t.text);
-    painter.add(Shape::line(
-        vec![at(20.0, 44.0), at(20.0, 21.0), at(33.0, 15.0), at(46.0, 21.0), at(46.0, 33.0), at(33.0, 39.0), at(25.0, 35.0)],
-        trace,
-    ));
-    painter.circle_filled(at(20.0, 44.0), 1.3, t.text);
+    egui_extras::install_image_loaders(ui.ctx());
+    egui::Image::from_bytes("bytes://pcbcraft/brand.svg", BRAND_SVG).fit_to_exact_size(rect.size()).paint_at(ui, rect);
     if !show_name {
         return rect;
     }
@@ -405,4 +398,24 @@ pub fn status_message(ui: &mut Ui, error: Option<&str>, notice: Option<&str>) {
         (None, None) => return,
     };
     ui.add(egui::Label::new(rich).truncate()).on_hover_text(text);
+}
+
+#[cfg(test)]
+mod tests {
+    /// The actual app-bar loader must retain both board colors at title-bar and icon sizes.
+    #[test]
+    fn approved_brand_svg_decodes_at_display_sizes() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let uri = "bytes://test/pcbcraft-brand.svg";
+        ctx.include_bytes(uri, super::BRAND_SVG);
+        for size in [20, 64, 256] {
+            let Ok(egui::load::ImagePoll::Ready { image }) = ctx.try_load_image(uri, egui::load::SizeHint::Width(size)) else {
+                panic!("logo did not decode at {size} px");
+            };
+            assert_eq!(image.size, [size as usize; 2]);
+            assert!(image.pixels.iter().any(|p| p.a() > 128 && p.g() > p.r() && p.g() > p.b()), "green boards missing");
+            assert!(image.pixels.iter().any(|p| p.a() > 128 && p.r() > p.g() && p.g() > p.b()), "gold board missing");
+        }
+    }
 }

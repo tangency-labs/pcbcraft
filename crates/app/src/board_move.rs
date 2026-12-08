@@ -83,6 +83,16 @@ impl PcbApp {
         if !view.board.movement.active() && !view.board.move_requested {
             return false;
         }
+        if let Some(board) = view.board.target.and_then(|target| project.board_view(target))
+            && let Err(error) = board.require_linear_copper()
+        {
+            view.board.movement = State::default();
+            view.board.move_requested = false;
+            if enabled {
+                self.message = Some(error);
+            }
+            return false;
+        }
         let input = view.input(&self.session);
         let drag = view.board.movement.pending_drag.take();
         let moving = view.board.movement.active();

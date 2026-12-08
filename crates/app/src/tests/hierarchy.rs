@@ -313,7 +313,7 @@ fn hierarchical_label_anchor_starts_wiring_and_ribbon_moves_the_selected_label()
 }
 
 /// Build original geometry through commands and clear floating panels for coordinate gestures.
-pub(super) fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
+pub(crate) fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
     let mut h = hierarchy_harness(width);
     let revision = h.state().session.revision();
     h.state_mut().run(engine::CREATE_CHILD, &json!({"name":"Power","x_nm":0,"y_nm":0,"expected_revision":revision}));
@@ -324,7 +324,7 @@ pub(super) fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
 }
 
 /// Project model points using this pane's current camera and actual canvas rectangle.
-pub(super) fn screen(h: &Harness<'_, PcbApp>, point: Point) -> egui::Pos2 {
+pub(crate) fn screen(h: &Harness<'_, PcbApp>, point: Point) -> egui::Pos2 {
     h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect())
 }
 
@@ -508,7 +508,7 @@ fn a_reopened_label_form_takes_its_direction_pick() {
 
 /// A sheet with output pin `OUT` (right edge, 4 grid down) wired to a free point at (28, 4) grid.
 /// Returns the pin's label ID.
-pub(super) fn wired_sheet_pin(h: &mut Harness<'_, PcbApp>) -> u64 {
+pub(crate) fn wired_sheet_pin(h: &mut Harness<'_, PcbApp>) -> u64 {
     let grid = pcbcraft_engine::schematic::GRID_NM;
     let child = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
     let revision = h.state().session.revision();

@@ -398,6 +398,37 @@ class LibrarySchemaTests(unittest.TestCase):
         part["keywords"] = []
         self.assertFalse(validator.is_valid(part))
 
+    def test_part7_binds_package_models_in_canonical_form_only(self):
+        validator = self.checks[checker.FORMATS["pcbcraft-part/7"]]
+        part = self.part5()
+        part["format"] = "pcbcraft-part/7"
+        validator.validate(part)
+        package = next(iter(part["packages"].values()))
+        body = {"library": "parts-demo", "id": "resistor-0603-body", "revision": 1}
+        package["model"] = {"kind": "library", "definition": body,
+                            "alignment": {"offset": {"x_nm": 0, "y_nm": 0, "z_nm": -50000},
+                                          "rotation_mdeg": {"x": 0, "y": 0, "z": 90000}}}
+        validator.validate(part)
+        package["model"] = {"kind": "no_body"}
+        validator.validate(part)
+        refused = [
+            None,
+            {"kind": "no_body", "definition": body},
+            {"kind": "library"},
+            {"kind": "library", "definition": body, "alignment": {}},
+            {"kind": "library", "definition": body, "alignment": {"offset": {"x_nm": 0, "y_nm": 0, "z_nm": 0}}},
+            {"kind": "library", "definition": body, "alignment": {"rotation_mdeg": {"x": 0, "y": 0, "z": 0}}},
+            {"kind": "library", "definition": body, "alignment": {"rotation_mdeg": {"x": 360000, "y": 0, "z": 0}}},
+            {"kind": "library", "definition": body, "scale": 1},
+        ]
+        for model in refused:
+            package["model"] = model
+            self.assertFalse(validator.is_valid(part), model)
+        # Older formats have no model field, so a format-6 reader never drops a binding silently.
+        package["model"] = {"kind": "no_body"}
+        part["format"] = "pcbcraft-part/6"
+        self.assertFalse(self.checks[checker.FORMATS["pcbcraft-part/6"]].is_valid(part))
+
     def test_legacy_part_schemas_still_reject_all_metadata(self):
         for version in (1, 2, 4):
             old = copy.deepcopy(self.part5())

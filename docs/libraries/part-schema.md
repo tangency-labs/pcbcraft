@@ -27,6 +27,7 @@ while **Edit copy** authors a separate library definition.
 
 | Record | Format | Machine-readable schema |
 | --- | --- | --- |
+| Generic part definition with a package 3D model binding | `pcbcraft-part/7` | [part-v7.schema.json](../schemas/part-v7.schema.json) |
 | Current generic part definition | `pcbcraft-part/6` | [part-v6.schema.json](../schemas/part-v6.schema.json) |
 | Historical part definition with descriptive metadata, with or without device supply ranges | `pcbcraft-part/5` | [part-v5.schema.json](../schemas/part-v5.schema.json) |
 | Historical part definition with device supply ranges only | `pcbcraft-part/4` | [part-v4.schema.json](../schemas/part-v4.schema.json) |
@@ -85,7 +86,11 @@ command does not provide that path. Library validity does not imply availability
 in every placement surface.
 
 New generic part drafts and published revisions use `pcbcraft-part/6`, including
-after a symbol, rating or descriptive field is removed. Historical definitions
+after a symbol, rating or descriptive field is removed. While a package has a
+[3D model binding](../design/3d-model-records.md#binding-to-a-package-variant),
+including an explicit `no_body`, the draft uses `pcbcraft-part/7` instead;
+removing the last binding returns it to format 6. Older formats refuse a
+`model` field rather than dropping it. Historical definitions
 remain readable, and existing published and project-pinned revisions retain
 their original format and exact dependency addresses. Manufacturer parts have
 their own schema.
@@ -444,6 +449,39 @@ Fields are removed before new ones are added, so a swap fits the 64-field limit
 when the net count does. A value or name that would break field validation (length, control characters, a
 duplicate name or the 64-field limit) is skipped without refusing the edit.
 Projects saved before this behaviour are not changed when opened.
+
+### Showing a part number beside a typed value
+
+A categorized part's Value holds its primary quantity, such as `3.3 V` for a
+regulator, and refuses text that isn't that quantity. To show a part number on the
+sheet, use the Manufacturer part number field instead. It doesn't need a
+manufacturer record, and the stored quantity stays unchanged.
+
+In the schematic, select the symbol, fill in **Manufacturer part number** in
+Properties and turn on the visibility checkbox beside it. Leave Value visible to
+show both, or hide Value to show only the part number.
+
+Through MCP, set the field with `part.set_fields`, then show it with
+`schematic.set_symbol_fields`, passing the `revision` from the first reply as
+`expected_revision` (42 here; if the field already had this name and number, the first edit changes
+nothing and the revision stays the same):
+
+```json
+{"edits":[{"component":"component-7","fields":{"manufacturer_part_number":{"name":"Manufacturer part number","value":"TLV75533PDBVR"}}}],"expected_revision":41}
+```
+
+```json
+{"symbol":"symbol-7","field_layout":{"value":{"offset":{"x_nm":0,"y_nm":2540000},"visible":false,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000},"manufacturer_part_number":{"offset":{"x_nm":0,"y_nm":2540000},"visible":true,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000}},"expected_revision":42}
+```
+
+`field_layout` replaces the unit's whole appearance map, so start from the
+symbol's current layout in `inspect_project` and change only these entries.
+This example hides Value and puts the part number in its place. To show both,
+keep the current `value` entry and give the part number an offset of its own, such
+as one grid step further from the body; labels are not moved apart automatically.
+A field newly created from a pinned manufacturer part
+([above](#library-data-in-instance-fields)) starts hidden in the same way and is
+shown with the same edit; an existing field it fills keeps its sheet appearance.
 
 ## Source organization and versioning
 

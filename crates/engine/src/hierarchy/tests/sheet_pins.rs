@@ -194,6 +194,25 @@ fn explicit_pins_follow_sheet_moves_and_resizes() {
     assert_eq!(f.pin(f.output), (at(30 * G, 9 * G), PinEdge::Right));
 }
 
+/// A resize keeps a grid step between each moved pin and the corner past it, so it never
+/// leaves a pin where `schematic.move_sheet_pin` refuses to put one.
+#[test]
+fn a_resize_never_pushes_a_moved_pin_onto_a_corner() {
+    let mut f = fixture();
+    f.move_pin(f.input, 12 * G, 0).unwrap();
+    f.move_pin(f.output, 16 * G, 9 * G).unwrap();
+    let p = f.parent_projection();
+    assert_eq!(p.sheet_symbol_resize_min(&p.sheet_symbols()[0]), at(13 * G, 10 * G));
+    let parent = f.parent.id();
+    for (width, height) in [(12 * G, 10 * G), (16 * G, 9 * G)] {
+        let params = json!({"sheet":parent,"id":f.block,"x_nm":0,"y_nm":0,"width_nm":width,"height_nm":height,"expected_revision":f.s.revision()});
+        assert!(f.s.apply(RESIZE_SHEET, &params).is_err(), "{width} x {height}");
+    }
+    apply(&mut f.s, RESIZE_SHEET, json!({"sheet":parent,"id":f.block,"x_nm":0,"y_nm":0,"width_nm":13*G,"height_nm":10*G}));
+    assert_eq!(f.pin(f.input), (at(12 * G, 0), PinEdge::Top));
+    assert_eq!(f.pin(f.output), (at(13 * G, 9 * G), PinEdge::Right));
+}
+
 /// Taking the pin that grew a legacy-sized box off its edge keeps the box's size, so no other
 /// pin on the right or bottom edge moves.
 #[test]

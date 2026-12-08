@@ -534,3 +534,18 @@ fn add_library_non_library_folder_and_relocate_keep_the_load_error() {
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), files);
     }
 }
+
+/// A folder path longer than the 4096 bytes `Sources::restore` keeps is refused before it
+/// registers, even when it has at most 4096 characters, so one entry cannot drop every saved
+/// registration on the next start.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn folder_path_over_restore_byte_limit_is_refused_before_registration() {
+    let session = Session::default();
+    let mut manager = Sources::default();
+    let folder = std::path::PathBuf::from(format!("/{}", "庫".repeat(1500)));
+    assert!(folder.to_str().unwrap().chars().count() <= 4096 && folder.to_str().unwrap().len() > 4096);
+    manager.pick_folder("native-1".into(), &egui::Context::default(), session.libraries().generation(), false, Some(folder)).unwrap();
+    let result = manager.job.as_ref().unwrap().receive.recv().unwrap();
+    assert_eq!(result.err().as_deref(), Some(PATH_LIMIT_MESSAGE));
+}
