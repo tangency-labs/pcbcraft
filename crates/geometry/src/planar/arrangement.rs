@@ -966,7 +966,10 @@ mod tests {
         let polygon = |points: &[[f64; 2]]| Loop2::polygon(&points.iter().map(|&[x, y]| Vec2::new(x, y)).collect::<Vec<_>>());
         let outer = polygon(&[[0., 0.], [10., 0.], [10., 10.], [6., 10.], [5., 5.], [4., 10.], [0., 10.]]);
         let hole = polygon(&[[4., 5.], [6., 5.], [6., 3.], [4., 3.]]);
-        let regions = assemble(vec![outer, hole], &mut 0).expect("the hole still has an owner");
+        let first_midpoint = solidcore_convert::vec2(at(hole.segs[0], 0.5).unwrap());
+        assert_eq!(solidcore_convert::loop2(&outer).holds(first_midpoint), None);
+        let mut work = MAX_WORK;
+        let regions = assemble(vec![outer, hole], &mut work).expect("the hole still has an owner");
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].holes.len(), 1);
     }
