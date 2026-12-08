@@ -262,12 +262,14 @@ share contact and clearance predicates for pads, straight and circular tracks,
 and vias. Queries retain board, snapshot, revision and rule authority, with
 conservative candidates and an exhaustive reference.
 [Exact circular copper records](../pcb/circular-copper-records.md) support
-revision-checked replacement, dry-run diffs, native save and reopen. Their
-geometry contributes to connectivity, ratsnest, via inspection, clearance, DRC,
-zone refill and
+revision-checked replacement, dry-run diffs, native save and reopen, exact
+integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and board
+clipboard (`pcbcraft-clipboard/14`). Their geometry contributes to
+connectivity, ratsnest, via inspection, clearance, DRC, zone refill and
 [native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
-PCB Layout displays arcs for viewing and navigation. Copper preparation, route
-planning, PCB editing, transforms and clipboard still refuse boards containing
+PCB Layout renders arc boards view-only for viewing and navigation (unless
+teardrops are also present). Canvas picking and editing, copper preparation,
+route planning and other straight-only PCB edits still refuse boards containing
 arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
