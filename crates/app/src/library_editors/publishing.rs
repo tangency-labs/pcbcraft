@@ -646,6 +646,9 @@ impl PcbApp {
                 return Err("Finish the current library operation first.".into());
             }
             let source = self.library_sources.next_source(&self.session);
+            // The new source retains just its manifest, so a catalog already at its data budget
+            // refuses here, before the folder is written; registration rechecks changes meanwhile.
+            self.session.libraries().check_budget(&source, manifest.len()).map_err(|e| e.to_string())?;
             let generation = self.session.libraries().generation();
             // `destination` above validated the manifest, so its name is the one `create` will parse.
             let name =

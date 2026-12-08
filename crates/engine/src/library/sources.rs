@@ -810,7 +810,7 @@ pub struct Catalog {
     inspection: OnceLock<Value>,
     cache_identity: Arc<()>,
     /// Test-only override of [`MAX_CATALOG_BYTES`], so budget tests need not load a GiB.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-budget"))]
     budget: Option<usize>,
 }
 
@@ -1039,14 +1039,7 @@ impl Catalog {
         if !crate::board::definition::valid_id(id) {
             return Err(CommandError::InvalidParams("Invalid or reserved source ID".into()));
         }
-        // A refresh counts in place of the snapshot it replaces; checked before any state changes.
-        let retained: usize = self.sources.iter().filter(|(other, _)| other.as_str() != id).map(|(_, kept)| kept.bytes()).sum();
-        if retained + source.bytes() > self.budget() {
-            return Err(CommandError::CapExceeded(format!(
-                "Source refused. Loaded library sources may retain at most {} MiB of total library data. Remove a source and try again.",
-                self.budget() >> 20
-            )));
-        }
+        self.check_budget(id, source.bytes())?;
         let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
         for item in &source.items {
             observed
@@ -1091,13 +1084,26 @@ impl Catalog {
         self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
+    /// Whether installing `bytes` of native documents as source `id` stays within
+    /// [`MAX_CATALOG_BYTES`], the check `install` makes. A refresh counts in place of the snapshot
+    /// it replaces, so a host can refuse before writing a new source to disk.
+    pub fn check_budget(&self, id: &str, bytes: usize) -> Result<(), CommandError> {
+        let retained: usize = self.sources.iter().filter(|(other, _)| other.as_str() != id).map(|(_, kept)| kept.bytes()).sum();
+        if retained + bytes > self.budget() {
+            return Err(CommandError::CapExceeded(format!(
+                "Source refused. Loaded library sources may retain at most {} MiB of total library data. Remove a source and try again.",
+                self.budget() >> 20
+            )));
+        }
+        Ok(())
+    }
     /// The total retained-data budget: [`MAX_CATALOG_BYTES`], overridable in tests only.
     fn budget(&self) -> usize {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-budget"))]
         {
             self.budget.unwrap_or(MAX_CATALOG_BYTES)
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-budget")))]
         MAX_CATALOG_BYTES
     }
     /// Remove external disposable source state, refusing unknown and read-only bundled IDs.
@@ -1353,6 +1359,12 @@ impl Session {
     /// as library.load_source. This never changes project revision, dirty state or undo history.
     pub fn install_library_source(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         Arc::make_mut(&mut self.libraries).install(id, source)
+    }
+
+    /// Override the catalog's total-data budget, so host tests can reach it without loading a GiB.
+    #[cfg(feature = "test-budget")]
+    pub fn set_library_budget_for_tests(&mut self, bytes: usize) {
+        Arc::make_mut(&mut self.libraries).budget = Some(bytes);
     }
 
     /// Apply an application preference to the disposable catalog, leaving authored history intact.

@@ -597,7 +597,8 @@ On desktop, **New → Library** creates a native library in a folder you choose 
 registers it after its manifest is durably written. Choose its name, portable
 library ID and license, then **Choose folder…**. Pick an existing empty folder to
 make it the library itself, or make a new folder in the picker. A folder that
-already contains anything is refused and nothing is written. If creation fails
+already contains anything is refused and nothing is written, and so is a new library
+when the saved library list or the 1 GiB catalog limit is already full. If creation fails
 partway, cleanup removes the files and folders it made, including a folder it
 created, so a chosen folder is usually left empty for another try. Cleanup is best
 effort: anything another program made or replaced meanwhile is kept, and the error

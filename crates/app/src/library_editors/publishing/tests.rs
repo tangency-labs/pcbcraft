@@ -628,6 +628,31 @@ fn create_library_with_a_full_registration_list_leaves_the_folder_empty() {
     assert!(!app.session.libraries().inspect().as_array().unwrap().iter().any(|s| s["library"] == "bench-parts"));
 }
 
+/// With the catalog's total-data budget spent, **Create library here** is refused before anything
+/// is written: the chosen folder stays empty, so the library is not created and then orphaned by
+/// the registration check.
+#[test]
+fn create_library_over_the_catalog_budget_leaves_the_folder_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let mut h = create_here_harness(&folder);
+    h.state_mut().session.set_library_budget_for_tests(0);
+    crate::tests::click(&mut h, "Create library here");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().library_editors.publisher.busy() && Instant::now() < deadline {
+        h.run();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!h.state().library_editors.publisher.busy(), "library creation did not complete");
+    h.run();
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "the chosen folder must stay empty");
+    let app = h.state();
+    assert!(!app.session.libraries().inspect().as_array().unwrap().iter().any(|s| s["library"] == "bench-parts"));
+    let Dialog::NewLibrary(draft) = &app.dialog else { panic!("the New library form stays open with the refusal") };
+    assert!(draft.error.as_deref().is_some_and(|error| error.contains("total library data")), "{:?}", draft.error);
+}
+
 /// Edit on an item that is already open shows that document: one document, the same session,
 /// unsaved edit and revision kept, a notice instead of an error. The document limit does not
 /// apply, because nothing new is opened. Driven through the live `app.library_catalog_edit`
