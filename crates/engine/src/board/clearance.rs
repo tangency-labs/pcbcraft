@@ -1327,6 +1327,12 @@ impl BoardGeometry {
             }
         })
     }
+    /// Items whose bounds lie within `clearance_nm` of `bounds` on any of `layers`, in source
+    /// order, from the shared lazily built index. Callers apply their own exact predicate.
+    pub(super) fn candidates_near(&self, bounds: [f64; 4], clearance_nm: f64, layers: &[Uuid]) -> Vec<usize> {
+        self.index().candidates(bounds, clearance_nm, layers)
+    }
+
     /// Inspect only the local mechanical neighbors of an already resolved copper contour.
     pub(super) fn mechanical_violation(&self, index: usize, clearance_nm: i64) -> bool {
         let item = &self.items[index];

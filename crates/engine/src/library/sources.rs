@@ -105,7 +105,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
-        summary: "Prepare an explicit simultaneous draft remap and report current placed nets and native part maps. No save, project edit or history step.",
+        summary: "Prepare a simultaneous draft remap and report current placed nets and native part maps. No save, project edit or history step.",
         params: &[
             Param { name: "item", summary: "Captured native authoring envelope", required: true, kind: ParamKind::AuthoringItem },
             Param { name: "pins", summary: "Explicit unit/object to new terminal correspondences", required: true, kind: ParamKind::PinRemaps },
@@ -178,7 +178,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: SEARCH,
         title: "Search libraries",
-        summary: "Search native records, excluding conflicts; latest revisions by default, with explicit older-revision browsing.",
+        summary: "Search native records, excluding conflicts; latest revisions by default, older revisions on request.",
         params: &[
             Param {
                 name: "query",
@@ -251,7 +251,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: PREVIEW_FOOTPRINT_REVISION,
         title: "Preview footprint revision",
-        summary: "Compare a placed footprint with its latest available library revision without editing the board or resolving pad maps.",
+        summary: "Compare a placed footprint with its latest library revision without editing the board or resolving pad maps.",
         params: &[
             Param { name: "board", summary: "Explicit physical board ID", required: true, kind: ParamKind::BoardId },
             Param { name: "part_instance", summary: "Part instance ID from library.available_revisions", required: true, kind: ParamKind::Text },
@@ -280,7 +280,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: PREPARE_PART_PUBLICATION,
         title: "Prepare part publication",
-        summary: "Resolve a native part or orderable draft and return immutable publication bytes without paths or a project edit.",
+        summary: "Resolve a native part or orderable draft to immutable publication bytes, without paths or a project edit.",
         params: &[
             Param { name: "record", summary: "Captured native part or manufacturer record", required: true, kind: ParamKind::PartDraft },
             Param {
@@ -333,7 +333,7 @@ pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: WHERE_USED,
         title: "Find library item uses",
-        summary: "List actual instances of one exact native item revision in the open project without editing it.",
+        summary: "List instances of one exact native item revision in the open project without editing it.",
         params: &[
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "kind", summary: "Native item kind", required: true, kind: ParamKind::LibraryKind },

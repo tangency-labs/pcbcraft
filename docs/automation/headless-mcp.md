@@ -21,7 +21,9 @@ for scope and version details. There are no new editor controls in this slice.
 [zone outlines](../pcb/copper-zone-outlines.md#shared-commands) through the same revision-checked
 transactions as PCB Layout. A derived typed net target is promoted in the same
 undo step as creation; inspection reports authored zone records and current net
-identity state. These commands do not create conductive fill.
+identity state. These commands do not create conductive fill. `pcb.add_zone`
+adds the new zone's UUID to its result as `zone_id`; `pcb.set_zone` and
+`pcb.delete_zones` take that ID.
 
 `pcb.inspect_zone_fill` reports the current fill without starting a pour. With
 `geometry: true` it also returns each zone's filled copper as outer loops and
@@ -45,7 +47,8 @@ zones and operate on a subset.
 transactions as canvas Board Outline editing. Each takes `board` and
 `expected_revision`; creation also takes a `layer` UUID, ordered `points`
 (`x_nm`, `y_nm` integers) and `closed`. Updating takes `drawing`, `points` and
-`closed`; deleting takes `drawing`. Inspection exposes layer metadata and drawing
+`closed`; deleting takes `drawing`. Creation adds the new drawing's UUID to its
+result as `drawing_id`, the ID updating and deleting take. Inspection exposes layer metadata and drawing
 identities at `project.boards[].layers` and `.drawings`. Paths contain 2–256
 vertices (at least three when closed), without a repeated closing vertex. Only
 Board Outline layers accept these graphics in this slice. Open paths are allowed,
@@ -62,6 +65,16 @@ starts on `layer`, so no change may sit at vertex 0; a refusal names the change,
 its vertex and the vertices it could use. Omitted
 width, via diameter and drill use the board routing preferences, including layer
 changes; explicit drills must be smaller than their pads.
+The result adds `track_ids`, the new segments' UUIDs in path order, and
+`via_ids`, the layer-change vias' UUIDs in vertex order (empty without layer
+changes), to the inspection or, with `inspect: false`, to `revision`. They are the
+IDs `project.boards[].tracks` and `.vias` list and `pcb.delete_tracks` accepts.
+`track_ids` name only the route itself. When the request also submits a shove
+plan's `replacements`, each replaced track keeps its own ID on one leg, and
+`replacement_track_ids` lists the new IDs of its other legs, in `replacements`
+order and then leg order (empty when no replacement splits a track); `via_moves`
+keep their vias' IDs. Those are board track IDs too, accepted by
+`pcb.delete_tracks`.
 
 `pcb.unroute_connection` takes `board`, `expected_revision`, and `from` and `to`
 addresses such as `{"footprint":"footprint-7","pad":"2"}`. Pick `from` on the
@@ -87,8 +100,26 @@ project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
-representative `at` point and `items`), `counts` per kind and the `total`, listing at
-most 1000 findings. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
+representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
+`total` always cover every finding, while `violations` lists one page of them in a
+deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
+sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
+or `null` once the page reaches the last finding. Repeat the request with `after` set to
+`next` to read every finding; each such request keeps at most `limit` findings in memory
+however late the page is. `offset` (0–9000, default 0) is also accepted and the report
+echoes `offset`, the position of its first listed finding, and `limit`, and gives
+`next_offset`. An offset page keeps its whole prefix in memory, so offsets above 9000 are
+refused and point to `after`; `offset` and `after` cannot be combined. Pages of the same
+revision and rules never overlap or skip while the copper pours stay as they are. Each
+report also gives `fingerprint`, 32 hex digits that digest every finding, listed or not,
+so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
+the revision but can change the findings: pass the first page's `fingerprint` with each
+later page request, and the report adds `stale`, which is `true` when this check's
+findings differ from that page's. Read again from the first page then. A `fingerprint`
+that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
+`next`, is refused as `invalid_params`. A page at or past `total` is empty. A
+non-integer, negative or out-of-range `offset` or `limit` is
+refused as `invalid_params`. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
 middle of the gap between the nearest copper of its two objects, an `outside_board`
 finding's is a point of the copper that is off the board, and an `edge_clearance`
 finding's is the middle of the gap to the nearest board edge, or where the copper crosses
@@ -99,7 +130,9 @@ The location is the offending feature when available or the centre of the
 island's bounds. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
-`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
+`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `hole_to_hole` and
+`hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
+are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `zone_fabrication` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
 not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
@@ -159,8 +192,9 @@ it with what the open project exports now, the project netlist or, for a board
 file, that board's accepted netlist, without editing anything. `execute` returns
 `comparison`: `matches`, `identical`, the counts on both sides, `differences`
 such as a terminal on another net (named with its net in the design and the
-file's net it is on), and `notes` for renamed nets and other changes that leave connectivity
-alone. Terminals are matched by part and terminal, never by net name or
+file's net it is on), `notes` for renamed nets and other changes that leave connectivity
+alone, and `net_changes`, the terminals each existing net gained or lost, including
+those of added or removed parts. Terminals are matched by part and terminal, never by net name or
 position; see [comparing a file with the design](../formats/netlist-format.md#comparing-a-file-with-the-design).
 
 `pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
@@ -205,9 +239,40 @@ that holds a relation's footprint is shorted, the merge is refused with
 lost reference would be refused with `remap_required` or `would_lose` and
 `details.rows`.
 
+`pcb.replace_track_path` replaces one connected run of track segments with a new
+path between the same two ends in one undo step, so a straight run can become a
+meander, or a run can be rerouted, without leaving the net open between a delete and
+an add. It takes optional `board`, the required `expected_revision`, `tracks` (unique UUIDs of
+one run, in any order), 2–256 ordered `points`, and optional `layer`, `width_nm` and
+`dry_run`. The run must lie on one copper layer, consecutive segments must share an
+exact end point, and it must not branch or close into a loop. The first and last
+`points` must be the run's two free ends exactly, in either order; there is no
+tolerance, since `pcb.add_tracks` joins its own segments at shared vertices. `layer`
+and `width_nm` default to the run's own; a run of mixed widths needs `width_nm`. The
+candidate removes the run first and then checks the new path as `pcb.add_tracks`
+does: copper that would join two different nets, or enter a footprint rule area that
+forbids tracks on that layer, is refused, and so is a locked segment in the run. Each
+refusal names the problem and leaves the board, revision and history unchanged. A
+board with arc tracks is refused with `unavailable`, as for other copper edits. The
+new path must also keep every contact the run had: each pad, other track or via
+that the run's copper touches must still touch the new path, on its layer and at
+its width, by the same contact test the connectivity uses. A narrower `width_nm` or
+another `layer` that would drop such a contact, leaving an airwire, is refused and the
+contact is named. A touched plated pad counts on whichever of its layers the new path
+uses, so a path moved to the back may keep the contact through the pad's back land. A
+board-authored net assignment (such as on imported routing) shared by every segment of
+the run is carried to the new segments; a run whose segments carry different
+assignments, or only some of which carry one, is refused. Zone fills are not checked here; refill and run the design check. The result is `revision` plus `replace_track_path`:
+`removed` (the run in chain order), `added` (the new track UUIDs in path order),
+`segments`, `layer`, `width_nm` and `dry_run`. With `dry_run` true the same checks
+run, including the transaction checks an applied edit passes, `added` is empty and
+nothing changes. The reply is the same with
+`inspect: false`, and an open editor prepares it off the editor thread like the other
+track edits.
+
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
-that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
+that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
@@ -294,6 +359,39 @@ unavailable states at a captured revision; see [pin/pad correspondence](../forma
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
 
+### Board views in `inspect_project`
+
+`project.boards[]` is the canonical, board-addressed view: each entry carries its
+`id`, layers, drawings, zones, tracks, vias, rules and other board-local objects
+([board identity](../design/multiboard-and-sheet-instances.md)). `project.board` is
+the compatibility view for existing clients. It keeps the sole board's placed
+footprints, assignments, board netlist, setup, footprint definitions and update
+baseline. Both views take footprint records from the same inspection, so they never
+disagree.
+
+The optional `board_view` argument chooses where placed footprints appear:
+
+- `compatibility` (the default): under `project.board.footprints` only; the reply is
+  unchanged from earlier releases.
+- `boards`: under each `project.boards[].footprints`, and `project.board` omits its
+  copy. Use this for a coherent board view without fetching footprints twice.
+- `both`: in both places, for clients migrating between views. This doubles the
+  footprint data in the reply.
+
+An unknown `board_view` is refused with `invalid_params`. Every other field is the
+same for each choice. For a bounded subset of footprints, pads and copper in an area,
+use `pcb.inspect_region`.
+
+Board outline geometry is not a footprint field. The board's edge is built from the
+Board Outline paths in `project.boards[].drawings` and `project.boards[].footprint_outline`.
+A path need not be closed: open paths from both lists join into closed contours, so three
+drawn sides and a footprint-owned fourth form one edge. `footprint_outline` lists the Board
+Outline paths a footprint owns, such as a connector's cut-out or board-edge segment,
+projected into board coordinates at the current placement. `project.board.outline` is
+the superseded rectangle record kept for read compatibility and is `null` on boards
+drawn with layer drawings. Footprint entries report pads, holes, slots and reference
+appearance, not an outline.
+
 ### Save a headless session
 
 An editable headless session started with `pcbcraft-cli mcp --project P` can
@@ -356,9 +454,9 @@ failures, such as a missing parent folder elsewhere, return `unavailable`. The
 opened project is never written, and `file.save` keeps writing to the opened
 project, not to the copy.
 
-Every other `file.` command still returns `needs_live_editor`. `list_commands`
-and `describe_command` list `file.save` and `file.save_as` with the session's
-scope; a `--read-only` session refuses both with `out_of_scope`.
+Every other `file.` command still returns `needs_live_editor`. `list_commands`,
+`describe_command` and `describe_commands` list `file.save` and `file.save_as`
+with the session's scope; a `--read-only` session refuses both with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -367,11 +465,12 @@ pcbcraft-cli mcp --read-only --project path/to/project.pc
 ```
 
 The host sets this scope at startup; no MCP request can widen it. `inspect_project`
-reports `scope: "read_only"`. `describe_command` and `list_commands` report it
+reports `scope: "read_only"`. `describe_command`, `describe_commands` and
+`list_commands` report it
 in `structuredContent` and the second text part. The first text part keeps the
 catalog's command descriptors, except that every command the session would
 refuse with `out_of_scope` carries `"allowed": false`, in the detailed and
-compact lists and in `describe_command`. Commands the session admits carry no
+compact lists, in `describe_command` and in `describe_commands`. Commands the session admits carry no
 `allowed` field, so an edit session's descriptors stay identical to the catalog.
 Pass `"allowed_only": true` to `list_commands` to list only the commands this
 session can run. The mark comes from the same check `execute` applies, and
@@ -380,7 +479,10 @@ the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available, including
 `pcb.inspect_region` for one board rectangle
-([region inspection](board-commands.md#region-inspection)). Project edits,
+([region inspection](board-commands.md#region-inspection)). In a read-only
+session, `pcb.export_fabrication` pours a missing zone fill in memory, as
+`pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
+([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
 Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
 `out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;
