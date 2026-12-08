@@ -95,7 +95,8 @@ Each refusal names the limit or object and leaves the board, revision and histor
 - `amplitude_min_nm` is below the floor above, or the range is inverted;
 - a bump would come within the pair clearance of another net's copper, within `spacing_nm` of
   same-net copper the segment did not already touch. The refusal names the object by kind and
-  net, such as `track <uuid> (net SDA)`, `via <uuid> (no net)` or `pad 3 of U2 (net GND)`, and
+  net, such as `track <uuid> (net SDA)`, `via <uuid> (no net)` or `pad 3 of U2 (net GND)`; a
+  non-plated opening is named without a net, as `opening <name>`. It
   gives the real edge-to-edge gap and the required clearance or spacing in nanometres, or says
   the bump would overlap it;
 - a bump would leave the board or come within the edge clearance of the board outline. This
