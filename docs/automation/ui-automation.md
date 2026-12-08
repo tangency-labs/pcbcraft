@@ -203,6 +203,15 @@ use `library_publish:DOCUMENT_ID`. Pin-table and pin-remap fields use
 `pin_table:DOCUMENT_ID` and `pin_remap:DOCUMENT_ID`. A pin table's
 mapping options use the table's zero-based source column index.
 
+Part documents use `part_document:DOCUMENT_ID`. Reference rows add
+`:symbol`, `:category` or `:generic_part`, then `:browse` or `:clear`.
+A package's controls use `:package:PACKAGE_ID`, with `:footprint:browse`
+and `:details`. Its 3D model row adds `:model` with `:browse`, `:clear`,
+`:no_body`, the alignment fields `:offset_x` to `:rotation_z`, `:apply`
+and `:reset`. The reference chooser publishes `part_reference_picker:search`,
+`:older`, `:primary` and `:cancel`, and each result row as
+`part_reference_picker:choice:LIBRARY/ID/rREVISION`.
+
 Open File with `menu:File`. Its actions include `file:project.rename`,
 `file:save_as`, and `file:close_project`. Open `file:layouts` to discover
 `file:layouts:LAYOUT_ID` entries. Open an entry to discover actions such as
