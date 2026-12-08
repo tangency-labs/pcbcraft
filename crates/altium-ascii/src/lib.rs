@@ -6,6 +6,8 @@
 //!
 //! [`framing`] splits a file into records and their `NAME=VALUE` properties, keeping values as
 //! raw bytes. [`values`] decodes them into exact lengths, angles, flags, words and text.
+//! [`inventory`] counts every record kind and, on read kinds, every property, and says whether
+//! the importer reads each one.
 //! [`schematic_nets`] reads net membership from a limited single-sheet schematic subset.
 //!
 //! ```
@@ -22,5 +24,6 @@
 //! ```
 
 pub mod framing;
+pub mod inventory;
 pub mod schematic_nets;
 pub mod values;
