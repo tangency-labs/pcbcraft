@@ -437,9 +437,12 @@ mod live {
                         && items.iter().all(|item| item.as_u64().is_some_and(|id| id > 0))
                         && items.iter().filter_map(Value::as_u64).collect::<std::collections::BTreeSet<_>>().len() == items.len()
                 }),
+                // A package model is chosen in the form or set through `app.part_edit`; adding it to
+                // this field's published `oneOf` would be a breaking contract change.
                 Self::PartReferenceField => {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= 256)
-                        && serde_json::from_value::<pcbcraft_engine::part_authoring::ReferenceField>(value.clone()).is_ok()
+                        && serde_json::from_value::<pcbcraft_engine::part_authoring::ReferenceField>(value.clone())
+                            .is_ok_and(|field| !matches!(field, pcbcraft_engine::part_authoring::ReferenceField::Model { .. }))
                 }
                 Self::PartReference => {
                     serde_json::from_value::<pcbcraft_engine::library::parts::Reference>(value.clone()).is_ok_and(|r| r.validate().is_ok())
