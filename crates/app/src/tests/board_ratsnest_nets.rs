@@ -2,7 +2,7 @@
 use super::board_ratsnest::airwires;
 use super::*;
 use pcbcraft_engine::{
-    CONNECT_PINS, PLACE_FOOTPRINT, PLACE_SYMBOL,
+    CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL,
     board::update::INITIALIZE_BASELINE,
     persistence::{Documents, encode_documents},
     schematic::Point,
@@ -49,6 +49,9 @@ pub(crate) fn two_nets<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
         h.state_mut().run(pcbcraft_engine::nets::PROMOTE, &json!({"anchor":{"symbol":symbol,"terminal":"1"},"expected_revision":revision}));
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
     }
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
