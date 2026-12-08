@@ -398,6 +398,8 @@ impl Fragment {
     }
 
     /// A hierarchy paste shares the remap across sheets so a multi-unit part is copied once.
+    /// Enforces project-wide symbol and wire caps alongside per-sheet net-label and text limits
+    /// on the addressed destination sheet, returning `CapExceeded` before mutating state.
     /// Report whether this placement inserted any locked owners, excluding reused owners.
     fn placed_with_parts(
         &self,
@@ -413,7 +415,7 @@ impl Fragment {
 
         if destination.all_symbols().count() + self.project.all_symbols().count() > crate::schematic::MAX_SYMBOLS
             || destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len() > crate::schematic::wiring::MAX_WIRES
-            || destination.sheets.iter().map(|s| s.net_labels.len()).sum::<usize>() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
+            || destination.net_labels().len() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
             || destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS
         {
             return Err(CommandError::CapExceeded("pasted objects exceed project limits".into()));
@@ -430,11 +432,16 @@ impl Fragment {
         let mut labels = BTreeMap::new();
         let mut used_references: BTreeSet<_> = destination.components.values().map(|c| c.reference.clone()).collect();
         let mut next_references = BTreeMap::<String, usize>::new();
+        let mut used_numbers = BTreeMap::<String, BTreeSet<usize>>::new();
         let mut pinned = BTreeMap::new();
         for component in destination.components.values() {
             let prefix = component.definition.reference_prefix.clone();
-            let maximum = next_references.entry(prefix).or_default();
-            *maximum = (*maximum).max(component.reference_number);
+            if options.preserve_references {
+                used_numbers.entry(prefix).or_default().insert(component.reference_number);
+            } else {
+                let maximum = next_references.entry(prefix).or_default();
+                *maximum = (*maximum).max(component.reference_number);
+            }
             let d = &component.definition;
             pinned.insert((d.library.clone(), d.id.clone(), d.revision()), d);
         }
@@ -458,12 +465,25 @@ impl Fragment {
             shared_parts.insert(component.ordinal, id);
             let mut copy = component.clone();
             copy.ordinal = id;
+            let prefix = &copy.definition.reference_prefix;
             if options.preserve_references {
                 if !used_references.insert(copy.reference.clone()) {
                     return Err(invalid(format!("reference {} already exists", copy.reference)));
                 }
+                // Display-only annotation decouples shown references from internal numbers;
+                // allocate a free destination-local number without changing the copied reference.
+                let used = used_numbers.entry(prefix.clone()).or_default();
+                let number = next_references.entry(prefix.clone()).or_default();
+                *number += 1;
+                while used.contains(number) {
+                    *number += 1;
+                }
+                if *number > crate::MAX_REFERENCE_NUMBER {
+                    return Err(invalid("no unused references remain"));
+                }
+                used.insert(*number);
+                copy.reference_number = *number;
             } else {
-                let prefix = &copy.definition.reference_prefix;
                 let number = next_references.entry(prefix.clone()).or_default();
                 *number += 1;
                 while used_references.contains(&format!("{prefix}{number}")) {
@@ -698,6 +718,8 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     board.zones.clear();
     board.pour_keepouts.clear();
     board.matching_groups = Arc::default();
+    // The outer transaction validates the retained relations after reconciliation.
+    board.relations = None;
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)

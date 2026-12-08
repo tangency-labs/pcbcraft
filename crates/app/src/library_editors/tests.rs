@@ -131,6 +131,134 @@ fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
     assert!(h.query_by_label(warning).is_none(), "moving back out clears the warning");
 }
 
+/// The assembly label controls in definition properties: a Custom checkbox inserts the current
+/// default and unticking removes it, a typed value applies, re-enabling a cleared override starts
+/// from the default again, and Reset returns to the defaults.
+#[test]
+fn footprint_definition_properties_set_and_reset_the_assembly_label() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let draft = |h: &Harness<'_, PcbApp>| h.state().library_editors.documents[&id].draft.as_ref().unwrap().value()["assembly_label"].clone();
+    let field = "Assembly label rotation (°)";
+    assert_eq!(draft(&h), serde_json::json!({}));
+    assert!(h.query_by_label(field).is_none());
+    assert!(h.query_by_label("Reset assembly label").is_none());
+
+    crate::tests::click(&mut h, "Custom label size");
+    let size = pcbcraft_engine::board::definition::AssemblyLabel::DEFAULT_SIZE;
+    assert_eq!(draft(&h), serde_json::json!({"size": size}), "a custom setting starts from its default");
+    assert!(h.query_by_label("Assembly label height (mm)").is_some());
+    crate::tests::click(&mut h, "Custom label size");
+    assert_eq!(draft(&h), serde_json::json!({}), "unticking removes the setting");
+    assert!(h.query_by_label("Assembly label height (mm)").is_none());
+
+    crate::tests::click(&mut h, "Custom label rotation");
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 0}));
+    h.get_by_label(field).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label(field).type_text("90");
+    h.run();
+    crate::tests::click(&mut h, "Apply");
+    let applied = h.state().library_editors.documents[&id].session.snapshot();
+    assert_eq!(applied.assembly_label.and_then(|label| label.rotation), Some(90));
+    assert_eq!(applied.export_native().unwrap()["assembly_label"], serde_json::json!({"rotation": 90}));
+
+    // Starting from the stored override, clearing and re-enabling it in one draft restores the
+    // stated default rather than the old custom value.
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 90}));
+    crate::tests::click(&mut h, "Custom label rotation");
+    assert_eq!(draft(&h), serde_json::json!({}));
+    crate::tests::click(&mut h, "Custom label rotation");
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 0}), "a re-enabled rotation starts from 0");
+    crate::tests::click(&mut h, "Custom label size");
+    assert_eq!(draft(&h), serde_json::json!({"rotation": 0, "size": size}));
+
+    crate::tests::click(&mut h, "Reset assembly label");
+    assert_eq!(draft(&h), serde_json::json!({}));
+    crate::tests::click(&mut h, "Apply");
+    let reset = h.state().library_editors.documents[&id].session.snapshot();
+    assert_eq!(reset.assembly_label, None);
+    let native = reset.export_native().unwrap();
+    assert_eq!(native["format"], "pcbcraft-footprint/21");
+    assert!(native.get("assembly_label").is_none());
+    assert!(h.query_by_label("Reset assembly label").is_none());
+}
+
+/// The assembly label checkboxes, fields and reset button publish stable live MCP targets
+/// discoverable through `ui.handles` and usable through named UI input.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn named_assembly_label_controls_publish_and_apply_through_ui_handles() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 950.0));
+    crate::tests::resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let finish = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut input = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut input);
+            *h.input_mut() = input;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    let click_handle = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+        finish(h);
+        h.run();
+    };
+
+    let view = h.state().views.active.id().0;
+    let id = h.state().library_editors.active.unwrap();
+    let base = format!("definition_properties:{view}:main:definition");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{base}:assembly_label:")}));
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    for key in ["position", "rotation", "size"] {
+        assert!(names.contains(&format!("{base}:assembly_label:{key}").as_str()), "missing {key} handle in {names:?}");
+    }
+    assert!(!names.contains(&format!("{base}:assembly_label:reset").as_str()), "reset handle appears only with custom settings");
+
+    click_handle(&mut h, &format!("{base}:assembly_label:rotation"));
+    click_handle(&mut h, &format!("{base}:field:assembly_label.rotation"));
+    command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
+    finish(&mut h);
+    command(&mut h, "ui.text", json!({"window":0,"text":"90"}));
+    finish(&mut h);
+    h.run();
+    click_handle(&mut h, &format!("{base}:apply"));
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().assembly_label.and_then(|label| label.rotation), Some(90));
+
+    click_handle(&mut h, &format!("{base}:assembly_label:reset"));
+    click_handle(&mut h, &format!("{base}:apply"));
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().assembly_label, None);
+}
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
 #[test]
@@ -367,7 +495,7 @@ fn footprint_editor_draws_a_numbered_polygon_pad() {
     };
     assert_eq!(pad.number, "3");
     assert_eq!((pad.width_nm, pad.height_nm), (1_200_000, 1_200_000));
-    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/10");
+    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/21");
 }
 
 /// The rendered canvas selects copper ahead of an enclosing unfilled graphic, commits a move
@@ -2560,4 +2688,180 @@ fn saved_symbol_document_blocks_symbol_deletion() {
     assert!(app.item_drafts_open(&key));
     assert!(app.begin_library_item_delete(&ctx, "deletable-symbol", &key).unwrap_err().contains("Symbol Editor"));
     assert!(!app.library_sources.mutating());
+}
+
+/// The views of the main window, in layout order.
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+fn main_views(app: &PcbApp) -> Vec<crate::ViewId> {
+    app.views.hosts[&app.views.main].layout.views()
+}
+
+/// Browse from a published symbol's document opens Parts Library beside it with that symbol
+/// selected. The document keeps its pane and its unsaved edit; a second Browse reuses the
+/// Parts Library pane instead of opening another and expands its collapsed Preview (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_shows_the_published_item_beside_its_document() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let pane = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":pane.0})).unwrap();
+    let id = app.library_editors.active.unwrap();
+    assert_eq!(app.views.view(pane).unwrap().definition, Some(id));
+    let first = *app.library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+    app.library_editors.edit(id, 0, Action::Delete { objects: vec![first] }).unwrap();
+    let edited = app.library_editors.documents[&id].session.snapshot();
+
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    let views = main_views(&app);
+    assert_eq!(views.len(), 2, "Parts Library opens beside the document");
+    let library = *views.iter().find(|view| **view != pane).unwrap();
+    assert_eq!(app.views.active.id(), library, "the Parts Library pane becomes active");
+    assert_eq!(app.views.view(pane).unwrap().definition, Some(id), "the document keeps its pane");
+    assert_eq!(app.library_editors.documents[&id].session.snapshot(), edited, "the unsaved edit is kept");
+    assert!(app.library_editors.documents[&id].session.dirty());
+    let state = app.views.view(library).unwrap().library.as_ref().unwrap();
+    assert_eq!(state.source_id(), Some("deletable-symbol"));
+    assert_eq!(state.selected_key(), Some(&key));
+
+    app.views.view_mut(library).unwrap().library.as_mut().unwrap().collapse_preview();
+    app.home = true;
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    assert_eq!(main_views(&app), views, "a second Browse reuses the Parts Library pane");
+    assert!(!app.home, "reusing the pane leaves Home so the result is visible");
+    let state = app.views.view(library).unwrap().library.as_ref().unwrap().inspect();
+    assert_eq!(state["preview_collapsed"], false, "Browse expands the collapsed Preview to show the item");
+    assert_eq!(state["selected"], json!(key));
+}
+
+/// A Parts Library tab in the document's own pane is not reused: switching to it would hide
+/// the document. Browse opens Parts Library in a pane beside it instead, and the document stays
+/// the active tab of its pane (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_does_not_reuse_a_library_tab_in_the_documents_pane() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let pane = app.views.active.id();
+    // The pane gets a second tab showing the root sheet, then that tab shows Parts Library.
+    let root = app.session.project().unwrap().sheet_target();
+    let tab = app.views.open_document(pane, crate::editor_view::DocumentTarget::Sheet(root), &app.session).unwrap();
+    assert_ne!(tab, pane);
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"view":tab.0,"workspace":"library","placement":"here"})).unwrap();
+    app.activate_editor(&ctx, pane);
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":pane.0})).unwrap();
+    let group = |app: &PcbApp| app.views.hosts[&app.views.main].layout.group(pane).unwrap().views();
+    assert_eq!(group(&app), vec![pane, tab], "the document and a Parts Library tab share one pane");
+    assert!(app.views.view(tab).unwrap().library.is_some());
+
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    assert_eq!(group(&app), vec![pane, tab], "the document's pane keeps its tabs");
+    assert!(app.views.hosts[&app.views.main].layout.visible_views().contains(&pane), "the document stays visible");
+    let views = main_views(&app);
+    let library = *views.iter().find(|view| !group(&app).contains(view)).expect("Parts Library opens in another pane");
+    assert_eq!(app.views.view(library).unwrap().library.as_ref().unwrap().selected_key(), Some(&key));
+}
+
+/// Browse from a new draft shows Parts Library with nothing selected, also when it reuses a
+/// pane that had another item selected, and a pane without a definition document refuses it
+/// (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_from_a_draft_selects_nothing_and_needs_a_document() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let library = app.views.active.id();
+    assert!(
+        app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":library.0})).unwrap_err().contains("Symbol or Footprint Editor")
+    );
+    let selected = |app: &PcbApp, view| app.views.view(view).unwrap().library.as_ref().unwrap().selected_key().cloned();
+    app.new_library_item(Kind::Footprint);
+    let pane = app.views.active.id();
+    assert!(app.views.view(pane).unwrap().definition.is_some());
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    let views = main_views(&app);
+    let library = *views.iter().find(|view| **view != pane).unwrap();
+    assert_eq!(selected(&app, library), None);
+
+    // A second Browse reuses that pane; an item chosen there meanwhile is unrelated to the draft.
+    // Without a publish source (no writable library chosen) Browse has neither source nor item.
+    let draft = app.views.view(pane).unwrap().definition.unwrap();
+    app.library_editors.documents.get_mut(&draft).unwrap().publish_source = None;
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":library.0,"source":"deletable-symbol","item":key.id})).unwrap();
+    assert_eq!(selected(&app, library), Some(key));
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    assert_eq!(main_views(&app), views, "Browse reuses the Parts Library pane");
+    assert_eq!(selected(&app, library), None, "the unrelated item is no longer selected");
+}
+
+/// **Library › Browse** is a named live target on the Library tab and opens Parts Library
+/// beside the document when clicked (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_ribbon_tool_is_named_and_opens_parts_library() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    app.automation.observing = true;
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click_tab(&mut h, "Library");
+    h.run();
+    let ctx = h.ctx.clone();
+    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"toolbar:Parts Library:"})).unwrap();
+    assert!(
+        handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == "toolbar:Parts Library:Browse" && item["enabled"] == true),
+        "{handles}"
+    );
+    h.get_by_label("Show this item in Parts Library beside the document").click();
+    h.run();
+    let app = h.state();
+    let views = main_views(app);
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().any(|view| app.views.view(*view).unwrap().library.is_some()));
+    assert!(views.iter().any(|view| app.views.view(*view).unwrap().definition.is_some()), "the document stays open");
+}
+
+/// When two loaded sources hold the same symbol identity at different revisions, Browse
+/// selects the source holding the revision the document was published as, even when the
+/// document's publish source holds only an older revision (#619).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn browse_prefers_the_source_holding_the_published_revision() {
+    use pcbcraft_engine::authoring::publishing;
+    use pcbcraft_engine::library::sources::{Documents, NativeSource};
+    let manifest = publishing::new_library("dup", "Duplicate", "MIT OR Apache-2.0").unwrap();
+    let item = Arc::new(Item::new(Kind::Symbol).unwrap());
+    let source = |latest: u32| {
+        let prepared = publishing::prepare(item.clone(), &manifest, latest, Some(latest), false).unwrap();
+        let mut documents = Documents::from([("library.json".to_owned(), manifest.clone())]);
+        documents.extend(prepared.documents().clone());
+        Arc::new(NativeSource::load(&documents).unwrap())
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    app.session.install_library_source("a-old", source(0)).unwrap();
+    app.session.install_library_source("b-new", source(1)).unwrap();
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "b-new".into(),
+        path: temp.path().to_string_lossy().into_owned(),
+        name: "Duplicate".into(),
+        writable: true,
+    });
+    let ctx = egui::Context::default();
+    app.place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    let pane = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":pane.0,"source":"b-new","item":item.id})).unwrap();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":pane.0})).unwrap();
+    let document = app.library_editors.active.unwrap();
+    assert_eq!(app.library_editors.documents[&document].session.published().unwrap().revision, 2);
+    assert_eq!(app.library_editors.documents[&document].publish_source.as_deref(), Some("b-new"), "Edit records its source");
+    // The user picks another destination that holds only revision 1.
+    app.library_editors.documents.get_mut(&document).unwrap().publish_source = Some("a-old".into());
+
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    let library = *main_views(&app).iter().find(|view| **view != pane).unwrap();
+    let state = app.views.view(library).unwrap().library.as_ref().unwrap();
+    assert_eq!(state.source_id(), Some("b-new"), "the source holding revision 2, although the publish source comes first");
+    assert_eq!(state.selected_key().map(|key| key.revision), Some(2));
 }

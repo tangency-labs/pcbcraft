@@ -93,11 +93,16 @@ class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
 Thermal connections use up to four board-axis spokes, retaining only spokes that
 reach the remaining material. Solid connects pads directly; None leaves gaps.
-Minimum-area removal reports affected pad islands in DRC. **Remove unconnected
-islands** in zone Properties also removes any island that touches no pad, via or
-track of the zone's net, whatever its size; it is off by default. Fill inspection
-lists every removed island with its reason (`minimum_area` or `unconnected`),
-area and bounds. Retired or ambiguous
+A spoke counts toward its pad only when one unbroken piece of it touches the pad
+and reaches past the thermal gap into copper that survives minimum-area removal.
+A pad that one spoke reaches still joins the zone, and DRC reports it as
+`thermal_spokes` with the found and required counts. A pad that no spoke reaches
+gets no copper from the zone, and its airwire stays. Minimum-area removal reports
+affected pad islands in DRC. **Remove unconnected islands** in zone Properties
+also removes any island that touches no pad, via or track of the zone's net,
+whatever its size; it is off by default. Fill inspection lists every removed
+island with its reason (`minimum_area` or `unconnected`), area and bounds.
+Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
@@ -145,10 +150,13 @@ promise a maximum duration for an individual native kernel operation.
 
 **Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` write the
 current fill, the same material DRC checks, into the copper Gerber file of each
-zone's layer. Export never pours copper itself. While the fill for the current
-board is still being calculated, or after **Remove pours**, it is refused with a
-message naming **Pour copper**; it is also refused when the fill failed or a
-zone has no fill because its net is not active. A zone whose fill completed
+zone's layer. Export never pours copper itself in an edit session: while the fill for the
+current board is still being calculated it is refused with a message naming
+**Pour copper**. A `--read-only` MCP session, which cannot pour copper, has
+`pcb.export_fabrication` pour a fill that has not been calculated in memory
+first, like `pcb.check_design`, without changing the revision, Undo history or
+project files. Both refuse after **Remove pours**, when the
+fill failed, or when a zone has no fill because its net is not active. A zone whose fill completed
 without keeping any island, for example because **Remove unconnected islands**
 removed them all, writes no copper and does not block the export.
 
@@ -179,8 +187,16 @@ Export never changes the fill: a zone that cannot be written within 100 nm of it
 such as a tiny clearance circle that would become a square, or whose edges come
 within about 2.4 µm of each other without meeting, such as a copper strip that
 narrow between two clearances or a notch whose sides are joined by a short floor,
-is refused with a message naming the zone's net and layer. A boundary that
-touches itself after rounding is also refused. Processing may move
+is refused. A boundary that touches itself after rounding is also refused. The
+refusal names the zone's UUID, net and layer, the rule that failed and a board
+location in millimetres (board coordinates, Y down): the offending feature when
+the check finds one, otherwise the middle of the island's bounds, which need not
+lie on the problem.
+DRC checks Gerber conversion for every retained island in the placement
+origin's frame and reports refusals as `zone_fabrication` findings. An export
+setup that specifies a different origin can shift rounding at half-nanometre
+ties. Changing the zone or moving nearby copper can remove the strip, notch
+or corner that caused the refusal. Processing may move
 each coordinate by 0.5 µm and must still leave 1 µm between edges that do not
 meet (§4.14.2); a coordinate moved by 0.5 µm on both axes travels up to 0.71 µm,
 so two edges need 1 + 2 × 0.71 = 2.41 µm. Only edges that share an end point,
@@ -195,7 +211,8 @@ pour regions; it flattens arcs to within 1 µm for display only.
 structured `target`. A target uses the same scoped persistent/derived address as
 net-class assignments: a derived target is `{"kind":"derived","anchor":...}`,
 using an exact anchor from net-registry inspection. Promotion and zone creation
-publish together. Names shown in the picker do not identify a net.
+publish together. Names shown in the picker do not identify a net. The result
+names the new zone as `zone_id`.
 
 `pcb.set_zone` takes `zone` and any changed `layer`, `points`, `net`/`target`, or
 `options`. `options` replaces the complete settings object; omitting it retains

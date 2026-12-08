@@ -100,6 +100,7 @@ fn connector_part(footprint: &Reference, mapping: &[(&str, &[&str])], unconnecte
     part.packages.insert(
         "main".into(),
         Package {
+            model: None,
             name: "Main".into(),
             footprint: footprint.clone(),
             mapping: mapping.iter().map(|(terminal, pads)| ((*terminal).into(), pads.iter().map(|pad| (*pad).into()).collect())).collect(),
@@ -328,7 +329,7 @@ fn symbol_less_package_skips_unaccounted_pad_check_but_empty_symbol_map_reports_
     let Record::Part(part) = &mut symbol_less else { panic!("part expected") };
     part.packages.insert(
         "main".into(),
-        Package { name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() },
+        Package { model: None, name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() },
     );
     assert!(check(&Capture::from_part_record(&symbol_less, &fixture.documents, &catalog).unwrap()).is_clean());
 
@@ -382,7 +383,8 @@ fn unknown_terminal_assignment_is_refused_before_counting_pad_coverage() -> Resu
 fn symbol_less_package_assignments_are_refused() -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = fixture();
     let Record::Part(mut part) = Record::new_part(None)? else { return Err("expected a generic part".into()) };
-    let bare = Package { name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() };
+    let bare =
+        Package { model: None, name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() };
     part.packages.insert("main".into(), bare.clone());
     for params in part_inputs(&fixture.documents, &part)? {
         let report = fixture.session.execute(CHECK, &params)?;
@@ -570,6 +572,39 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     assert_eq!(
         Capture::from_documents(&edited(&fixture, |_| v9_missing.to_string()), &catalog),
         Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+    Ok(())
+}
+
+/// Footprint format 21 accepts optional assembly label settings and per-layer pad stacks;
+/// earlier footprint formats refuse `assembly_label`.
+#[test]
+fn transported_footprint_assembly_label_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT};
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    let mut current: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    current["format"] = json!(CURRENT_FORMAT);
+    current["assembly_label"] = json!({"rotation": 90});
+    current["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let current_docs = edited(&fixture, |_| current.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":current_docs}))?["findings"], json!([]));
+
+    let mut v9 = current.clone();
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+
+    let mut v7 = current;
+    v7["format"] = json!(ORIENTATION_FORMAT);
+    v7["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("pad_stack");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v7.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ORIENTATION_FORMAT.into() })
     );
     Ok(())
 }
@@ -890,6 +925,7 @@ fn packages_share_one_exact_footprint_index() {
             (
                 format!("pkg-{i}"),
                 Package {
+                    model: None,
                     name: format!("Package {i}"),
                     footprint: fixture.footprint.clone(),
                     mapping: BTreeMap::new(),
@@ -1027,7 +1063,8 @@ fn snapshot_job_matches_command_and_refuses_cancellation() {
 #[test]
 fn aggregate_work_counts_repeated_assignments() -> Result<(), CheckError> {
     let reference = Reference { library: LIBRARY.into(), id: "example".into(), revision: 1 };
-    let mut package = Package { name: "Main".into(), footprint: reference.clone(), mapping: BTreeMap::new(), unconnected_pads: vec!["1".into()] };
+    let mut package =
+        Package { model: None, name: "Main".into(), footprint: reference.clone(), mapping: BTreeMap::new(), unconnected_pads: vec!["1".into()] };
     let mut measured = Budget::work(100);
     bounded_package(&reference, "main", &package, &mut measured)?;
     let limit = 100 - measured.remaining;
@@ -1099,6 +1136,7 @@ fn truncated_report_lists_findings_in_report_order_not_evaluation_order() -> Res
     let mut record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &[]);
     let Record::Part(part) = &mut record else { return Err("expected a generic part".into()) };
     let next = Package {
+        model: None,
         name: "Next".into(),
         footprint: fixture.footprint.clone(),
         mapping: BTreeMap::from([("1".into(), vec!["1".into()])]),

@@ -44,16 +44,20 @@ before treating an older plan as implemented behavior.
 | Sheet hierarchy and interfaces | [Hierarchical sheets](schematic/hierarchical-sheets.md) |
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
 | Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) |
-| Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) |
+| Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
 | Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md) |
 | Schematic-to-board review and airwires | [Single-board updates](pcb/single-board-update.md) · [Accepted board connections](pcb/board-ratsnest.md) |
 | Inspect individual pins and pads | [Per-view inspection selection](schematic/pin-pad-selection.md) |
 | Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) · [Track current capacity](pcb/track-capacity.md) · [DC voltage drop](pcb/voltage-drop.md) |
+| Tented, plugged or filled vias | [Via protection](pcb/via-protection.md): Properties, `pcb.set_via_protection`, mask openings and the fabrication schedule |
 | Routed length per net or between two pads | [Route length](pcb/route-length.md) |
+| Review routed copper for detours, loops and avoidable vias | [Route quality report](pcb/route-quality.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
 | Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
+| Move reference text off neighbouring pads | [Tidy reference text](pcb/tidy-reference-text.md) |
+| Check retained reference copper under a track | [Reference copper check](pcb/reference-copper-check.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |
 | Board rules and materials | [Board rules](pcb/board-rules.md) · [Materials and dielectric construction](pcb/board-materials.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](pcb/net-class-editor.md) |
@@ -71,17 +75,18 @@ supported versions and deferred work before extending a format or consumer.
 | Persistent net records and differential pairs | [Sparse net registry](formats/net-registry-storage.md) |
 | Length-matching groups | [Board-scoped groups, commands and storage](formats/matching-groups.md) · [evaluation against routed lengths](formats/matching-groups.md#evaluating-groups) |
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) |
-| Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): record framing and limits for schematic saves |
+| Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders and inventory |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
 | Schematic document output | [Schematic PDF writer](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |
-| Object-query parsing | [Syntax, trees and byte-offset diagnostics](design/object-queries.md), without evaluation or UI |
+| Object queries | [Syntax, diagnostics, and read-only board copper evaluation](design/object-queries.md), without UI |
 | Board revision comparison | [Read-only object diff by UUID](pcb/board-object-diff.md) in the engine |
 | Pin/pad correspondence | [Complete counterparts and unavailable states](formats/pin-pad-correspondence.md) |
 | Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) · [Authored electrical intent](formats/electrical-intent.md) |
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
 | Library records | [Symbol schema](libraries/symbol-schema.md) · [Footprint and placement schema](libraries/footprint-schema.md) · [Parts, categories and manufacturer records](libraries/part-schema.md), with [format-5 descriptive metadata](libraries/part-schema.md#descriptive-metadata-and-search) · [Machine-readable schemas](schemas/) |
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |
+| Fabrication process profiles | [Portable fabrication profile document](formats/fabrication-profiles.md) |
 | Cross-sheet clipboard | [Hierarchical clipboard contract](formats/hierarchical-clipboard-contract.md) |
 | Shared geometry | [Snapshot copper queries](pcb/copper-clearance-query.md) · [Exact circular copper records](pcb/circular-copper-records.md) · [Straight via teardrop records](pcb/teardrop-records.md) · [Walkaround route planning](pcb/route-planning.md) |
 | Planar regions, solid bodies and STEP | [Geometry kernel and STEP library](design/geometry-kernel.md) · [3D model records, bindings and frames](design/3d-model-records.md) (proposed) · [Model record schema](schemas/model-v1.schema.json) |

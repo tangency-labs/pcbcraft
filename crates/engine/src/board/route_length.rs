@@ -185,7 +185,8 @@ type PathEdge = (usize, usize, usize);
 /// `measured` only when it is the only route: any copper outside the path that
 /// joins two of its junctions makes it `ambiguous`, as does any path or stub
 /// copper a filled same-net zone touches. Pads with no copper route are
-/// `not_connected`, unless a zone touches their copper, which is `ambiguous`.
+/// `not_connected`, unless a filled zone touches the copper on both sides, which
+/// is `ambiguous` because a pour may join them.
 /// Model refusals from the topology are `unsupported`. Pads off the net are a
 /// `NotFound` error.
 fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, String)]) -> Result<Value, CommandError> {
@@ -235,22 +236,31 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
         }
     }
     if distance[sink].is_infinite() {
-        // A zone pour can still join the pads; its copper has no routed length.
-        let mut seen = vec![false; node_count];
-        let mut stack = vec![source, sink];
-        let mut names: Vec<String> = Vec::new();
-        while let Some(node) = stack.pop() {
-            if std::mem::replace(&mut seen[node], true) {
-                continue;
+        // A zone pour can still join the pads, but only when the copper on both sides
+        // reaches a filled zone; one side alone in a pour leaves the other unconnected.
+        let names_of = |start: usize| {
+            let mut seen = vec![false; node_count];
+            let mut stack = vec![start];
+            let mut names: Vec<String> = Vec::new();
+            while let Some(node) = stack.pop() {
+                if std::mem::replace(&mut seen[node], true) {
+                    continue;
+                }
+                names.extend(pad_names.get(&node).into_iter().flatten().map(|name| (*name).to_owned()));
+                for &(next, index) in &adjacency[node] {
+                    names.push(topology.edges[edges[index].2].object.to_string());
+                    stack.push(next);
+                }
             }
-            names.extend(pad_names.get(&node).into_iter().flatten().map(|name| (*name).to_owned()));
-            for &(next, index) in &adjacency[node] {
-                names.push(topology.edges[edges[index].2].object.to_string());
-                stack.push(next);
-            }
-        }
-        if touches_zone(&names) {
-            return Ok(unmeasured("ambiguous", vec!["the pads are connected only through a zone pour, which has no routed length".into()]));
+            names
+        };
+        if touches_zone(&names_of(source)) && touches_zone(&names_of(sink)) {
+            return Ok(unmeasured(
+                "ambiguous",
+                vec![
+                    "the copper at both pads touches a filled zone, so they may be connected only through a pour, which has no routed length".into(),
+                ],
+            ));
         }
         return Ok(unmeasured("not_connected", vec!["no routed copper joins the two pads".into()]));
     }

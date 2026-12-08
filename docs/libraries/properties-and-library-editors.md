@@ -154,6 +154,22 @@ and set its default X/Y offset. The editor shows the whole `REF` at that positio
 and warns below the offset fields when that template may violate the default pad clearance.
 The native definition retains the offset when exported or forked.
 
+The same properties show the assembly label. By default it sits at the body
+centre with no rotation and the default text size. **Custom label position**,
+**Custom label rotation** and **Custom label size** each replace one default with
+typed values, starting from the current default. Clearing a custom setting and
+enabling it again in the same edit also starts from the default, not from the
+value it replaced. **Reset assembly label** returns
+every setting to its default. The canvas previews `REF` at the resolved
+position, rotation and size on the fabrication layer. The settings are an
+optional record: changing them leaves the authoring format unchanged, and
+exports write [`pcbcraft-footprint/21`](footprint-schema.md#assembly-label).
+Live MCP sets them with the `app.library_edit` `metadata` action's optional
+`assembly_label` member. Omitting it keeps the current settings, while `null`
+or `{}` resets them to the defaults. An object sets the settings with the members
+and limits of the published record: `position` and `size` must be objects rather than
+positional lists, and `rotation` takes whole degrees 0 to 359. Unlike the published record, the edit accepts an empty object.
+
 Footprints support SMD/plated through-hole rectangular, rounded, circular and oval
 pads. Pad numbers accept the same 1–8 alphanumeric/`+`/`-`/`_` spelling as terminal
 identifiers. Through-hole selection supplies a drill default and validates a
@@ -196,7 +212,9 @@ symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
 plated slots. The envelope records definition identity,
-revision, provenance (including a forked footprint’s original source record)
+revision, provenance (including a forked footprint’s original source record and
+a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
+`pcbcraft-library-item/12`)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512
 primitives per symbol or 1,536 primitives per footprint (covering up to 1,024
@@ -217,9 +235,19 @@ edits, history and view are kept, and the document limit does not apply. A cance
 leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
+**Library › Browse** shows Parts Library beside the document (#619). When a loaded
+source holds the document's library identity, Parts Library selects that item. The
+document's publish source is searched first, then the other loaded sources: the first
+one holding the document's published revision wins, otherwise the first one holding
+the identity, with its latest revision. Conflicting revisions are not selected. A new
+draft opens Parts Library with nothing selected. A Parts Library pane already open in
+the same window is reused instead of opening another, and then shows the selected item
+in place of what it showed before. The document keeps its pane, history and unsaved
+edits. Live clients use `app.library_document_browse` with the editor pane's `view`.
+
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
-[`pcbcraft-footprint/7`](footprint-schema.md) for footprints, including after
+[`pcbcraft-footprint/21`](footprint-schema.md) for footprints, including after
 optional records are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
@@ -290,12 +318,40 @@ coordinates in millimetres. The header shows the pin count, the number range and
 numbers that repeat within one unit; a number shown in several units is one shared
 terminal, not a duplicate. A click on a value edits it in place with the field or
 dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
-**Add pin** row adds a pin that continues the unit's last pin, and each row's bin
-deletes it. An added pin whose number another unit already shows joins that terminal
+**Add pin** row adds a pin that continues the unit's last pin and edits its first
+cell, and each row's bin deletes it. An added pin whose number another unit already shows joins that terminal
 and takes its name and type. A sorted table stays sorted when a pin is added or an
 edit in the sorted column ends. A pin without a native lead shows an empty length
 and keeps no lead unless a length is entered; its style and orientation are
 read-only until then.
+
+While a cell is being edited, the table can be filled from the keyboard. Opening a
+text cell selects its value, so typing replaces it. **Tab** and **Shift+Tab** move
+to the next or previous editable cell, continuing on the next or previous row and
+skipping read-only cells such as an existing pin's unit or the style of a pin
+without a lead.
+**Enter** moves to the first editable cell of the next row; on the last row it adds
+a pin to that row's unit, as **Add pin** does, and edits its first cell. With one
+unit, editing starts at **Number**. With several units, a pin added in the table
+starts at **Unit**, a dropdown of the symbol's units; an existing pin's unit is
+read-only, so its row starts at **Number**. When **Unit** narrows the table to one
+unit and an added pin picks another, the filter switches to the picked unit so the
+pin stays in view. **Escape** restores only the cell being edited and leaves the
+table open.
+A dropdown cell opens its list as it is entered; typing the first letters of an
+option picks it, **Up** and **Down** step through the options, and **Tab** or
+**Enter** keep the picked option and move on. These keys stay in the table: they do
+not move to the dialog's other controls or press **OK** or **Cancel**.
+
+Right-click a row for **Insert pin above**, **Insert pin below** and **Delete
+pin**. An inserted pin takes the row's unit, the next free number and its lead
+(X, style, orientation and length), one pin pitch above or below its pin, and its
+first cell (Number, or Unit with several units) opens for editing. It appears next to the row; in a sorted table it
+moves to its sorted place once an edit in the sorted column ends. While a cell is
+being edited, **Ctrl+Shift+=** (or **Ctrl+Plus**) inserts above the edited row,
+**Ctrl+=** inserts below it and **Ctrl+-** deletes it, moving the edit to the next
+row. While a cell is edited these keys do not change the interface zoom. With the
+row menu open, **Escape** closes the menu and leaves the cell edit as it is.
 
 **OK** applies all changed, added and deleted pins as one library transaction, so
 one Undo reverts the table. Name and electrical type stay the same in every unit

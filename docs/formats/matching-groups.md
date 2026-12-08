@@ -102,7 +102,30 @@ A refused edit changes nothing. Validation refusals use the code
 
 A malformed parameter shape is `invalid_params` without a reason. An unknown
 `group` or `board` is `not_found`, a 257th group on a board is `cap_exceeded`,
-and a stale `expected_revision` is `stale_revision`.
+and a stale `expected_revision` is `stale_revision`. An edit whose saved board
+document would exceed the 16 MiB native limit is `invalid_params`; a dry run
+runs the same exact size check and reports the same refusal.
+
+### Live editor
+
+When the live editor receives create, update or remove (dry runs included)
+from MCP or the Assistant, it prepares the edit on the same background worker
+as copper edits. The exact board size check walks the whole board through the
+Save writer's steps, so it runs on that worker and not in the editor frame.
+Command search still runs these commands inline, as it does copper edits.
+
+The job works on the snapshot captured when the request was admitted. If the
+project changes before it finishes, the request is refused as `stale_revision`
+with `details.current_revision` and nothing is published. An explicit zone
+pour or fill removal while the edit is pending counts as a change too, as it
+does for copper edits, even though the revision stays the same; retrying at
+that revision succeeds. A request that expires or disconnects first is
+`cancelled`. The worker prepares one edit at a time, copper edits included; a
+request arriving meanwhile is `busy`. Dry runs and updates equal to the stored
+group publish nothing.
+
+Inspection runs inline: it resolves each member by binary search in the
+registry's UUID order.
 
 ## Evaluating groups
 
@@ -174,14 +197,12 @@ it.
 
 ## Storage
 
-Groups are stored as the optional `matching_groups` array in the board's
-`board.json`, one group per line in UUID order. A board without groups writes
-no field, so its bytes are unchanged, and removing the last group removes the
-field. There is no new board format number: the array is accepted under every
-current board header (`pcbcraft-board/59` to `/67`) and refused, with a message
-naming the field and format, under older headers. Builds from before this
-change refuse a board that has the field as an unknown field rather than
-dropping it. The reader applies the same rules as the commands, apart from
+A board with groups saves as `pcbcraft-board/71` and stores a nonempty
+`matching_groups` array in `board.json`, one group per line in UUID order.
+Boards without groups keep their earlier format and bytes. Removing the last
+group restores the format required by the board’s other records. Older builds
+identify a board saved with groups as a newer board format. The reader applies
+the same rules as the commands, apart from
 `inactive_net`, and also requires canonical member and group order. See
 [native project storage](native-project-storage.md#matching-groups).
 

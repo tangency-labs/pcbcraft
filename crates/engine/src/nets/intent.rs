@@ -217,7 +217,7 @@ fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -
 
 /// Decode a saved field that is present only when authored; null is refused and the value must be
 /// an object.
-fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     named(de).map(Some)
 }
 
@@ -454,8 +454,7 @@ impl Target {
         match self {
             Self::Net { address } => {
                 let registry = Arc::make_mut(&mut candidate.net_registry);
-                let record = registry
-                    .records
+                let record = Arc::make_mut(&mut registry.records)
                     .iter_mut()
                     .find(|record| record.id == address.net)
                     .ok_or_else(|| CommandError::InvalidParams("Unknown net identity.".into()))?;
@@ -514,6 +513,7 @@ impl Session {
         }
         let candidate = request.target.replace(project, intent)?;
         if !request.dry_run {
+            candidate.carry_net_proof_after_intent_edit(project);
             self.publish_prepared_change(candidate, 0);
         }
         Ok(())

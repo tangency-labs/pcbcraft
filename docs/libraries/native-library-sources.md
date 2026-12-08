@@ -42,6 +42,15 @@ registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
 
+On desktop, choosing an empty folder in **Add library** offers **Create a library
+here** instead of an error: the **New library** form opens with that folder
+shown, its name prefilled from the folder name. Enter the library name, portable
+ID and license, then choose **Create library here** to write `library.json` into
+that folder itself and register it. **Cancel** writes nothing, and choosing a
+folder through **Add library** alone never writes files. A folder that contains
+other files but no `library.json` keeps the ordinary load error, and
+**Relocate** does not offer creation.
+
 On desktop a bundle is validated and installed into a new folder chosen in the
 picker. Existing files/folders are never overwritten, and registration happens
 only after the complete installation succeeds. A bundle whose every included
@@ -94,7 +103,17 @@ part in any loaded library, writable or read-only, that references any revision
 of the symbol blocks removal, and the error names those parts. The confirmation
 covers every revision of the symbol in the selected folder and says that only
 loaded libraries could be checked; parts, footprints, categories and existing
-project-pinned copies are retained. Footprints cannot be deleted individually yet.
+project-pinned copies are retained.
+
+A footprint is deleted the same way with **Item › Delete footprint** (#707).
+Close its document in the Footprint Editor and any part drafts with a package
+that uses it first. A generic part in any loaded library, writable or read-only,
+with a package that references any revision of the footprint blocks removal, and
+the error names those parts. The confirmation covers every revision of the
+footprint in the selected folder and says that only loaded libraries could be
+checked. Only the footprint records are removed: parts, symbols, categories,
+existing project-pinned copies, and reference images or 3D models stored in the
+folder are retained, because other footprints may use them.
 
 The host captures the native files, rechecks them under the publisher lock, and
 stages the reviewed records as a small native library folder before sending that
@@ -111,13 +130,13 @@ folder is moved out of the library. The library refreshes after the operation,
 including failure. Per-item deletion works on the Linux, macOS and Windows
 desktop apps (#707). Windows binds the library root by volume serial number and
 file index, and a drive without a Recycle Bin reports an error and follows the
-same recovery process. Symbol deletion uses the same path. The browser does not offer it. When the tool is disabled,
+same recovery process. Symbol and footprint deletion use the same path. The browser does not offer it. When the tool is disabled,
 its tooltip says why. A folder
 restored from trash contains the original manifest and deleted native records;
 there is no in-app undelete or project-Undo operation for library deletion.
 
-Live clients prepare `app.library_delete_part` or `app.library_delete_symbol` in
-the addressed Library pane, then read `library_item_deletion` from editor
+Live clients prepare `app.library_delete_part`, `app.library_delete_symbol` or
+`app.library_delete_footprint` in the addressed Library pane, then read `library_item_deletion` from editor
 inspection. Each command acts only on its own kind and confirms or cancels only
 its own review. Confirmation requires
 `phase: "confirm"` and the reviewed `token`; `phase: "cancel"` dismisses the
@@ -137,9 +156,14 @@ native relative paths to UTF-8 file contents, validated with the same engine
 rules on both platforms. Press **A** in Schematic to use the existing Parts
 Catalog placement picker; Library browsing itself never places an item.
 
-The source loader accepts at most 32 registrations including the bundled libraries, 8,192 files per
-source, 1 MiB per file and 32 MiB of decoded UTF-8 content per source. Bundles are
-also bounded to 16 MiB before decoding. Folder reads reject symlinks, special
+The source loader accepts any number of registrations. Each source is bounded to 8,192
+files, 1 MiB per file and 32 MiB of decoded UTF-8 content. Bundles are
+also bounded to 16 MiB before decoding. All loaded sources together, built-in
+libraries included, may retain at most 1 GiB of that decoded content (32 full
+sources), in the catalog shared by the desktop app and headless sessions. A load
+or refresh that would pass it is refused before the catalog changes, with the
+replacement counted in place of the source it refreshes, so every loaded source
+stays searchable; remove a source to make room. Folder reads reject symlinks, special
 files and nested item directories. Other root files, such as a library's license
 text, are not treated as native item documents; retain those notices with the
 source and comply with the asset's redistribution terms when sharing it.
@@ -292,6 +316,20 @@ schematic changes. Desktop live Apply checks save limits on a worker and refuses
 an obsolete request before editing. Run the board design checks after applying;
 this command does not repair routing. One Undo restores the prior package and
 mapping. Neither preview nor Apply writes to a library source.
+
+A board relation that names this footprint pins its old revision. Apply
+checks relations the same way as other board edits, but the preview's
+`acceptance` covers only the package change. If a relation would need a remap
+or would be lost, Apply returns `unavailable` with `details.reason` set to
+`remap_required` or `would_lose`. `details.rows` lists the affected relations.
+The board, revision and Undo history do not change. Delete those relations,
+preview and apply the revision again, then add the relations again. A relation
+on another footprint whose references do not change is not a remap or a loss.
+A changed pad can still short a copper island that holds any footprint named by
+a relation, including another one. Apply then returns `unavailable` with
+`details.reason` `affected_short`, and `details.rows.nets` names the two nets
+instead of relations. Nothing changes; resolve the short before you apply again.
+The desktop worker runs the same check before it checks save limits.
 
 ## Adopt non-geometric revisions
 
@@ -446,12 +484,14 @@ of `categories/*.json`, `manufacturer-parts/*.json`, `models/*.json` or
 validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with
-plated slots, opposite-side copper (`pcbcraft-footprint/8`) and per-layer pad
-stacks (`pcbcraft-footprint/9`). Format `pcbcraft-footprint/7` and later accept
+plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
+stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`) and assembly label settings
+(`pcbcraft-footprint/21`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
-`pcbcraft-footprint/6` refuses orientation metadata, and formats 8 and 9 must
-match their authored pad-stack fields. An older format must match the authored
-holes. Part documents and
+`pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
+match their authored pad-stack fields, and only `pcbcraft-footprint/21`
+accepts `assembly_label` (with optional per-layer pad stacks). An older format
+must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.
 A part that uses a supported format but has invalid values, such as a description
@@ -553,9 +593,16 @@ make a refused one loadable.
 
 ## Edit and publish native items
 
-On desktop, **New → Library** creates a native library in an unused folder and
+On desktop, **New → Library** creates a native library in a folder you choose and
 registers it after its manifest is durably written. Choose its name, portable
-library ID and license before selecting the folder. The `user` placeholder,
+library ID and license, then **Choose folder…**. Pick an existing empty folder to
+make it the library itself, or make a new folder in the picker. A folder that
+already contains anything is refused and nothing is written, and so is a new library
+when the saved library list or the 1 GiB catalog limit is already full. If creation fails
+partway, cleanup removes the files and folders it made, including a folder it
+created, so a chosen folder is usually left empty for another try. Cleanup is best
+effort: anything another program made or replaced meanwhile is kept, and the error
+then says what remains, so that folder must be emptied before trying again. The `user` placeholder,
 `project-` IDs and bundled identities cannot be publishing destinations. External
 source manifests claiming `project-` IDs are refused; existing project-pinned
 records keep their addresses.
@@ -627,18 +674,20 @@ engine to read a path.
 | --- | --- |
 | `library.load_source` | `source` is a personal portable ID; `documents` maps supported relative paths to file text. Returns source inspection. |
 | `library.list_sources` | No parameters. Returns source identities, trusted `builtin` status, licenses, counts and file/conflict diagnostics. |
-| `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category` or `part`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
+| `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category`, `part`, `manufacturer_part` or `model`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
 | `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
+| `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record and its asset identity without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
 
 Part search also matches authored description and keyword text, but not link
 labels or URLs; see [descriptive metadata](part-schema.md#descriptive-metadata-and-search)
 for the normalization and bounds.
 
-Use `execute` with normal inspection enabled to receive these results;
-`inspect: false` intentionally returns only the unchanged project revision for
-these source commands. The focused headless `library.preview_pin_remap` query is
-an exception: it preserves its candidate/current-evidence report with `inspect:false`.
+With `inspect: false`, `library.load_source` and `library.remove_source` return
+only the unchanged project revision; the read commands (`library.list_sources`,
+`library.search`, `library.read_symbol`, `library.prepare_model_import` and the
+focused headless `library.preview_pin_remap` query with its candidate/current-evidence
+report) keep their results.
 The live `app.library_pin_remap` window command instead follows normal editor
 inspection suppression; use inspection to obtain its captured token/report.
 See [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering).
@@ -678,8 +727,8 @@ reading the whole project. Give exactly one address:
 Every reply has the unchanged project `revision`, `source` (`library` or
 `project`) and `definition`. The definition uses the native symbol fields
 (`library`, `id`, `revision`, `format`, `name`, `reference_prefix`,
-`default_value`, and `provenance`, `behavior`, `defaults` and `category` when
-present). Each entry in `units` keeps its native `id` and `drawing` and lists
+`default_value`, and `provenance`, `behavior`, `defaults`, `category` and the
+symbol's own [`source`](symbol-schema.md#source-provenance) when present). Each entry in `units` keeps its native `id` and `drawing` and lists
 its `pins` as rows:
 
 | Field | Meaning |
@@ -705,6 +754,69 @@ in read-only sessions and through live MCP, and keeps its reply with
 `inspect: false`. A reply over 4 MiB is refused with `cap_exceeded`. An unknown
 placed symbol or unavailable record gives `not_found`; a record with
 conflicting loaded copies gives `unavailable`.
+
+### Importing a 3D model
+
+`library.prepare_model_import` turns one STEP file into a
+[`pcbcraft-model/1`](../design/3d-model-records.md) record for a native library.
+It takes the destination `documents` (including `library.json`, as for
+`library.prepare_publication`), `metadata`, `step_base64`, and optional
+`base_revision` and `allow_older`. It writes nothing and accepts no path.
+
+| `metadata` field | Meaning |
+| --- | --- |
+| `name`, `license` | Required, as for other records |
+| `redistribution` | Required: `allowed`, `not_allowed` or `unknown`; there is no default |
+| `source` | Required provenance: `kind`, `reference`, `locator` |
+| `id` | Optional portable ID. Omitted, it is derived from `name` like a file name stem, and must be new to the library |
+| `up_axis` | Optional `z` (default) or `y` |
+| `origin_offset` | Optional `{x_nm, y_nm, z_nm}`, each within ±100,000,000 |
+
+- **File.** 1 byte to 8 MiB inline (about 10.7 MiB as base64). The whole
+  request, `documents` and the JSON envelope included, must fit the 16 MiB MCP
+  frame, so a large library can still get `request too large`; a model record allows 64 MiB, which the desktop imports from a path.
+  The STEP reader must accept every solid: a file it rejects, one with no
+  solid, or one with any refused solid is refused. Any refused solid is
+  reported first: the error counts them and names the first refused entity
+  and its geometry code. Only a file with no solid and no refused solid
+  reports that it contains no solid.
+- **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
+  for other publications, needs a `base_revision` no older than the latest
+  revision, or `allow_older`. Content identical to the latest revision is refused
+  as already published; older revisions are not compared.
+- **Result.** `address`, the record in `documents` under its generated path
+  (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
+  stem, and a taken name gets a `-N` suffix, so use the returned key rather
+  than building it from `name`),
+  `asset` with its `path` (`models/assets/<sha256>.step`), `sha256` and
+  `size_bytes`, and `saved: false`. The bytes are not echoed; the result is
+  kept with `inspect: false`.
+
+It runs in headless and read-only sessions. An open editor refuses it with
+`unavailable`, because reading STEP would block the editor.
+
+In the desktop app, **Parts Library › New › 3D model** opens a file picker and
+a form for the name, license, redistribution and source
+([how to](library-workspace.md#how-to-import-a-3d-model)). The form derives the
+ID from the name, so it imports new models only. A new revision, an explicit
+ID or an orientation needs the command itself: `id`, `up_axis` and
+`origin_offset` go inside `metadata`, while `base_revision` and `allow_older`
+are top-level parameters beside it. The form runs `app.library_import_model`, which imports a file by path and
+publishes it: `source` (a registered writable library, as for
+`app.library_publish`), `path` (an absolute `.step` or `.stp` file), the same
+`metadata`, and optional `base_revision` and `allow_older`. A worker thread reads
+at most 64 MiB + 1 byte, runs the same preparation, writes the asset and then
+the record, and refreshes the catalog, so `library.search` with `kind: "model"`
+lists the model. The outcome is reported in `library_editors.notice`, and an
+uncertain write in `library_editors.publication.unconfirmed` (document `0`).
+While it is unconfirmed, `app.library_verify_model_import` (no parameters)
+verifies it: it writes or confirms that same captured revision, never another.
+In the desktop app, **New › 3D model** becomes **Verify unconfirmed 3D model
+import** for this, and **Review edits** in the close prompt runs it too when no
+part or library document is unsaved. Importing the captured request again (same
+`source`, `metadata` and file contents) is a retry and also verifies it. Any
+other import is refused with nothing written, and runs as asked once the
+capture is verified. Headless MCP answers `needs_live_editor`.
 
 ## Part definitions and categories
 
@@ -747,8 +859,26 @@ and `placement: "here"`, `"beside"` or `"window"`. `inspect_editor` reports
 Type, query and selected exact key. `app.library_browse` changes those view-only
 choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable part.
 `app.library_source` uses the same source actions as the ribbon: `add`, `refresh`,
-`relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add/relocate/export open host pickers, and Delete retains
+`relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add and relocate open a host picker only when `path` is absent (below); export always opens one, and Delete retains
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
+
+On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
+the picker, so an agent can finish the step without a person. `new` with `path`
+also takes optional `name` (default: the folder name), `library_id` (default:
+derived from the name, as the form does) and `license` (default:
+`MIT OR Apache-2.0`). The command refuses a `name` or `library_id` longer than
+64 characters and a `license` longer than 128, the library manifest's own limits.
+It applies the form's ID rules and writes through the same create path as the
+New library folder picker: an empty folder (or a path that does not exist yet)
+becomes the library itself, with no subfolder, and a folder that already holds
+anything is refused with nothing written. `add` with `path` loads the library in
+that folder; an empty folder keeps the load error instead of opening **Create a
+library here**, so use `new` with `path` for it. `path` is limited to 4096 UTF-8
+bytes (the schema's `maxLength` counts characters, so it is only an upper bound):
+a longer `path` is refused when the command is admitted, and a longer folder from
+a picker is refused before it registers, because saved registrations keep at most
+4096 bytes. The library is
+registered when `inspect_editor` shows it as a source.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
 exact symbol/footprint/part/orderable, or switches to the open document when that
@@ -758,6 +888,9 @@ accepts `definition_revision` with `item` to select an older revision explicitly
 `source`, and optional `allow_older` or `copy`. A different destination library
 creates a new item identity; `copy: true` does the same within one library. These live commands share the GUI handlers.
 `app.library_copy` creates an independent copy of an open draft.
+`app.library_import_model` imports a STEP file by path into a writable source, and
+`app.library_verify_model_import` verifies an unconfirmed import
+(see [importing a 3D model](#importing-a-3d-model)).
 
 Headless or live MCP can call `library.prepare_publication` with the captured
 `item` envelope, transported destination `documents` (including `library.json`),
@@ -800,8 +933,11 @@ that fixed requirement. Each package selects an exact footprint revision. When a
 explicitly assign every physical pad to a symbol terminal or to Unconnected.
 Several pads can belong to one terminal. Selecting a mapping row highlights its
 pad and corresponding terminal, including a terminal on another symbol unit.
-Units are read-only here and remain editable in the Symbol Editor. The model
-slot is reserved for future package-bound 3D support.
+Units are read-only here and remain editable in the Symbol Editor. Package
+details bind the package to an exact 3D model revision, mark it as having no
+body, or leave it unbound, and a bound model takes an alignment; see the
+[library workspace](library-workspace.md) for the form and the
+[model record contract](../design/3d-model-records.md) for the binding.
 
 The part document also carries **Description**, **Keywords** and **Links**
 fields: a one-line summary, a list of search tags and a list of label/URL
@@ -815,7 +951,9 @@ declared envelope and resolves the exact dependencies.
 
 The editor prepares new generic part revisions in `pcbcraft-part/6`, whether
 or not they carry device ratings or descriptive metadata. Clearing an optional
-field keeps the format current. An edited definition has a different dependency
+field keeps the format current. A package with a 3D model binding makes the
+revision `pcbcraft-part/7`, and publication requires its exact model record to
+be loaded. An edited definition has a different dependency
 digest, so placement captured against the earlier content must be refreshed.
 Schematic placement still requires an exact symbol.
 
@@ -837,7 +975,10 @@ its manufacturer/MPN document, with package, optional datasheet and typed
 specifications. Datasheet links are saved as text and are never fetched on load.
 The exact owning generic part must already resolve before its orderable record
 can publish. Both records use the ordinary Parts Catalog placement and offline
-project-pinning path; plain symbol placement remains available.
+project-pinning path; plain symbol placement remains available. Placement fills
+the instance's Manufacturer, part number, Datasheet, Description and text
+specification fields from these records; see
+[library data in instance fields](part-schema.md#library-data-in-instance-fields).
 
 Drawing editors show the loaded generic parts that use their published revision.
 Publishing a later drawing revision offers those parts for review. Each selected
@@ -858,7 +999,10 @@ filesystem paths and never confirms a save.
 `app.part_reference` chooses a typed association field at the captured document
 revision. A `new_package` field includes a new stable package ID and creates it
 only when an exact footprint is confirmed. A footprint field includes its stable package ID; changing it clears
-that package's old map before explicit remapping. Category and generic-part
+that package's old map before explicit remapping. A package's 3D model binding,
+including `no_body` and its alignment, is set through `app.part_edit`; the part
+form's model chooser keeps the alignment when another revision of the same model
+is chosen. Category and generic-part
 changes clear only their dependent values. Re-selecting the same exact address
 is a no-op. `library.search` accepts `include_older: true` to browse the same
 available, unambiguous exact revisions through MCP; default search stays latest-only.
@@ -888,9 +1032,9 @@ edits unchanged; they are not a project validation policy.
 The expanded catalog starts at about 70% of the window and remembers resizing
 through its lower-right corner. Its result cache tracks source and filter changes,
 while the existing list renderer draws only visible rows. Search covers all
-loaded libraries, part names/IDs and manufacturer/MPN metadata. Native source
-bounds allow 32 registrations including built-ins, 8,192 files per source and
-32 MiB per source, with the existing 1 MiB per-file limit.
+loaded libraries, part names/IDs and manufacturer/MPN metadata. The number of native
+sources is not capped; each source keeps its bounds of 8,192 files and 32 MiB,
+with the existing 1 MiB per-file limit, within the 1 GiB total described above.
 
 Expanded Parts Catalog results use a dense table with Part, Default value and
 Library source columns, with the selected symbol and package details on the

@@ -68,6 +68,8 @@ pub(crate) enum Tool {
         id: Option<u64>,
         offset: Vec2,
         revision: u64,
+        /// Moved by a held drag: the release places it. Otherwise a click places it.
+        held: bool,
     },
     PlaceSymbol {
         definition: Arc<SymbolDefinition>,
@@ -160,6 +162,9 @@ pub(crate) enum Click {
     FinishSheetGesture(Option<crate::hierarchy::Geometry>),
     SelectHierarchy(crate::hierarchy::Kind, u64),
     HierarchyPlace(Point),
+    /// A drag on a hierarchical label picks it up, keeping this pointer-to-anchor offset.
+    HierarchyLabelDrag(u64, Vec2),
+    HierarchyCancel,
     HierarchyClipboard(crate::hierarchy::Kind, u64, tool_menu::Action, egui::Context),
     HierarchyAction(crate::hierarchy::Kind, u64, crate::hierarchy::Action),
     Place(Point),
@@ -508,7 +513,7 @@ pub(crate) fn show(
             }
             _ => Point { x_nm: 0, y_nm: 0 },
         };
-        wires::paint_selected_leg(&painter, rect, camera, leg, offset);
+        wires::paint_selected_leg(&painter, rect, camera, leg, offset, &appearances, display.appearance);
     }
     let visible = rect.expand((unit_step * 5.0).max(theme::SCHEMATIC_FIT_MARGIN));
     for symbol in project
@@ -571,7 +576,7 @@ pub(crate) fn show(
         && let Some(pointer) = response.hover_pos()
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Backtick))
     {
-        let endpoint = wires::leg_at(project, camera, rect, pointer, revision)
+        let endpoint = wires::leg_at(project, camera, rect, pointer, revision, &appearances)
             .and_then(|leg| project.wires().iter().find(|wire| wire.id() == leg.wire))
             .map(|wire| wire.endpoints()[0]);
         return Some(Click::ProbeNet(endpoint));
@@ -782,7 +787,8 @@ pub(crate) fn show(
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         && (!filters.symbols || fields::at(ui, project, camera, rect, origin).is_none())
     {
-        let selected_drag = selected.single_wire().and_then(|wire| wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect)));
+        let selected_drag =
+            selected.single_wire().and_then(|wire| wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect), &appearances));
         let drag = match selected_drag {
             Some(drag) => Some(drag),
             None => wires::handle_at(project, camera, rect, origin, camera.snap(origin, rect)).ok()?,
@@ -817,11 +823,11 @@ pub(crate) fn show(
             && !modifiers.ctrl
             && !modifiers.command
             && let Some(wire) = selected.single_wire()
-            && let Some(drag) = wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect))
+            && let Some(drag) = wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect), &appearances)
         {
             return Some(Click::GrabReshape(drag));
         }
-        let hit = selection::at(ui, project, camera, rect, origin, filters);
+        let hit = selection::at(ui, project, camera, rect, origin, filters, &appearances);
         if right || hit.is_empty() || modifiers.shift || modifiers.ctrl || modifiers.command {
             return Some(Click::StartBox(BoxDrag {
                 start: origin,
@@ -838,7 +844,7 @@ pub(crate) fn show(
             return Some(Click::MoveItems { items: selected.clone(), origin: camera.snap(origin, rect), pickup: false, disconnect: false });
         }
         if let Some(wire) = hit.single_wire()
-            && let Some(drag) = wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect))
+            && let Some(drag) = wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect), &appearances)
         {
             return Some(Click::GrabReshape(drag));
         }
@@ -847,7 +853,8 @@ pub(crate) fn show(
 
     if tool.is_none() && (input_enabled || response.context_menu_opened()) {
         // A right-click names its symbol this frame; afterwards the menu follows the selection.
-        let pressed = response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten();
+        let routed = input_enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
+        let pressed = routed.or_else(|| response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten());
         let choices_key = response.id.with("symbol_choices");
         if let Some(pointer) = pressed {
             let hits = if filters.symbols {
@@ -899,17 +906,21 @@ pub(crate) fn show(
                         }
                     }
             });
+        // Use ordinary selection precedence here too: a wire must not become a symbol menu
+        // just because its visible stroke crosses a generous body-selection box.
+        let picked = pressed.map(|pointer| selection::at(ui, project, camera, rect, pointer, filters, &appearances));
+        let wire_picked = picked.as_ref().is_some_and(|hit| hit.single_wire().is_some());
         let mut target = match pressed {
-            Some(pointer) => filters.symbols.then(|| symbol_at(project, camera, rect, pointer)).flatten().map(|(symbol, _)| symbol.id()),
+            Some(_) => picked.as_ref().and_then(Selection::single_symbol).map(str::to_owned),
             None => selected.single_symbol().filter(|_| filters.symbols).map(str::to_owned),
         };
-        if let Some(current) = selected.single_symbol().filter(|current| choices.iter().any(|(id, _)| id == current)) {
+        if !wire_picked && let Some(current) = selected.single_symbol().filter(|current| choices.iter().any(|(id, _)| id == current)) {
             target = Some(current.to_owned());
         }
         let mut group = selected.len() > 1
             && (pressed.is_none()
                 || pressed.is_some_and(|p| {
-                    let hit = selection::at(ui, project, camera, rect, p, filters);
+                    let hit = selection::at(ui, project, camera, rect, p, filters, &appearances);
                     !hit.is_empty() && hit.is_subset(selected)
                 }));
         // Capture the menu's hit once. An empty-space menu must not turn into the selected
@@ -927,7 +938,9 @@ pub(crate) fn show(
         let origin_id = response.id.with("wire_menu_origin");
         if let Some(pointer) = pressed {
             ui.data_mut(|data| data.insert_temp(origin_id, pointer));
-            let leg = (filters.wires && target.is_none() && !group).then(|| wires::leg_at(project, camera, rect, pointer, revision)).flatten();
+            let leg = (filters.wires && target.is_none() && !group)
+                .then(|| wires::leg_at(project, camera, rect, pointer, revision, &appearances))
+                .flatten();
             ui.data_mut(|data| match leg {
                 Some(leg) => {
                     data.insert_temp(leg_id, leg);
@@ -950,7 +963,7 @@ pub(crate) fn show(
         let join = ui.data(|data| data.get_temp::<wires::JoinTarget>(join_id)).filter(|_| group);
         let grab = leg.as_ref().filter(|leg| leg.revision == revision).and_then(|leg| {
             let pointer = ui.data(|data| data.get_temp::<Pos2>(origin_id))?;
-            let mut drag = wires::reshape_at(project, camera, rect, &leg.wire, pointer, camera.snap(pointer, rect))?;
+            let mut drag = wires::reshape_at(project, camera, rect, &leg.wire, pointer, camera.snap(pointer, rect), &appearances)?;
             drag.pickup = true;
             Some(drag)
         });
@@ -959,7 +972,7 @@ pub(crate) fn show(
             (_, Some(leg)) => format!("canvas_menu:{}:schematic:wire:{}:{}", view_id.0, leg.wire, leg.leg),
             _ => format!("canvas_menu:{}:schematic", view_id.0),
         };
-        let picked = menu::named_context(&response, scope.clone(), |ui| {
+        let picked = menu::named_context_with_click(&response, scope.clone(), routed, |ui| {
             if let Some((_, _, target, marked)) = &pin {
                 if (!marked || !group)
                     && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" }).shortcut(if *marked { "Del" } else { "Q" }).show(ui)
@@ -971,7 +984,7 @@ pub(crate) fn show(
                 }
                 menu::separator(ui);
             }
-            if choices.len() > 1 {
+            if target.is_some() && choices.len() > 1 {
                 if let Some(chosen) = MenuItem::new("Select symbol")
                     .submenu(ui, |ui| {
                         let tokens = Tokens::get();
@@ -1104,6 +1117,7 @@ pub(crate) fn show(
         && !(filters.pins && crate::no_connect::pin_at(project, camera, rect, pointer, selected).is_some())
         && !(filters.no_connects && crate::no_connect::marker_at(project, camera, rect, pointer).is_some())
         && (!filters.symbols || fields::at(ui, project, camera, rect, pointer).is_none())
+        && !crate::hierarchy::selects_pin(project, camera, ui.ctx(), rect, pointer, filters)
         && let Some(anchor) = wires::node_at(project, camera, rect, pointer, draft, revision)
         && let Some(point) = anchor.position(project)
         && (!filters.symbols
@@ -1126,15 +1140,16 @@ pub(crate) fn show(
             return None;
         }
         if filters.wires {
-            let selected_drag =
-                selected.single_wire().and_then(|wire| wires::reshape_at(project, camera, rect, wire, pointer, camera.snap(pointer, rect)));
+            let selected_drag = selected
+                .single_wire()
+                .and_then(|wire| wires::reshape_at(project, camera, rect, wire, pointer, camera.snap(pointer, rect), &appearances));
             let mut drag = match selected_drag {
                 Some(drag) => Some(drag),
                 None => wires::handle_at(project, camera, rect, pointer, camera.snap(pointer, rect)).ok()?,
             }
             .or_else(|| {
-                let hit = selection::at(ui, project, camera, rect, pointer, filters);
-                wires::reshape_at(project, camera, rect, hit.single_wire()?, pointer, camera.snap(pointer, rect))
+                let hit = selection::at(ui, project, camera, rect, pointer, filters, &appearances);
+                wires::reshape_at(project, camera, rect, hit.single_wire()?, pointer, camera.snap(pointer, rect), &appearances)
             });
             if let Some(drag) = &mut drag {
                 drag.pickup = true;
@@ -1167,7 +1182,9 @@ pub(crate) fn show(
         if let Some(field) = fields::at(ui, project, camera, rect, pointer) {
             return Some(Click::EditField(field));
         }
-        if let Some((symbol, _)) = symbol_at(project, camera, rect, pointer) {
+        if (!filters.wires || wires::at(project, camera, rect, pointer, &appearances).is_none())
+            && let Some((symbol, _)) = symbol_at(project, camera, rect, pointer)
+        {
             return Some(Click::Edit(SymbolAction::EditFields, symbol.id()));
         }
     }
@@ -1190,7 +1207,7 @@ pub(crate) fn show(
             let modifiers = ui.input(|i| i.modifiers);
             return Some(choose(selected.combine(&Selection::one_symbol(field.symbol), modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
-        let hit = selection::at(ui, project, camera, rect, pointer, filters);
+        let hit = selection::at(ui, project, camera, rect, pointer, filters, &appearances);
         let modifiers = ui.input(|i| i.modifiers);
         if !hit.no_connects.is_empty() {
             return Some(choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command)));
@@ -1210,13 +1227,13 @@ pub(crate) fn show(
             && !modifiers.ctrl
             && !modifiers.command
             && hit.single_wire().is_some()
-            && let Some(leg) = wires::leg_at(project, camera, rect, pointer, revision)
+            && let Some(leg) = wires::leg_at(project, camera, rect, pointer, revision, &appearances)
         {
             return Some(Click::SelectLeg(leg));
         }
         let click = choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command));
         if hit.is_empty() {
-            let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters);
+            let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters, &appearances);
             if !excluded.is_empty() {
                 return Some(Click::Excluded(Box::new(click), excluded));
             }
