@@ -10,7 +10,7 @@ shared ranked keyword and EDA-synonym search across command IDs, titles and
 summaries. A filtered search ignores `detail`: it returns full summaries and
 parameter schemas for at most the top 5 matches and compact descriptors without
 a parameter schema for any further matches, so a caller can invoke one of the
-top 5 in one round trip but needs `describe_command` (or `describe_commands`) for a later match's
+top 5 in one round trip but needs `describe_command` for a later match's
 parameter schema before invoking it. A whitespace-only `filter` counts as
 absent: the full unfiltered catalog comes back, honoring `detail` (full
 descriptors by default), without the top-5 cap.
@@ -30,11 +30,11 @@ plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
 honor `filter` and `allowed_only`, and `detail` when there is no filter. The
-`catalog_revision` covers the unfiltered catalog. `describe_commands` uses the
-same two-part text and `structuredContent` envelope: `commands` holds the
-requested descriptors in order, with the same `"allowed": false` marks when out
-of scope, and per-entry `{"id", "error"}` objects for unknown, headless-only or
-live-only IDs without failing unrelated valid entries. A headless `describe_command`
+`catalog_revision` covers the unfiltered catalog. `describe_commands` uses the same two-part text and
+`structuredContent` envelope: `commands` holds the requested descriptors in
+order, with the same `"allowed": false` marks when out of scope, and per-entry
+`{"id", "error"}` objects for unknown, headless-only or live-only IDs without
+failing unrelated valid entries. A headless `describe_command`
 likewise returns `{"command": <descriptor>, "scope": "edit"}` as
 `structuredContent`; its first text part is the descriptor and its second
 `{"scope": "edit"}`. A live editor's `describe_command` returns the descriptor
