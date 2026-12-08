@@ -432,7 +432,10 @@ another command.
 `nets.inspect_appearance` reports a logical net’s effective schematic wire
 override and identity status. It is a query, so a `--read-only` session can run it. `nets.set_appearance` takes `expected_revision`,
 a net `target` and an `appearance` patch. Send an RGB `color` array or a
-`width_cp` integer from 50 to 800 hundredths of a point to set those channels.
+`width_cp` integer from 50 to 800 hundredths of a point at 100% drawing zoom to
+set those channels. Wire widths scale with zoom and retain a minimum visible
+stroke in an overview. Clearing the width uses the 0.96-point default, matching
+a standard 120 µm pin lead at the nominal drawing scale.
 Use a nonempty `clear` array naming `color` or `width_cp` to remove individual
 overrides, or use `{}` or `null` to reset both.
 
