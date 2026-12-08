@@ -2445,6 +2445,31 @@ fn mcp_slides_wire_segments_and_rejects_stale_retries() {
     assert_eq!(undone["project"], drawn["project"]);
 }
 
+/// A T-join over MCP with `inspect: false` names the split wire and its pieces, so the next
+/// join targets a returned ID without reading the project back.
+#[test]
+fn mcp_draw_wire_reports_split_wires_without_inspection() {
+    let mut server = server();
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"name":"Bus"}})));
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    let mut draw = |from: Value, to: Value, revision: &Value| {
+        body(&call(
+            &mut server,
+            "execute",
+            json!({"command":pcbcraft_engine::DRAW_WIRE,"params":{"from":from,"to":to,"bends":[],"expected_revision":revision},"inspect":false}),
+        ))
+    };
+    let bus = draw(point(0, 0), point(40, 0), &json!(1));
+    assert!(bus.get("project").is_none());
+    let wire = bus["wire_changes"]["created"][0]["wire"].clone();
+    let joined = draw(json!({"wire":wire,"at":point(10,0)}), point(10, 6), &bus["revision"]);
+    let split = &joined["wire_changes"]["split"][0];
+    assert_eq!(split["wire"], wire);
+    let right = split["into"].as_array().unwrap().iter().find(|piece| piece["wire"] != wire).unwrap()["wire"].clone();
+    let again = draw(json!({"wire":right,"at":point(20,0)}), point(20, 6), &joined["revision"]);
+    assert_eq!(again["wire_changes"]["split"][0]["wire"], right);
+}
+
 /// Headless MCP discovers the strict attachment schema and connects explicit endpoints through
 /// the shared command; stale retries fail without affecting the one-step undo history.
 #[test]
@@ -2688,6 +2713,8 @@ fn mcp_branches_into_wire_segments_and_heals_selection() {
         "params":{"from":point(10,10),"to":{"wire":wire,"at":point(10,0)},"bends":[],"expected_revision":state["revision"]}}),
     ));
     assert_eq!(state["project"]["schematic"]["wires"].as_array().unwrap().len(), 3);
+    // Only the draw reply reports its wire changes; the inspection is otherwise the same.
+    assert!(state.as_object_mut().unwrap().remove("wire_changes").is_some());
     let request = json!({"command":command,"params":{"items":{"symbols":[],"wires":[wire]},"expected_revision":state["revision"]}});
     let healed = body(&call(&mut server, "execute", request.clone()));
     assert_eq!(healed, state, "this branch is already normalized");
