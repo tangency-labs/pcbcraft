@@ -1146,14 +1146,15 @@ fn a_picked_model_does_not_replace_another_dialog() {
     let (mut app, temp) = fixture();
     let ctx = Context::default();
     app.dialog = Dialog::LibraryClose(None);
-    complete_with(&mut app, &ctx, Completion::ModelPicked(temp.path().join("box.step")));
+    complete_with(&mut app, &ctx, Completion::ModelPicked(temp.path().join("boîtier.step")));
     assert!(matches!(app.dialog, Dialog::LibraryClose(None)));
     app.dialog = Dialog::None;
     app.poll_library_publication(&ctx);
-    assert!(matches!(&app.dialog, Dialog::ModelImport(draft) if draft.name == "box"));
+    assert!(matches!(&app.dialog, Dialog::ModelImport(draft) if draft.name == "boîtier" && draft.origin == "boîtier.step"));
 }
 
-/// A picked path that is not valid UTF-8 is refused in the form instead of panicking on Import.
+/// A non-UTF-8 filename is escaped before rendering and refused on Import,
+/// without depending on platform fonts to supply the replacement character.
 #[cfg(unix)]
 #[test]
 fn gui_import_3d_model_refuses_a_non_utf8_path() {
@@ -1162,7 +1163,12 @@ fn gui_import_3d_model_refuses_a_non_utf8_path() {
     let (mut app, temp) = fixture();
     let ctx = Context::default();
     let step = temp.path().join(std::ffi::OsStr::from_bytes(b"box\xff.step"));
-    complete_with(&mut app, &ctx, Completion::ModelPicked(step));
+    complete_with(&mut app, &ctx, Completion::ModelPicked(step.clone()));
+    let Dialog::ModelImport(draft) = &app.dialog else { panic!("model import form missing") };
+    assert_eq!(draft.path, step);
+    assert_eq!(draft.name, r"box\xff");
+    assert_eq!(draft.origin, r"box\xff.step");
+    assert_eq!(model_path_text(draft.path.file_name()), r"box\xff.step");
     let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     h.get_by_role_and_label(egui::Role::TextInput, "License").click();
