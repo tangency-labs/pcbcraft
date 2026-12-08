@@ -431,6 +431,7 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         return Ok(Plan {
             adjusted_target: None,
             start_blocked,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(ShoveStats::default()),
@@ -447,6 +448,7 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
             return Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: Some(ShoveStats::default()),
@@ -631,6 +633,7 @@ impl<'a> Search<'a> {
                     outcome: Outcome::Reached,
                     adjusted_target: None,
                     start_blocked: false,
+                    start_blocker: None,
                     replacements: Vec::new(),
                     via_moves: Vec::new(),
                     shove: None,
@@ -732,6 +735,7 @@ impl<'a> Search<'a> {
         Ok(Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(stats),
@@ -773,6 +777,7 @@ impl<'a> Search<'a> {
                     return Ok(Plan {
                         adjusted_target: None,
                         start_blocked: false,
+                        start_blocker: None,
                         via_moves: Vec::new(),
                         replacements: Vec::new(),
                         shove: None,
@@ -794,6 +799,7 @@ impl<'a> Search<'a> {
             Err(super::walkaround::Stop::Exhausted) => Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: None,

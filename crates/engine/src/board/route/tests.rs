@@ -1001,3 +1001,30 @@ fn shove_pickup_uses_first_fixed_segment_after_a_via() {
     assert_eq!(result, plan([segment, via]));
     assert_eq!(result["route_plan"]["outcome"]["kind"], "reached");
 }
+
+/// A pickup refused by the board edge names nothing, even when a later preview leg hits copper.
+/// The head decides the refusal; the preview legs must not lend it their own blocker.
+#[test]
+fn edge_refused_pickup_does_not_blame_a_preview_leg() {
+    let mut s = board();
+    let layer = copper_layers(&s)[0];
+    add(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":WIDTH,"points":[p(20_000_000, 15_000_000), p(20_000_000, 25_000_000)]}));
+    let mut request = request(&s, p(24_900_000, 20_000_000), p(15_000_000, 20_000_000));
+    request.mode = Mode::Highlight;
+    let plan = plan(&s, &request);
+    assert!(plan.start_blocked, "the head is inside the edge clearance: {plan:?}");
+    assert!(plan.start_blocker.is_none(), "the board edge has no query address: {plan:?}");
+    assert!(plan.blocker.is_some(), "the preview leg still reports its own blocker: {plan:?}");
+}
+
+/// A pickup refused by a named pad carries that pad, so the refusal can name it.
+#[test]
+fn named_head_blocker_is_reported_for_the_refusal() {
+    let s = board();
+    let footprint = view(&s).footprints().next().unwrap();
+    let (id, head) = (footprint.id.clone(), footprint.position);
+    let plan = plan(&s, &request(&s, head, p(head.x_nm, head.y_nm - 5_000_000)));
+    assert!(plan.start_blocked, "both pads sit inside the pickup clearance: {plan:?}");
+    let blocker = plan.start_blocker.as_deref().unwrap_or_default();
+    assert!(blocker.starts_with(&id), "the refusal names a pad of the footprint: {plan:?}");
+}

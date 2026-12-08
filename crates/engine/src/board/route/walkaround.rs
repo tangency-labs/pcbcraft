@@ -217,6 +217,9 @@ impl<'a> Walker<'a> {
     pub(super) async fn highlight(&mut self, request: &Request) -> Result<Plan, Stop> {
         let points = super::posture::elbow(request.head, request.target, request.posture, request.flipped);
         let head = self.check(self.head, self.head).await?;
+        // Keep the head's own blocker: the preview legs add theirs below, and only the head
+        // decides whether the pickup itself is refused.
+        let head_blocker = head.blockers.first().map(|b| b.0);
         let mut legal = head.legal;
         let mut blockers = head.blockers;
         for pair in points.windows(2) {
@@ -232,6 +235,7 @@ impl<'a> Walker<'a> {
         };
         let mut plan = self.plan(points, outcome, blockers.first().map(|b| b.0));
         plan.start_blocked = !head.legal;
+        plan.start_blocker = head_blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
         plan.collisions = blockers.into_iter().map(|(index, _)| self.query[index].name.clone()).collect();
         Ok(plan)
     }
@@ -245,8 +249,10 @@ impl<'a> Walker<'a> {
     pub(super) async fn run(&mut self, request: &Request) -> Result<Plan, Stop> {
         let head = self.check(self.head, self.head).await?;
         if !head.legal {
-            let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, head.blockers.first().map(|b| b.0));
+            let head_blocker = head.blockers.first().map(|b| b.0);
+            let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, head_blocker);
             plan.start_blocked = true;
+            plan.start_blocker = head_blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
             return Ok(plan);
         }
         if self.head == self.target {
@@ -376,6 +382,7 @@ impl<'a> Walker<'a> {
         Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: None,

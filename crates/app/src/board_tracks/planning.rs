@@ -231,7 +231,7 @@ impl Planning {
     pub(super) fn start_blocker(&self) -> Option<String> {
         let (wanted, ready) = (self.wanted.as_ref()?, self.ready.as_ref()?);
         (wanted.key == ready.key && ready.plan.start_blocked && matches!(ready.plan.outcome, Outcome::Blocked { .. }))
-            .then(|| ready.plan.blocker.clone().unwrap_or_default())
+            .then(|| ready.plan.start_blocker.clone().unwrap_or_default())
     }
     /// Exact points a current reached request will adopt, including a one-point plan at
     /// the fixed head. Retained display geometry never supplies validation authority.
