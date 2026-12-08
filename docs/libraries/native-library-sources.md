@@ -789,6 +789,29 @@ It takes the destination `documents` (including `library.json`, as for
 It runs in headless and read-only sessions. An open editor refuses it with
 `unavailable`, because reading STEP would block the editor.
 
+In the desktop app, **Parts Library › New › 3D model** opens a file picker and
+a form for the name, license, redistribution and source
+([how to](library-workspace.md#how-to-import-a-3d-model)). The form derives the
+ID from the name, so it imports new models only. A new revision, an explicit
+ID or an orientation needs the command itself: `id`, `up_axis` and
+`origin_offset` go inside `metadata`, while `base_revision` and `allow_older`
+are top-level parameters beside it. The form runs `app.library_import_model`, which imports a file by path and
+publishes it: `source` (a registered writable library, as for
+`app.library_publish`), `path` (an absolute `.step` or `.stp` file), the same
+`metadata`, and optional `base_revision` and `allow_older`. A worker thread reads
+at most 64 MiB + 1 byte, runs the same preparation, writes the asset and then
+the record, and refreshes the catalog, so `library.search` with `kind: "model"`
+lists the model. The outcome is reported in `library_editors.notice`, and an
+uncertain write in `library_editors.publication.unconfirmed` (document `0`).
+While it is unconfirmed, `app.library_verify_model_import` (no parameters)
+verifies it: it writes or confirms that same captured revision, never another.
+In the desktop app, **New › 3D model** becomes **Verify unconfirmed 3D model
+import** for this, and **Review edits** in the close prompt runs it too when no
+part or library document is unsaved. Importing the captured request again (same
+`source`, `metadata` and file contents) is a retry and also verifies it. Any
+other import is refused with nothing written, and runs as asked once the
+capture is verified. Headless MCP answers `needs_live_editor`.
+
 ## Part definitions and categories
 
 The [native part example](../../examples/native-parts/README.md) exercises the same
@@ -859,6 +882,9 @@ accepts `definition_revision` with `item` to select an older revision explicitly
 `source`, and optional `allow_older` or `copy`. A different destination library
 creates a new item identity; `copy: true` does the same within one library. These live commands share the GUI handlers.
 `app.library_copy` creates an independent copy of an open draft.
+`app.library_import_model` imports a STEP file by path into a writable source, and
+`app.library_verify_model_import` verifies an unconfirmed import
+(see [importing a 3D model](#importing-a-3d-model)).
 
 Headless or live MCP can call `library.prepare_publication` with the captured
 `item` envelope, transported destination `documents` (including `library.json`),
