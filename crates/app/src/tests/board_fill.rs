@@ -158,8 +158,8 @@ fn ribbon_pour_and_remove_change_physical_copper_without_deleting_zones() {
         assert!(!view.ratsnest().unwrap().lines.is_empty());
         assert!(!view.zone_fill_enabled());
         assert_eq!(h.state().views.active.board.hidden_layers, hidden);
-        assert!(!ribbon_enabled(&h, "Remove poured copper and keep zone outlines", "Board", "Remove pours"));
-        assert!(ribbon_enabled(&h, "Fill zone outlines with copper", "Board", "Pour copper"));
+        assert!(!ribbon_enabled(&mut h, "Remove poured copper and keep zone outlines", "Board", "Remove pours"));
+        assert!(ribbon_enabled(&mut h, "Fill zone outlines with copper", "Board", "Pour copper"));
         click_ribbon(&mut h, "Fill zone outlines with copper", "Board", "Pour copper");
         assert!(poured_triangles(&h) > 0);
         let project = h.state().session.project().unwrap();
