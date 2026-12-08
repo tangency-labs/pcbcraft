@@ -279,7 +279,8 @@ and `.vias`; at least one item is required, and deleting a via keeps its tracks.
 neighbors repeat, the layer is not copper in the board setup, or its copper would
 join pads on two different nets (the error names both, and its `details` locate the
 join: the route segment or via vertex, the copper it touches and, where they can be
-found, the layer and a contact point; see
+found, the layer and a contact point; `details` stays empty when the join cannot be
+traced to one touch or lies in a very large copper island; see
 [the error codes](command-api.md#error-codes)). A route is also refused when a
 new track or via enters a footprint rule area that forbids it on that layer; the error
 names the area and its footprint, such as `(owner footprint-27)`. Only copper the new route
