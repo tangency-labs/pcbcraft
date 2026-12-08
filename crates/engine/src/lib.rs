@@ -1459,6 +1459,8 @@ pub const SET_FOOTPRINT_TRANSFORM: &str = "pcb.set_footprint_transform";
 pub const SET_FOOTPRINT_REFERENCE_OFFSET: &str = "pcb.set_footprint_reference_offset";
 /// Edit a placement's printed text and appearance independently of its component reference.
 pub const SET_FOOTPRINT_REFERENCE_TEXT: &str = board::reference::SET_REFERENCE_TEXT;
+/// Move default references of the addressed footprints clear of pads, other references and the board edge.
+pub const TIDY_FOOTPRINT_REFERENCES: &str = board::reference::placement::TIDY_REFERENCES;
 /// Remove board placements while retaining components and physical package assignments.
 pub const DELETE_FOOTPRINTS: &str = "pcb.delete_footprints";
 /// Initialize stable layers and a rigid stackup, explicitly opting in to existing pad resolution.
@@ -1604,7 +1606,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: no_connect::CHECK,
         title: "Check No Connects",
-        summary: "Read-only focused check for unmarked unconnected pins, dangling wire ends and connected, missing or incompatible no-connect intent. Full power/type ERC remains separate.",
+        summary: "Read-only check for unmarked unconnected pins, dangling wire ends and connected, missing or incompatible no-connect intent. Full power/type ERC remains separate.",
         params: &[],
     },
     Command {
@@ -1622,13 +1624,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: schematic::overlaps::CHECK,
         title: "Check Symbol Overlaps",
-        summary: "Read-only check that groups symbols whose drawings overlap on each sheet, by the rule behind the editor's overlap badge. Pin leads, fields and drawing text extents are excluded. Edits nothing.",
+        summary: "Read-only check grouping symbols whose drawings overlap on each sheet, by the editor's overlap badge rule. Pin leads, fields and drawing text extents are excluded. Edits nothing.",
         params: &[],
     },
     Command {
         id: clipboard_text::LABELS,
         title: "Prepare net-name text paste",
-        summary: "Convert 1–256 plain net-name lines into a portable fragment without editing the destination. Labels are electrical, with explicit scope and spacing.",
+        summary: "Convert 1–256 plain net-name lines into a portable fragment, without editing. Labels are electrical, with explicit scope and spacing.",
         params: &[
             EXPECTED_REVISION,
             PASTE_STYLE,
@@ -1640,7 +1642,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: clipboard_text::OUTLINE,
         title: "Prepare outline coordinate paste",
-        summary: "Convert a numeric CSV/TSV X/Y table into a portable Board Outline polyline, with explicit source units and optional Y inversion. Does not edit the destination or its setup.",
+        summary: "Convert a numeric CSV/TSV X/Y table into a portable Board Outline polyline, with explicit units and optional Y inversion. Does not edit the destination or its setup.",
         params: &[
             EXPECTED_REVISION,
             Param {
@@ -1667,7 +1669,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::clipboard::COPY,
         title: "Copy PCB items",
-        summary: "Export selected physical objects and their pinned logical/package context without editing the project.",
+        summary: "Export selected physical objects with their pinned logical/package context, without editing.",
         params: &[BOARD, EXPECTED_REVISION, Param { name: "items", required: true, kind: ParamKind::BoardSelection, summary: "Physical object IDs" }],
     },
     Command {
@@ -1679,7 +1681,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::movement::MOVE_ITEMS,
         title: "Move PCB items",
-        summary: "Move selected board items atomically. Translates an explicit mixed selection; on boards with circular copper, footprint selections and contact-preserving moves are refused.",
+        summary: "Move selected board items atomically. Can preserve direct pad, track and via contacts. On boards with circular copper, footprint selections and contact-preserving moves are refused.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -1981,7 +1983,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::identity::CREATE_BOARD,
         title: "Create Board",
-        summary: "Create the first physical board, optionally adopting validated setup and silkscreen drafts in the same undoable edit. Without setup the board has no copper layers: the reply's next field names pcb.initialize_board_setup, needed before tracks, zones or footprints that require a stackup.",
+        summary: "Create the first physical board, optionally adopting validated setup and silkscreen drafts in the same undo step. Without setup the board has no copper layers: the reply's next field names pcb.initialize_board_setup, needed before tracks, zones or footprints that require a stackup.",
         params: &[
             NEW_BOARD_NAME,
             Param {
@@ -2038,13 +2040,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: parameters::LIST,
         title: "List Parameters",
-        summary: "List a project's or sheet's own parameters, and every parameter it offers with its unresolved value and source (built_in, default or own).",
+        summary: "List a project's or sheet's own parameters and every offered one with its unresolved value and source (built_in, default or own).",
         params: &[parameters::SCOPE, parameters::SHEET],
     },
     Command {
         id: parameters::RESOLVE,
         title: "Resolve Parameters",
-        summary: "Replace the @project, @sheet and @instance references in a text as the given sheet shows it; unknown references stay as typed and are listed.",
+        summary: "Resolve @project, @sheet and @instance references in a text as the given sheet shows it; unknown ones stay as typed and are listed.",
         params: &[parameters::TEXT, parameters::SHEET],
     },
     Command {
@@ -2057,7 +2059,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: netlist::EXPORT_NETLIST,
         title: "Export Netlist",
-        summary: "Generate the project's netlist as JSON: every component and logical terminal, and every net across all sheets with its persistent ID and terminals. Edits nothing; execute returns the file's name and text and any findings.",
+        summary: "Export the netlist as JSON: every component, logical terminal and net across all sheets, with persistent net IDs and terminals. Edits nothing; execute returns the file's name and text and any findings.",
         params: &[Param {
             name: "dry_run",
             required: false,
@@ -2186,7 +2188,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: JOIN_WIRES,
         title: "Join Crossing Wires",
-        summary: "Connect two wires where they cross through one new junction; both routes keep their geometry and other wires at nearby crossings stay separate. Refused before any edit when the wires do not cross at exactly one ordinary point (or at `at`), another wire or pin is there, or both nets carry different authored names. Returns the point, both wires and their nets; dry_run returns the same report without editing. Undoable.",
+        summary: "Join two crossing wires with one new junction; both keep their geometry and nearby crossings stay separate. Refused before any edit when the wires do not cross at exactly one ordinary point (or at `at`), another wire or pin is there, or both nets carry different authored names. Returns the point, both wires and their nets; dry_run returns the same report without editing. Undoable.",
         params: &[
             WIRE,
             Param { required: true, name: "other", summary: "The second wire ID from inspection", kind: ParamKind::WireId },
@@ -2218,7 +2220,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_WIRE_SEGMENT,
         title: "Delete Wire Segment",
-        summary: "Delete the straight leg of a wire that contains a point, keeping the rest of the route; the cut ends become free endpoints. Undoable.",
+        summary: "Delete the straight wire leg containing a point, keeping the rest of the route; the cut ends become free endpoints. Undoable.",
         params: &[
             WIRE,
             Param { required: true, name: "at", summary: "Point inside one leg of the wire's drawn route, not on a corner", kind: ParamKind::Point },
@@ -2251,7 +2253,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MOVE_WIRE_CORNER,
         title: "Move Wire Corner",
-        summary: "Move an interior corner of a wire; the two legs meeting there slide with it and the wire's endpoints stay put. Positive overlaps heal; crossings stay separate. Undoable.",
+        summary: "Move an interior wire corner; the two legs meeting there slide with it and the wire's endpoints stay put. Positive overlaps heal; crossings stay separate. Undoable.",
         params: &[
             WIRE,
             Param { required: true, name: "at", summary: "An interior corner of the wire's drawn route", kind: ParamKind::Point },
@@ -2292,7 +2294,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ATTACH_JUNCTION,
         title: "Attach Junction",
-        summary: "Move a free endpoint or junction onto a pin, junction or explicit wire/at target, connecting every attached route and healing overlaps. Undoable.",
+        summary: "Move a free endpoint or junction onto a pin, junction or wire/at target, connecting every attached route and healing overlaps. Undoable.",
         params: &[
             Param { required: true, name: "junction", summary: "Junction or free endpoint ID from inspection", kind: ParamKind::JunctionId },
             Param {
@@ -2348,7 +2350,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MIRROR_SYMBOL,
         title: "Mirror Symbol",
-        summary: "Reflect a symbol about its center across the screen's horizontal or vertical axis, composing with its quarter-turn rotation. Attached wires follow its pins. Undoable.",
+        summary: "Mirror a symbol about its center across the screen's horizontal or vertical axis, after its quarter-turn rotation. Attached wires follow its pins. Undoable.",
         params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION],
     },
     Command {
@@ -2392,7 +2394,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_SYMBOL_FIELDS,
         title: "Edit Symbol Fields",
-        summary: "Set reference, value, designator lock, metadata, field appearance and placement together; omitted ones stay unchanged, but at least one is required. Attached wires follow center changes. References remain unique. Undoable.",
+        summary: "Set reference, value, designator lock, metadata, field appearance and placement together; omitted ones stay unchanged, at least one required. Attached wires follow center changes. References remain unique. Undoable.",
         params: &[
             SYMBOL,
             Param {
@@ -2582,7 +2584,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_FOOTPRINT_TRANSFORM,
         title: "Move, Rotate or Flip Footprint",
-        summary: "Set one footprint's center, counterclockwise orientation and optionally its board side without changing its pad mapping. Track ends on its pads follow them; refused if the moved pads or tracks would join two nets. Courtyard overlaps with neighbours are reported as warnings, not refused. One undoable edit; unchanged values are a no-op.",
+        summary: "Set one footprint's center, counterclockwise orientation and optionally its board side, keeping its pad mapping. Track ends on its pads follow them; refused if the moved pads or tracks would join two nets. Courtyard overlaps with neighbours are reported as warnings, not refused. One undoable edit; unchanged values are a no-op.",
         params: &[
             BOARD,
             Param { required: true, name: "footprint", summary: "Placed footprint ID from board inspection", kind: ParamKind::FootprintId },
@@ -2648,7 +2650,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_FOOTPRINT_REFERENCE_OFFSET,
         title: "Move Footprint Reference",
-        summary: "Set a placed footprint's additional reference displacement from its library default, in footprint-local nanometers. Zero restores the library default.",
+        summary: "Set a placed footprint's reference displacement from its library default, in footprint-local nanometers. Zero restores the library default.",
         params: &[
             BOARD,
             Param { required: true, name: "footprint", summary: "Placed footprint ID from board inspection", kind: ParamKind::FootprintId },
@@ -2659,6 +2661,27 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Point,
             },
             EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: TIDY_FOOTPRINT_REFERENCES,
+        title: "Tidy Reference Text",
+        summary: "Tidy footprint reference text. Moves each addressed reference that covers a pad, another reference or the board edge to the first clear side of the footprint body seen on the board: above, below, left, then right, at the automatic reference gap. Clear references, hidden ones and, unless include_moved is true, ones with a saved offset stay put; a reference with no clear side stays put. Footprints are handled in ID order. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                required: true,
+                name: "footprints",
+                summary: "Unique placed footprint IDs from board inspection; none may be locked",
+                kind: ParamKind::FootprintIds,
+            },
+            Param {
+                required: false,
+                name: "include_moved",
+                summary: "Also re-place references that already have a saved offset. Defaults to false",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -2715,7 +2738,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_ITEMS,
         title: "Delete Selected Items",
-        summary: "Remove selected no-connect markers without deleting their owners, or symbols, named-net anchors, selected and incident wires, and unused components. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
+        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, selected and incident wires and unused components. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
         params: &[ITEMS, EXPECTED_REVISION],
     },
     Command {
@@ -2782,13 +2805,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: INSPECT_LAYER_GROUPS,
         title: "Inspect Layer Groups",
-        summary: "Read computed physical/role groups and authored named groups in physical order without changing revision or history.",
+        summary: "Read computed physical/role groups and authored named groups in physical order.",
         params: &[BOARD],
     },
     Command {
         id: PREVIEW_BOARD_SETUP,
         title: "Preview Board Setup",
-        summary: "Review affected layers and objects, consent and Apply refusal without changing the project or history.",
+        summary: "Review affected layers and objects, consent and Apply refusal without changing the project.",
         params: &[
             BOARD,
             Param { required: true, name: "setup", summary: "Complete candidate setup to review", kind: ParamKind::BoardSetup },
@@ -3019,7 +3042,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via wherever it changes layer, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, and the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`.",
+        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, and the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -3146,7 +3169,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MERGE_TRACKS,
         title: "Merge Tracks",
-        summary: "Merge addressed collinear segments that share a free end, and stacked duplicates, on the same layer and width, in one undo step. The lowest UUID survives with the merged ends. Locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
+        summary: "Merge addressed collinear segments sharing a free end, and stacked duplicates, of one layer and width in one undo step. The lowest UUID survives with the merged ends. Locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -3180,7 +3203,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VIA_PROTECTION,
         title: "Set Via Protection",
-        summary: "Set addressed vias, or the board default, to open, tented, plugged or filled (IPC-4761 types) in one undo step; null follows the board default or clears it. Tented faces get no solder-mask opening; fabrication lists protected vias.",
+        summary: "Set vias or the board default to open, tented, plugged or filled (IPC-4761) in one undo step; null follows or clears the board default. Tented faces get no solder-mask opening; fabrication lists protected vias.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -3219,7 +3242,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ALIGN_FOOTPRINTS,
         title: "Align Footprints",
-        summary: "Align footprints by bounds, optionally to a fixed reference footprint; distribute by equal gaps with fixed outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused; courtyard overlaps with neighbours are reported as warnings, not refused, except by a committed exact-pitch distribution, which answers like other copper edits. One undo step.",
+        summary: "Align footprints by bounds, optionally to a fixed reference; distribute by equal gaps within the outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused; courtyard overlaps with neighbours are reported as warnings, not refused, except by a committed exact-pitch distribution, which answers like other copper edits. One undo step.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -3264,7 +3287,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_PLACEMENT_ORIGIN,
         title: "Set Placement Origin",
-        summary: "Choose the origin that fabrication and placement outputs are measured from, in one undo step; null restores board zero. Outputs are written with Y up.",
+        summary: "Set the origin fabrication and placement outputs measure from, in one undo step; null restores board zero. Outputs are written with Y up.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -3294,7 +3317,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_ASSEMBLY_PROFILE,
         title: "Set Assembly Profile",
-        summary: "Pin immutable assembly output profile content in the project, or retire a profile without invalidating board adoptions.",
+        summary: "Pin immutable assembly output profile content in the project, or retire a profile without breaking board adoptions.",
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "profile", required: false, summary: "Profile UUID; omit to create an identity", kind: ParamKind::AssemblyProfileId },
@@ -3309,7 +3332,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: PREVIEW_ASSEMBLY_PROFILE,
         title: "Preview Assembly Profile Adoption",
-        summary: "Review changed corrections and actual placement values before adopting a pinned revision; read-only.",
+        summary: "Review changed corrections and placement values before adopting a pinned revision; read-only.",
         params: &[
             Param { required: true, ..BOARD },
             Param { required: true, ..EXPECTED_REVISION },
@@ -3342,7 +3365,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::class_rules::ROUTE_RULES,
         title: "Inspect Routing Rules",
-        summary: "Inspect scoped net-class routing defaults, hard limits, origins and conflicts at a current copper contact without editing.",
+        summary: "Inspect scoped net-class routing defaults, hard limits, origins and conflicts at a current copper contact.",
         params: &[
             BOARD,
             Param { name: "at", required: true, summary: "Current copper contact point in integer nanometres", kind: ParamKind::Point },
@@ -3352,7 +3375,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::region::INSPECT_REGION,
         title: "Inspect Board Region",
-        summary: "List the footprints, pads, tracks, arcs, vias and zones of one board that meet a rectangle, with IDs, nets and geometry, without editing. Replies are paged by records and bytes; a continuation names the revision it belongs to.",
+        summary: "List a board's footprints, pads, tracks, arcs, vias and zones meeting a rectangle, with IDs, nets and geometry. Replies are paged by records and bytes; a continuation names the revision it belongs to.",
         params: &[
             BOARD,
             Param {
@@ -3413,7 +3436,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::power::VOLTAGE_DROP_CONTEXT,
         title: "Inspect Voltage Drop Context",
-        summary: "Resolve one straight track to its scoped net and at most 512 distinct physical pad candidates without editing or inferring roles. Refuses competing net intent, placed net ties, resolved pad regions and authored zones on that net; does not check pad reachability or solve a voltage drop.",
+        summary: "Resolve one straight track to its scoped net and up to 512 distinct physical pad candidates, without inferring roles. Refuses competing net intent, placed net ties, resolved pad regions and authored zones on that net; does not check pad reachability or solve a voltage drop.",
         params: &[
             Param { required: true, summary: "Explicit physical board UUID from inspection", ..BOARD },
             Param { name: "track", required: true, summary: "Existing straight track UUID on that board", kind: ParamKind::TrackId },
@@ -3507,7 +3530,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
-        summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules, without editing. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
+        summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
         params: &[
             BOARD,
             Param {
@@ -3573,7 +3596,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: UNFILL_ZONES,
         title: "Remove Pours",
-        summary: "Remove derived zone copper and its connections until the next explicit pour, retaining authored outlines without changing native files or undo.",
+        summary: "Remove derived zone copper and connections until the next pour, keeping outlines; native files and undo are unchanged.",
         params: &[BOARD],
     },
     Command {
@@ -3606,7 +3629,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check the board for clearance, track width, annular ring, optional hole spacing, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
+        summary: "Check the board for clearance, track width, annular ring, optional hole spacing, unrouted connections, outline and courtyard problems. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
             Param {
@@ -3693,7 +3716,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_ASSEMBLY,
         title: "Check Assembly Orientation",
-        summary: "Warn about each polarized package on the board that shows no pin 1 or polarity mark and states no zero orientation. Edits nothing; execute returns the findings.",
+        summary: "Warn about each polarized package with no pin 1 or polarity mark and no stated zero orientation. Edits nothing; execute returns the findings.",
         params: &[BOARD],
     },
     Command {
@@ -3793,7 +3816,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_TEST_POINT,
         title: "Set Test Point",
-        summary: "Mark a placed pad or via on the top, bottom, or both board faces for one test purpose, or clear that purpose, in one undo step.",
+        summary: "Mark a placed pad or via on the top, bottom or both faces for one test purpose, or clear it, in one undo step.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -3856,7 +3879,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::RESOLVE_AMBIGUITY,
         title: "Resolve Net Identity",
-        summary: "Assign an ambiguous source UUID to one explicitly addressed candidate branch, retiring that branch's provisional ID in one undo step.",
+        summary: "Assign an ambiguous source UUID to one addressed candidate branch, retiring its provisional ID in one undo step.",
         params: &[
             EXPECTED_REVISION,
             BOARD,
@@ -3883,7 +3906,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_classes::UPDATE,
         title: "Update Net Class",
-        summary: "Replace a class name and complete sparse rule set, preserving its UUID and incrementing its definition revision only on change.",
+        summary: "Replace a class name and complete sparse rule set, keeping its UUID; its definition revision rises only on change.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -3899,7 +3922,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_classes::REMOVE,
         title: "Remove Net Class",
-        summary: "Remove an unbound project class, or explicitly rebind every current/historical assignment atomically.",
+        summary: "Remove an unbound project class, or rebind every current/historical assignment atomically.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -3920,7 +3943,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_classes::RESOLVE,
         title: "Resolve Net Class Rules",
-        summary: "Intersect explicit classes with built-ins or an addressed board's defaults, returning contributions and conflicts. A second set resolves a symmetric object pair.",
+        summary: "Intersect explicit classes with built-ins or a board's defaults, returning contributions and conflicts. A second set resolves a symmetric object pair.",
         params: &[
             BOARD,
             Param {
@@ -3946,7 +3969,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::UPDATE_PAIR,
         title: "Edit Differential Pair",
-        summary: "Replace a pair's display name and members, preserving its UUID and clearing review state on live endpoint repair or explicit review.",
+        summary: "Replace a pair's display name and members, keeping its UUID; live endpoint repair or explicit review clears review state.",
         params: &[PAIR_REVISION, PAIR_ID, PAIR_NAME, PAIR_POSITIVE, PAIR_NEGATIVE, PAIR_DRY_RUN, PAIR_REVIEWED],
     },
     Command {
@@ -3958,7 +3981,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::intent::SET,
         title: "Set Authored Electrical Intent",
-        summary: "Replace the working-voltage requirement on one existing net or class in one undo step, or validate without changing it.",
+        summary: "Replace the working-voltage requirement on one net or class in one undo step, or validate it without changing it.",
         params: &[
             INTENT_VERSION,
             EXPECTED_REVISION,
@@ -3981,7 +4004,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::SET_CLASSES,
         title: "Set Net Classes",
-        summary: "Replace a net's complete class set, promoting an eligible derived target in the same undoable transaction. An empty set removes assignments.",
+        summary: "Replace a net's complete class set, promoting an eligible derived target in the same undo step. An empty set removes assignments.",
         params: &[
             EXPECTED_REVISION,
             Param {
@@ -4001,7 +4024,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::INSPECT_CLASSES,
         title: "Inspect Net Assignments",
-        summary: "Inspect scoped assignments, origin, identity status and dimensional conflicts without promotion or authored edits.",
+        summary: "Inspect scoped assignments, origin, identity status and dimensional conflicts, without promotion or edits.",
         params: &[Param {
             name: "target",
             kind: ParamKind::ClassTarget,
@@ -4023,7 +4046,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::SET_APPEARANCE,
         title: "Set Net Appearance",
-        summary: "Set one net's schematic wire color and drawn stroke width with stable identity, promotion, revision check and one undo step. Connectivity and PCB rules are unchanged.",
+        summary: "Set one net's schematic wire color and stroke width with stable identity, promotion and revision check in one undo step. Connectivity and PCB rules are unchanged.",
         params: &[
             EXPECTED_REVISION,
             Param {
@@ -4038,7 +4061,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::SET_PROPERTIES,
         title: "Set Selected Net Properties",
-        summary: "Apply the same sparse wire appearance and class membership changes to several logical nets in one undo step.",
+        summary: "Apply the same sparse wire appearance and class membership changes to several nets in one undo step.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "targets", kind: ParamKind::NetPropertyTargets, required: true, summary: "Distinct scoped net targets" },
@@ -4053,7 +4076,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: nets::INSPECT_APPEARANCE,
         title: "Inspect Net Appearance",
-        summary: "Inspect a net's effective schematic drawing override without promoting identities or editing the project.",
+        summary: "Inspect a net's effective schematic drawing override without promoting identities or editing.",
         params: &[Param {
             name: "target",
             kind: ParamKind::ClassTarget,
@@ -4073,7 +4096,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: part_groups::UPDATE,
         title: "Update Part Group",
-        summary: "Rename a part group, preserving its UUID and membership and incrementing its revision only on change.",
+        summary: "Rename a part group, keeping its UUID and membership; its revision rises only on change.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "group", kind: ParamKind::ClassId, required: true, summary: "Stable part-group UUID from inspection" },
@@ -4083,7 +4106,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: part_groups::REMOVE,
         title: "Remove Part Group",
-        summary: "Remove a part group that no part instance belongs to; a group with members is refused and its members are listed.",
+        summary: "Remove a part group no part instance belongs to; a group with members is refused and its members listed.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "group", kind: ParamKind::ClassId, required: true, summary: "Stable part-group UUID from inspection" },
@@ -4108,7 +4131,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: part_groups::INSPECT_GROUPS,
         title: "Inspect Part-Instance Groups",
-        summary: "Read one part instance's groups, or every grouped part instance, without changing history.",
+        summary: "Read one part instance's groups, or every grouped part instance.",
         params: &[Param {
             name: "part_instance",
             kind: ParamKind::Text,
@@ -4999,6 +5022,7 @@ impl Session {
             | PLACE_NEAR_PAD
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
+            | TIDY_FOOTPRINT_REFERENCES
             | DELETE_FOOTPRINTS
             | SET_RULES
             | SET_PLACEMENT_ORIGIN
@@ -5823,6 +5847,7 @@ impl Session {
                 | PLACE_NEAR_PAD
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
+                | TIDY_FOOTPRINT_REFERENCES
                 | DELETE_FOOTPRINTS
                 | INITIALIZE_BOARD_SETUP
                 | SET_BOARD_SETUP
@@ -5968,6 +5993,7 @@ impl Session {
                 | PLACE_NEAR_PAD
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
+                | TIDY_FOOTPRINT_REFERENCES
                 | DELETE_FOOTPRINTS
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
@@ -6234,6 +6260,7 @@ impl Session {
             }
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
+            TIDY_FOOTPRINT_REFERENCES => self.tidy_footprint_references(params)?,
             DELETE_FOOTPRINTS => self.delete_footprints(params)?,
             INITIALIZE_BOARD_SETUP => self.initialize_board_setup(params)?,
             INSPECT_LAYER_GROUPS => {
