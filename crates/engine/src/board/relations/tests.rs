@@ -1852,8 +1852,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
 /// contracts to be optional ECO, dry-run, design-check paging, drill-spacing, global label
-/// shape, and drawing-arc inputs, optional circular arc selection lists, and the ignored
-/// inspection-only arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
+/// shape, and drawing-arc inputs, optional solder-mask stackup entries and circular arc
+/// selection lists, and the ignored inspection-only arc record fields. The fixture is the exact
+/// main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1904,6 +1905,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
+            }
+            // Optional solder mask entries added to the shared stackup schema (#907).
+            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+                let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
+                assert!(stackup.remove("front_solder_mask").is_some());
+                assert!(stackup.remove("back_solder_mask").is_some());
             }
             board::arc::SET_ARCS => {
                 // Inspection-only arc fields are accepted and ignored on replacement (#925). The
