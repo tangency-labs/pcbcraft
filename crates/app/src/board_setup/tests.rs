@@ -952,3 +952,55 @@ fn first_board_setup_rejects_invalid_fields_without_creating_ownership() {
     let target = h.state().session.project().unwrap().board_target().unwrap();
     assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().silkscreen().text_height_nm, 2_000_000);
 }
+
+/// At a compact Board Setup width, each solder mask card keeps its short labels, the thickness
+/// unit beside the input and the empty-field examples unelided and inside their clip. The
+/// examples are presentation only: applying the untouched cards stores no mask entry.
+#[test]
+fn solder_mask_cards_keep_labels_unit_and_examples_readable_when_narrow() {
+    let mut h = harness(700.);
+    click(&mut h, "Board setup");
+    page(&mut h, "Physical stackup");
+    // Return the visible text shapes for `text` on the row of `input`, failing if any is elided.
+    let shown = |h: &Harness<'_, PcbApp>, text: &str, input: egui::Rect| -> Vec<egui::Rect> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(drawn) if drawn.galley.job.text == text => {
+                    let rect = egui::Rect::from_min_size(drawn.pos, drawn.galley.size());
+                    let on_row = rect.center().y > input.top() && rect.center().y < input.bottom();
+                    (on_row && shape.clip_rect.contains_rect(rect)).then(|| {
+                        assert!(!drawn.galley.elided, "{text} must not be elided");
+                        rect
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let unit = h.state().preferences.units;
+    for side in ["Front", "Back"] {
+        for (field, label, example) in [
+            ("thickness", "Thickness", solder_mask::thickness_example(unit)),
+            ("Dk", "Dk", "e.g. 3.8"),
+            ("loss tangent", "Loss tangent", "Optional, e.g. 0.02"),
+        ] {
+            let name = format!("{side} solder mask {field}");
+            h.get_by_role_and_label(egui::Role::TextInput, &name).scroll_to_me();
+            h.run();
+            assert!(h.query_by_label_contains("Leave a side blank when its mask is unknown").is_some());
+            let node = h.get_by_role_and_label(egui::Role::TextInput, &name);
+            assert!(node.value().is_none_or(|value| value.is_empty()), "{name} must start blank");
+            let input = node.rect();
+            assert!(shown(&h, label, input).iter().any(|rect| rect.right() <= input.left()), "{name}: label {label} beside the input");
+            assert!(shown(&h, example, input).iter().any(|rect| input.contains_rect(*rect)), "{name}: example inside the input");
+            if field == "thickness" {
+                assert!(shown(&h, unit.symbol(), input).iter().any(|rect| rect.left() >= input.right()), "{name}: unit beside the input");
+            }
+        }
+    }
+    click(&mut h, "Apply board setup");
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    assert!(setup.solder_mask(Side::Front).is_none() && setup.solder_mask(Side::Back).is_none());
+}

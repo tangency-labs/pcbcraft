@@ -849,6 +849,42 @@ fn fabrication_writes_only_the_current_pour() {
     refused(&mut s, "Copper zones could not be poured: Kernel refused the pour. Use Pour copper to try again.");
 }
 
+/// A read-only session exports a board whose zones were never poured in one call (#1111). Pour
+/// copper is out of scope there, so the command pours in memory, as `pcb.check_design` does, and
+/// leaves the revision, history, shared snapshot and encoded project documents unchanged.
+#[test]
+fn read_only_export_pours_a_missing_fill_in_memory() {
+    use crate::{SessionScope, persistence::encode_documents};
+    use std::sync::Arc;
+
+    let mut author = notched_board();
+    add_pours(&mut author, Connection::Solid, false);
+    let project = author.snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let (revision, root) = (reader.revision(), reader.history_root_revision());
+    let params = json!({});
+    let state = |reader: &mut Session| reader.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"].clone();
+    assert_eq!(state(&mut reader), "pending");
+    assert!(matches!(reader.execute(REFILL_ZONES, &params), Err(CommandError::OutOfScope { .. })));
+
+    let report = reader.execute(EXPORT_FABRICATION, &params).unwrap_or_else(|error| panic!("{error}"));
+    let top = report["fabrication"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|output| output["name"].as_str().is_some_and(|name| name.ends_with("-Top.gbr")))
+        .expect("top copper");
+    assert!(top["contents"].as_str().unwrap().contains("G36*"), "the pour is written");
+    assert_eq!(state(&mut reader), "ready");
+    assert_eq!(reader.apply(EXPORT_FABRICATION, &params).unwrap(), revision);
+
+    assert_eq!((reader.revision(), reader.history_root_revision()), (revision, root));
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
 /// The Manufacturing review opens a package with pours and draws their copper: the marks a pour
 /// adds to each copper layer cover the analytic fill area of that layer, within the display
 /// flattening of arcs.

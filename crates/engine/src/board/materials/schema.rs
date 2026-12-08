@@ -19,7 +19,7 @@ fn reference() -> Value {
 }
 
 /// Keep source descriptions offline; a locator need not be a network URL.
-fn source() -> Value {
+pub(crate) fn source() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["document"],"properties":{
         "document":text(200),"revision":text(80),"locator":text(1024)
     }})

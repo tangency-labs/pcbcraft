@@ -351,6 +351,39 @@ unavailable states at a captured revision; see [pin/pad correspondence](../forma
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
 
+### Board views in `inspect_project`
+
+`project.boards[]` is the canonical, board-addressed view: each entry carries its
+`id`, layers, drawings, zones, tracks, vias, rules and other board-local objects
+([board identity](../design/multiboard-and-sheet-instances.md)). `project.board` is
+the compatibility view for existing clients. It keeps the sole board's placed
+footprints, assignments, board netlist, setup, footprint definitions and update
+baseline. Both views take footprint records from the same inspection, so they never
+disagree.
+
+The optional `board_view` argument chooses where placed footprints appear:
+
+- `compatibility` (the default): under `project.board.footprints` only; the reply is
+  unchanged from earlier releases.
+- `boards`: under each `project.boards[].footprints`, and `project.board` omits its
+  copy. Use this for a coherent board view without fetching footprints twice.
+- `both`: in both places, for clients migrating between views. This doubles the
+  footprint data in the reply.
+
+An unknown `board_view` is refused with `invalid_params`. Every other field is the
+same for each choice. For a bounded subset of footprints, pads and copper in an area,
+use `pcb.inspect_region`.
+
+Board outline geometry is not a footprint field. The board's edge is built from the
+Board Outline paths in `project.boards[].drawings` and `project.boards[].footprint_outline`.
+A path need not be closed: open paths from both lists join into closed contours, so three
+drawn sides and a footprint-owned fourth form one edge. `footprint_outline` lists the Board
+Outline paths a footprint owns, such as a connector's cut-out or board-edge segment,
+projected into board coordinates at the current placement. `project.board.outline` is
+the superseded rectangle record kept for read compatibility and is `null` on boards
+drawn with layer drawings. Footprint entries report pads, holes, slots and reference
+appearance, not an outline.
+
 ### Save a headless session
 
 An editable headless session started with `pcbcraft-cli mcp --project P` can
@@ -438,7 +471,10 @@ the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available, including
 `pcb.inspect_region` for one board rectangle
-([region inspection](board-commands.md#region-inspection)). Project edits,
+([region inspection](board-commands.md#region-inspection)). In a read-only
+session, `pcb.export_fabrication` pours a missing zone fill in memory, as
+`pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
+([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
 Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
 `out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;

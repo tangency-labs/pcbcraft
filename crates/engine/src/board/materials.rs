@@ -264,7 +264,7 @@ pub(crate) fn validate_catalog(materials: &mut [Material]) -> Result<BTreeSet<Ma
 
 impl Source {
     /// Bound provenance text without interpreting a locator as an instruction or fetching it.
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         text("source document", &self.document, 200)?;
         optional_text("source revision", &self.revision, 80)?;
         optional_text("source locator", &self.locator, 1024)
