@@ -1454,7 +1454,7 @@ struct DrawnAirwires<'a> {
 }
 
 /// Resolve the persistent net under a right click: a visible pad first, then routed copper,
-/// then the nearest drawn airwire within [`AIRWIRE_PICK_PX`]. Only airwires the canvas draws
+/// then the nearest drawn airwire with a persistent net within [`AIRWIRE_PICK_PX`]. Only airwires the canvas draws
 /// are picked, by the same [`airwire_drawn`] decision: a selected reference's airwires even
 /// while the overlay is off or the filter hides their net. `None` when nothing there has a
 /// persistent net, so the menu offers no ratsnest rows.
@@ -1487,8 +1487,11 @@ fn ratsnest_target(
                 .filter(|line| airwire_drawn(drawn.overlay, airwire_selected(line, drawn.selected), || filter.hides(connectivity.airwire_net(line))))
                 .map(|line| (segment_distance(pointer, camera.screen(line.from.position, rect), camera.screen(line.to.position, rect)), line))
                 .filter(|(distance, _)| *distance <= AIRWIRE_PICK_PX)
+                // An airwire without a net identity offers no actions, so it never shadows a
+                // farther identified one within the tolerance.
+                .filter_map(|(distance, line)| Some((distance, connectivity.airwire_identity(line)?)))
                 .min_by(|a, b| a.0.total_cmp(&b.0))
-                .and_then(|(_, line)| connectivity.airwire_identity(line))
+                .map(|(_, identity)| identity)
         })?;
     let name = project.net_membership_name(membership).unwrap_or_else(|| crate::board_appearance::unnamed_net(net));
     Some(RatsnestTarget { net, name })
