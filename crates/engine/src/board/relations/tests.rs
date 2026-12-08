@@ -1850,16 +1850,15 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
     }
 }
 
-/// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO, dry-run, design-check paging and drill-spacing inputs,
-/// optional solder-mask stackup entries and circular arc selection lists, the ignored
-/// inspection-only arc record fields and the zone layer selectors that raised the API to 2.
-/// The fixture is the exact main snapshot at `076617f63e8d`.
+/// Check that existing contracts differ from the retained base only in the compatibility
+/// cases below. The fixture starts at the `076617f63e8d` pre-relations snapshot and includes
+/// the API version 2 update and `annotate.preview.options`; the zone layer selectors (#1062)
+/// raise the version to 3.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
     let frozen = include_bytes!("base-command-contracts.json");
-    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "f7777bc639423be298bc4de8facc46a8496a9e0e4af71284570953ec1c509f12");
+    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "eb8b26560c267d3c5222ed95972591961326061b0836bac70dc807ee39a9b8a4");
     let base: Value = serde_json::from_slice(frozen).unwrap();
     let current: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
     let described: Vec<_> = crate::CATALOG.iter().map(crate::Command::to_json).collect();
@@ -1878,8 +1877,8 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    // The zone layer selectors (#1062) raised the API version from the retained base's 1.
-    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(1), Some(2)));
+    // The zone layer selectors (#1062) raised the API version from the retained base's 2.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(3)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         let props = now["params"]["properties"].as_object_mut().unwrap();
@@ -1942,7 +1941,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Optional copper layer list of a zone on several layers (#1062). Creation takes
             // exactly one of `layer` or `layers`, so `layer` is no longer required there; editing
-            // takes at most one. These selectors are the command API version 2 break; nothing
+            // takes at most one. These selectors are the command API version 3 break; nothing
             // else changed.
             board::zones::ADD_ZONE | board::zones::SET_ZONE => {
                 let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});

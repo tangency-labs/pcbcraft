@@ -89,6 +89,13 @@ const MAX_OBJECT_ID: u64 = i64::MAX as u64;
 const MAX_NAME: usize = 200;
 const NET_NAME: Param =
     Param { name: "name", kind: ParamKind::Text, required: true, summary: "Case-sensitive electrical net name (1–200 characters)." };
+const REFERENCE_SIDES: Param = Param {
+    name: "references",
+    required: true,
+    summary: "Chosen above/below copper layer and net pairs to compare against the track's layer",
+    kind: ParamKind::ReferenceSides,
+};
+
 const NET_STYLE: Param = Param {
     name: "style",
     kind: ParamKind::NetLabelStyle,
@@ -132,6 +139,8 @@ pub const UNTITLED: &str = "Untitled";
 
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
+    ReferenceSides,
+    ReferenceCopperMethod,
     /// Where `pcb.place_near_pad` puts the part relative to its anchor.
     PlacementDirection,
     Relation(board::relations::commands::Parameter),
@@ -302,6 +311,8 @@ enum ParamKind {
     AssemblyProfile,
     /// Positive content revision or null to clear a board adoption.
     AssemblyProfileRevision,
+    /// Optional ordering and sheet numbering for one preview.
+    AnnotationOptions,
     /// Stable non-nil UUID chosen when authoring an output recipe.
     OutputRecipeId,
     /// Complete authored output recipe content, or null to remove it.
@@ -395,6 +406,8 @@ impl ParamKind {
         match self {
             Self::Relation(kind) => kind.schema(),
             Self::Flag => json!({"type":"boolean"}),
+            Self::ReferenceSides => board::reference_check::references_schema(),
+            Self::ReferenceCopperMethod => json!({"type":"string","enum":["zone_fill"],"default":"zone_fill"}),
             Self::LogicalPartTerminal => {
                 json!({"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false})
             }
@@ -574,6 +587,7 @@ impl ParamKind {
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
+            Self::AnnotationOptions => annotation::options::schema(),
             Self::ClassRules => net_classes::rules_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
@@ -741,6 +755,10 @@ impl ParamKind {
     fn validate(self, value: &Value) -> Result<(), &'static str> {
         match self {
             Self::Relation(kind) => kind.validate(value),
+            Self::ReferenceSides if value.is_object() => Ok(()),
+            Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
+            Self::ReferenceCopperMethod if value == "zone_fill" => Ok(()),
+            Self::ReferenceCopperMethod => Err("must be zone_fill"),
             Self::Flag => {
                 if value.is_boolean() {
                     Ok(())
@@ -1067,6 +1085,7 @@ impl ParamKind {
                     .map_err(|_| "must contain exact circular arc records")
                     .and_then(|arcs| arcs.iter().try_for_each(|arc| arc.validate()).map_err(|_| "invalid circular arc geometry"))
             }
+            Self::AnnotationOptions => annotation::options::parse(value).map(|_| ()).map_err(|_| "must contain valid annotation options"),
             Self::TeardropEdits => board::teardrop::Batch::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain bounded add and remove lists with valid teardrop dimensions"),
@@ -2489,13 +2508,19 @@ const CATALOG: &[Command] = &[
     Command {
         id: annotation::PREVIEW,
         title: "Preview schematic annotation",
-        summary: "Review reference designators without editing. Propose the lowest free references for unlocked placeholders and report duplicates.",
+        summary: "Review reference designators without editing. Choose drawing order, anchor and sheet numbering; fill placeholders or renumber unlocked parts.",
         params: &[
             Param {
                 required: false,
                 name: "sheet",
                 summary: "Limit to this sheet UUID; omission previews the whole project",
                 kind: ParamKind::SheetId,
+            },
+            Param {
+                required: false,
+                name: "options",
+                summary: "Ordering, reference anchor, renumber mode and sheet numbering for this preview",
+                kind: ParamKind::AnnotationOptions,
             },
             Param { required: false, ..EXPECTED_REVISION },
         ],
@@ -3782,6 +3807,28 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::reference_check::CHECK,
+        title: "Check Reference Copper",
+        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references. Does not refill or certify terminal continuity.",
+        params: &[
+            Param { required: true, summary: "Physical board UUID from inspection", ..BOARD },
+            Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::TrackId },
+            Param {
+                name: "expected_revision",
+                required: true,
+                summary: "Revision from inspect_project; encode as an unsigned 64-bit JSON integer token without a fraction or exponent",
+                kind: ParamKind::Revision,
+            },
+            REFERENCE_SIDES,
+            Param {
+                name: "method",
+                required: false,
+                summary: "Coverage method; zone_fill compares retained zone copper",
+                kind: ParamKind::ReferenceCopperMethod,
+            },
+        ],
+    },
+    Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
         summary: "Check the board for clearance, track width, annular ring, optional hole spacing, unrouted connections, outline and courtyard problems. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
@@ -4907,6 +4954,24 @@ impl HistoryEntry {
     }
 }
 
+/// A validated snapshot prepared for opening in an empty session. The host can prepare it
+/// on a file worker, then install it without scanning project objects on the UI thread.
+#[derive(Debug)]
+pub struct PreparedOpen {
+    project: Arc<Project>,
+    highest: u64,
+}
+
+impl PreparedOpen {
+    /// Reserve numeric IDs and normalize the sheet projection before crossing to the UI.
+    pub fn for_empty_session(project: Arc<Project>) -> Self {
+        let project = Project::with_allocation_watermark(project, None);
+        let highest = project.highest_id();
+        let project = if project.sheet_index == 0 { project } else { Arc::new(Project { sheet_index: 0, ..Project::clone(&project) }) };
+        Self { project, highest }
+    }
+}
+
 /// The open project and its history. Editor views share this authority; headless MCP owns a
 /// separate session. Window placement and navigation are not part of the project history.
 #[derive(Debug)]
@@ -5008,16 +5073,32 @@ impl Session {
     /// A sheet projection is normalized to the first sheet without changing authored documents.
     /// Restoring this live project's older content retains its adopted allocation watermark.
     pub fn open_snapshot(&mut self, project: Arc<Project>) {
+        let project = self.retain_allocation_watermark(project);
+        let highest = project.highest_id();
+        let project = if project.sheet_index == 0 { project } else { Arc::new(Project { sheet_index: 0, ..Project::clone(&project) }) };
+        self.install_open(PreparedOpen { project, highest });
+    }
+
+    /// Install a worker-prepared opening without replacing an existing project or its watermark.
+    /// Retain the session's monotonic revision, observer, libraries and runtime identity.
+    pub fn open_prepared_if_empty(&mut self, prepared: PreparedOpen) -> bool {
+        if self.project.is_some() {
+            return false;
+        }
+        self.install_open(prepared);
+        true
+    }
+
+    /// Install the prepared project and reset session-local history and caches.
+    fn install_open(&mut self, PreparedOpen { project, highest }: PreparedOpen) {
         self.clearance_cache = std::sync::Mutex::new(None);
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
         self.erc = None;
-        let project = self.retain_allocation_watermark(project);
-        let highest = project.highest_id();
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
-        self.project = Some(if project.sheet_index == 0 { project } else { Arc::new(Project { sheet_index: 0, ..Project::clone(&project) }) });
+        self.project = Some(project);
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;
@@ -5763,6 +5844,11 @@ impl Session {
             }
             return Ok(result);
         }
+        // The headless reference check returns its own report; running it through apply as
+        // well would repeat the coverage geometry and discard the first report.
+        if id == board::reference_check::CHECK {
+            return self.check_reference_copper(params);
+        }
         self.apply(id, params)?;
         if id == board::identity::CREATE_BOARD {
             let mut result = self.inspect();
@@ -6079,8 +6165,11 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(
+                id,
+                INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY | board::reference_check::CHECK
+            );
         if check_copper_geometry
             && !matches!(
                 id,
@@ -6198,7 +6287,8 @@ impl Session {
         let handler_checks_state = self.project.is_some()
             && matches!(
                 id,
-                INITIALIZE_BOARD_SETUP
+                board::reference_check::CHECK
+                    | INITIALIZE_BOARD_SETUP
                     | SET_BOARD_SETUP
                     | PREVIEW_BOARD_SETUP
                     | CANCEL_BOARD_SETUP_PREVIEW
@@ -6604,6 +6694,9 @@ impl Session {
                 self.align_footprints(params)?;
             }
             CHECK_DESIGN => self.validate_design_check(params)?,
+            board::reference_check::CHECK => {
+                self.check_reference_copper(params)?;
+            }
             UNFILL_ZONES => {
                 self.unfill_zones(params)?;
             }
@@ -7763,7 +7856,8 @@ fn assert_same_content(expected: &Arc<Project>, actual: &Arc<Project>) {
 }
 
 /// Validate declared inputs, requiring mandatory parameters and rejecting unknown or invalid values.
-/// Remap rows keep the decoder's shape or value reason, not necessarily an individual key path.
+/// Remap rows keep the decoder's shape or value reason, not necessarily an individual key path,
+/// and annotation options keep their parser's diagnostic.
 /// The native item envelope is decoded separately after this outer check.
 fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
     let empty = Map::new();
@@ -7792,6 +7886,8 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::AnnotationOptions) {
+            annotation::options::parse(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::PartMetadata) {
             // Name the broken field rule rather than only saying the metadata is invalid.
             param.kind.validate(value).map_err(|shape| {

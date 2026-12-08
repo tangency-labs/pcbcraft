@@ -235,8 +235,8 @@ names the new zone as `zone_id`.
 `net`/`target`, or `options`. `layer` or `layers` replaces the zone's whole layer
 set; giving neither keeps the current layers. The published parameter schemas
 state these selectors: a top-level `oneOf` on `pcb.add_zone` and a `not` on
-`pcb.set_zone`. Adding them raised the command API version to 2; see
-[command API version 2](../automation/command-api.md#version-2). Giving both
+`pcb.set_zone`. Adding them raised the command API version to 3; see
+[command API version 3](../automation/command-api.md#version-3). Giving both
 `layer` and `layers`, an empty or repeated list, or a layer
 that is not copper on the addressed board is refused. The order of `layers`
 does not matter; the zone stores them in ascending UUID order, so the same set
