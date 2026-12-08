@@ -43,6 +43,12 @@ pub(crate) fn headless_only_refusal(id: &str) -> Failure {
     if id == pcbcraft_engine::library::check::CHECK {
         return Failure::new(ErrorCode::Unavailable, "Run `library.check` in headless MCP, or use Check library in the desktop Parts Library");
     }
+    if id == pcbcraft_engine::library::sources::PREPARE_MODEL_IMPORT {
+        return Failure::new(
+            ErrorCode::Unavailable,
+            "Import a STEP model in an open editor with `app.library_import_model`, which reads the file on a worker; `library.prepare_model_import` runs only in headless MCP",
+        );
+    }
     Failure::new(ErrorCode::Unavailable, format!("`{id}` runs only in a headless MCP session or from the command line, not in an open editor"))
 }
 
