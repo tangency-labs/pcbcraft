@@ -40,7 +40,16 @@ library revision do not determine the pinned identity.
 `format` versions the readable contract. `revision` versions immutable content.
 The symbol editor's native export and publication write `pcbcraft-symbol/5`
 for new definitions, with either one or several units. Editing or copying a
-version-6, version-7, version-8 or version-9 definition retains its format. The schema supports optional category,
+version-6, version-7, version-8 or version-9 definition retains its format. When an edit
+puts a pin, lead end or drawing beyond what the draft's format allows, the
+draft moves to the smallest format that holds it, in the same Undo step:
+version 6 for a pin off the 1.27 mm grid or beyond 12.7 mm, or for more
+primitives than version 5 allows, and version 8 for anything beyond 100 mm. The
+move never adds version 7's shared contacts: a draft moved to version 8 from
+version 5 or 6 keeps refusing coincident pins for the rest of the editing
+session, and reopening it applies version 8's rules. A version-7 draft moves to
+version 8 with its shared contacts. A draft that still fits keeps its format,
+and anything beyond 500 mm is refused. The schema supports optional category,
 electrical behavior, instance defaults and alternate pin functions. Published
 files stay byte-for-byte intact, and project pins retain the original schema and
 revision address.
