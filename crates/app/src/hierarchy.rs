@@ -95,8 +95,9 @@ pub(super) struct Drag {
 }
 
 impl Drag {
-    /// Snap pointer travel while retaining the initial offset. Resizing clamps at interface
-    /// clearance instead of flipping the rectangle through its opposite edges.
+    /// Snap pointer travel while retaining the initial offset. Resizing clamps at the engine's
+    /// resize minimum, which keeps moved pins off the corners, instead of flipping the rectangle
+    /// through its opposite edges.
     /// A pin gesture puts `at` on the nearest grid point of the outline, so the preview slides
     /// along an edge and jumps to another edge as the pointer crosses over.
     pub fn geometry(&self, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Geometry {
@@ -112,7 +113,7 @@ impl Drag {
                 size: self.size,
             };
         };
-        let min = project.sheet_symbol_min_size(&self.block);
+        let min = project.sheet_symbol_resize_min(&self.block);
         let right = self.block.at.x_nm + self.size.x_nm;
         let bottom = self.block.at.y_nm + self.size.y_nm;
         let x = if corner.left { point.x_nm.min(right - min.x_nm) } else { self.block.at.x_nm };

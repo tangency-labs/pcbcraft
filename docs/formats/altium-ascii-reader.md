@@ -137,3 +137,27 @@ out-of-range numbers, unrecognized words, invalid UTF-8 and invalid character
 codes. Each error identifies the record's kind, byte offset and line, and the
 property name. It quotes up to 64 source bytes of the value, replacing invalid
 UTF-8 with the replacement character.
+
+## Inventory
+
+`inventory` classifies every record with a kind as read, known but not read,
+or unknown. `records_by_class` includes all such records, even if their kinds
+aren't listed; records without a kind are counted separately. On read kinds,
+read properties contribute to `properties_read`, and unread properties are
+listed by kind and name as known but not read or unknown.
+
+Names compare without regard to ASCII case. Kind rows keep the spelling from
+the first record of that kind; property rows keep both spellings from the first
+occurrence of the kind/property pair. In JSON, valid UTF-8 names are strings;
+other names are objects such as `{"bytes":[128]}` with the original bytes in
+order. This distinguishes invalid-UTF-8 names from each other and from all
+UTF-8 strings.
+
+Each name table lists at most 4,096 entries. Together the two tables retain at
+most 1 MiB of name bytes, including both folded keys and original spellings.
+If adding a name would exceed either limit, its occurrences contribute to
+`unlisted_records` or `unlisted_properties` instead of a named row. Existing
+rows continue to count normally. This budget is for retained names, not
+framing buffers or temporary lookup keys. The inventory serialises with serde
+for inclusion in an import report. A framing error returns that error instead
+of a partial inventory.

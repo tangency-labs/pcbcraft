@@ -1,8 +1,44 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <!-- The PCBcraft title-bar mark from crates/chrome/src/shell.rs, light theme colors. -->
-  <polygon points="8,15 32,4 56,15 32,26" fill="#2678da"/>
-  <polygon points="8,15 32,26 32,60 8,49" fill="#2678da"/>
-  <polygon points="32,26 56,15 56,49 32,60" fill="#d6e6fa"/>
-  <polyline points="20,44 20,21 33,15 46,21 46,33 33,39 25,35" fill="none" stroke="#262a32" stroke-width="4.32"/>
-  <circle cx="20" cy="44" r="4.16" fill="#262a32"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="246 263 760 760"
+     role="img" aria-labelledby="title description">
+  <title id="title">PCBcraft</title>
+  <desc id="description">Three plain rounded circuit boards in an isometric stack,
+    with a gold middle board between two green boards. No traces or vias.</desc>
+  <defs>
+    <linearGradient id="board-green" gradientUnits="userSpaceOnUse"
+                    x1="0" y1="0" x2="390" y2="390">
+      <stop offset="0" stop-color="#00ca7b"/>
+      <stop offset="1" stop-color="#00b96e"/>
+    </linearGradient>
+    <linearGradient id="board-gold" gradientUnits="userSpaceOnUse"
+                    x1="0" y1="0" x2="390" y2="390">
+      <stop offset="0" stop-color="#e8cc86"/>
+      <stop offset="1" stop-color="#d7b76b"/>
+    </linearGradient>
+    <rect id="board-outline" x="0" y="0" width="390" height="390" rx="36"/>
+    <g id="board-edge">
+      <rect x="306.5179436" y="501" width="638.9641128" height="28"/>
+      <g transform="translate(0 28)">
+        <use xlink:href="#board-outline"
+             transform="matrix(.866025403784 .5 -.866025403784 .5 626 306)"/>
+      </g>
+    </g>
+    <g id="board">
+      <use xlink:href="#board-edge" fill="#008f55"/>
+      <use xlink:href="#board-outline"
+           transform="matrix(.866025403784 .5 -.866025403784 .5 626 306)"
+           fill="url(#board-green)"/>
+    </g>
+    <g id="gold-board">
+      <use xlink:href="#board-edge" fill="#a58542"/>
+      <use xlink:href="#board-outline"
+           transform="matrix(.866025403784 .5 -.866025403784 .5 626 306)"
+           fill="url(#board-gold)"/>
+    </g>
+  </defs>
+
+  <use xlink:href="#board" transform="translate(0 256)"/>
+  <use xlink:href="#gold-board" transform="translate(0 128)"/>
+  <use xlink:href="#board"/>
+
 </svg>
