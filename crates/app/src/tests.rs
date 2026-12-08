@@ -1489,7 +1489,13 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
 
     // In a narrow window the parts list scrolls, so search for each part and press Enter.
     for (name, x) in [("Resistor", -81.28), ("LED", 81.28)] {
-        harness.get_by_label("Add symbol (A)").click();
+        if harness.query_by_label("Add symbol (A)").is_some() {
+            harness.get_by_label("Add symbol (A)").click();
+        } else {
+            // Too narrow for the button: the command is folded into its group's drop-down.
+            click(&mut harness, "Place menu");
+            harness.get_all_by_label("Symbol").last().unwrap().click();
+        }
         harness.run();
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
         harness.get_by_role(egui::accesskit::Role::TextInput).type_text(name);
