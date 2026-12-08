@@ -590,7 +590,7 @@ pub(super) fn paint(
         });
         if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
             let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::Tokens::get().accent } else { color };
+            let color = if selected { pcbcraft_chrome::Tokens::plain().accent } else { color };
             for path in drawing.text_paths() {
                 let mut screen = path.into_iter().map(|point| camera.screen(point, rect));
                 if let Some(mut previous) = screen.next() {

@@ -8,10 +8,15 @@ use std::cell::Cell;
 
 use egui::{Color32, CornerRadius, Stroke};
 
+pub use solidcraft_ui_kit::theme_files::{self, ThemeFile};
+
 thread_local! {
     /// Theme state belongs to the UI thread drawing the frame, so tests running side by side can't
     /// change one another's palette.
     static DARK: Cell<bool> = const { Cell::new(true) };
+    /// The palette of a shared theme file in place of the built-in one of its base, keyed by that
+    /// base. `None`: PCBcraft's own Dark and Light palettes.
+    static THEMED: Cell<Option<(bool, Tokens)>> = const { Cell::new(None) };
 }
 
 /// Unresolved parameter references on the paper, such as a misspelt `@sheet.Titel`, are drawn
@@ -79,6 +84,10 @@ pub struct Tokens {
     pub field: Color32,
     pub error: Color32,
     pub canvas: Color32,
+    /// The workspace behind the panels and around a schematic sheet, where nothing is drawn: the
+    /// canvas colour in PCBcraft's own palettes and the 3D viewport colour of a shared theme,
+    /// as in SolidCraft. Drawing surfaces, including the sheet itself, keep [`Self::canvas`].
+    pub backdrop: Color32,
     pub canvas_ink: Color32,
     pub canvas_grid: Color32,
     /// Fill of symbol bodies drawn with Background fill, in the Symbol Editor and the schematic:
@@ -230,6 +239,7 @@ impl Tokens {
             field: Color32::WHITE,
             error: Color32::from_rgb(190, 40, 40),
             canvas: Color32::from_rgb(240, 243, 247),
+            backdrop: Color32::from_rgb(240, 243, 247),
             canvas_ink: Color32::from_rgb(110, 116, 128),
             canvas_grid: Color32::from_rgb(135, 148, 166),
             symbol_body: Color32::from_rgb(255, 250, 208),
@@ -346,6 +356,7 @@ impl Tokens {
         t.field = Color32::from_rgb(30, 34, 41);
         t.error = Color32::from_rgb(240, 110, 110);
         t.canvas = Color32::from_rgb(46, 52, 64);
+        t.backdrop = t.canvas;
         t.canvas_ink = Color32::from_rgb(148, 155, 168);
         t.canvas_grid = Color32::from_rgb(85, 93, 108);
         t.symbol_body = Color32::from_rgb(80, 74, 52);
@@ -404,9 +415,64 @@ impl Tokens {
         self
     }
 
-    /// The current palette on this thread.
+    /// The current palette on this thread: a shared theme's, when one is applied for the
+    /// current base, otherwise PCBcraft's own Dark or Light.
     pub fn get() -> Self {
+        let dark = is_dark();
+        match THEMED.get() {
+            Some((base, tokens)) if base == dark => tokens,
+            _ if dark => Self::dark(),
+            _ => Self::light(),
+        }
+    }
+
+    /// PCBcraft's own Dark or Light palette for the current base, whatever theme file is applied.
+    /// The schematic canvas draws with it, so field text, wires, highlights and selection keep
+    /// colours chosen for that canvas rather than a theme's interface text and accent.
+    pub fn plain() -> Self {
         if is_dark() { Self::dark() } else { Self::light() }
+    }
+
+    /// PCBcraft's palette for `dark` with a shared theme's interface colours: panels, text,
+    /// accents, fields, the Home page, paged windows and the workspace backdrop take the theme's tokens. The schematic,
+    /// board, stackup material and icon colours stay PCBcraft's own for that base, so layer
+    /// colours keep their meaning under any theme. The title bar keeps the theme's colour only
+    /// when the theme's text reads on it; otherwise it uses the panel header.
+    pub fn themed(dark: bool, theme: &solidcraft_theme::Tokens) -> Self {
+        let mut t = if dark { Self::dark() } else { Self::light() };
+        t.panel = theme.panel;
+        t.panel_header = theme.panel_header;
+        t.border = theme.border;
+        t.text = theme.text;
+        t.text_dim = theme.text_dim;
+        t.accent = theme.accent;
+        t.accent_soft = theme.accent_soft;
+        t.hover = theme.hover;
+        t.field = theme.field;
+        t.error = theme.error;
+        t.app_bar = if solidcraft_theme::contrast_ratio(theme.text, theme.app_bar) >= 4.5 { theme.app_bar } else { theme.panel_header };
+        t.app_bar_tab = mix(t.app_bar, theme.border, 0.5);
+        t.ribbon_tab_text = theme.form_primary;
+        t.file_background = theme.file_background;
+        t.file_surface = theme.file_surface;
+        t.file_border = theme.file_border;
+        t.file_dim = theme.file_dim;
+        t.file_rail = theme.file_rail;
+        t.file_rail_ink = theme.file_rail_ink;
+        t.file_rail_hover = theme.file_rail_hover;
+        t.file_primary = theme.file_primary;
+        t.file_primary_ink = theme.file_primary_ink;
+        t.file_primary_border = theme.file_primary_border;
+        t.badge = theme.file_rail;
+        t.badge_ink = theme.file_rail_ink;
+        t.dialog_body = theme.dialog_body;
+        t.dialog_footer = theme.dialog_footer;
+        t.dialog_rule = theme.dialog_rule;
+        t.selected_bg = theme.selected_bg;
+        t.form_primary = theme.form_primary;
+        t.form_dim = theme.form_dim;
+        t.backdrop = mix(theme.viewport_top, theme.viewport_bottom, 0.5);
+        t
     }
 }
 
@@ -418,6 +484,47 @@ const fn mix(from: Color32, to: Color32, k: f32) -> Color32 {
         (value + 0.5) as u8
     }
     Color32::from_rgb(channel(from.r(), to.r(), k), channel(from.g(), to.g(), k), channel(from.b(), to.b(), k))
+}
+
+/// The ink egui draws selected labels and the selection outline in: the accent where it reads at
+/// 3:1 on the soft accent fill behind a selected label, else the accent moved the fewest steps
+/// toward the body text, black or white until it does, as some themes' accent and soft accent
+/// are too close (Gruvbox Dark) or their body text is too (CGA's white on magenta).
+fn selection_ink(t: Tokens) -> Color32 {
+    let reads = |c: Color32| solidcraft_theme::contrast_ratio(c, t.accent_soft) >= 3.0;
+    (0..=10)
+        .flat_map(|step| [t.text, Color32::BLACK, Color32::WHITE].map(|toward| mix(t.accent, toward, step as f32 * 0.1)))
+        .find(|c| reads(*c))
+        .unwrap_or_else(|| if solidcraft_theme::contrast_ratio(Color32::BLACK, t.accent_soft) >= 4.5 { Color32::BLACK } else { Color32::WHITE })
+}
+
+/// The ink for text in a selected table row. The shared table fills a selected row with the
+/// theme's `selected_bg`; `preferred` is kept where it reads there (4.5:1), otherwise the theme's
+/// selected or form ink is used, as in SolidCraft 95 where the selection is navy and body text
+/// is black. Unselected rows keep `preferred`.
+pub fn row_ink(selected: bool, preferred: Color32) -> Color32 {
+    if !selected {
+        return preferred;
+    }
+    let theme = solidcraft_theme::Tokens::get();
+    solidcraft_ui_kit::ink_on(&theme, theme.selected_bg, preferred, 4.5)
+}
+
+/// Draw the labels added to `ui` in [`row_ink`] when their row is selected, plain and strong
+/// text alike.
+pub fn selected_row_text(ui: &mut egui::Ui, selected: bool) {
+    if selected {
+        selected_row_visuals(ui.visuals_mut());
+    }
+}
+
+/// Recolour `visuals`' body text and its strong text, which egui draws in the active widget
+/// colour rather than the override, with [`row_ink`] for a selected row.
+fn selected_row_visuals(visuals: &mut egui::Visuals) {
+    let text = visuals.override_text_color.unwrap_or_else(|| visuals.text_color());
+    let strong = visuals.strong_text_color();
+    visuals.override_text_color = Some(row_ink(true, text));
+    visuals.widgets.active.fg_stroke.color = row_ink(true, strong);
 }
 
 pub fn is_dark() -> bool {
@@ -438,7 +545,7 @@ fn visuals(t: Tokens, dark: bool) -> egui::Visuals {
     v.widgets.inactive.bg_fill = t.panel_header;
     v.widgets.active.weak_bg_fill = t.accent_soft;
     v.selection.bg_fill = t.accent_soft;
-    v.selection.stroke = Stroke::new(1.0, t.accent);
+    v.selection.stroke = Stroke::new(1.0, selection_ink(t));
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.text);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, t.text);
@@ -453,11 +560,31 @@ fn visuals(t: Tokens, dark: bool) -> egui::Visuals {
     v
 }
 
+/// Install the shared built-in themes, once per process. Call it before preferences are read, so
+/// a saved theme ID can be found; later calls do nothing. The icon set is installed first: the
+/// toolkit checks each built-in theme's icon palette against it on the first read and keeps that
+/// result for the process, so reading the themes before the icons would leave none built in.
+pub fn install_themes() {
+    crate::ribbon_icons::install();
+    solidcraft_look::themes::install();
+}
+
 /// Switch to the dark or light palette and style the widgets to match. Call it when the choice
 /// changes, not every frame: it asks for a repaint.
 pub fn apply(ctx: &egui::Context, dark: bool) {
+    apply_theme(ctx, dark, None);
+}
+
+/// Switch to `theme`'s palette, or to PCBcraft's own Dark or Light (`None`), and style the widgets
+/// to match. `dark` is the base: the theme file's own when there is one. The shared toolkit's
+/// controls take the theme's resolved tokens, and PCBcraft's chrome takes [`Tokens::themed`].
+/// Call it when the choice changes, not every frame: it asks for a repaint.
+pub fn apply_theme(ctx: &egui::Context, dark: bool, theme: Option<&ThemeFile>) {
+    let resolved = theme.map(theme_files::resolve);
     DARK.set(dark);
     solidcraft_theme::set_dark(dark);
+    solidcraft_theme::set_custom(resolved.map(|tokens| solidcraft_theme::Custom { dark, tokens }));
+    THEMED.set(resolved.map(|tokens| (dark, Tokens::themed(dark, &tokens))));
     let t = Tokens::get();
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.set_visuals(visuals(t, dark));
@@ -546,6 +673,141 @@ mod tests {
                 assert!(contrast(ink, surface) >= 4.5, "{ink:?} on {surface:?}");
             }
         }
+    }
+
+    /// Every built-in theme takes over the interface colours and keeps PCBcraft's canvas, layer,
+    /// material and icon colours for its base, and its text stays readable on the chrome.
+    #[test]
+    fn built_in_themes_theme_the_chrome_and_keep_the_canvas() {
+        install_themes();
+        let themes = theme_files::builtin();
+        assert!(themes.len() >= 20, "the toolkit's built-in themes are installed");
+        for theme in themes {
+            let dark = theme.base.is_dark();
+            let t = Tokens::themed(dark, &theme_files::resolve(theme));
+            let base = if dark { Tokens::dark() } else { Tokens::light() };
+            let canvas = |t: &Tokens| {
+                [
+                    t.canvas,
+                    t.canvas_ink,
+                    t.canvas_grid,
+                    t.symbol_body,
+                    t.schematic_paper,
+                    t.schematic_wire,
+                    t.schematic_no_connect,
+                    t.schematic_highlight,
+                    t.board_canvas,
+                    t.board_ink,
+                    t.board_front,
+                    t.board_back,
+                    t.board_inner,
+                    t.board_grid,
+                    t.stack_copper,
+                    t.stack_dielectric,
+                    t.icon_ink,
+                    t.icon_line,
+                ]
+            };
+            assert_eq!(canvas(&t), canvas(&base), "{}", theme.id);
+            let resolved = theme_files::resolve(theme);
+            assert_eq!(t.backdrop, mix(resolved.viewport_top, resolved.viewport_bottom, 0.5), "{}: backdrop is the viewport", theme.id);
+            for surface in [t.panel, t.panel_header, t.field, t.app_bar, t.dialog_body] {
+                assert!(contrast(t.text, surface) >= 3.0, "{}: text {:?} on {surface:?}", theme.id, t.text);
+            }
+        }
+    }
+
+    /// Applying a theme file gives both PCBcraft's chrome and the shared toolkit its colours;
+    /// applying none returns both to the plain palette.
+    #[test]
+    fn apply_theme_sets_the_chrome_and_the_shared_controls() {
+        install_themes();
+        let ctx = egui::Context::default();
+        let nord = theme_files::find("nord", &[]).expect("Nord is built in");
+        let resolved = theme_files::resolve(nord);
+        apply_theme(&ctx, nord.base.is_dark(), Some(nord));
+        assert_eq!(Tokens::get().panel, resolved.panel);
+        assert_eq!(solidcraft_theme::Tokens::get().panel, resolved.panel);
+        assert_eq!(ctx.global_style().visuals.panel_fill, resolved.panel);
+        assert_eq!(Tokens::plain(), Tokens::dark(), "the canvas keeps the plain palette of the base");
+        assert_eq!(row_ink(false, Color32::BLACK), Color32::BLACK, "an unselected row keeps its ink");
+        assert_ne!(Tokens::get().panel, Tokens::plain().panel);
+        apply(&ctx, true);
+        assert_eq!(Tokens::get(), Tokens::dark());
+        assert_eq!(solidcraft_theme::custom(), None);
+    }
+
+    /// SolidCraft 95 selects rows in navy under black body text; a selected row's text switches
+    /// to an ink that reads on the selection, and every built-in theme's selected text reads.
+    #[test]
+    fn selected_rows_keep_their_text_readable_under_every_theme() {
+        install_themes();
+        let ctx = egui::Context::default();
+        for theme in theme_files::builtin() {
+            apply_theme(&ctx, theme.base.is_dark(), Some(theme));
+            let t = Tokens::get();
+            let fill = solidcraft_theme::Tokens::get().selected_bg;
+            for ink in [t.text, t.text_dim] {
+                let ink = row_ink(true, ink);
+                assert!(contrast(ink, fill) >= 4.5, "{}: {ink:?} on {fill:?}", theme.id);
+            }
+            // egui's selectable labels draw selected text in the selection stroke colour.
+            let selection = ctx.global_style().visuals.selection;
+            assert!(
+                contrast(selection.stroke.color, selection.bg_fill) >= 3.0,
+                "{}: selected label {:?} on {:?}",
+                theme.id,
+                selection.stroke.color,
+                selection.bg_fill
+            );
+            // A selected row's bold name is drawn in the strong text colour.
+            let mut visuals = ctx.global_style().visuals.clone();
+            selected_row_visuals(&mut visuals);
+            for ink in [visuals.strong_text_color(), visuals.override_text_color.expect("set")] {
+                assert!(contrast(ink, fill) >= 4.5, "{}: strong {ink:?} on {fill:?}", theme.id);
+            }
+        }
+        let classic = theme_files::find("solidcraft-95", &[]).expect("SolidCraft 95 is built in");
+        apply_theme(&ctx, false, Some(classic));
+        assert_ne!(row_ink(true, Tokens::get().text), Tokens::get().text, "black on navy is replaced");
+        apply(&ctx, false);
+    }
+
+    /// A theme's accent colours the interface only: a selected board drawing and the board
+    /// marquee keep PCBcraft's own accent, so selection reads the same against layer colours
+    /// under any theme.
+    #[test]
+    fn board_selection_keeps_the_plain_accent_under_a_theme() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let nord = theme_files::find("nord", &[]).expect("Nord is built in");
+        apply_theme(&ctx, nord.base.is_dark(), Some(nord));
+        let plain = Tokens::plain().accent;
+        let themed = Tokens::get().accent;
+        assert_ne!(themed, plain, "the test needs a theme with its own accent");
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let p = ui.painter();
+            crate::board::drawing(p, vec![egui::pos2(10., 10.), egui::pos2(90., 10.)], false, None, true, false, Color32::RED);
+            crate::selection::board_marquee(p, egui::Rect::from_min_max(egui::pos2(20., 20.), egui::pos2(80., 80.)), false, 1);
+        });
+        out.textures_delta.clear();
+        let colors: Vec<Color32> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { stroke, .. } => Some(stroke.color),
+                egui::Shape::Rect(rect) => Some(rect.stroke.color),
+                egui::Shape::Path(path) => match path.stroke.color {
+                    egui::epaint::ColorMode::Solid(color) => Some(color),
+                    egui::epaint::ColorMode::UV(_) => None,
+                },
+                _ => None,
+            })
+            .collect();
+        apply(&ctx, true);
+        assert!(colors.contains(&plain), "board selection uses the plain accent: {colors:?}");
+        assert!(!colors.contains(&themed), "the theme's accent stays off the board: {colors:?}");
     }
 
     #[test]
