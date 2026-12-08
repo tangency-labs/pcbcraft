@@ -439,7 +439,7 @@ fn charge(used: &mut usize, amount: usize, limit: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Session, board::fill, board::zones::ADD_ZONE, schematic::Point};
+    use crate::{board::fill, board::zones::ADD_ZONE, schematic::Point};
     use serde_json::json;
 
     /// A zone the pour could not make ready is omitted like an unfilled one, while structural

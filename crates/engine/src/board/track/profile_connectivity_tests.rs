@@ -1,6 +1,6 @@
 use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, CHECK_DESIGN, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_SYMBOL, REFILL_ZONES,
-    Session,
+    Session, UNFILL_ZONES,
     board::{view::BoardTarget, zones::ADD_ZONE},
     net_labels,
     nets::PROMOTE,
@@ -242,6 +242,44 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
     assert_eq!(report[&via], Some(false), "with zone copper visible the separate pours stay separate");
     let row = ready.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
     assert_eq!(row["connected_to_pad"], false, "the public row answers once the fill is Ready");
+}
+
+/// Remove Pours and a later repour each re-key the shared via-contact report on the public
+/// inspection path: a reply never carries the previous fill state's answers, and the state
+/// captured once for the key is the same one the calculation used.
+#[test]
+fn remove_pours_and_repour_rekey_the_shared_contact_report() {
+    let (mut session, target, [_, top, inner_2, _], net) = stock_fixture();
+    let board = target.board;
+    let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    for (layer, points) in [(top, rect(2_000_000, 7_000_000, 15_000_000, 12_000_000)), (inner_2, rect(10_000_000, 7_000_000, 24_000_000, 12_000_000))]
+    {
+        edit(
+            &mut session,
+            ADD_ZONE,
+            json!({"board":board,"layer":layer,"net":net,"points":points,"options":{
+                "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
+                "min_island_area_nm2":0,"remove_unconnected_islands":false
+            }}),
+        );
+    }
+    session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    let answer = |session: &Session| {
+        let view = session.project().unwrap().board_view(target).unwrap();
+        let via = view.vias().iter().find(|v| v.at == VIA_AT).unwrap().id;
+        let row = view.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
+        row["connected_to_pad"].clone()
+    };
+    assert_eq!(answer(&session), false, "the Ready fill answers from the separate pours");
+
+    // Remove Pours retires the slot; the reply must not serve the cached Ready answers.
+    session.execute(UNFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(answer(&session), Value::Null, "unseen zone copper could heal the disconnect, and the stale Ready answer is gone");
+
+    // A repour makes a new fill; the reply recomputes against it.
+    session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(answer(&session), false, "the repoured fill answers the same geometry the same way");
 }
 
 /// A bottom track that overshoots the board edge still connects the pad and via inside its

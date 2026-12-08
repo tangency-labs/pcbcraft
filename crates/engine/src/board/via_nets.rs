@@ -1,5 +1,6 @@
 //! Authored via intent and transient projection onto accepted physical net memberships.
 use super::{
+    fill::Fill,
     track::{Land, Via},
     view::BoardView,
 };
@@ -141,6 +142,10 @@ impl BoardView<'_> {
             }
             value
         };
+        // Capture the fill slot once for the whole reply: the cache key and the physical
+        // calculation read the same observation, so no row can mix fill states and a report
+        // can never be cached under a state that changed mid-reply.
+        let fill_capture = self.filled_zones();
         RoutedInspection {
             tracks: tracks.iter().map(|track| resolve(track.inspect(), track.id)).collect(),
             arcs: arcs.iter().map(|arc| resolve(json!(arc), arc.id)).collect(),
@@ -153,7 +158,7 @@ impl BoardView<'_> {
                     value["protection"] = json!(via.protection);
                     value["effective_protection"] = json!(self.via_protection(via));
                     let mut value = resolve(value, via.id);
-                    self.apply_profile_contacts(&mut value, via.id, membership.is_ok());
+                    self.apply_profile_contacts(&mut value, via.id, membership.is_ok(), &fill_capture);
                     value
                 })
                 .collect(),
@@ -166,11 +171,11 @@ impl BoardView<'_> {
     /// decides the whole row when it cannot resolve; footprint-owned cutouts cannot exist
     /// without an authored outline, while footprint-owned outline segments can, so both count
     /// towards the physical gate.
-    fn apply_profile_contacts(self, value: &mut Value, via: Uuid, authored_ok: bool) {
+    fn apply_profile_contacts(self, value: &mut Value, via: Uuid, authored_ok: bool, fill: &Option<Result<Arc<Fill>, String>>) {
         if !authored_ok || self.authored_outline().is_empty() && self.footprint_outline().next().is_none() {
             return;
         }
-        match self.profile_contact_report() {
+        match self.profile_contact_report(fill) {
             Some(Ok(answers)) => {
                 value["connected_to_pad"] = match answers.get(&via) {
                     Some(Some(true)) => json!(true),
@@ -192,25 +197,26 @@ impl BoardView<'_> {
     /// observation it was computed from: absent, failed with its message, or the exact fill.
     /// The slot is set at most once per snapshot, so the fill's identity distinguishes every
     /// observation, and a refill or edit makes a new snapshot with an empty cache.
-    fn profile_contact_report(self) -> Option<ContactReport> {
+    fn profile_contact_report(self, capture: &Option<Result<Arc<Fill>, String>>) -> Option<ContactReport> {
         // The cache is shared by every snapshot cloned from the one that filled it, so the key
         // names the exact board allocation as well as the fill observation: an edit makes a new
         // board, a refill makes a new fill, and only an unchanged snapshot and observation hits.
+        // The caller captured the slot once for the whole reply, so the key and the calculation
+        // below can never disagree about which fill state they saw.
         let board = std::sync::Arc::as_ptr(&self.project().board) as usize;
-        let observation = match self.filled_zones() {
+        let observation = match capture {
             None => FillObservation::Absent,
-            Some(Err(message)) => FillObservation::Failed(message),
-            Some(Ok(fill)) => FillObservation::Ready(std::sync::Arc::as_ptr(&fill) as usize),
+            Some(Err(message)) => FillObservation::Failed(message.clone()),
+            Some(Ok(fill)) => FillObservation::Ready(std::sync::Arc::as_ptr(fill) as usize),
         };
         let mut cache = self.project().via_contacts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cached) = cache.as_ref().filter(|cached| cached.board == board && cached.observation == observation) {
             return Some(cached.report.clone());
         }
-        let fill = self.filled_zones().and_then(Result::ok);
-        let report = match (&fill, &observation) {
-            (Some(fill), _) => super::track::profile_pad_connections(self, Some(fill), || Ok(())),
-            (None, FillObservation::Failed(message)) => Err(message.clone()),
-            (None, _) => super::track::profile_pad_connections(self, None, || Ok(())),
+        let report = match capture {
+            Some(Ok(fill)) => super::track::profile_pad_connections(self, Some(fill), || Ok(())),
+            Some(Err(message)) => Err(message.clone()),
+            None => super::track::profile_pad_connections(self, None, || Ok(())),
         }
         .map(Arc::new);
         *cache = Some(ViaContactCache { board, observation, report: report.clone() });
