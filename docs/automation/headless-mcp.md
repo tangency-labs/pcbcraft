@@ -92,8 +92,26 @@ behavior and other refusal cases.
 
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
-representative `at` point and `items`), `counts` per kind and the `total`, listing at
-most 1000 findings. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
+representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
+`total` always cover every finding, while `violations` lists one page of them in a
+deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
+sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
+or `null` once the page reaches the last finding. Repeat the request with `after` set to
+`next` to read every finding; each such request keeps at most `limit` findings in memory
+however late the page is. `offset` (0–9000, default 0) is also accepted and the report
+echoes `offset`, the position of its first listed finding, and `limit`, and gives
+`next_offset`. An offset page keeps its whole prefix in memory, so offsets above 9000 are
+refused and point to `after`; `offset` and `after` cannot be combined. Pages of the same
+revision and rules never overlap or skip while the copper pours stay as they are. Each
+report also gives `fingerprint`, 32 hex digits that digest every finding, listed or not,
+so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
+the revision but can change the findings: pass the first page's `fingerprint` with each
+later page request, and the report adds `stale`, which is `true` when this check's
+findings differ from that page's. Read again from the first page then. A `fingerprint`
+that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
+`next`, is refused as `invalid_params`. A page at or past `total` is empty. A
+non-integer, negative or out-of-range `offset` or `limit` is
+refused as `invalid_params`. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
 middle of the gap between the nearest copper of its two objects, an `outside_board`
 finding's is a point of the copper that is off the board, and an `edge_clearance`
 finding's is the middle of the gap to the nearest board edge, or where the copper crosses
@@ -212,6 +230,37 @@ that holds a relation's footprint is shorted, the merge is refused with
 `affected_short` and nothing changes. A merge has no relation review, so a remap or
 lost reference would be refused with `remap_required` or `would_lose` and
 `details.rows`.
+
+`pcb.replace_track_path` replaces one connected run of track segments with a new
+path between the same two ends in one undo step, so a straight run can become a
+meander, or a run can be rerouted, without leaving the net open between a delete and
+an add. It takes optional `board`, the required `expected_revision`, `tracks` (unique UUIDs of
+one run, in any order), 2–256 ordered `points`, and optional `layer`, `width_nm` and
+`dry_run`. The run must lie on one copper layer, consecutive segments must share an
+exact end point, and it must not branch or close into a loop. The first and last
+`points` must be the run's two free ends exactly, in either order; there is no
+tolerance, since `pcb.add_tracks` joins its own segments at shared vertices. `layer`
+and `width_nm` default to the run's own; a run of mixed widths needs `width_nm`. The
+candidate removes the run first and then checks the new path as `pcb.add_tracks`
+does: copper that would join two different nets, or enter a footprint rule area that
+forbids tracks on that layer, is refused, and so is a locked segment in the run. Each
+refusal names the problem and leaves the board, revision and history unchanged. A
+board with arc tracks is refused with `unavailable`, as for other copper edits. The
+new path must also keep every contact the run had: each pad, other track or via
+that the run's copper touches must still touch the new path, on its layer and at
+its width, by the same contact test the connectivity uses. A narrower `width_nm` or
+another `layer` that would drop such a contact, leaving an airwire, is refused and the
+contact is named. A touched plated pad counts on whichever of its layers the new path
+uses, so a path moved to the back may keep the contact through the pad's back land. A
+board-authored net assignment (such as on imported routing) shared by every segment of
+the run is carried to the new segments; a run whose segments carry different
+assignments, or only some of which carry one, is refused. Zone fills are not checked here; refill and run the design check. The result is `revision` plus `replace_track_path`:
+`removed` (the run in chain order), `added` (the new track UUIDs in path order),
+`segments`, `layer`, `width_nm` and `dry_run`. With `dry_run` true the same checks
+run, including the transaction checks an applied edit passes, `added` is empty and
+nothing changes. The reply is the same with
+`inspect: false`, and an open editor prepares it off the editor thread like the other
+track edits.
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
@@ -364,9 +413,9 @@ failures, such as a missing parent folder elsewhere, return `unavailable`. The
 opened project is never written, and `file.save` keeps writing to the opened
 project, not to the copy.
 
-Every other `file.` command still returns `needs_live_editor`. `list_commands`
-and `describe_command` list `file.save` and `file.save_as` with the session's
-scope; a `--read-only` session refuses both with `out_of_scope`.
+Every other `file.` command still returns `needs_live_editor`. `list_commands`,
+`describe_command` and `describe_commands` list `file.save` and `file.save_as`
+with the session's scope; a `--read-only` session refuses both with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -375,11 +424,12 @@ pcbcraft-cli mcp --read-only --project path/to/project.pc
 ```
 
 The host sets this scope at startup; no MCP request can widen it. `inspect_project`
-reports `scope: "read_only"`. `describe_command` and `list_commands` report it
+reports `scope: "read_only"`. `describe_command`, `describe_commands` and
+`list_commands` report it
 in `structuredContent` and the second text part. The first text part keeps the
 catalog's command descriptors, except that every command the session would
 refuse with `out_of_scope` carries `"allowed": false`, in the detailed and
-compact lists and in `describe_command`. Commands the session admits carry no
+compact lists, in `describe_command` and in `describe_commands`. Commands the session admits carry no
 `allowed` field, so an edit session's descriptors stay identical to the catalog.
 Pass `"allowed_only": true` to `list_commands` to list only the commands this
 session can run. The mark comes from the same check `execute` applies, and
