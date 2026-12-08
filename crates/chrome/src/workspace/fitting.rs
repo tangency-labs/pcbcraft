@@ -182,7 +182,7 @@ pub(super) fn control(ui: &mut Ui, title: &str, width: f32, add: impl FnOnce(&mu
             true
         }
         Step::Slot(None, Some(menu)) => {
-            group_menu(ui.ctx(), menu, |ui| {
+            control_menu(ui.ctx(), menu, |ui| {
                 ui.set_min_width(width);
                 add(ui)
             });
@@ -306,6 +306,8 @@ fn menu_id(title: &str) -> egui::Id {
 /// check state; a collapsed group's button opens the same drop-down. Groups in the » menu list
 /// their commands in its flyouts; an inline control there opens its own drop-down at ». A
 /// pending reveal request for a folded command opens the drop-down that holds it.
+/// A disabled ribbon closes its open drop-downs, a folded inline control's included, and
+/// disables the rows of an open » flyout.
 pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
     let t = Tokens::get();
     let ctx = ui.ctx().clone();
@@ -347,7 +349,7 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
                 commands: ids.iter().map(String::as_str).collect(),
                 icon: None,
                 enabled: true,
-                open: egui::Popup::is_id_open(&ctx, menu_id(&entry.title)),
+                open: egui::Popup::is_id_open(&ctx, menu_id(&entry.title)) || held(&ctx, menu_id(&entry.title)),
                 running: None,
                 more: Vec::new(),
             }
@@ -385,8 +387,14 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
     row_ui.set_clip_rect(ui.clip_rect().intersect(rect));
     let mut flyout_picks: Vec<Option<usize>> = entries.iter().map(|_| None).collect();
     let mut open_at_more = None;
+    // The » flyouts are popups outside the host's enabled scope: a disabled ribbon disables
+    // their rows, so they neither run commands nor publish enabled targets.
+    let enabled = row_ui.is_enabled();
     let mut more_rows = |ui: &mut Ui, index: usize| {
         let Some(entry) = entries.get(index) else { return false };
+        if !enabled {
+            ui.disable();
+        }
         if entry.control.is_some() {
             let label = format!("{}…", entry.title);
             let handle = format!("toolbar:{}:menu", entry.title);
@@ -483,7 +491,13 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
         };
         if entry.control.is_some() {
             // An inline control on the row is its own editor; folded away, its drop-down shows it.
-            slot.menu = slot.control.is_none().then_some(menu);
+            // That drop-down is a popup outside the host's enabled scope, so a disabled ribbon
+            // closes it rather than leave the control editable.
+            if row_ui.is_enabled() {
+                slot.menu = slot.control.is_none().then_some(menu);
+            } else {
+                egui::Popup::close_id(&ctx, menu.id);
+            }
             continue;
         }
         let via = if on_row { format!("toolbar:{}:menu", entry.title) } else { MORE_TARGET.to_owned() };
@@ -538,15 +552,70 @@ fn button<'a>(
 /// Show a group's drop-down with the shared menu surface, anchored below its caption (or the »
 /// button), with the shared keyboard handling, Escape and click-outside dismissal.
 fn group_menu<R>(ctx: &egui::Context, menu: Menu, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    menu_popup(ctx, menu, false, add)
+}
+
+/// The key under which a folded inline control's drop-down records that a popup opened from
+/// its contents holds egui's one open popup ([`control_menu`]).
+fn held_key(id: egui::Id) -> egui::Id {
+    id.with("held")
+}
+
+/// Whether the drop-down `id` was shown last pass and is held open by a popup opened from its
+/// contents, so the group still reads as open while egui's popup memory names the other popup.
+fn held(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(held_key(id))).unwrap_or(false) && ctx.read_response(id).is_some()
+}
+
+/// Show a folded inline control's drop-down like [`group_menu`], kept open while a popup opened
+/// from its contents (a choice list) is open. egui keeps one open popup per viewport, so opening
+/// that list takes the drop-down's place in popup memory; the drop-down is then held open
+/// without it and ignores clicks, which belong to the list. When the list closes, the drop-down
+/// takes its place back, unless a click outside every popup closed it, which dismisses both.
+/// A toggle from the group's caption while held closes it. Returns whether it was drawn.
+fn control_menu(ctx: &egui::Context, mut menu: Menu, add: impl FnOnce(&mut Ui)) -> bool {
+    let was_held = held(ctx, menu.id) && !egui::Popup::is_id_open(ctx, menu.id);
+    if was_held && matches!(menu.command, Some(egui::containers::SetOpenCommand::Toggle)) {
+        menu.command = Some(egui::containers::SetOpenCommand::Bool(false));
+    }
+    let hold = was_held && menu.command.is_none();
+    let mut nested = false;
+    let shown = menu_popup(ctx, menu, hold, |ui| {
+        add(ui);
+        nested = !egui::Popup::is_id_open(ui.ctx(), menu.id) && egui::Popup::is_any_open(ui.ctx());
+    })
+    .is_some();
+    let keep = shown && nested;
+    ctx.data_mut(|data| data.insert_temp(held_key(menu.id), keep));
+    if shown && hold && !nested {
+        // The list closed this pass: reopen the drop-down unless a click outside every popup
+        // (on a layer below the popups' order, or on none) closed it.
+        let outside = ctx
+            .input(|input| input.pointer.interact_pos().filter(|_| input.pointer.any_click()))
+            .is_some_and(|pos| ctx.layer_id_at(pos).is_none_or(|layer| layer.order < egui::Order::Foreground));
+        if !outside {
+            egui::Popup::open_id(ctx, menu.id);
+        }
+    }
+    shown
+}
+
+/// Build and show a ribbon drop-down. A held (`hold`) drop-down is drawn open without owning egui's
+/// popup memory and ignores clicks ([`control_menu`]); otherwise its open state lives in popup
+/// memory, applies `menu.command` and closes on a click outside it.
+fn menu_popup<R>(ctx: &egui::Context, menu: Menu, hold: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let t = Tokens::get();
     let popup = egui::Popup::new(menu.id, ctx.clone(), menu.anchor, menu.layer)
         .kind(egui::containers::PopupKind::Menu)
         .layout(Layout::top_down_justified(Align::Min))
         .style(egui::containers::menu::menu_style)
         .gap(0.0)
-        .frame(crate::menu::frame())
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .open_memory(menu.command);
+        .frame(crate::menu::frame());
+    let popup = if hold {
+        popup.close_behavior(egui::PopupCloseBehavior::IgnoreClicks).open(true)
+    } else {
+        popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).open_memory(menu.command)
+    };
     let popup = match menu.widget {
         Some(widget) => popup.anchor_widget(widget),
         None => popup,
@@ -586,4 +655,69 @@ fn menu_rows(ui: &mut Ui, entry: &Entry, shown: &[bool]) -> Option<usize> {
         }
     }
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn menu(id: egui::Id, command: Option<egui::containers::SetOpenCommand>) -> Menu {
+        Menu { id, anchor: Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 20.0)), layer: egui::LayerId::background(), widget: None, command }
+    }
+
+    /// A choice list opened inside a folded control's drop-down takes egui's one popup slot.
+    /// The drop-down stays drawn while the list is open and takes the slot back once it closes.
+    #[test]
+    fn folded_control_drop_down_stays_open_while_its_choice_list_is_open() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let host = menu_id("Grid");
+        let list = egui::Id::new("grid_choice_list");
+        // 0: open the drop-down and its list; 1: the list stays open; 2: the list closes; 3: after.
+        for (frame, command) in [Some(egui::containers::SetOpenCommand::Bool(true)), None, None, None].into_iter().enumerate() {
+            let mut shown = false;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                shown = control_menu(ui.ctx(), menu(host, command), |ui| match frame {
+                    0 => egui::Popup::open_id(ui.ctx(), list),
+                    1 => {
+                        let _ = egui::Popup::new(list, ui.ctx().clone(), ui.min_rect(), ui.layer_id()).open_memory(None).show(|ui| ui.label("1 mm"));
+                    }
+                    2 => egui::Popup::close_id(ui.ctx(), list),
+                    _ => {}
+                });
+            });
+            output.textures_delta.clear();
+            assert!(shown, "frame {frame}: the drop-down must stay drawn");
+        }
+        assert!(egui::Popup::is_id_open(&ctx, host), "the drop-down takes the popup slot back when its list closes");
+    }
+
+    /// A folded inline control's drop-down is a popup outside the ribbon's enabled scope, so a
+    /// disabled ribbon closes it instead of handing it to the control.
+    #[test]
+    fn a_disabled_ribbon_closes_a_folded_control_drop_down() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let tool = RibbonTool { icon: ToolIcon::Fit, label: "Fit", description: "Fit", shortcut: "", enabled: true, active: false, menu_check: None };
+        let entries = [
+            Entry::group("Navigate", std::slice::from_ref(&tool), &[]),
+            Entry { title: "Grid".to_owned(), tools: Vec::new(), buttons: 0, control: Some(400.0) },
+        ];
+        for enabled in [true, false] {
+            egui::Popup::open_id(&ctx, menu_id("Grid"));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let rect = Rect::from_min_size(ui.max_rect().min, vec2(160.0, shared::GROUP_HEIGHT));
+                        let placed = show(ui, &entries, rect);
+                        let folded = placed.get(1).is_some_and(|slot| slot.control.is_none());
+                        assert!(folded, "the control does not fit and folds away");
+                        assert_eq!(placed.get(1).is_some_and(|slot| slot.menu.is_some()), enabled);
+                        assert_eq!(egui::Popup::is_id_open(ui.ctx(), menu_id("Grid")), enabled);
+                    });
+                });
+            });
+            output.textures_delta.clear();
+        }
+    }
 }
