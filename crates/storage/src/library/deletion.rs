@@ -865,7 +865,7 @@ mod tests {
             let used = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision };
             part.packages.insert(
                 "default".into(),
-                Package { name: "Default".into(), footprint: used, mapping: Default::default(), unconnected_pads: Vec::new() },
+                Package { name: "Default".into(), footprint: used, model: None, mapping: Default::default(), unconnected_pads: Vec::new() },
             );
         }
         let part = Session::new(record, false).unwrap().prepare(&catalog, &manifest, 0, false, false).unwrap().in_library(&on_disk()).unwrap();
@@ -913,8 +913,10 @@ mod tests {
         let Record::Part(part) = &mut record else { panic!() };
         part.name = "Packages the footprint".into();
         let used = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: 1 };
-        part.packages
-            .insert("default".into(), Package { name: "Default".into(), footprint: used, mapping: Default::default(), unconnected_pads: Vec::new() });
+        part.packages.insert(
+            "default".into(),
+            Package { name: "Default".into(), footprint: used, model: None, mapping: Default::default(), unconnected_pads: Vec::new() },
+        );
         let publication = Session::new(record, false).unwrap().prepare(&catalog, &manifest, 0, false, false).unwrap();
         super::super::publishing::publish(&other, &publication).unwrap();
         catalog.install("other", Arc::new(super::super::load(&other).unwrap())).unwrap();

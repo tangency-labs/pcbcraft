@@ -37,6 +37,15 @@ In the desktop app choose Help → Connect AI assistants…, then connect with `
     )
 }
 
+/// Why an open editor refuses a headless-only command; the same answer whether the editor or
+/// the client in front of it refuses.
+pub(crate) fn headless_only_refusal(id: &str) -> Failure {
+    if id == pcbcraft_engine::library::check::CHECK {
+        return Failure::new(ErrorCode::Unavailable, "Run `library.check` in headless MCP, or use Check library in the desktop Parts Library");
+    }
+    Failure::new(ErrorCode::Unavailable, format!("`{id}` runs only in a headless MCP session or from the command line, not in an open editor"))
+}
+
 /// The `command` of an `engine.execute` request.
 pub(crate) fn command_id(params: &Value) -> Result<&str, Failure> {
     params["command"].as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidRequest, "missing `command`"))

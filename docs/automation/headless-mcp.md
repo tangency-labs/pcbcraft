@@ -382,9 +382,9 @@ failures, such as a missing parent folder elsewhere, return `unavailable`. The
 opened project is never written, and `file.save` keeps writing to the opened
 project, not to the copy.
 
-Every other `file.` command still returns `needs_live_editor`. `list_commands`
-and `describe_command` list `file.save` and `file.save_as` with the session's
-scope; a `--read-only` session refuses both with `out_of_scope`.
+Every other `file.` command still returns `needs_live_editor`. `list_commands`,
+`describe_command` and `describe_commands` list `file.save` and `file.save_as`
+with the session's scope; a `--read-only` session refuses both with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -393,11 +393,12 @@ pcbcraft-cli mcp --read-only --project path/to/project.pc
 ```
 
 The host sets this scope at startup; no MCP request can widen it. `inspect_project`
-reports `scope: "read_only"`. `describe_command` and `list_commands` report it
+reports `scope: "read_only"`. `describe_command`, `describe_commands` and
+`list_commands` report it
 in `structuredContent` and the second text part. The first text part keeps the
 catalog's command descriptors, except that every command the session would
 refuse with `out_of_scope` carries `"allowed": false`, in the detailed and
-compact lists and in `describe_command`. Commands the session admits carry no
+compact lists, in `describe_command` and in `describe_commands`. Commands the session admits carry no
 `allowed` field, so an edit session's descriptors stay identical to the catalog.
 Pass `"allowed_only": true` to `list_commands` to list only the commands this
 session can run. The mark comes from the same check `execute` applies, and

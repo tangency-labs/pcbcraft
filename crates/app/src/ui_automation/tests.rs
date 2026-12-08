@@ -1198,6 +1198,54 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
     }
 }
 
+/// A sheet pin moves through named input alone: a projected right click on its name opens its
+/// scoped menu, whose `Move` handle picks the pin up for a projected click to place; a projected
+/// drag from its name then moves it onto the top edge. Each move is one revision.
+#[test]
+fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
+    use crate::tests::hierarchy::{movable_sheet, wired_sheet_pin};
+    use pcbcraft_engine::schematic::{GRID_NM as G, Point, WireEndpoint};
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let end = WireEndpoint::SheetPin(pin);
+    let at = |h: &mut Harness<'_, PcbApp>, x_nm: i64, y_nm: i64| {
+        let projected = project(h, view, x_nm, y_nm).unwrap();
+        assert_eq!(projected["on_canvas"], true, "{projected}");
+        json!({"x":projected["x"],"y":projected["y"]})
+    };
+    let name = at(&mut h, 16 * G - 3 * G / 2, 4 * G);
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":name})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let scope = format!("canvas_menu:{view}:schematic:hierarchy:label-{pin}:");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
+    let handles = handles["handles"].as_array().unwrap();
+    assert!(handles.iter().any(|target| target["name"] == format!("{scope}Move") && target["enabled"] == true), "{handles:?}");
+    assert!(handles.iter().all(|target| target["name"] == format!("{scope}Move")), "a sheet pin offers Move only: {handles:?}");
+    let revision = h.state().session.revision();
+    click_handle(&mut h, &format!("{scope}Move"));
+    let to = at(&mut h, 16 * G, 8 * G);
+    command(&mut h, "ui.click", json!({"window":0,"target":to})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 16 * G, y_nm: 8 * G }));
+    assert_eq!(h.state().session.revision(), revision + 1);
+
+    let (from, to) = (at(&mut h, 16 * G - 3 * G / 2, 8 * G), at(&mut h, 6 * G, -2 * G));
+    command(&mut h, "ui.drag", json!({"window":0,"from":from,"to":to,"steps":8})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 0 }));
+    assert_eq!(project.sheet_symbols()[0].at, Point { x_nm: 0, y_nm: 0 }, "the sheet stays");
+    assert_eq!(h.state().session.revision(), revision + 2);
+}
+
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
 fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
