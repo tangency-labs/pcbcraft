@@ -357,7 +357,7 @@ the placed rectangle to enter it; **Alt+Backspace** returns to its parent.
 The name appears above the outline. Drag the body/name to move the sheet, or
 select it and drag a corner handle to resize; **Esc** cancels an active gesture.
 Place a hierarchical label with **H** or **Sheets → Hierarchical label**, enter its name and direction, then
-connect its pointed anchor with **W**. A matching sheet pin appears automatically
+connect its pointed anchor with **W**; drag the label's text to move it. A matching sheet pin appears automatically
 on the parent symbol; click it to select it, drag it to move it along the sheet outline. Names and directions stay synchronized when you edit the
 label with **E** or its context menu. The Browser shows the same nesting in
 schematic and PCB workspaces. See [hierarchical sheets](schematic/hierarchical-sheets.md).
@@ -436,10 +436,10 @@ tool error without applying the edit or truncating documents. Preview confers no
 apply later: send the edit again against the same current revision, or inspect
 and review again after a concurrent edit.
 
-Inspection reports `designator_locked` even when false. Automatic annotation and
-its skipped-item report are not implemented yet; the engine's
-`PartInstance::can_annotate_designator()` predicate exposes this lock policy for
-that implementation. There is no separate unit-letter lock. See the
+Inspection reports `designator_locked` even when false.
+**Analyze → Annotate** and [`annotate.preview`/`annotate.apply`](schematic/annotation.md)
+respect this lock when filling placeholders or renumbering unlocked parts, and report
+locked placeholders that stay unnumbered. There is no separate unit-letter lock. See the
 [storage contract](formats/native-project-storage.md#designator-locks).
 
 ### Complete loose packages
@@ -653,13 +653,18 @@ closure across drawings, edge clearance or manufacturing validity.
 The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
 Save the project separately to write those changes to disk. Boards containing
-arcs support viewing and navigation in PCB Layout when they have no saved teardrop
-intents. A board containing both displays an unsupported-geometry notice.
-The shared clearance query and DRC check arcs on their copper layers. Canvas
-editing, clipboard, default fabrication exports and recipes that select copper
-layers remain unavailable on arc boards. See
-[circular copper records](pcb/circular-copper-records.md) for the command and
-supported operations. Undo or remove the records to resume ordinary PCB editing.
+arcs support viewing and navigation in PCB Layout when they have no saved
+teardrop intents; a board containing both displays an unsupported-geometry
+notice. The shared clearance query and DRC check arcs on their copper layers.
+Board clipboard commands and `pcb.transform_arc_tracks` support arcs; a
+clipboard selection may include footprints, but a fragment cannot combine arcs
+with pinned non-plated holes, plated slots or device supply ranges.
+`pcb.move_items` supports arcs only when no footprint is selected. Canvas
+editing, default fabrication exports and recipes that select copper layers
+remain unavailable on arc boards.
+See [circular copper records](pcb/circular-copper-records.md) for these
+commands and their limits. Undo or remove the records to resume ordinary PCB
+editing.
 
 To route a track, activate a copper layer and press **X**. The crosshair follows
 the pointer, and the target marker shows nearby grid points and copper contacts.
@@ -1082,7 +1087,8 @@ for checking, worker failures and current output limits.
 **Layout → Board → Remove pours** (Ctrl+B, or Command+B on macOS) removes the
 copper while retaining zone outlines and settings; affected airwires return.
 **Pour copper** (B) restores the fill and resumes automatic refill after edits.
-Fabrication export writes the poured copper into the copper Gerber files and is
-refused while copper is not poured for the current board. Each zone belongs
+Fabrication export writes the poured copper into the copper Gerber files. It is
+refused while copper is not poured for the current board, except that a
+read-only MCP session pours a missing fill in memory first. Each zone belongs
 to a chosen net and copper layer. Full-board zone generation from a layer's
 assigned default net is planned in #263.

@@ -34,12 +34,37 @@ impl PcbApp {
         self.run(pcbcraft_engine::ALIGN_FOOTPRINTS, &params);
     }
 
+    /// Move the focused view's selected footprints' default reference text clear of pads, other
+    /// references and the board edge through the shared `pcb.tidy_footprint_references` command,
+    /// as one undo step. References the user moved stay put; refusals appear in the status bar.
+    pub(super) fn tidy_reference_text(&mut self) {
+        let Some(target) = self.views.active.board.target else { return };
+        let params = serde_json::json!({
+            "board": target.board, "footprints": self.views.active.board.selection,
+            "expected_revision": self.session.revision(),
+        });
+        self.run(pcbcraft_engine::TIDY_FOOTPRINT_REFERENCES, &params);
+    }
+
     /// The focused view's selected track segments, without vias or stale ids, in board order.
     /// Lazy, so the ribbon's enable check can stop at the second match.
     fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target));
         let tracks = board.map_or(&[][..], |board| board.tracks());
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
+    }
+
+    /// Only one current straight track can authorize an analysis card or its paint-only range.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reference_check_selection(
+        view: &crate::editor_view::EditorView,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+    ) -> Option<crate::board_reference_check::Selection> {
+        if !view.board.reference_check.open || crate::board_clipboard::busy(&view.board) {
+            return None;
+        }
+        let track = crate::board_clipboard::selected_visible_track(view, board)?;
+        Some(crate::board_reference_check::Selection::Track { id: track.id, layer: track.layer })
     }
 
     /// Merge the focused view's selected track segments through the shared `pcb.merge_tracks`
@@ -252,7 +277,16 @@ impl PcbApp {
                 menu_check: None,
             })
             .collect();
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).collect();
+        let tidy = RibbonTool {
+            icon: ToolIcon::Text,
+            label: "Tidy Reference Text",
+            description: "Move selected footprints' default reference text clear of pads, other references and the board edge",
+            shortcut: "",
+            enabled: enabled && !editing && count > 0,
+            active: false,
+            menu_check: None,
+        };
+        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([tidy]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -260,6 +294,7 @@ impl PcbApp {
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
             Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
+            Some(index) if index == 5 + ALIGNMENTS.len() => self.tidy_reference_text(),
             _ => {}
         }
     }
@@ -569,11 +604,27 @@ impl PcbApp {
                 active: self.views.active.board.voltage_drop.open,
                 menu_check: None,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            RibbonTool {
+                icon: ToolIcon::Drc,
+                label: "Reference copper",
+                description: "Check retained zone copper below or above one straight track",
+                shortcut: "",
+                enabled,
+                active: self.views.active.board.reference_check.open,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
             Some(2) => self.begin_voltage_drop(view),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(3) => {
+                self.views.active.board.drc.cancel();
+                self.views.active.board.drc.open = false;
+                self.views.active.board.reference_check.open = true;
+            }
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -692,8 +743,20 @@ impl PcbApp {
     /// Run the design rules check for the focused board view with the default rules, opening its
     /// results card. The check reads the current board and never edits it.
     pub(super) fn run_drc(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.reference_check.close();
         if let Some(target) = self.views.active.board.target {
             self.message = self.views.active.board.drc.run(&self.session, target).err();
+        }
+    }
+
+    /// List another page of the focused board view's displayed DRC result, the one after the
+    /// last cursor of `trail` (the first page when it is empty), by rerunning the same read-only
+    /// check job for that page. An out-of-date result is refused with a status message and its
+    /// page stays as it is.
+    pub(super) fn page_drc(&mut self, trail: Vec<pcbcraft_engine::board::drc::Cursor>) {
+        if let Some(target) = self.views.active.board.target {
+            self.message = self.views.active.board.drc.turn_page(&self.session, target, trail).err();
         }
     }
 
@@ -763,6 +826,7 @@ impl PcbApp {
         }
         let highlighted = self.views.board_paint_highlight(id, &self.session);
         let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
+        let navigation = self.group_pan_navigation();
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
@@ -787,6 +851,15 @@ impl PcbApp {
             return;
         };
         let markers = view.board.drc.markers(view.board.target);
+        let overlays = crate::board_canvas::Overlays {
+            drc: &markers,
+            #[cfg(not(target_arch = "wasm32"))]
+            reference: view
+                .board
+                .reference_check
+                .location(&self.session, project.target, Self::reference_check_selection(view, project))
+                .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+        };
         let pick = ui
             .push_id(view.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
@@ -805,12 +878,12 @@ impl PcbApp {
                         &self.board_appearance,
                         owner_enabled,
                         navigation_enabled,
-                        self.preferences.navigation,
+                        navigation,
                         self.preferences.grid_opacity(true),
                         self.preferences.board_grid_style,
                         &label,
                         &view.inspection,
-                        &markers,
+                        overlays,
                         self.preferences.units,
                     )
                 })

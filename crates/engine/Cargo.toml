@@ -35,3 +35,7 @@ rstar = { version = "=0.14.0", default-features = false }
 getrandom = { version = "=0.3.4", features = ["wasm_js"] }
 # The browser has no system clock for the workbook's default creation time.
 rust_xlsxwriter = { version = "=0.105.0", default-features = false, features = ["wasm"] }
+
+[features]
+# Lets host crates' tests shrink the catalog data budget; never enabled in a normal build.
+test-budget = []
