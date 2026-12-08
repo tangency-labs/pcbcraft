@@ -274,8 +274,8 @@ impl Drc {
                         action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                     }
                 }
-                if report.violations.len() < report.total {
-                    ui.label(shell::dim(format!("{} more not listed", report.total - report.violations.len())));
+                if report.next_offset.is_some() {
+                    ui.label(shell::dim(format!("Showing the first {} of {} findings", report.violations.len(), report.total)));
                 }
             });
         });
