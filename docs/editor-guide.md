@@ -367,8 +367,18 @@ elbow, and **Backspace** to remove the last corner. Click a destination pin or e
 to finish, or press **Enter** or double-click to finish on empty space. **Esc** or
 right-click → **Cancel** discards the draft and exits drawing. Completing a wire clears
 its corners and keeps the tool ready for a new start; **Esc** returns to selection.
-Click a completed wire segment in selection mode to select it;
-only that segment turns blue, and **Delete** removes it. Drag a segment perpendicular to its
+Click a completed wire segment in selection mode to select it, including where it
+passes through a symbol’s broad selection area;
+only that segment receives a blue outline, and **Delete** removes it. Selected and
+highlighted wires keep their own ink inside a thin blue or amber outline. Saved
+net widths scale with zoom, and the picking area covers the visible stroke. The
+default width matches a standard 120 µm pin lead; selection outlines stay proportional
+to the wire thickness as you zoom in.
+In **Properties → Net appearance**, color and width overrides belong to the selected
+logical net. Unrelated nets keep their own appearance; deliberately selecting several
+nets allows a bulk edit. Press **Enter** in the width field or click **Apply changes**
+to save the draft as one undo step.
+Drag a segment perpendicular to its
 direction to adjust alignment, or hover it and press **G**, then click to finish. Attached pins
 and junctions stay fixed while the adjoining legs adjust. **Esc** cancels the preview.
 Free endpoints, shared junctions and interior corners can be dragged without selecting
@@ -431,7 +441,18 @@ every wire at that junction to the target, using its exact position even on a di
 A segment target creates a branch automatically. Ambiguous contacts are refused.
 Moving or placing a part onto a wire connects its touching pins; placing a two-pin part
 across one straight run removes the span between its pins, inserting it without a short.
+Drawing a wire through a placed pin connects that pin too, splitting the new wire there, so
+the result does not depend on which came first. A straight wire drawn through both pins of a
+two-pin part is cut between them, as placing the part on the wire does, so the part is not
+shorted. This holds when one of its pins is already joined to another part's pin at the same
+point: that join stays, and the wire connects through it. Drawing through two unjoined pins
+stacked at one point is refused, as dropping a wire end there is. A pin under a power symbol or a named label
+already connects through that name, so the drawn wire is not split there. Pin ends that merely touch stay apart until
+joined; a zero-length wire joins them, as KiCad import does, and moving a part away with
+**disconnect** removes that contact.
 Moving a whole wire onto a part also connects an exactly touching endpoint to its pin.
+`schematic.draw_wire` with both ends at one point and no bends joins two touching pins, or a
+pin and the wire end or wire point under it, and reports when they are already connected.
 Drags move by the grid's snapped travel, so an off-grid wire retains its offset until attached. Release to commit one undoable edit;
 **Esc**, releasing outside the sheet, or an edit made meanwhile cancels it. Multi-item
 selections and explicit **Select Wire** selections still move whole routes. Agents use `schematic.move_wire_segment`,
@@ -535,6 +556,10 @@ or the single selected component when the pointer is elsewhere. Opening a link
 changes neither the project nor undo history; text entry, dialogs and active tools
 retain their keyboard input. Local document paths remain plain field values.
 
+Placing a native part, or choosing or clearing its orderable part, fills these
+fields from the pinned library records in the same undo step. See
+[library data in instance fields](libraries/part-schema.md#library-data-in-instance-fields).
+
 Double-click visible reference, value or custom-field text, or hover it and press **E**,
 to edit it in place on the canvas. **Enter** applies the string as one undoable edit;
 **Escape**, an outside click, focus loss or a changed view/project cancels it. Invalid
@@ -557,10 +582,10 @@ The attributes beside placement record population and output/simulation exclusio
 Board
 exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
-its component. BOM and simulation flags are retained intent for their future consumers.
-**Exclude from pick-and-place files** records omission from assembly position exports
-(reference, coordinates, orientation and board side); PCBcraft retains the flag,
-but does not yet generate those files.
+its component. **Exclude from bill of materials** leaves the part out of both
+[BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
+the placement file only; the
+simulation flag is retained intent for a future consumer.
 
 **Reset changes** discards the compact draft, and **Cancel** discards the
 expanded draft. Attached wires follow coordinate changes through the same contact
@@ -647,6 +672,12 @@ or an edit made elsewhere since the preview is refused with the reason, and noth
 A footprint takes the catalog's default pin mapping, or matching terminal and pad numbers.
 The table reads `part.inspect_fields` and edits through `part.set_fields`, the
 [part commands](automation/part-commands.md) agents use.
+
+**Analyze → Reports → BOM** opens the [bill of materials](manufacturing/bom-and-placement.md)
+table from the schematic, with no board needed: per part or grouped, for Base or an
+assembly variant, saved as CSV, TSV, XLSX or HTML, plus the BOM and placement ZIP when the
+project has a board. **Variants** next to it edits the assembly variants. The same buttons are
+in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
@@ -776,7 +807,7 @@ focused view. Layout and focus changes cancel unfinished gestures.
 
 Selecting symbols or wires highlights their counterparts in every other visible
 view in amber; blue remains each view's own edit selection. Highlights follow the
-latest selection without taking focus. **View → Settings → Follow selection**
+latest selection without taking focus. **View → Preferences → Follow selection**
 offers highlight only (the default), all views, other views following primary,
 or primary following other views. Following reveals out-of-view items once while
 preserving zoom. When you select a PCB footprint, a following schematic pane
@@ -805,7 +836,7 @@ The PCB ribbon separates **Layout**, **Draw**, **Analyze**, **Manufacture**,
 **Libraries** and **View**. Layout contains footprint placement, Route, clipboard,
 Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
-Analyze contains checks, measurement and cross-probing; Manufacture contains
+Analyze contains checks, measurement, cross-probing and the BOM report; Manufacture contains
 fabrication outputs; Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
@@ -890,9 +921,12 @@ renames the shared component in the schematic and outputs. **Reset silkscreen**
 removes local appearance and position overrides. A footprint body's **Edit
 silkscreen text** button opens these controls even when its text is hidden.
 To author the default for future placements, edit the definition's reference
-offset in the Footprint Editor.
+offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
+the selected footprints' default references that cover pads, other references
+or the board edge to the first clear side of the footprint, in one undo step;
+see [Tidy reference text](pcb/tidy-reference-text.md).
 
-**Layout → Board → Board setup** and **Layers → Board setup…** share a revision-bound
+**Layout → Board → Setup** and **Layers → Board setup…** share a revision-bound
 Craft settings form, including on a board with no saved stackup. The first opening
 shows a complete editable two-layer 1.6 mm FR-4/1 oz draft; nothing changes until Apply.
 Existing setups retain their own dimensions and materials. Board editor layers provides names and optional membership;
@@ -1002,13 +1036,15 @@ is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect
 pads on two different nets is refused with a message, leaving the board unchanged.
 **Analyze → Checks → DRC** starts a read-only snapshot check and opens a DRC card
-listing up to 1,000 findings. It reports a short when one copper island joins pads from
+listing its findings 1,000 at a time. It reports a short when one copper island joins pads from
 different intended nets, copper of different nets closer than the clearance
 (0.2 mm), tracks narrower than 0.15 mm, via annular rings under 0.1 mm, each unrouted
 connection, a missing closed Board Outline, copper outside the outline or inside a
 cut-out (the finding also names the cut-out drawing, and the same applies to non-plated
 holes), copper within 0.3 mm of any
-edge, and overlapping footprint courtyards. Courtyards on the same side are
+edge, and overlapping footprint courtyards. When Board defaults set the optional
+[drill-spacing rules](pcb/board-rules.md#drill-spacing), it also reports holes too close
+to each other or to copper of another net. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are
@@ -1025,7 +1061,8 @@ detached views of the same board keep their cameras; schematic views still revea
 linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
 the objects the view's selection filters allow, while framing covers them all. It never
 changes the project, its revision or Undo history. Each row is a live target named
-`board_drc:{view}:finding:{index}`. The
+`board_drc:{view}:finding:{index}`, where `index` is the finding's position in the
+whole report, counted from 0, so the same name means the same finding on every page. The
 status bar shows the result, and an edit marks it out of date until **Run again**.
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard
@@ -1035,9 +1072,20 @@ project reopening discards obsolete completions, and stale findings stop drawing
 canvas markers. Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
-request expires. A headless command still returns its report directly. Both the
-card and headless report list at most 1,000 violations, while `counts` and `total`
-cover every finding.
+request expires. A headless command still returns its report directly. The card
+lists 1,000 findings at a time; `counts` and `total` always cover every finding.
+When there are more, a row above the list shows the listed range and the total, such
+as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
+targets `board_drc:{view}:page:previous` and `:next`). The buttons are disabled at
+the first and last page, while a check runs and once the result is out of date. A
+page runs the same read-only check again for the current board and lists the requested
+part of the same finding order, continuing after the last finding of the page before it,
+so the totals stay the same and late pages need no more memory than early ones; an
+out-of-date result does not page, and **Run again** checks the edited board from its
+first page. The rows and page buttons take keyboard focus with **Tab** and activate with
+**Enter** or **Space**, and the paging row wraps in a narrow pane. `pcb.check_design`
+reads the same pages with `limit` and either `offset` or the `after` cursor (see
+[Headless MCP](automation/headless-mcp.md)).
 These rule values are fixed defaults until net classes and board rules arrive (#77);
 zones, hole spacing, silkscreen and solder mask are not checked, so a clean result is
 not a manufacturing sign-off.
@@ -1057,8 +1105,8 @@ Coordinates are in millimeters with Y up, as seen from the top,
 measured from the chosen origin. The default follows the board's placement origin,
 which is board zero unless an origin has been set
 with `pcb.set_placement_origin` (see [MCP](automation/board-commands.md#placement-origin)). Gerber coordinates
-are exact nanometres; Excellon coordinates are rounded to 0.001 mm with halves going up,
-so both shift exactly when the origin moves by a whole micrometre. Mask openings use
+and Excellon coordinates are both exact nanometres, so drill hits stay aligned with the
+Gerber layers wherever the origin is. Mask openings use
 pads on the corresponding outer copper layer; paste includes only surface-mount pads,
 not through-hole pads. Neither adds process expansion. Vias receive no automatic mask
 opening, but authored mask artwork can open them. The shape approximations below also

@@ -558,6 +558,7 @@ fn baseline_free_label_only_nets_resolve_at_scale() {
                 at: Point { x_nm: (local_idx as i64) * 2_540_000, y_nm: -25_400_000 },
                 rotation: 0,
                 text: None,
+                shape: None,
             });
             next_id += 1;
         }

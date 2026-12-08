@@ -27,6 +27,25 @@ whole-document overview. Requests to keep the camera fixed take precedence,
 and unrelated panes should be left alone. This is guidance for the agent;
 the editor does not automatically move the camera when an agent edits.
 
+When discovering commands, browse the catalog with `list_commands`
+(`{"detail": false}`) and use `describe_commands` (`{"commands": [...]}`) when
+inspecting multiple commands so their full descriptors are fetched in one round
+trip (up to 64 IDs per call; keep batches small — around 8–10 commands, or fewer
+for large schemas — in clients that cap tool output, such as the built-in API
+Assistant's 20,000-character limit); keep `describe_command` for single-ID
+lookups.
+A client that already holds the catalog passes its `catalog_revision` to
+`list_commands` as `if_none_match`; while the catalog is unchanged the reply
+is only `{"unchanged": true, "catalog_revision": "..."}` (with `scope` in a
+headless session) instead of every command again. With a live editor the MCP
+bridge also caches the catalog by revision, so repeated discovery calls reuse
+it until the editor's revision, the session scope or the connection changes; see
+[the command API](automation/command-api.md).
+`describe_commands` reads the catalog once, preserves the requested order, keeps
+the same `"allowed": false` annotations and API/scope metadata, and reports
+unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
+failing unrelated valid IDs.
+
 Projects from the previous split layout can be copied into the current format
 with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`
 destination creates a ZIP; other destinations create a new working folder. See
@@ -194,7 +213,8 @@ for the response, revision requirements, and limits.
 
 `schematic.place_net_label` and
 `schematic.set_net_label` accept optional `text` with the same appearance schema;
-omission preserves a marker's existing appearance. The strict schemas appear in the shared
+omission preserves a marker's existing appearance. They also accept an optional
+global label [`shape`](schematic/net-labels.md#global-label-shapes), or null to clear it. The strict schemas appear in the shared
 command catalog, and dangling field layouts or invalid values reject the entire
 transaction.
 
@@ -316,6 +336,16 @@ definition pinned in the open project. It keeps its reply with `inspect:false`
 and changes nothing; see
 [reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
 
+`library.prepare_model_import` prepares a 3D model record and its asset
+identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). It
+keeps its reply with `inspect:false`, never echoes the bytes and writes nothing.
+It is headless only; an open editor refuses it as `unavailable` and names the
+window command `app.library_import_model`, which imports a file of up to 64 MiB
+by path, publishes it to a writable library on a worker thread and reports the
+result in `library_editors.notice`. Headless MCP answers that command with
+`needs_live_editor`; see
+[importing a 3D model](libraries/native-library-sources.md#importing-a-3d-model).
+
 It also lists presentation commands, marked `"scope": "window"`, which run through
 the same handlers as the editor's own controls without editing the project, its
 revision or undo history. `file.save` and `file.save_as` change the unsaved
@@ -343,9 +373,11 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
 | `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
-| `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` |
-| `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer, and the result lists those tracks in `dragged_tracks`, also with `inspect: false` ([dragged tracks](automation/board-commands.md#footprint-moves-and-dragged-tracks)). A live reply over the 16 MiB limit is refused with `cap_exceeded` before the move; retry with `inspect: false`. Edits that join two nets are refused |
+| `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` and lists courtyard overlaps with neighbours as warnings in `courtyard_overlaps`. `dry_run: true` returns those reports, also with `pitch_nm`, without changing anything |
+| `pcb.place_near_pad` | Move a footprint next to a pad of another footprint: its courtyard sits `gap_nm` beyond the anchor footprint's courtyard `left`, `right`, `above` or `below`, or the nearest free side with `auto`, with its pad in the anchor pad's net membership (or its origin when no pad shares it) level with the anchor pad. Refused with each direction's reason when the spot overlaps another same-side courtyard, a footprint rule area or the board edge. One undo step; the result adds `placement` and, like other moves, `dragged_tracks` and `courtyard_overlaps`. See [placing next to a pad](automation/board-commands.md#placing-a-footprint-next-to-a-pad) |
+| `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer, and the result lists those tracks in `dragged_tracks` and courtyard overlaps with neighbours in `courtyard_overlaps`, also with `inspect: false` ([footprint moves](automation/board-commands.md#footprint-moves-and-dragged-tracks)). `dry_run: true` returns those reports without changing anything. A live reply over the 16 MiB limit is refused with `cap_exceeded` before the move; retry with `inspect: false`. Edits that join two nets are refused |
 | `pcb.set_footprint_reference_offset` | Move the reference of a placed footprint. `offset` is a local `{x_nm, y_nm}` displacement from the library default. A zero offset restores that default |
+| `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
 | `pcb.delete_footprints` | Delete the addressed board placements atomically; retain schematic components and pinned physical assignments for re-placement |
 | `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties |
@@ -400,7 +432,10 @@ another command.
 `nets.inspect_appearance` reports a logical net’s effective schematic wire
 override and identity status. It is a query, so a `--read-only` session can run it. `nets.set_appearance` takes `expected_revision`,
 a net `target` and an `appearance` patch. Send an RGB `color` array or a
-`width_cp` integer from 50 to 800 hundredths of a point to set those channels.
+`width_cp` integer from 50 to 800 hundredths of a point at 100% drawing zoom to
+set those channels. Wire widths scale with zoom and retain a minimum visible
+stroke in an overview. Clearing the width uses the 0.96-point default, matching
+a standard 120 µm pin lead at the nominal drawing scale.
 Use a nonempty `clear` array naming `color` or `width_cp` to remove individual
 overrides, or use `{}` or `null` to reset both.
 
@@ -443,6 +478,15 @@ statuses with reasons; the read-only, versioned report is identical headless
 and live. See [DC voltage drop](pcb/voltage-drop.md) for the method, sources
 and net resolution.
 
+`pcb.route_quality_report` reviews routed copper for problems DRC does not
+flag: a detour ratio of routed length to the pads' minimum spanning distance,
+closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay
+on one layer and via pairs that hop to another layer and back. Each finding
+names the track, arc or via IDs and a location. An optional net target and
+region narrow it, and `limit` bounds the findings and net rows with totals
+reported. The read-only report is identical headless and live and kept with
+`inspect: false`; see [Route quality report](pcb/route-quality.md).
+
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
 from the stackup. Given `from` and `to` pads of the net, it also reports the
@@ -465,6 +509,16 @@ revision it belongs to, so a page from an older revision is refused with
 its result with `inspect: false`. See
 [region inspection](automation/board-commands.md#region-inspection).
 
+## Placement report
+
+`pcb.placement_report` sums up the airwires the ratsnest draws: total airwire
+length and count, crossings between airwires overall and per pair of nets, and
+per-net and per-footprint lengths with the longest airwires and their pads. An
+optional `footprints` list limits it to airwires touching those parts, and
+`limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
+flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
+report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),
@@ -474,3 +528,4 @@ its result with `inspect: false`. See
 - <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md)
 - [Board and connectivity commands](automation/board-commands.md)
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
+- [Generate BOM and placement files](manufacturing/bom-and-placement.md)

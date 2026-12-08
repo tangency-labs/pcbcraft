@@ -10,6 +10,8 @@ use std::sync::Arc;
 mod annotation_review;
 mod app_workspace;
 mod arrangements;
+mod assembly_export;
+mod assembly_variants;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
@@ -127,7 +129,9 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
-pub use editor_windows::{APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
+#[cfg(not(target_arch = "wasm32"))]
+pub use editor_windows::app_icon;
+pub use editor_windows::{APP_ID, APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};
 use project_files::SaveFormat;
@@ -353,6 +357,10 @@ enum Dialog {
     KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
+    /// The project's named assembly variants and the parts each one fits.
+    Variants(Box<assembly_variants::Table>),
+    /// The BOM table with its build, row mode and export format.
+    Bom(Box<assembly_export::Table>),
     AddLibrary(Option<String>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
@@ -413,6 +421,9 @@ enum Dialog {
     LibraryPublish(library_editors::publishing::Draft),
     PartReference(Box<part_documents::picker::State>),
     NewLibrary(library_editors::publishing::NewLibrary),
+    /// Import 3D model… after a STEP file was picked.
+    #[cfg(not(target_arch = "wasm32"))]
+    ModelImport(Box<library_editors::publishing::ModelImport>),
     /// Asks whether to save unsaved changes before closing, New Project or Open.
     SaveChanges(unsaved::Then),
     SaveEncoding,
@@ -496,6 +507,8 @@ pub struct PcbApp {
     /// The ribbon's stable saved slot, mapped to the active workspace's visual tab order.
     ribbon_tab: usize,
     dialog: Dialog,
+    /// The BOM table's last choices, restored when it opens again in this session.
+    bom_table: assembly_export::Table,
     #[cfg(not(target_arch = "wasm32"))]
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
@@ -1623,6 +1636,9 @@ impl PcbApp {
             _ => {}
         }
         workspace::ribbon_separator(ui);
+        // The same Preferences dialog as File → Preferences…, opened at the view options. The
+        // description stays platform-neutral because it names the button's live MCP target. No
+        // shortcut is shown: Command+Comma opens Preferences at its first page, not this one.
         let mut editors = vec![
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -1635,8 +1651,8 @@ impl PcbApp {
             },
             RibbonTool {
                 icon: ToolIcon::Settings,
-                label: "Settings",
-                description: "View settings",
+                label: "Preferences",
+                description: "Open Preferences at the view options",
                 shortcut: "",
                 enabled: true,
                 active: false,
@@ -1963,9 +1979,13 @@ impl PcbApp {
                     ui.label(match tool {
                         Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
                         Tool::Field { .. } => dim("Move symbol field · Esc to cancel"),
-                        Tool::SheetGesture { drag, .. } => {
-                            dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
-                        }
+                        Tool::SheetGesture { drag, .. } => dim(if drag.pin.is_some() {
+                            "Move sheet pin · Esc to cancel"
+                        } else if drag.corner.is_some() {
+                            "Resize sheet · Esc to cancel"
+                        } else {
+                            "Move sheet · Esc to cancel"
+                        }),
                         Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
                         Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
@@ -2341,24 +2361,35 @@ impl PcbApp {
             }
             (None, Click::GrabSheetGesture(drag)) => {
                 self.select(Selection::default());
-                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Sheet, drag.block.id));
+                self.views.active.schematic.selected_hierarchy =
+                    Some(drag.pin.map_or((hierarchy::Kind::Sheet, drag.block.id), |pin| (hierarchy::Kind::SheetPin, pin)));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }
             (Some(Tool::SheetGesture { drag, revision }), Click::FinishSheetGesture(geometry)) => {
                 self.views.active.schematic.tool = None;
                 if let Some(geometry) = geometry {
                     let mut params = json!({"id":format!("sheet-symbol-{}",drag.block.id),"x_nm":geometry.at.x_nm,"y_nm":geometry.at.y_nm,"expected_revision":revision});
-                    if drag.corner.is_some() {
+                    let command = if let Some(pin) = drag.pin {
+                        params["pin"] = json!(format!("label-{pin}"));
+                        pcbcraft_engine::hierarchy::MOVE_SHEET_PIN
+                    } else if drag.corner.is_some() {
                         params["width_nm"] = json!(geometry.size.x_nm);
                         params["height_nm"] = json!(geometry.size.y_nm);
-                    }
-                    self.run(
-                        if drag.corner.is_some() { pcbcraft_engine::hierarchy::RESIZE_SHEET } else { pcbcraft_engine::hierarchy::MOVE_SHEET },
-                        &params,
-                    );
+                        pcbcraft_engine::hierarchy::RESIZE_SHEET
+                    } else {
+                        pcbcraft_engine::hierarchy::MOVE_SHEET
+                    };
+                    self.run(command, &params);
                 }
             }
             (Some(Tool::Hierarchy { kind, id, .. }), Click::HierarchyPlace(at)) => self.hierarchy_place(source, kind, id, at),
+            (Some(Tool::Hierarchy { .. }), Click::HierarchyCancel) => self.views.active.schematic.tool = None,
+            (None, Click::HierarchyLabelDrag(id, offset)) => {
+                self.select(Selection::default());
+                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Label, id));
+                self.views.active.schematic.tool =
+                    Some(Tool::Hierarchy { kind: hierarchy::Kind::Label, id: Some(id), offset, revision: source.revision, held: true });
+            }
             (None, Click::HierarchyAction(kind, id, action)) => self.hierarchy_action(source, kind, id, action),
             (None, Click::HierarchyClipboard(kind, id, action, ctx)) => self.hierarchy_clipboard_action(&ctx, kind, id, action),
             (Some(Tool::PlaceSymbol { definition, unit, component, part, value, revision, turns }), Click::Place(point)) => {
@@ -2939,6 +2970,8 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
+            Dialog::Variants(table) => self.variants_dialog(ctx, table),
+            Dialog::Bom(table) => self.bom_dialog(ctx, table),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),
@@ -2991,6 +3024,8 @@ impl PcbApp {
             Dialog::LibraryPublish(draft) => self.library_publish_dialog(ctx, draft),
             Dialog::PartReference(state) => self.part_reference_dialog(ctx, *state),
             Dialog::NewLibrary(draft) => self.new_library_dialog(ctx, draft),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::ModelImport(draft) => self.model_import_dialog(ctx, draft),
             Dialog::PasteOptions(draft) => self.paste_options_dialog(ctx, draft),
             Dialog::BoardPasteOptions(draft) => self.board_paste_options_dialog(ctx, draft),
             Dialog::ExternalPasteOptions(draft) => self.external_paste_options_dialog(ctx, draft),
@@ -3363,13 +3398,13 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some(Ok(board_outputs::Outcome::Saved(_))) => self.file_notice = Some("Saved fabrication ZIP".into()),
+            Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some(Ok(board_outputs::Outcome::DownloadRequested)) => {
-                self.file_notice = Some("Requested fabrication ZIP download; check your browser".into());
+            Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
+                self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
-            Some(Ok(board_outputs::Outcome::Cancelled)) | None => {}
-            Some(Err(error)) => self.message = Some(error),
+            Some((_, Ok(board_outputs::Outcome::Cancelled))) | None => {}
+            Some((_, Err(error))) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]

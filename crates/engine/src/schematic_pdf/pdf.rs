@@ -52,28 +52,39 @@ impl Page {
         }
     }
 
-    /// Paint a nonempty polyline with optional closure and a solid ink or paper fill.
+    /// Set both stroking and nonstroking ink so strokes, fills and text share the print colour.
+    pub(super) fn set_ink(&mut self, rgb: [u8; 3]) {
+        let [r, g, b] = rgb.map(|channel| f64::from(channel) / 255.);
+        let _ = writeln!(self.ink, "{r:.5} {g:.5} {b:.5} RG\n{r:.5} {g:.5} {b:.5} rg");
+    }
+
+    /// Paint a nonempty polyline. A paper fill changes only nonstroking ink, and only for
+    /// this path; it must not change the outline or the colour of subsequent text.
     pub(super) fn path(&mut self, points: impl IntoIterator<Item = [f64; 2]>, width: f64, closed: bool, fill: Fill) {
-        let _ = writeln!(self.ink, "{width:.5} w");
-        if !path(&mut self.ink, points) {
+        let mut points = points.into_iter().peekable();
+        if points.peek().is_none() {
             return;
         }
+        if fill == Fill::Background {
+            self.ink.push_str("q\n1 g\n");
+        }
+        let _ = writeln!(self.ink, "{width:.5} w");
+        path(&mut self.ink, points);
         if closed {
             self.ink.push_str("h\n");
         }
         self.ink.push_str(match fill {
             Fill::None => "S\n",
             Fill::Solid => "B\n",
-            Fill::Background => "1 g B 0 g\n",
+            Fill::Background => "B\nQ\n",
         });
     }
 
-    /// Switch the colour of the lettering glyphs between paper white (`true`, for lettering on
-    /// a Solid fill) and the black ink. Viewers paint the uncoloured Type 3 glyphs with either
-    /// the fill or the stroke colour, so both are set. Callers switch back to black right after
-    /// the lettering, so later paths keep the black ink.
+    /// Scope paper-white ink around lettering glyphs on a Solid fill, restoring the prior
+    /// stroking and nonstroking ink afterwards. Viewers paint uncoloured Type 3 glyphs with
+    /// either the fill or the stroke colour, so both are set inside the saved state.
     pub(super) fn lettering_white(&mut self, white: bool) {
-        self.ink.push_str(if white { "1 g 1 G\n" } else { "0 g 0 G\n" });
+        self.ink.push_str(if white { "q\n1 g 1 G\n" } else { "Q\n" });
     }
 
     /// Save the graphics state and clip later output to the rectangle between two corners, in
@@ -183,22 +194,23 @@ pub(super) struct Document {
     objects: Objects,
     pages: Vec<usize>,
     links: Vec<(usize, Vec<Link>)>,
+    regular_fonts: BTreeMap<Vec<char>, usize>,
 }
 
 impl Document {
     /// Reserve the catalog and page tree before assigning page and resource references.
     pub(super) fn new() -> Self {
-        Self { objects: Objects(vec![String::new(); 2]), pages: Vec::new(), links: Vec::new() }
+        Self { objects: Objects(vec![String::new(); 2]), pages: Vec::new(), links: Vec::new(), regular_fonts: BTreeMap::new() }
     }
 
-    /// Append a page and its local resources; each page gets a distinct indirect reference.
+    /// Append a distinct page, reusing embedded regular subsets whose PDF codes agree.
     pub(super) fn add_page(&mut self, mut page: Page) {
         page.ink.push_str("Q\n");
         let id = self.objects.push(String::new());
         let contents = self.objects.push(stream(&page.ink));
         let mut fonts = String::new();
         for (i, glyphs) in page.glyphs.chunks(CODES).enumerate() {
-            let font = self.objects.font(glyphs);
+            let font = self.regular_font(glyphs);
             let _ = write!(fonts, "/F{i} {font} 0 R ");
         }
         let [width, height] = page.size;
@@ -213,6 +225,18 @@ impl Document {
         if !page.links.is_empty() {
             self.links.push((id, page.links));
         }
+    }
+
+    /// The regular bundled face is fixed. Sharing requires identical scalar order so both
+    /// the drawing program and the ToUnicode map agree with every page's one-byte codes.
+    fn regular_font(&mut self, glyphs: &[Glyph]) -> usize {
+        let codes: Vec<_> = glyphs.iter().map(|glyph| glyph.unicode).collect();
+        if let Some(&font) = self.regular_fonts.get(&codes) {
+            return font;
+        }
+        let font = self.objects.font(glyphs);
+        self.regular_fonts.insert(codes, font);
+        font
     }
 
     /// Close the page dictionaries, tree and optional outline, then write the xref table.
