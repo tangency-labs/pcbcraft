@@ -165,7 +165,9 @@ menu with a right click on a projected point or the canvas. Contexts include
 menus include the object ID, and wire menus also include the segment index.
 Use `ui.handles` to discover the current menu actions and their availability.
 Net labels, text, and hierarchy objects expose the same view and object
-scoping. Split and detached view headers use `pane:VIEW_ID`, with
+scoping. Hierarchy menus use `canvas_menu:VIEW_ID:schematic:hierarchy:OBJECT`,
+where `OBJECT` is `sheet-symbol-N`, or `label-N` for a hierarchical label and
+for the parent sheet pin it exposes; a sheet pin's menu offers only `Move`. Split and detached view headers use `pane:VIEW_ID`, with
 `:close`, `:dock`, and context menu entries where available.
 
 In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
