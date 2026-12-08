@@ -1739,8 +1739,9 @@ as its default. Callers can choose another directory; the API does not check
 whether it is outside a project. Hosts should keep recovery separate from
 project files, the `.pcbcraft-save` transaction and the save lock. The desktop
 attaches a recorder to its open project when Recovery snapshots is on (it is Off
-by default); the CLI and headless MCP do not yet
-attach one. Offering recovery entries on start is not implemented.
+by default); the CLI and headless MCP do not yet attach one. Desktop startup
+looks for abandoned entries in the background; this is separate from recovery of
+interrupted saves.
 The API's default store is `PCBCRAFT_RECOVERY_DIR` when set, else `recovery` under
 `%LOCALAPPDATA%\PCBcraft`, `~/Library/Application Support/PCBcraft` or
 `$XDG_DATA_HOME/pcbcraft` (`~/.local/share/pcbcraft`). The browser has no store.
@@ -1847,16 +1848,41 @@ entries are never touched, at most 16,384 folder entries are examined, and
 folder-gate contention skips the prune without waiting. The desktop keeps 16
 such entries for up to 14 days and attempts to delete its own entry on a clean
 exit (below); cleanup failures are logged. `JournalRecorder::start` records
-every edit and prunes nothing.
+every edit and prunes nothing. An entry left by a crash stays in the store
+until explicitly discarded, pruned by retention, or removed on desktop after its
+recovered session successfully saves.
+
+### Opening abandoned work
+
+On desktop, **Recover unsaved work** appears on startup when the scan finds
+entries, and is available from Home before opening a project. The offer lists
+entry IDs and the latest snapshot or journal modification time, not the
+revision of a saved project. It does not decode projects or list entries whose
+locks are held or missing. **Keep for later** leaves the store alone. **Recover**
+tries to replay only the selected entry, without opening its original file.
+If replay stops early, the editor reports that only the last readable state
+was recovered. An unreadable or newer entry still offers **Discard**; a failed
+replay does not delete it or prevent opening another project.
+
+The recovered project starts unsaved, with no save destination. A successful
+Save As of the current recovered state starts removal of the source entry in
+the background. Cancelling, failing to save, or replacing the recovered session
+leaves its source available for later. **Discard** requires confirmation and
+removes only the selected recovery entry. If cleanup fails, files may remain
+and can be retried. See [headless recovery](../automation/headless-mcp.md#headless-recovery) for CLI and
+MCP access. Desktop startup and the recovery dialog use the same command IDs
+locally (`project.recovery_list`, `project.recover`, and
+`project.recovery_discard`). Connected MCP cannot call them on the desktop.
+The browser does not open recovery entries.
 
 ### Recovery snapshots and timed saves
 
 **Preferences → Saving → Recovery snapshots** (`autosave_minutes`) is Off (0)
-by default until the recovery offer on start exists. Off attaches no recorder
-and writes nothing; turning it Off retires the running recorder and attempts to
-delete its entry. Set to 1, 5 or 10 minutes, the desktop app records its open
-project when a recovery folder is available, journaling committed edits and
-taking a snapshot every interval after the first change since the last one.
+by default. Off attaches no recorder and writes nothing; turning it Off
+retires the running recorder and attempts to delete its entry. Set to 1, 5 or
+10 minutes, the desktop app records its open project when a recovery folder is
+available, journaling committed edits and taking a snapshot every interval
+after the first change since the last one.
 Encoding and I/O failures have the limits described above; the timer does not
 guarantee persistence. A successful recovery snapshot replaces `<id>.pc` with
 the current state and starts an empty journal. A snapshot waits until editing
@@ -1885,7 +1911,6 @@ begins, filesystem calls cannot be cancelled; failures may leave partial files
 and are logged. The folder gate protects lock-path creation and close/unlink on
 Windows. Cleanup never removes an unowned entry and does not wait on gate
 contention. The empty `.entries.lock` gate file contains no project data.
-A crash can leave an entry for a future recovery offer; that offer is not built.
 
 **Save to project** (`save_to_project_minutes`) is Off (0) by default. Set to
 1, 5 or 10 minutes, it runs the ordinary Save on the same timer, once the

@@ -30,6 +30,8 @@ mod board_panels;
 mod board_presets;
 mod board_properties;
 mod board_reference;
+#[cfg(not(target_arch = "wasm32"))]
+mod board_reference_check;
 mod board_rules;
 mod board_setup;
 mod board_tracks;
@@ -93,6 +95,8 @@ mod project_thumbnail;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
+#[cfg(not(target_arch = "wasm32"))]
+mod recovery_offer;
 mod render_workspace;
 mod requirement_input;
 mod ribbon;
@@ -427,6 +431,8 @@ enum Dialog {
     ModelImport(Box<library_editors::publishing::ModelImport>),
     /// Asks whether to save unsaved changes before closing, New Project or Open.
     SaveChanges(unsaved::Then),
+    #[cfg(not(target_arch = "wasm32"))]
+    Recovery,
     SaveEncoding,
     /// The local issue report draft every reporting entry point opens.
     Report(Box<issue_report::Draft>),
@@ -558,6 +564,8 @@ pub struct PcbApp {
     /// Recovery snapshots of unsaved work and the opt-in timed save to the project.
     #[cfg(not(target_arch = "wasm32"))]
     autosave: autosave::Autosave,
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery: recovery_offer::Startup,
 }
 
 /// The Schematic workspace's ribbon tabs, in order.
@@ -652,8 +660,8 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
 
 impl PcbApp {
     /// Start on Home with no project loaded, restoring settings and desktop recent paths.
-    /// Restoring history does not read project files.
-    /// Successful New/Open actions enter the workspace; cancelling them leaves Home visible.
+    /// Recent history does not read project files. Desktop startup independently scans for
+    /// abandoned recovery entries without delaying Home.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Home uses custom fonts on its first frame; installing during that frame is too late.
         pcbcraft_chrome::install(&cc.egui_ctx);
@@ -680,6 +688,8 @@ impl PcbApp {
                 cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
                 cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
             ),
+            #[cfg(not(target_arch = "wasm32"))]
+            recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
             #[cfg(not(target_arch = "wasm32"))]
             assistant: assistant::Assistant::from_setting(
                 cc.storage.and_then(|s| s.get_string(ASSISTANT_LAYOUT_KEY)).as_deref(),
@@ -2678,6 +2688,17 @@ impl PcbApp {
         if self.views.active.schematic.clipboard.active() || self.views.active.board.clipboard.active() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.home
+            && !assistant_keys
+            && !egui::Popup::is_any_open(ctx)
+            && self.views.active.workspace == Workspace::Board
+            && self.views.active.board.reference_check.pending()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.views.active.board.reference_check.cancel();
+            return;
+        }
         // An idle Escape dismisses the shared probe before touching local edit selection.
         let idle = match self.views.active.workspace {
             Workspace::Schematic => self.views.active.schematic.tool.is_none(),
@@ -3114,6 +3135,8 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::LocalMcp { error, copied } => self.local_mcp_dialog(ctx, error, copied),
             #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Recovery => self.recovery_dialog(ctx),
+            #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
                 let shortcuts = shortcut_list(ctx, self.preferences.navigation);
@@ -3346,7 +3369,14 @@ impl PcbApp {
                         self.files.open_notice()
                     });
                 }
-                project_files::Update::Message(text) => self.file_notice = Some(text),
+                project_files::Update::Message(text) => {
+                    // On desktop this outcome is a completed save, not a picker cancel.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !self.files.dirty(&self.session) {
+                        self.recovery.saved(&self.session, ctx);
+                    }
+                    self.file_notice = Some(text);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 project_files::Update::Imported { report, standalone_board } => self.finish_kicad_import(report, standalone_board),
                 project_files::Update::Error(error) => {
@@ -3362,14 +3392,18 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_live_mcp(ctx);
         self.finish_waiting(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_startup_recovery(ctx);
     }
 
-    /// Native timers must run even when the window has no paint pass. Held screenshots are
-    /// answered here too, so a window that stops painting still gets its timeout reply.
+    /// Native timers and already admitted read-only checks can complete without painting.
+    /// Admission stays on a painted pass: window input targets depend on a current layout,
+    /// and effectful requests retain their existing editor and settings lifecycle.
     #[cfg(not(target_arch = "wasm32"))]
     fn native_project_tick(&mut self, ctx: &egui::Context, now: std::time::Duration) {
         self.project_file_tick(ctx);
         self.autosave_tick(ctx, now);
+        self.poll_remote_check(ctx);
         self.poll_remote_screenshots(ctx);
         self.assistant.poll_chat_events(ctx);
         self.update_tick(ctx);
@@ -3443,6 +3477,19 @@ impl PcbApp {
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
         for view in self.views.all_mut() {
+            // Canvas input runs after the card; use its final selection before publication.
+            #[cfg(not(target_arch = "wasm32"))]
+            if view.board.reference_check.needs_sync() {
+                let board = view.board.target.and_then(|target| self.session.project()?.board_view(target));
+                let selection = board.and_then(|board| Self::reference_check_selection(view, board));
+                if view.board.reference_check.sync(&self.session, board, selection) {
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if view.board.reference_check.poll(&self.session, view.board.target) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
             if view.board.drc.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }
@@ -3496,7 +3543,7 @@ impl PcbApp {
         let main = self.views.host == self.views.main;
         self.editor_window_focus(&ctx);
         self.views.sync(&self.session);
-        self.editor_pointer_focus(&ctx);
+        let focus_after_drop = self.editor_pointer_focus(&ctx);
         self.sync_library_focus();
         self.pending_clipboard_response(&ctx);
         // Manufacturing and the 3D render return before `shortcuts`, but their ribbon shows Ctrl+K.
@@ -3563,7 +3610,7 @@ impl PcbApp {
                 }
                 self.status(ui);
                 let workspace = ui.available_rect_before_wrap();
-                self.editor_workspace(ui, workspace);
+                self.editor_workspace_with_click(ui, workspace, focus_after_drop);
                 self.paint_ribbon_background(ribbon);
                 Some(workspace)
             };
@@ -3798,6 +3845,7 @@ impl eframe::App for PcbApp {
     fn on_exit(&mut self) {
         let approved = self.close_discard_approved();
         self.autosave.finish(&mut self.session, approved);
+        self.recovery.finish_cleanup();
     }
 }
 

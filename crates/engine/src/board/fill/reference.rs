@@ -22,7 +22,7 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
     if conductors + extra_copper > 1024 {
         return Err("routed and footprint copper exceeds the import verification budget".into());
     }
-    let mut source = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
+    let mut source = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
     let native = compute(view)?;
     let mut contours = BTreeMap::new();
     let mut changed_zones = BTreeSet::new();
