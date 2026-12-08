@@ -96,7 +96,7 @@ impl Project {
     }
 
     /// Whether a bus entry's wire end sits on this sheet point, which connects a wire ending there.
-    fn on_bus_entry(&self, at: Point) -> bool {
+    pub(crate) fn on_bus_entry(&self, at: Point) -> bool {
         self.bus_entry_wire_ends().any(|end| end == at)
     }
 

@@ -303,6 +303,26 @@ fn dangling_points_and_wire_ends() {
     assert_eq!(s.revision(), revision, "the refused mark changes nothing");
 }
 
+/// A no-connect-marked wire end cannot be dragged onto a bus entry, which would connect it;
+/// the refused move changes nothing, and the same end still moves to a free point.
+#[test]
+fn a_marked_wire_end_is_not_moved_onto_a_bus_entry() {
+    let mut s = session();
+    apply(&mut s, DRAW, json!({"points":[point(0, 0), point(10 * G, 0)]}));
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":4 * G,"y_nm":0,"direction":"up_right"}));
+    apply(&mut s, DRAW_WIRE, json!({"from":point(12 * G, -2 * G),"to":point(12 * G, -8 * G),"bends":[]}));
+    let free = Point { x_nm: 12 * G, y_nm: -2 * G };
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == free).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let revision = s.revision();
+    let onto_entry = json!({"junction":target.junction,"to":point(6 * G, -2 * G),"expected_revision":revision});
+    let error = s.execute(crate::MOVE_JUNCTION, &onto_entry).unwrap_err().to_string();
+    assert!(error.contains("no-connect"), "{error}");
+    assert_eq!(s.revision(), revision, "the refused move changes nothing");
+    apply(&mut s, crate::MOVE_JUNCTION, json!({"junction":target.junction,"to":point(14 * G, -2 * G)}));
+    assert!(s.project().unwrap().wire_end_marks().all(|(_, _, conflict)| !conflict));
+}
+
 /// Healing and cleaning up wires leave buses and entries untouched, and never join a bus to a
 /// wire. Each command succeeds and repairs a wire that needs it: a self-crossing route heals
 /// and a jog straightens, so a refused or no-op command cannot pass.
