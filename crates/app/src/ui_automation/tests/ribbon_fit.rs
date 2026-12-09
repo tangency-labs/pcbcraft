@@ -143,6 +143,27 @@ fn a_named_click_reaches_a_command_in_a_collapsed_group_and_in_the_more_menu() {
     assert_eq!(reached, [true, true], "Modify should collapse and then move into the » menu");
 }
 
+/// A folded click cancelled before the next paint leaves its menu closed: the reveal lapses
+/// with its ticket, so neither the menu nor the command acts on cancelled input.
+#[test]
+fn a_cancelled_folded_click_does_not_open_its_menu() {
+    let mut h = ready();
+    click_handle(&mut h, "tab:Capture");
+    h.set_size(egui::vec2(320., 850.));
+    h.run();
+    let folded = |h: &mut Harness<'_, PcbApp>| listed(h, "toolbar:").folded.iter().any(|(name, _)| name == "toolbar:Modify:Auto-heal wires");
+    assert!(folded(&mut h), "Auto-heal wires is folded at this width");
+    let before = h.state().preferences.auto_heal_wires;
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Modify:Auto-heal wires"}})).unwrap();
+    let cancelled = command(&mut h, "ui.cancel", json!({})).unwrap();
+    assert_eq!(cancelled["operation"]["state"], "cancelled");
+    for _ in 0..3 {
+        h.run();
+    }
+    assert!(folded(&mut h), "the menu holding it stays closed");
+    assert_eq!(h.state().preferences.auto_heal_wires, before);
+}
+
 /// A folded command that is disabled is refused before any input is queued, as a disabled
 /// button is, and a click on a folded name never reaches another command.
 #[test]

@@ -127,6 +127,9 @@ pub(super) struct Automation {
     next_ticket: u64,
     next_layout: u64,
     job: Option<Job>,
+    /// The window whose pending menu reveal belonged to a job that ended before the menu
+    /// consumed it; the next input or command pass withdraws it.
+    withdrawn: Option<HostId>,
     last: Value,
     release: Option<(HostId, Option<PointerButton>, Modifiers)>,
     /// The framework retains raw input over logic-only callbacks. Remove this exact owned
@@ -311,6 +314,9 @@ impl Automation {
     fn cancel(&mut self, reason: &str) {
         self.cancel_after_paint = None;
         if let Some(job) = self.job.take() {
+            if job.reveal.is_some() {
+                self.withdrawn = Some(job.host);
+            }
             self.release = Some((job.host, job.held.map(|(button, _)| button), job.restore));
             self.last = json!({"ticket":job.ticket,"state":"cancelled","reason":reason});
         }
@@ -600,6 +606,7 @@ impl PcbApp {
             }
             if id == "ui.cancel" {
                 self.automation_cancel("Cancelled by client");
+                self.automation_withdraw(ctx);
             }
             self.repaint_editors(ctx);
             return Ok(
@@ -763,6 +770,7 @@ impl PcbApp {
         if let Some(reason) = self.automation_invalid().or_else(|| checks.and_then(|checks| interrupted(input, ctx.pixels_per_point(), checks))) {
             self.automation_stop(reason);
         }
+        self.automation_withdraw(ctx);
         let (release, frame) = self.automation_events(input.viewport_id);
         if release.is_empty() && frame.is_empty() {
             return;
@@ -819,6 +827,14 @@ impl PcbApp {
     }
 
     /// Cancel the queued job now, ending any gesture its injected press started.
+    /// Withdraw the menu reveal of a job that ended before the menu consumed it (cancelled,
+    /// timed out, revoked or interrupted), before any later pass can open that menu.
+    fn automation_withdraw(&mut self, ctx: &egui::Context) {
+        if let Some(host) = self.automation.withdrawn.take() {
+            pcbcraft_chrome::automation::withdraw_reveal(ctx, viewport(host));
+        }
+    }
+
     fn automation_stop(&mut self, reason: &str) {
         let owned = self.automation.owns_pointer_gesture();
         self.automation.cancel(reason);

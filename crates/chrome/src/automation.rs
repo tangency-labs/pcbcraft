@@ -133,6 +133,12 @@ pub fn request_reveal(ctx: &Context, viewport: egui::ViewportId, name: &str) {
     ctx.data_mut(|data| data.insert_temp(reveal_key(viewport), (name.to_owned(), pass)));
 }
 
+/// Drop `viewport`'s pending reveal request, so a menu is not opened for input that was
+/// cancelled or stopped before the control owning it consumed the request.
+pub fn withdraw_reveal(ctx: &Context, viewport: egui::ViewportId) {
+    ctx.data_mut(|data| data.remove_temp::<(String, u64)>(reveal_key(viewport)));
+}
+
 /// Take this window's pending reveal request, if it is recent. Only one request is kept per
 /// window; a newer one replaces it.
 pub fn take_reveal(ctx: &Context) -> Option<String> {
