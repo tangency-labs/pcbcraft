@@ -129,8 +129,10 @@ fn bad_tolerance_and_value_text_are_refused_without_partial_state() {
     assert_eq!(s.revision(), revision);
 }
 
-/// With no instance requirement, the selected MPN's specification is the BOM tolerance; an
-/// instance requirement takes precedence over it.
+/// With no instance requirement, the selected MPN's specification is the part's tolerance. A
+/// tighter requirement takes precedence in the field table, but the BOM keeps the MPN's own
+/// rating under Tolerance and lists the requirement beside it, so an incompatible selection
+/// can't read as a part that meets it.
 #[test]
 fn a_selected_manufacturer_part_supplies_the_tolerance() {
     let mut s = Session::default();
@@ -145,10 +147,16 @@ fn a_selected_manufacturer_part_supplies_the_tolerance() {
     let id = s.project().unwrap().components().next().unwrap().id();
     assert_eq!(row_tolerance(&mut s, &id), "1%");
     assert_eq!(bom_cell(&mut s, "Tolerance").1.as_deref(), Some("1%"));
+    assert!(!bom_cell(&mut s, "Tolerance").0.iter().any(|column| column == "Required Tolerance"), "no requirement, no column");
     set_fields(&mut s, json!([{"component":id,"tolerance":"0.5%"}])).unwrap();
-    assert_eq!(bom_cell(&mut s, "Tolerance").1.as_deref(), Some("0.5%"));
+    assert_eq!(row_tolerance(&mut s, &id), "0.5%");
     let selection = s.project().unwrap().components().next().unwrap().part.clone().unwrap();
     assert_eq!(selection.compatibility()["status"], "does_not_meet_requirements");
+    let (columns, rating) = bom_cell(&mut s, "Tolerance");
+    assert_eq!(rating.as_deref(), Some("1%"), "the BOM lists the selected part's rating");
+    assert_eq!(bom_cell(&mut s, "Required Tolerance").1.as_deref(), Some("0.5%"));
+    let at = |header: &str| columns.iter().position(|column| column == header).unwrap();
+    assert_eq!(at("Required Tolerance"), at("Tolerance") + 1);
 }
 
 /// A reusable part that fixes the tolerance accepts any spelling of the same percentage as a
@@ -176,6 +184,34 @@ fn a_fixed_tolerance_accepts_equivalent_spellings_and_refuses_others() {
     let error = set_fields(&mut s, json!([{"component":id,"tolerance":"2%"}])).unwrap_err().to_string();
     assert!(error.contains(&format!("{TOLERANCE} is fixed by the reusable part")), "{error}");
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// A fixed tolerance outside the range a new requirement may take (0%, 150%) is still a no-op
+/// in any spelling, since the fixed value is compared before the range check; other text keeps
+/// the range check.
+#[test]
+fn an_out_of_range_fixed_tolerance_accepts_its_own_spellings() {
+    for (fixed, spellings) in [("0", ["0%", "±0%"]), ("1.5", ["150%", "±150%"])] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":false})).unwrap();
+        let mut documents = documents();
+        let mut part: Json = serde_json::from_str(&documents["parts/resistor.json"]).unwrap();
+        part["fixed_parameters"] = json!({TOLERANCE:{"type":"quantity","value":fixed,"unit":"1"}});
+        documents.insert("parts/resistor.json".into(), part.to_string());
+        let loaded = s.execute(crate::library::sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+        assert_eq!(loaded.as_array().unwrap().iter().find(|source| source["source"] == "native-parts").unwrap()["problems"], json!([]), "{fixed}");
+        let mut params = placement(&s, false);
+        params["value"] = json!("11k");
+        apply(&mut s, PLACE_PART, params);
+        let id = s.project().unwrap().components().next().unwrap().id();
+        let revision = s.revision();
+        for same in spellings {
+            assert_eq!(set_fields(&mut s, json!([{"component":id,"tolerance":same}])).unwrap()["changes"], json!([]), "{fixed} {same}");
+            assert_eq!(s.revision(), revision, "{same}");
+        }
+        let error = set_fields(&mut s, json!([{"component":id,"tolerance":"200%"}])).unwrap_err().to_string();
+        assert!(error.contains("at most 100%"), "{error}");
+    }
 }
 
 /// Clearing an instance requirement that repeats the selected MPN's tolerance is saved and

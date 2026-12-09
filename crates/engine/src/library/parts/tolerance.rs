@@ -15,14 +15,22 @@ const EXPECTED: &str = "Tolerance must be a percentage above 0% and at most 100%
 /// `%`: a bare `1` would be ambiguous between 1% and 100%. The result must be above zero and at
 /// most one (100%); every refusal returns the same explanatory message.
 pub fn parse(input: &str) -> Result<Value, String> {
+    let value = normalize(input)?;
+    check(&value)?;
+    Ok(value)
+}
+
+/// Normalize percent text to its canonical ratio as [`parse`] does, without the range check, so a
+/// caller can compare it with a stored value (such as a part's fixed tolerance, which library
+/// validation may allow outside the range) before deciding the text is a new requirement.
+/// Text without a trailing `%` or that is not a number is refused with the same message.
+pub fn normalize(input: &str) -> Result<Value, String> {
     let text = input.trim();
     let text = text.strip_prefix('±').or_else(|| text.strip_prefix("+/-")).unwrap_or(text).trim_start();
     if !text.ends_with('%') {
         return Err(EXPECTED.into());
     }
-    let value = Value::from(Quantity::Ratio.parse(text).map_err(|_| EXPECTED.to_owned())?);
-    check(&value)?;
-    Ok(value)
+    Ok(Value::from(Quantity::Ratio.parse(text).map_err(|_| EXPECTED.to_owned())?))
 }
 
 /// Require a tolerance value to be a ratio above zero and at most one. Canonical decimals have a

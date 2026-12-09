@@ -180,17 +180,25 @@ impl Selection {
     /// (an instance requirement or the reusable part's fixed value), else the selected
     /// manufacturer part's specification. None when neither states one.
     pub fn tolerance(&self) -> Option<String> {
+        self.required_tolerance().or_else(|| self.specified_tolerance())
+    }
+    /// The effective `pcbcraft:tolerance` requirement as percent text (an instance requirement
+    /// or the reusable part's fixed value), whether or not a selected part meets it.
+    pub fn required_tolerance(&self) -> Option<String> {
         self.tolerance_field()?;
-        if let Some(requirement) = self.effective_requirements().get(TOLERANCE) {
-            return Some(tolerance::requirement_text(requirement));
-        }
+        self.effective_requirements().get(TOLERANCE).map(tolerance::requirement_text)
+    }
+    /// The selected manufacturer part's tolerance specification as percent text: the rating of
+    /// the part to order. None without a selected part or when it states no tolerance.
+    pub fn specified_tolerance(&self) -> Option<String> {
+        self.tolerance_field()?;
         self.manufacturer.as_ref()?.specifications.get(TOLERANCE).map(tolerance::display)
     }
     /// Set or clear the instance's tolerance from percent text, as `part.set_fields` does.
     ///
     /// Text equal to [`Self::tolerance`] keeps the stored data, so a table row submitted
     /// unchanged is a no-op, as is any spelling of a tolerance the reusable part fixes (`±1%` for
-    /// a fixed `1%`). Empty text removes the instance requirement (a fixed value or an
+    /// a fixed `1%`, `±0%` for a fixed `0%`). Empty text removes the instance requirement (a fixed value or an
     /// MPN's specification still applies). Other text must parse with [`tolerance::parse`] and is
     /// stored as an at-most requirement, so an MPN with a tighter tolerance meets it. Refuses a
     /// category without a ratio `pcbcraft:tolerance` field and a value the reusable part fixes
@@ -207,10 +215,13 @@ impl Selection {
         if input.is_empty() {
             edited.requirements.remove(TOLERANCE);
         } else {
-            let value = tolerance::parse(input).map_err(|error| format!("{TOLERANCE}: {error}"))?;
+            // Compare with a fixed value before the range check, so any spelling of a fixed
+            // tolerance (even one outside the range, such as 0%) stays a no-op.
+            let value = tolerance::normalize(input).map_err(|error| format!("{TOLERANCE}: {error}"))?;
             if self.resolved.definition.fixed_parameters.get(TOLERANCE) == Some(&value) {
                 return Ok(());
             }
+            tolerance::check(&value).map_err(|error| format!("{TOLERANCE}: {error}"))?;
             edited.requirements.insert(TOLERANCE.to_owned(), Requirement::AtMost { value });
         }
         edited.validate()?;
