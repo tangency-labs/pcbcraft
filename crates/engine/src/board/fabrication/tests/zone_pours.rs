@@ -953,6 +953,8 @@ fn gerber_objects(read: &ReadGerber) -> Vec<String> {
                 },
                 Drawn::Stroke(from, to, code) => format!("stroke {from:?} {to:?} {:?}", read.apertures[&code]),
                 Drawn::Region => format!("region {:?}", regions.next().unwrap()),
+                // The read-back keeps no arc geometry; this comparison has no circular tracks.
+                Drawn::Arc => "arc".to_owned(),
                 Drawn::Pour(index) => format!("pour {:?}", read.pours[index]),
             };
             format!("{attributes:?} {geometry}")
