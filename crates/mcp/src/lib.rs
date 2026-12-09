@@ -14,7 +14,7 @@ pub mod live;
 mod server;
 mod tools;
 
-pub use backend::{Backend, Headless, SAVE, SAVE_AS, Save, SaveAs, SavedProject, WINDOW_NAMESPACES, is_window_command};
+pub use backend::{Backend, Catalog, Headless, SAVE, SAVE_AS, Save, SaveAs, SavedProject, WINDOW_NAMESPACES, is_window_command};
 pub use failure::Failure;
 pub use server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS, Server};
 pub use tools::{MAX_DESCRIBE_COMMANDS, call_tool, tool_definitions};
