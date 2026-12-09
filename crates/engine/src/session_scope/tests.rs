@@ -8,6 +8,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// Create the same board and symbol through the ordinary authoring commands used by clients.
 fn fixture() -> Session {
@@ -278,7 +279,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             net_classes::RESOLVE => json!({"classes":[]}),
+            board::matching_groups::INSPECT => json!({"board":board}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
+            nets::FIND_CLASS_CANDIDATES => json!({"pattern":"REV*"}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
@@ -314,7 +317,27 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
+            sources::PREPARE_MODEL_IMPORT => {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                let step = include_bytes!("../../../geometry/tests/fixtures/step/box.step");
+                json!({"documents":{"library.json":item_publication["documents"]["library.json"]},"step_base64":STANDARD.encode(step),
+                    "metadata":{"name":"Box","license":"CC0-1.0","redistribution":"unknown","source":{"kind":"original","reference":"pcbcraft","locator":"tests"}}})
+            }
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
+            board::reference_check::CHECK => {
+                // A read: an absent track gives the same lookup failure on both hosts, never
+                // a scope refusal. The successful zone-fill check is in reference_check's tests.
+                let absent = Uuid::from_u128(0x263);
+                let registry = project.inspect_net_registry().unwrap();
+                let net = registry["nets"].as_array().and_then(|nets| nets.first()).and_then(|net| net["id"].as_str()).unwrap_or_default();
+                let params = json!({"board":board,"track":absent,"expected_revision":revision,"references":{"below":{"layer":layer,"net":net}}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::lifecycle::LOOKUP => json!({"library":"parts-demo","assertion":"resistor-assessment","assertion_revision":1}),
             _ => {
                 let invalid = json!({"expected_revision":revision + 1,"extra":true});
@@ -341,6 +364,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["revision"], expected["revision"], "{id}");
         } else {
             assert_eq!(actual, expected, "{id}");
+        }
+        if id == nets::FIND_CLASS_CANDIDATES {
+            assert_eq!(actual["candidates"][0]["names"], json!(["REVIEW"]));
         }
         if id == annotation::PREVIEW {
             assert_eq!(actual["annotation_preview"]["rows"].as_array().map(Vec::len), Some(1));
