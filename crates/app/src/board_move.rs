@@ -396,6 +396,7 @@ impl PcbApp {
             &[],
             Default::default(),
             self.preferences.units,
+            None,
         );
         view.board.rotate_requested = 0;
         view.board.flip_requested = false;
