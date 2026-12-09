@@ -8125,14 +8125,12 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
 /// and the routing context menu, and the context menu item places only the first section.
 #[test]
 fn place_next_section_shortcut_is_listed_and_context_menu_works() {
-    let ctx = egui::Context::default();
-    let listed = crate::shortcut_list(&ctx, crate::Navigation::default());
+    let mut h = routable();
+    let listed = crate::shortcut_list(&h.ctx, crate::Navigation::default());
     assert!(
         listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Shift+Click"),
         "expected Place next section (Shift+Click) in shortcut_list"
     );
-
-    let mut h = routable();
     let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
     let elbow_goal = Point { x_nm: 6_350_000, y_nm: -2_540_000 };
     h.key_press(Key::X);

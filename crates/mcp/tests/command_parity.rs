@@ -91,6 +91,8 @@ enum Mode {
     Edit,
     /// Request a full result for an authored edit that attaches named report fields to inspection.
     EditWith(&'static [&'static str]),
+    /// An authored edit that returns a named report field alongside the revision without inspection.
+    EditReport(&'static str),
     /// A project parameter edit whose stored values are only visible through `parameter.list`.
     ParameterEdit,
     /// A variant edit whose authored choices are visible through `project.inspect_variants`.
@@ -113,7 +115,8 @@ enum Mode {
     AllocateWith(&'static str, &'static [&'static [&'static str]]),
 }
 use Mode::{
-    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision, VariantEdit,
+    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditReport, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision,
+    VariantEdit,
 };
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
@@ -350,6 +353,7 @@ impl Coverage {
                     assert_eq!(before, after, "read-only command {id} changed the project or history");
                 }
                 Edit
+                | EditReport(_)
                 | EditWith(_)
                 | ParameterEdit
                 | VariantEdit
@@ -390,6 +394,11 @@ impl Coverage {
                         assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
                     }
                     assert_eq!(reply, after, "{id} did not return project inspection");
+                }
+                EditReport(field) => {
+                    let extra = reply.as_object_mut().and_then(|object| object.remove(field));
+                    assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
+                    assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
                 }
                 Revision | CaptureRevision | Allocate(_) => {
                     assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
@@ -628,6 +637,11 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.delete_drawing", Edit, json!({"drawing":drawing,"expected_revision":null})),
             ("pcb.delete_footprints", Edit, json!({"footprints":[footprint],"expected_revision":null})),
             ("pcb.delete_items", Edit, json!({"items":items,"expected_revision":null})),
+            (
+                "pcb.edit_outline_corners",
+                EditReport("outline_corners"),
+                json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
+            ),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
