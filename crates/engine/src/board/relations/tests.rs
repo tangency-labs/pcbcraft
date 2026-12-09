@@ -1920,6 +1920,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
             }
+            // Optional multi-unit placement (#917): which units, columns and the gap between them.
+            crate::part_instances::PLACE_PART => {
+                for field in ["units", "columns", "spacing_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
+                }
+            }
             crate::no_connect::SET => {
                 // Bulk marking (#918): optional `targets` lists the frozen `target` objects, and
                 // `target` is optional because either form may be sent; a top-level `oneOf`

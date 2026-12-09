@@ -190,6 +190,19 @@ impl Camera {
         self.painted_rect
     }
 
+    /// Whether a deferred [`Self::request_frame`] is still waiting for usable canvas geometry.
+    pub(crate) fn has_pending_frame(&self) -> bool {
+        matches!(self.center_requested, Some(CenterRequest::Frame(_)))
+    }
+
+    /// Cancel a pending deferred [`Self::request_frame`] without disturbing fit or other
+    /// centering requests.
+    pub(crate) fn cancel_pending_frame(&mut self) {
+        if matches!(self.center_requested, Some(CenterRequest::Frame(_))) {
+            self.center_requested = None;
+        }
+    }
+
     /// Whether the next paint still needs to apply a Fit or a deferred center request.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn navigation_pending(&self) -> bool {
@@ -358,6 +371,74 @@ impl Camera {
             .chain(zones)
             .chain(drawings)
             .fold(Rect::NOTHING, |bounds, point| bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO))))
+    }
+
+    /// Canvas-relative bounds for a DRC finding's reported item addresses at the current zoom.
+    /// Individual pads (`owner:pad`) and 1-based mechanical openings (`owner:slot:N`, `owner:hole:N`,
+    /// `owner:np_slot:N`, `owner:npth:N[:diameter]`) frame only the referenced sub-feature, falling
+    /// back to the whole footprint only when the sub-feature does not exist on `owner`. Bare
+    /// footprint IDs frame the whole footprint, and arc-track UUIDs contribute their copper extent
+    /// for framing without entering editable selection. Unknown or malformed addresses are ignored.
+    pub(crate) fn board_finding_bounds(&self, board: pcbcraft_engine::board::view::BoardView<'_>, items: &[String]) -> Rect {
+        use std::collections::{BTreeMap, BTreeSet};
+        use uuid::Uuid;
+
+        let mut owner_ids = BTreeSet::new();
+        let mut owner_targets: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        for item in items {
+            let (owner, suffix) = match item.split_once(':') {
+                Some((owner, suffix)) => (owner, Some(suffix)),
+                None => (item.as_str(), None),
+            };
+            if board.footprint_locked(owner).is_some() {
+                owner_ids.insert(owner.to_owned());
+                owner_targets.entry(owner).or_default().push(suffix);
+            } else if let Ok(id) = Uuid::parse_str(item) {
+                ids.insert(id);
+            }
+        }
+        let mut bounds = Rect::NOTHING;
+        let mut include = |point: Point| bounds = bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO)));
+        if !owner_ids.is_empty() {
+            for footprint in board.footprints_for_ids(&owner_ids) {
+                for suffix in owner_targets.get(footprint.id.as_str()).into_iter().flatten() {
+                    extend_footprint_target_points(&footprint, *suffix, &mut include);
+                }
+            }
+        }
+        if !ids.is_empty() {
+            for track in board.tracks().iter().filter(|track| ids.contains(&track.id)) {
+                let half = (track.width_nm + 1) / 2;
+                for end in [track.start, track.end] {
+                    for point in extents(end, half) {
+                        include(point);
+                    }
+                }
+            }
+            for arc in board.arc_tracks().iter().filter(|arc| ids.contains(&arc.id)) {
+                extend_arc_track_points(arc, &mut include);
+            }
+            for via in board.vias().iter().filter(|via| ids.contains(&via.id)) {
+                for point in extents(via.at, (via.diameter_nm + 1) / 2) {
+                    include(point);
+                }
+            }
+            for zone in board.zones().iter().filter(|zone| ids.contains(&zone.id)) {
+                for &point in &zone.points {
+                    include(point);
+                }
+            }
+            for drawing in board.drawings_for_ids(&ids) {
+                let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
+                for point in drawing_extent(drawing) {
+                    for corner in extents(point, half) {
+                        include(corner);
+                    }
+                }
+            }
+        }
+        bounds
     }
 
     /// Zoom in (positive steps) or out (negative steps) about the middle of the usable canvas,
@@ -979,6 +1060,144 @@ fn drawing_extent(drawing: pcbcraft_engine::board::drawing::Drawing) -> impl Ite
     let paths = drawing.text_paths();
     let points = if drawing.text.is_none() { drawing.points } else { Vec::new() };
     points.into_iter().chain(paths.into_iter().flatten())
+}
+
+/// Emit framing points for one footprint reference (`None` for the whole footprint, `Some(rest)`
+/// for a pad number or 1-based mechanical opening). Falls back to the whole footprint when a
+/// referenced pad or opening index does not exist on `footprint`.
+fn extend_footprint_target_points(footprint: &pcbcraft_engine::board::view::FootprintView<'_>, suffix: Option<&str>, push: &mut impl FnMut(Point)) {
+    let Some(rest) = suffix else {
+        extend_footprint_points(footprint, push);
+        return;
+    };
+    if let Some(slot_str) = rest.strip_prefix("slot:").or_else(|| rest.strip_prefix("np_slot:")) {
+        if let Some(slot) = slot_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|index| footprint.mechanical_slots.get(index)) {
+            for point in slot.extents() {
+                push(point);
+            }
+        } else {
+            extend_footprint_points(footprint, push);
+        }
+        return;
+    }
+    if let Some(hole_str) = rest.strip_prefix("hole:") {
+        if let Some(hole) = hole_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|index| footprint.non_plated_holes.get(index)) {
+            for point in extents(hole.center, (hole.diameter_nm + 1) / 2) {
+                push(point);
+            }
+        } else {
+            extend_footprint_points(footprint, push);
+        }
+        return;
+    }
+    if let Some(npth_str) = rest.strip_prefix("npth:") {
+        let parsed = match npth_str.split_once(':') {
+            Some((index_str, diameter_str)) => {
+                index_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).zip(diameter_str.parse::<i64>().ok().filter(|&d| d > 0).map(Some))
+            }
+            None => npth_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).map(|index| (index, None)),
+        };
+        if let Some((index, diameter_override)) = parsed
+            && let Some(hole) = footprint.non_plated_holes.get(index)
+        {
+            let diameter = diameter_override.map_or(hole.diameter_nm, |override_nm| override_nm.max(hole.diameter_nm));
+            for point in extents(hole.center, (diameter + 1) / 2) {
+                push(point);
+            }
+        } else {
+            extend_footprint_points(footprint, push);
+        }
+        return;
+    }
+    let mut matched = false;
+    for pad in footprint.pads.iter().filter(|pad| pad.number == rest) {
+        matched = true;
+        extend_pad_points(pad, push);
+    }
+    if !matched {
+        extend_footprint_points(footprint, push);
+    }
+}
+
+/// Emit physical framing points for one resolved pad: effective copper lands across layers
+/// (omitting a fully overridden default), plated slot caps, finished drill opening, or
+/// `pad.center` when none exists.
+fn extend_pad_points(pad: &pcbcraft_engine::board::view::PadView, push: &mut impl FnMut(Point)) {
+    let mut any = false;
+    let mut add = |point| {
+        any = true;
+        push(point);
+    };
+    for land in pad.copper_lands() {
+        for point in land.bounds_points() {
+            add(point);
+        }
+    }
+    if let Some(slot) = pad.plated_slot {
+        for point in slot.extents() {
+            add(point);
+        }
+    }
+    if let Some(drill_nm) = pad.drill_nm.filter(|&diameter| diameter > 0) {
+        for point in extents(pad.center, (drill_nm + 1) / 2) {
+            add(point);
+        }
+    }
+    if !any {
+        push(pad.center);
+    }
+}
+
+/// Emit whole-footprint copper, graphic and mechanical-opening extent points.
+fn extend_footprint_points(footprint: &pcbcraft_engine::board::view::FootprintView<'_>, push: &mut impl FnMut(Point)) {
+    for pad in &footprint.pads {
+        push(pad.center);
+        extend_pad_points(pad, push);
+    }
+    for graphic in &footprint.graphics {
+        let half = (graphic.stroke_nm.unwrap_or(0) + 1) / 2;
+        for &point in &graphic.points {
+            for corner in extents(point, half) {
+                push(corner);
+            }
+        }
+    }
+    for graphic in &footprint.user_graphics {
+        let half = (graphic.stroke_nm.max(0) + 1) / 2;
+        for &point in &graphic.points {
+            for corner in extents(point, half) {
+                push(corner);
+            }
+        }
+    }
+    for hole in &footprint.non_plated_holes {
+        for corner in extents(hole.center, (hole.diameter_nm + 1) / 2) {
+            push(corner);
+        }
+    }
+    for slot in &footprint.mechanical_slots {
+        for corner in slot.extents() {
+            push(corner);
+        }
+    }
+}
+
+/// Emit copper extent corners for one arc track. `ArcGeometry::bounds` already expands the
+/// centerline box by `half_width + 1 nm`; if geometry derivation fails, fall back to endpoints
+/// expanded by `(arc.width_nm + 1) / 2`.
+fn extend_arc_track_points(arc: &pcbcraft_engine::board::arc::ArcTrack, push: &mut impl FnMut(Point)) {
+    if let Ok(geometry) = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc) {
+        let [left, top, right, bottom] = geometry.bounds();
+        push(Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 });
+        push(Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 });
+    } else {
+        let half = (arc.width_nm + 1) / 2;
+        for end in [arc.start, arc.end] {
+            for corner in extents(end, half) {
+                push(corner);
+            }
+        }
+    }
 }
 
 /// Fit/reveal includes real copper, mechanical openings and technical extents.

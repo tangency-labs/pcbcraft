@@ -168,7 +168,7 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
                 center: at(pad.center),
                 copper: land.as_ref().map(|land| land.corners.map(at)),
                 color: Some(if pad.copper == CopperBinding::AllCopper {
-                    pcbcraft_chrome::Tokens::get().board_through
+                    pcbcraft_chrome::canvas_scheme::active().through_hole_pad
                 } else {
                     board::copper_color(Some(true))
                 }),
