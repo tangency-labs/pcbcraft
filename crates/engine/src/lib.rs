@@ -3026,6 +3026,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[15],
     library::sources::COMMANDS[16],
     library::sources::COMMANDS[17],
+    library::sources::COMMANDS[18],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
