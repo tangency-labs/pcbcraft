@@ -484,17 +484,35 @@ impl NetLength {
 /// ambiguous, pending a board update or without board counterpart is `unavailable`. A net
 /// with other than two pads is `unsupported`, because a whole-net total of a branched net is
 /// not a length to match. The path statuses `not_connected`, `ambiguous` and `unsupported`
-/// pass through with their reasons.
+/// pass through with their reasons. Production callers measure through
+/// [`measure_two_pad_net_in`] so the board copper is prepared once per request.
+#[cfg(test)]
 pub(crate) fn measure_two_pad_net(project: &Project, view: BoardView<'_>, net: Uuid) -> NetLength {
+    let copper = graph::BoardCopper::prepare(view);
+    measure_two_pad_net_in(project, view, copper.as_ref(), net)
+}
+
+/// [`measure_two_pad_net`] with the board-wide inputs already prepared once for the request,
+/// so measuring many nets builds the board geometry once. A preparation error reports each
+/// resolvable net as `unsupported` with that reason, as measuring it alone would.
+pub(crate) fn measure_two_pad_net_in(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: Result<&graph::BoardCopper<'_>, &CommandError>,
+    net: Uuid,
+) -> NetLength {
     let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
     let (membership, persistent) = match resolve_net_membership(project, view, &target) {
         Ok(resolved) => resolved,
         Err(error) => return NetLength::missing(None, "unavailable", vec![error.to_string()], Vec::new()),
     };
     let name = view.net_membership_name(membership);
-    let mut topology = match graph::topology(view, membership, persistent, false) {
+    let mut topology = match copper
+        .map_err(CommandError::to_string)
+        .and_then(|copper| graph::topology_in(copper, membership, persistent, false).map_err(|error| error.to_string()))
+    {
         Ok(topology) => topology,
-        Err(error) => return NetLength::missing(name, "unsupported", vec![error.to_string()], Vec::new()),
+        Err(error) => return NetLength::missing(name, "unsupported", vec![error], Vec::new()),
     };
     let pads = topology.pad_names();
     let [from, to] = pads.as_slice() else {

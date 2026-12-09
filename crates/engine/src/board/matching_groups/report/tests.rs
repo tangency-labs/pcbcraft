@@ -143,7 +143,17 @@ fn routed_group_within_tolerance_passes() {
 
     let revision = session.revision();
     let before = session.snapshot().unwrap();
+    let prepared = || crate::board::power::voltage_drop::graph::PREPARED.with(std::cell::Cell::get);
+    let start = prepared();
     let reply = session.execute(REPORT, &json!({})).unwrap();
+    assert_eq!(prepared() - start, 1, "board geometry is prepared once per request, not per member net");
+    // Each member reads the same as measuring its net alone.
+    let project = session.snapshot().unwrap();
+    for net in [&nets[0], &nets[1]] {
+        let alone = crate::board::route_length::measure_two_pad_net(&project, view(&session), net.net);
+        let reported = row(&reply["matching_group_report"]["groups"][0], net.net);
+        assert_eq!((reported["status"].as_str(), reported["length_nm"].as_i64()), (Some(alone.status), alone.length_nm));
+    }
     assert_eq!(session.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()), "the report must not touch the document");
     assert_eq!(reply["revision"], revision);

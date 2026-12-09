@@ -1,7 +1,7 @@
 //! Read-only evaluation of a board's matching groups against routed lengths.
 //!
 //! Each member net is measured between its two pads by
-//! [`crate::board::route_length::measure_two_pad_net`], the same path measurement
+//! [`crate::board::route_length::measure_two_pad_net_in`], the same path measurement
 //! `pcb.measure_routes` reports. The comparison itself, [`evaluate`], is a pure function of the
 //! group and its members' lengths, so it is tested without copper. A member that cannot be
 //! measured is listed with its reason and never guessed; it leaves the group `incomplete`
@@ -116,7 +116,8 @@ impl Session {
     /// Evaluate every matching group on the addressed board, or one `group`, against routed
     /// lengths without changing revision, history or saved bytes.
     ///
-    /// Each member net is measured once per request even when several groups share it. An
+    /// Each member net is measured once per request even when several groups share it, from
+    /// board-wide inputs prepared once per request. An
     /// unknown `group` is `NotFound`; members that cannot be measured are reported with their
     /// status and reasons rather than refused. A board without groups reports an empty list.
     pub(crate) fn matching_group_report(&self, params: &Value) -> Result<Value, CommandError> {
@@ -136,10 +137,13 @@ impl Session {
             }
             None => project.board.matching_groups.iter().collect(),
         };
+        // Board geometry, fill and copper indexes are prepared once for the whole request; each
+        // distinct member net then costs only its own copper and path.
+        let copper = crate::board::power::voltage_drop::graph::BoardCopper::prepare(view);
         let mut lengths: BTreeMap<Uuid, NetLength> = BTreeMap::new();
         for member in groups.iter().flat_map(|group| group.members.iter()) {
             let net = member.net();
-            lengths.entry(net).or_insert_with(|| crate::board::route_length::measure_two_pad_net(project, view, net));
+            lengths.entry(net).or_insert_with(|| crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), net));
         }
         let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths)).collect();
         Ok(json!({

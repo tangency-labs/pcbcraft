@@ -140,7 +140,9 @@ in the live editor, is allowed in read-only sessions, and keeps its report with
 
 Both parameters are optional. Without `group` every group on the board is
 evaluated; an unknown `group` is `not_found`. A board without groups reports an
-empty list.
+empty list. One request prepares the board's copper geometry once and measures each
+distinct member net once, however many groups share it, so a request costs one
+pass over the board plus each member net's own copper.
 
 The reply carries `revision` and `matching_group_report` with `version` 1,
 `board`, `groups` and `conventions`. Each entry of `groups` has:
