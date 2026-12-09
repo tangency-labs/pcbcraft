@@ -59,6 +59,9 @@ request order), `axis` and either `anchor` or `at_nm`:
   nearest the middle of the range.
 - `at_nm` is an explicit target coordinate on the 1.27 mm grid.
 
+`first`, `last`, `min` and `max` use the anchor symbol's exact coordinate, so
+symbols aligned to an off-grid symbol leave the grid with it.
+
 `schematic.distribute_symbols` takes two or more `symbols` and `axis`, keeps the
 symbols in their order along the axis (ties keep request order) and spaces them
 by:
@@ -85,7 +88,9 @@ project has several sheets), `auto_heal` (default true) and:
   which pins and named anchors share a net before and after. A plan that the
   commit would refuse, because wire healing refuses it, a stretched wire would
   run through another net's label or power symbol, or a moved pin would leave
-  the sheet, carries the reason as `refusal`.
+  the sheet, carries the reason as `refusal`. Such a plan lists no
+  `connectivity_changes`; repeat the dry run with `allow_connectivity_change: true`
+  to see the nets a stretched wire would join, split or rename.
 - `allow_connectivity_change: true`, which commits a move that joins, splits or
   renames a net, including a stretched wire that comes to run through another
   net's label. Without it such a move is refused and nothing changes. Landings

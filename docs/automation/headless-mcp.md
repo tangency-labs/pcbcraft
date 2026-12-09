@@ -539,7 +539,10 @@ operation. Selecting a group and the live rectangle remain window state.
 orthogonal and connected, as one undo step. `dry_run: true` reports the planned
 positions, pins landing on other pins, wires or labels, and nets that would be joined,
 split or renamed; a move that changes connectivity is refused unless
-`allow_connectivity_change` is true. See
+`allow_connectivity_change` is true. Check `refusal` first: a plan the commit would
+refuse, such as a stretched wire crossing another net's label, reports `refusal` and
+no `connectivity_changes`. Repeat the dry run with `allow_connectivity_change: true`
+to see which nets it would change. See
 [align and distribute symbols](../schematic/align-distribute.md#through-mcp).
 
 Library authoring actions now include atomic `replace_many`, `resize_rectangle`
