@@ -1,7 +1,7 @@
 //! Update options and a filtered change report over the shared Craft dialog shell.
 use crate::{Tokens, catalog};
 use egui::{RichText, Sense, Ui, UiBuilder, vec2};
-use solidcraft_ui_kit::{self as kit, Container, Surface};
+use solidcraft_ui_kit as kit;
 
 /// Message classes describe the report rather than granting permission to apply a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +98,7 @@ pub fn review_form(
     }
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let mut closed = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         ui.set_width(width);
         let field_style = ui.style().clone();
         kit::scope(ui, |ui| {
