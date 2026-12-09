@@ -512,7 +512,7 @@ impl ParamKind {
                 json!({"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_TRANSPORT_BASE64})
             }
             Self::FabricationFiles => json!({"type":"array","minItems":1,"maxItems":board::fabrication::review::connectivity::MAX_FILES,"items":{
-                "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":255},"contents":{"type":"string"}},
+                "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_FILE_NAME},"contents":{"type":"string"}},
                 "required":["name","contents"],"additionalProperties":false}}),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
@@ -981,7 +981,10 @@ impl ParamKind {
                         && files.iter().all(|file| {
                             file.as_object().is_some_and(|file| {
                                 file.len() == 2
-                                    && file.get("name").and_then(Value::as_str).is_some_and(|name| (1..=255).contains(&name.len()))
+                                    && file
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|name| (1..=board::fabrication::review::connectivity::MAX_FILE_NAME).contains(&name.len()))
                                     && file.get("contents").is_some_and(Value::is_string)
                             })
                         })
@@ -989,7 +992,7 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::FabricationFiles => Err("must list 1 to 80 files, each an object with only name and contents text"),
+            Self::FabricationFiles => Err("must list 1 to 79 files, each an object with only name and contents text"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),

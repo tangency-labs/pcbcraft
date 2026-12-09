@@ -45,6 +45,11 @@ struct Plot {
 
 /// Parse the PCBcraft writer's line-delimited X2 subset, including rounded and polygon pad macros.
 /// Fail a layer on unsupported geometry rather than showing a partial manufacturing plot.
+///
+/// The layer's `pads` lists the mark ranges drawn while a `.P` object attribute was in force, on
+/// any layer that carries one. Pin naming is best effort: a malformed `.P` value does not fail
+/// the read but leaves the marks that follow it anonymous until the next `.P` or delete, so a
+/// successful read is complete geometry, not complete pin evidence.
 pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateFrame), String> {
     const MAX_DEFINITIONS: usize = 65_536;
     let mut plot = Plot::default();

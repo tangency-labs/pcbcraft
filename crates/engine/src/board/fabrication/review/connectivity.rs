@@ -10,8 +10,10 @@
 //! The verdict is `match`, `mismatch` (opens, shorts or pads absent from the copper) or
 //! `incomplete` when the evidence cannot support a verdict: a required file is missing, the
 //! schematic and board are out of sync, or the package uses geometry or construction the
-//! check does not support. Missing or unreadable files stop the comparison; with only a design
-//! that is out of sync, opens and shorts are still listed but the verdict stays incomplete.
+//! check does not support. Missing or unreadable files, copper layers the board lacks and a
+//! board without a setup stop the comparison; when only the schematic and board, or the
+//! package's references, are out of sync, opens and shorts are still listed but the verdict
+//! stays incomplete.
 
 mod contact;
 mod extract;
@@ -31,8 +33,12 @@ use uuid::Uuid;
 
 /// Check a fabrication package's copper connectivity against the board's expected nets; edits nothing.
 pub const CHECK_CONNECTIVITY: &str = "pcb.check_fabrication_connectivity";
-/// The most member files the command accepts in `files`, the Manufacturing reader's ZIP limit.
-pub const MAX_FILES: usize = 80;
+/// The most member files the command accepts in `files`: the Manufacturing reader's ZIP entry
+/// limit less the `manifest.json` entry packing adds.
+pub const MAX_FILES: usize = super::MAX_FILES - 1;
+/// The longest member filename the command accepts in `files`, in bytes. It leaves room for an
+/// exported name built from the longest project or file stem and copper layer names.
+pub const MAX_FILE_NAME: usize = 1024;
 /// The largest package the command accepts, decoded, so a request fits the 16 MiB MCP frame.
 pub const MAX_TRANSPORT_BYTES: usize = 8 << 20;
 /// Longest padded base64 text of [`MAX_TRANSPORT_BYTES`].
@@ -113,7 +119,8 @@ pub struct ShortNet {
     pub pads: Vec<PadRef>,
 }
 
-/// An expected pad that no copper plot names.
+/// An expected pad that no copper plot names, or whose named marks have no copper left after
+/// clipping to the profile and removing non-plated openings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MissingPad {
     #[serde(flatten)]
@@ -188,8 +195,9 @@ impl BoardView<'_> {
     }
 
     /// Check an already verified package, such as the one open in Manufacturing, against this
-    /// board's expected nets. Missing files or unsupported geometry stop before comparing copper;
-    /// otherwise opens, shorts and missing pads decide the verdict. Edits nothing.
+    /// board's expected nets. Missing files, extra copper layers, a board without a setup or
+    /// unsupported geometry stop before comparing copper; otherwise opens, shorts and missing
+    /// pads decide the verdict. Edits nothing.
     pub fn check_fabrication_package(self, package: &Package) -> Report {
         let expected = self.expected_connectivity();
         let required = match self.required_files() {
@@ -216,7 +224,8 @@ impl BoardView<'_> {
     /// names more than one placed footprint, whose pads the plots cannot tell apart; a pending
     /// schematic change, removal or unknown accepted state; a part on a net without a placed
     /// footprint; a net terminal mapped to no pad; and a pad claimed by two expected groups.
-    /// The first group to claim a pad keeps it.
+    /// The first group to claim a pad keeps it. Without an accepted netlist the result has gaps
+    /// but no groups or pads, and still lists the placed references.
     pub(crate) fn expected_connectivity(self) -> Expected {
         let mut expected = Expected::default();
         let out_of_sync = |message: String| Gap { kind: GapKind::OutOfSync, message };
@@ -233,6 +242,8 @@ impl BoardView<'_> {
                 "{reference} names more than one footprint on the board, so the copper plots cannot tell their pads apart."
             )));
         }
+        // Known before the netlist, so a missing baseline does not make placed pads look foreign.
+        expected.references = references.values().cloned().collect();
         let export = match self.netlist() {
             Ok(export) => export,
             Err(message) => {
@@ -245,7 +256,6 @@ impl BoardView<'_> {
                 expected.gaps.push(out_of_sync(finding["message"].as_str().unwrap_or("The schematic and board differ.").to_owned()));
             }
         }
-        expected.references = references.values().cloned().collect();
         let netlist = &export.netlist;
         let mut reported = BTreeSet::new();
         // The pads of one terminal, keyed as the plots name them. A part on a net with no
@@ -376,7 +386,8 @@ impl Report {
 /// Compare the found copper groups with the expected nets.
 ///
 /// An expected net whose found pads lie in more than one group is an open; a found group holding
-/// pads of more than one expected group is a short; an expected pad no plot names is missing.
+/// pads of more than one expected group is a short; an expected pad no plot names, or whose
+/// marks all lie outside the profile or in non-plated openings, is missing.
 /// Every mark the plots give one pad name must reach its net: a name whose marks lie in several
 /// groups, such as a split pad or two footprints plotted with one reference, lists the pad in
 /// each of the open's fragments.
@@ -494,7 +505,7 @@ fn package_bytes(params: &Value) -> Result<Vec<u8>, CommandError> {
             let files: Vec<Output> =
                 serde_json::from_value(files.clone()).map_err(|_| invalid("`files` must list objects with `name` and `contents`"))?;
             if files.is_empty() || files.len() > MAX_FILES {
-                return Err(invalid("`files` must list 1 to 80 files"));
+                return Err(CommandError::InvalidParams(format!("`files` must list 1 to {MAX_FILES} files")));
             }
             if files.iter().map(|file| file.contents.len()).sum::<usize>() > MAX_TRANSPORT_BYTES {
                 return Err(invalid("`files` contents must total at most 8 MiB"));

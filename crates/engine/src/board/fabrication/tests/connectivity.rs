@@ -351,3 +351,18 @@ fn a_part_on_a_net_without_a_footprint_is_out_of_sync() {
     let gaps = view(&s).expected_connectivity().gaps;
     assert!(gaps.iter().any(|gap| gap.kind == GapKind::OutOfSync), "a part without a board footprint cannot pass: {gaps:#?}");
 }
+
+/// Without an accepted baseline the expected nets are unknown, but the placed references are
+/// not, so pads the package names for them are not reported as foreign to the board.
+#[test]
+fn a_board_without_a_baseline_keeps_its_placed_references() {
+    let mut s = crate::board::ratsnest::tests::fixture();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+
+    let expected = view(&s).expected_connectivity();
+    assert!(expected.groups.is_empty() && expected.pads.is_empty());
+    assert!(expected.gaps.iter().any(|gap| gap.kind == GapKind::OutOfSync && gap.message.contains("baseline")), "{:#?}", expected.gaps);
+    let placed: BTreeSet<String> = view(&s).footprints().map(|footprint| footprint.reference.to_string()).collect();
+    assert!(!placed.is_empty());
+    assert_eq!(expected.references, placed);
+}

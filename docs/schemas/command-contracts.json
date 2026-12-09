@@ -5747,7 +5747,7 @@
                   "type": "string"
                 },
                 "name": {
-                  "maxLength": 255,
+                  "maxLength": 1024,
                   "minLength": 1,
                   "type": "string"
                 }
@@ -5758,7 +5758,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 80,
+            "maxItems": 79,
             "minItems": 1,
             "type": "array"
           },

@@ -134,12 +134,13 @@ pub struct Layer {
     pub marks: Vec<Mark>,
     pub tools: Vec<Tool>,
     /// The marks of each component pin the plot named with a Gerber X2 `.P` object attribute
-    /// (Ucamco 2026.05 §5.6.14), in plot order. Only outer copper carries pins; every other
-    /// layer leaves this empty.
+    /// (Ucamco 2026.05 §5.6.14), in plot order. Any Gerber plot can carry them, outer copper
+    /// and assembly drawings included. The connectivity check reads them only from copper plots;
+    /// on other layers they are kept but do not affect its report.
     pub pads: Vec<PadMarks>,
 }
 
-/// The marks one copper plot drew while a `.P` attribute named a component pin. The attribute
+/// The marks one plot drew while a `.P` attribute named a component pin. The attribute
 /// identifies the pad; whether it touches other copper comes from the geometry alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PadMarks {

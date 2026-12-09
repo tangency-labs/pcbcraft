@@ -148,3 +148,47 @@ fn holes_in_plane_antipads_are_decided_from_the_boundary_index() {
         assert_eq!(island.outline.stroke_near(ends, VIA as f64 / 2.), Some(false), "a centred via needs no Boolean");
     }
 }
+
+/// A closed profile loop through `corners`, drawn as strokes.
+fn outline_loop(corners: &[Point]) -> Vec<Mark> {
+    (0..corners.len()).map(|index| Mark::Stroke { ends: [corners[index], corners[(index + 1) % corners.len()]], diameter_nm: 100_000 }).collect()
+}
+
+/// A pad whose only flash lies outside the profile has no copper left after clipping, so it is
+/// missing rather than present on a piece of its own.
+#[test]
+fn a_pad_clipped_away_by_the_profile_is_missing() {
+    let marks = vec![square(at(5 * MM, 5 * MM), MM), square(at(30 * MM, 30 * MM), MM)];
+    let pads = vec![pad("R1", "1", 0..1), pad("R2", "1", 1..2)];
+    let found = extract(&package(vec![profile(20 * MM), layer(LayerRole::TopCopper, Some(1), marks, pads)])).unwrap();
+    assert_eq!(found.pads.get(&("R2".to_owned(), "1".to_owned())), Some(&Vec::new()), "the name is read but has no copper");
+
+    let report = compare(&expected(&[("A", &[("R1", "1")]), ("B", &[("R2", "1")])]), &found);
+    assert_eq!(report.verdict, Verdict::Mismatch, "{report:#?}");
+    let [missing] = &report.missing_pads[..] else { panic!("one missing pad: {report:#?}") };
+    assert_eq!(missing.pad, pad_ref("R2", "1"));
+    assert!(report.opens.is_empty() && report.shorts.is_empty());
+}
+
+/// Two profile loops that cross along their edges share no vertex, but the board they bound
+/// under the even-odd rule is not a nesting of cut-outs, so its extent is unsupported.
+#[test]
+fn crossing_profile_loops_are_unsupported_geometry() {
+    let first = outline_loop(&[at(0, 0), at(10 * MM, 0), at(10 * MM, 10 * MM), at(0, 10 * MM)]);
+    let second = outline_loop(&[at(5 * MM, 5 * MM), at(15 * MM, 5 * MM), at(15 * MM, 15 * MM), at(5 * MM, 15 * MM)]);
+    let outline = layer(LayerRole::Profile, None, [first, second].concat(), Vec::new());
+    let copper = layer(LayerRole::TopCopper, Some(1), vec![square(at(12 * MM, 12 * MM), MM)], vec![pad("R1", "1", 0..1)]);
+    let gap = extract(&package(vec![outline, copper])).unwrap_err();
+    assert_eq!(gap.kind, GapKind::UnsupportedGeometry, "{gap:?}");
+    assert!(gap.message.contains("cross"), "{}", gap.message);
+}
+
+/// A closed loop whose strokes run back along one line encloses no board, so the check stops
+/// instead of clipping every pad away.
+#[test]
+fn a_profile_loop_without_area_is_unsupported_geometry() {
+    let outline = layer(LayerRole::Profile, None, outline_loop(&[at(0, 0), at(MM, 0), at(2 * MM, 0)]), Vec::new());
+    let copper = layer(LayerRole::TopCopper, Some(1), vec![square(at(MM, 0), MM / 2)], vec![pad("R1", "1", 0..1)]);
+    let gap = extract(&package(vec![outline, copper])).unwrap_err();
+    assert_eq!(gap.kind, GapKind::UnsupportedGeometry, "{gap:?}");
+}
