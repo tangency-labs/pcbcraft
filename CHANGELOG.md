@@ -9,7 +9,6 @@
 - The Footprint Editor can set assembly label position, rotation, and size. New exports use footprint format 21, which also supports windowed paste and assembly orientation. Published and pinned revisions retain their bytes. [#583](https://github.com/tangency-labs/pcbcraft/pull/583)
 - Headless MCP can save an edited project as a new folder or archive with `file.save_as`. [#820](https://github.com/tangency-labs/pcbcraft/pull/820)
 - **Parts Library → New → Library** creates the library directly in the selected empty folder. [#819](https://github.com/tangency-labs/pcbcraft/pull/819)
-- MCP can check a fabrication package's Gerber copper, board profile and drill files against the schematic nets with `pcb.check_fabrication_connectivity`. It reports opens, shorts and incomplete evidence. [#1154](https://github.com/tangency-labs/pcbcraft/issues/1154)
 - Release packages have stable download names so the README can link to the latest desktop builds. [#1025](https://github.com/tangency-labs/pcbcraft/pull/1025)
 
 ## 0.2.0 · 2026-12-05
