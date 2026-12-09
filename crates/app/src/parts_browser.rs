@@ -473,7 +473,8 @@ impl PartsBrowser {
                 let mut preview_width = std::mem::take(&mut self.preview_width);
                 chrome::panes(ui, &mut side_width, &mut preview_width, |ui, region| match region {
                     chrome::Region::Libraries => {
-                        if !catalog_results.categories.is_empty() {
+                        // A chosen category kept with no records still needs a way back to All.
+                        if !catalog_results.categories.is_empty() || self.category != CategoryFilter::All {
                             // The All categories row is not itself a category.
                             pcbcraft_chrome::library_sources::heading(ui, "Categories", categories.len() - 1);
                             let height = ui.available_height() * 0.45;
@@ -772,9 +773,9 @@ impl PartsBrowser {
     }
 
     /// Compact and narrow catalogs choose the category from a dropdown instead of the tree,
-    /// shown only when a category record is loaded.
+    /// shown when a category record is loaded or a category other than All is chosen.
     fn category_selector(&mut self, ui: &mut Ui, rows: &results::Results, categories: &[(CategoryFilter, String, usize)]) {
-        if rows.categories.is_empty() {
+        if rows.categories.is_empty() && self.category == CategoryFilter::All {
             return;
         }
         let keys: Vec<_> = categories.iter().map(|(category, _, _)| category.key()).collect();

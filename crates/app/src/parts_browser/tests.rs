@@ -1881,3 +1881,36 @@ fn has_manufacturer_parts_counts_and_hides_categories_like_the_results() {
     assert!(browser.query_results(&rows, "").is_empty());
     assert_eq!(browser.category_rows(&rows).last(), Some(&(CategoryFilter::Uncategorized, "Uncategorized".to_owned(), 0)));
 }
+
+/// A chosen category kept after its sources are removed still shows its control, in the tree
+/// and in the compact dropdown, so All categories can be chosen again.
+#[test]
+fn retained_category_keeps_a_control_to_choose_all_categories() {
+    for compact in [false, true] {
+        let mut h = editor(1400.);
+        click(&mut h, "Cancel");
+        if compact {
+            h.state_mut().parts.mode = Mode::Compact;
+        }
+        for (source, documents) in mpn_documents() {
+            h.state_mut().session.execute(library::sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
+        }
+        h.key_press(Key::A);
+        h.run();
+        h.state_mut().parts.set_category(CategoryFilter::Named("Resistor".into()));
+        for (source, _) in mpn_documents() {
+            h.state_mut().session.execute(library::sources::REMOVE, &json!({"source":source})).unwrap();
+        }
+        h.run();
+        assert_eq!(h.state().parts.category, CategoryFilter::Named("Resistor".into()), "compact={compact}");
+        if compact {
+            h.get_by_role_and_label(egui::Role::ComboBox, "Category").click();
+            h.run();
+            h.get_by_label_contains("All categories (").click();
+            h.run();
+        } else {
+            click(&mut h, "All categories");
+        }
+        assert_eq!(h.state().parts.category, CategoryFilter::All, "compact={compact}");
+    }
+}
