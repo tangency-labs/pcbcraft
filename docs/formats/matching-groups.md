@@ -179,8 +179,11 @@ is `measured`, or one of:
 Zone contacts come from the board's current zone fill, as in
 `pcb.measure_routes`: the report does not fill zones itself. While a board's
 zones are unfilled, a member whose copper touches a same-net pour can report
-`measured` rather than `ambiguous`. Run `pcb.refill_zones` before relying on a
-`pass` for a board with pours.
+`measured` rather than `ambiguous`. Before relying on a `pass` for a board with
+pours, check that `pcb.inspect_zone_fill` reports `ready`. If it does not, run
+`pcb.refill_zones` from an edit session (read-only sessions refuse it); in the
+live editor the refill can return `pending`, so wait until
+`pcb.inspect_zone_fill` reports `ready` before running the report.
 
 An unmeasured member has `reasons` and `null` lengths, deviation and verdict.
 
