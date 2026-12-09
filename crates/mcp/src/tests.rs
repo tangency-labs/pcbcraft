@@ -2551,7 +2551,7 @@ fn mcp_previews_and_applies_wire_cleanup() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], drawn["project"]);
     let cleaned = body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":drawn["revision"]}})));
     assert_eq!(cleaned["project"]["schematic"]["wires"][0]["bends"], json!([]));
-    assert_eq!(cleaned["wire_cleanup"], json!({"obstructed":[]}));
+    assert_eq!(cleaned["wire_cleanup"], json!({"obstructed":[],"skipped_locked_wires":[]}));
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"], drawn["project"]);
 }
