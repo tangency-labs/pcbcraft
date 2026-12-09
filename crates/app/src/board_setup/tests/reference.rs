@@ -2,7 +2,10 @@
 use super::*;
 use pcbcraft_engine::{
     ADD_DRAWING, CONNECT_PINS, PLACE_RESISTOR,
-    board::zones::{ADD_ZONE, Connection, Options},
+    board::{
+        plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE, PlaneZoneReview},
+        zones::{ADD_ZONE, Connection, Options, SET_ZONE},
+    },
     nets::PROMOTE,
 };
 use serde_json::Value;
@@ -132,6 +135,9 @@ fn named_reference_intent_is_atomic_and_browsing_is_read_only() {
     assert_eq!(choices.len(), 3, "None and two exact registered UUIDs: {choices:?}");
     assert!(choices.iter().any(|row| row["name"] == format!("{default}:{}", f.supply)));
     named(&mut h, &format!("{default}:{}", f.ground));
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let preview = format!("{REF}:generate:preview");
+    assert!(handles(&mut h, &preview).iter().any(|row| row["name"] == preview && row["enabled"] == false));
     named(&mut h, &format!("{REF}:tab:profiles"));
     named(&mut h, &format!("{REF}:profile:add"));
     let handles_with_profile = handles(&mut h, &format!("{REF}:profile:"));
@@ -283,6 +289,559 @@ fn named_referenced_layer_removal_requires_explicit_migration() {
     assert_eq!(bytes(&h), changed);
 }
 
+/// Preview/create uses the same ordinary zone plan and Undo as MCP, never an unapplied net
+/// and never a stale acceptance. The authored result accepts the ordinary zone edit command.
+#[test]
+fn named_plane_review_is_read_only_and_creation_matches_the_command() {
+    let (mut h, f) = fixture(1600.);
+    let revision = h.state().session.revision();
+    let setup = h.state().session.project().unwrap().board_setup().unwrap().clone();
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"expected_revision":revision,"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":f.layers[1],"net":f.ground}]}}),
+    )
+    .unwrap();
+    h.run();
+    let revision = h.state().session.revision();
+    let snapshot = h.state().session.snapshot().unwrap();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let params = json!({"board":f.board,"layer":f.layers[1],"expected_revision":revision});
+    let expected: PlaneZoneReview = serde_json::from_value(rpc(&mut h, PREVIEW_PLANE_ZONE, params.clone()).unwrap()).unwrap();
+    let mut peer = pcbcraft_engine::Session::default();
+    peer.open_snapshot(snapshot.clone());
+    let peer_params = json!({"board":f.board,"layer":f.layers[1],"expected_revision":peer.revision()});
+    let peer_preview = peer.execute(PREVIEW_PLANE_ZONE, &peer_params).unwrap();
+    let mut peer_apply = peer_params.clone();
+    peer_apply["acceptance"] = peer_preview["acceptance"].clone();
+    peer.execute(APPLY_PLANE_ZONE, &peer_apply).unwrap();
+
+    open(&mut h);
+    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
+    select(&mut h, &format!("{REF}:default:{}:net", f.layers[1]), "none");
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let preview = format!("{REF}:generate:preview");
+    let create = format!("{REF}:generate:create");
+    assert!(handles(&mut h, &create).is_empty());
+    named(&mut h, &preview);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    named(&mut h, &format!("{REF}:generate:discard"));
+    assert!(handles(&mut h, &create).is_empty());
+    named(&mut h, &preview);
+    named(&mut h, &create);
+    let session = &h.state().session;
+    assert_eq!(session.revision(), revision + 1);
+    let board = session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.reference_intent().plane_default(f.layers[1]), Some(f.ground));
+    let [zone] = board.zones() else { panic!("one ordinary authored zone expected") };
+    let peer_zone = &peer.project().unwrap().boards().next().unwrap().zones()[0];
+    assert_eq!((&zone.points, &zone.options, zone.layer, zone.net), (&peer_zone.points, &peer_zone.options, peer_zone.layer, peer_zone.net));
+    assert_eq!(zone.points.as_slice(), &expected.plan.points);
+    let zone = zone.id;
+    named(&mut h, &preview);
+    named(&mut h, &create);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    named(&mut h, &preview);
+    // A peer-driven revision may arrive out of band; the captured control cannot accept it.
+    h.state_mut().session.apply("project.rename", &json!({"name":"A changed revision"})).unwrap();
+    h.run();
+    assert!(handles(&mut h, &create).is_empty());
+    named(&mut h, "button:Cancel");
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    let revision = h.state().session.revision();
+    let mut options = expected.plan.options;
+    options.priority = 7;
+    rpc(&mut h, SET_ZONE, json!({"board":f.board,"zone":zone,"expected_revision":revision,"options":options})).unwrap();
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.priority, 7);
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Explicit nondefault plan settings have the same shared-command result from the modal.
+#[test]
+fn named_plane_generation_reviews_nondefault_ordinary_options() {
+    let (mut h, f) = fixture(1600.);
+    h.set_size(egui::vec2(1600., 1500.));
+    let layer = f.layers[1];
+    let setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    let revision = h.state().session.revision();
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"expected_revision":revision,"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":f.ground}]}}),
+    )
+    .unwrap();
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let options = Options {
+        priority: 19,
+        connection: Connection::Solid,
+        remove_unconnected_islands: true,
+        clearance_nm: Some(350_001),
+        thermal_gap_nm: 508_000,
+        spoke_width_nm: 275_000,
+        min_island_area_nm2: 999_999_999_999_999_999,
+    };
+    let args = json!({"board":f.board,"layer":layer,"expected_revision":revision,"options":options});
+    let expected: PlaneZoneReview = serde_json::from_value(rpc(&mut h, PREVIEW_PLANE_ZONE, args.clone()).unwrap()).unwrap();
+    assert_eq!(expected.plan.options, options);
+    let mut peer = pcbcraft_engine::Session::default();
+    peer.open_snapshot(h.state().session.snapshot().unwrap());
+    let mut peer_args = args.clone();
+    peer_args["expected_revision"] = json!(peer.revision());
+    peer_args["acceptance"] = peer.execute(PREVIEW_PLANE_ZONE, &peer_args).unwrap()["acceptance"].clone();
+    assert_eq!(peer.execute(APPLY_PLANE_ZONE, &peer_args).unwrap()["created"], true);
+    h.run();
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let scope = format!("{REF}:generate:options");
+    let preview = format!("{REF}:generate:preview");
+    let create = format!("{REF}:generate:create");
+    named(&mut h, &scope);
+    select(&mut h, &format!("{scope}:connection"), "solid");
+    h.get_by_label("Remove unconnected islands").scroll_to_me();
+    h.run();
+    named(&mut h, &format!("{scope}:remove_unconnected_islands"));
+    h.get_by_label("Clearance override").scroll_to_me();
+    h.run();
+    named(&mut h, &format!("{scope}:clearance_override"));
+    let replace_option = |h: &mut Harness<'_, PcbApp>, key, label, text| {
+        h.get_by_role_and_label(egui::Role::TextInput, label).scroll_to_me();
+        h.run();
+        named(h, &format!("{scope}:{key}"));
+        input(h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
+        input(h, "ui.text", json!({"window":0,"text":text}));
+    };
+    let tab = |h: &mut Harness<'_, PcbApp>| input(h, "ui.key", json!({"window":0,"key":"Tab"}));
+    for (key, label, value) in [
+        ("priority", "Priority", "19"),
+        ("clearance", "Clearance", "0.350001 mm"),
+        ("thermal_gap", "Thermal gap", "20 mil"),
+        ("spoke_width", "Spoke width", "0.275 mm"),
+        ("minimum_island_area", "Minimum island area", "999999.999999999999"),
+    ] {
+        replace_option(&mut h, key, label, value);
+        tab(&mut h);
+    }
+    let preview_click = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label("Preview whole-board zone").scroll_to_me();
+        h.run();
+        named(h, &preview);
+    };
+    preview_click(&mut h);
+    let clearance = units::edit_label(350_001, h.state().preferences.units);
+    h.get_by_label(&format!("Priority 19 · Solid connection · Clearance: {clearance}"));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    replace_option(&mut h, "priority", "Priority", "1001");
+    assert!(handles(&mut h, &create).is_empty());
+    assert!(!handles(&mut h, &preview).iter().any(|row| row["name"] == preview && row["enabled"] == true));
+    tab(&mut h);
+    h.get_by_label("Enter a whole priority from 0 to 1000.");
+    h.get_by_label("Zone settings").scroll_to_me();
+    h.run();
+    named(&mut h, &scope);
+    assert!(h.query_by_role_and_label(egui::Role::TextInput, "Priority").is_none(), "settings must be fully collapsed");
+    assert!(!handles(&mut h, &preview).iter().any(|row| row["name"] == preview && row["enabled"] == true));
+    named(&mut h, &scope);
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Priority").value().as_deref(), Some("1001"));
+    h.get_by_label("Enter a whole priority from 0 to 1000.");
+    replace_option(&mut h, "priority", "Priority", "19");
+    tab(&mut h);
+    for invalid in ["1000000.000000000001", "0.0000000000005"] {
+        replace_option(&mut h, "minimum_island_area", "Minimum island area", invalid);
+        tab(&mut h);
+        h.get_by_label("Enter an area from 0 to 1000000 mm² in whole square nanometres.");
+        assert!(!handles(&mut h, &preview).iter().any(|row| row["name"] == preview && row["enabled"] == true));
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+    replace_option(&mut h, "minimum_island_area", "Minimum island area", "999999.999999999999");
+    tab(&mut h);
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Minimum island area").value().as_deref(), Some("999999.999999999999"));
+    preview_click(&mut h);
+    h.get_by_label("Minimum island area: 999999999999999999 nm²");
+    h.get_by_label("Create plane zone").scroll_to_me();
+    h.run();
+    named(&mut h, &create);
+    let session = &h.state().session;
+    assert_eq!(session.revision(), revision + 1);
+    let board = session.project().unwrap().boards().next().unwrap();
+    let [zone] = board.zones() else { panic!("one ordinary zone expected") };
+    assert_eq!((zone.layer, zone.net, zone.points.as_slice(), &zone.options), (layer, f.ground, expected.plan.points.as_slice(), &options));
+    let peer_zone = &peer.project().unwrap().boards().next().unwrap().zones()[0];
+    assert_eq!(
+        (&zone.points, &zone.holes, &zone.options, zone.layer, zone.net),
+        (&peer_zone.points, &peer_zone.holes, &peer_zone.options, peer_zone.layer, peer_zone.net)
+    );
+    let id = zone.id;
+    let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    preview_click(&mut h);
+    h.get_by_label("Confirm existing zone").scroll_to_me();
+    h.run();
+    named(&mut h, &create);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), saved);
+    named(&mut h, "button:Cancel");
+    let mut confirm = args;
+    confirm["expected_revision"] = json!(revision + 1);
+    let rereview = rpc(&mut h, PREVIEW_PLANE_ZONE, confirm.clone()).unwrap();
+    assert_eq!(rereview["plan"]["existing_zone"], json!(id));
+    confirm["acceptance"] = rereview["acceptance"].clone();
+    assert_eq!(rpc(&mut h, APPLY_PLANE_ZONE, confirm).unwrap()["created"], false);
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A successful no-op rule save retains the exact open plane review. A real rule edit
+/// revokes it; only a new preview may create the zone, as a separate Undo step.
+#[test]
+fn named_plane_review_survives_noop_board_defaults_but_not_a_real_edit() {
+    use pcbcraft_engine::board::rules::Values;
+
+    let (mut h, f) = fixture(1600.);
+    let view = h.state().views.active.id().0;
+    let layer = f.layers[1];
+    let revision = h.state().session.revision();
+    let setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"expected_revision":revision,"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":f.ground}]}}),
+    )
+    .unwrap();
+    let values = Values { clearance_nm: 350_000, ..Values::default() };
+    let revision = h.state().session.revision();
+    rpc(&mut h, pcbcraft_engine::SET_RULES, json!({"board":f.board,"expected_revision":revision,"rules":values})).unwrap();
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut checked = json!({"board":f.board,"layer":layer,"expected_revision":revision});
+    let old = rpc(&mut h, PREVIEW_PLANE_ZONE, checked.clone()).unwrap();
+    checked["acceptance"] = old["acceptance"].clone();
+    h.run();
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let preview = format!("{REF}:generate:preview");
+    let create = format!("{REF}:generate:create");
+    named(&mut h, &preview);
+    h.get_by_label("Create plane zone");
+    named(&mut h, "board_setup:page:board_defaults");
+    named(&mut h, "button:Apply board defaults");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    named(&mut h, "board_setup:page:reference_planes");
+    assert!(
+        handles(&mut h, &create).iter().any(|row| row["name"] == create && row["enabled"] == true),
+        "unchanged rules must retain the enabled plane review action"
+    );
+
+    named(&mut h, "board_setup:page:board_defaults");
+    named(&mut h, &format!("board_rules:{view}:{}:builtin", f.board));
+    named(&mut h, "button:Apply board defaults");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let edited = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_ne!(edited, before);
+    named(&mut h, "board_setup:page:reference_planes");
+    assert!(handles(&mut h, &create).is_empty(), "an actual rule edit must discard a prior review");
+    named(&mut h, "button:Cancel");
+    checked["expected_revision"] = json!(revision + 1);
+    assert!(rpc(&mut h, APPLY_PLANE_ZONE, checked).unwrap_err().contains("preview changed"));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), edited);
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    named(&mut h, &preview);
+    named(&mut h, &create);
+    assert_eq!(h.state().session.revision(), revision + 2);
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones().len(), 1);
+    named(&mut h, "button:Cancel");
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), edited);
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Physical Setup Apply should retain a custom zone plan only when no revision changed.
+/// An independent pending rule draft keeps the same modal open across both outcomes.
+#[test]
+fn named_plane_preview_survives_only_unchanged_physical_apply() {
+    let (mut h, f) = fixture(1600.);
+    let view = h.state().views.active.id().0;
+    let layer = f.layers[1];
+    let before_snapshot = h.state().session.snapshot().unwrap();
+    let setup = json!(before_snapshot.board_setup().unwrap());
+    let revision = h.state().session.revision();
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"expected_revision":revision,"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":f.ground}]}}),
+    )
+    .unwrap();
+    let revision = h.state().session.revision();
+    let snapshot = h.state().session.snapshot().unwrap();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    let mut checked = json!({"board":f.board,"layer":layer,"expected_revision":revision,"options":options});
+    checked["acceptance"] = rpc(&mut h, PREVIEW_PLANE_ZONE, checked.clone()).unwrap()["acceptance"].clone();
+    let set_text = |h: &mut Harness<'_, PcbApp>, key: &str, label: &str, text: &str| {
+        h.get_by_role_and_label(egui::Role::TextInput, label).scroll_to_me();
+        h.run();
+        named(h, key);
+        input(h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
+        input(h, "ui.text", json!({"window":0,"text":text}));
+    };
+    h.run();
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let scope = format!("{REF}:generate:options");
+    let create = format!("{REF}:generate:create");
+    let solid = "Priority 0 · Solid connection · Clearance: board rules";
+    named(&mut h, &scope);
+    select(&mut h, &format!("{scope}:connection"), "solid");
+    named(&mut h, &scope);
+    named(&mut h, &format!("{REF}:generate:preview"));
+    h.get_by_label(solid);
+
+    named(&mut h, "board_setup:page:board_defaults");
+    let rules = format!("board_rules:{view}:{}", f.board);
+    named(&mut h, &format!("{rules}:builtin"));
+    set_text(&mut h, &format!("{rules}:clearance_nm"), "Copper clearance", "0.42 mm");
+    named(&mut h, "board_setup:page:reference_planes");
+    named(&mut h, "button:Apply board setup");
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(_)));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    assert!(
+        handles(&mut h, &create).iter().any(|row| row["name"] == create && row["enabled"] == true),
+        "unchanged physical setup lost the reviewed zone"
+    );
+    h.get_by_label(solid);
+
+    named(&mut h, "board_setup:page:layers");
+    let name = snapshot.board_setup().unwrap().layers().iter().find(|value| value.id == layer).unwrap().name.as_str();
+    set_text(&mut h, &format!("board_setup:layer:{layer}:name"), &format!("Layer name {name}"), "Reference copper retained ID");
+    named(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.reference_intent().plane_default(layer), Some(f.ground));
+    assert!(board.setup().unwrap().layers().iter().any(|value| value.id == layer && value.name == "Reference copper retained ID"));
+    assert!(board.authored_rules().is_none());
+    assert!(board.zones().is_empty());
+    named(&mut h, "board_setup:page:board_defaults");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Copper clearance").value().as_deref(), Some("0.42 mm"));
+    named(&mut h, "board_setup:page:reference_planes");
+    named(&mut h, &format!("{REF}:tab:generate"));
+    assert!(handles(&mut h, &create).is_empty(), "a real setup revision must revoke the old review");
+    named(&mut h, "button:Cancel");
+    checked["expected_revision"] = json!(revision + 1);
+    assert!(rpc(&mut h, APPLY_PLANE_ZONE, checked).unwrap_err().contains("preview changed"));
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The actual Board Setup action confirms an exact existing zone on a board with an
+/// off-layer arc, but a new-zone action is not shown for the other saved layer.
+#[test]
+fn named_plane_review_confirms_existing_zone_with_a_remote_arc() {
+    use pcbcraft_engine::board::arc::SET_ARCS;
+
+    let (mut h, f) = fixture(1600.);
+    let board = f.board;
+    let [top, existing, empty, _] = f.layers;
+    let setup = h.state().session.project().unwrap().board_setup().unwrap().clone();
+    let revision = h.state().session.revision();
+    rpc(&mut h, SET_BOARD_SETUP, json!({"board":board,"expected_revision":revision,"setup":setup,"reference_intent":{"plane_defaults":[{"layer":existing,"net":f.ground},{"layer":empty,"net":f.ground}]}})).unwrap();
+    let args = |revision| json!({"board":board,"layer":existing,"expected_revision":revision});
+    let mut create = args(h.state().session.revision());
+    let review = rpc(&mut h, PREVIEW_PLANE_ZONE, create.clone()).unwrap();
+    create["acceptance"] = review["acceptance"].clone();
+    let created = rpc(&mut h, APPLY_PLANE_ZONE, create).unwrap();
+    assert_eq!(created["created"], true);
+    let zone = &created["zone"];
+    let revision = h.state().session.revision();
+    rpc(&mut h, SET_ARCS, json!({"board":board,"expected_revision":revision,"arcs":[{"id":Uuid::from_u128(0x26338),"layer":top,"width_nm":200000,"direction":"clockwise","center":{"x_nm":18000000,"y_nm":8000000},"start":{"x_nm":19000000,"y_nm":8000000},"end":{"x_nm":18000000,"y_nm":9000000}}]})).unwrap();
+    let session = &h.state().session;
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut confirm = args(revision);
+    let review = rpc(&mut h, PREVIEW_PLANE_ZONE, confirm.clone()).unwrap();
+    assert_eq!(&review["plan"]["existing_zone"], zone);
+    confirm["acceptance"] = review["acceptance"].clone();
+    let confirmed = rpc(&mut h, APPLY_PLANE_ZONE, confirm).unwrap();
+    assert_eq!(confirmed["created"], false);
+    assert_eq!(&confirmed["zone"], zone);
+    h.run();
+
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let layer = format!("{REF}:generate:layer");
+    let preview = format!("{REF}:generate:preview");
+    let confirm = format!("{REF}:generate:create");
+    select(&mut h, &layer, empty);
+    named(&mut h, &preview);
+    assert!(handles(&mut h, &confirm).is_empty());
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.as_deref().is_some_and(|error| error.contains("circular copper"))));
+    select(&mut h, &layer, existing);
+    named(&mut h, &preview);
+    h.get_by_label("Confirm existing zone");
+    named(&mut h, &confirm);
+    h.get_by_label("The reviewed zone already exists. No change made.");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A named default change must not retarget either region on an already split Mixed layer.
+/// GUI and direct live MCP refuse both authored blockers, but can confirm an exact existing zone.
+#[test]
+fn named_plane_review_refuses_split_mixed_layer_and_confirms_exact_match_without_editing() {
+    let (mut h, f) = fixture(1600.);
+    let layer = f.layers[1];
+    let revision = h.state().session.revision();
+    let mut setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    let layer_id = json!(layer);
+    let stratum = setup["stackup"]["strata"].as_array_mut().unwrap().iter_mut().find(|row| row["layer"] == layer_id).unwrap();
+    stratum["role"] = json!("mixed");
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"expected_revision":revision,"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":layer,"net":f.ground},{"layer":f.layers[2],"net":f.ground}]}}),
+    )
+    .unwrap();
+    let revision = h.state().session.revision();
+    let params = json!({"board":f.board,"expected_revision":revision,"layer":layer});
+    let initial = rpc(&mut h, PREVIEW_PLANE_ZONE, params).unwrap();
+    let polygon =
+        |left, right, top, bottom| [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let local = Options { priority: 10, connection: Connection::None, ..Options::default() };
+    let foreign = Options { priority: 5, connection: Connection::Solid, ..Options::default() };
+    for (net, points, holes, options) in [
+        (f.supply, polygon(1_000_000, 5_000_000, 1_000_000, 5_000_000), vec![polygon(2_000_000, 3_000_000, 2_000_000, 3_000_000)], local),
+        (f.ground, polygon(7_000_000, 9_000_000, 1_000_000, 3_000_000), vec![], foreign),
+    ] {
+        let revision = h.state().session.revision();
+        rpc(
+            &mut h,
+            ADD_ZONE,
+            json!({"board":f.board,"expected_revision":revision,"layer":layer,"net":net,"points":points,"holes":holes,"options":options}),
+        )
+        .unwrap();
+    }
+    h.run();
+    let session = &h.state().session;
+    let revision = session.revision();
+    let original = encode_documents(session.snapshot().unwrap()).unwrap();
+    let zones = session.project().unwrap().boards().next().unwrap().zones().to_vec();
+
+    let warning = "1 authored zone on this layer assigns a different net.";
+    rpc(&mut h, pcbcraft_engine::UNFILL_ZONES, json!({"board":f.board})).unwrap();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    let unfilled = h.state().session.zone_fill_status(target).unwrap();
+    assert_eq!(unfilled["zone_fill"]["result"]["state"], "unfilled");
+    let setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    let ground_zone = zones.iter().find(|zone| zone.net == f.ground).unwrap().id;
+    let supply_zone = zones.iter().find(|zone| zone.net == f.supply).unwrap().id;
+    let preview_args = |rev, intent: Option<Value>| {
+        let mut args = json!({"board":f.board,"expected_revision":rev,"setup":setup});
+        if let Some(intent) = intent {
+            args["reference_intent"] = intent;
+        }
+        args
+    };
+    let changed_intent = json!({"plane_defaults":[{"layer":layer,"net":f.supply},{"layer":f.layers[2],"net":f.ground}]});
+    let mcp = |h: &mut Harness<'_, PcbApp>, args| rpc(h, pcbcraft_engine::PREVIEW_BOARD_SETUP, args).unwrap()["board_setup_preview"].clone();
+    let proposed = mcp(&mut h, preview_args(revision, Some(changed_intent.clone())));
+    assert_eq!(proposed["can_apply"], true, "{proposed}");
+    assert_eq!(
+        proposed["changes"]["plane_default_zone_differences"],
+        json!([{"layer":layer,"default_net":f.supply,"zones":[{"zone":ground_zone,"net":f.ground}]}]),
+        "{proposed}"
+    );
+    let saved = mcp(&mut h, preview_args(revision, None));
+    assert_eq!(saved["can_apply"], true, "{saved}");
+    assert!(saved["changes"].get("reference_intent").is_none());
+    assert_eq!(
+        saved["changes"]["plane_default_zone_differences"],
+        json!([{"layer":layer,"default_net":f.ground,"zones":[{"zone":supply_zone,"net":f.supply}]}])
+    );
+    let cleared = mcp(&mut h, preview_args(revision, Some(json!({}))));
+    assert_eq!(cleared["can_apply"], true, "{cleared}");
+    assert!(cleared["changes"].get("plane_default_zone_differences").is_none());
+    let invalid = mcp(&mut h, preview_args(revision, Some(json!({"plane_defaults":[{"layer":layer,"net":Uuid::from_u128(0x26345)}]}))));
+    assert_eq!(invalid["can_apply"], false, "{invalid}");
+    assert!(invalid["changes"].get("plane_default_zone_differences").is_none());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    assert_eq!(h.state().session.zone_fill_status(target).unwrap(), unfilled);
+    open(&mut h);
+    select(&mut h, &format!("{REF}:default:layer"), layer);
+    h.get_by_label(warning);
+    h.get_by_label("Saving the default does not change existing zones.");
+    let picker = format!("{REF}:default:{layer}:net");
+    select(&mut h, &picker, "none");
+    assert!(h.query_by_label(warning).is_none());
+    select(&mut h, &picker, f.supply);
+    h.get_by_label(warning);
+    select(&mut h, &format!("{REF}:default:layer"), f.layers[2]);
+    assert!(h.query_by_label(warning).is_none());
+    select(&mut h, &format!("{REF}:default:layer"), layer);
+    h.get_by_label(warning);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    assert_eq!(h.state().session.zone_fill_status(target).unwrap(), unfilled);
+    named(&mut h, "button:Apply board setup");
+    let session = &h.state().session;
+    assert_eq!(session.revision(), revision + 1);
+    let board = session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.reference_intent().plane_default(layer), Some(f.supply));
+    assert_eq!(board.zones(), zones);
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let params = json!({"board":f.board,"expected_revision":revision,"layer":layer});
+    let error = rpc(&mut h, PREVIEW_PLANE_ZONE, params.clone()).unwrap_err();
+    assert!(zones.iter().all(|zone| error.contains(&zone.id.to_string())) && error.contains("explicit boundaries or holes"));
+    let mut stale = params;
+    stale["acceptance"] = initial["acceptance"].clone();
+    assert_eq!(rpc(&mut h, APPLY_PLANE_ZONE, stale).unwrap_err(), error);
+
+    let preview = format!("{REF}:generate:preview");
+    let create = format!("{REF}:generate:create");
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    select(&mut h, &format!("{REF}:generate:layer"), layer);
+    named(&mut h, &preview);
+    assert!(handles(&mut h, &create).is_empty());
+    assert!(handles(&mut h, &format!("{REF}:generate:discard")).is_empty());
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.as_deref().is_some_and(|msg| {
+        zones.iter().all(|zone| msg.contains(&zone.id.to_string())) && msg.contains("explicit boundaries or holes")
+    })));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    named(&mut h, "button:Cancel");
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    rpc(&mut h, "edit.redo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    let revision = h.state().session.revision();
+    rpc(&mut h, ADD_ZONE, json!({"board":f.board,"expected_revision":revision,"layer":layer,"net":f.supply,"points":initial["plan"]["points"]}))
+        .unwrap();
+    h.run();
+    let session = &h.state().session;
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    named(&mut h, &preview);
+    named(&mut h, &create);
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.is_none()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Named controls stage only the binding chosen by the user, and the modal's normal Apply
 /// makes one shared edit. Reopening, plain Apply, and Cancel do not reaffirm a split net;
 /// confirming an existing plane zone on a different net must preserve the pending choice.
@@ -320,6 +879,11 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
         "plane_defaults":[{"layer":f.layers[1],"net":f.ground},{"layer":f.layers[2],"net":f.supply}],"profiles":[{"id":profile,"name":"Return",
         "signals":[{"signal_layer":f.layers[0],"below":{"layer":f.layers[1],"net":f.ground}}]}]}}),
     );
+    let generation_args = |revision| json!({"board":f.board,"layer":f.layers[2],"expected_revision":revision});
+    let mut create = generation_args(h.state().session.revision());
+    create["acceptance"] = rpc(&mut h, PREVIEW_PLANE_ZONE, create.clone()).unwrap()["acceptance"].clone();
+    let created = rpc(&mut h, APPLY_PLANE_ZONE, create).unwrap();
+    assert_eq!(created["created"], true);
     assert_eq!(binding_states(&h), (ReferenceBindingState::Ready, ReferenceBindingState::Ready));
     run(h.state_mut(), pcbcraft_engine::DELETE_WIRE, json!({"wire":old_wire}));
     h.run();
@@ -327,6 +891,13 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
     assert_eq!(binding_states(&h), split);
     let revision = h.state().session.revision();
     let reaffirm = format!("{REF}:default:{}:reaffirm", f.layers[1]);
+    let mut confirm = generation_args(revision);
+    let review = rpc(&mut h, PREVIEW_PLANE_ZONE, confirm.clone()).unwrap();
+    assert_eq!(review["plan"]["existing_zone"], created["zone"]);
+    confirm["acceptance"] = review["acceptance"].clone();
+    let result = rpc(&mut h, APPLY_PLANE_ZONE, confirm).unwrap();
+    assert_eq!(result["created"], false);
+    assert_eq!(result["zone"], created["zone"]);
     open(&mut h);
     select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
     named(&mut h, "button:Apply board setup");
@@ -354,6 +925,13 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
     named(&mut h, &reaffirm);
     let pending = "Reaffirmation pending. Apply board setup to save it.";
     h.get_by_label(pending);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    select(&mut h, &format!("{REF}:generate:layer"), f.layers[2]);
+    named(&mut h, &format!("{REF}:generate:preview"));
+    h.get_by_label("Confirm existing zone");
+    named(&mut h, &format!("{REF}:generate:create"));
+    h.get_by_label("The reviewed zone already exists. No change made.");
+    assert!(handles(&mut h, &format!("{REF}:generate:create")).is_empty());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), split_bytes);
     assert_eq!(binding_states(&h), split);

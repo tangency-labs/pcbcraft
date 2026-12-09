@@ -957,14 +957,8 @@ impl Session {
             if let Some(mut data) = project.board.drawings.clone() {
                 data.validate(&project).map_err(CommandError::InvalidParams)?;
             }
-            // A reference-only edit defers copper compatibility to the prepared candidate: the
-            // commit guard requires every other board field to be unchanged, so unsupported
-            // geometry never needs revalidation here. A physical stack or silkscreen change
-            // still validates tracks and vias as before.
-            if before != setup || silk_changed {
-                crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
-                    .map_err(CommandError::InvalidParams)?;
-            }
+            crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
+                .map_err(CommandError::InvalidParams)?;
             return Ok(Some(project));
         }
         Ok(None)

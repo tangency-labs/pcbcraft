@@ -377,6 +377,8 @@ impl PcbApp {
         let valid = self.views.view(edit.source.view()).is_some_and(|v| v.accepts(edit.source, &self.session));
         if !valid {
             edit.error = Some("The project or view changed. Close Board setup and reopen it to edit the current board.".into());
+            #[cfg(not(target_arch = "wasm32"))]
+            edit.reference.invalidate_review();
         }
         self.poll_setup_profile(&mut edit, valid);
         let can_apply = valid
@@ -393,6 +395,7 @@ impl PcbApp {
             };
         let profile_busy = self.board_profile_files.busy();
         let mut profile_action = None;
+        let mut reference_action = None;
         let apply_label = match edit.page {
             Page::BoardDefaults => "Apply board defaults",
             Page::NetClasses => edit.classes.as_ref().map_or("Save class", |classes| classes.primary()),
@@ -422,7 +425,7 @@ impl PcbApp {
                         #[cfg(not(target_arch = "wasm32"))]
                         Page::ReferencePlanes => {
                             let board = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)));
-                            edit.references(ui, board, valid);
+                            reference_action = edit.references(ui, board, valid);
                         }
                         Page::Profiles => profile_action = edit.profiles(ui, profile_busy),
                         Page::BoardDefaults => {
@@ -499,6 +502,15 @@ impl PcbApp {
         }
         if let Some(action) = profile_action {
             self.start_setup_profile(ctx, &mut edit, action);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(action) = reference_action
+            && valid
+            && edit.profile_ticket.is_none()
+        {
+            self.reference_action(ctx, &mut edit, action);
+            self.dialog = Dialog::BoardSetup(edit);
+            return;
         }
         let apply = action.primary && page == previous_page;
         if apply && valid && edit.profile_ticket.is_none() {

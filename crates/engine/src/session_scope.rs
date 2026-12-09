@@ -109,6 +109,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN
             | board::reference_check::CHECK
+            | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY

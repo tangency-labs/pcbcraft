@@ -222,6 +222,18 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
     pending || waiting
 }
 
+/// Clear transient input when the generator first opens or chooses a different layer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
+    use crate::board_panels::properties::discard_zone_length;
+    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {
+        ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with((label, format!("{handle}:{suffix}").as_str()))));
+    }
+    for (label, suffix) in [("Clearance", "clearance"), ("Thermal gap", "thermal_gap"), ("Spoke width", "spoke_width")] {
+        discard_zone_length(ui, (label, &format!("{handle}:{suffix}")));
+    }
+}
+
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.
 #[derive(Clone)]
 struct Scalar {

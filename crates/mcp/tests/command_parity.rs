@@ -808,7 +808,7 @@ fn arc_cases(coverage: &mut Coverage) {
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
     (
-        "desktop defers these commands through the copper edit or design check workers; this harness does not compare those paths",
+        "desktop defers these commands through the copper edit, design check or reference check workers; this harness does not compare those paths",
         &[
             "pcb.add_tracks",
             "pcb.add_via",
@@ -829,6 +829,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "project.new",
             "nets.promote",
             "pcb.add_zone",
+            "pcb.apply_plane_zone",
             "pcb.create_board",
             "pcb.initialize_board_setup",
             "pcb.initialize_update_baseline",
@@ -856,6 +857,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.cancel_update",
             "pcb.preview_assembly_profile",
             "pcb.preview_board_setup",
+            "pcb.preview_plane_zone",
             "pcb.preview_update",
         ],
     ),

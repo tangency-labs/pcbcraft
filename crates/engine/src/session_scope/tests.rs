@@ -218,6 +218,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
+            board::plane_zone::PREVIEW_PLANE_ZONE => {
+                // Without a plane default, both scopes must report the model's refusal.
+                let params = json!({"board":board,"layer":layer,"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::InvalidParams, "{id}: {expected}");
+                assert!(expected.to_string().contains("plane default"), "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
@@ -325,11 +336,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
             board::reference_check::CHECK => {
                 // A read: an absent track gives the same lookup failure on both hosts, never
-                // a scope refusal. The successful zone-fill check is in reference_check's tests.
-                let absent = Uuid::from_u128(0x263);
-                let registry = project.inspect_net_registry().unwrap();
-                let net = registry["nets"].as_array().and_then(|nets| nets.first()).and_then(|net| net["id"].as_str()).unwrap_or_default();
-                let params = json!({"board":board,"track":absent,"expected_revision":revision,"references":{"below":{"layer":layer,"net":net}}});
+                // a scope refusal. The successful zone-only check is in reference_check's tests.
+                let params = json!({"board":board,"track":Uuid::from_u128(0x263),"expected_revision":revision});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
