@@ -412,10 +412,11 @@ project settings may provide default fabrication/profile choices, while each
 board owns its adopted pinned process/profile, stackup, local refinements and
 output recipes. Changing a project default does not mutate previously adopted
 board setups. Electrical rule defaults use explicit precedence and per-board
-resolution. The exact codec and validation cases for this ownership model belong
-to the corresponding implementation slice.
+resolution. The engine already imports and exports standalone
+[`pcbcraft-fabrication-profile/1` JSON](../formats/fabrication-profiles.md).
+Attaching, adopting and pinning a profile on a board remain planned.
 
-An editable fabrication profile should cover these initial groups:
+The portable profile schema covers these groups:
 
 | Group | Constraints |
 | --- | --- |
@@ -427,21 +428,15 @@ An editable fabrication profile should cover these initial groups:
 
 Do not reduce microvia support to a single unchecked boolean: process capability
 and valid span/dimensions must agree. Unknown capability remains unspecified,
-not permission to route that feature. The first implementation may support a
-subset of the table, but must reject unsupported required profile constraints.
+not permission to route that feature. The standalone codec rejects unsupported
+fields and validates the complete profile, including keyed records in its embedded
+setup. It stores canonical units, offline provenance and self-contained pinned
+materials, without machine-local paths, credentials, executable rules or required
+online lookups. Third-party profiles require qualified provenance and
+redistribution terms before bundling.
 
-Profiles should be shareable as a separate, portable, versioned file. The planned
-contract uses a stable profile ID and revision, a name, optional fabricator and
-process/service identification, provenance and typed constraints in canonical
-units. Optional offered stackups reference embedded pinned material definitions;
-the profile must be self-contained for those selections, without machine-local
-paths, credentials, executable rules or required online lookups. The file
-extension and exact schema will be fixed in that implementation slice, before
-publishing examples. Users can author custom profiles; third-party profiles
-require qualified provenance and redistribution terms before bundling.
-
-Import validates the complete profile and presents its constraints before an
-explicit apply to the addressed board. The project retains pinned profile data;
+In the planned editor workflow, import will present the validated constraints before
+an explicit apply to the addressed board. The project will retain pinned profile data;
 each board retains its adopted profile revision, selected offered stackup and
 its own explicit refinements, so moving the portable file or going offline does
 not change the design. A source path is a hint, not identity. Re-exporting the
@@ -455,9 +450,9 @@ The shared resolver combines process limits with electrical requirements and
 routing preferences. An impedance-derived width or pair gap must satisfy the
 selected process limits; pair spacing is not a substitute for general clearance.
 Keep unresolved/conflicting settings visible to users and MCP, with contributing
-profile/rule revisions, and invalidate calculations on input changes. Project
-settings, portable profile import/export, the resolver and DRC are planned work,
-not capabilities implemented by the current material model.
+profile/rule revisions, and invalidate calculations on input changes. The project
+settings UI, profile attachment and adoption, rule resolution and DRC remain
+planned; the standalone codec does not apply a profile to a board.
 
 ## Units and numeric input — #75
 

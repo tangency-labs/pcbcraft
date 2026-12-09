@@ -169,10 +169,12 @@ impl Edit {
                 settings::named_color(ui, "Wire color", &mut self.color.value, &format!("{handle}:color:value"));
             }
         });
+        let mut enter_width = false;
         properties::field(ui, "Wire width", |ui| {
             self.width.choose(ui, "bulk_wire_width", &format!("{handle}:width:mode"));
             if self.width.mode == Mode::Set {
-                let response = width_field(ui, &mut self.width.value);
+                let (response, enter) = width_field(ui, &mut self.width.value);
+                enter_width = enter;
                 automation::publish(ui, &response, format!("{handle}:width:value"));
             }
         });
@@ -180,7 +182,7 @@ impl Edit {
         let changed = self.color.mode != Mode::Keep || self.width.mode != Mode::Keep || !self.pending_classes.is_empty();
         if changed {
             let (apply, reset) = ui.horizontal(|ui| draft_actions(ui, handle)).inner;
-            if apply {
+            if apply || enter_width {
                 return Some(self.changes());
             }
             if reset {

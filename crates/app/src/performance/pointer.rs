@@ -112,6 +112,6 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
 /// Inspect the actual preview copper rather than a scheduler's readiness label.
 #[cfg(not(target_arch = "wasm32"))]
 fn preview_at(output: &egui::FullOutput, end: egui::Pos2) -> bool {
-    let tint = pcbcraft_chrome::Tokens::get().board_front.lerp_to_gamma(egui::Color32::WHITE, 0.35);
+    let tint = pcbcraft_chrome::canvas_scheme::active().copper_front.lerp_to_gamma(egui::Color32::WHITE, 0.35);
     output.shapes.iter().any(|shape| matches!(&shape.shape,Shape::LineSegment{points,stroke} if stroke.color==tint && points[1].distance(end)<0.01))
 }

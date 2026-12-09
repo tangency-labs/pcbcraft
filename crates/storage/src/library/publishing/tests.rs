@@ -283,3 +283,121 @@ fn a_chosen_root_is_judged_as_an_existing_folder() {
     let refusal = create(std::path::Path::new("/"), &manifest).unwrap_err();
     assert!(refusal.contains("empty folder"), "{refusal}");
 }
+
+/// A generated one-solid STEP box from the geometry crate's fixtures.
+const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+
+/// A model import prepared against the library on disk at `root`.
+fn model_import(root: &std::path::Path, manifest: &str) -> pcbcraft_engine::library::model_import::Prepared {
+    use pcbcraft_engine::library::model_import::{Metadata, prepare};
+    let metadata = Metadata::parse(&json!({"name":"Box body","license":"CC0-1.0","redistribution":"allowed",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"geometry fixtures"}}))
+    .unwrap();
+    prepare(BOX, &metadata, &super::super::load(root).unwrap(), manifest, 0, None, false).unwrap()
+}
+
+/// The asset is written before the record, both with their exact bytes; the reopened library
+/// lists the model and ignores the asset directory.
+#[test]
+fn model_import_writes_the_asset_then_the_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    create(&root, &manifest).unwrap();
+    let prepared = model_import(&root, &manifest);
+    publish(&root, &prepared).unwrap();
+    confirm(&root, &prepared).unwrap();
+    let (asset, bytes) = prepared.asset().unwrap();
+    assert_eq!(std::fs::read(root.join(asset)).unwrap(), bytes);
+    let (path, text) = prepared.documents().iter().next().unwrap();
+    assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), *text);
+    let loaded = super::super::load(&root).unwrap();
+    assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
+    assert_eq!(loaded.items().iter().filter_map(|item| item.model()).count(), 1);
+    let leftovers: Vec<_> =
+        std::fs::read_dir(&root).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".pending")).collect();
+    assert!(leftovers.is_empty());
+}
+
+/// An asset already on disk is reused when its bytes are identical, and a differing one is
+/// refused before the record is written and left unchanged.
+#[test]
+fn an_existing_asset_is_reused_only_when_identical() {
+    for identical in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+        create(&root, &manifest).unwrap();
+        let prepared = model_import(&root, &manifest);
+        let (asset, bytes) = prepared.asset().unwrap();
+        let existing = if identical { bytes.to_vec() } else { b"other bytes".to_vec() };
+        std::fs::create_dir_all(root.join("models/assets")).unwrap();
+        std::fs::write(root.join(asset), &existing).unwrap();
+        let result = publish(&root, &prepared);
+        let record = root.join(prepared.documents().keys().next().unwrap());
+        assert_eq!(std::fs::read(root.join(asset)).unwrap(), existing);
+        if identical {
+            result.unwrap();
+            assert!(record.exists());
+        } else {
+            let Err(Failure::BeforeWrite(error)) = result else { panic!("a differing asset must be refused before writing") };
+            assert!(error.contains(asset), "{error}");
+            assert!(!record.exists());
+        }
+    }
+}
+
+/// A record that is already published is never replaced, even when its asset matches.
+#[test]
+fn a_published_model_record_is_not_written_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    create(&root, &manifest).unwrap();
+    let prepared = model_import(&root, &manifest);
+    let record = root.join(prepared.documents().keys().next().unwrap());
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let raced = prepared.documents().values().next().unwrap().replace("Box body", "Raced body");
+    std::fs::write(&record, &raced).unwrap();
+    assert!(matches!(publish(&root, &prepared), Err(Failure::BeforeWrite(_))));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), raced);
+}
+
+/// A failure after the asset and before the record leaves a harmless asset: the library still
+/// loads, recovery publishes the record, and confirmation checks both files.
+#[test]
+fn recovery_after_the_asset_and_before_the_record_publishes_the_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    create(&root, &manifest).unwrap();
+    let prepared = model_import(&root, &manifest);
+    let (asset, bytes) = prepared.asset().unwrap();
+    std::fs::create_dir_all(root.join("models/assets")).unwrap();
+    std::fs::write(root.join(asset), bytes).unwrap();
+    assert!(super::super::load(&root).unwrap().problems().is_empty());
+    assert!(confirm(&root, &prepared).is_err(), "no record yet");
+    recover(&root, &prepared).unwrap();
+    confirm(&root, &prepared).unwrap();
+    recover(&root, &prepared).unwrap();
+    std::fs::write(root.join(asset), b"tampered").unwrap();
+    assert!(confirm(&root, &prepared).is_err(), "a changed asset is not confirmed");
+}
+
+/// A linked asset directory cannot redirect the model bytes, and no record is published.
+#[cfg(unix)]
+#[test]
+fn a_linked_asset_directory_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    create(&root, &manifest).unwrap();
+    let prepared = model_import(&root, &manifest);
+    std::fs::create_dir(root.join("models")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("models/assets")).unwrap();
+    assert!(matches!(publish(&root, &prepared), Err(Failure::BeforeWrite(_))));
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!root.join(prepared.documents().keys().next().unwrap()).exists());
+}

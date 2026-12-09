@@ -19,13 +19,17 @@ const MIN_TEXT_SIZE: f32 = 3.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Appearance {
     pub canvas: Color32,
+    /// The workspace around a sheet with paper. A sheet without paper fills the whole area with
+    /// `canvas`, since everything there is drawing surface.
+    pub surround: Color32,
     /// None keeps the canvas uniform, including removal of the paper shadow.
     pub paper: Option<Color32>,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { canvas: Tokens::get().canvas, paper: None }
+        let t = Tokens::get();
+        Self { canvas: t.canvas, surround: t.backdrop, paper: None }
     }
 }
 
@@ -84,13 +88,14 @@ pub struct Grid {
 /// passes each area's own bounds there; a canvas whose painter clips passes [`Rect::EVERYTHING`].
 pub fn backdrop(painter: &Painter, area: Rect, text_area: Rect, paper: Option<&Paper>, grid: Grid, appearance: Appearance) -> Vec<Shape> {
     let t = Tokens::get();
-    let mut shapes = vec![Shape::rect_filled(area, 0, appearance.canvas)];
     let Some(paper) = paper else {
+        let mut shapes = vec![Shape::rect_filled(area, 0, appearance.canvas)];
         if let Some(color) = grid::color(t.canvas_grid, grid.opacity) {
             shapes.extend(grid::shapes(area, grid.origin, grid.step, color, grid::Style::Dots));
         }
         return shapes;
     };
+    let mut shapes = vec![Shape::rect_filled(area, 0, appearance.surround)];
     let (under, over) = layers(painter, area, text_area, paper, appearance);
     shapes.extend(under);
     let gridded = if grid.outside_paper { area } else { paper.sheet.intersect(area) };
@@ -224,7 +229,19 @@ mod tests {
             let appearance = Appearance::default();
             let shapes = backdrop(&painter, area, Rect::EVERYTHING, Some(&paper), grid, appearance);
             let Shape::Rect(surround) = &shapes[0] else { panic!("canvas first") };
-            assert_eq!(surround.fill, t.canvas, "the canvas around the paper keeps the theme's colour");
+            assert_eq!(surround.fill, t.backdrop, "the workspace around the paper takes the theme's backdrop");
+            assert_eq!(t.backdrop, t.canvas, "PCBcraft's own palettes use one colour for both");
+            // A theme's backdrop surrounds the sheet; the sheet itself keeps the drawing canvas.
+            let themed = Appearance { surround: Color32::from_rgb(0, 128, 128), ..appearance };
+            let themed_shapes = backdrop(&painter, area, Rect::EVERYTHING, Some(&paper), grid, themed);
+            let Shape::Rect(around) = &themed_shapes[0] else { panic!("backdrop first") };
+            assert_eq!(around.fill, themed.surround);
+            assert!(
+                themed_shapes.iter().any(|shape| matches!(shape, Shape::Rect(rect) if rect.rect == sheet.intersect(area) && rect.fill == t.canvas))
+            );
+            let bare = backdrop(&painter, area, Rect::EVERYTHING, None, grid, themed);
+            let Shape::Rect(whole) = &bare[0] else { panic!("canvas first") };
+            assert_eq!(whole.fill, t.canvas, "a sheet without paper is all drawing surface");
             assert!(shapes.iter().any(|shape| matches!(shape, Shape::Rect(rect) if rect.rect == sheet.intersect(area) && rect.fill == t.canvas)));
             assert!(!shapes.iter().any(|shape| matches!(shape, Shape::Rect(rect) if rect.fill.a() < 255)), "uniform paper has no shadow");
             for color in [t.schematic_paper, Color32::from_rgb(50, 70, 90)] {

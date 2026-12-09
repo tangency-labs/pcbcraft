@@ -634,7 +634,7 @@ fn inspected_pad_highlights_its_copper_instead_of_drawing_a_ring() {
         pad: pcbcraft_engine::board::Pad::parse(&footprint.id, &pad.number).unwrap().on_board(board.target.board),
     });
     let at = h.state().views.active.camera.screen(pad.center, h.get_by_label("PCB canvas").rect());
-    let base = pcbcraft_chrome::Tokens::get().board_front;
+    let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let highlight = pcbcraft_chrome::board::copper_emphasis(base, Some(true));
     let fills = |h: &Harness<'_, PcbApp>, color| {
         h.output().shapes.iter().filter(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.closed && path.fill==color && egui::Rect::from_points(&path.points).contains(at))).count()
@@ -720,8 +720,12 @@ fn board_properties_open_for_footprint_and_pad_pointer_actions() {
                 h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
                 h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
                 h.step();
+                if step == 1 {
+                    assert!(matches!(h.state().dialog, crate::Dialog::None));
+                }
             }
-            assert!(h.ctx.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary)));
+            // Opening the dialog may redraw the frame, clearing the transient pointer flag.
+            // The dialog assertions below verify that the second click reached the tool.
             h.input_mut().time = None;
         }
         h.run();

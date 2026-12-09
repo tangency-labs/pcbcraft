@@ -18,29 +18,70 @@ project state. The reply contains `revision` and `annotation_preview`, with
 in the same session. The numeric `revision` describes the previewed state and
 cannot authorize Apply.
 
+## Order and reference point
+
+Previews follow Browser page order. `options.order` controls traversal within
+each sheet. If `options` is omitted or empty, the defaults below apply. Apply
+uses the order from its preview. Schematic X increases rightward and Y
+increases downward.
+
+| Order | Traversal |
+| --- | --- |
+| `across_then_down` (default) | Left to right in each row, starting with the top row |
+| `across_then_up` | Left to right in each row, starting with the bottom row |
+| `up_then_across` | Bottom to top in each column, starting with the left column |
+| `down_then_across` | Top to bottom in each column, starting with the left column |
+
+Rows and columns are grouped by the nearest 1.27 mm schematic grid line on
+the first sort axis (midpoints round toward the larger coordinate). Within a
+row or column, the other coordinate is used as-is. Stable part ID breaks
+remaining ties. `options.origin` is `part_center` (default) or `designator`.
+The latter uses the physical reference text anchor shown on the canvas.
+Explicit offsets are transformed with symbol rotation and mirroring.
+An automatic anchor is above a horizontal symbol body or to the right of a
+vertical one. Zoom does not change the anchor or the order.
+
 Each row gives the stable `part_instance` ID, the representative `symbol` ID,
 its `sheet` and `occurrence` UUIDs, `sheets` with every sheet that holds a unit
 of the part in project order (also outside a sheet scope, because Apply renames
-the shared designator of every unit), its center `at` in integer nanometers,
-`locked`, and the `current` and `proposed` designators. A part with several
-placed units still has one designator and one row. The first in-scope unit is
-its representative: sheets follow project order, and units on each sheet
-sort by increasing Y, then X, then unit ID. Rows with no proposed change
-repeat the current designator, including locked rows.
+the shared designator of every unit), its selected reference point `at` in
+integer nanometers, `locked`, and the `current` and `proposed` designators. A
+part with several placed units still has one designator and one row. Its lowest
+unit ID in scope supplies the representative `sheet` and location. Locked and
+unchanged rows repeat the current designator.
 
-An unlocked part is eligible only when its displayed designator is exactly its
-symbol prefix followed by `?`, such as `R?`. Ordinary placement already gives a
-numbered designator; gaps alone do not cause renumbering. The preview suggests
-the lowest free positive number for each eligible prefix. It checks the exact
-displayed strings, not the internal placement numbers, and reserves locked and
-out-of-scope references too. Custom references, such as `R2_A`, stay unchanged
-and reserve only their literal text. If no number is available the row stays
-unchanged and gets a `no_available_reference` error.
+## Numbering
 
-The editor and native file reader already refuse duplicate displayed designators.
-If duplicate references reach the planner, `duplicate_reference` reports all
-claimants when at least one is in scope; the planner leaves them unchanged.
-This is not a way to open an invalid file or to reset duplicates.
+By default only unlocked parts whose displayed designator is exactly the symbol
+prefix followed by `?`, such as `R?`, can change. Ordinary placement already
+gives a numbered designator; gaps alone do not cause renumbering. Set
+`options.renumber_unlocked` to `true` (or turn on **Renumber all unlocked part
+instances**) to include eligible parts that already have numbers or custom
+references. Existing references that will stay unchanged, including locked and
+out-of-scope references, reserve their literal displayed strings.
+
+By default numbering uses the lowest free positive number for each prefix
+across sheets. Add `options.sheets` entries keyed by hyphenated sheet UUID to
+give a sheet its own sequence per prefix. Use each sheet UUID only once;
+hyphenated spellings that differ only in letter case count as duplicates. A
+sheet may specify `start` (1–1,000,000) and/or `suffix`. A suffix is appended
+literally and the full reference must be valid (1–32 characters, without
+whitespace or control characters). For example, adding the following to preview
+parameters starts the indicated sheet's resistors at `R300_B`, then `R301_B`,
+without advancing the default numbering on subsequent sheets:
+
+```json
+{"options":{"renumber_unlocked":true,"sheets":{"83412461-db36-4d54-914c-1df106a102b6":{"start":300,"suffix":"_B"}}}}
+```
+
+Explicit starts are reserved before automatic numbering. A start that matches
+a kept reference or another sheet's explicit start reports `start_collision`.
+Other occupied names are skipped. If a row cannot get a number, it keeps its
+reference and reports `no_available_reference`. The editor and native file
+reader already refuse duplicate displayed designators. If a duplicate reaches
+the planner, `duplicate_reference` reports all claimants when any is in scope;
+the planner leaves them unchanged. This is not a way to open an invalid file or
+to reset duplicates.
 
 Preview does not write files, change the project revision, add an undo entry,
 clear redo or change any board link.
@@ -48,8 +89,8 @@ clear redo or change any board link.
 ## Apply the reviewed proposal
 
 Call `annotate.apply` with the `token` from the latest preview in the same
-session. No scope or reference overrides are accepted; the token already binds
-that proposal and its revision. A new preview replaces the previous token. A
+session. No scope or settings are accepted; the token already binds that
+proposal and its revision. A new preview replaces the previous token. A
 successful apply consumes the token, even when there are no renames. Opening a
 project again discards outstanding tokens. Desktop recovery records the edit's
 resulting documents, not the token.
@@ -58,38 +99,56 @@ Apply refuses a proposal with errors or a revision that changed even if Undo
 has since restored the same design. A stale-token refusal carries
 `details.current_revision` and `details.part_instances`, with IDs for parts
 added, removed, renamed, locked or unlocked, or with moved, rotated, mirrored,
-added or removed units. An empty list means no such differences remain; it does
-not make the token valid. Preview again before applying.
+added or removed units or units whose selected reference point changed. An
+empty list means no such differences remain; it does not make the token valid.
+Preview again before applying.
 
 All proposed renames publish as one edit and one undo step; empty proposals do
 not change the revision or history. Part instance IDs, placements and native
-file formats are unchanged. Internal reference numbers follow the proposed
-numbers when available. If an unchanged part has that internal number under a
-manually edited reference, Apply assigns the renamed part a free internal
-number rather than changing the unchanged part. There is no automatic save.
-Duplicate repair and renumbering already numbered parts are not implemented.
+file formats are unchanged. Apply writes only display names, leaving the
+internal numbers used to allocate new parts unchanged. There is no automatic
+save. Selection and sheet-set scope, duplicate repair, repeated block
+occurrences, ranges and board-position annotation are not covered here.
 
 ## Review in the editor
 
 **Analyze → Annotate** opens the **Annotate Schematic** review, which runs
 `annotate.preview` at once for the **Entire project**. Choose **Current sheet**
-to preview only the sheet the view showed when the review opened; changing the
-scope previews again. Opening the review or changing its scope does not edit
-the project.
+to preview only the sheet the view showed when the review opened, pick an
+**Order** and **Reference point**, toggle **Renumber all unlocked part
+instances**, or expand **Sheet numbering** to enter per-sheet **Start** numbers
+and **Suffix** strings. Changing scope, order, reference point or renumbering
+previews again at once; editing **Sheet numbering** text clears the preview and
+disables **Annotate** until you choose **Preview again**. Opening the review or
+changing settings does not edit the project.
 
 The report lists each proposed change with every sheet its shared designator
 changes on, such as `R? → R2 · Main` or `U? → U1 · Main, Second` for a part
-with units on two sheets, even when the scope is one sheet, every
-duplicate reference and missing number from the preview's `errors`, and locked
-placeholders that stay unnumbered. The row above it says what **Annotate** will
-do or why it is unavailable. **Annotate** sends `annotate.apply` with the
-review's token, so every rename is one undo step; the review stays open and
-reports how many parts it annotated.
+with units on two sheets, even when the scope is one sheet, every duplicate
+reference, start collision and missing number from the preview's `errors`, and
+locked placeholders that stay unnumbered. The row above it says what
+**Annotate** will do or why it is unavailable. **Annotate** sends
+`annotate.apply` with the review's token, so every rename is one undo step; the
+review stays open and reports how many parts it annotated.
 
 **Annotate** is unavailable, with the reason, when the scope has nothing to
-annotate, when the preview has errors, in a read-only session, and when the
-design changed after the preview. **Preview again** makes a new preview; the
-review also asks for one when the engine refuses a token that a later preview
-replaced, and **Annotate** stays unavailable until that new preview. A scope
-whose only placeholders are locked reports that no unlocked placeholder can be
-annotated. **Close**, the title bar's close button and Escape change nothing.
+annotate, when settings were edited without a fresh preview, when the preview
+has errors, in a read-only session, and when the design changed after the
+preview. **Preview again** makes a new preview; the review also asks for one
+when the engine refuses a token that a later preview replaced, and **Annotate**
+stays unavailable until that new preview. A scope whose only placeholders are
+locked reports that no unlocked placeholder can be annotated. **Close**, the
+title bar's close button and Escape change nothing.
+
+## Preview timing check
+
+The ignored engine test `annotation_preview_2000_part_budget` measures one
+preview of 2,000 synthetic parts, excluding fixture construction. On the
+chosen reference machine use:
+
+```sh
+cargo test --locked --release -p pcbcraft-engine annotation_preview_2000_part_budget -- --ignored --nocapture
+```
+
+Record the machine and build with any timing. The two-second budget is not a
+portable CI limit; this test does not measure live Apply or rendered review.

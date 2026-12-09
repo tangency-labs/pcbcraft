@@ -1,0 +1,278 @@
+use super::*;
+use crate::board::fill::{Island, ZoneFill, clip, join_contacts};
+use crate::{board::view::BoardTarget, schematic::Point};
+
+const GND: Uuid = Uuid::from_u128(1);
+const VCC: Uuid = Uuid::from_u128(2);
+const TOP: Uuid = Uuid::from_u128(3);
+const L2: Uuid = Uuid::from_u128(4);
+const L3: Uuid = Uuid::from_u128(5);
+
+/// The production fill oracle's original straight segment, with a 125 µm radius.
+fn track() -> Track {
+    Track {
+        id: Uuid::from_u128(6),
+        locked: false,
+        layer: TOP,
+        width_nm: 250_000,
+        start: Point { x_nm: 2_725_000, y_nm: 6_000_000 },
+        end: Point { x_nm: 18_275_000, y_nm: 6_000_000 },
+    }
+}
+
+/// Create analytic rectangular material for the coverage controls, not a display mesh.
+fn rect([x0, y0, x1, y1]: [i64; 4]) -> Regions {
+    Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap()
+}
+
+/// The continuous fixture spans from 300002 to 20699998 nm in the trace band.
+fn plane() -> Regions {
+    rect([300_002, 300_002, 20_699_998, 11_699_998])
+}
+
+/// Form retained islands with contacts to fixture copper roots, regardless of display mesh.
+fn zone(id: u128, layer: Uuid, net: Uuid, material: Regions, contacts: Vec<usize>) -> ZoneFill {
+    ZoneFill {
+        id: Uuid::from_u128(id),
+        layer,
+        net,
+        islands: material.islands().map(|region| Island { region, mesh: Default::default(), contacts: contacts.clone() }).collect(),
+        dropped: 0,
+        removed: Vec::new(),
+        clearance_nm: 200_002,
+    }
+}
+
+/// Give the existing component graph one non-zone root for each supplied via.
+fn fill(zones: Vec<ZoneFill>, vias: &[Uuid]) -> Fill {
+    let mut fill = Fill {
+        board: BoardTarget { project: Uuid::from_u128(20), board: Uuid::from_u128(21) },
+        zones,
+        problems: Vec::new(),
+        copper: Default::default(),
+        members: (0..vias.len()).map(|index| vec![index]).collect(),
+        island_components: Vec::new(),
+    };
+    fill.copper.vias.extend(vias.iter().copied().zip(0..));
+    join_contacts(&[], |index| index, &mut fill, None).unwrap();
+    fill
+}
+
+/// Inspect the known L2/GND projection without any authored-state assumptions in the helper.
+fn check(fill: &Fill) -> Coverage {
+    analyze_cancellable(fill, &track(), L2, GND, None).unwrap()
+}
+
+/// Bounds round outwards and may gain one nanometre when converted from kernel millimetres.
+fn near(actual: [f64; 4], expected: [i64; 4]) {
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!((actual - expected as f64).abs() <= 1., "{actual} vs {expected}");
+    }
+}
+
+/// Replay the exact projected geometry from the independent four-layer oracle, including
+/// wraparound continuity outside the local deficit and a genuine foreign-filled middle band.
+#[test]
+fn local_split_gap_is_uncovered_even_on_one_connected_plane() {
+    let via_left = Uuid::from_u128(40);
+    let via_right = Uuid::from_u128(41);
+    let continuous = fill(vec![zone(10, L2, GND, plane(), vec![0, 1])], &[via_left, via_right]);
+    let report = check(&continuous);
+    assert_eq!(report.state, State::Covered);
+    assert!(report.findings.is_empty());
+    near(report.projected_bounds_nm, [2_600_000, 5_875_000, 18_400_000, 6_125_000]);
+    assert_eq!(report.matching[0].component, IslandComponent::Copper(continuous.copper.vias[&via_left]));
+    assert_eq!(continuous.copper.vias[&via_left], continuous.copper.vias[&via_right]);
+
+    let keepout = rect([10_239_998, 4_500_000, 10_760_002, 7_500_000]);
+    let wrap = clip(&plane(), &keepout, Operation::Difference).unwrap();
+    assert_eq!(wrap.region_count(), 1);
+    let foreign = rect([10_440_000, 4_700_000, 10_560_000, 7_300_000]);
+    let split = fill(vec![zone(11, L2, VCC, foreign, vec![]), zone(10, L2, GND, wrap, vec![0, 1])], &[via_left, via_right]);
+    let split_report = check(&split);
+    assert_eq!(split_report.state, State::Uncovered);
+    assert_eq!(split_report.matching.len(), 1);
+    assert_eq!(split_report.matching[0].component, IslandComponent::Copper(split.copper.vias[&via_left]));
+    assert_eq!(split.copper.vias[&via_left], split.copper.vias[&via_right]);
+    let [missing, wrong, left, right] = split_report.findings.as_slice() else { panic!("{split_report:?}") };
+    assert_eq!(missing.kind, FindingKind::MissingExpected);
+    near(missing.bounds_nm, [10_239_998, 5_875_000, 10_760_002, 6_125_000]);
+    assert_eq!(wrong.kind, FindingKind::WrongNet { net: VCC, zone: Uuid::from_u128(11) });
+    near(wrong.bounds_nm, [10_440_000, 5_875_000, 10_560_000, 6_125_000]);
+    let mut voids = [left, right];
+    voids.sort_by(|a, b| a.bounds_nm[0].total_cmp(&b.bounds_nm[0]));
+    assert!(voids.iter().all(|v| v.kind == FindingKind::NoZoneFill));
+    near(voids[0].bounds_nm, [10_239_998, 5_875_000, 10_440_000, 6_125_000]);
+    near(voids[1].bounds_nm, [10_560_000, 5_875_000, 10_760_002, 6_125_000]);
+    assert!(!split_report.evidence_truncated);
+}
+
+/// Catch both an off-center opening and a separate opening strictly past the start endpoint.
+#[test]
+fn off_center_and_round_end_voids_are_visible() {
+    let material = clip(&plane(), &rect([8_000_000, 6_050_000, 8_050_000, 6_070_000]), Operation::Difference).unwrap();
+    let material = clip(&material, &rect([2_640_000, 5_970_000, 2_660_000, 5_990_000]), Operation::Difference).unwrap();
+    let report = check(&fill(vec![zone(10, L2, GND, material, vec![])], &[]));
+    assert_eq!(report.state, State::Uncovered);
+    let mut missing: Vec<_> = report.findings.iter().filter(|f| f.kind == FindingKind::MissingExpected).collect();
+    missing.sort_by(|a, b| a.bounds_nm[0].total_cmp(&b.bounds_nm[0]));
+    assert_eq!(missing.len(), 2, "{report:?}");
+    near(missing[0].bounds_nm, [2_640_000, 5_970_000, 2_660_000, 5_990_000]);
+    near(missing[1].bounds_nm, [8_000_000, 6_050_000, 8_050_000, 6_070_000]);
+}
+
+/// Net and layer matches are UUID-based; no zones or a fully removed zone are negative geometry.
+#[test]
+fn wrong_layer_and_wrong_net_do_not_satisfy_coverage() {
+    let mut removed = zone(11, L2, GND, Regions::default(), vec![]);
+    removed.dropped = 1;
+    let mut fill = fill(vec![zone(10, L3, GND, plane(), vec![]), removed], &[]);
+    let empty = check(&fill);
+    assert_eq!(empty.state, State::Uncovered);
+    assert_eq!(empty.matching.len(), 0);
+    assert_eq!(empty.findings.iter().map(|f| f.kind.clone()).collect::<Vec<_>>(), [FindingKind::MissingExpected, FindingKind::NoZoneFill]);
+    fill.zones.push(zone(12, L2, VCC, plane(), vec![]));
+    let report = check(&fill);
+    assert!(report.matching.is_empty());
+    assert_eq!(
+        report.findings.iter().map(|f| f.kind.clone()).collect::<Vec<_>>(),
+        [FindingKind::MissingExpected, FindingKind::WrongNet { net: VCC, zone: Uuid::from_u128(12) }]
+    );
+}
+
+/// Overlapping floating islands share the existing graph root; disconnected islands of the
+/// same net have distinct roots, even when their other zone has a copper connection.
+#[test]
+fn graph_components_distinguish_overlapping_floating_and_connected_groups() {
+    let via = Uuid::from_u128(40);
+    let left = zone(10, L2, GND, rect([1_000_000, 5_000_000, 5_000_000, 7_000_000]), vec![]);
+    let left_extension = zone(11, L2, GND, rect([4_500_000, 5_000_000, 8_000_000, 7_000_000]), vec![]);
+    let center = zone(12, L2, GND, rect([9_000_000, 5_000_000, 11_000_000, 7_000_000]), vec![]);
+    let right = zone(13, L2, GND, rect([12_000_000, 5_000_000, 20_000_000, 7_000_000]), vec![0]);
+    let fill = fill(vec![left, left_extension, center, right], &[via]);
+    assert_eq!(fill.island_component(0, 0), fill.island_component(1, 0));
+    assert_ne!(fill.island_component(0, 0), fill.island_component(2, 0));
+    let report = check(&fill);
+    assert_eq!(report.state, State::Uncovered);
+    assert_eq!(
+        report.matching.iter().map(|group| group.component).collect::<Vec<_>>(),
+        [IslandComponent::Floating(0), IslandComponent::Floating(1), IslandComponent::Copper(fill.copper.vias[&via])]
+    );
+}
+
+/// Overlapping contained rectangles cannot consume the proof budget before the whole plane,
+/// even when the stable fill order puts that plane last. These overlaps have one graph root.
+#[test]
+fn one_covering_plane_is_not_defeated_by_redundant_islands() {
+    let mut reference = fill(vec![zone(200, L2, GND, plane(), vec![])], &[]);
+    let control = check(&reference);
+    assert_eq!(control.state, State::Covered);
+    assert!(!control.evidence_truncated);
+    assert_eq!(control.matching.len(), 1);
+    let root = reference.island_components[0].clone();
+    for i in 0..100 {
+        let x = 4_000_000 + i as i64 * 100_000;
+        // Every rectangle is wholly inside the existing plane, so the completed graph assigns
+        // the same root. Avoid recomputing quadratic joining merely to exercise this query.
+        reference.zones.push(zone(1000 + i as u128, L2, GND, rect([x, 5_900_000, x + 200_000, 6_100_000]), vec![]));
+        reference.island_components.push(root.clone());
+    }
+    assert_eq!(check(&reference), control);
+    reference.zones.rotate_left(1);
+    reference.island_components.rotate_left(1);
+    assert_eq!(check(&reference), control);
+}
+
+/// A fragmented but proved deficit can lose optional components without losing its verdict.
+/// Real proof exhaustion still returns no interim findings or passing geometry.
+#[test]
+fn output_and_proof_budget_exhaustion_are_explicit() {
+    let window = |i: usize| {
+        let x = i as i64 * 100_000 + 3_000_000;
+        zone(100 + i as u128, L2, GND, rect([x, 5_800_000, x + 50_000, 6_200_000]), vec![])
+    };
+    let mut fragments = fill((0..MAX_COMPONENTS + 1).map(window).collect(), &[]);
+    let solved = check(&fragments);
+    assert_eq!(solved.state, State::Uncovered);
+    assert!(solved.evidence_truncated);
+    assert_eq!(solved.matching.len(), MAX_COMPONENTS);
+    assert_eq!(solved.findings.len(), MAX_FINDINGS);
+    // Irrelevant material cannot spend either stage's expected-net budget or satisfy coverage.
+    fragments.zones.extend((0..100).map(|i| zone(1000 + i, L3, GND, plane(), vec![])));
+    assert_eq!(check(&fragments), solved);
+    let stopped = check(&fill((0..MAX_PROOF_BOOLEANS + 1).map(window).collect(), &[]));
+    assert_eq!(stopped.state, State::Incomplete);
+    assert!(stopped.findings.is_empty() && stopped.matching.is_empty());
+    assert!(!stopped.evidence_truncated);
+}
+
+/// Missing expected material and processed wrong-net witnesses survive optional budget
+/// exhaustion; a residual containing unchecked foreign material is not reported as empty copper.
+#[test]
+fn partial_foreign_attribution_never_labels_unchecked_material_a_void() {
+    let arm = |i: usize| {
+        let x = 4_000_000 + i as i64 * 100_000;
+        zone(100 + i as u128, L2, VCC, rect([x, 5_800_000, x + 50_000, 6_200_000]), vec![])
+    };
+    let control = check(&fill(vec![arm(0)], &[]));
+    assert_eq!(control.state, State::Uncovered);
+    assert!(control.findings.iter().any(|row| row.kind == FindingKind::NoZoneFill));
+    assert!(!control.evidence_truncated);
+    let report = check(&fill((0..MAX_EVIDENCE_BOOLEANS).map(arm).collect(), &[]));
+    assert_eq!(report.state, State::Uncovered);
+    assert!(report.evidence_truncated);
+    assert_eq!(report.findings[0], control.findings[0]);
+    assert_eq!(report.findings[1], control.findings[1]);
+    assert!(report.findings[1..].iter().all(|row| matches!(row.kind, FindingKind::WrongNet { .. })));
+}
+
+/// Neither a corrupt retained island nor missing completed provenance becomes a passing verdict.
+#[test]
+fn invalid_fill_geometry_and_missing_provenance_are_errors() {
+    let mut reference = fill(vec![zone(10, L2, GND, plane(), vec![])], &[]);
+    reference.island_components.clear();
+    assert!(analyze_cancellable(&reference, &track(), L2, GND, None).unwrap_err().contains("no completed graph component"));
+    let mut reference = fill(vec![zone(10, L2, GND, plane(), vec![])], &[]);
+    reference.zones[0].islands[0].region = Regions::default();
+    assert!(analyze_cancellable(&reference, &track(), L2, GND, None).unwrap_err().contains("has no bounds"));
+}
+
+/// Each visited foreign island samples cancellation before filtering, without spending the
+/// expected-net proof budget. Set the flag during iteration to test the formerly skipped path.
+#[test]
+fn foreign_island_scan_samples_cancellation_without_spending_proof_budget() {
+    let fill = fill(vec![zone(10, L2, VCC, plane(), vec![]), zone(11, L2, GND, plane(), vec![])], &[]);
+    let mut islands = on_layer(&fill, L2);
+    let foreign = islands.next().unwrap();
+    let expected = islands.next().unwrap();
+    let canceled = AtomicBool::new(false);
+    let mut budget = Budget::new(MAX_PROOF_BOOLEANS, Some(&canceled));
+    let (projected, report) = project(&track(), &budget, Method::ProjectedTrackCapsuleZoneFill).unwrap();
+    let candidates = std::iter::repeat_n(foreign, MAX_SCANNED_ISLANDS + 1).chain(std::iter::once(expected));
+    let (missing, witness) = prove(candidates, GND, &projected, report.projected_bounds_nm, &mut budget).map_err(Stop::message).unwrap();
+    assert!(missing.is_empty());
+    assert_eq!(witness.unwrap().zone, expected.zone);
+    assert_eq!(budget.remaining_candidates, MAX_SCANNED_ISLANDS - 1);
+
+    let mut seen = false;
+    let candidates = std::iter::from_fn(|| {
+        assert!(!seen, "the canceled scan must not visit a second island");
+        seen = true;
+        canceled.store(true, Ordering::Release);
+        Some(foreign)
+    });
+    let err = prove(candidates, GND, &projected, report.projected_bounds_nm, &mut budget).unwrap_err();
+    assert!(err.message().contains("canceled"));
+    assert_eq!(budget.remaining_candidates, MAX_SCANNED_ISLANDS - 1);
+}
+
+/// A pre-canceled query and a segment outside the authored track range return no coverage result.
+#[test]
+fn invalid_track_and_cancellation_are_errors() {
+    let fill = fill(Vec::new(), &[]);
+    let canceled = AtomicBool::new(true);
+    assert!(analyze_cancellable(&fill, &track(), L2, GND, Some(&canceled)).unwrap_err().contains("canceled"));
+    let mut outside = track();
+    outside.end.x_nm = crate::schematic::MAX_CENTER_NM + 1;
+    assert!(analyze_cancellable(&fill, &outside, L2, GND, None).unwrap_err().contains("bounded ends"));
+}

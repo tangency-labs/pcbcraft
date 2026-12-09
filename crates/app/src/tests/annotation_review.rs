@@ -277,3 +277,94 @@ fn annotate_current_sheet_names_every_sheet_of_a_shared_multi_unit_reference() {
     assert_eq!(changed, ["Main", "Second"], "Apply changed exactly the sheets the preview named");
     assert_eq!(after, [("Main".to_owned(), vec!["U1".to_owned()]), ("Second".to_owned(), vec!["U1".to_owned()])]);
 }
+
+/// Ordering, renumbering and per-sheet numbering options run through the shared preview command:
+/// editing sheet numbering text disables Annotate until Preview again, and Apply publishes all
+/// renames as one undo step.
+#[test]
+fn annotate_options_renumber_and_sheet_numbering_apply_as_one_undo_step() {
+    let (mut h, sheets) = fixture();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Renumber all unlocked part instances");
+    click(&mut h, "Sheet numbering");
+    let start_label = format!("Start number for {}", sheets.other);
+    let suffix_label = format!("Designator suffix for {}", sheets.other);
+    h.get_by_label(&start_label).click();
+    h.run();
+    h.get_by_label(&start_label).type_text("300");
+    h.run();
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    h.get_by_label("Settings changed. Preview again before annotating.");
+
+    h.get_by_label(&suffix_label).click();
+    h.run();
+    h.get_by_label(&suffix_label).type_text("B");
+    h.run();
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+
+    click(&mut h, "Preview again");
+    h.get_by_label(&format!("D? → D300B · {}", sheets.other));
+    assert!(!h.get_by_label("Annotate").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+
+    click(&mut h, "Annotate");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(references(&h), ["C1", "D300B", "R1", "R2"]);
+    click(&mut h, "Close");
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_same_content(&before, &h.state().session.snapshot().unwrap());
+}
+
+/// Invalid sheet starts and start collisions against reserved designators explain the problem
+/// and keep Annotate unavailable without modifying the project.
+#[test]
+fn annotate_invalid_start_and_start_collision_block_apply() {
+    let (mut h, sheets) = fixture();
+    let before = h.state().session.snapshot().unwrap();
+    open(&mut h);
+    click(&mut h, "Sheet numbering");
+    let start_label = format!("Start number for {}", sheets.shown);
+    h.get_by_label(&start_label).click();
+    h.run();
+    h.get_by_label(&start_label).type_text("0");
+    h.run();
+    click(&mut h, "Preview again");
+    h.get_by_label(&format!("Enter a positive whole-number start for {}.", sheets.shown));
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+
+    // Replacing 0 with 1 collides with kept R1 on the shown sheet while renumber is off.
+    h.get_by_label(&start_label).click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_label(&start_label).type_text("1");
+    h.run();
+    click(&mut h, "Preview again");
+    h.get_by_label(&format!("{}: the requested start would use R1, which is already reserved.", sheets.shown));
+    h.get_by_label("Fix the errors listed below before annotating.");
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// In a short host viewport, the bounded scrolling review keeps options, Annotate and Close
+/// reachable, and Close leaves the project untouched.
+#[test]
+fn annotate_short_viewport_keeps_controls_and_close_usable() {
+    let (mut h, _) = fixture();
+    h.set_size(egui::vec2(900.0, 350.0));
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let view = h.state().views.active.id();
+    h.state_mut().begin_annotation(view).unwrap();
+    h.run();
+    click(&mut h, "Renumber all unlocked part instances");
+    assert_eq!(h.get_by_label("Renumber all unlocked part instances").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, "Close");
+    assert!(h.query_by_label("Annotate Schematic").is_none());
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}

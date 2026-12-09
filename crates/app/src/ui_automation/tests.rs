@@ -6,6 +6,8 @@ use egui_kittest::{Harness, kittest::Queryable};
 mod native;
 #[cfg(target_os = "linux")]
 mod native_detached;
+#[cfg(not(target_arch = "wasm32"))]
+mod reference_cold;
 mod screenshot;
 mod window_size;
 
@@ -283,7 +285,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
     ("preferences", |h| {
         let app = h.state_mut();
-        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences));
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone()));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
@@ -1564,6 +1566,143 @@ fn named_browser_row_zooms_to_its_symbol() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// A selected straight track can be checked and located through named controls. Removing
+/// derived pours at the same revision disables the old finding and yields unavailable evidence.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
+    use pcbcraft_engine::{
+        ADD_TRACKS, REFILL_ZONES, UNFILL_ZONES,
+        board::{reference_check::CHECK, zones::SET_ZONE},
+        persistence::encode_documents,
+    };
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let inspected = h.state().session.inspect();
+    let board = inspected["project"]["boards"][0]["id"].clone();
+    let front = inspected["project"]["boards"][0]["zones"][0]["layer"].clone();
+    let net = inspected["project"]["boards"][0]["zones"][0]["net"].clone();
+    let setup = inspected["project"]["board"]["setup"].clone();
+    let back = setup["stackup"]["strata"].as_array().unwrap().last().unwrap()["layer"].clone();
+    let execute = |h: &mut Harness<'_, PcbApp>, id, mut params: Value| {
+        if !matches!(id, REFILL_ZONES | UNFILL_ZONES) {
+            params["expected_revision"] = json!(h.state().session.revision());
+        }
+        h.state_mut().session.execute(id, &params).unwrap()
+    };
+    // Shrink only the front zone; leave the back track clear of board edges and pads.
+    let zone = inspected["project"]["boards"][0]["zones"][0]["id"].clone();
+    let points = [[0, -4000000], [14000000, -4000000], [14000000, 6000000], [0, 6000000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    execute(&mut h, SET_ZONE, json!({"board":board,"zone":zone,"points":points}));
+    execute(
+        &mut h,
+        ADD_TRACKS,
+        json!({"board":board,"layer":back,"width_nm":250000,"points":[{"x_nm":-3000000,"y_nm":-2000000},{"x_nm":3000000,"y_nm":-2000000}]}),
+    );
+    execute(&mut h, REFILL_ZONES, json!({"board":board}));
+    let track: uuid::Uuid = serde_json::from_value(h.state().session.inspect()["project"]["boards"][0]["tracks"][0]["id"].clone()).unwrap();
+    let request = json!({"board":board,"track":track,"references":{"above":{"layer":front,"net":net}}});
+    let report = execute(&mut h, CHECK, request.clone());
+    assert!(report["reference_copper"].get("profile").is_none());
+    let geometry = &report["reference_copper"]["references"][0]["geometry"];
+    assert_eq!(geometry["state"], "uncovered", "{report}");
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().views.active.board.tracks.selected = [track].into();
+    h.state_mut().views.active.board.set_layer(front.as_str().unwrap(), false, Some(false));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:Reference copper");
+    click_handle(&mut h, "reference_copper:layer");
+    click_handle(&mut h, &format!("reference_copper:layer:{}", front.as_str().unwrap()));
+    click_handle(&mut h, "reference_copper:net");
+    click_handle(&mut h, &format!("reference_copper:net:{}", net.as_str().unwrap()));
+    click_handle(&mut h, "reference_copper:check");
+    let locate = format!("reference_copper:locate:{}:0", front.as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err() {
+        assert!(Instant::now() < deadline, "Reference result did not expose gap location");
+        tick(&mut h);
+        std::thread::yield_now();
+    }
+    click_handle(&mut h, &locate);
+    let state = h.state();
+    let target = state.views.active.board.target.unwrap();
+    let selection = Some(crate::board_reference_check::Selection::Track { id: track, layer: serde_json::from_value(back).unwrap() });
+    let region = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
+    assert_eq!(json!(region.layer), front);
+    assert!(!state.views.active.board.hidden_layers.contains(front.as_str().unwrap()));
+    assert!(region.bounds_nm[0] < region.bounds_nm[2]);
+    let camera = &state.views.active.camera;
+    assert!(camera.shows(crate::board_canvas::reference_range_rect(camera, egui::Rect::ZERO, region.bounds_nm)));
+    assert_eq!(state.views.active.board.tracks.selected, [track].into());
+
+    assert_eq!(json!(region.bounds_nm), geometry["findings"][0]["bounds_nm"]);
+    assert_eq!(state.session.revision(), revision);
+    assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before);
+    execute(&mut h, UNFILL_ZONES, json!({"board":board}));
+    let state = h.state();
+    assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    let unfilled = execute(&mut h, CHECK, request.clone());
+    assert_eq!(unfilled["reference_copper"]["references"][0]["status"], "unavailable");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Repair the authored zone, not the requirement or the track. The next named click
+    // reuses the visible layer/net selection instead of asking for input again.
+    let repaired =
+        [[-6000000, -4000000], [14000000, -4000000], [14000000, 6000000], [-6000000, 6000000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    execute(&mut h, SET_ZONE, json!({"board":board,"zone":zone,"points":repaired}));
+    execute(&mut h, REFILL_ZONES, json!({"board":board}));
+    h.run();
+    let result = execute(&mut h, CHECK, request);
+    assert_eq!(result["reference_copper"]["references"][0]["geometry"]["state"], "covered", "{result}");
+    click_handle(&mut h, "reference_copper:check");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().views.active.board.reference_check.pending() {
+        assert!(Instant::now() < deadline, "Reference repair check did not finish");
+        tick(&mut h);
+        std::thread::yield_now();
+    }
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    h.get_by_label("Manual comparison — no schematic rule checked.");
+    h.get_by_label("Zone fill only. Finished openings and return connections are not checked.");
+    h.get_by_label("Retained zone fill spans the whole projection.");
+    let group = &result["reference_copper"]["references"][0]["geometry"]["matching"][0];
+    let id = group["component"]["copper"].as_u64().unwrap_or_else(|| panic!("expected a copper group: {group}"));
+    let section = format!("reference_copper:matching:{}", front.as_str().unwrap());
+    let witness = format!("{section}:copper:{id}");
+    click_handle(&mut h, &section);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command(&mut h, "ui.at", json!({"window":0,"handle":witness})).is_err() {
+        assert!(Instant::now() < deadline, "Matching witness did not appear");
+        tick(&mut h);
+    }
+    h.get_by_label("Copper groups include modeled pad, track, via or arc copper.");
+    assert!(h.query_by_label("Zone-only groups have no modeled pad, track, via or arc copper.").is_none());
+    h.get_by_label("Finished connectivity is not verified.");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, &format!("Show copper group {id} overlap"));
+    click_handle(&mut h, &witness);
+    let state = h.state();
+    let marker = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
+    assert_eq!(marker.marker, crate::board_reference_check::Marker::MaterialWitness);
+    assert_eq!(json!(marker.bounds_nm), group["bounds_nm"]);
+    assert_eq!(json!(marker.zone), group["zone"]);
+    let board_view = state.session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(marker.frame_bounds_nm(board_view), marker.bounds_nm);
+    assert_eq!(state.views.active.board.tracks.selected, [track].into());
+    let before_unfill = encode_documents(state.session.snapshot().unwrap()).unwrap();
+    execute(&mut h, UNFILL_ZONES, json!({"board":board}));
+    let state = h.state();
+    assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
+    assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before_unfill);
+}
+
 /// Folding a Browser group only changes visibility, while its named child uses normal selection.
 #[test]
 fn named_browser_rows_follow_folding_and_select_the_same_symbol() {
@@ -1711,6 +1850,10 @@ fn named_canvas_menus_reach_symbol_and_router_actions() {
         h.run();
         let finish_track = format!("canvas_menu:{view}:route:Finish track");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":finish_track})).unwrap_err().contains("disabled"));
+        let next_section_menu = format!("canvas_menu:{view}:route:Place next section");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next_section_menu})).unwrap_err().contains("disabled"));
+        let next_section_button = format!("route:{view}:place_next_section");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next_section_button})).is_err());
         click_handle(&mut h, &format!("canvas_menu:{view}:route:Cancel"));
         assert!(!h.state().views.active.board.tracks.tool);
         assert_eq!(h.state().session.revision(), revision);
@@ -2517,6 +2660,35 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
 }
 
+/// The pin table's row menu opens from a named secondary click on a cell, and its named items
+/// insert a pin below and above the row and delete one, through named input only.
+#[test]
+fn named_pin_table_row_menu_inserts_and_deletes_pins() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_list");
+    let count = |h: &Harness<'_, PcbApp>| (0..8).find(|n| h.query_by_label(&format!("Pins: {n}")).is_some());
+    assert_eq!(count(&h), Some(2));
+    for (item, pins) in [("insert_below", 3), ("insert_above", 4), ("delete", 3)] {
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("library_pin_list:pin-0:menu:{item}")})).is_err(), "closed menu");
+        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"library_pin_list:pin-0:name"},"button":"right"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, &format!("library_pin_list:pin-0:menu:{item}"));
+        assert_eq!(count(&h), Some(pins), "after {item}");
+        if item != "delete" {
+            // An inserted pin's Number is being edited; Escape ends that edit only.
+            command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+            assert!(matches!(h.state().dialog, crate::Dialog::LibraryPinList(_)), "Escape ended the cell edit, not the dialog");
+        }
+    }
+}
+
 /// The pin table can be edited through named input only: a name cell, a type option, an added
 /// pin, a deleted pin and OK, applied as one library edit.
 #[test]
@@ -2959,6 +3131,112 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// Home's recovery entry and the startup recovery modal expose stable targets for listing,
+/// confirmation, discard, pagination and recovery without duplicate row handles.
+#[test]
+fn named_recovery_controls_list_discard_paginate_and_recover() {
+    use pcbcraft_engine::{Session, persistence::encode_documents};
+    use pcbcraft_storage::recovery::{EditJournal, new_entry_id};
+
+    let store = tempfile::tempdir().unwrap();
+    let make_entry = |name: &str| {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name": name})).unwrap();
+        let project = session.snapshot().unwrap();
+        let id = new_entry_id(&project);
+        drop(EditJournal::create(store.path(), &id, encode_documents(project).unwrap()).unwrap());
+        id
+    };
+    let wait_recovery = |h: &mut Harness<'_, PcbApp>| {
+        while h.state().recovery.busy() {
+            h.state_mut().recovery.wait_for_job();
+            h.run();
+        }
+    };
+
+    let first_id = make_entry("First recovered");
+    let second_id = make_entry("Second recovered");
+
+    let mut h = ready();
+    h.state_mut().session.close_project();
+    h.state_mut().show_home();
+    h.state_mut().recovery.set_test_dir(store.path().to_owned());
+    h.run();
+
+    let home_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"home:recovery"})).unwrap();
+    let names: Vec<_> = home_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    assert_eq!(names, vec!["home:recovery"]);
+
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::Recovery));
+    assert_eq!(inspected_dialog(&h), json!({"kind": "recovery", "title": "Recover unsaved work", "window": 0, "dismiss": "startup_recovery:keep"}));
+
+    let dialog_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"startup_recovery:"})).unwrap();
+    let dialog_names: Vec<_> = dialog_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    for expected in [
+        format!("startup_recovery:entry:{first_id}:recover"),
+        format!("startup_recovery:entry:{first_id}:discard"),
+        format!("startup_recovery:entry:{second_id}:recover"),
+        format!("startup_recovery:entry:{second_id}:discard"),
+        "startup_recovery:refresh".into(),
+        "startup_recovery:keep".into(),
+    ] {
+        assert!(dialog_names.contains(&expected.as_str()), "missing {expected} in {dialog_names:?}");
+    }
+
+    click_handle(&mut h, &format!("startup_recovery:entry:{second_id}:discard"));
+    assert_eq!(
+        inspected_dialog(&h),
+        json!({"kind": "recovery", "title": "Recover unsaved work", "window": 0, "dismiss": "startup_recovery:confirm_back"})
+    );
+    let confirm_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"startup_recovery:confirm_"})).unwrap();
+    let confirm_names: Vec<_> = confirm_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    assert!(confirm_names.contains(&"startup_recovery:confirm_discard"));
+    assert!(confirm_names.contains(&"startup_recovery:confirm_back"));
+
+    click_handle(&mut h, "startup_recovery:confirm_back");
+    assert!(store.path().join(format!("{second_id}.pc")).is_file());
+
+    click_handle(&mut h, &format!("startup_recovery:entry:{second_id}:discard"));
+    click_handle(&mut h, "startup_recovery:confirm_discard");
+    wait_recovery(&mut h);
+    assert!(!store.path().join(format!("{second_id}.pc")).exists());
+    assert!(store.path().join(format!("{first_id}.pc")).is_file());
+
+    click_handle(&mut h, "startup_recovery:keep");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().home);
+
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    click_handle(&mut h, &format!("startup_recovery:entry:{first_id}:recover"));
+    wait_recovery(&mut h);
+    assert!(!h.state().home);
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().session.project().unwrap().name, "First recovered");
+    assert!(h.state().files.dirty(&h.state().session));
+    assert!(store.path().join(format!("{first_id}.pc")).is_file());
+
+    h.state_mut().session.close_project();
+    h.state_mut().show_home();
+    h.run();
+    for index in 0..6 {
+        make_entry(&format!("Extra {index}"));
+    }
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:previous"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:next");
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:next"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:previous");
+    click_handle(&mut h, "startup_recovery:refresh");
+    wait_recovery(&mut h);
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:previous"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:keep");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
 /// Each pane's navigation bar is reachable by name: Zoom in steps that view's camera through a
 /// named click, and Zoom to selection reports disabled until the view has a selection.
 #[test]
@@ -3118,6 +3396,144 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
     assert_eq!(h.state().library_editors.active, Some(document));
     assert_eq!(h.state().library_editors.notice(), Some("Switched to the open symbol; its edits were kept."));
     assert_eq!(h.state().message, None);
+}
+
+/// The theme picker publishes a live target for its import button and each theme card. A named
+/// click on a built-in card changes the interface palette but not the canvas colours, Cancel
+/// puts the previous theme back, and Apply keeps a chosen one.
+#[test]
+fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
+    pcbcraft_chrome::theme::install_themes();
+    let mut h = ready();
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:theme"})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
+    for expected in ["preferences:theme_import", "preferences:theme:system", "preferences:theme:dark", "preferences:theme:light"] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    assert!(names.len() > 6, "built-in theme cards are published: {names:?}");
+    let plain = pcbcraft_chrome::Tokens::get();
+    let before = h.state().session.revision();
+
+    // A light-based and a dark-based built-in theme whose cards are in view.
+    let visible = |dark: bool| {
+        pcbcraft_chrome::theme::theme_files::builtin()
+            .iter()
+            .map(|theme| (theme.base.is_dark(), format!("preferences:theme:{}", theme.id)))
+            .find(|(base, handle)| *base == dark && names.contains(&handle.as_str()))
+            .map(|(_, handle)| handle)
+            .unwrap_or_else(|| panic!("a built-in card with dark={dark} is in view: {names:?}"))
+    };
+    let (card, dark_card) = (visible(false), visible(true));
+    let card = card.as_str();
+    click_handle(&mut h, card);
+    assert_eq!(format!("preferences:theme:{}", h.state().preferences.theme_id()), card);
+    assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Light);
+    let themed = pcbcraft_chrome::Tokens::get();
+    assert_ne!(themed.panel, plain.panel);
+    assert_eq!(themed.canvas, pcbcraft_chrome::Tokens::light().canvas, "the schematic keeps PCBCraft's light canvas");
+    let followed = pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), false);
+    assert!(!followed.dark);
+    assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *followed, "a light theme gets its own light board canvas");
+    click_handle(&mut h, "preferences:cancel");
+    assert_eq!(h.state().preferences.theme_id(), "dark");
+    assert_eq!(pcbcraft_chrome::Tokens::get(), plain);
+
+    // A dark-based built-in theme, kept with Apply.
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    click_handle(&mut h, &dark_card);
+    click_handle(&mut h, "preferences:apply");
+    click_handle(&mut h, "preferences:cancel");
+    assert_eq!(format!("preferences:theme:{}", h.state().preferences.theme_id()), dark_card);
+    assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Dark);
+    let nord = pcbcraft_chrome::Tokens::get();
+    assert_ne!(nord.panel, plain.panel);
+    assert_eq!(nord.canvas, plain.canvas);
+    assert_eq!(
+        *pcbcraft_chrome::canvas_scheme::active(),
+        *pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), true)
+    );
+    assert_eq!(h.state().session.revision(), before, "a theme is not a project edit");
+}
+
+/// A canvas colour scheme repaints the board canvas at once, whether chosen with
+/// `app.set_preferences` or with a named click on its card in Preferences › Appearance. Cancel
+/// puts the previous choice back, Follow returns to the interface's scheme, and none of it is a
+/// project edit.
+#[test]
+fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
+    use pcbcraft_chrome::canvas_scheme::{self, CanvasScheme};
+    let mut h = ready_board();
+    let scheme = |id: &str| canvas_scheme::find(id, &[]).unwrap().clone();
+    let (classic, realistic, dark) = (scheme("classic"), scheme("realistic"), scheme("dark"));
+    // Whether the frame paints `s`'s canvas background and not `other`'s. Copper lands are
+    // checked by `tests::board_colors::canvas_schemes_repaint_copper_lands`.
+    let shows = |h: &Harness<'_, PcbApp>, s: &CanvasScheme, other: &CanvasScheme| {
+        let painted = crate::tests::painted_colors(h.output());
+        painted.contains(&s.background) && !painted.contains(&other.background)
+    };
+    let revision = h.state().session.revision();
+    assert!(shows(&h, &classic, &realistic), "the board starts in the classic scheme");
+
+    command(&mut h, "app.set_preferences", json!({"canvas_scheme": "realistic"})).unwrap();
+    h.run();
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["preferences"]["canvas_scheme"], "realistic");
+    assert!(shows(&h, &realistic, &classic), "the board repaints in the realistic scheme");
+
+    // The scheme cards lead Appearance › Canvas, below the interface theme: scroll the page from
+    // beside the theme toolbar until they show.
+    let reveal = |h: &mut Harness<'_, PcbApp>, name: &str| {
+        if command(h, "ui.at", json!({"window":0,"handle":name})).is_ok() {
+            return;
+        }
+        let at = command(h, "ui.at", json!({"window":0,"handle":"preferences:theme_import"})).unwrap();
+        let (x, y) = (at["x"].as_f64().unwrap() - 200.0, at["y"].as_f64().unwrap());
+        for _ in 0..20 {
+            if command(h, "ui.at", json!({"window":0,"handle":name})).is_ok() {
+                return;
+            }
+            command(h, "ui.scroll", json!({"window":0,"target":{"x":x,"y":y},"delta_x":0,"delta_y":-120})).unwrap();
+            assert_eq!(finish(h)["state"], "completed");
+            h.run();
+        }
+        panic!("{name} never came into view");
+    };
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    reveal(&mut h, "preferences:canvas_scheme:dark");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:canvas_scheme"})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
+    for expected in [
+        "preferences:canvas_scheme_import",
+        "preferences:canvas_scheme:follow",
+        "preferences:canvas_scheme:classic",
+        "preferences:canvas_scheme:dark",
+    ] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    // The cards picture every scheme, so behind Preferences compare how often each background is
+    // painted: the board moves from one scheme's to the other's.
+    let count = |h: &Harness<'_, PcbApp>, color: egui::Color32| crate::tests::painted_colors(h.output()).iter().filter(|&&c| c == color).count();
+    let before = (count(&h, dark.background), count(&h, realistic.background));
+    click_handle(&mut h, "preferences:canvas_scheme:dark");
+    assert_eq!(h.state().preferences.canvas_scheme_id(), "dark");
+    assert_eq!(*canvas_scheme::active(), dark);
+    let after = (count(&h, dark.background), count(&h, realistic.background));
+    assert!(after.0 > before.0 && after.1 < before.1, "the board behind Preferences repaints at once: {before:?} -> {after:?}");
+    click_handle(&mut h, "preferences:cancel");
+    assert_eq!(h.state().preferences.canvas_scheme_id(), "realistic");
+    assert!(shows(&h, &realistic, &dark));
+
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    reveal(&mut h, "preferences:canvas_scheme:follow");
+    click_handle(&mut h, "preferences:canvas_scheme:follow");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.canvas_scheme, None);
+    assert!(shows(&h, &classic, &realistic), "Follow uses Classic with the dark interface");
+    assert_eq!(h.state().session.revision(), revision, "a colour scheme is not a project edit");
 }
 
 /// A package's 3D model row, the chooser's exact-revision rows and the alignment fields publish

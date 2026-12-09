@@ -20,4 +20,5 @@ serde_json = { workspace = true, features = ["raw_value"] }
 pcbcraft-storage = { workspace = true }
 
 [dev-dependencies]
+base64 = "=0.22.1"
 tempfile = "=3.27.0"

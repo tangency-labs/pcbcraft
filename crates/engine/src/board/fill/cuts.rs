@@ -274,18 +274,27 @@ fn union(regions: &[Regions]) -> Result<Regions, String> {
 /// Subtract accepted raw spokes from the gaps: final zone assembly still clips their
 /// contribution to stock and excludes foreign material. If reordering these Booleans
 /// fails, retry in the original order with clipped spokes.
+///
+/// Each candidate names the index of its pad in `bodies`. The second result counts, per
+/// pad, the spokes that reach the fill from that pad (see `reaches`); an index outside
+/// `bodies` is an error, never a silently uncounted spoke.
 pub(super) fn thermal_gaps(
     stock: Option<&Regions>,
     foreign: &Cuts,
     gaps: Vec<Regions>,
-    candidates: impl IntoIterator<Item = Result<Regions, String>>,
+    bodies: &[Regions],
+    candidates: impl IntoIterator<Item = (usize, Result<Regions, String>)>,
     canceled: Option<&AtomicBool>,
-) -> Result<Vec<Regions>, String> {
+) -> Result<(Vec<Regions>, Vec<usize>), String> {
     let gaps = Cuts::new(gaps);
     let mut spokes = Vec::new();
-    for candidate in candidates {
+    for (pad, candidate) in candidates {
         check_cancel(canceled)?;
-        spokes.push(candidate?);
+        let spoke = candidate?;
+        if pad >= bodies.len() {
+            return Err("A thermal spoke has no pad.".into());
+        }
+        spokes.push((pad, spoke));
     }
 
     let clip_spoke = |spoke: Regions| {
@@ -295,36 +304,67 @@ pub(super) fn thermal_gaps(
         };
         foreign.subtract(clipped, canceled)
     };
-    let calculate = |clip_first: bool| {
+    let calculate = |clip_first: bool| -> Result<(Vec<Regions>, Vec<usize>), String> {
         let mut connected = Vec::new();
-        for spoke in &spokes {
+        let mut reached = vec![0; bodies.len()];
+        for (pad, spoke) in &spokes {
             check_cancel(canceled)?;
+            let pad = *pad;
+            let body = &bodies[pad];
             if clip_first {
                 let clipped = clip_spoke(spoke.clone())?;
                 if !gaps.subtract(clipped.clone(), canceled)?.is_empty() {
+                    if reaches(&clipped, body, &gaps, canceled)? {
+                        reached[pad] += 1;
+                    }
                     connected.push(clipped);
                 }
             } else {
                 let outside_gaps = gaps.subtract(spoke.clone(), canceled)?;
                 if !outside_gaps.is_empty() && !clip_spoke(outside_gaps)?.is_empty() {
+                    let within_stock = match (stock, spoke.bounds_nm()) {
+                        (Some(stock), Some(bounds)) => stock.covers_box(bounds).map_err(|e| e.to_string())?,
+                        _ => true,
+                    };
+                    let clear_of_foreign = spoke.bounds_nm().is_none_or(|bounds| foreign.candidates(bounds).is_empty());
+                    let counts = if within_stock && clear_of_foreign {
+                        reaches(spoke, body, &gaps, canceled)?
+                    } else {
+                        reaches(&clip_spoke(spoke.clone())?, body, &gaps, canceled)?
+                    };
+                    if counts {
+                        reached[pad] += 1;
+                    }
                     connected.push(spoke.clone());
                 }
             }
         }
         let connected = Cuts::new(connected);
-        gaps.shapes
-            .iter()
-            .map(|gap| {
-                check_cancel(canceled)?;
-                connected.subtract(gap.clone(), canceled)
-            })
-            .collect::<Result<Vec<_>, String>>()
+        let mut shapes = Vec::with_capacity(gaps.shapes.len());
+        for gap in &gaps.shapes {
+            check_cancel(canceled)?;
+            shapes.push(connected.subtract(gap.clone(), canceled)?);
+        }
+        Ok((shapes, reached))
     };
     match calculate(false) {
-        Ok(shapes) => Ok(shapes),
+        Ok(result) => Ok(result),
         Err(first) => {
             check_cancel(canceled)?;
             calculate(true).map_err(|second| format!("{first}; original thermal clipping order: {second}"))
         }
     }
+}
+
+/// A spoke connects its pad only through one connected piece that touches the pad and
+/// also leaves every thermal gap. Foreign copper that severs the spoke inside the gap can
+/// leave an accepted stub outside it, but that stub does not count for the pad.
+pub(super) fn reaches(spoke: &Regions, body: &Regions, gaps: &Cuts, canceled: Option<&AtomicBool>) -> Result<bool, String> {
+    for piece in spoke.islands() {
+        check_cancel(canceled)?;
+        if !clip(&piece, body, Operation::Intersection)?.is_empty() && !gaps.subtract(piece, canceled)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

@@ -13,6 +13,12 @@ use pcbcraft_kicad::schematic::{Justify, Text, TextBox, VJustify};
 /// KiCad's stroke-font line pitch as a multiple of the letter height.
 const LINE_PITCH: f64 = 1.61;
 
+/// Whether [`notes`] keeps a text, or a text box's text, rather than leaving it out: it must be
+/// visible and turned by a quarter turn. Notes past a sheet's room are still counted as kept.
+pub(super) fn imported(text: &Text) -> bool {
+    !text.hidden && text.rotation_mdeg.rem_euclid(90_000) == 0
+}
+
 /// The notes, still without IDs, for a sheet's texts and text boxes, in file order: texts first,
 /// then boxes. At most `room` notes are returned; a line past them, or one reaching past the
 /// schematic area, is left out and counted. Once the room is used up, a text's lines are counted

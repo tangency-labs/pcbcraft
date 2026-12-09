@@ -306,7 +306,8 @@ fn prepared_operands_preserve_nested_material_and_transport() {
     let decoded = Regions::from_worker_bytes(&bytes).unwrap();
     assert_eq!(nested, decoded);
     area_is(&decoded.boolean(&void, Operation::Intersection).unwrap(), 4.);
-    assert!(!clone.display_mesh(5_000).unwrap().triangles.is_empty());
+    // The kernel mesher consumes the shared prepared body, which must stay usable.
+    assert!(!kernel::display_mesh(&clone, 5_000).unwrap().triangles.is_empty());
     assert_eq!(clone.worker_bytes().unwrap(), bytes);
 }
 
@@ -357,6 +358,49 @@ fn intersection_within_kernel_zone_tolerance_of_an_arc_end_reads_back_closed() {
     area_is(&copper, 600. - u / 1e12);
     let again = Regions::union_all(&[reread, rectangle(75 * MM, 95 * MM, MM, MM)]).unwrap();
     assert_eq!(again.region_count(), 2);
+}
+
+/// The profile-basis Boolean must not depend on the native kernel body retained when
+/// a 2 nm arc-end crossing was snapped during readback.
+#[test]
+fn zone_profile_fallback_ignores_readback_cache_history() {
+    let land =
+        Regions::rounded_core(&[[81_150_000, 98_525_000], [81_550_000, 98_525_000], [81_550_000, 99_075_000], [81_150_000, 99_075_000]], 500_002.)
+            .unwrap();
+    let track = Regions::rounded_core(&[[81_000_000, 99_150_000], [81_000_000, 111_720_000]], 550_002.).unwrap();
+    let mask = kernel::boolean(&land, &track, Operation::Union).unwrap();
+    let stock = rectangle(70 * MM, 90 * MM, 20 * MM, 30 * MM);
+    let warm = kernel::boolean(&stock, &mask, Operation::Difference).unwrap();
+    let cold_profile = |regions: &Regions| Regions { regions: regions.regions.clone(), assembled: regions.assembled, ..Regions::default() };
+    let cold = cold_profile(&warm);
+    assert!(warm.prepared.get().is_some());
+    assert!(cold.prepared.get().is_none());
+    let oblique = Regions::rounded_core(&[[81_450_000, 99_550_000], [81_730_000, 99_650_000]], 80_000.5).unwrap();
+    let horizontal = Regions::rounded_core(&[[81_450_000, 99_495_002], [81_730_000, 99_495_002]], 80_000.5).unwrap();
+    for op in [Operation::Difference, Operation::Intersection] {
+        // Direct kernel control proves the historical difference and the common profile fallback.
+        assert_ne!(kernel::boolean(&oblique, &warm, op).unwrap(), kernel::boolean(&oblique, &cold, op).unwrap());
+        assert_eq!(kernel::profile_boolean(&oblique, &warm, op).unwrap(), kernel::profile_boolean(&oblique, &cold, op).unwrap());
+        // Compare the first use of a cold profile and reuse of its profile cache.
+        let fresh = cold_profile(&warm);
+        let expected = horizontal.boolean_from_profiles(&fresh, op).unwrap();
+        assert!(fresh.prepared.get().is_some(), "the public overlay must exercise the fallback");
+        assert!(expected.prepared.get().is_none(), "a profile-basis result must not retain raw kernel output");
+        for operand in [&warm, &cold, &fresh] {
+            assert_eq!(horizontal.boolean_from_profiles(operand, op).unwrap(), expected);
+        }
+    }
+}
+
+/// Simple public profile clipping stays entirely on the analytic arrangement.
+#[test]
+fn zone_profile_overlay_leaves_operands_unprepared() {
+    let stock = rectangle(0, 0, 3 * MM, 3 * MM);
+    let cut = rectangle(2 * MM, 0, 2 * MM, MM);
+    let result = stock.boolean_from_profiles(&cut, Operation::Difference).unwrap();
+    area_is(&result, 8.);
+    assert!(stock.prepared.get().is_none());
+    assert!(cut.prepared.get().is_none());
 }
 
 /// A rectangular zone edge passing through the end-cap centres of foreign track clearances,
@@ -444,7 +488,7 @@ fn independently_enclosed_cuts_preserve_the_exact_material() {
     }
 
     // Force the kernel to consume the prepared face, not just the analytic profile.
-    let mesh = fast.display_mesh(5_000).unwrap();
+    let mesh = kernel::display_mesh(&fast, 5_000).unwrap();
     assert!(!mesh.triangles.is_empty());
     let area: f64 = mesh
         .triangles
@@ -633,4 +677,92 @@ fn worker_rejects_a_stale_kernel_pin() {
     let stale = serde_json::to_vec(&(version, "73bdb6cdd39efc3899fb54e7217289a630a89efe", regions)).unwrap();
     assert!(Regions::from_worker_bytes(&stale).is_err());
     assert_eq!(Regions::from_worker_bytes(&bytes).unwrap(), stock);
+}
+
+/// Sum of the absolute triangle areas of a display mesh, in mm².
+fn mesh_area_mm2(mesh: &DisplayMesh) -> f64 {
+    mesh.triangles
+        .iter()
+        .map(|indices| {
+            let [a, b, c] = indices.map(|i| mesh.vertices_nm[i as usize]);
+            ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.
+        })
+        .sum::<f64>()
+        / 1e12
+}
+
+/// A silkscreen stroke and a pad land with a drill are meshed without a kernel body: every
+/// triangle faces up, no vertex leaves the boundary, and no chord departs from it by more than
+/// the display tolerance, so the area falls short of the exact one by at most perimeter × chord.
+#[test]
+fn simple_strokes_and_drilled_lands_are_triangulated_directly() {
+    let chord = 500;
+    let stroke = Regions::rounded_core(&[[10 * MM, 20 * MM], [10_600_000, 20_300_000]], 75_000.).unwrap();
+    let land = Regions::circle([30 * MM, -4 * MM], 600_000)
+        .unwrap()
+        .boolean(&Regions::circle([30 * MM, -4 * MM], 300_000).unwrap(), Operation::Difference)
+        .unwrap();
+    for (shape, perimeter_mm) in [(&stroke, 2. * 0.670_820_393 + std::f64::consts::PI * 0.15), (&land, std::f64::consts::PI * 0.9)] {
+        let mesh = display::mesh(&shape.regions, chord).expect("triangulated directly");
+        assert!(!mesh.triangles.is_empty());
+        let exact = shape.area().unwrap().value_nm2 / 1e12;
+        let meshed = mesh_area_mm2(&mesh);
+        assert!((meshed - exact).abs() <= perimeter_mm * chord as f64 / 1e6, "{meshed} against {exact}");
+        for [a, b, c] in &mesh.triangles {
+            let [p, q, r] = [a, b, c].map(|&i| mesh.vertices_nm[i as usize]);
+            assert!((q[0] - p[0]) * (r[1] - p[1]) - (r[0] - p[0]) * (q[1] - p[1]) > 0., "triangles are counter-clockwise");
+        }
+        assert_eq!(mesh_area_mm2(&shape.display_mesh(chord).unwrap()), meshed, "display_mesh takes the direct path");
+    }
+    assert_eq!(land.contains([30 * MM, -4 * MM]).unwrap(), Some(false));
+    let cross = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let mesh = land.display_mesh(chord).unwrap();
+    for [a, b, c] in mesh.triangles {
+        let [a, b, c] = [a, b, c].map(|i| mesh.vertices_nm[i as usize]);
+        let p = [30e6, -4e6];
+        assert!([cross(a, b, p), cross(b, c, p), cross(c, a, p)].iter().any(|v| *v < 0.), "a display triangle covers the drill");
+    }
+}
+
+/// Separate regions that touch at a point are triangulated one by one, and a hole touching its
+/// own outline is welded to it at the touching point. Holes that cross cannot be proved by the
+/// direct triangulation and are left to the kernel's display mesher.
+#[test]
+fn touching_loops_are_welded_and_crossing_loops_fall_back_to_the_kernel() {
+    let square = rectangle(0, 0, 900_000, 900_000);
+    let circle = Regions::circle([1_150_000, 450_000], 500_000).unwrap();
+    let touching = Regions { regions: [square.regions.clone(), circle.regions.clone()].concat(), ..Regions::default() };
+    let direct = display::mesh(&touching.regions, 500).expect("each region alone is simple");
+    // Only the circle is approximated: it loses at most its perimeter times the chord tolerance.
+    area_is_within(mesh_area_mm2(&direct), 0.81 + std::f64::consts::PI * 0.0625, std::f64::consts::PI * 0.5 * 0.000_5);
+
+    let outline = rectangle(0, 0, 4 * MM, 4 * MM).regions[0].outer.clone();
+    let hole = |centre: [i64; 2]| oriented_loop(&Regions::circle(centre, MM).unwrap().regions[0].outer, false).unwrap().unwrap();
+    let mut notched = checked_assembled(vec![Region2 { outer: outline.clone(), holes: vec![hole([3_500_000, 2 * MM])] }]).unwrap();
+    notched.assembled = true;
+    let welded = display::mesh(&notched.regions, 500).expect("a hole touching its outline is welded");
+    area_is_within(mesh_area_mm2(&welded), 16. - std::f64::consts::PI * 0.25, std::f64::consts::PI * 0.000_5);
+    assert_eq!(mesh_area_mm2(&notched.display_mesh(500).unwrap()), mesh_area_mm2(&welded));
+
+    let crossing = vec![Region2 { outer: outline, holes: vec![hole([MM, 2 * MM]), hole([1_600_000, 2 * MM])] }];
+    assert!(display::mesh(&crossing, 500).is_none());
+}
+
+/// At a coarse chord, a small hole near its outline can flatten to points outside the flattened
+/// outline. The direct triangulation must refuse it rather than keep the hole as a speck of
+/// material, so the kernel's display mesher gets the region.
+#[test]
+fn a_hole_flattened_outside_its_outline_falls_back_to_the_kernel() {
+    // A 1 mm circle flattens to a diamond at a 1 mm chord. The point (0.6, 0.6) mm is inside
+    // the circle but outside the diamond.
+    let outline = Regions::circle([0, 0], 2 * MM).unwrap().regions[0].outer.clone();
+    let plain = vec![Region2 { outer: outline.clone(), holes: Vec::new() }];
+    assert!(display::mesh(&plain, 1_000_000).is_some(), "the outline alone is triangulated directly");
+    let hole = oriented_loop(&Regions::circle([600_000, 600_000], 100).unwrap().regions[0].outer, false).unwrap().unwrap();
+    let holed = vec![Region2 { outer: outline, holes: vec![hole] }];
+    assert!(display::mesh(&holed, 1_000_000).is_none());
+}
+
+fn area_is_within(value_mm2: f64, expected_mm2: f64, tolerance_mm2: f64) {
+    assert!((value_mm2 - expected_mm2).abs() <= tolerance_mm2, "{value_mm2} mm², expected {expected_mm2} mm²");
 }

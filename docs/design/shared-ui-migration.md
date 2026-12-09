@@ -100,7 +100,28 @@ unmodified font data, preserving portable glyph coverage for project names and
 metadata in headless tests as well as desktop/browser hosts.
 
 PCBcraft's theme facade synchronizes the shared dark/light state while retaining
-its existing schematic, board and material tokens. Control adapters migrate
+its existing schematic and material tokens. It also installs the look's
+built-in theme files (`solidcraft_look::themes::install`) before preferences are
+read, and Preferences › Appearance composes the kit's theme browser parts
+(`theme_toolbar`, `theme_import_button`, `theme_browser`, `theme_card`) in
+`crates/chrome/src/theme_picker.rs`. A chosen theme file is resolved by
+`solidcraft_ui_kit::theme_files` and set as the shared toolkit's custom palette
+(`solidcraft_theme::set_custom`), and PCBcraft's chrome tokens take its
+interface colours (`Tokens::themed`), including the workspace backdrop behind
+the panels and around a schematic sheet, which takes the theme's viewport colour
+(`Tokens::backdrop`). Selected table rows draw their text in an ink that reads on
+the theme's selection (`theme::row_ink`). The PCB canvas, footprint editor and
+board thumbnails draw with a PCBcraft canvas colour scheme
+(`crates/chrome/src/canvas_scheme.rs`), not `Tokens`: under **Follow interface
+theme** it is the scheme made for the theme in use (Nord's for Nord, for
+example, from `canvas_scheme_themes.rs`), else Classic or Light for the theme's
+dark or light base. Schematic, stackup material and icon colours, and the
+schematic sheet itself, stay PCBcraft's own for that base. Imported
+files go through `theme_files::parse` and `theme_files::add` and are saved in
+their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
+SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the
+Day/Night slots for System, theme options and overlays in the picker, theme
+filters, export, accent colours and colour-vision modes. Control adapters migrate
 inside that facade rather than putting toolkit-specific state in document
 models. Accessibility role/identity APIs and scroll fixtures follow egui 0.37;
 previously unnamed controls receive explicit accessible names.
@@ -219,6 +240,30 @@ close control. Naming, hierarchy, arrangement, file-location, clipboard, layer
 colour, library-editor and Assistant configuration dialogs inherit this host.
 Long bodies scroll within the viewport below the fixed title. Each caller
 retains its validation, focus, actions and document or connection lifecycle.
+
+### Moving dialogs
+
+Every dialog drawn through these chrome adapters can be moved by dragging its
+title bar (#1031). The title bar is the card's top `kit::header_height()` band,
+which each shared header fills. A press that starts on a header control, such as
+the close button, does not move the card, and fields and buttons in the body keep
+their own presses. The card stays inside the window, including after the window
+shrinks; a card larger than the window on one axis keeps the host's leading-edge
+placement there. The position is kept per dialog for the session and is not
+saved, so a reopened dialog returns where it was left.
+
+The pinned `ModalHost` anchors egui's modal area at the viewport centre and
+exposes neither the area nor a position, and the toolkit's movable `Window` is
+not modal. `crates/chrome/src/movable_modal.rs` therefore gives the host a
+frameless body that spans the viewport and draws the dialog's frame inside it at
+the dragged offset. Because the host's area always covers the viewport, its
+centred anchor resolves to the viewport origin and the card's position depends
+only on the card. The host keeps drawing the backdrop and owns focus, Escape and
+input shielding. A click outside the card is reported as a backdrop click. When
+the card's measured size changes, the pass is discarded so the card is redrawn
+at its settled position. Widgets keep their real screen positions, so
+`ui.handles` targets stay correct after a move. A position option on `ModalHost`
+upstream would let the adapter drop the full-viewport body.
 
 Ordinary command buttons and checkboxes use the shared toolkit through the
 chrome control adapter, including Assistant permissions/configuration, library

@@ -132,7 +132,7 @@ pub(super) fn pad_numbers(
 
 /// Original electronics inspection geometry reuses the shared selection ink.
 fn ring(painter: &Painter, center: egui::Pos2) {
-    painter.circle_stroke(center, 7., Stroke::new(2., pcbcraft_chrome::Tokens::get().accent));
+    painter.circle_stroke(center, 7., Stroke::new(2., pcbcraft_chrome::Tokens::plain().accent));
 }
 
 impl PcbApp {

@@ -254,6 +254,45 @@ fn matching_groups_and_via_protection_share_the_newest_header() {
     assert_eq!(save(&session), protected);
 }
 
+/// Solder mask entries (format 72) carry matching groups too. A board with both writes format
+/// 72 and round-trips both; the same board saved under format 71 still opens and saves as 72.
+/// Removing the last group keeps format 72 for the masks, and clearing the masks with a group
+/// present returns the board to format 71.
+#[test]
+fn matching_groups_and_solder_mask_entries_write_format_72() {
+    let (mut session, nets, _) = board_with_nets(2);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let unmasked = session.inspect()["project"]["board"]["setup"].clone();
+    let mut masked = unmasked.clone();
+    masked["stackup"]["front_solder_mask"] = json!({"thickness_nm":20_000,"dk_millionths":3_800_000});
+    let created = session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let grouped = save(&session);
+    assert!(board_text(&grouped).contains("pcbcraft-board/71"));
+
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":masked}));
+    let saved = save(&session);
+    let board: Value = serde_json::from_str(&board_text(&saved)).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/72");
+    assert_eq!(board["setup"]["stackup"]["front_solder_mask"]["thickness_nm"], 20_000);
+    assert_eq!(board["matching_groups"].as_array().map(Vec::len), Some(1));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.matching_groups.len(), 1);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    let mut earlier = saved.clone();
+    let path = test_board_path(&saved);
+    earlier.insert(path.clone(), board_text(&saved).replacen("pcbcraft-board/72", "pcbcraft-board/71", 1).into_bytes());
+    assert_eq!(encode_documents(decode_documents(&earlier).unwrap()).unwrap(), saved);
+
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":unmasked}));
+    assert_eq!(save(&session), grouped);
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":masked}));
+    let id = &created["matching_group"]["id"];
+    apply(&mut session, REMOVE, json!({"group":id}));
+    let ungrouped: Value = serde_json::from_str(&board_text(&save(&session))).unwrap();
+    assert_eq!(ungrouped["format"], "pcbcraft-board/72");
+    assert!(ungrouped.get("matching_groups").is_none());
+}
+
 /// Groups require their introduced board header, and the reader refuses malformed saved records.
 #[test]
 fn reader_refuses_groups_under_older_headers_and_malformed_records() {

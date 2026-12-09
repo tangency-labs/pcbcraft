@@ -127,6 +127,9 @@ pub struct Tool {
 pub struct Layer {
     pub name: String,
     pub role: LayerRole,
+    /// The X2 copper layer number (`L1` at the top) of a copper plot, so inner layers keep their
+    /// stackup position; `None` for every other layer.
+    pub copper: Option<u8>,
     pub marks: Vec<Mark>,
     pub tools: Vec<Tool>,
 }

@@ -203,13 +203,13 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
                 painter,
                 center,
                 camera.unit_step(),
-                if connected || incompatible { Tokens::get().error } else { Tokens::get().schematic_no_connect },
+                if connected || incompatible { Tokens::plain().error } else { Tokens::plain().schematic_no_connect },
             );
             let target = Attachment::Pin(pcbcraft_engine::no_connect::Target { part: symbol.component_id(), terminal: terminal.number().into() });
             if selected.no_connects.contains(&target) {
-                selection_outline(painter, center, camera.unit_step(), Tokens::get().accent);
+                selection_outline(painter, center, camera.unit_step(), Tokens::plain().accent);
             } else if highlighted.no_connects.contains(&target) {
-                selection_outline(painter, center, camera.unit_step(), Tokens::get().schematic_highlight);
+                selection_outline(painter, center, camera.unit_step(), Tokens::plain().schematic_highlight);
             }
             ui.interact(
                 Rect::from_center_size(center, vec2(12., 12.)),
@@ -226,11 +226,11 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
         if !rect.contains(center) {
             continue;
         }
-        cross(painter, center, camera.unit_step(), if conflict { Tokens::get().error } else { Tokens::get().schematic_no_connect });
+        cross(painter, center, camera.unit_step(), if conflict { Tokens::plain().error } else { Tokens::plain().schematic_no_connect });
         if selected.no_connects.contains(&Attachment::WireEnd(target.clone())) {
-            selection_outline(painter, center, camera.unit_step(), Tokens::get().accent);
+            selection_outline(painter, center, camera.unit_step(), Tokens::plain().accent);
         } else if highlighted.no_connects.contains(&Attachment::WireEnd(target.clone())) {
-            selection_outline(painter, center, camera.unit_step(), Tokens::get().schematic_highlight);
+            selection_outline(painter, center, camera.unit_step(), Tokens::plain().schematic_highlight);
         }
         ui.interact(Rect::from_center_size(center, vec2(20., 20.)), ui.scope_id().with(("no_connect_end", &target.junction)), egui::Sense::hover())
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "No connect wire end"));

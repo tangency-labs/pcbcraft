@@ -2172,6 +2172,8 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), shown.revision);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
+    assert!(h.state().session.next_undo_is_authored());
+    assert!(!h.state().session.available("edit.redo"));
 
     let app = h.state_mut();
     app.views.active.switch(Workspace::Schematic, &app.session);
@@ -2181,8 +2183,15 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
         assert!(!h.get_by_label(action).accesskit_node().is_disabled(), "{action}");
     }
     click(&mut h, "Remove marker");
-    let session = &h.state().session;
-    assert_eq!(session.project().unwrap().check_no_connects(session.revision()).total_markers, 0);
+    let marker_count = |app: &PcbApp| app.session.project().unwrap().check_no_connects(app.session.revision()).total_markers;
+    assert_eq!(marker_count(h.state()), 0);
+
+    // Undo must reach the original placement in exactly two steps: no refused PCB action
+    // may add a history entry between the real placement and removal.
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(marker_count(h.state()), 1, "first Undo reverses the schematic removal");
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(marker_count(h.state()), 0, "second Undo reverses the original placement");
 }
 
 /// Detached PCB tools use that host's input, cancel on focus loss, and commit through the shared
@@ -2805,4 +2814,91 @@ fn a_detached_dialog_blocks_the_main_navigation_bar() {
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     h.run();
     assert_eq!(h.state().views.view(root).unwrap().camera.zoom(), zoom);
+}
+
+/// Opening Chamfer Outline Corners from a detached PCB Layout window renders the dialog in that
+/// detached window rather than the main window, including when the main window displays a
+/// non-editor workspace such as Manufacturing or Libraries.
+#[test]
+fn chamfer_dialog_renders_in_detached_board_window() {
+    let (mut h, peer) = multi_window();
+    let outline_layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({
+            "layer": outline_layer,
+            "points": [
+                {"x_nm": 0, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 10_000_000},
+                {"x_nm": 0, "y_nm": 10_000_000}
+            ],
+            "closed": true,
+            "expected_revision": rev
+        }),
+    );
+    h.run();
+    let drawing_id = h.state().session.project().unwrap().boards().next().unwrap().drawings().last().unwrap().id;
+
+    // Open PCB Layout in a detached window (HostId(1)) while main stays on Schematic.
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    h.run_steps(4);
+    let child_view = h.state().views.hosts[&HostId(1)].focused;
+    let open_in_detached = |h: &mut Harness<'_, PcbApp>| {
+        let source = h.state().views.view(child_view).unwrap().control_input(&h.state().session).unwrap();
+        h.state_mut().begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing_id, corners: None });
+        h.run_steps(4);
+    };
+    open_in_detached(&mut h);
+
+    assert!(matches!(h.state().dialog, Dialog::OutlineCorners(_)));
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main window");
+    child_rect(&peer, "Chamfer Outline Corners");
+
+    // With the main window on 3D Render (non-main render_workspace/native.rs host chain), the
+    // dialog must still render exclusively in the detached board window.
+    h.state_mut().dialog = Dialog::None;
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run_steps(4);
+    open_in_detached(&mut h);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main 3D render host");
+    child_rect(&peer, "Chamfer Outline Corners");
+
+    // With the main window on Manufacturing, the dialog must still stay in the detached window.
+    h.state_mut().dialog = Dialog::None;
+    h.run_steps(2);
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run_steps(4);
+    open_in_detached(&mut h);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main manufacturing host");
+    child_rect(&peer, "Chamfer Outline Corners");
+
+    // With the main window on Libraries, the dialog must still stay in the detached window.
+    h.state_mut().dialog = Dialog::None;
+    h.run_steps(2);
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run_steps(4);
+    open_in_detached(&mut h);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main libraries host");
+    child_rect(&peer, "Chamfer Outline Corners");
 }

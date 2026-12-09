@@ -37,8 +37,9 @@ impl Routes {
             "via" => (2, 16_384),
             _ => return Err(Error::InvalidRecord("unknown routing record".into())),
         };
-        let index = self.items.len() + 1;
         self.counts[slot] += 1;
+        // Every record read counts, refused ones too, so each keeps its place in file order.
+        let index = self.counts.iter().sum::<usize>();
         if self.counts[slot] > limit {
             return Err(Error::TooLarge(format!("the board has more than {limit} {kind} records")));
         }

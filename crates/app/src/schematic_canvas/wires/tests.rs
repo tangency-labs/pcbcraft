@@ -271,20 +271,19 @@ fn assert_painted_width(h: &Harness<'_, PcbApp>, id: u64, route: &[Point], color
     );
 }
 
-/// A counterpart highlight gets the same contrasting underlay as a local selection. The ink keeps
-/// the highlight colour while the other pane keeps its accent-selected ink, so local selection
-/// still decides the colour when both states could apply to the same wire.
+/// Counterpart highlights outline the original ink while local selection uses its own outline.
 #[test]
-fn highlight_paints_the_contrasting_cue_with_its_own_ink() {
+fn highlight_outlines_the_original_wire_ink() {
     let mut h = split_harness(false);
     h.run();
     let route = routes(&h)[0].clone();
     right_click_in(&mut h, 0, grid(8, 3));
     let tokens = pcbcraft_chrome::Tokens::get();
-    let [(halo_width, halo_color), (ink_width, ink_color)] =
-        super::emphasis_strokes(tokens.schematic_highlight, pcbcraft_chrome::theme::SCHEMATIC_SYMBOL_STROKE);
-    assert_painted_width(&h, 1, &route, ink_color, ink_width);
-    assert_painted_width(&h, 1, &route, halo_color, halo_width);
+    let camera = &view(&h, 1).camera;
+    let width = super::active_outline_width(super::wire_width(camera, None));
+    assert_painted_width(&h, 1, &route, tokens.schematic_highlight, width);
+    let points: Vec<_> = route.iter().map(|point| camera.screen(*point, canvas(&h, 1))).collect();
+    assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
     assert_painted(&h, 0, &route[1..], tokens.accent);
 }
 
@@ -406,7 +405,9 @@ fn delayed_wire_actions_cannot_follow_focus_or_layout_changes() {
         let rect = canvas(&h, 1);
         let app = h.state();
         let camera = &app.views.active.camera;
-        let leg = super::leg_at(app.session.project().unwrap(), camera, rect, camera.screen(grid(8, 3), rect), app.session.revision()).unwrap();
+        let leg =
+            super::leg_at(app.session.project().unwrap(), camera, rect, camera.screen(grid(8, 3), rect), app.session.revision(), &Rc::default())
+                .unwrap();
         h.key_press(egui::Key::Escape);
         h.run();
         if collapse {
@@ -595,9 +596,8 @@ fn appearance_replay_shares_one_map_for_camera_and_drag_previews() {
     assert!(!Rc::ptr_eq(&changed, &committed));
 }
 
-/// The emphasis cue is a contrasting underlay wider than the ink, distinct from both the accent
-/// and the paper in either theme. It covers selected, hover/error and ordinary ink at the narrow
-/// and maximum screen-space widths.
+/// The fallback for ink matching its background and route previews retains a contrasting
+/// underlay in either theme, independently of the thin selection/highlight outlines.
 #[test]
 fn emphasis_cue_contrasts_with_paper_and_ink_in_both_themes() {
     let ctx = egui::Context::default();
@@ -620,11 +620,9 @@ fn emphasis_cue_contrasts_with_paper_and_ink_in_both_themes() {
     pcbcraft_chrome::theme::apply(&ctx, true);
 }
 
-/// A whole-wire selection paints both the accent ink and its wider contrasting underlay on the
-/// wire's route. The net color equals the accent and the drawn width is the maximum, so this is the
-/// pathological case where color and width alone cannot show that the wire is selected.
+/// Selection adds a thin border even at maximum nominal width, without a bright white band.
 #[test]
-fn selected_wire_paints_the_contrasting_cue_under_its_ink() {
+fn selected_wire_paints_a_thin_outline_without_a_bright_border() {
     let mut h = styled_harness();
     let wire = h.state().session.project().unwrap().wires()[0].id();
     let project = h.state().session.project().unwrap();
@@ -633,10 +631,52 @@ fn selected_wire_paints_the_contrasting_cue_under_its_ink() {
     h.state_mut().select(pcbcraft_engine::selection::Selection::one_wire(wire));
     h.run();
     let tokens = pcbcraft_chrome::Tokens::get();
-    let [(halo_width, halo_color), (ink_width, ink_color)] =
-        super::emphasis_strokes(tokens.accent, pcbcraft_engine::nets::MAX_WIDTH_CP as f32 / 100.0);
-    assert!(painted_stroke(&h, &points, ink_width, ink_color), "accent ink on the styled selected wire");
-    assert!(painted_stroke(&h, &points, halo_width, halo_color), "selection cue under the styled selected wire");
+    let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
+    assert!(painted_stroke(&h, &points, super::active_outline_width(width), tokens.accent));
+    assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
+}
+
+/// A 300% net width grows with the drawing in selected and ordinary states, rather than staying
+/// a fixed number of screen pixels. Navigation and selection leave saved project data unchanged.
+#[test]
+fn saved_wire_width_scales_with_zoom_and_selection_has_no_white_outline() {
+    let mut h = styled_harness_with(egui::Color32::from_rgb(40, 180, 110));
+    let project = h.state().session.project().unwrap();
+    let wire = project.wires()[0].id();
+    let target = project.net_class_target_for_endpoint(project.sheet_target(), project.wires()[0].endpoints()[0]).unwrap().unwrap();
+    let revision = h.state().session.revision();
+    let width_cp = 3 * pcbcraft_engine::nets::DEFAULT_WIDTH_CP;
+    h.state_mut()
+        .run(pcbcraft_engine::nets::SET_APPEARANCE, &json!({"target":target,"appearance":{"width_cp":width_cp},"expected_revision":revision}));
+    let before = h.state().session.inspect()["project"].clone();
+    for mode in ["plain", "whole wire", "one segment"] {
+        let selected = mode != "plain";
+        h.state_mut().select(if selected {
+            pcbcraft_engine::selection::Selection::one_wire(wire.clone())
+        } else {
+            pcbcraft_engine::selection::Selection::default()
+        });
+        if mode == "one segment" {
+            let project = h.state().session.project().unwrap();
+            let route = project.wire_path(&project.wires()[0]);
+            let at = Point { x_nm: (route[0].x_nm + route[1].x_nm) / 2, y_nm: (route[0].y_nm + route[1].y_nm) / 2 };
+            let leg = super::LegTarget::at_model(project, &wire, at, h.state().session.revision()).unwrap();
+            h.state_mut().views.active.schematic.selected_leg = Some(leg);
+        }
+        for zoom in [0.5, 1.0, 2.0] {
+            h.state_mut().views.active.camera.set_zoom(zoom);
+            h.run();
+            let project = h.state().session.project().unwrap();
+            let points: Vec<_> = project.wire_path(&project.wires()[0]).iter().map(|point| screen(&h, *point)).collect();
+            let tokens = pcbcraft_chrome::Tokens::get();
+            let ink = egui::Color32::from_rgb(40, 180, 110);
+            let width = f32::from(width_cp) / 100.0 * zoom;
+            assert!(painted_stroke(&h, &points, width, ink), "selected={selected}, zoom={zoom}, width={width}");
+            assert_eq!(painted_stroke(&h, &points, super::active_outline_width(width), tokens.accent), selected);
+            assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
+        }
+    }
+    assert_eq!(h.state().session.inspect()["project"], before);
 }
 
 /// Assert both the saved ink and its wider contrasting underlay were painted on the unselected
@@ -645,7 +685,8 @@ fn assert_matching_wire_has_cue(h: &Harness<'_, PcbApp>, color: egui::Color32, m
     let project = h.state().session.project().unwrap();
     let route = project.wire_path(&project.wires()[0]);
     let points: Vec<_> = route.iter().map(|point| screen(h, *point)).collect();
-    let [(halo_width, halo_color), (ink_width, ink_color)] = super::emphasis_strokes(color, pcbcraft_engine::nets::MAX_WIDTH_CP as f32 / 100.0);
+    let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
+    let [(halo_width, halo_color), (ink_width, ink_color)] = super::emphasis_strokes(color, width);
     assert!(painted_stroke(h, &points, ink_width, ink_color), "{mode}: matching ink on the unselected wire");
     assert!(painted_stroke(h, &points, halo_width, halo_color), "{mode}: contrasting cue under the unselected wire");
 }
@@ -700,7 +741,7 @@ fn wire_crossing_canvas_and_matching_custom_paper_keeps_a_cue() {
     assert_eq!(super::super::surface_at(project, midpoint, paper), paper.canvas);
     assert_eq!(super::super::surface_at(project, *to, paper), color);
     let points: Vec<_> = route.iter().map(|point| screen(&h, *point)).collect();
-    let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0;
+    let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
     assert!(painted_stroke(&h, &points, width, color));
     assert!(painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, egui::Color32::WHITE));
 }
@@ -744,4 +785,110 @@ fn shaded_and_custom_paper_matching_wires_keep_a_cue() {
     assert_eq!(custom_surface, egui::Color32::from_rgb(custom_rgb[0], custom_rgb[1], custom_rgb[2]), "the custom wire sits on paper");
     let h = styled_harness_with_paper(custom_surface, custom);
     assert_matching_wire_has_cue(&h, custom_surface, "custom paper");
+}
+
+/// A zoomed, wide wire can be selected and grabbed anywhere inside its visible ink. Empty space
+/// beyond both the stroke and minimum tolerance stays unselectable, as does an ordinary thin wire.
+#[test]
+fn zoomed_wire_picking_covers_saved_width_for_selection_and_drag() {
+    let mut h = styled_harness();
+    h.state_mut().views.active.camera.set_zoom(4.0);
+    h.run();
+    let app = h.state();
+    let project = app.session.project().unwrap();
+    let camera = &app.views.active.camera;
+    let rect = h.get_by_label("Schematic canvas").rect();
+    let wire = &project.wires()[0];
+    let path = project.wire_path(wire);
+    let a = camera.screen(path[0], rect);
+    let b = camera.screen(path[1], rect);
+    let midpoint = a + (b - a) * 0.5;
+    let normal = egui::vec2(-(b.y - a.y), b.x - a.x).normalized();
+    let appearances = Rc::new(project.wire_appearances().unwrap());
+    let pointer = midpoint + normal * 12.0;
+    assert_eq!(super::at(project, camera, rect, pointer, &appearances), Some(wire.id()));
+    assert_eq!(super::leg_at(project, camera, rect, pointer, app.session.revision(), &appearances).unwrap().wire, wire.id());
+    assert!(super::reshape_at(project, camera, rect, &wire.id(), pointer, camera.snap(pointer, rect), &appearances).is_some());
+    assert!(super::at(project, camera, rect, midpoint + normal * 18.0, &appearances).is_none());
+    assert!(super::at(project, camera, rect, pointer, &Rc::default()).is_none());
+}
+
+/// Default wires meet standard native pin leads at the same drawn width, while the selected
+/// outline retains its proportion at close-up zoom rather than shrinking to a fixed pixel cap.
+#[test]
+fn default_wire_matches_pin_stroke_and_outline_scales_at_close_zoom() {
+    let mut camera = super::Camera::default();
+    let pin = pcbcraft_engine::schematic::PinAppearance::default().graphics(grid(0, 0), "1", None).remove(0);
+    for zoom in [1.0, 4.0, 64.0] {
+        camera.set_zoom(zoom);
+        let pin_width = pin.stroke_nm as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        let wire_width = super::wire_width(&camera, None);
+        assert!((wire_width - pin_width).abs() < 0.001, "zoom={zoom}: wire={wire_width}, pin={pin_width}");
+        if zoom >= 4.0 {
+            assert!(super::active_outline_width(wire_width) >= wire_width * 1.5, "outline must remain proportional at zoom={zoom}");
+        }
+    }
+}
+
+/// A visible wire inside a symbol's broad body-selection box remains selectable; disabling
+/// wire selection intentionally falls back to the symbol. Selection never edits the document.
+#[test]
+fn wire_click_takes_precedence_over_a_symbol_body_box() {
+    let mut h = harness();
+    h.state_mut().parts.open = false;
+    h.state_mut().browser.open = false;
+    h.state_mut().properties_open = false;
+    h.state_mut().views.active.camera.set_zoom(4.0);
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":GRID_NM,"expected_revision":revision})).unwrap();
+    h.run();
+    let point = screen(&h, grid(0, 0));
+    let app = h.state();
+    let project = app.session.project().unwrap();
+    assert!(super::super::symbol_at(project, &app.views.active.camera, h.get_by_label("Schematic canvas").rect(), point).is_some());
+    assert!(
+        crate::no_connect::pin_at(
+            project,
+            &app.views.active.camera,
+            h.get_by_label("Schematic canvas").rect(),
+            point,
+            &app.views.active.schematic.selection
+        )
+        .is_none(),
+        "the fixture clicks wire ink away from pin inspection"
+    );
+    let wire = project.wires()[0].id();
+    assert_eq!(
+        super::at(project, &app.views.active.camera, h.get_by_label("Schematic canvas").rect(), point, &Rc::new(project.wire_appearances().unwrap())),
+        Some(wire.clone()),
+        "the fixture has visible wire ink inside the broad body box"
+    );
+    let before = app.session.inspect()["project"].clone();
+    h.hover_at(point);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+    assert_eq!(
+        h.state().views.active.schematic.selection.single_wire(),
+        Some(wire.as_str()),
+        "selection={:?}, tool={:?}",
+        h.state().views.active.schematic.selection,
+        h.state().views.active.schematic.tool
+    );
+    assert!(h.state().views.active.schematic.selection.symbols.is_empty());
+    assert_eq!(h.state().views.active.schematic.selected_leg.as_ref().unwrap().wire, wire);
+    right_click(&mut h, grid(0, 0), vec2(0.0, 0.0));
+    h.get_by_label("Delete Wire");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    h.state_mut().views.active.filters.wires = false;
+    h.run_steps(30);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+    assert!(h.state().views.active.schematic.selection.single_symbol().is_some());
+    assert_eq!(h.state().session.inspect()["project"], before);
 }

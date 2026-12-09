@@ -1018,7 +1018,8 @@ mod tests {
     fn assistant_window_actions_keep_the_conversation() -> Result<(), Box<dyn std::error::Error>> {
         let mut app = PcbApp::default().with_integrated_titlebar(true);
         app.session.apply("project.new", &json!({"name": "Assistant fixture"}))?;
-        let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        // Going through Home can need several preview frames before the editor settles.
+        let mut harness = Harness::builder().with_max_steps(16).with_size(egui::vec2(1280.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
         assert!(harness.query_by_label("Pop out Assistant").is_none());
 

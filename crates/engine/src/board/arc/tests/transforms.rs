@@ -464,15 +464,16 @@ fn move_items_and_transform_arcs_enforce_shorts_bounds_and_teardrops() {
         bridge.end = Point { x_nm: pad_b.center.x_nm, y_nm: pad_b.center.y_nm + 10_000_000 };
         s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&bridge))).unwrap();
         let rev = s.revision();
-        assert_invalid_params(
+        // Both refusals keep the invalid_params code and locate the moved arc as the edited copper.
+        for error in [
             s.execute(TRANSFORM_ARCS, &json!({"board": board, "expected_revision": rev, "arcs": [bridge.id], "dy_nm": -10_000_000})).unwrap_err(),
-            "would connect nets",
-        );
-        assert_invalid_params(
             s.apply(MOVE_ITEMS, &json!({"board": board, "items": {"arcs": [bridge.id]}, "dx_nm": 0, "dy_nm": -10_000_000, "expected_revision": rev}))
                 .unwrap_err(),
-            "would connect nets",
-        );
+        ] {
+            assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams, "{error:?}");
+            assert!(error.to_string().contains("would connect nets"), "{error}");
+            assert_eq!(error.details()["edited"], json!({"id": bridge.id, "kind": "arc_track"}), "{error:?}");
+        }
         assert_eq!(s.revision(), rev);
     }
 

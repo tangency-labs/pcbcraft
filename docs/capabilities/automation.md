@@ -28,10 +28,12 @@
 
 ## Implementation notes
 
-The engine's [object-query parser](../design/object-queries.md) provides bounded boolean
-syntax, text selectors and exact numeric property comparisons with byte-offset
-diagnostics. It is a Rust API only; query evaluation, object selection, paging,
-area predicates and search UI are not implemented by this parser.
+The engine's [object-query API](../design/object-queries.md) provides bounded boolean
+syntax and read-only filtering of straight tracks, circular arcs and through vias
+by kind, layer, or net on an explicitly addressed board snapshot. Parsing also
+accepts other selectors and exact numeric property comparisons; this evaluator
+does not apply them. The Rust API does not expose object selection, paging, area
+predicates or search UI.
 
 Native live MCP also provides [named UI targets and queued input](../automation/ui-automation.md)
 for demonstrations and interaction automation. Common chrome adapters and project

@@ -186,7 +186,7 @@ pub fn silkscreen_preview(ui: &mut Ui, paths: &[Vec<[f32; 2]>], pads: &[[f32; 4]
     let t = Tokens::get();
     crate::properties::section(ui, "Preview");
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 6.), Sense::hover());
-    ui.painter().rect_filled(rect, t.radius_md, t.board_canvas);
+    ui.painter().rect_filled(rect, t.radius_md, crate::canvas_scheme::active().background);
     let painter = ui.painter().with_clip_rect(rect.shrink(t.space_12));
     let scale = ((rect.width() - t.space_24) / 8.).min((rect.height() - t.space_24) / 5.);
     let origin = rect.center() + vec2(0., scale * 0.5);
@@ -197,7 +197,10 @@ pub fn silkscreen_preview(ui: &mut Ui, paths: &[Vec<[f32; 2]>], pads: &[[f32; 4]
         painter.rect_stroke(pad.expand(clearance_mm * scale), t.radius_sm, Stroke::new(0.8, t.text_dim), egui::StrokeKind::Inside);
     }
     for path in paths {
-        painter.add(egui::Shape::line(path.iter().copied().map(at).collect(), Stroke::new((stroke_mm * scale).max(0.5), t.board_silkscreen)));
+        painter.add(egui::Shape::line(
+            path.iter().copied().map(at).collect(),
+            Stroke::new((stroke_mm * scale).max(0.5), crate::canvas_scheme::active().silkscreen.front),
+        ));
     }
 }
 

@@ -661,10 +661,8 @@ impl crate::Session {
         if super::track::pad_edit_loses_contact(view, after, id, number) {
             return Err(CommandError::InvalidParams("the pad edit would disconnect existing copper".into()));
         }
-        if let Some((a, b)) = super::track::short_for_copper_edit(&next, &Default::default(), &[id.to_owned()].into_iter().collect())
-            .map_err(CommandError::InvalidParams)?
-        {
-            return Err(CommandError::InvalidParams(format!("the pad edit would connect nets {a} and {b}")));
+        if let Some(join) = super::track::short_for_pad_edit(&next, id, number).map_err(CommandError::InvalidParams)? {
+            return Err(join.refuse(|a, b| format!("the pad edit would connect nets {a} and {b}"), &Default::default()));
         }
         self.change(next)
     }

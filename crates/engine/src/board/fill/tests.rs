@@ -51,6 +51,48 @@ fn headless_refill_and_status_are_revision_checked_derived_results() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), native);
 }
 
+/// Read-only observations capture authority even without material. A ready observation retains
+/// its result, but cannot authorize publication after a repour or unfill at the same revision.
+#[test]
+fn fill_observation_captures_authority_and_stamps_completed_slots() {
+    let mut s = fixture(Connection::Solid, 0);
+    let target = view(&s).target;
+    let revision = s.revision();
+    let (pending_authority, pending) = view(&s).observe_zone_fill();
+    assert!(matches!(pending, FillObservation::Pending));
+    let job = s.prepare_zone_fill(target, false).unwrap();
+    assert!(s.fail_zone_fill(job.source(), "Worker could not load".into()));
+    let (failed_authority, failure) = view(&s).observe_zone_fill();
+    let FillObservation::Failed { stamp: failed_stamp, message } = failure else { panic!("Expected failed fill") };
+    assert_eq!(message, "Worker could not load");
+    assert!(Arc::ptr_eq(&pending_authority, &failed_authority));
+    assert!(view(&s).project().fill_source_current(target, &failed_authority, Some(&failed_stamp)));
+
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let (authority, ready) = view(&s).observe_zone_fill();
+    let FillObservation::Ready { stamp, fill } = ready else { panic!("Expected completed fill") };
+    assert!(Arc::ptr_eq(&fill, &view(&s).filled_zones().unwrap().unwrap()));
+    assert!(view(&s).project().fill_source_current(target, &authority, Some(&stamp)));
+    assert!(!view(&s).project().fill_source_current(target, &failed_authority, None));
+
+    let mut replacement = s.prepare_zone_fill(target, true).unwrap();
+    let (replacement_authority, pending) = view(&s).observe_zone_fill();
+    assert!(matches!(pending, FillObservation::Pending));
+    assert!(!view(&s).project().fill_source_current(target, &authority, None));
+    assert!(!view(&s).project().fill_source_current(target, &replacement_authority, Some(&stamp)));
+    assert!(replacement.step(1));
+    let (completed_authority, ready) = view(&s).observe_zone_fill();
+    assert!(matches!(ready, FillObservation::Ready { .. }));
+    assert!(Arc::ptr_eq(&replacement_authority, &completed_authority));
+
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    let (unfilled_authority, suppressed) = view(&s).observe_zone_fill();
+    assert!(matches!(suppressed, FillObservation::Suppressed));
+    assert!(!Arc::ptr_eq(&unfilled_authority, &completed_authority));
+    assert_eq!(s.revision(), revision);
+}
+
+/// v1 transport preserves existing material and connectivity without exporting implicit groups.
 #[test]
 fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     let s = fixture(Connection::Solid, 0);
@@ -60,6 +102,8 @@ fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     let response = super::worker::execute_reporting(&request, &mut |count| completed.push(count));
     assert_eq!(completed, vec![1]);
     let filled = job.accept_worker_response(&response).unwrap().unwrap();
+    assert!(!filled.zones[0].islands.is_empty());
+    assert_eq!(filled.island_component(0, 0), None);
     assert!(view(&s).ratsnest_with_copper(&filled.copper).unwrap().lines.len() < 3);
     let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
     wrong["source"] = json!("another immutable source");
@@ -706,7 +750,7 @@ fn incremental_checks_retain_the_fill_used_for_zone_diagnostics() {
 /// an unavailable fill; equal independently computed material may reuse the canonical winner.
 #[test]
 fn browser_checker_uses_only_canonical_same_slot_material() {
-    for failure in [false, true] {
+    for (failure, native_winner) in [(true, false), (false, false), (false, true)] {
         let s = fixture(Connection::Solid, 0);
         let target = view(&s).target;
         let mut fill_job = s.prepare_zone_fill(target, false).unwrap();
@@ -719,6 +763,11 @@ fn browser_checker_uses_only_canonical_same_slot_material() {
             assert!(s.fail_zone_fill(fill_job.source(), "Automatic fill worker failed".into()));
             assert!(view(&s).filled_zones().unwrap().is_err());
             None
+        } else if native_winner {
+            assert!(fill_job.step(1));
+            let fill = fill_job.take_result().unwrap().unwrap();
+            assert!((0..fill.zones[0].islands.len()).any(|index| matches!(fill.island_component(0, index), Some(IslandComponent::Copper(_)))));
+            Some(fill)
         } else {
             let request = fill_job.worker_request().unwrap();
             Some(fill_job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap())
@@ -972,7 +1021,12 @@ fn local_thermal_calculation_matches_the_whole_plane_boolean() {
         .collect();
     let expected = clip(&body, &Regions::union_all(&accepted).unwrap(), Operation::Union).unwrap();
     let mut keepouts = cuts::Cuts::new(foreign);
-    let remaining = cuts::thermal_gaps(Some(&stock), &keepouts, gaps, spokes.into_iter().map(Ok), None).unwrap();
+    // Spokes 0..3 and 4..6 belong to the pad at (5, 5) mm; spoke 3 belongs to the pad at (2.6, 5) mm.
+    let bodies = [rect(4_800_000, 4_800_000, 5_200_000, 5_200_000), rect(2_400_000, 4_800_000, 2_800_000, 5_200_000)];
+    let candidates = spokes.into_iter().zip([0, 0, 0, 1, 0, 0]).map(|(spoke, pad)| (pad, Ok(spoke)));
+    let (remaining, reached) = cuts::thermal_gaps(Some(&stock), &keepouts, gaps, &bodies, candidates, None).unwrap();
+    // West and north spokes leave the first gap; east ends inside it; the two extra spokes are blocked or severed by foreign copper.
+    assert_eq!(reached, vec![2, 1]);
     keepouts.shapes.extend(remaining);
     let found = Cuts::new(keepouts.shapes).subtract(stock, None).unwrap();
     for (a, b) in [(&expected, &found), (&found, &expected)] {
@@ -1064,6 +1118,15 @@ fn unconnected_island_removal_keeps_a_connected_island_of_the_same_size() {
     assert_eq!(kept.zones[0].islands.len(), 2);
     assert!(kept.zones[0].removed.is_empty());
     assert_eq!(kept.zones[0].islands.iter().filter(|island| island.contacts.is_empty()).count(), 1);
+    for (index, island) in kept.zones[0].islands.iter().enumerate() {
+        let component = kept.island_component(0, index);
+        if island.contacts.is_empty() {
+            assert_eq!(component, Some(IslandComponent::Floating(0)));
+        } else {
+            let Some(IslandComponent::Copper(id)) = component else { panic!("Expected canonical copper group") };
+            assert!(island.contacts.iter().all(|node| kept.members[id].contains(node)));
+        }
+    }
 
     let s = two_islands(true);
     let target = view(&s).target;
@@ -1071,6 +1134,8 @@ fn unconnected_island_removal_keeps_a_connected_island_of_the_same_size() {
     let zone = &filled.zones[0];
     assert_eq!(zone.islands.len(), 1);
     assert!(!zone.islands[0].contacts.is_empty());
+    assert!(matches!(filled.island_component(0, 0), Some(IslandComponent::Copper(_))));
+    assert_eq!(filled.island_component(0, 1), None, "removed islands have no component witness");
     let connected = zone.islands[0].region.bounds_nm().unwrap();
     assert!(connected[2] < 30_000_000.0, "{connected:?}");
     assert_eq!(zone.dropped, 1);
@@ -1274,4 +1339,84 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     let report = &stricter["design_check"];
     assert!(arc_zone_clearance(report), "{report:#}");
     assert_eq!(json!(job.take_report().unwrap()), *report);
+}
+
+/// Track segments that block the north and south spokes of the first same-net pad.
+fn thermal_spoke_blocks(s: &Session) -> (String, Point, [[Point; 2]; 2]) {
+    let (pad, [x0, y0, x1, y1]) = {
+        let v = view(s);
+        let geometry = BoardGeometry::new(v);
+        let pad = obstacles(v, &geometry).unwrap().into_iter().find(|o| o.pad && o.net == Some(v.zones()[0].net)).unwrap();
+        (pad.object.name.clone(), pad.object.contour.bounds())
+    };
+    let (cx, cy) = (((x0 + x1) / 2.) as i64, ((y0 + y1) / 2.) as i64);
+    // A 0.5 mm track 0.25 mm beyond the pad edge, so its 0.2 mm clearance covers the
+    // spoke's whole length outside the gap while the track itself stays clear of the pad.
+    let reach = ((y1 - y0) / 2.) as i64 + 500_000;
+    let blocks = [cy + reach, cy - reach].map(|y_nm| [cx - 500_000, cx + 500_000].map(|x_nm| Point { x_nm, y_nm }));
+    (pad, Point { x_nm: cx, y_nm: cy }, blocks)
+}
+
+/// Add a clearance obstacle on the thermal zone's layer through the production edit.
+fn block_thermal_spoke(s: &mut Session, points: [Point; 2]) {
+    let layer = copper_layers(s)[0];
+    s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":500_000,"points":points,"expected_revision":s.revision()})).unwrap();
+}
+
+/// Other-net copper hems in one same-net pad until only one spoke reaches the fill. The
+/// pad's copper still joins the zone, and the design check names it with both counts.
+#[test]
+fn a_pad_reached_by_one_spoke_is_reported_with_found_and_required_counts() {
+    use super::super::drc::Kind;
+    let mut s = fixture(Connection::Thermal, 0);
+    let (pad, at, [north, south]) = thermal_spoke_blocks(&s);
+    let thermal = |s: &Session| {
+        let v = view(s);
+        let report = v.check_design(v.effective_rules().values);
+        let found: Vec<_> = report.violations.into_iter().filter(|violation| violation.kind == Kind::ThermalSpokes).collect();
+        assert_eq!(report.counts.get(&Kind::ThermalSpokes).copied().unwrap_or(0), found.len());
+        let airwires = v.ratsnest_with_copper(&compute(v).unwrap().copper).unwrap().lines.len();
+        (found, airwires)
+    };
+
+    // The neighboring pad of the same part already blocks one spoke. Three remain, then
+    // two once the first track is added: both meet the minimum.
+    assert!(thermal(&s).0.is_empty());
+    block_thermal_spoke(&mut s, north);
+    let (found, airwires) = thermal(&s);
+    assert!(found.is_empty(), "{found:?}");
+
+    block_thermal_spoke(&mut s, south);
+    let (found, hemmed_airwires) = thermal(&s);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(&found[0].items[1..], std::slice::from_ref(&pad));
+    assert_eq!(found[0].message, format!("Pad {pad} reaches the zone with 1 of 2 required thermal spokes."));
+    assert_eq!(found[0].at, at);
+    assert_eq!(hemmed_airwires, airwires, "the single spoke still joins the pad");
+}
+
+#[test]
+fn a_pad_is_not_credited_when_its_only_spoke_lands_on_a_removed_island() {
+    use super::super::drc::Kind;
+    let mut s = fixture(Connection::Thermal, 0);
+    let (pad, _, blocks) = thermal_spoke_blocks(&s);
+    for points in blocks {
+        block_thermal_spoke(&mut s, points);
+    }
+    let v = view(&s);
+    let report = v.check_design(v.effective_rules().values);
+    assert!(report.violations.iter().any(|v| v.kind == Kind::ThermalSpokes && v.items.contains(&pad)));
+
+    // This minimum exceeds the fixture's entire outline area. Its one usable spoke
+    // used to get credit even though all zone copper, including its island, was removed.
+    let zone = v.zones()[0].id;
+    let options = Options { min_island_area_nm2: 5_000_000_000_000_000, ..v.zones()[0].options };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"options":options,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let fill = compute(v).unwrap();
+    assert!(fill.zones[0].islands.is_empty() && fill.zones[0].dropped > 0);
+    assert_eq!(v.ratsnest_with_copper(&fill.copper).unwrap().lines.len(), v.ratsnest().unwrap().lines.len());
+    let report = v.check_design(v.effective_rules().values);
+    assert!(report.violations.iter().any(|v| v.kind == Kind::ZoneDisconnected && v.items.contains(&pad)));
+    assert_eq!(report.counts.get(&Kind::ThermalSpokes).copied().unwrap_or(0), 0);
 }

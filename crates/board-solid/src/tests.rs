@@ -161,12 +161,9 @@ fn substrate_uses_finished_through_slot_dimensions() {
         );
         let project = kicad_import::board::import(kicad_import::import(schematic, "Slot mesh").unwrap(), &source).unwrap().project;
         let board = project.boards().next().unwrap();
-        let result = display_board(board, 10_000);
-        if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
-            assert_eq!(result.unwrap_err().code(), ErrorCode::KernelUnavailable);
-            continue;
-        }
-        let mesh = result.unwrap().0;
+        // An interior slot clear of other openings is triangulated directly, so even the
+        // kernel-free browser build shows it.
+        let mesh = display_board(board, 10_000).unwrap().0;
         assert_eq!(vertical_hits(&mesh, [8_200_000, 10_000_123]), [false; 2]);
         assert_eq!(vertical_hits(&mesh, [11_800_000, 10_000_123]), [false; 2]);
         assert_eq!(vertical_hits(&mesh, [10_000_123, 11_200_000]), [true; 2]);

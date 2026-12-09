@@ -1,6 +1,6 @@
 //! The findings one report lists: the longest prefix in report order whose estimated bytes fit
 //! the report budget. Findings past it are counted per rule, never refused.
-use super::{CaptureSource, CheckError, Finding, PadOccurrenceRef, Reference, RuleId, Subject, budget::Budget};
+use super::{CaptureSource, CheckError, ContactTerminal, Finding, PadOccurrenceRef, Reference, RuleId, Subject, budget::Budget};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BinaryHeap},
@@ -13,6 +13,7 @@ pub(super) enum SubjectKey<'a> {
     Pad { footprint: &'a Reference, number: &'a str, source: &'a CaptureSource },
     Terminal { part: &'a Reference, package: &'a str, terminal: &'a str, source: &'a CaptureSource },
     PackagePad { part: &'a Reference, package: &'a str, number: &'a str, source: &'a CaptureSource },
+    Contact { symbol: &'a Reference, unit: &'a str, at_nm: [i64; 2], terminals: &'a [ContactTerminal], source: &'a CaptureSource },
 }
 
 impl<'a> SubjectKey<'a> {
@@ -21,6 +22,7 @@ impl<'a> SubjectKey<'a> {
             Subject::Pad { footprint, number, source } => Self::Pad { footprint, number, source },
             Subject::Terminal { part, package, terminal, source } => Self::Terminal { part, package, terminal, source },
             Subject::PackagePad { part, package, number, source } => Self::PackagePad { part, package, number, source },
+            Subject::Contact { symbol, unit, at_nm, terminals, source } => Self::Contact { symbol, unit, at_nm: *at_nm, terminals, source },
         }
     }
 }

@@ -7,16 +7,21 @@
 //! not. Do-not-populate parts stay in the per-part BOM marked `DNP` and are left out of the grouped
 //! quantities and the placement file. The placement file lists the placed parts with a schematic
 //! owner that are populated and not `exclude_from_position_files`, in the generic
-//! `viewed_from_top` frame of [`super::origin::Frame::place`]. Assembly profiles are not applied.
+//! `viewed_from_top` frame of [`super::origin::Frame::place`]. When the request names an
+//! assembly profile the board adopts, each row instead carries that revision's bottom-side
+//! convention and centroid and rotation corrections, computed by the same function as
+//! [`super::assembly_profile::PREVIEW_ASSEMBLY_PROFILE`]'s affected rows.
 //!
 //! Every file is UTF-8 CSV with CRLF line ends, RFC 4180 quoting (only cells holding a comma,
 //! a double quote or a line break are quoted) and rows in natural reference order. A cell a
 //! spreadsheet would read as a formula gets a leading single quote (see [`cell`]).
 use super::{
     Footprint,
+    assembly_profile::AssemblyProfile,
     assignment::Assignment,
     fabrication::{Archive, Manifest, Output, file_part, mm},
-    origin::{BottomSide, Resolved},
+    origin::Resolved,
+    view::BoardView,
 };
 use crate::{CommandError, Project, Session, schematic::PartInstance};
 use serde_json::{Value, json};
@@ -52,7 +57,9 @@ pub(crate) fn stem(project: &str, variant: Option<&str>) -> String {
 impl Session {
     /// Generate the addressed board's BOM, grouped BOM and placement file without editing: for
     /// Base when `variant` is absent or null, else for that variant of the board. An unknown
-    /// variant or one with stale choices is refused.
+    /// variant or one with stale choices is refused. An `assembly_profile` UUID applies that
+    /// profile's revision adopted by the board to the placement rows; a profile the board has
+    /// not adopted is refused. Without it the placement rows are the generic ones.
     pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
         self.assembly(params).map(|(_, files)| files)
     }
@@ -69,16 +76,25 @@ impl Session {
         Ok(json!({"files": files, "origin": origin, "manifest": manifest}))
     }
 
+    /// Resolve the board, its placement origin, the build and the optional adopted profile, then
+    /// generate the three files from that one snapshot. Edits nothing.
     fn assembly(&self, params: &Value) -> Result<(Resolved, Vec<Output>), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let profile = match params.get("assembly_profile") {
+            Some(value) => {
+                let id = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+                Some(view.adopted_profile(id).map_err(CommandError::InvalidParams)?)
+            }
+            None => None,
+        };
         let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
         let project = view.project();
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
         let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
-        let files = Tables::new(project, variant)?.files(&stem, origin);
+        let files = Tables::new(project, variant)?.files(&stem, origin, profile);
         Ok((origin, files))
     }
 }
@@ -238,11 +254,12 @@ impl<'a> Tables<'a> {
         self.variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))
     }
 
-    fn files(&self, stem: &str, origin: Resolved) -> Vec<Output> {
+    /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
+    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Vec<Output> {
         vec![
             Output { name: format!("{stem}-BOM.csv"), contents: self.grid(false).csv() },
             Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid(true).csv() },
-            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin) },
+            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin, profile) },
         ]
     }
 
@@ -312,13 +329,15 @@ impl<'a> Tables<'a> {
         Grid { header, rows }
     }
 
-    /// Placed, populated parts measured from the origin in millimeters, X right and Y up.
-    fn placement(&self, origin: Resolved) -> String {
+    /// Placed, populated parts measured from the origin in millimeters, X right and Y up: the
+    /// generic `viewed_from_top` rows, or with `profile` its convention and corrections, exactly
+    /// as its adoption preview reports them.
+    fn placement(&self, origin: Resolved, profile: Option<&AssemblyProfile>) -> String {
         let frame = origin.frame();
         let header = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID".to_owned();
         let rows = self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files).filter_map(|part| {
             let footprint = self.placed.get(&part.ordinal)?;
-            let placed = frame.place(footprint.reference_point(), footprint.rotation, footprint.bottom, BottomSide::ViewedFromTop);
+            let placed = BoardView::profile_row(footprint, profile, frame);
             let side = if footprint.bottom { "bottom" } else { "top" };
             let row = [
                 part.reference().to_owned(),

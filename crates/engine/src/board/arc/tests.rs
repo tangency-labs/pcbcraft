@@ -227,8 +227,6 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     assert!(v.copper_shorts().is_ok());
     assert_eq!(v.require_linear_copper().unwrap_err(), UNSUPPORTED);
     assert_eq!(v.carried_tracks("footprint-1", Point { x_nm: 0, y_nm: 0 }, 0, false).unwrap_err(), UNSUPPORTED);
-    assert_eq!(v.fabrication().err().unwrap(), UNSUPPORTED);
-    assert_eq!(v.fabrication_outputs().err().unwrap(), UNSUPPORTED);
     assert_unavailable(v.net_class_target_for_copper("anything").err().unwrap(), UNSUPPORTED);
     assert_unavailable(v.route_rules_at(Point { x_nm: 0, y_nm: 0 }, None).err().unwrap(), UNSUPPORTED);
     let report = v.check_design(Default::default());

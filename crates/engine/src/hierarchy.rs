@@ -25,6 +25,9 @@ pub const EDIT_LABEL: &str = "schematic.edit_hierarchical_label";
 pub const DELETE_LABEL: &str = "schematic.delete_hierarchical_label";
 /// Limit interface size independently of wire and symbol limits.
 pub const MAX_LABELS: usize = 64;
+/// The smallest sheet symbol body, 8 × 6 grid units (10.16 × 7.62 mm). Child pins can only
+/// raise this minimum; authored sizes below it are grown to it.
+pub const MIN_SHEET_SYMBOL_SIZE: Point = Point { x_nm: 8 * schematic::GRID_NM, y_nm: 6 * schematic::GRID_NM };
 
 /// Electrical direction, also used to arrange parent pins. It does not change connectivity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,7 +369,7 @@ impl Project {
     /// pin; a box smaller than its authored size grows to it. Resizes also keep moved pins off the
     /// corners: see [`Self::sheet_symbol_resize_min`].
     pub fn sheet_symbol_min_size(&self, block: &SheetSymbol) -> Point {
-        let mut size = Point { x_nm: 8 * schematic::GRID_NM, y_nm: 6 * schematic::GRID_NM };
+        let mut size = MIN_SHEET_SYMBOL_SIZE;
         if let Some(child) = self.sheets.iter().find(|s| s.sheet_id == block.child) {
             for label in child.labels.iter() {
                 match label.parent_pin {

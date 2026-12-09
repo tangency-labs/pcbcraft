@@ -45,6 +45,33 @@ a stored `0.000001 F` (see [canonical quantities](../libraries/part-schema.md#ca
 accepts `select_unit` and `add_unit` actions. See the
 [multi-unit contract](../libraries/symbol-schema.md#multiple-schematic-units).
 
+`schematic.place_part` places the definition's first unit, or the one named by
+`unit`. To place more units of the new part in the same undo step, pass
+`units`: `"all"` for every unit in definition order, or a list of unit IDs in
+the order to place them. Don't pass `unit` with it. The first unit goes at
+`x_nm`/`y_nm`. The rest fill rows of `columns` cells (default 1, a single
+column) left to right, then downward. Each cell is sized from its units'
+bodies and pin ends, and `spacing_nm` sets the clear gap between cells
+(default 5.08 mm, four grid steps). Each unit is offset from the first by
+whole 1.27 mm grid steps, and `rotation` applies to every unit. An unknown unit, a repeated one, or a layout
+that would put a unit past the schematic coordinate bounds is refused, and
+nothing changes. A layout can still extend past the drawing frame, as a single
+placement can.
+
+The reply adds `placed_part`, with or without `inspect: false`:
+`{component, reference, units: [{unit, symbol, display_reference, x_nm, y_nm}]}`,
+one row per placed unit in placement order. `schematic.place_part` always
+creates a new part, so units left out of `units` stay unplaced. Add them later
+with `schematic.place_unit`, one unit per call.
+
+`display_reference` is display text, not an identity. For a part with one unit
+it equals `reference`, such as `R1`. For a multi-unit part it is the reference,
+a space and the unit ID in upper case, such as `U10 A` or `U10 PWR`, while
+`project.export_netlist` lists `U10`. Clients should match placed units on
+`reference` plus `unit`, or on `component_id` plus `unit`, which also survives
+re-annotation. Schematic inspection reports all three next to
+`display_reference` for each placed symbol.
+
 `schematic.complete_packages` requires `expected_revision`. Set `scope` to
 `"sheet"` (include the addressed `sheet` UUID when several sheets exist) or
 `"project"` to opt in; omission or `"none"` does nothing. Set `dry_run: true` to

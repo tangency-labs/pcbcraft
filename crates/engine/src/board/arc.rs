@@ -383,8 +383,8 @@ impl Session {
         arcs.sort_by_key(|a| a.id);
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).arcs = arcs.clone();
-        if let Some((a, b)) = super::track::short_for_copper_edit(&next, &selected, &BTreeSet::new()).map_err(CommandError::InvalidParams)? {
-            return Err(CommandError::InvalidParams(format!("This arc transform would connect nets {a} and {b}.")));
+        if let Some(join) = super::track::short_for_copper_edit(&next, &selected, &BTreeSet::new()).map_err(CommandError::InvalidParams)? {
+            return Err(join.refuse(|a, b| format!("This arc transform would connect nets {a} and {b}."), &Default::default()));
         }
         let before = &project.board.arcs;
         let changed = before != &arcs;

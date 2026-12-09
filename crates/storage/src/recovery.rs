@@ -27,6 +27,8 @@
 //! ordinary save path and never through this module.
 
 use crate::open_lock_file;
+pub mod offer;
+
 use pcbcraft_engine::{
     Project,
     edits::{CommittedEdit, EditObserver},

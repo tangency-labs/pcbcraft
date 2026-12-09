@@ -138,8 +138,9 @@ impl FillJob {
     }
 }
 
-/// Compare exact analytic profiles, zone reports and connectivity, not display tessellation.
-/// A losing checker's diagnostics can only be used with the winner if these all agree.
+/// Compare the exact profiles, zone reports and connectivity used by v1 diagnostics, not display
+/// tessellation or the native-only island partition. A losing checker's diagnostics can only be
+/// used with the winner if all compared material agrees.
 fn same_material(a: &Fill, b: &Fill) -> bool {
     a.board == b.board
         && a.copper == b.copper
@@ -296,5 +297,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     {
         return Err("Invalid fill worker copper membership.".into());
     }
-    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members })
+    // v1 carries canonical copper membership and direct contacts, not the retained-island
+    // partition. Do not infer groups from zone IDs, contact emptiness or wire order.
+    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components: Vec::new() })
 }

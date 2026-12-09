@@ -1755,3 +1755,109 @@ fn global_label_shapes_import_and_survive_reopen() {
     );
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 }
+
+/// Imports that worked before #1029 still give the same bytes. Each committed fixture, each
+/// committed board with the divider, and a small hierarchy are imported and packed, and the
+/// SHA-256 of each result ("refused" for a refusal) is compared with `fixture_digests.txt`,
+/// recorded from the code before #1029. Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
+/// that record instead; do so only on the code whose output is the reference.
+#[test]
+fn existing_fixtures_import_byte_identical() {
+    use sha2::{Digest, Sha256};
+    let fixture = |name: &str| std::fs::read_to_string(format!("{}/../kicad/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let digest = |result: Result<Imported, CommandError>| match result {
+        Ok(imported) => format!("{:x}", Sha256::digest(crate::persistence::encode_packed(imported.project).unwrap())),
+        Err(_) => "refused".to_owned(),
+    };
+    let mut found = Vec::new();
+    for name in [
+        "divider.kicad_sch",
+        "divider-kicad10.kicad_sch",
+        "exclusions-kicad10.kicad_sch",
+        "jumper-control.kicad_sch",
+        "jumper-kicad10.kicad_sch",
+        "notes-kicad10.kicad_sch",
+        "text-box-corners-kicad8.kicad_sch",
+    ] {
+        found.push(format!("{name} {}", digest(import(&fixture(name), "Fixture"))));
+    }
+    for name in ["board-text.kicad_pcb", "zone-keepout.kicad_pcb"] {
+        let paired = import(&fixture("divider.kicad_sch"), "Fixture").and_then(|schematic| board::import(schematic, &fixture(name)));
+        found.push(format!("divider.kicad_sch+{name} {}", digest(paired)));
+    }
+    // Two sheet symbols showing one child, so every sheet of a hierarchy goes through import.
+    let root = r#"(kicad_sch (uuid "50000000-0000-4000-8000-000000000000")
+        (sheet (uuid "50000000-0000-4000-8000-000000000001") (at 10 20) (size 25 25)
+          (property "Sheetname" "First") (property "Sheetfile" "child.kicad_sch"))
+        (sheet (uuid "50000000-0000-4000-8000-000000000002") (at 50 20) (size 25 25)
+          (property "Sheetname" "Second") (property "Sheetfile" "child.kicad_sch")))"#;
+    let child = r#"(kicad_sch (wire (pts (xy 20 30) (xy 40 30)))
+        (label "Signal" (at 20 30 0) (effects (font (size 1.27 1.27))))
+        (text "Note" (at 20 40 0) (effects (font (size 1.27 1.27)))))"#;
+    let occurrences = hierarchy::load("root.kicad_sch", |file, _| Ok((if file == "root.kicad_sch" { root } else { child }).to_owned()));
+    found.push(format!("hierarchy {}", digest(occurrences.and_then(|occurrences| hierarchy::import(&occurrences, "Fixture")))));
+    let found = found.join("\n") + "\n";
+    let record = concat!(env!("CARGO_MANIFEST_DIR"), "/src/kicad_import/fixture_digests.txt");
+    if std::env::var_os("PCBCRAFT_BLESS_IMPORT_DIGESTS").is_some() {
+        std::fs::write(record, &found).unwrap();
+        return;
+    }
+    let recorded = std::fs::read_to_string(record).unwrap_or_default();
+    assert_eq!(recorded, found, "record the reference with PCBCRAFT_BLESS_IMPORT_DIGESTS=1 on the code before #1029");
+}
+
+/// Each sheet of a hierarchy is checked even after one is refused, so one refusal names every
+/// sheet's reasons, each led by its file and instance path (#1029).
+#[test]
+fn every_refused_sheet_of_a_hierarchy_is_named_in_one_refusal() {
+    const ROOT: &str = "60000000-0000-4000-8000-000000000000";
+    const A: &str = "60000000-0000-4000-8000-000000000001";
+    const B: &str = "60000000-0000-4000-8000-000000000002";
+    let block = |id: &str, x: u32, file: &str| {
+        format!(r#"(sheet (uuid "{id}") (at {x} 20) (size 25 25) (property "Sheetname" "{file}") (property "Sheetfile" "{file}.kicad_sch"))"#)
+    };
+    let root = format!(r#"(kicad_sch (uuid "{ROOT}") {} {})"#, block(A, 10, "bus"), block(B, 50, "diagonal"));
+    let occurrences = hierarchy::load("root.kicad_sch", |file, _| match file {
+        "root.kicad_sch" => Ok(root.clone()),
+        "bus.kicad_sch" => Ok("(kicad_sch (bus (pts (xy 0 20) (xy 5 20))))".to_owned()),
+        "diagonal.kicad_sch" => Ok(format!("(kicad_sch {})", wire(&[(0.0, 0.0), (2.54, 2.54)]))),
+        _ => Err("missing sheet".into()),
+    })
+    .unwrap();
+    let message = match hierarchy::import(&occurrences, "Two sheets") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(message.starts_with(SCHEMATIC_REFUSED), "{message}");
+    assert!(message.contains(&format!("\n- bus.kicad_sch (/{ROOT}/{A}): it uses buses")), "{message}");
+    assert!(
+        message.contains(&format!("\n- diagonal.kicad_sch (/{ROOT}/{B}): a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal")),
+        "{message}"
+    );
+}
+
+/// Content the reader lost in one sheet doesn't hide another sheet's reasons: one refusal names
+/// both, each by its file and instance path (#1029).
+#[test]
+fn lost_content_and_other_sheet_reasons_are_named_together() {
+    const ROOT: &str = "61000000-0000-4000-8000-000000000000";
+    const A: &str = "61000000-0000-4000-8000-000000000001";
+    const B: &str = "61000000-0000-4000-8000-000000000002";
+    let block = |id: &str, x: u32, file: &str| {
+        format!(r#"(sheet (uuid "{id}") (at {x} 20) (size 25 25) (property "Sheetname" "{file}") (property "Sheetfile" "{file}.kicad_sch"))"#)
+    };
+    let root = format!(r#"(kicad_sch (uuid "{ROOT}") {} {})"#, block(A, 10, "lost"), block(B, 50, "bus"));
+    let occurrences = hierarchy::load("root.kicad_sch", |file, _| match file {
+        "root.kicad_sch" => Ok(root.clone()),
+        "lost.kicad_sch" => Ok("(kicad_sch (wire (pts (xy 0 20))))".to_owned()),
+        "bus.kicad_sch" => Ok("(kicad_sch (bus (pts (xy 0 20) (xy 5 20))))".to_owned()),
+        _ => Err("missing sheet".into()),
+    })
+    .unwrap();
+    let message = match hierarchy::import(&occurrences, "Lost and bus") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(message.contains(&format!("\n- lost.kicad_sch (/{ROOT}/{A}): wire without two points")), "{message}");
+    assert!(message.contains(&format!("\n- bus.kicad_sch (/{ROOT}/{B}): it uses buses")), "{message}");
+}
