@@ -4258,6 +4258,68 @@ mod timing_tests {
         assert_record_identity(&records);
     }
 
+    /// A live editor's `inspect_project` reads `board_view` the same way with timing on and off,
+    /// on the bridge and on the editor: each projection answers byte-identically, and an unknown
+    /// view is refused as invalid parameters in every mode.
+    #[test]
+    fn live_mcp_inspect_project_board_view_answers_the_same_timed_and_untimed() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+        let mut seed = pcbcraft_engine::Session::default();
+        seed.apply("project.new", &json!({"name":"Live Board View Timing","create_board":true})).unwrap();
+        seed.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":seed.revision()})).unwrap();
+        let component = seed.inspect()["project"]["components"][0]["id"].clone();
+        let definition = seed.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+        seed.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":seed.revision()}),
+        )
+        .unwrap();
+        seed.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":seed.revision()})).unwrap();
+        let project = seed.snapshot().unwrap();
+
+        let call = |id: u64, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"inspect_project","arguments":arguments}});
+        let transcript = vec![
+            call(1, json!({})),
+            call(2, json!({"board_view":"compatibility"})),
+            call(3, json!({"board_view":"boards"})),
+            call(4, json!({"board_view":"both"})),
+            call(5, json!({"board_view":"board"})),
+        ];
+
+        let untimed_output = run_live_mcp(Arc::clone(&project), &transcript, None, None);
+        let (mcp_sink, mcp_captured) = TimingSink::memory();
+        let timed_output = run_live_mcp(Arc::clone(&project), &transcript, Some(mcp_sink), None);
+        assert_eq!(timed_output, untimed_output, "inspect_project must answer byte-identically for every board_view");
+        let (editor_sink, editor_captured) = TimingSink::memory();
+        let editor_timed_output = run_live_mcp(project, &transcript, None, Some(editor_sink));
+        assert_eq!(editor_timed_output, untimed_output, "editor timing must not change inspect_project's replies");
+
+        let replies: Vec<Value> = std::str::from_utf8(&untimed_output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), transcript.len());
+        let content = |index: usize| &replies[index]["result"]["structuredContent"];
+        let footprints = content(0)["project"]["board"]["footprints"].clone();
+        assert_eq!(footprints.as_array().unwrap().len(), 1, "{}", replies[0]);
+        assert!(content(0)["project"]["boards"][0].get("footprints").is_none(), "{}", replies[0]);
+        assert!(content(2)["project"]["board"].get("footprints").is_none(), "{}", replies[2]);
+        assert_eq!(content(2)["project"]["boards"][0]["footprints"], footprints);
+        assert_eq!(content(3)["project"]["board"]["footprints"], footprints);
+        assert_eq!(content(3)["project"]["boards"][0]["footprints"], footprints);
+        assert_eq!(replies[4]["result"]["isError"], true, "{}", replies[4]);
+        assert_eq!(content(4)["error"]["code"], "invalid_params");
+
+        let records = mcp_captured.lock().unwrap().clone();
+        assert_eq!(records.len(), transcript.len());
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record.session, SessionKind::Live);
+            assert_eq!(record.ok, index != 4, "{record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+        }
+        for record in editor_captured.lock().unwrap().iter() {
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+        }
+    }
+
     /// Direct loopback requests to `LiveControl` (without `_timing: true`) write one
     /// `SessionKind::LiveEditor` record when editor timing is enabled, and write nothing / omit
     /// `_timing` when timing is off.

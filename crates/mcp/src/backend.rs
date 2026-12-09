@@ -848,8 +848,14 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
             }
         }
         "project.inspect" => {
+            let dispatch_start = Instant::now();
+            let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
+                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message));
+            timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+            let projection = projection?;
+
             let started = Instant::now();
-            let result = Ok(session.inspect());
+            let result = Ok(session.inspect_projected(projection));
             timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
             result
         }

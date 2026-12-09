@@ -183,6 +183,63 @@ fn headless_conditional_catalog_requests_answer_the_same_timed_and_untimed() {
     }
 }
 
+/// A project whose board has one placed footprint, so each `board_view` answers differently.
+fn placed_footprint_project() -> Arc<Project> {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let component = setup.inspect()["project"]["components"][0]["id"].clone();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+    setup
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    setup.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    setup.snapshot().unwrap()
+}
+
+/// `inspect_project` reads `board_view` the same way with timing on and off: each projection
+/// answers byte-identically, and an unknown view is refused as invalid parameters in both modes.
+#[test]
+fn headless_inspect_project_board_view_answers_the_same_timed_and_untimed() {
+    let project = placed_footprint_project();
+    let call =
+        |id: u64, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"inspect_project","arguments":arguments}});
+    let transcript = vec![
+        call(1, json!({})),
+        call(2, json!({"board_view":"compatibility"})),
+        call(3, json!({"board_view":"boards"})),
+        call(4, json!({"board_view":"both"})),
+        call(5, json!({"board_view":"board"})),
+    ];
+    let untimed = run_session(Arc::clone(&project), &transcript, None);
+    let (sink, captured) = TimingSink::memory();
+    let timed = run_session(project, &transcript, Some(sink));
+    assert_eq!(timed, untimed, "inspect_project must answer byte-identically for every board_view");
+
+    let replies: Vec<Value> = std::str::from_utf8(&untimed).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let content = |index: usize| &replies[index]["result"]["structuredContent"];
+    assert_eq!(content(0)["project"]["board"]["footprints"].as_array().unwrap().len(), 1, "{}", replies[0]);
+    assert!(content(0)["project"]["boards"][0].get("footprints").is_none());
+    assert!(content(2)["project"]["board"].get("footprints").is_none(), "{}", replies[2]);
+    assert_eq!(content(2)["project"]["boards"][0]["footprints"], content(0)["project"]["board"]["footprints"]);
+    assert_eq!(content(3)["project"]["board"]["footprints"], content(0)["project"]["board"]["footprints"]);
+    assert_eq!(content(3)["project"]["boards"][0]["footprints"], content(0)["project"]["board"]["footprints"]);
+    assert_eq!(replies[4]["result"]["isError"], true, "{}", replies[4]);
+    assert_eq!(content(4)["error"]["code"], "invalid_params");
+
+    let records = captured.lock().unwrap().clone();
+    assert_eq!(records.len(), transcript.len());
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record.ok, index != 4, "{record:?}");
+        assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+    }
+}
+
 /// Each call of a batch gets its own record with the same identity fields.
 #[test]
 fn batch_records_carry_version_run_id_and_start_times() {
