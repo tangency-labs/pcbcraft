@@ -465,7 +465,8 @@ impl Tokens {
         d.schematic_unresolved = themed.schematic_unresolved;
         d.catalog_symbol = themed.catalog_symbol;
         let surfaces = [themed.canvas, themed.schematic_paper];
-        d.accent = legible_on(themed.accent, &surfaces, 3.0);
+        // Selected symbol artwork draws in the accent over the body fill as well.
+        d.accent = legible_on(themed.accent, &[themed.canvas, themed.schematic_paper, themed.symbol_body], 3.0);
         // Body text sits on the paper; around it, on a saturated backdrop such as SolidCraft 95's
         // teal, neither black nor white reaches 4.5:1, so the backdrop gets the 3:1 floor.
         d.text = legible_on(themed.text, &[themed.schematic_paper], 4.5);
@@ -576,7 +577,8 @@ impl Tokens {
         self.schematic_no_connect = legible_on(theme.axis_z, &surfaces, 3.0);
         // A highlight is a mark, not text: 3:1, which SolidCraft 95's teal and white both allow.
         self.schematic_highlight = legible_on(theme.warning, &surfaces, 3.0);
-        self.schematic_unresolved = legible_on(theme.error, &[paper], 3.0);
+        // Unresolved references are drawn on the canvas (Uniform) or the paper (Shaded).
+        self.schematic_unresolved = legible_on(theme.error, &surfaces, 3.0);
         self.catalog_symbol = legible_on(theme.accent, &[theme.field, theme.panel], 3.0);
         self
     }
@@ -854,7 +856,9 @@ mod tests {
                 }
             }
             assert!(contrast(t.canvas_ink, t.symbol_body) >= 3.0, "{id}: ink on the symbol body");
-            assert!(contrast(t.schematic_unresolved, t.schematic_paper) >= 3.0, "{id}: unresolved reference");
+            for surface in [t.canvas, t.schematic_paper] {
+                assert!(contrast(t.schematic_unresolved, surface) >= 3.0, "{id}: unresolved reference on {surface:?}");
+            }
             for surface in [t.canvas, t.schematic_paper] {
                 let distance = [(t.symbol_body.r(), surface.r()), (t.symbol_body.g(), surface.g()), (t.symbol_body.b(), surface.b())]
                     .iter()
@@ -887,7 +891,7 @@ mod tests {
     }
 
     /// Under every theme the drawing palette's accent, text and error inks read on its canvas
-    /// and paper (body text at 4.5:1 on the paper, 3:1 around it), its board colours stay PCBcraft's, and without a theme it is the plain palette.
+    /// and paper (body text at 4.5:1 on the paper, 3:1 around it), the accent also on the symbol body, its board colours stay PCBcraft's, and without a theme it is the plain palette.
     #[test]
     fn the_drawing_palette_reads_on_the_themed_canvas() {
         install_themes();
@@ -901,11 +905,28 @@ mod tests {
                     assert!(contrast(ink, surface) >= ratio, "{}: {name} {ink:?} on {surface:?}", theme.id);
                 }
             }
+            assert!(contrast(d.accent, d.symbol_body) >= 3.0, "{}: selected artwork on the symbol body", theme.id);
             assert_eq!(d.canvas, Tokens::get().canvas, "{}", theme.id);
             assert_eq!(d.board_canvas, Tokens::plain().board_canvas, "{}", theme.id);
         }
         apply(&ctx, false);
         assert_eq!(Tokens::drawing(), Tokens::light());
+    }
+
+    /// A mid-grey accent that reads on a white canvas and light paper but not on the derived
+    /// symbol body is darkened until selected symbol artwork reads on the body too.
+    #[test]
+    fn the_drawing_accent_reads_on_the_symbol_body() {
+        let mut themed = Tokens::light();
+        themed.canvas = Color32::WHITE;
+        themed.schematic_paper = Color32::from_rgb(0xf0, 0xf0, 0xf0);
+        themed.symbol_body = Color32::from_rgb(0xc0, 0xc0, 0xc0);
+        themed.accent = Color32::from_rgb(0x80, 0x80, 0x80);
+        assert!(contrast(themed.accent, themed.symbol_body) < 3.0, "the case needs an accent that fails on the body");
+        let d = Tokens::drawing_palette(false, &themed);
+        for surface in [themed.canvas, themed.schematic_paper, themed.symbol_body] {
+            assert!(contrast(d.accent, surface) >= 3.0, "accent {:?} on {surface:?}", d.accent);
+        }
     }
 
     /// A theme's icon palette reaches the shared icon renderer and PCBcraft's own icon roles,

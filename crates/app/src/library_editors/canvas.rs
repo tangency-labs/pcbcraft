@@ -1636,7 +1636,8 @@ fn paint(
         Primitive::Artwork { artwork } => {
             let ink = match artwork.purpose {
                 GraphicPurpose::Silkscreen => t.board_ink,
-                GraphicPurpose::Fabrication => t.text_dim,
+                // Footprint artwork sits on the board canvas, so it keeps the board palette's ink.
+                GraphicPurpose::Fabrication => Tokens::plain().text_dim,
                 GraphicPurpose::Courtyard => t.icon_active_2,
             };
             crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, t.board_canvas);
