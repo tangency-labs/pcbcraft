@@ -359,6 +359,18 @@ pub fn heading(ui: &mut Ui, title: &str, description: &str) {
     }
 }
 
+/// A small heading for a group of rows inside a [`section`], in the toolkit's dim caption style.
+/// Hidden while searching, where matching rows show on their own. The toolkit has headings for
+/// pages and sections but none for a group within a section.
+pub fn subheading(ui: &mut Ui, title: &str) {
+    if with_search(ui, |search| !search.query.is_empty()) {
+        return;
+    }
+    let t = Tokens::get();
+    ui.add_space(t.space_8);
+    ui.label(RichText::new(title).font(fonts::semibold(t.font_label)).color(t.form_dim));
+}
+
 /// A titled group of rows under a rule. While searching it shows only when its title, its page
 /// or one of its rows matches, and a title match shows every row in it.
 pub fn section(ui: &mut Ui, title: &str, mut add: impl FnMut(&mut Ui)) {

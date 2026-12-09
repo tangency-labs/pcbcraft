@@ -1809,7 +1809,7 @@ fn layer_color(view: BoardView<'_>, appearance: &Appearance, layer: &str) -> egu
     Uuid::try_parse(layer)
         .ok()
         .and_then(|id| view.setup()?.layers().iter().find(|record| record.id == id))
-        .map_or_else(|| pcbcraft_chrome::Tokens::get().board_ink, |record| appearance.color(view, record))
+        .map_or_else(|| pcbcraft_chrome::canvas_scheme::active().text, |record| appearance.color(view, record))
 }
 
 /// Find the parts of a screen-space circle sweep inside the stroke-expanded viewport.
@@ -2021,7 +2021,8 @@ pub(super) fn paint(
                     &painter,
                     [camera.screen(*a, rect), camera.screen(*b, rect)],
                     width_px(camera, rect, committed.width_nm),
-                    pcbcraft_chrome::Tokens::plain().text_dim,
+                    // Sent but not yet drawn by the engine: a muted label colour, as before schemes.
+                    pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.6),
                     false,
                     true,
                 );
@@ -2066,7 +2067,7 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
     let dragged = state.displayed_drag_paths();
     let (paths, moved_vias) = state.displacements();
     let (tracks, vias) = (view.tracks(), view.vias());
-    let color = pcbcraft_chrome::Tokens::get().route_collision;
+    let color = pcbcraft_chrome::canvas_scheme::active().collision;
     for id in collisions.iter().filter_map(|address| Uuid::try_parse(address).ok()) {
         if let Ok(index) = tracks.binary_search_by_key(&id, |track| track.id) {
             let track = &tracks[index];
@@ -2531,12 +2532,12 @@ mod tests {
         pcbcraft_chrome::install(&ctx);
         let path = [egui::pos2(10.0, 10.0), egui::pos2(40.0, 10.0), egui::pos2(70.0, 10.0), egui::pos2(100.0, 40.0), egui::pos2(140.0, 40.0)];
         let layers = segment_layers("top", &changes, path.len());
-        let color = pcbcraft_chrome::Tokens::get().board_front;
+        let color = pcbcraft_chrome::canvas_scheme::active().copper_front;
         let full_track = pcbcraft_chrome::board::copper_emphasis(color, Some(true));
         let dim_track = full_track.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
-        let full_via = pcbcraft_chrome::Tokens::get().accent.gamma_multiply(0.6);
+        let full_via = pcbcraft_chrome::canvas_scheme::active().route_preview.gamma_multiply(0.6);
         let dim_via = full_via.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
-        let full_clearance = pcbcraft_chrome::Tokens::get().board_ink.gamma_multiply(0.19);
+        let full_clearance = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
         let dim_clearance = full_clearance.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
 
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {

@@ -3433,7 +3433,9 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     let themed = pcbcraft_chrome::Tokens::get();
     assert_ne!(themed.panel, plain.panel);
     assert_eq!(themed.canvas, pcbcraft_chrome::Tokens::light().canvas, "the schematic keeps PCBCraft's light canvas");
-    assert_eq!(themed.board_front, pcbcraft_chrome::Tokens::light().board_front, "layer colours stay");
+    let followed = pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), false);
+    assert!(!followed.dark);
+    assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *followed, "a light theme gets its own light board canvas");
     click_handle(&mut h, "preferences:cancel");
     assert_eq!(h.state().preferences.theme_id(), "dark");
     assert_eq!(pcbcraft_chrome::Tokens::get(), plain);
@@ -3448,8 +3450,90 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Dark);
     let nord = pcbcraft_chrome::Tokens::get();
     assert_ne!(nord.panel, plain.panel);
-    assert_eq!((nord.canvas, nord.board_canvas), (plain.canvas, plain.board_canvas));
+    assert_eq!(nord.canvas, plain.canvas);
+    assert_eq!(
+        *pcbcraft_chrome::canvas_scheme::active(),
+        *pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), true)
+    );
     assert_eq!(h.state().session.revision(), before, "a theme is not a project edit");
+}
+
+/// A canvas colour scheme repaints the board canvas at once, whether chosen with
+/// `app.set_preferences` or with a named click on its card in Preferences › Appearance. Cancel
+/// puts the previous choice back, Follow returns to the interface's scheme, and none of it is a
+/// project edit.
+#[test]
+fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
+    use pcbcraft_chrome::canvas_scheme::{self, CanvasScheme};
+    let mut h = ready_board();
+    let scheme = |id: &str| canvas_scheme::find(id, &[]).unwrap().clone();
+    let (classic, realistic, dark) = (scheme("classic"), scheme("realistic"), scheme("dark"));
+    // Whether the frame paints `s`'s canvas background and not `other`'s. Copper lands are
+    // checked by `tests::board_colors::canvas_schemes_repaint_copper_lands`.
+    let shows = |h: &Harness<'_, PcbApp>, s: &CanvasScheme, other: &CanvasScheme| {
+        let painted = crate::tests::painted_colors(h.output());
+        painted.contains(&s.background) && !painted.contains(&other.background)
+    };
+    let revision = h.state().session.revision();
+    assert!(shows(&h, &classic, &realistic), "the board starts in the classic scheme");
+
+    command(&mut h, "app.set_preferences", json!({"canvas_scheme": "realistic"})).unwrap();
+    h.run();
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["preferences"]["canvas_scheme"], "realistic");
+    assert!(shows(&h, &realistic, &classic), "the board repaints in the realistic scheme");
+
+    // The scheme cards lead Appearance › Canvas, below the interface theme: scroll the page from
+    // beside the theme toolbar until they show.
+    let reveal = |h: &mut Harness<'_, PcbApp>, name: &str| {
+        if command(h, "ui.at", json!({"window":0,"handle":name})).is_ok() {
+            return;
+        }
+        let at = command(h, "ui.at", json!({"window":0,"handle":"preferences:theme_import"})).unwrap();
+        let (x, y) = (at["x"].as_f64().unwrap() - 200.0, at["y"].as_f64().unwrap());
+        for _ in 0..20 {
+            if command(h, "ui.at", json!({"window":0,"handle":name})).is_ok() {
+                return;
+            }
+            command(h, "ui.scroll", json!({"window":0,"target":{"x":x,"y":y},"delta_x":0,"delta_y":-120})).unwrap();
+            assert_eq!(finish(h)["state"], "completed");
+            h.run();
+        }
+        panic!("{name} never came into view");
+    };
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    reveal(&mut h, "preferences:canvas_scheme:dark");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:canvas_scheme"})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
+    for expected in [
+        "preferences:canvas_scheme_import",
+        "preferences:canvas_scheme:follow",
+        "preferences:canvas_scheme:classic",
+        "preferences:canvas_scheme:dark",
+    ] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    // The cards picture every scheme, so behind Preferences compare how often each background is
+    // painted: the board moves from one scheme's to the other's.
+    let count = |h: &Harness<'_, PcbApp>, color: egui::Color32| crate::tests::painted_colors(h.output()).iter().filter(|&&c| c == color).count();
+    let before = (count(&h, dark.background), count(&h, realistic.background));
+    click_handle(&mut h, "preferences:canvas_scheme:dark");
+    assert_eq!(h.state().preferences.canvas_scheme_id(), "dark");
+    assert_eq!(*canvas_scheme::active(), dark);
+    let after = (count(&h, dark.background), count(&h, realistic.background));
+    assert!(after.0 > before.0 && after.1 < before.1, "the board behind Preferences repaints at once: {before:?} -> {after:?}");
+    click_handle(&mut h, "preferences:cancel");
+    assert_eq!(h.state().preferences.canvas_scheme_id(), "realistic");
+    assert!(shows(&h, &realistic, &dark));
+
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    reveal(&mut h, "preferences:canvas_scheme:follow");
+    click_handle(&mut h, "preferences:canvas_scheme:follow");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.canvas_scheme, None);
+    assert!(shows(&h, &classic, &realistic), "Follow uses Classic with the dark interface");
+    assert_eq!(h.state().session.revision(), revision, "a colour scheme is not a project edit");
 }
 
 /// A package's 3D model row, the chooser's exact-revision rows and the alignment fields publish

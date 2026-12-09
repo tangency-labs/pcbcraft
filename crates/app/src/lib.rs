@@ -40,6 +40,7 @@ mod board_voltage_drop;
 mod board_workspace;
 mod board_zones;
 mod canvas_camera;
+mod canvas_scheme_files;
 mod clipboard;
 #[cfg(not(target_arch = "wasm32"))]
 mod command_search;
@@ -580,6 +581,8 @@ pub struct PcbApp {
     applied: Option<(bool, Option<pcbcraft_chrome::theme::ThemeFile>, f32)>,
     /// The theme file picker Preferences › Appearance opened, until it reports.
     theme_import: theme_import::ThemeImport,
+    /// The colour scheme file dialog Preferences › Appearance opened, until it reports.
+    canvas_scheme_files: canvas_scheme_files::SchemeFiles,
     /// Smoothed frame-rate state and bounded frame-time history for the bottom-right HUD.
     frame_rate: pcbcraft_chrome::frame_rate::FrameRate,
     /// Previous frame's total CPU time (UI and rendering, excluding vsync) in milliseconds, read
@@ -3235,6 +3238,9 @@ impl PcbApp {
                 if std::mem::take(&mut window.import_theme) {
                     self.start_theme_import(ctx, window.session());
                 }
+                if let Some(request) = window.scheme_file.take() {
+                    self.start_canvas_scheme_file(ctx, window.session(), request);
+                }
                 match outcome {
                     preferences::Outcome::Open => self.dialog = Dialog::Preferences(window),
                     preferences::Outcome::Closed => {
@@ -3296,10 +3302,11 @@ impl PcbApp {
         }
     }
 
-    /// Apply the panel style, palette and zoom when they change, and take a finished theme file
-    /// import into the preferences.
+    /// Apply the panel style, palette, canvas colour scheme and zoom when they change, and take a
+    /// finished theme or colour scheme file into the preferences.
     fn sync_style(&mut self, ctx: &egui::Context) {
         self.poll_theme_import();
+        self.poll_canvas_scheme_file();
         self.preferences.panel_style.publish(ctx);
         let dark = self.preferences.is_dark(ctx.system_theme());
         let file = self.preferences.active_theme_file();
@@ -3313,6 +3320,56 @@ impl PcbApp {
             theme::apply_theme(ctx, dark, file);
             ctx.set_zoom_factor(zoom);
             self.applied = Some((dark, file.cloned(), zoom));
+        }
+        // Following resolves to the interface theme's scheme or the base's; `apply` changes
+        // nothing when the same scheme is already in use.
+        pcbcraft_chrome::canvas_scheme::apply(Some(self.preferences.resolved_canvas_scheme(dark)));
+    }
+
+    /// Open the colour scheme import or export dialog the Preferences window `session` asked for;
+    /// one at a time. An export captures the scheme in use now.
+    fn start_canvas_scheme_file(&mut self, ctx: &egui::Context, session: u64, request: preferences::SchemeFile) {
+        let export = (request == preferences::SchemeFile::Export).then(|| {
+            let scheme = self.preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark());
+            (canvas_scheme_files::file_name(&scheme.name), pcbcraft_chrome::canvas_scheme::export(scheme))
+        });
+        if let Err(e) = self.canvas_scheme_files.start(ctx, session, export) {
+            self.message = Some(format!("Color scheme: {e}"));
+        }
+    }
+
+    /// Take a finished colour scheme file dialog's result. A picked file is read and used while the
+    /// Preferences window that asked for it is open, including while it waits behind the Add Agent
+    /// dialog it opened, where Cancel can undo the choice; after that
+    /// window closed it is only kept with the saved schemes, and refused if it would replace the
+    /// scheme in use or the one an open Preferences window's Cancel puts back. A file accepted
+    /// while a Preferences window is open survives its Cancel. A file that does not read is
+    /// refused with the reason and changes nothing; a cancelled dialog changes nothing.
+    fn poll_canvas_scheme_file(&mut self) {
+        let Some((origin, done)) = self.canvas_scheme_files.poll() else { return };
+        match done {
+            Ok(canvas_scheme_files::Outcome::Imported(text)) => {
+                let imported = match self.dialog.preferences_window() {
+                    Some(window) => {
+                        let imported = if window.session() == origin {
+                            self.preferences.import_canvas_scheme(&text)
+                        } else {
+                            self.preferences.keep_canvas_scheme_file_besides(&text, window.kept_canvas_scheme())
+                        };
+                        // Cancel in the open window keeps the file and undoes only later edits.
+                        if let Ok(id) = &imported {
+                            window.keep_scheme_for_cancel(&self.preferences, id);
+                        }
+                        imported
+                    }
+                    None => self.preferences.keep_canvas_scheme_file(&text),
+                };
+                if let Err(e) = imported {
+                    self.message = Some(format!("Color scheme import: {e}"));
+                }
+            }
+            Ok(canvas_scheme_files::Outcome::Exported | canvas_scheme_files::Outcome::Cancelled) => {}
+            Err(e) => self.message = Some(format!("Color scheme: {e}")),
         }
     }
 
