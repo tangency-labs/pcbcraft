@@ -5,13 +5,21 @@ mod pane;
 use crate::{Dialog, PcbApp, ViewId, canvas_camera::Camera, editor_windows};
 pub(super) use files::Files;
 use pcbcraft_chrome::workspace::{self, Placement, RibbonTool, ToolIcon};
-use pcbcraft_engine::board::fabrication::review::{LayerRole, Package};
+use pcbcraft_engine::board::fabrication::review::{LayerRole, Package, connectivity::Report};
 use std::sync::Arc;
 
 #[derive(Debug)]
 struct Opened {
     name: String,
     package: Package,
+}
+
+/// The last connectivity check of the package shown in a review, and the session revision it
+/// checked against, so a later board or schematic edit marks it out of date.
+#[derive(Debug)]
+struct Checked {
+    revision: u64,
+    report: Report,
 }
 
 #[derive(Debug, Default)]
@@ -23,6 +31,7 @@ pub(super) struct State {
     camera: Camera,
     highlighted: Option<pcbcraft_engine::schematic::Point>,
     tab: usize,
+    connectivity: Option<Checked>,
 }
 
 impl State {
@@ -64,6 +73,7 @@ impl State {
         self.opened = Some(opened);
         self.highlighted = None;
         self.failure = None;
+        self.connectivity = None;
         self.fit();
     }
 
@@ -79,7 +89,8 @@ impl State {
         Ok(())
     }
 
-    /// Expose the same verified drill tool counts, findings and layer visibility as the pane.
+    /// Expose the same verified drill tool counts, findings, layer visibility and last
+    /// connectivity report, with the session revision it checked, as the pane.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn inspect(&self, files: &Files, id: ViewId) -> serde_json::Value {
         let package = self.opened.as_ref().map(|opened| {
@@ -93,7 +104,8 @@ impl State {
                 "findings": opened.package.findings,
             })
         });
-        serde_json::json!({"package": package, "error": self.failure, "reading": files.reading(id, &self.binding)})
+        let connectivity = self.connectivity.as_ref().map(|checked| serde_json::json!({"revision": checked.revision, "report": checked.report}));
+        serde_json::json!({"package": package, "error": self.failure, "reading": files.reading(id, &self.binding), "connectivity": connectivity})
     }
 }
 
@@ -135,6 +147,22 @@ impl PcbApp {
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.manufacturing_files.open(ctx, id, &state.binding, path, directory)?;
         state.failure = None;
+        Ok(())
+    }
+
+    /// Check the package shown in review `id` against the project's board with the checker behind
+    /// `pcb.check_fabrication_connectivity`, and keep the report in that pane. The pane already
+    /// holds the verified package, so the check reuses it instead of rereading the ZIP; it runs
+    /// on the UI thread and edits nothing. Fails, leaving any earlier report, without a project,
+    /// board, Manufacturing pane or open package.
+    pub(super) fn check_package_connectivity(&mut self, id: ViewId) -> Result<(), String> {
+        let project = self.session.project().ok_or("Open a project with a board first.")?;
+        let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("Create a board before checking connectivity.")?;
+        let revision = self.session.revision();
+        let state = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).ok_or("Choose a Manufacturing pane.")?;
+        let opened = state.opened.as_ref().ok_or("Open a fabrication ZIP first.")?;
+        let report = board.check_fabrication_package(&opened.package);
+        state.connectivity = Some(Checked { revision, report });
         Ok(())
     }
 
@@ -202,10 +230,13 @@ impl PcbApp {
         let docked = self.views.host == self.views.main;
         let ready = !self.manufacturing_files.busy();
         let latest = self.fabrication_exports.latest(&self.session).map(std::path::Path::to_owned);
+        let board = self.session.project().and_then(|project| project.board_target()).is_some();
         let mut open = vec![setup, tool(ToolIcon::Shared("folder"), "Open ZIP", "Open a PCBcraft fabrication ZIP", ready)];
         if latest.is_some() {
             open.push(tool(ToolIcon::Outputs, "Last export", "Open the last saved fabrication ZIP", ready));
         }
+        let check = open.len();
+        open.push(tool(ToolIcon::Erc, "Check connectivity", "Check the package copper against the schematic nets", loaded && board));
         let view = [
             tool(ToolIcon::Fit, "Fit", "Fit fabrication artwork", loaded),
             RibbonTool {
@@ -253,6 +284,13 @@ impl PcbApp {
         }
         match package_action {
             Some(0) => self.begin_output_setup(),
+            Some(action) if action == check => {
+                if let Err(error) = self.check_package_connectivity(id)
+                    && let Some(state) = self.views.active.manufacturing.as_mut()
+                {
+                    state.failure = Some(error);
+                }
+            }
             Some(action) => {
                 if let Err(error) = self.open_fabrication_package(ui.ctx(), id, if action == 1 { None } else { latest })
                     && let Some(state) = self.views.active.manufacturing.as_mut()
