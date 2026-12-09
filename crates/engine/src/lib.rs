@@ -7411,7 +7411,17 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_from_snapshot_with_contacts(source, revision, defer_net_reconciliation, relation_stage, project, reconcile, refuse, None, false)
+        Self::prepare_change_from_snapshot_with_contacts(
+            source,
+            revision,
+            defer_net_reconciliation,
+            relation_stage,
+            project,
+            reconcile,
+            refuse,
+            None,
+            false,
+        )
     }
 
     /// Variant of [`Self::prepare_change_from_snapshot`] that passes precomputed final copper

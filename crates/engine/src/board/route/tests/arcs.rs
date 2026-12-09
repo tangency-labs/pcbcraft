@@ -73,15 +73,7 @@ fn arc_routing_hulls_enclose_the_whole_sweep() {
     let radius = 3 * MM;
     // 60 degrees above +x, rounded to whole nanometres within the 1 nm radial tolerance.
     let sixty = p(center.x_nm + radius / 2, center.y_nm - 2_598_076);
-    let arc = |start: Point, end: Point, direction| ArcTrack {
-        id: Uuid::from_u128(1),
-        layer,
-        width_nm: ARC_WIDTH,
-        center,
-        start,
-        end,
-        direction,
-    };
+    let arc = |start: Point, end: Point, direction| ArcTrack { id: Uuid::from_u128(1), layer, width_nm: ARC_WIDTH, center, start, end, direction };
     let east = p(center.x_nm + radius, center.y_nm);
     let south = p(center.x_nm, center.y_nm + radius);
     let arcs = [
@@ -230,7 +222,12 @@ fn arc_route_preview_and_commit_agree() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 
     let stale = s.copper_preparation(view(&s).target).unwrap();
-    let mut late = s.prepare_interactive_route_with(&stale, &json!({"layer":front,"width_nm":WIDTH,"points":[p(2 * MM, 30 * MM), p(8 * MM, 30 * MM)]})).unwrap();
+    let mut late = s
+        .prepare_interactive_route_with(
+            &stale,
+            &json!({"layer":front,"width_nm":WIDTH,"points":[p(2 * MM, 30 * MM), p(8 * MM, 30 * MM)],"expected_revision":s.revision()}),
+        )
+        .unwrap();
     while !late.step(64) {}
     let late = late.take_result().unwrap().unwrap();
     s.apply("project.rename", &json!({"name":"Changed after preparing"})).unwrap();
@@ -250,7 +247,7 @@ fn non_route_copper_edits_still_refuse_arc_boards() {
     let unsupported = CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into());
     let context = s.copper_preparation(view(&s).target).unwrap();
     let moved = json!({"board":view(&s).target.board,"tracks":[track],"dx_nm":MM,"dy_nm":0,"expected_revision":s.revision()});
-    assert_eq!(s.prepare_copper_edit_with(&context, crate::MOVE_TRACKS, &moved).unwrap_err(), unsupported);
+    assert_eq!(s.prepare_copper_edit_with(&context, crate::MOVE_TRACKS, &moved).err().unwrap(), unsupported);
     assert_eq!(s.apply(crate::MOVE_TRACKS, &moved).unwrap_err(), unsupported);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }

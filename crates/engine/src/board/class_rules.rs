@@ -217,8 +217,11 @@ impl BoardView<'_> {
             return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
         }
         let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(None) };
-        let geometry =
-            if self.arc_tracks().is_empty() { BoardGeometry::new(self) } else { BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)? };
+        let geometry = if self.arc_tracks().is_empty() {
+            BoardGeometry::new(self)
+        } else {
+            BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?
+        };
         let contact = super::geometry::Contour::capsule(at, at, 0.);
         let members: Vec<_> = geometry
             .items

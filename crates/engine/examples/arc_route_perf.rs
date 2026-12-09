@@ -178,9 +178,9 @@ fn measure(bytes: &[u8], iterations: usize, revision: &str) -> Result<Value, Box
     let shove = request(Mode::Shove, front, point(2 * MM, SHOVE_Y + 2 * MM), point(8 * MM, SHOVE_Y + 100_000), ROUTE_WIDTH);
     let mut session = Session::default();
     session.open_snapshot(project.clone());
-    let probe = session
-        .clearance_query_with_rules(target, &json!({}))
-        .and_then(|probe| session.plan_route(&probe, &request(Mode::Walkaround, front, routes[0].0, routes[0].1, ROUTE_WIDTH), MAX_BUDGET, &|| false));
+    let probe = session.clearance_query_with_rules(target, &json!({})).and_then(|probe| {
+        session.plan_route(&probe, &request(Mode::Walkaround, front, routes[0].0, routes[0].1, ROUTE_WIDTH), MAX_BUDGET, &|| false)
+    });
     let refused = match probe {
         Ok(_) => false,
         Err(error) if is_arc_refusal(&error) => true,
@@ -195,9 +195,13 @@ fn measure(bytes: &[u8], iterations: usize, revision: &str) -> Result<Value, Box
         let mut session = Session::default();
         session.open_snapshot(project.clone());
         let query = timed(&mut samples, "arc.route.prepare", || session.clearance_query_with_rules(target, &json!({})))?;
-        let plan = |layer: Uuid, (head, goal): (Point, Point)| session.plan_route(&query, &request(Mode::Walkaround, layer, head, goal, ROUTE_WIDTH), MAX_BUDGET, &|| false);
-        let front_plans = timed(&mut samples, "arc.walkaround.front_8", || routes.iter().map(|route| plan(front, *route)).collect::<Result<Vec<_>, _>>())?;
-        let back_plans = timed(&mut samples, "arc.walkaround.back_8", || routes.iter().map(|route| plan(back, *route)).collect::<Result<Vec<_>, _>>())?;
+        let plan = |layer: Uuid, (head, goal): (Point, Point)| {
+            session.plan_route(&query, &request(Mode::Walkaround, layer, head, goal, ROUTE_WIDTH), MAX_BUDGET, &|| false)
+        };
+        let front_plans =
+            timed(&mut samples, "arc.walkaround.front_8", || routes.iter().map(|route| plan(front, *route)).collect::<Result<Vec<_>, _>>())?;
+        let back_plans =
+            timed(&mut samples, "arc.walkaround.back_8", || routes.iter().map(|route| plan(back, *route)).collect::<Result<Vec<_>, _>>())?;
         let shoved = timed(&mut samples, "arc.shove.plan", || session.plan_route(&query, &shove, MAX_BUDGET, &|| false))?;
         for (route, plan) in routes.iter().zip(&front_plans) {
             if plan.outcome != Outcome::Reached || plan.points.first() != Some(&route.0) || plan.points.last() != Some(&route.1) {
@@ -245,8 +249,11 @@ fn measure(bytes: &[u8], iterations: usize, revision: &str) -> Result<Value, Box
             commit(&mut check, json!({"layer":front,"width_nm":ROUTE_WIDTH,"points":front_plans[0].points,"expected_revision":check.revision()}))?;
             let mut check = Session::default();
             check.open_snapshot(project.clone());
-            commit(&mut check, json!({"layer":front,"width_nm":ROUTE_WIDTH,"points":shoved.points,
-                "replacements":shoved.replacements,"via_moves":shoved.via_moves,"expected_revision":check.revision()}))?;
+            commit(
+                &mut check,
+                json!({"layer":front,"width_nm":ROUTE_WIDTH,"points":shoved.points,
+                "replacements":shoved.replacements,"via_moves":shoved.via_moves,"expected_revision":check.revision()}),
+            )?;
         }
     }
     let probes = first.as_ref().map(|(front, back, shoved)| {

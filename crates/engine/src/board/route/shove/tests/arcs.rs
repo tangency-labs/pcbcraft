@@ -113,10 +113,7 @@ fn shove_moves_a_rail_around_a_fixed_arc() {
     while !job.step(64) {}
     assert_eq!(job.take_result().unwrap().unwrap(), plan, "the resumable preview matches");
     let command = s
-        .execute(
-            PLAN_ROUTE,
-            &json!({"mode":"shove","from":request.head,"to":request.target,"layer":request.layer,"width_nm":request.width_nm}),
-        )
+        .execute(PLAN_ROUTE, &json!({"mode":"shove","from":request.head,"to":request.target,"layer":request.layer,"width_nm":request.width_nm}))
         .unwrap();
     assert_eq!(command["route_plan"]["points"], json!(plan.points));
     assert_eq!(command["route_plan"]["replacements"], json!(plan.replacements));
