@@ -122,6 +122,79 @@ fn refused(s: &mut Session, params: &Value) -> String {
     error.to_string()
 }
 
+/// A contact-preserving group move of 4,096 selected and 4,096 stationary tracks, with one
+/// selected via holding a stationary track end: the plan's preview indexes the stationary
+/// tracks once for every pointer step, and the canvas preview captures its neighbours once
+/// and then answers each offset from them without an index query or a board scan.
+#[test]
+fn contact_previews_index_once_per_gesture() {
+    const SELECTED: usize = 4_096;
+    let (s, layer) = fixture();
+    let target = view(&s).target;
+    let mut project = s.snapshot().unwrap_or_else(|| panic!("missing fixture project"));
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let origin = |i: usize| p(30_000_000 + (i % 64) as i64 * 2_000_000, 30_000_000 + (i / 64) as i64 * 2_000_000);
+    let id = |i: usize| Uuid::from_u128(i as u128 + 1);
+    let track = |i, start, end| Track { id: id(i), locked: false, layer, width_nm: 100_000, start, end };
+    board.tracks.extend((0..SELECTED).map(|i| track(i, origin(i), p(origin(i).x_nm + 500_000, origin(i).y_nm))));
+    board.tracks.extend((0..SELECTED).map(|i| track(i + SELECTED, origin(i), p(origin(i).x_nm, origin(i).y_nm - 500_000))));
+    let via_at = p(origin(0).x_nm - 1_000_000, origin(0).y_nm - 500_000);
+    let via = crate::board::track::Via {
+        id: id(2 * SELECTED),
+        net_assignment: None,
+        locked: false,
+        protection: None,
+        at: via_at,
+        diameter_nm: DEFAULT_VIA_DIAMETER_NM,
+        drill_nm: DEFAULT_VIA_DRILL_NM,
+        test_points: Default::default(),
+    };
+    board.vias.push(via.clone());
+    let attached = track(2 * SELECTED + 1, via_at, p(via_at.x_nm - 500_000, via_at.y_nm));
+    board.tracks.push(attached.clone());
+    let tracks = board.tracks.clone();
+    let selected: BTreeSet<Uuid> = (0..SELECTED).map(id).chain([via.id]).collect();
+    let items = super::super::BoardSelection { tracks: (0..SELECTED).map(id).collect(), vias: BTreeSet::from([via.id]), ..Default::default() };
+    let plan = MovePlan::new(project.clone(), target, items.clone()).unwrap_or_else(|error| panic!("move plan: {error}"));
+    INDEX_WORK.set(Some(IndexWork::default()));
+    for step in 1..=8 {
+        plan.connected_at(p(0, step * 254_000)).unwrap_or_else(|error| panic!("preview {step}: {error}"));
+    }
+    let work = INDEX_WORK.replace(None).unwrap();
+    assert_eq!((work.builds, work.indexed), (1, SELECTED + 1), "one index for every pointer step");
+    assert_eq!(work.candidates, 8 * SELECTED, "each selected track meets one local neighbour");
+
+    INDEX_WORK.set(Some(IndexWork::default()));
+    let preview = ContactPreview::capture(&tracks, std::slice::from_ref(&via), &selected).unwrap().unwrap();
+    assert_eq!(
+        INDEX_WORK.replace(Some(IndexWork::default())),
+        Some(IndexWork { builds: 1, indexed: SELECTED + 1, queries: SELECTED, candidates: SELECTED })
+    );
+    for step in 1..=8 {
+        let offset = (0, step * 254_000);
+        let ends = preview.ends(offset);
+        assert_eq!(ends.len(), 2 * SELECTED + 1, "every leg, its follower and the via's track move");
+        assert_eq!(ends[&attached.id][0], p(via_at.x_nm, via_at.y_nm + offset.1), "the via's track end follows it");
+    }
+    assert_eq!(INDEX_WORK.replace(None), Some(IndexWork::default()), "offsets reuse the captured neighbours");
+
+    // The release commits the same move once; it succeeds at this scale and matches the preview.
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let offset = (0, 254_000);
+    let params =
+        json!({"board":target.board,"items":items,"dx_nm":offset.0,"dy_nm":offset.1,"preserve_contacts":true,"expected_revision":session.revision()});
+    let started = std::time::Instant::now();
+    session.apply(super::super::MOVE_ITEMS, &params).unwrap_or_else(|error| panic!("release: {error}"));
+    eprintln!("contact-preserving release of {} tracks: {:?}", tracks.len(), started.elapsed());
+    let ends = preview.ends(offset);
+    for track in &session.project().unwrap().board.tracks {
+        if let Some(drawn) = ends.get(&track.id) {
+            assert_eq!(*drawn, [track.start, track.end], "preview and commit agree for {}", track.id);
+        }
+    }
+}
+
 /// Exercise the real nudge reshape on 1,000 selected and 9,000 stationary tracks. Each selected
 /// track has one local follower; the shared packed lookup passes 1,000 candidates (not 9 million)
 /// to the unchanged D geometry. This measures work, not elapsed time or contact validation.

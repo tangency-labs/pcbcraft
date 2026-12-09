@@ -9,7 +9,7 @@ use std::{
 use uuid::Uuid;
 
 mod nudge;
-pub use nudge::TrackDrag;
+pub use nudge::{ContactPreview, TrackDrag};
 mod segment;
 pub use segment::{dragged_ends, track_projection};
 
@@ -32,6 +32,9 @@ pub struct MovePlan {
     target: BoardTarget,
     items: BoardSelection,
     carried: BTreeMap<Uuid, (bool, bool)>,
+    /// Stationary-track index for contact-preserving reshapes, built once on first use so a
+    /// preview at each pointer step does not rebuild it.
+    stationary: std::sync::OnceLock<Result<nudge::StationaryTracks, String>>,
 }
 /// Report invalid group geometry without changing source authority.
 fn invalid(message: impl ToString) -> CommandError {
@@ -70,7 +73,7 @@ impl MovePlan {
         {
             return Err(invalid("Unlock the affected copper before moving this selection."));
         }
-        Ok(Self { source, target, items, carried })
+        Ok(Self { source, target, items, carried, stationary: std::sync::OnceLock::new() })
     }
     /// Translate from the original coordinates, never from a previous preview. Selected tracks
     /// move rigidly once; unselected track ends on selected pads follow the existing carry policy.

@@ -25,10 +25,7 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use serde_json::json;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 mod drag;
@@ -246,6 +243,9 @@ pub(super) struct State {
     /// U: select every track and via joined by copper to the hovered or selected copper.
     pub(super) connected_requested: bool,
     moving: Option<MoveDraft>,
+    /// Track context captured when the move began, when it keeps track ends attached to a moved
+    /// via; the preview reads it at each offset instead of scanning the board.
+    contact: Option<pcbcraft_engine::board::movement::ContactPreview>,
     /// D over a segment: drag it with its attached neighbors stretching.
     pub(super) drag_segment_requested: bool,
     segment: Option<SegmentDrag>,
@@ -293,6 +293,7 @@ impl Default for State {
             move_requested: false,
             connected_requested: false,
             moving: None,
+            contact: None,
             drag_segment_requested: false,
             segment: None,
             committed_paths: Vec::new(),
@@ -1644,12 +1645,14 @@ pub(super) fn interact(
                 .unwrap_or(Point { x_nm: 0, y_nm: 0 })
         });
         state.moving = Some(MoveDraft { source, anchor, offset: (0, 0), drag: false });
+        state.contact = contact_preview(tracks, vias, &state.selected);
     }
     if let Some((origin, id)) = held_pick.filter(|_| state.moving.is_none()) {
         if !state.selected.contains(&id) {
             state.selected = BTreeSet::from([id]);
         }
         state.moving = Some(MoveDraft { source, anchor: camera.snap(origin, rect), offset: (0, 0), drag: true });
+        state.contact = contact_preview(tracks, vias, &state.selected);
     }
     if let Some(moving) = &mut state.moving {
         out.consumed = true;
@@ -1720,49 +1723,11 @@ pub(super) fn via_anchors(selected: &BTreeSet<Uuid>, vias: &[Via]) -> BTreeSet<(
     vias.iter().filter(|via| selected.contains(&via.id)).map(|via| (via.at.x_nm, via.at.y_nm)).collect()
 }
 
-/// Track ends a contact-preserving copper move preview draws, keyed by track, matching
-/// [`copper_move`]'s `pcb.move_items` with `preserve_contacts`.
-///
-/// Empty unless an unselected track ends exactly on a selected via's centre; the caller then
-/// previews a rigid move. Otherwise each selected track moves through the engine's
-/// [`dragged_ends`](pcbcraft_engine::board::movement::dragged_ends), so unselected neighbours
-/// touching it at an end or along it follow (and a held end pivots) as the command does, and
-/// unselected track ends on a moved via follow the via. Locks, detachment and shorts are left to
-/// the committed command, which may still refuse the step.
-pub(super) fn preserving_preview(selected: &BTreeSet<Uuid>, tracks: &[Track], vias: &[Via], offset: (i64, i64)) -> BTreeMap<Uuid, [Point; 2]> {
-    let anchors = via_anchors(selected, vias);
-    let mut out = BTreeMap::new();
-    if !holds_track_end(&anchors, tracks, selected) {
-        return out;
-    }
-    let originals: BTreeMap<Uuid, &Track> = tracks.iter().map(|track| (track.id, track)).collect();
-    // Keep the first change proposed for each end, as the command merges agreeing junctions.
-    let mut propose = |id: Uuid, ends: [Point; 2]| {
-        let Some(original) = originals.get(&id) else { return };
-        let entry = out.entry(id).or_insert([original.start, original.end]);
-        for (index, end) in ends.into_iter().enumerate() {
-            if entry[index] == [original.start, original.end][index] {
-                entry[index] = end;
-            }
-        }
-    };
-    let stationary: Vec<&Track> = tracks.iter().filter(|track| !selected.contains(&track.id)).collect();
-    for dragged in tracks.iter().filter(|track| selected.contains(&track.id)) {
-        for (id, start, end) in pcbcraft_engine::board::movement::dragged_ends(dragged, stationary.iter().copied(), offset) {
-            propose(id, [start, end]);
-        }
-    }
-    let shift = |point: Point| match anchors.contains(&(point.x_nm, point.y_nm)) {
-        true => Point { x_nm: point.x_nm.saturating_add(offset.0), y_nm: point.y_nm.saturating_add(offset.1) },
-        false => point,
-    };
-    for track in &stationary {
-        let ends = [shift(track.start), shift(track.end)];
-        if ends != [track.start, track.end] {
-            propose(track.id, ends);
-        }
-    }
-    out
+/// The contact-preserving preview context for moving `selected` copper, captured once when the
+/// move begins; `None` for a rigid move or a selection too large to index, which the committed
+/// command still checks.
+fn contact_preview(tracks: &[Track], vias: &[Via], selected: &BTreeSet<Uuid>) -> Option<pcbcraft_engine::board::movement::ContactPreview> {
+    pcbcraft_engine::board::movement::ContactPreview::capture(tracks, vias, selected).ok().flatten()
 }
 
 /// Whether a track outside `moving` has an end exactly on one of the `anchors` (the centres of
@@ -1927,7 +1892,7 @@ pub(super) fn paint(
         );
     };
     let shift = state.shift();
-    let preserved = shift.map(|offset| preserving_preview(&state.selected, view.tracks(), view.vias(), offset)).unwrap_or_default();
+    let preserved = shift.zip(state.contact.as_ref()).map(|(offset, contact)| contact.ends(offset)).unwrap_or_default();
     let moved = |point: Point, selected: bool| match shift.filter(|_| selected) {
         Some((dx, dy)) => Point { x_nm: point.x_nm.saturating_add(dx), y_nm: point.y_nm.saturating_add(dy) },
         None => point,

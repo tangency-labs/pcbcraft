@@ -1632,8 +1632,9 @@ fn preserving_preview_matches_the_committed_move() {
     let selected = BTreeSet::from([via, track]);
     let offset = (0, 1_270_000);
     let before = tracks(&h);
-    assert!(crate::board_tracks::preserving_preview(&BTreeSet::from([track]), &before, &vias(&h), offset).is_empty(), "no via held: rigid");
-    let preview = crate::board_tracks::preserving_preview(&selected, &before, &vias(&h), offset);
+    let capture = |selected: &BTreeSet<Uuid>| pcbcraft_engine::board::movement::ContactPreview::capture(&before, &vias(&h), selected).unwrap();
+    assert!(capture(&BTreeSet::from([track])).is_none(), "no via held: rigid");
+    let preview = capture(&selected).unwrap().ends(offset);
     assert!(preview.contains_key(&holder) && preview.contains_key(&side), "{preview:?}");
     let revision = h.state().session.revision();
     let items = json!({"tracks":[track],"vias":[via]});
