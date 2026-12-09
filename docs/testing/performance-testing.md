@@ -725,8 +725,10 @@ both saved inputs, raw reports, build hashes and the geometry and history checks
 
 For routing over filled copper (#612), `board_perf shove_pour_fixture JOINT_FIXTURE GENERATOR_REV OUTPUT`
 derives a `shove-pour-v1` board from the joint fixture. It closes a Board Outline
-around all copper, gives the via the second registered net and adds two front-layer
-zones: one of the first net over the via route and one of the via's own net beside it.
+around all copper and adds a front-layer zone of the first registered net over the
+via route. On a board with a second registered net, the via takes that net and a
+second zone of it sits beside the route; the one-net channels board keeps its via
+without a net inside the first pour, as a foreign via.
 `board_perf shove` pours each via session before planning, outside the timings, and
 expects the same via move as the joint case. Its first iteration also runs the design
 check at the moved via. Builds before #612 do not recognize the recipe, so compare the

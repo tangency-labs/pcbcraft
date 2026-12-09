@@ -379,8 +379,9 @@ pub fn joint_fixture(artifact_json: &str, revision: &str) -> Result<String> {
 }
 
 /// Extend a saved joint workload for routing over filled copper (#612): close a Board Outline
-/// around all copper, give the fixture via the second registered net, pour the first net over
-/// the via route and pour the via's own net beside it without touching the via. The via still
+/// around all copper and pour the first registered net over the via route. With a second
+/// registered net the via takes it and that net is poured beside the route without touching the
+/// via; on a one-net board the via keeps no net inside the first pour. The via still
 /// moves, so the plan matches the joint case while checking plane contacts against ready fill.
 /// UUIDs are allocated by the commands, so the generated archive is saved once for replay.
 pub fn pour_fixture(artifact_json: &str, revision: &str) -> Result<String> {
@@ -416,17 +417,18 @@ pub fn pour_fixture(artifact_json: &str, revision: &str) -> Result<String> {
         json!({"board":board.board,"layer":outline,"closed":true,"points":[point(x0,y0),point(x1,y0),point(x1,y1),point(x0,y1)]}),
     )?;
     let registry = session.snapshot().ok_or("missing project")?.inspect_net_registry()?;
-    let net = |index: usize| -> Result<Value> {
-        let anchor = registry["nets"].get(index).map(|net| net["anchor"].clone()).ok_or("pour fixtures need two registered nets")?;
-        Ok(json!({"kind":"derived","anchor":anchor}))
-    };
-    let (plane, own) = (net(0)?, net(1)?);
-    fixture::apply(&mut session, pcbcraft_engine::SET_VIA_NET, json!({"board":board.board,"vias":[via],"target":own}))?;
+    // With a second registered net the via takes it and a pour of its own net sits beside the
+    // route. The channels board has one net, so its via keeps no net and sits in the first
+    // net's pour, as a foreign via does.
+    let target = |net: &Value| json!({"kind":"derived","anchor":net["anchor"]});
+    let plane = target(registry["nets"].get(0).ok_or("pour fixtures need a registered net")?);
     let rectangle = |x0: i64, y0: i64, x1: i64, y1: i64| json!([point(x0, y0), point(x1, y0), point(x1, y1), point(x0, y1)]);
-    let zones = [
-        (plane, rectangle(-65_000_000, -68_000_000, -45_000_000, -52_000_000)),
-        (own, rectangle(-65_000_000, -76_000_000, -45_000_000, -71_000_000)),
-    ];
+    let mut zones = vec![(plane, rectangle(-65_000_000, -68_000_000, -45_000_000, -52_000_000))];
+    if let Some(net) = registry["nets"].get(1) {
+        let own = target(net);
+        fixture::apply(&mut session, pcbcraft_engine::SET_VIA_NET, json!({"board":board.board,"vias":[via],"target":own}))?;
+        zones.push((own, rectangle(-65_000_000, -76_000_000, -45_000_000, -71_000_000)));
+    }
     for (target, points) in zones {
         fixture::apply(
             &mut session,
