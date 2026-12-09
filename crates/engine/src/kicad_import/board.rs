@@ -239,7 +239,9 @@ fn convert(
     // Filled silkscreen from board-only footprints, in board coordinates, imported with the
     // board's own silkscreen polygons.
     let mut footprint_silk = Vec::new();
-    for footprint in &source.footprints {
+    let complete = source.footprints.iter().map(|footprint| (footprint, false));
+    let incomplete = source.incomplete_footprints.iter().map(|footprint| (footprint, true));
+    for (footprint, diagnostic_only) in complete.chain(incomplete) {
         let decorative = drawings_only(footprint);
         // What a drawings-only footprint left out entirely must not leave behind: its user
         // layers, filled silkscreen, reference images, identity or notes. Its definition and
@@ -256,7 +258,7 @@ fn convert(
                 None
             } else if parts_unknown {
                 // Which part owns it is checked once the schematic imports; a repeat isn't.
-                if !seen.insert(&footprint.reference) {
+                if !diagnostic_only && !seen.insert(&footprint.reference) {
                     return Err(error("duplicate reference designator".into()));
                 }
                 crate::schematic::check_reference(&footprint.reference).map_err(error)?;
@@ -265,17 +267,19 @@ fn convert(
                 // A schematic part claims this reference even when it repeats, so a repeated
                 // drawings-only footprint is refused rather than left out.
                 owned = components.contains_key(footprint.reference.as_str());
-                if !seen.insert(&footprint.reference) {
+                if !diagnostic_only && !seen.insert(&footprint.reference) {
                     return Err(error("duplicate reference designator".into()));
                 }
                 let part =
                     *components.get(footprint.reference.as_str()).ok_or_else(|| error("no matching board-eligible schematic component".into()))?;
                 Some(part)
             };
-            next = next
-                .checked_add(1)
-                .filter(|id| *id <= crate::MAX_OBJECT_ID)
-                .ok_or_else(|| CommandError::CapExceeded("no remaining footprint identities".into()))?;
+            if !diagnostic_only {
+                next = next
+                    .checked_add(1)
+                    .filter(|id| *id <= crate::MAX_OBJECT_ID)
+                    .ok_or_else(|| CommandError::CapExceeded("no remaining footprint identities".into()))?;
+            }
             let bottom = match footprint.layer.as_str() {
                 "F.Cu" => false,
                 "B.Cu" => true,
@@ -351,7 +355,7 @@ fn convert(
                 assembly_label: None,
             };
             let unresolved_models = definition.imported_body_models.iter().filter(|model| model.asset.is_none()).count();
-            if unresolved_models != 0 {
+            if !diagnostic_only && unresolved_models != 0 {
                 imported.report.add("footprint model references retained without resolving model files", unresolved_models);
             }
             let mut mapping = BTreeMap::<String, Vec<String>>::new();
@@ -363,10 +367,10 @@ fn convert(
             let has_pad_groups =
                 !footprint.net_tie_pad_groups.is_empty() || !footprint.jumper_pad_groups.is_empty() || footprint.duplicate_pad_numbers_are_jumpers;
             let mut physical_pad_numbers = BTreeMap::<&str, Vec<String>>::new();
-            let mut pads_refused = false;
-            for (index, pad) in footprint.pads.iter().enumerate() {
+            let mut pads_refused = diagnostic_only;
+            for pad in &footprint.pads {
                 let converted = (|| -> Result<(), CommandError> {
-                    let address = || format!("pad {:?} (record {})", pad.number, index + 1);
+                    let address = || format!("pad {:?} (record {})", pad.number, pad.record);
                     let pad_error = |why: &str| error(format!("{}: {why}", address()));
                     let angle = (pad.at.angle_mdeg.rem_euclid(360_000) - i32::from(rotation) * 1_000).rem_euclid(360_000);
                     let anchor = local(pad.at.position, bottom);
@@ -400,7 +404,7 @@ fn convert(
                             let kind = if pad.kind == PadKind::NonPlated { "non-plated hole" } else { "layered pad stack" };
                             imported.report.note(&format!(
                                 "footprint {reference:?}, pad {number:?} (record {}): mask or paste clearance on a {kind} left out",
-                                index + 1
+                                pad.record
                             ));
                         }
                         clearances = process::Clearances::default();
@@ -424,8 +428,7 @@ fn convert(
                             if (mounting_mask || opposite_mask) && !mask_matches_slot {
                                 imported.report.note(&format!(
                                     "footprint {:?}, pad record {}: mask opening differs from its non-plated slot and was left out",
-                                    footprint.reference,
-                                    index + 1
+                                    footprint.reference, pad.record
                                 ));
                             }
                             definition.mechanical_slots.push(board::slot::MechanicalSlot {
@@ -472,10 +475,12 @@ fn convert(
                     }
                     if let Some((component, _)) = owner.filter(|(_, part)| part.definition.pin_index(&pad.number).is_some()) {
                         let terminal = TerminalRef { part: format!("component-{component}"), terminal: pad.number.clone() };
-                        terminals.insert(terminal.clone());
-                        if let Some(net) = net {
-                            pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
-                            source_nets.entry(net).or_default().insert(terminal);
+                        if !diagnostic_only {
+                            terminals.insert(terminal.clone());
+                            if let Some(net) = net {
+                                pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
+                                source_nets.entry(net).or_default().insert(terminal);
+                            }
                         }
                         mapping.entry(pad.number.clone()).or_default().push(number);
                     } else {
@@ -483,7 +488,9 @@ fn convert(
                             if !standalone && !parts_unknown {
                                 return Err(pad_error("its connected pad has no matching schematic terminal"));
                             }
-                            pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
+                            if !diagnostic_only {
+                                pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
+                            }
                         }
                         unconnected.push(number);
                     }
@@ -4809,6 +4816,21 @@ mod tests {
         assert!(blocking.iter().any(|line| line.contains("connections between the board and the schematic")), "{message}");
         assert!(lines[skipped + 1..].iter().all(|line| line.starts_with("  left out or changed: ")), "{message}");
         assert!(lines[skipped + 1..].contains(&"  left out or changed: board text box left out (1×)"), "{message}");
+    }
+
+    /// A pad that fails parsing must not hide a conversion failure on another pad.
+    #[test]
+    fn pad_parse_and_conversion_errors_are_reported_together() {
+        const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/board-text-two-problems.kicad_pcb"));
+        let malformed = SOURCE.replace(
+            r#"(pad "" np_thru_hole circle (at 0 0)"#,
+            r#"(pad "1" np_thru_hole circle (at 0 3) (size 2 2) (layers "*.Cu" "*.Mask"))
+   (pad "2" np_thru_hole circle (at 0 0)"#,
+        );
+        assert_ne!(malformed, SOURCE);
+        let message = import(super::super::import(SCHEMATIC, "Pad diagnostics").unwrap(), &malformed).unwrap_err().to_string();
+        assert!(message.contains(r#"pad "1" (record 1) has an invalid or missing drill"#), "{message}");
+        assert!(message.contains(r#"pad "2" (record 2): offset non-plated drills are unsupported"#), "{message}");
     }
 
     /// A board whose only problems are footprints holding nothing but drawings imports without

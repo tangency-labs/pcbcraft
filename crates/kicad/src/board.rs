@@ -57,6 +57,9 @@ pub struct Board {
     /// text ([`is_copper_or_opening_layer`] names none of its layers) goes to
     /// [`Board::left_out_footprints`] instead.
     pub refused: Vec<String>,
+    /// Footprints with a refused pad record. The surviving pads are available for diagnostics
+    /// only. These footprints must never be placed.
+    pub incomplete_footprints: Vec<Footprint>,
     /// How many of [`Board::refused`] are routing records. When it equals the records read,
     /// [`Board::routes`] is empty though the board has routing.
     pub refused_routes: usize,
@@ -165,6 +168,8 @@ pub enum PadKind {
 /// One source land or mechanical hole, with source geometry and optional net attachment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pad {
+    /// The one-based position of this pad record in its source footprint.
+    pub record: usize,
     /// Source numbering retains empty and repeated numbers. UUID or source order identifies lands.
     pub number: String,
     pub uuid: Option<String>,
@@ -261,6 +266,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut saw_setup = false;
     let mut pad_count = 0;
     let mut refused = Vec::new();
+    let mut incomplete_footprints = Vec::new();
     let mut left_out_footprints = Vec::new();
     let mut refused_routes = 0;
     let (mut footprint_records, mut edge_records) = (0, 0);
@@ -297,9 +303,11 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 }
                 footprint_records += 1;
                 match read_footprint(&item, footprint_records, &mut notes, &mut refused) {
-                    // A footprint blocked by bad pads still had all its pads read.
-                    Ok(None) => count_pads(&mut pad_count, item.all("pad").count())?,
-                    Ok(Some(footprint)) => {
+                    Ok((footprint, true)) => {
+                        count_pads(&mut pad_count, item.all("pad").count())?;
+                        incomplete_footprints.push(footprint);
+                    }
+                    Ok((footprint, false)) => {
                         count_pads(&mut pad_count, footprint.pads.len())?;
                         footprints.push(footprint);
                     }
@@ -416,6 +424,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
         zone_record_count: zone_index,
         notes,
         refused,
+        incomplete_footprints,
         refused_routes,
         left_out_footprints,
     })
@@ -476,10 +485,10 @@ fn footprint_board_only(node: &Node<'_>) -> bool {
 /// Read the placement and its local clearance overrides of footprint record `index` (counted
 /// from 1). Invalid footprint settings name the footprint, and invalid pad settings also include
 /// the pad number and its record among the footprint's pads. A pad with missing or invalid
-/// fields doesn't stop reading: each such pad's reason goes to `refused`, and once every pad is read the
-/// footprint returns `Ok(None)`, blocked, so one attempt names all its bad pads. Any other
+/// fields doesn't stop reading: each such pad's reason goes to `refused`, and the returned
+/// footprint is marked incomplete so the converter can diagnose the remaining pads. Any other
 /// invalid field is an [`Error::InvalidRecord`]; a size limit is [`Error::TooLarge`].
-fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mut Vec<String>) -> Result<Option<Footprint>, Error> {
+fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mut Vec<String>) -> Result<(Footprint, bool), Error> {
     let reference = footprint_reference(node).ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
     let edges = node
         .args()
@@ -514,7 +523,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
         if record == MAX_PADS_PER_FOOTPRINT {
             return Err(Error::TooLarge(format!("footprint {reference} has more than {MAX_PADS_PER_FOOTPRINT} pads")));
         }
-        let parsed = match read_pad(pad) {
+        let parsed = match read_pad(pad, record + 1) {
             Ok(parsed) => parsed,
             Err(field) => {
                 // The record number keeps two bad pads with the same number apart.
@@ -537,9 +546,6 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
             notes.add("castellated pad designation left out");
         }
         pads.push(parsed);
-    }
-    if pads_refused {
-        return Ok(None);
     }
     if has_manufacturing_settings(node) {
         notes.add("footprint manufacturing settings left out");
@@ -625,7 +631,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
         .take(64)
         .map(str::to_owned)
         .collect();
-    Ok(Some(Footprint {
+    let footprint = Footprint {
         library_id,
         reference: reference.to_owned(),
         layer,
@@ -647,7 +653,8 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
         process_clearances,
         pad_process,
         drawings_only: drawings_only(node),
-    }))
+    };
+    Ok((footprint, pads_refused))
 }
 
 /// Net-tie groups are separated strings, while jumper groups contain lists of pad numbers.
@@ -830,7 +837,7 @@ fn has_manufacturing_settings(node: &Node<'_>) -> bool {
 
 /// Read physical geometry, attachment and local mask and paste overrides. A malformed or
 /// repeated field, or a footprint-only paste ratio token, is returned to the caller for an addressed error.
-fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
+fn read_pad(node: &Node<'_>, record: usize) -> Result<Pad, &'static str> {
     let number = node.text(0).ok_or("number")?.to_owned();
     let kind = match node.text(1) {
         Some("smd") => PadKind::Surface,
@@ -863,6 +870,7 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let custom = (shape == "custom").then(|| custom::read(node)).flatten();
     let straight_corners = read_straight_corners(node, &shape, roundrect_ratio);
     Ok(Pad {
+        record,
         number,
         uuid,
         kind,
