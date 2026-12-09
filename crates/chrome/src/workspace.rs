@@ -915,21 +915,13 @@ fn ribbon_tab(ui: &mut Ui, title: &str, selected: bool, wide: bool) -> Response 
     response
 }
 
-/// Draw one Browser row with a stable `id`, so a press and its release stay on the same row
-/// while rows above it open or close. The disclosure arrow is its own target, labelled
-/// "Expand …" or "Collapse …": clicking it folds the row without clicking the row. Only the
-/// part right of the arrow highlights when the row is selected. The kit draws the disclosure,
-/// while the row owns the PCBcraft glyph and any independent layer color target.
+/// Draw one panel tree row (Layers, Net Inspector) with a stable `id`, so a press and its
+/// release stay on the same row while rows above it open or close. The disclosure arrow is its
+/// own target, labelled "Expand …" or "Collapse …": clicking it folds the row without clicking
+/// the row. Only the part right of the arrow highlights when the row is selected. The kit draws
+/// the disclosure, while the row owns the PCBcraft glyph and any independent layer color
+/// target. Browsers use [`browser_row`].
 pub fn tree_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>) -> TreeResponse {
-    tree_row_control(ui, id, row, None)
-}
-
-/// Publish the row and its independent disclosure under a host-scoped name.
-pub fn named_tree_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: String) -> TreeResponse {
-    tree_row_control(ui, id, row, Some(handle))
-}
-
-fn tree_row_control(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<String>) -> TreeResponse {
     let t = Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TREE_ROW_HEIGHT), Sense::hover());
     let left = rect.left() + row.depth as f32 * TREE_INDENT;
@@ -970,17 +962,71 @@ fn tree_row_control(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option
         let galley = elided(p, row.label, font, t.text, (body.right() - t.space_6 - x).max(0.0));
         p.galley(pos2(x, cy - galley.size().y / 2.0), galley, t.text);
     }
-    if let Some(handle) = handle {
-        if let Some(disclosure) = &fold {
-            crate::automation::publish(ui, disclosure, format!("{handle}:fold"));
-        }
-        crate::automation::publish(ui, &response, handle);
-    }
     let fold_clicked = fold.is_some_and(|fold| fold.clicked());
     let response = if row.tip.is_empty() { response } else { response.on_hover_text(row.tip) };
     let icon_clicked = icon_response.as_ref().is_some_and(|response| response.clicked());
     let icon = icon_response.map(|icon| icon.on_hover_text(format!("Change color for layer {}", row.label)));
     TreeResponse { clicked: response.clicked() && !fold_clicked && !icon_clicked, icon, icon_clicked, fold: fold_clicked, response }
+}
+
+/// Draw one Browser row with the toolkit's tree row: its hover, label roles and disclosure arrow,
+/// and for a selected row the workspace tint with the solid accent bar the toolkit gives a lit
+/// item, so the selection still shows in themes whose tint is the panel colour (1-bit). The
+/// host paints the PCBcraft glyph in the row's icon slot, which stays reserved without a glyph
+/// so labels line up. The arrow is also a labelled disclosure ("Expand …" or "Collapse …");
+/// clicking it folds without clicking the row, and Left/Right fold a focused row. With a
+/// `handle`, the row is published as `handle` and its disclosure as `handle:fold`. Editable
+/// layer swatches are not supported; Layers keeps [`tree_row`].
+pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<String>) -> TreeResponse {
+    let t = Tokens::get();
+    let out = solidcraft_ui_kit::tree_row(
+        ui,
+        id,
+        &solidcraft_ui_kit::Row {
+            depth: row.depth,
+            fold: row.fold,
+            icon: crate::ribbon_icons::HOST_PAINTED,
+            label: row.label,
+            name: true,
+            selected: row.selected,
+            mark: if row.selected { solidcraft_ui_kit::Mark::Here } else { solidcraft_ui_kit::Mark::None },
+            tip: (!row.tip.is_empty()).then_some(row.tip),
+            ..Default::default()
+        },
+    );
+    let rect = out.rect.unwrap_or(Rect::NOTHING);
+    let Some(response) = out.resp else {
+        // Scrolled out of view: the toolkit only reserved the row's space.
+        let response = ui.interact(rect, id, Sense::hover());
+        return TreeResponse { response, clicked: false, icon: None, icon_clicked: false, fold: false };
+    };
+    // The toolkit draws its 16-point icon slot 21 points before the label.
+    if let (Some(icon), Some(label)) = (row.icon, out.label_left) {
+        paint_tree_icon(ui.painter(), icon, pos2(label - 13.0, rect.center().y), TREE_ICON, t);
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), row.selected, row.accessibility_label.unwrap_or(row.label)));
+    // An unpainted target over the toolkit's arrow, which keeps drawing it.
+    let disclosure = row.fold.zip(out.fold_at).map(|(open, at)| {
+        let label = format!("{} {}", if open { "Collapse" } else { "Expand" }, row.label);
+        let disclosure = ui.interact(Rect::from_center_size(at, vec2(19.0, rect.height())), id.with("fold"), Sense::click());
+        disclosure.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, ui.is_enabled(), open, &label));
+        ui.ctx().accesskit_node_builder(disclosure.id, |node| node.set_expanded(open));
+        disclosure.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
+    });
+    if let Some(handle) = handle {
+        if let Some(disclosure) = &disclosure {
+            crate::automation::publish(ui, disclosure, format!("{handle}:fold"));
+        }
+        crate::automation::publish(ui, &response, handle);
+    }
+    let mut fold = disclosure.is_some_and(|disclosure| disclosure.clicked());
+    if let Some(open) = row.fold {
+        ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
+        if response.has_focus() {
+            fold |= ui.input(|i| i.key_pressed(if open { egui::Key::ArrowLeft } else { egui::Key::ArrowRight }));
+        }
+    }
+    TreeResponse { clicked: out.clicked && !fold, icon: None, icon_clicked: false, fold, response }
 }
 
 /// Lay out one line of text no wider than `width`, ending in an ellipsis when it is cut short.
@@ -1416,7 +1462,15 @@ fn docked_card(ui: &mut Ui, panel: Panel, title: &str, bottom_clearance: f32, cl
 /// the host's enabled state, including when a project dialog lives in another native window.
 pub fn named_floating_card(ui: &Ui, id: egui::Id, title: &str, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
     let width = (area.width() * 0.4).min(260.0);
-    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), add)
+    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), false, add)
+}
+
+/// Float the project Browser like [`named_floating_card`], with the shared panel header: the
+/// toolkit grip and a semibold title, and the toolkit disclosure at the right, which alone folds
+/// the card and is published as `header`. The card stays anchored; the grip marks the title.
+pub fn browser_card(ui: &Ui, id: egui::Id, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
+    let width = (area.width() * 0.4).min(260.0);
+    floating_card_body(ui, id, "Browser", area, collapsed, false, width, Some(header), true, add)
 }
 
 /// Render a floating card with an explicit host identity, allowing independent native windows.
@@ -1467,7 +1521,7 @@ pub fn floating_card_width(
     width: f32,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
-    floating_card_body(ui, id, title, area, collapsed, right, width, None, add)
+    floating_card_body(ui, id, title, area, collapsed, right, width, None, false, add)
 }
 
 /// Anchor a sized workspace card with a named collapse/expand action in either orientation.
@@ -1483,10 +1537,11 @@ pub fn named_floating_card_width(
     header: &str,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
-    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), add)
+    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), false, add)
 }
 
-/// Share the layout and collapse response between ordinary and named floating cards.
+/// Share the layout and collapse response between ordinary and named floating cards. A
+/// `panel_header` card uses [`panel_card_header`] instead of the clickable title bar.
 #[allow(clippy::too_many_arguments)]
 fn floating_card_body(
     ui: &Ui,
@@ -1497,6 +1552,7 @@ fn floating_card_body(
     right: bool,
     width: f32,
     header: Option<&str>,
+    panel_header: bool,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
     let t = Tokens::get();
@@ -1523,7 +1579,7 @@ fn floating_card_body(
             let card = frame.show(ui, |ui| {
                 ui.set_width(width - margins.x);
                 ui.spacing_mut().item_spacing.y = t.space_2;
-                let response = card_header(ui, title, collapsed);
+                let response = if panel_header { panel_card_header(ui, title, collapsed) } else { card_header(ui, title, collapsed) };
                 if let Some(header) = header {
                     crate::automation::publish(ui, &response, header);
                 }
@@ -1565,6 +1621,27 @@ fn card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
         solidcraft_ui_kit::icons::paint_ink_flipped(ui.painter(), icon, "chevron", t.text_dim);
     }
     response.on_hover_text(format!("{action} {title}"))
+}
+
+/// An anchored card's header in the shared panel style: the toolkit grip and a semibold title,
+/// which take no input, and the toolkit disclosure at the right. Returns the disclosure, labelled
+/// "Expand …" or "Collapse …", whose click folds the card.
+fn panel_card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
+    let t = Tokens::get();
+    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), FLOATING_HEADER));
+    let disclosure = Rect::from_min_max(pos2((rect.right() - 22.0).max(rect.left()), rect.top()), rect.max);
+    let heading = Rect::from_min_max(rect.min, pos2(disclosure.left(), rect.bottom()));
+    drag_grip(ui, heading);
+    let label = Rect::from_min_max(pos2((heading.left() + 18.0).min(heading.right()), rect.top()), heading.max);
+    ui.painter().with_clip_rect(ui.clip_rect().intersect(label)).text(
+        label.left_center(),
+        Align2::LEFT_CENTER,
+        title,
+        fonts::interface_heading(ui, t.font_body),
+        if ui.is_enabled() { t.text } else { t.text_dim },
+    );
+    let action = if collapsed { "Expand" } else { "Collapse" };
+    solidcraft_ui_kit::panel_host_disclosure(ui, id, disclosure, &format!("{action} {title}"), ui.is_enabled(), collapsed, true)
 }
 
 /// Plain panel titles have no hover fill or tooltip of their own. The caller supplies one
@@ -2133,5 +2210,43 @@ mod ribbon_tests {
         }
         assert!((panel_min_height(true) - 34.0).abs() < f32::EPSILON);
         assert!((panel_min_height(false) - (card_header_height() + 2.0 * FLOATING_GAP)).abs() < f32::EPSILON);
+    }
+}
+
+#[cfg(test)]
+mod browser_row_tests {
+    use super::*;
+
+    /// A selected Browser row is marked by a tint or bar in a colour other than the card's, not
+    /// by its label's weight alone, under Light, Dark and both 1-bit themes.
+    #[test]
+    fn selected_browser_rows_are_marked_in_every_theme() {
+        let ctx = egui::Context::default();
+        crate::theme::install_themes();
+        crate::install(&ctx);
+        for (theme, dark) in [(None, false), (None, true), (Some("1-bit"), false), (Some("1-bit-dark"), true)] {
+            let file = theme.map(|id| crate::theme::theme_files::find(id, &[]).expect("built-in theme"));
+            crate::theme::apply_theme(&ctx, file.map_or(dark, |file| file.base.is_dark()), file);
+            let mut rows = [Rect::NOTHING; 2];
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for (index, selected) in [false, true].into_iter().enumerate() {
+                    let row = TreeRow { depth: 1, fold: None, icon: None, label: "Main", accessibility_label: None, tip: "", selected };
+                    rows[index] = browser_row(ui, ui.make_persistent_id(("row", index)), &row, None).response.rect;
+                }
+            });
+            output.textures_delta.clear();
+            // Fills, bars and tints that differ from the card behind the row.
+            let panel = solidcraft_theme::Tokens::get().panel;
+            let marks = |row: Rect| {
+                output
+                    .shapes
+                    .iter()
+                    .filter(|shape| matches!(&shape.shape, Shape::Rect(rect) if row.contains_rect(rect.rect) && rect.fill != Color32::TRANSPARENT && rect.fill != panel))
+                    .count()
+            };
+            assert_eq!(marks(rows[0]), 0, "{theme:?} dark={dark}: an unselected row is unmarked");
+            assert!(marks(rows[1]) > 0, "{theme:?} dark={dark}: the selected row is shown only by its label");
+        }
+        crate::theme::apply(&ctx, true);
     }
 }
