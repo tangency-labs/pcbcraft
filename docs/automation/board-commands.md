@@ -86,9 +86,10 @@ identity. Limits are 64 identities including retired and watermark-only ones, 12
 and 4096 corrections across retained revisions. Cleanup on edits releases only
 unadopted superseded or retired payloads; adopted revisions survive retirement,
 offline save/reopen and Undo/Redo. Undo shares immutable payloads. Profiles change
-no board geometry or fabrication output. The Base
-[placement file](../manufacturing/bom-and-placement.md) does not apply them yet. No import/export
-wrapper or profile-management UI is provided here.
+no board geometry or fabrication output. `pcb.export_assembly` applies an adopted
+profile to the [placement file](../manufacturing/bom-and-placement.md#assembly-profiles)
+only when its `assembly_profile` names it. No import/export wrapper or
+profile-management UI is provided here.
 
 ## Assembly orientation check
 
