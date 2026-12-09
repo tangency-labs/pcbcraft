@@ -3714,6 +3714,7 @@ fn fabrication_apply_and_execute_share_validation() {
     assert_eq!(s.inspect(), before);
 }
 
+mod connectivity;
 mod zone_pours;
 
 /// The GUI ZIP, MCP reply and review pane agree about which files a recipe generated.

@@ -108,3 +108,73 @@ Inspect `views[].manufacturing` for the pending read, verified layer and drill-t
 details, preflight findings, or an error. A failed read preserves the previous
 package. Use `app.set_fabrication_layer` with the exact member filename to set
 visibility in that pane, and `view.fit` to frame the package.
+
+## Check connectivity against the schematic
+
+`pcb.check_fabrication_connectivity` checks that a fabrication package connects
+the pads the schematic nets require. Board DRC and `pcb.export_netlist` check the
+board model; this check reads the supplied files, so a package that passes them can
+still be caught here with a missing or extra connection in its artwork. It edits
+nothing and runs in `--read-only` sessions and the live editor.
+
+Pass the package as `package`, the ZIP as base64 (at most 8 MiB decoded), or as
+`files`, the `{name, contents}` list `pcb.export_fabrication` returns, which the
+command packs with a fresh manifest. Give exactly one. `board` addresses the
+board, as for export. The ZIP must be one the Manufacturing reader opens: its
+manifest must match every member, so a file changed after export needs a new
+manifest (passing `files` provides one).
+
+The expected connections come from the board's accepted netlist, the
+[`pcb.export_netlist`](../formats/netlist-format.md) basis: each net names its
+terminals, and the accepted package mapping names each terminal's pads. Pads are
+identified as the copper plots write them, by footprint reference and pad number.
+The pads of an unconnected terminal must touch no other net.
+
+The found connections come from the package alone:
+
+- Each copper plot is the union of its flashes, strokes and regions, including
+  poured zones. Material that only touches other material at an edge does not
+  connect.
+- Non-plated holes and slots remove copper on every layer, and copper outside the
+  board profile is removed. The profile's closed loops are read with the even-odd
+  rule, so a loop inside the board is a cut-out.
+- A plated hole or slot joins every piece of copper its barrel meets, on every layer.
+- A Gerber X2 `.P` attribute on outer copper says which marks are which pad. It
+  does not establish contact: a pad belongs to the copper its own marks lie in.
+  The `.N` net attributes are not used.
+
+`execute` returns `connectivity` with:
+
+- `verdict`: `match`, `mismatch`, or `incomplete`.
+- `opens`: each expected net whose pads lie on separate pieces of copper, with
+  `net`, `net_id` and `fragments`, the pads (`reference`, `pad`) of each piece.
+- `shorts`: each piece of copper that holds pads of more than one expected net,
+  with each net's `net`, `net_id` and `pads` on it, in expected net order.
+- `missing_pads`: expected pads that no copper plot names.
+- `incomplete`: the reasons the evidence cannot support a verdict, each with a
+  `kind` and `message`.
+- `checked`: the expected `nets` and `pads`, the X2 numbers of the
+  `copper_layers` read, and the `plated_holes` and `non_plated_holes` counted.
+
+`net` and `net_id` are null for the pads of an unconnected terminal. The verdict
+is `incomplete` when any reason is listed:
+
+| `kind` | Meaning |
+| --- | --- |
+| `unreadable_package` | The Manufacturing reader refused the ZIP; the message gives its reason. |
+| `missing_file` | A copper layer of the board setup, the board profile, or a plated or non-plated drill file the board's holes need is absent. |
+| `out_of_sync` | The schematic has changes the board has not accepted, a component has no placed footprint, the board has no accepted baseline, or the package plots copper layers or names references the board does not have. |
+| `unsupported_geometry` | The profile is open or is not a set of separate closed loops, or the geometry kernel could not evaluate a shape. |
+
+A missing or unreadable file, or unsupported geometry, stops the check before
+copper is compared, because the opens it would report come from the missing
+evidence. When only the design is out of sync, opens and shorts are still listed
+against the accepted nets.
+
+The check covers the file set PCBcraft writes. It does not verify the board model
+([#937](https://github.com/tangency-labs/pcbcraft/issues/937) tracks profile-clipped
+pad-to-via connectivity there), package provenance or check freshness
+([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
+inner layers carry no `.P` attribute and are reported as missing. Blind and buried
+vias and back-drilling are not modelled: every plated hole is a through hole. The Manufacturing workspace does not yet offer the check; use the
+command.

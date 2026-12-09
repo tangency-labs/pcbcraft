@@ -75,7 +75,7 @@ const OUTLINE_CLEARANCE_NM: i64 = 1_000;
 const SIZE_TOLERANCE_NM: i64 = OUTLINE_CLEARANCE_NM / 2;
 
 /// One generated file: a portable name and its text.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Output {
     pub name: String,
     pub contents: String,

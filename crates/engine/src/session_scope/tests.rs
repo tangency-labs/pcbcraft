@@ -162,6 +162,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let params = match id {
             netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL => json!({"board":board}),
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
+            board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
+                // A read: both hosts check the same generated files and give the same report.
+                json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})
+            }
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
             | erc::RUN

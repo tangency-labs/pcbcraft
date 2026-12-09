@@ -938,6 +938,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.apply_footprint_revision",
             "pcb.apply_relation_preview",
             "pcb.cancel_relation_preview",
+            "pcb.check_fabrication_connectivity",
             "pcb.delete_relations",
             "pcb.edit_relation",
             "pcb.edit_teardrops",

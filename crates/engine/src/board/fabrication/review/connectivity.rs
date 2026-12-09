@@ -1,0 +1,445 @@
+//! Compare the copper connectivity of a fabrication package with the board's expected nets.
+//!
+//! The expected side is the board's accepted netlist: each schematic net, reached through the
+//! reviewed terminal-to-pad mapping of the accepted packages, names the pads that must share
+//! copper. The found side is read from the package alone: the copper plots,
+//! profile and drill files decide contact, and Gerber X2 `.P` attributes only say which marks
+//! are which pad. Board DRC and `pcb.export_netlist` check the board model; this check describes
+//! the supplied files.
+//!
+//! The verdict is `match`, `mismatch` (opens, shorts or pads absent from the copper) or
+//! `incomplete` when the evidence cannot support a verdict: a required file is missing, the
+//! schematic and board are out of sync, or the package uses geometry or construction the
+//! check does not support. Missing or unreadable files stop the comparison; with only a design
+//! that is out of sync, opens and shorts are still listed but the verdict stays incomplete.
+
+mod extract;
+
+use super::{LayerRole, Package};
+use crate::{
+    CommandError, Session,
+    board::{fabrication::Output, view::BoardView},
+};
+use extract::Extracted;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+/// Check a fabrication package's copper connectivity against the board's expected nets; edits nothing.
+pub const CHECK_CONNECTIVITY: &str = "pcb.check_fabrication_connectivity";
+/// The most member files the command accepts in `files`, the Manufacturing reader's ZIP limit.
+pub const MAX_FILES: usize = 80;
+/// The largest package the command accepts, decoded, so a request fits the 16 MiB MCP frame.
+pub const MAX_TRANSPORT_BYTES: usize = 8 << 20;
+/// Longest padded base64 text of [`MAX_TRANSPORT_BYTES`].
+pub const MAX_TRANSPORT_BASE64: usize = MAX_TRANSPORT_BYTES.div_ceil(3) * 4;
+
+/// A pad as the copper plots name it: the component reference and the pin number.
+pub(crate) type PadKey = (String, String);
+
+/// Why the evidence cannot support a verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapKind {
+    /// The ZIP is not a PCBcraft fabrication package the Manufacturing reader can open.
+    UnreadablePackage,
+    /// A copper layer, the board profile or a drill file the board needs is absent.
+    MissingFile,
+    /// The schematic and the board, or the board and the package, describe different designs.
+    OutOfSync,
+    /// The package uses geometry or construction this check cannot evaluate.
+    UnsupportedGeometry,
+}
+
+/// One reason the verdict is incomplete, with a message for people.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Gap {
+    pub kind: GapKind,
+    pub message: String,
+}
+
+/// The overall answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Every expected net is one piece of copper and no two nets touch.
+    Match,
+    /// The files connect pads differently from the expected nets.
+    Mismatch,
+    /// The evidence cannot support a verdict; see `incomplete`.
+    Incomplete,
+}
+
+/// A pad in a finding, as the files and the board both name it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct PadRef {
+    pub reference: String,
+    pub pad: String,
+}
+
+/// An expected net's name and persistent ID. Both are null for an unconnected terminal, whose
+/// pads must stay off every other net.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetRef {
+    pub net: Option<String>,
+    pub net_id: Option<Uuid>,
+}
+
+/// An expected net whose pads lie on separate pieces of copper.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Open {
+    #[serde(flatten)]
+    pub net: NetRef,
+    /// The pads of each separate piece, each sorted, in order of their first pad.
+    pub fragments: Vec<Vec<PadRef>>,
+}
+
+/// Pads of different expected nets on one piece of copper.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Short {
+    /// Each net on the piece with its pads there, in expected net order.
+    pub nets: Vec<ShortNet>,
+}
+
+/// One net's part of a short.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ShortNet {
+    #[serde(flatten)]
+    pub net: NetRef,
+    pub pads: Vec<PadRef>,
+}
+
+/// An expected pad that no copper plot names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MissingPad {
+    #[serde(flatten)]
+    pub net: NetRef,
+    pub pad: PadRef,
+}
+
+/// What the check covered.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    /// Expected nets, unconnected terminals excluded.
+    pub nets: usize,
+    /// Expected pads, including those of unconnected terminals.
+    pub pads: usize,
+    /// Copper plots read, by X2 layer number.
+    pub copper_layers: Vec<u8>,
+    pub plated_holes: usize,
+    pub non_plated_holes: usize,
+}
+
+/// The result of checking one package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub verdict: Verdict,
+    pub opens: Vec<Open>,
+    pub shorts: Vec<Short>,
+    pub missing_pads: Vec<MissingPad>,
+    /// Every reason the evidence is incomplete; empty unless the verdict is `incomplete`.
+    pub incomplete: Vec<Gap>,
+    pub checked: Counts,
+}
+
+/// One expected group of pads: a schematic net, or the pads of one unconnected terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Group {
+    pub net: NetRef,
+    /// Whether this group is a net rather than a lone terminal.
+    pub is_net: bool,
+}
+
+/// The expected connectivity: each pad's group, and the references the board places.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Expected {
+    pub groups: Vec<Group>,
+    pub pads: BTreeMap<PadKey, usize>,
+    /// Every reference of a placed footprint with a schematic owner, for spotting foreign pads.
+    pub references: BTreeSet<String>,
+    /// Reasons the board's expected nets are themselves uncertain.
+    pub gaps: Vec<Gap>,
+}
+
+/// The files the board needs for a connectivity verdict.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Required {
+    pub copper_layers: usize,
+    pub plated_drill: bool,
+    pub non_plated_drill: bool,
+}
+
+impl BoardView<'_> {
+    /// Check a fabrication ZIP against this board's expected nets. A ZIP the Manufacturing reader
+    /// refuses gives an `incomplete` verdict naming the reader's reason. Edits nothing.
+    pub fn check_fabrication_connectivity(self, zip: &[u8]) -> Report {
+        match Package::read(zip) {
+            Ok(package) => self.check_fabrication_package(&package),
+            Err(error) => {
+                let expected = self.expected_connectivity();
+                let gap = Gap { kind: GapKind::UnreadablePackage, message: format!("The package could not be read: {error}") };
+                Report::incomplete(&expected, vec![gap], Counts::default())
+            }
+        }
+    }
+
+    /// Check an already verified package, such as the one open in Manufacturing, against this
+    /// board's expected nets. Missing files or unsupported geometry stop before comparing copper;
+    /// otherwise opens, shorts and missing pads decide the verdict. Edits nothing.
+    pub fn check_fabrication_package(self, package: &Package) -> Report {
+        let expected = self.expected_connectivity();
+        let required = match self.required_files() {
+            Ok(required) => required,
+            Err(message) => {
+                let gap = Gap { kind: GapKind::OutOfSync, message };
+                return Report::incomplete(&expected, vec![gap], Counts::default());
+            }
+        };
+        let missing = missing_files(package, required);
+        if !missing.is_empty() {
+            return Report::incomplete(&expected, missing, Counts::default());
+        }
+        match extract::extract(package) {
+            Ok(found) => compare(&expected, &found),
+            Err(gap) => Report::incomplete(&expected, vec![gap], Counts::default()),
+        }
+    }
+
+    /// The pads each accepted net must join, through the accepted terminal-to-pad mapping, keyed
+    /// by the footprint reference and pad number the copper plots write. Pending schematic
+    /// changes, removals or an unknown accepted state become gaps.
+    pub(crate) fn expected_connectivity(self) -> Expected {
+        let mut expected = Expected::default();
+        let out_of_sync = |message: String| Gap { kind: GapKind::OutOfSync, message };
+        let export = match self.netlist() {
+            Ok(export) => export,
+            Err(message) => {
+                expected.gaps.push(out_of_sync(message));
+                return expected;
+            }
+        };
+        for finding in &export.findings {
+            if matches!(finding["kind"].as_str(), Some("pending_update" | "update_unavailable" | "pending_net" | "pending_removal")) {
+                expected.gaps.push(out_of_sync(finding["message"].as_str().unwrap_or("The schematic and board differ.").to_owned()));
+            }
+        }
+        let mut references = BTreeMap::new();
+        for footprint in self.footprints() {
+            if let Some(component) = self.placement(&footprint.id).and_then(crate::board::Footprint::schematic_owner) {
+                references.insert(format!("component-{component}"), footprint.reference.clone().into_owned());
+            }
+        }
+        expected.references = references.values().cloned().collect();
+        let netlist = &export.netlist;
+        let mut unplaced = BTreeSet::new();
+        // The pads of one terminal, keyed as the plots name them; a component without a placed
+        // footprint has no pads to check and is reported once.
+        let mut pads_of = |part: &str, terminal: &str| -> Vec<PadKey> {
+            let Some(component) = netlist.components.iter().find(|component| component.id == part) else { return Vec::new() };
+            let Some(reference) = references.get(part) else {
+                if component.package.is_some() && unplaced.insert(part.to_owned()) {
+                    expected.gaps.push(out_of_sync(format!("{} has no placed footprint, so its pads cannot be checked.", component.reference)));
+                }
+                return Vec::new();
+            };
+            let pads = component.terminals.iter().find(|info| info.terminal == terminal).and_then(|info| info.pads.as_ref());
+            pads.into_iter().flatten().map(|pad| (reference.clone(), pad.clone())).collect()
+        };
+        let mut groups = Vec::new();
+        let mut assigned = BTreeMap::new();
+        for net in &netlist.nets {
+            let group = groups.len();
+            groups.push(Group { net: NetRef { net: Some(net.name.clone()), net_id: net.id }, is_net: true });
+            for terminal in &net.terminals {
+                for key in pads_of(&terminal.part, &terminal.terminal) {
+                    assigned.entry(key).or_insert(group);
+                }
+            }
+        }
+        for terminal in &netlist.unconnected {
+            let group = groups.len();
+            groups.push(Group { net: NetRef { net: None, net_id: None }, is_net: false });
+            for key in pads_of(&terminal.part, &terminal.terminal) {
+                assigned.entry(key).or_insert(group);
+            }
+        }
+        expected.groups = groups;
+        expected.pads = assigned;
+        expected
+    }
+
+    /// The copper layer count of the board setup and whether it has plated or non-plated holes.
+    /// Fails without a board setup, or when a drill size cannot be written.
+    fn required_files(self) -> Result<Required, String> {
+        let setup = self.setup().ok_or("The board has no setup, so its copper layers are unknown.")?;
+        let copper_layers = setup.layers().iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).count();
+        Ok(Required {
+            copper_layers,
+            plated_drill: !self.plated_drill_hits()?.is_empty(),
+            non_plated_drill: !self.non_plated_drill_hits()?.is_empty(),
+        })
+    }
+}
+
+/// Each required file the package lacks, and any copper plot beyond the board's layer count.
+/// An open or empty profile is unsupported construction.
+fn missing_files(package: &Package, required: Required) -> Vec<Gap> {
+    let mut gaps = Vec::new();
+    let missing = |message: String| Gap { kind: GapKind::MissingFile, message };
+    let plotted: BTreeSet<u8> = package.layers.iter().filter_map(|layer| layer.copper).collect();
+    for number in 1..=required.copper_layers {
+        if u8::try_from(number).ok().is_none_or(|number| !plotted.contains(&number)) {
+            gaps.push(missing(format!("The package has no copper plot for layer L{number}.")));
+        }
+    }
+    if let Some(extra) = plotted.iter().find(|&&number| usize::from(number) > required.copper_layers) {
+        gaps.push(Gap {
+            kind: GapKind::OutOfSync,
+            message: format!("The package plots copper layer L{extra}, but the board has {} copper layers.", required.copper_layers),
+        });
+    }
+    let has = |role: LayerRole| package.layers.iter().any(|layer| layer.role == role);
+    if !has(LayerRole::Profile) {
+        gaps.push(missing("The package has no board profile, so the board's extent is unknown.".into()));
+    }
+    if required.plated_drill && !has(LayerRole::PlatedDrill) {
+        gaps.push(missing("The board has plated holes, but the package has no plated drill file.".into()));
+    }
+    if required.non_plated_drill && !has(LayerRole::NonPlatedDrill) {
+        gaps.push(missing("The board has non-plated holes, but the package has no non-plated drill file.".into()));
+    }
+    for finding in &package.findings {
+        if matches!(finding, super::Finding::OpenOutline { .. } | super::Finding::EmptyOutline) {
+            gaps.push(Gap { kind: GapKind::UnsupportedGeometry, message: "The board profile is not closed, so the board's extent is unknown.".into() });
+        }
+    }
+    gaps
+}
+
+impl Report {
+    /// A report that stops before comparing copper, with the expected net and pad counts.
+    fn incomplete(expected: &Expected, mut gaps: Vec<Gap>, mut checked: Counts) -> Self {
+        let mut incomplete = expected.gaps.clone();
+        incomplete.append(&mut gaps);
+        checked.nets = expected.groups.iter().filter(|group| group.is_net).count();
+        checked.pads = expected.pads.len();
+        Self { verdict: Verdict::Incomplete, opens: Vec::new(), shorts: Vec::new(), missing_pads: Vec::new(), incomplete, checked }
+    }
+}
+
+/// Compare the found copper groups with the expected nets.
+///
+/// An expected net whose found pads lie in more than one group is an open; a found group holding
+/// pads of more than one expected group is a short; an expected pad no plot names is missing.
+/// Pads the plots name with a reference the board does not place mean the package and board
+/// differ, which is a gap. Pads of a placed reference that no terminal uses, and pads plotted
+/// without a pin number, are not compared. The verdict is `incomplete` whenever the expected side
+/// has gaps, otherwise `mismatch` when any finding exists and `match` when none does.
+fn compare(expected: &Expected, found: &Extracted) -> Report {
+    let pad_ref = |(reference, pad): &PadKey| PadRef { reference: reference.clone(), pad: pad.clone() };
+    let mut gaps = expected.gaps.clone();
+    let foreign: BTreeSet<&str> =
+        found.pads.keys().map(|(reference, _)| reference.as_str()).filter(|reference| !expected.references.contains(*reference)).collect();
+    if !foreign.is_empty() {
+        let list = foreign.into_iter().collect::<Vec<_>>().join(", ");
+        gaps.push(Gap { kind: GapKind::OutOfSync, message: format!("The package names pads of {list}, which the board does not place.") });
+    }
+
+    // Found groups of each expected group, and expected groups of each found group.
+    let mut by_expected = BTreeMap::<usize, BTreeMap<usize, Vec<PadRef>>>::new();
+    let mut by_found = BTreeMap::<usize, BTreeMap<usize, Vec<PadRef>>>::new();
+    let mut missing_pads = Vec::new();
+    for (key, &group) in &expected.pads {
+        match found.pads.get(key) {
+            Some(&copper) => {
+                by_expected.entry(group).or_default().entry(copper).or_default().push(pad_ref(key));
+                by_found.entry(copper).or_default().entry(group).or_default().push(pad_ref(key));
+            }
+            None => missing_pads.push(MissingPad { net: expected.groups[group].net.clone(), pad: pad_ref(key) }),
+        }
+    }
+    missing_pads.sort_by(|a, b| a.pad.cmp(&b.pad));
+
+    let mut opens = Vec::new();
+    for (group, pieces) in by_expected.into_iter().filter(|(_, pieces)| pieces.len() > 1) {
+        let mut fragments: Vec<Vec<PadRef>> = pieces.into_values().collect();
+        for fragment in &mut fragments {
+            fragment.sort();
+        }
+        fragments.sort();
+        opens.push(Open { net: expected.groups[group].net.clone(), fragments });
+    }
+    let mut shorts: Vec<Short> = by_found
+        .into_values()
+        .filter(|groups| groups.len() > 1)
+        .map(|groups| Short {
+            nets: groups
+                .into_iter()
+                .map(|(group, mut pads)| {
+                    pads.sort();
+                    ShortNet { net: expected.groups[group].net.clone(), pads }
+                })
+                .collect(),
+        })
+        .collect();
+    shorts.sort_by(|a, b| a.nets.first().map(|net| &net.pads).cmp(&b.nets.first().map(|net| &net.pads)));
+
+    let verdict = if !gaps.is_empty() {
+        Verdict::Incomplete
+    } else if opens.is_empty() && shorts.is_empty() && missing_pads.is_empty() {
+        Verdict::Match
+    } else {
+        Verdict::Mismatch
+    };
+    let checked = Counts {
+        nets: expected.groups.iter().filter(|group| group.is_net).count(),
+        pads: expected.pads.len(),
+        copper_layers: found.copper_layers.clone(),
+        plated_holes: found.plated_holes,
+        non_plated_holes: found.non_plated_holes,
+    };
+    Report { verdict, opens, shorts, missing_pads, incomplete: gaps, checked }
+}
+
+impl Session {
+    /// The `pcb.check_fabrication_connectivity` reply: the addressed board's check of the package
+    /// given as `package` (a base64 ZIP) or `files` (generated members, packed with a fresh
+    /// manifest). Exactly one is required. Fails when no project or board is open, or when the
+    /// input cannot be decoded or packed; an unreadable package is an `incomplete` verdict.
+    pub(crate) fn fabrication_connectivity_report(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let zip = package_bytes(params)?;
+        serde_json::to_value(view.check_fabrication_connectivity(&zip)).map_err(|error| CommandError::Unavailable(error.to_string()))
+    }
+}
+
+/// Decode `package` or pack `files` into ZIP bytes. Exactly one must be present.
+fn package_bytes(params: &Value) -> Result<Vec<u8>, CommandError> {
+    use base64::Engine as _;
+    let invalid = |message: &str| CommandError::InvalidParams(message.into());
+    match (params.get("package").filter(|value| !value.is_null()), params.get("files").filter(|value| !value.is_null())) {
+        (Some(package), None) => {
+            let text = package.as_str().ok_or_else(|| invalid("`package` must be base64 text"))?;
+            let bytes =
+                base64::engine::general_purpose::STANDARD.decode(text).map_err(|_| invalid("`package` must be the base64 of a fabrication ZIP"))?;
+            if bytes.len() > MAX_TRANSPORT_BYTES {
+                return Err(invalid("`package` must decode to at most 8 MiB"));
+            }
+            Ok(bytes)
+        }
+        (None, Some(files)) => {
+            let files: Vec<Output> = serde_json::from_value(files.clone()).map_err(|_| invalid("`files` must list objects with `name` and `contents`"))?;
+            if files.is_empty() || files.len() > MAX_FILES {
+                return Err(invalid("`files` must list 1 to 80 files"));
+            }
+            if files.iter().map(|file| file.contents.len()).sum::<usize>() > MAX_TRANSPORT_BYTES {
+                return Err(invalid("`files` contents must total at most 8 MiB"));
+            }
+            super::super::zip(&files).map_err(|error| CommandError::InvalidParams(format!("`files` cannot be packed: {error}")))
+        }
+        _ => Err(invalid("Give exactly one of `package` or `files`")),
+    }
+}
