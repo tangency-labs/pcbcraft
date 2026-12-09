@@ -289,7 +289,9 @@ pub(super) struct BoardState {
     /// View-local and never saved, like the toggle that raised it.
     pub(super) side_offer: Option<SideOffer>,
     /// For each outer copper layer, the other layers of its side that an accepted hide offer
-    /// hid. Showing that copper again offers to restore only these layers.
+    /// hid. Showing that copper again offers to restore only these layers. A layer leaves its
+    /// set when it is shown by any means, and a set is forgotten once its restore is accepted
+    /// or the whole visibility set is replaced; a withdrawn or dismissed offer keeps it.
     pub(super) side_hidden: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub(super) layer_defaults_applied: bool,
     pub(super) active_layer: Option<String>,
@@ -411,8 +413,9 @@ impl BoardState {
 
     /// After the Layers panel hides or shows `copper`, offer to finish the job for its side.
     /// Hiding offers the side's other layers that are still visible; showing offers back only
-    /// the layers an accepted hide offer hid and that are still hidden. Anything else, including
-    /// a toggle on a technical or inner layer, leaves no offer.
+    /// the layers an accepted hide offer hid and that are still hidden, keeping that record
+    /// until the restore is accepted. Anything else, including a toggle on a technical or inner
+    /// layer, leaves no offer.
     pub(super) fn offer_side(&mut self, copper: &pcbcraft_engine::board::setup::Layer, layers: &[pcbcraft_engine::board::setup::Layer]) {
         self.side_offer = None;
         let Some(side) = copper.side else { return };
@@ -422,7 +425,7 @@ impl BoardState {
         let offered: std::collections::BTreeSet<String> = if hide {
             candidates.into_iter().filter(|layer| !self.hidden_layers.contains(layer)).collect()
         } else {
-            let hid = self.side_hidden.remove(&id).unwrap_or_default();
+            let hid = self.side_hidden.get(&id).cloned().unwrap_or_default();
             hid.into_iter().filter(|layer| candidates.contains(layer) && self.hidden_layers.contains(layer)).collect()
         };
         if !offered.is_empty() {
@@ -431,20 +434,24 @@ impl BoardState {
     }
 
     /// Apply the pending side offer through the ordinary visibility handler, then clear it.
-    /// An accepted hide remembers its exact set so showing the copper can offer it back.
+    /// An accepted hide adds its exact set to the copper's record so showing the copper can
+    /// offer it back; an accepted restore forgets that record.
     pub(super) fn accept_side_offer(&mut self) {
         let Some(offer) = self.side_offer.take() else { return };
         for layer in &offer.layers {
             self.set_layer(layer, false, Some(!offer.hide));
         }
         if offer.hide {
-            self.side_hidden.insert(offer.copper, offer.layers);
+            self.side_hidden.entry(offer.copper).or_default().extend(offer.layers);
+        } else {
+            self.side_hidden.remove(&offer.copper);
         }
     }
 
     /// Apply view-local layer choices through the same handler for Layers and live control.
     /// Changing the active layer or hiding it cancels disposable drawing gestures. Any
-    /// visibility change withdraws a pending side offer, whose set may no longer be accurate.
+    /// visibility change withdraws a pending side offer, whose set may no longer be accurate,
+    /// and a shown layer is no longer one that a side offer hid.
     pub(super) fn set_layer(&mut self, id: &str, active: bool, visible: Option<bool>) {
         if active {
             self.default_outline_active = false;
@@ -458,6 +465,10 @@ impl BoardState {
             self.side_offer = None;
             if visible {
                 self.hidden_layers.remove(id);
+                self.side_hidden.retain(|_, hid| {
+                    hid.remove(id);
+                    !hid.is_empty()
+                });
             } else {
                 self.drawing.cancel();
                 self.zones.cancel();
@@ -817,6 +828,7 @@ impl EditorView {
                 router_settings_open: self.board.router_settings_open,
                 router_settings_collapsed: self.board.router_settings_collapsed,
                 hidden_layers: self.board.hidden_layers.clone(),
+                side_hidden: self.board.side_hidden.clone(),
                 layer_defaults_applied: self.board.layer_defaults_applied,
                 active_layer: self.board.active_layer.clone(),
                 default_outline_active: self.board.default_outline_active,

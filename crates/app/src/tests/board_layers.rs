@@ -466,3 +466,56 @@ fn side_offers_are_dismissable_and_withdrawn_by_other_visibility_changes() {
     h.run();
     assert!(h.state().views.active.board.side_offer.is_none(), "a live visibility change withdraws the offer and raises none");
 }
+
+/// The record of what a hide offer hid follows later visibility choices. A layer the user
+/// shows leaves it, so hiding that layer again by hand keeps it hidden on restore. A restore
+/// offer withdrawn by another toggle keeps the record for the next one, and accepting it
+/// forgets the record. A view forked after the hide can offer the restore on its own.
+#[test]
+fn side_records_follow_manual_toggles_withdrawn_offers_and_forked_views() {
+    let mut h = board();
+    let bottom = layer(&h, "Bottom");
+    let mask = layer(&h, "Back mask");
+    let back = side(&h, "Back ");
+    let visible_back: std::collections::BTreeSet<String> =
+        back.iter().filter(|id| !h.state().views.active.board.hidden_layers.contains(*id)).cloned().collect();
+    click(&mut h, "Expand Manufacturing");
+
+    click(&mut h, "Show layer Bottom");
+    click(&mut h, "Hide 3");
+    click(&mut h, "Show layer Back mask");
+    click(&mut h, "Show layer Back mask");
+    assert!(h.state().views.active.board.hidden_layers.contains(&mask));
+    click(&mut h, "Show layer Bottom");
+    let offer = h.state().views.active.board.side_offer.clone().expect("showing Bottom offers the rest back");
+    let without_mask: std::collections::BTreeSet<String> = visible_back.iter().filter(|id| **id != mask).cloned().collect();
+    assert_eq!(offer.layers, without_mask, "a layer hidden again by hand is the user's choice");
+    click(&mut h, "Show 2");
+    assert!(h.state().views.active.board.hidden_layers.contains(&mask));
+    assert!(h.state().views.active.board.side_hidden.is_empty(), "an accepted restore forgets the record");
+    click(&mut h, "Show layer Back mask");
+
+    click(&mut h, "Show layer Bottom");
+    click(&mut h, "Hide 3");
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.side_offer.is_some());
+    click(&mut h, "Show layer Board Outline");
+    assert!(h.state().views.active.board.side_offer.is_none());
+    click(&mut h, "Show layer Board Outline");
+    click(&mut h, "Show layer Bottom");
+    click(&mut h, "Show layer Bottom");
+    let offer = h.state().views.active.board.side_offer.clone().expect("a withdrawn restore is offered again");
+    assert_eq!(offer.layers, visible_back);
+
+    let layers = h.state().session.project().unwrap().boards().next().unwrap().layers();
+    let copper = layers.iter().find(|layer| layer.id.to_string() == bottom).unwrap().clone();
+    let mut fork = h.state_mut().views.active.fork(ViewId(901));
+    assert_eq!(fork.board.side_hidden, h.state().views.active.board.side_hidden);
+    fork.board.set_layer(&bottom, false, Some(false));
+    fork.board.set_layer(&bottom, false, Some(true));
+    fork.board.offer_side(&copper, &layers);
+    assert_eq!(fork.board.side_offer.as_ref().map(|offer| offer.layers.clone()), Some(visible_back.clone()));
+    fork.board.accept_side_offer();
+    assert!(visible_back.iter().all(|id| !fork.board.hidden_layers.contains(id)));
+    assert!(visible_back.iter().all(|id| h.state().views.active.board.hidden_layers.contains(id)), "the source view keeps its own choice");
+}
