@@ -7250,6 +7250,57 @@
         "type": "object"
       }
     },
+    "pcb.edit_outline_corners": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "corners": {
+            "items": {
+              "maximum": 2047,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 2048,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "drawing": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "size_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "style": {
+            "enum": [
+              "chamfer"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "drawing",
+          "style",
+          "size_nm"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.edit_relation": {
       "params": {
         "additionalProperties": false,
@@ -20006,6 +20057,11 @@
             "default": true,
             "type": "boolean"
           },
+          "columns": {
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
           "definition": {
             "maxLength": 64,
             "minLength": 1,
@@ -20237,10 +20293,36 @@
             "format": "uuid",
             "type": "string"
           },
+          "spacing_nm": {
+            "maximum": 254000000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "unit": {
             "maxLength": 64,
             "minLength": 1,
             "type": "string"
+          },
+          "units": {
+            "oneOf": [
+              {
+                "enum": [
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              }
+            ]
           },
           "value": {
             "type": "string"
@@ -22136,6 +22218,7 @@
                   "insert",
                   "replace",
                   "replace_many",
+                  "resize_rectangle",
                   "edit_pins",
                   "delete",
                   "transform",
@@ -23027,6 +23110,35 @@
           "builtin_power": {
             "type": "boolean"
           },
+          "canvas_scheme": {
+            "maxLength": 192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canvas_scheme_colors": {
+            "additionalProperties": {
+              "pattern": "^#[0-9A-Fa-f]{6}$",
+              "type": "string"
+            },
+            "maxProperties": 128,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "canvas_scheme_import": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canvas_scheme_remove": {
+            "maxLength": 192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canvas_scheme_save": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
           "grid_opacity_percent": {
             "maximum": 100,
             "minimum": 0,
@@ -23179,6 +23291,23 @@
               "dark",
               "light"
             ],
+            "type": "string"
+          },
+          "theme_file": {
+            "oneOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "theme_import": {
+            "maxLength": 262144,
+            "minLength": 1,
             "type": "string"
           },
           "units": {
